@@ -14,6 +14,7 @@
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="https://www.gpui.rs"><img src="https://img.shields.io/badge/UI-GPUI-D97757?style=flat&colorA=222222" alt="GPUI"></a>
   <img src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat&colorA=222222" alt="Platform: Windows">
+  <a href="https://discord.gg/doveai"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&colorA=222222&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
 <p align="center">
@@ -198,9 +199,16 @@ tools/               the README's clips and stills, recorded from the real app
 More in [docs/architecture.md](docs/architecture.md); scripted UI sessions in
 [docs/automation.md](docs/automation.md).
 
-## Contributing
+## Community and contributing
 
-Issues and pull requests are welcome. Before sending a change, run:
+Come say hi, ask questions and show what you've built on **[Discord](https://discord.gg/doveai)**.
+
+Pull requests are welcome from everyone, small fixes and big features alike. For something large,
+open an issue or ask on Discord first so we can talk it through. Bugs and ideas go in
+[issues](https://github.com/doveide/dove/issues); security problems through
+[a private report](https://github.com/doveide/dove/security/advisories/new).
+
+Before sending a change, run:
 
 ```sh
 cargo clippy --workspace --all-targets
