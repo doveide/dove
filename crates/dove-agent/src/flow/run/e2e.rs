@@ -1,0 +1,976 @@
+//! Flows end to end: real sessions on the engine, a scripted provider, fake
+//! `bash`/`build` tools, an rmcp test server standing in for IDA, Slack and
+//! Linear, and the `FlowEvent` stream they produce. Each agent's script reads
+//! only its own request (who it is from its system prompt and tools, what
+//! happened from its tool results), so thread order can't change the outcome.
+
+use core::prelude::v1::test;
+use std::{
+    collections::HashMap,
+    ops::ControlFlow,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use dove_agent_model::{
+    Command, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, Pulse, RunOutcome, Session, StartOptions,
+    Status, TriggerPayload,
+};
+use dove_llm::{
+    Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message,
+    Model, Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions, ToolSpec, Usage,
+};
+use serde_json::json;
+
+use crate::{
+    agent_loop::text_of,
+    mcp::{McpHub, tests::{HttpServer, named_remote}},
+    runtime::{Hooks, Overrides, RuntimeDeps, start_with},
+    session::{SessionStore, title::TITLE_PROMPT},
+    tools::{Tier, Tool, ToolCx, ToolOutput, ToolTier, task::TaskTool, util},
+};
+
+type Sink<'a> = &'a mut dyn FnMut(StreamEvent) -> ControlFlow<()>;
+type Script = dyn Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync;
+
+struct Scripted {
+    script: Box<Script>,
+    requests: Mutex<Vec<Context>>,
+}
+
+impl Provider for Scripted {
+    fn api(&self) -> Api {
+        Api::AnthropicMessages
+    }
+
+    fn stream(&self, model: &Model, ctx: &Context, _opts: &StreamOptions, _auth: &ResolvedAuth, sink: Sink) {
+        let (content, stop_reason) = if ctx.system.first().is_some_and(|system| system == TITLE_PROMPT) {
+            (vec![text("<title>Flow</title>")], StopReason::Stop)
+        } else {
+            self.requests.lock().unwrap().push(ctx.clone());
+            (self.script)(ctx)
+        };
+        let _ = sink(StreamEvent::Done(AssistantMessage {
+            content,
+            api: Api::AnthropicMessages,
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            usage: Usage { input: 1000, output: 200, ..Usage::default() },
+            stop_reason,
+            error_message: None,
+            response_id: None,
+            timestamp: crate::agent_loop::now_ms(),
+        }));
+    }
+}
+
+struct Creds;
+
+impl CredentialSource for Creds {
+    fn resolve(&self, _provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
+        Ok(Some(ResolvedAuth {
+            kind: AuthKind::ApiKey,
+            token: "test-key".into(),
+            account_id: None,
+            project_id: None,
+            base_url: None,
+            headers: Vec::new(),
+            credential_id: None,
+        }))
+    }
+
+    fn report_failure(&self, _credential_id: i64, _class: ErrorClass) {}
+}
+
+/// The models the fixtures name, all answered by the scripted provider.
+fn models() -> Vec<Model> {
+    ["anthropic/claude-opus-5-5", "openai/gpt-6-astra", "openai/gpt-6-mini", "deepseek/deepseek-v4.1-flash", "fake/m1"]
+        .iter()
+        .map(|selector| {
+            let (provider, id) = selector.split_once('/').unwrap();
+            Model {
+                provider: provider.into(),
+                id: id.into(),
+                name: id.into(),
+                api: Api::AnthropicMessages,
+                base_url: "http://fake.invalid".into(),
+                context_window: 200_000,
+                max_tokens: 8192,
+                images: false,
+                thinking: None,
+                pricing: Pricing { input: 3.0, output: 15.0, cache_read: 0.3, cache_write: 3.75 },
+                compat: Compat::default(),
+                headers: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// `bash` and `build` whose answers the test scripts; every call is kept.
+struct FakeTool {
+    name: &'static str,
+    answer: Arc<dyn Fn(&Json, usize) -> (bool, String) + Send + Sync>,
+    calls: Arc<Mutex<Vec<(Json, PathBuf)>>>,
+}
+
+impl Tool for FakeTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: self.name.into(), description: format!("Fake {}", self.name), parameters: json!({ "type": "object" }), strict: false }
+    }
+
+    fn tier(&self, _args: &Json) -> ToolTier {
+        ToolTier { tier: Tier::Exec, override_reason: None }
+    }
+
+    fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((args.clone(), cx.cwd.to_path_buf()));
+            calls.len()
+        };
+        let (ok, text) = (self.answer)(&args, n);
+        if ok { util::ok(text) } else { util::err(text) }
+    }
+}
+
+type Answer = Arc<dyn Fn(&Json, usize) -> (bool, String) + Send + Sync>;
+
+struct Setup {
+    script: Box<Script>,
+    flow: FlowChoice,
+    bash: Answer,
+    build: Answer,
+    /// Saved in the store first (a Test run loads it by id).
+    saved: Option<dove_flow::Flow>,
+    mcp: bool,
+    config: Option<Json>,
+}
+
+impl Setup {
+    fn new(flow: FlowChoice, script: impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static) -> Self {
+        Self {
+            script: Box::new(script),
+            flow,
+            bash: Arc::new(|args, _| (true, format!("ran {}", args["command"].as_str().unwrap_or("?")))),
+            build: Arc::new(|_, _| (true, "ok".into())),
+            saved: None,
+            mcp: true,
+            config: None,
+        }
+    }
+}
+
+struct Harness {
+    session: Session,
+    events: smol::channel::Receiver<Event>,
+    seen: Vec<Event>,
+    provider: Arc<Scripted>,
+    bash: Arc<Mutex<Vec<(Json, PathBuf)>>>,
+    build: Arc<Mutex<Vec<(Json, PathBuf)>>>,
+    server: Option<HttpServer>,
+    dir: PathBuf,
+}
+
+static DIRS: AtomicUsize = AtomicUsize::new(0);
+
+/// The fixture `name` of `dove-flow`.
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../dove-flow/tests/fixtures").join(name)
+}
+
+fn git(cwd: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+    assert!(status.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&status.stderr));
+}
+
+impl Harness {
+    fn start(setup: Setup) -> Self {
+        let n = DIRS.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("dove-flow-e2e-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = dir.join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        // Agents with their own copy of the repo need a repository.
+        git(&cwd, &["init", "-q"]);
+        std::fs::write(cwd.join("README.md"), "test project\n").unwrap();
+        git(&cwd, &["add", "-A"]);
+        git(&cwd, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init"]);
+        let agent_dir = dir.join("agent");
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        if let Some(config) = &setup.config {
+            std::fs::write(agent_dir.join("config.json"), config.to_string()).unwrap();
+        }
+        if let Some(mut flow) = setup.saved {
+            dove_flow::FlowStore::open(&agent_dir).save(&mut flow).unwrap();
+        }
+        let provider = Arc::new(Scripted { script: setup.script, requests: Mutex::default() });
+        let mut providers = Providers::default();
+        providers.register(provider.clone());
+        let (bash, build) = (Arc::new(Mutex::default()), Arc::new(Mutex::default()));
+        let (bash_calls, build_calls, bash_answer, build_answer) = (bash.clone(), build.clone(), setup.bash, setup.build);
+        let hooks = Hooks {
+            tools: Some(Box::new(move || {
+                vec![
+                    Arc::new(FakeTool { name: "bash", answer: bash_answer.clone(), calls: bash_calls.clone() }) as Arc<dyn Tool>,
+                    Arc::new(FakeTool { name: "build", answer: build_answer.clone(), calls: build_calls.clone() }),
+                    Arc::new(TaskTool::new(&[], false)),
+                ]
+            })),
+            ..Hooks::default()
+        };
+        let server = setup.mcp.then(HttpServer::start);
+        let mcp = server.as_ref().map(|server| {
+            let configs = ["ida", "slack", "linear"].iter().map(|name| named_remote(name, &server.url)).collect();
+            let hub = McpHub::start(configs, vec![cwd.clone()], None);
+            hub.wait_ready(Duration::from_secs(30));
+            hub
+        });
+        let deps = RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(models())),
+            creds: Arc::new(Creds),
+            sessions: Arc::new(SessionStore::open(&agent_dir).unwrap()),
+            mcp,
+            agent_dir,
+            overrides: Overrides { approval: Some(crate::ApprovalMode::Yolo), ..Overrides::default() },
+        };
+        let options = StartOptions { cwd, model: Some("fake/m1".into()), resume: None, flow: Some(setup.flow) };
+        let session = start_with(deps, options, hooks).unwrap();
+        let events = session.events();
+        Self { session, events, seen: Vec::new(), provider, bash, build, server, dir }
+    }
+
+    fn send(&self, command: Command) {
+        self.session.send(command).unwrap();
+    }
+
+    fn prompt(&self, text: &str) {
+        self.send(Command::Prompt { text: text.into(), attachments: Vec::new() });
+    }
+
+    /// Events until `done` matches one (which is returned), or panic.
+    fn until(&mut self, what: &str, done: impl Fn(&Event) -> bool) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = smol::block_on(smol::future::or(async { self.events.recv().await.ok() }, async {
+                smol::Timer::after(left).await;
+                None
+            }));
+            let Some(event) = event else { panic!("timed out waiting for {what}; flow events: {:#?}", self.flow()) };
+            self.seen.push(event.clone());
+            if done(&event) {
+                return event;
+            }
+        }
+    }
+
+    /// Until the `nth` (1-based) run finished.
+    fn until_finished(&mut self, nth: usize) -> RunOutcome {
+        loop {
+            let finished: Vec<RunOutcome> = self
+                .flow()
+                .into_iter()
+                .filter_map(|event| match event {
+                    FlowEvent::RunFinished { outcome, .. } => Some(outcome),
+                    _ => None,
+                })
+                .collect();
+            if let Some(outcome) = finished.get(nth - 1) {
+                return outcome.clone();
+            }
+            self.until("RunFinished", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+        }
+    }
+
+    /// Every flow event so far, in order.
+    fn flow(&self) -> Vec<FlowEvent> {
+        self.seen
+            .iter()
+            .filter_map(|event| match event {
+                Event::Flow(event) => Some(event.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The position of the first flow event `matches` finds.
+    fn at(&self, what: &str, matches: impl Fn(&FlowEvent) -> bool) -> usize {
+        self.flow().iter().position(matches).unwrap_or_else(|| panic!("no {what} in {:#?}", self.flow()))
+    }
+
+    fn requests(&self) -> Vec<Context> {
+        self.provider.requests.lock().unwrap().clone()
+    }
+
+    fn notices(&self) -> Vec<String> {
+        self.seen
+            .iter()
+            .filter_map(|event| match event {
+                Event::ItemAdded(Item::Notice { text, .. }) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn posts(&self) -> Vec<(String, Json)> {
+        self.server.as_ref().map(|server| server.state.posts.lock().unwrap().clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        let _ = self.session.send(Command::Close);
+        smol::block_on(smol::future::or(
+            async {
+                while let Ok(event) = self.events.recv().await {
+                    if matches!(event, Event::Exited { .. }) {
+                        break;
+                    }
+                }
+            },
+            async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+            },
+        ));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn text(text: &str) -> Content {
+    Content::Text { text: text.into(), text_signature: None }
+}
+
+fn call(name: &str, arguments: Json) -> Content {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let id = format!("call-{}", CALLS.fetch_add(1, Ordering::SeqCst));
+    Content::ToolCall { id, name: name.into(), arguments, thought_signature: None }
+}
+
+fn tool(name: &str, arguments: Json) -> (Vec<Content>, StopReason) {
+    (vec![call(name, arguments)], StopReason::ToolUse)
+}
+
+fn answer(answer: &str) -> (Vec<Content>, StopReason) {
+    (vec![text(answer)], StopReason::Stop)
+}
+
+fn system(ctx: &Context) -> String {
+    ctx.system.join("\n")
+}
+
+/// The description of the agent's `task` tool (its children by purpose).
+fn task_tool(ctx: &Context) -> String {
+    ctx.tools.iter().find(|tool| tool.name == "task").map(|tool| tool.description.clone()).unwrap_or_default()
+}
+
+fn has_tool(ctx: &Context, name: &str) -> bool {
+    ctx.tools.iter().any(|tool| tool.name == name)
+}
+
+/// The agent's own name on the bus (`You are @Name`).
+fn me(ctx: &Context) -> String {
+    let system = system(ctx);
+    system.split("You are @").nth(1).map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect()).unwrap_or_default()
+}
+
+fn user_texts(ctx: &Context) -> Vec<String> {
+    ctx.messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some(text_of(&user.content)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn results(ctx: &Context) -> Vec<(String, String)> {
+    ctx.messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some((result.tool_name.clone(), text_of(&result.content))),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_summary(ctx: &Context) -> bool {
+    system(ctx).starts_with("Condense this report")
+}
+
+// ===== Reverse engineering: entry mode, delegation, a retry loop =====
+
+/// The Orchestrator hands the binary to IDA (which fans out to twelve
+/// Summarizers) and the fix to the C++ agent, whose continuation runs the
+/// tests: they fail twice, the same copy is revived with the failures, then
+/// they pass. The Orchestrator reads one result per agent; Report runs once
+/// and posts to Slack.
+#[test]
+fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        let name = me(ctx);
+        if !has_tool(ctx, "yield") {
+            // The Orchestrator: the chat's own agent.
+            return match results(ctx).is_empty() {
+                true => tool(
+                    "task",
+                    json!({ "context": "", "blocking": true, "tasks": [
+                        { "name": "Ida", "agent": "ida_agent", "task": "IDA: name the header parser's functions" },
+                        { "name": "Cpp", "agent": "cpp_agent", "task": "CPP: fix the header size bug" },
+                    ]}),
+                ),
+                false => answer("The parser's functions are named and the header fix passes its tests."),
+            };
+        }
+        if name.starts_with("Ida") {
+            return match results(ctx).iter().any(|(tool, _)| tool == "task") {
+                false => {
+                    let tasks: Vec<Json> = (1..=12)
+                        .map(|k| json!({ "name": format!("Sum{k}"), "agent": "summarizer", "task": format!("SUM: function {k}") }))
+                        .collect();
+                    tool("task", json!({ "context": "", "blocking": true, "tasks": tasks }))
+                },
+                true => tool("yield", json!({ "result": "Named 12 functions of the header parser." })),
+            };
+        }
+        if name.starts_with("Sum") {
+            return tool("yield", json!({ "result": { "name": format!("parse_{name}"), "note": "Reads one header field." } }));
+        }
+        if name.starts_with("Cpp") {
+            let rounds = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            return tool("yield", json!({ "result": format!("CPP fix, round {rounds}") }));
+        }
+        panic!("who is this? {name}\n{}", system(ctx));
+    };
+    let mut setup = Setup::new(FlowChoice::File(fixture("reverse-engineering.dove-flow")), script);
+    setup.build = Arc::new(|args, n| {
+        assert_eq!(args["op"], "test");
+        match n {
+            1 | 2 => (false, format!("2 failing (run {n}):\n  header_size: expected 4, got 3\n  header_magic: bad magic")),
+            _ => (true, "12 passed".into()),
+        }
+    });
+    let mut h = Harness::start(setup);
+    h.until("Loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+    h.prompt("Reverse the header parser and fix the size bug.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let flow = h.flow();
+
+    // The run's events: RunStarted first, RunFinished last, once each.
+    let started = h.at("RunStarted", |event| matches!(event, FlowEvent::RunStarted { .. }));
+    let finished = h.at("RunFinished", |event| matches!(event, FlowEvent::RunFinished { .. }));
+    let after_load = flow.iter().skip(1).filter(|event| matches!(event, FlowEvent::RunStarted { .. })).count();
+    assert_eq!(after_load, 1);
+    assert!(flow[..started].iter().all(|event| matches!(event, FlowEvent::Loaded { .. })), "{flow:#?}");
+    assert_eq!(finished, flow.len() - 1, "RunFinished is last: {flow:#?}");
+    assert!(matches!(&flow[started], FlowEvent::RunStarted { trigger, budget_usd: Some(budget), .. } if &**trigger == "n1" && *budget == 10.0));
+
+    // Copies bound to their nodes: one IDA agent, twelve Summarizers, one C++ agent.
+    let copies = |node: &str| -> Vec<String> {
+        let mut agents: Vec<String> = flow
+            .iter()
+            .filter_map(|event| match event {
+                FlowEvent::Copy { node: at, agent, state: NodeState::Running, .. } if &**at == node => Some(agent.to_string()),
+                _ => None,
+            })
+            .collect();
+        agents.sort();
+        agents.dedup();
+        agents
+    };
+    assert_eq!(copies("n5"), ["Ida"]);
+    assert_eq!(copies("n6").len(), 12, "{:?}", copies("n6"));
+    assert_eq!(copies("n3"), ["Cpp"]);
+    let progress = flow.iter().rev().find_map(|event| match event {
+        FlowEvent::Progress { node, done, total, .. } if &**node == "n6" => Some((*done, *total)),
+        _ => None,
+    });
+    assert_eq!(progress, Some((12, 12)));
+
+    // Tests pass? said no twice (each a retry back along w7), then yes along w8.
+    let tests: Vec<NodeState> = flow
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, state, .. } if &**node == "n4" => Some(state.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(tests.as_slice(), [NodeState::Running, NodeState::Failed(_), NodeState::Running, NodeState::Failed(_), NodeState::Running, NodeState::Done]), "{tests:?}");
+    let pulses = |wire: &str| flow.iter().filter(|event| matches!(event, FlowEvent::Wire { wire: at, .. } if &**at == wire)).count();
+    assert_eq!(pulses("w7"), 2, "two retries");
+    assert_eq!(pulses("w8"), 1, "one yes to Report");
+    assert_eq!(h.build.lock().unwrap().len(), 3);
+    // The tests ran in the C++ agent's own copy of the repo.
+    assert!(h.build.lock().unwrap().iter().all(|(_, cwd)| cwd.to_string_lossy().contains("worktrees")), "{:?}", h.build.lock().unwrap());
+
+    // The same copy was revived twice, with the failures as its instruction.
+    let revivals: Vec<String> = h
+        .requests()
+        .iter()
+        .filter(|ctx| me(ctx) == "Cpp")
+        .filter_map(|ctx| user_texts(ctx).into_iter().rev().find(|text| text.contains("said no after your change")))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(revivals.len(), 2, "{revivals:#?}");
+    assert!(revivals.iter().all(|text| text.contains("‘Tests pass?’ said no") && text.contains("header_size: expected 4, got 3")));
+
+    // The Orchestrator read one result per agent: C++'s, after its continuation.
+    let lead = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx)).last().unwrap();
+    let (_, task_result) = results(&lead).into_iter().find(|(tool, _)| tool == "task").unwrap();
+    assert_eq!(task_result.matches("CPP fix").count(), 1, "{task_result}");
+    assert!(task_result.contains("CPP fix, round 2"), "{task_result}");
+    assert!(task_result.contains("Tests pass?: no — retry 1 of 3") && task_result.contains("Tests pass?: no — retry 2 of 3"), "{task_result}");
+
+    // Report ran once: Slack got the Orchestrator's answer.
+    let reported: Vec<&FlowEvent> = flow.iter().filter(|event| matches!(event, FlowEvent::Reported { .. })).collect();
+    assert!(
+        matches!(reported.as_slice(), [FlowEvent::Reported { destination, ok: true, preview: false, .. }] if destination == "Slack #eng-builds"),
+        "{reported:#?}"
+    );
+    assert_eq!(
+        h.posts(),
+        [("post_message".to_owned(), json!({ "channel": "#eng-builds", "text": "The parser's functions are named and the header fix passes its tests." }))]
+    );
+    assert!(h.notices().iter().any(|notice| notice.starts_with("Report · Reverse engineering — succeeded")), "{:?}", h.notices());
+    assert!(matches!(flow.last(), Some(FlowEvent::RunFinished { outcome: RunOutcome::Success, cost_usd, .. }) if *cost_usd > 0.0));
+}
+
+// ===== Research + build: conductor mode, two swarms, can talk, Wait for all =====
+
+#[test]
+fn research_build_runs_two_swarms_into_wait_for_all() {
+    let talked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = talked.clone();
+    let script = move |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary: zstd loading is built and the research backs it.");
+        }
+        let children = task_tool(ctx);
+        let name = me(ctx);
+        let done = |tool: &str| results(ctx).iter().any(|(called, _)| called == tool);
+        if children.contains("`researcher`") {
+            // The research lead: tells the build lead what it found (they can
+            // talk), hands the questions out, then reports.
+            if !done("message") {
+                let roster = system(ctx);
+                let build = roster.split('@').skip(1).map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>()).find(|peer| peer.to_lowercase().starts_with("build"));
+                seen.lock().unwrap().push(build.clone().unwrap_or_default());
+                if let Some(build) = build {
+                    return tool("message", json!({ "to": format!("@{build}"), "body": "zstd 1.5 has the streaming API we need" }));
+                }
+            }
+            return match done("task") {
+                false => tool("task", json!({ "context": "", "blocking": true, "tasks": [
+                    { "name": "Res1", "agent": "researcher", "task": "RES: where are assets decompressed?" },
+                    { "name": "Res2", "agent": "researcher", "task": "RES: which formats are supported?" },
+                    { "name": "Docs1", "agent": "docs_reader", "task": "DOCS: zstd streaming API" },
+                ]})),
+                true => tool("yield", json!({ "result": "Research: decompress in loader.cpp with zstd 1.5." })),
+            };
+        }
+        if children.contains("`tests_agent`") {
+            return match done("task") {
+                false => tool("task", json!({ "context": "", "blocking": true, "tasks": [
+                    { "name": "Coder1", "agent": "cpp_coder", "task": "CODE: add zstd to the loader" },
+                    { "name": "Tests1", "agent": "tests_agent", "task": "TEST: cover zstd assets" },
+                ]})),
+                true => tool("yield", json!({ "result": "Build: the loader decompresses zstd assets." })),
+            };
+        }
+        if system(ctx).contains("Say what was built") {
+            let task = user_texts(ctx).first().cloned().unwrap_or_default();
+            return tool("yield", json!({ "result": format!("SYNTH: built zstd loading.\n---\n{task}") }));
+        }
+        let finding = match name.as_str() {
+            "Res1" => "assets decompress in loader.cpp:120-180",
+            "Res2" => "lz4 and raw are supported",
+            "Docs1" => "ZSTD_decompressStream reads in chunks",
+            "Coder1" => "loader.cpp decompresses zstd",
+            "Tests1" => "3 tests cover zstd assets",
+            other => panic!("who is this? {other}\n{}", system(ctx)),
+        };
+        tool("yield", json!({ "result": finding }))
+    };
+    let mut h = Harness::start(Setup::new(FlowChoice::File(fixture("research-build.dove-flow")), script));
+    h.prompt("Add zstd support to the asset loader.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    h.until("Done", |event| matches!(event, Event::Status(Status::Done)));
+    let flow = h.flow();
+    let at = |what: &str, matches: &dyn Fn(&FlowEvent) -> bool| h.at(what, matches);
+
+    // RunStarted … Parallel … both swarms' copies … Wait for all … Synthesizer … Report … RunFinished.
+    let started = at("RunStarted", &|event| matches!(event, FlowEvent::RunStarted { trigger, .. } if &**trigger == "n1"));
+    let parallel = at("Parallel done", &|event| matches!(event, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == "n2"));
+    let research = at("research lead copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n3/s2"));
+    let build = at("build lead copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n4/b2"));
+    let waiting = at("one of two arrived", &|event| {
+        matches!(event, FlowEvent::Node { node, state: NodeState::Waiting, detail: Some(detail), .. } if &**node == "n5" && detail == "1 of 2 arrived")
+    });
+    let joined = at("both arrived", &|event| {
+        matches!(event, FlowEvent::Node { node, state: NodeState::Done, detail: Some(detail), .. } if &**node == "n5" && detail == "2 of 2 arrived")
+    });
+    let findings = at("findings", &|event| matches!(event, FlowEvent::Wire { wire, pulse: Pulse::Result, label, .. } if &**wire == "w5" && label == "findings · 3 results"));
+    let built = at("build result", &|event| matches!(event, FlowEvent::Wire { wire, pulse: Pulse::Result, .. } if &**wire == "w6"));
+    let synth = at("synthesizer copy", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "n6"));
+    let reported = at("Slack", &|event| matches!(event, FlowEvent::Reported { destination, ok: true, preview: false, .. } if destination == "Slack #eng"));
+    let finished = at("RunFinished", &|event| matches!(event, FlowEvent::RunFinished { outcome: RunOutcome::Success, .. }));
+    assert!(started < parallel && parallel < research && parallel < build, "{flow:#?}");
+    assert!(research < waiting && build < waiting && waiting < joined, "{flow:#?}");
+    assert!(findings < joined && built < joined && joined < synth && synth < reported && reported < finished, "{flow:#?}");
+    assert_eq!(finished, flow.len() - 1);
+
+    // Inside the swarms: the leads' workers, and the swarms' progress.
+    let workers = |prefix: &str| {
+        flow.iter().filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if node.starts_with(prefix))).count()
+    };
+    assert_eq!(workers("n3/"), 4, "research lead + 3 researchers/docs readers");
+    assert_eq!(workers("n4/"), 3, "build lead + coder + tests agent");
+    let progress = |node: &str| {
+        flow.iter().rev().find_map(|event| match event {
+            FlowEvent::Progress { node: at, done, total, .. } if &**at == node => Some((*done, *total)),
+            _ => None,
+        })
+    };
+    assert_eq!(progress("n3"), Some((4, 4)), "research swarm: 4 of 4 done");
+    assert_eq!(progress("n4"), Some((3, 3)), "build swarm: 3 of 3 done");
+    let swarm_done = |node: &str| flow.iter().any(|event| matches!(event, FlowEvent::Node { node: at, state: NodeState::Done, .. } if &**at == node));
+    assert!(swarm_done("n3") && swarm_done("n4"));
+
+    // The two swarm leads could talk (w11).
+    assert!(talked.lock().unwrap().iter().any(|peer| !peer.is_empty()), "the research lead saw the build lead: {:?}", talked.lock().unwrap());
+    let sent: Vec<String> = h
+        .requests()
+        .iter()
+        .filter(|ctx| task_tool(ctx).contains("`researcher`"))
+        .flat_map(|ctx| results(ctx).into_iter().filter(|(tool, _)| tool == "message").map(|(_, text)| text))
+        .collect();
+    let pulses: Vec<&FlowEvent> = flow.iter().filter(|event| matches!(event, FlowEvent::Wire { pulse: Pulse::Message, .. })).collect();
+    assert!(
+        flow.iter().any(|event| matches!(event, FlowEvent::Wire { wire, pulse: Pulse::Message, .. } if &**wire == "w11")),
+        "message results: {sent:?}; message pulses: {pulses:?}; talked to {:?}",
+        talked.lock().unwrap()
+    );
+
+    // The Synthesizer got both swarms' results as its inputs.
+    let synth_task = h
+        .requests()
+        .iter()
+        .find(|ctx| system(ctx).contains("Say what was built"))
+        .and_then(|ctx| user_texts(ctx).first().cloned())
+        .unwrap();
+    assert!(synth_task.starts_with("Your assignment:\n\nAdd zstd support to the asset loader."), "{synth_task}");
+    for expected in ["# Inputs", "## Wait for all", "## Research swarm", "assets decompress in loader.cpp", "ZSTD_decompressStream", "## Build swarm", "Build: the loader decompresses zstd assets."] {
+        assert!(synth_task.contains(expected), "{expected} missing from {synth_task}");
+    }
+
+    // The conductor's answer is the summary; Slack got it, Linear (off) nothing.
+    assert!(h.seen.iter().any(|event| matches!(event, Event::ItemAdded(Item::Assistant { text, .. }) if text == "Summary: zstd loading is built and the research backs it.")));
+    assert_eq!(h.posts(), [("post_message".to_owned(), json!({ "channel": "#eng", "text": "Summary: zstd loading is built and the research backs it." }))]);
+}
+
+// ===== Small flows: control and tool nodes, reports =====
+
+/// A conductor flow from JSON nodes and wires (On prompt is `p`).
+fn small_flow(name: &str, nodes: Json, wires: Json) -> dove_flow::Flow {
+    let file = json!({
+        "format": "dove-flow", "version": 1, "id": format!("0193c2e4-0000-7000-8000-{:012}", name.len()), "name": name,
+        "limits": { "budget": 5.0, "maxAgents": 4, "maxDepth": 2 }, "talk": "wired",
+        "graph": { "nodes": nodes, "wires": wires },
+    });
+    dove_flow::parse(&file.to_string()).unwrap()
+}
+
+fn write_flow(dir: &Path, flow: &dove_flow::Flow) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let path = dir.join(format!("{}.dove-flow", flow.name.replace(' ', "-")));
+    std::fs::write(&path, dove_flow::to_json(flow)).unwrap();
+    path
+}
+
+fn flows_dir() -> PathBuf {
+    let n = DIRS.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("dove-flow-files-{}-{n}", std::process::id()))
+}
+
+fn wire(id: &str, kind: &str, from: (&str, &str), to: (&str, &str)) -> Json {
+    json!({ "id": id, "kind": kind, "from": { "node": from.0, "port": from.1 }, "to": { "node": to.0, "port": to.1 } })
+}
+
+fn report_node(id: &str, when: &str, destinations: Json) -> Json {
+    json!({ "id": id, "at": [0, 0], "kind": "reportToYou", "chat": true, "destinations": destinations, "when": when })
+}
+
+fn no_model(_: &Context) -> (Vec<Content>, StopReason) {
+    answer("Summary.")
+}
+
+#[test]
+fn ask_me_first_takes_approved_and_declined() {
+    let flow = small_flow(
+        "Ask first",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "a", "at": [0, 0], "kind": "askMeFirst", "question": "Deploy to staging?" },
+            { "id": "yes", "at": [0, 0], "kind": "runCommand", "title": "Deploy", "command": "deploy {task}" },
+            { "id": "no", "at": [0, 0], "kind": "runCommand", "title": "Skip", "command": "echo skipped" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("a", "ask")),
+            wire("w2", "runsNext", ("a", "approved"), ("yes", "run")),
+            wire("w3", "runsNext", ("a", "declined"), ("no", "run")),
+            wire("w4", "runsNext", ("yes", "then"), ("r", "report")),
+            wire("w5", "runsNext", ("no", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model));
+    for (n, option) in [(1, "approve"), (2, "decline")] {
+        h.prompt("v2");
+        let Event::ApprovalRequested(approval) = h.until("Ask me first", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+        assert_eq!(approval.title, "Deploy to staging?");
+        assert_eq!(approval.options.iter().map(|option| &*option.id).collect::<Vec<_>>(), ["approve", "decline"]);
+        assert!(h.flow().iter().any(|event| matches!(event, FlowEvent::Node { node, state: NodeState::NeedsYou, .. } if &**node == "a")));
+        h.send(Command::Respond { approval: approval.id.clone(), option: option.into() });
+        assert_eq!(h.until_finished(n), RunOutcome::Success);
+    }
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands, ["deploy v2", "echo skipped"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn loop_until_gives_up_after_max_rounds() {
+    let flow = small_flow(
+        "Loop",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "l", "at": [0, 0], "kind": "loopUntil", "condition": { "type": "contains", "text": "green" }, "maxRounds": 3 },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Check", "command": "check" },
+            { "id": "g", "at": [0, 0], "kind": "runCommand", "title": "Give up", "command": "notify gave up" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("l", "start")),
+            wire("w2", "runsNext", ("l", "body"), ("c", "run")),
+            wire("w3", "runsNext", ("c", "then"), ("l", "again")),
+            wire("w4", "results", ("c", "output"), ("l", "value")),
+            wire("w5", "runsNext", ("l", "gaveUp"), ("g", "run")),
+            wire("w6", "runsNext", ("l", "done"), ("r", "report")),
+            wire("w7", "runsNext", ("g", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model);
+    setup.bash = Arc::new(|args, _| (true, if args["command"] == "check" { "still red".into() } else { "sent".into() }));
+    let mut h = Harness::start(setup);
+    h.prompt("go");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands, ["check", "check", "check", "notify gave up"]);
+    let details: Vec<String> = h
+        .flow()
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, detail: Some(detail), .. } if &**node == "l" => Some(detail.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(details, ["round 1 of 3", "round 2 of 3", "round 3 of 3", "gave up after 3 rounds"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Solo + reviewer: the Reviewer's verdict decides (Branch on a field); a
+/// `changes` verdict revives the chat's own agent with the review.
+#[test]
+fn solo_reviewer_branches_on_the_verdict_and_retries_the_entry_agent() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary.");
+        }
+        if !has_tool(ctx, "yield") {
+            let reviews = user_texts(ctx).iter().filter(|text| text.contains("said no after your change")).count();
+            return answer(&format!("Solo: done, take {}", reviews + 1));
+        }
+        // The Reviewer: changes the first time, approve the second.
+        let task = user_texts(ctx).first().cloned().unwrap_or_default();
+        let verdict = if task.contains("take 1") { "changes" } else { "approve" };
+        tool("yield", json!({ "result": { "summary": format!("reviewed: {verdict}"), "verdict": verdict } }))
+    };
+    let flow = dove_flow::templates::template("solo-reviewer").unwrap();
+    let flow = dove_flow::Flow { id: dove_flow::FlowId::new("0193c2e4-0000-7000-8000-00000000solo"), ..flow };
+    let dir = flows_dir();
+    let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script));
+    h.prompt("Rename the config loader.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let branch: Vec<Option<String>> = h
+        .flow()
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, state: NodeState::Done, detail, .. } if &**node == "n4" => Some(detail.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(branch, [Some("no".to_owned()), Some("yes".to_owned())]);
+    // The chat's agent took a second turn with the review as its instruction.
+    let solo: Vec<Context> = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx)).collect();
+    let retry = solo.last().and_then(|ctx| user_texts(ctx).last().cloned()).unwrap();
+    assert!(retry.contains("‘Branch’ said no after your change") && retry.contains("reviewed: changes"), "{retry}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reports_follow_when_and_test_runs_preview() {
+    let destinations = json!([
+        { "server": "slack", "tool": "post_message", "args": { "channel": "#ok", "text": "{flow} {status}: {summary}" }, "content": "summary", "enabled": true, "when": "onSuccess" },
+        { "server": "linear", "tool": "create_issue", "args": { "team": "ENG", "title": "{flow} failed", "description": "{report}" }, "content": "full", "enabled": true, "when": "onFailure" },
+    ]);
+    let flow = |name: &str, command_ok: bool| {
+        small_flow(
+            name,
+            json!([
+                { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+                { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Ship", "command": if command_ok { "ship" } else { "explode" } },
+                report_node("r", "always", destinations.clone()),
+            ]),
+            json!([
+                wire("w1", "runsNext", ("p", "then"), ("c", "run")),
+                wire("w2", "runsNext", ("c", "then"), ("r", "report")),
+                wire("w3", "results", ("c", "output"), ("r", "results")),
+            ]),
+        )
+    };
+    let bash: Answer = Arc::new(|args, _| match args["command"].as_str() {
+        Some("ship") => (true, "shipped v2".into()),
+        _ => (false, "boom: the ship exploded".into()),
+    });
+    let summary = |_: &Context| answer("Shipped.");
+
+    // Success: Slack (on success) posts, Linear (on failure) doesn't.
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow("Ship ok", true))), summary);
+    setup.bash = bash.clone();
+    let mut h = Harness::start(setup);
+    h.prompt("ship it");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    assert_eq!(h.posts(), [("post_message".to_owned(), json!({ "channel": "#ok", "text": "Ship ok succeeded: Shipped." }))]);
+    drop(h);
+
+    // Failure: the unwired `failed` fails the run; Linear gets the full report.
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow("Ship bad", false))), summary);
+    setup.bash = bash.clone();
+    let mut h = Harness::start(setup);
+    h.prompt("ship it");
+    let outcome = h.until_finished(1);
+    assert!(matches!(&outcome, RunOutcome::Failure(reason) if reason.contains("Ship: boom")), "{outcome:?}");
+    let posts = h.posts();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].0, "create_issue");
+    assert_eq!(posts[0].1["title"], "Ship bad failed");
+    assert!(posts[0].1["description"].as_str().unwrap().contains("# Ship bad — failed: Ship: boom"), "{posts:?}");
+    drop(h);
+
+    // A Test run previews instead of posting.
+    let saved = flow("Ship test", true);
+    let mut setup = Setup::new(FlowChoice::TestRun { flow: saved.id.as_str().into(), post: false }, summary);
+    setup.bash = bash;
+    setup.saved = Some(saved);
+    let mut h = Harness::start(setup);
+    h.prompt("ship it");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    assert!(h.posts().is_empty());
+    assert!(h.notices().iter().any(|notice| notice == "Would post to Slack #ok: Ship test succeeded: Shipped."), "{:?}", h.notices());
+    assert!(h.flow().iter().any(|event| matches!(event, FlowEvent::Reported { preview: true, ok: true, destination, .. } if destination == "Slack #ok")));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A follow-up after a conductor run starts a new run with the last report.
+#[test]
+fn a_follow_up_starts_a_new_run_with_the_last_report() {
+    let flow = small_flow(
+        "Two runs",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Run", "command": "echo {task}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("c", "run")),
+            wire("w2", "runsNext", ("c", "then"), ("r", "report")),
+            wire("w3", "results", ("c", "output"), ("r", "results")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), |ctx: &Context| {
+        let report = user_texts(ctx).first().cloned().unwrap_or_default();
+        answer(&format!("Summary of: {}", report.lines().find(|line| line.starts_with("ran ")).unwrap_or("?")))
+    }));
+    h.prompt("first");
+    h.until_finished(1);
+    h.until("Done", |event| matches!(event, Event::Status(Status::Done)));
+    h.prompt("second");
+    h.until_finished(2);
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0], "echo first");
+    assert!(commands[1].starts_with("echo second\n\n# Last run's report\nSummary of: ran echo first"), "{commands:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `Command::Fire` runs from another trigger; one that comes while a run
+/// goes waits for it.
+#[test]
+fn fire_runs_a_trigger_and_queues_behind_a_run() {
+    let flow = small_flow(
+        "Saves",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "s", "at": [0, 0], "kind": "onFileSave", "pattern": "**/*.rs" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Check", "command": "check {task}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("s", "then"), ("c", "run")),
+            wire("w2", "runsNext", ("c", "then"), ("r", "report")),
+            wire("w3", "runsNext", ("p", "then"), ("r", "report")),
+        ]),
+    );
+    let dir = flows_dir();
+    let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model));
+    let fire = |text: &str| Command::Fire { trigger: "s".into(), payload: TriggerPayload { text: text.into(), files: vec!["src/a.rs".into()], data: None } };
+    h.send(fire("a.rs"));
+    h.send(fire("b.rs"));
+    h.until_finished(2);
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[0].starts_with("check a.rs") && commands[1].starts_with("check b.rs"), "{commands:?}");
+    let triggers: Vec<String> = h
+        .flow()
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::RunStarted { trigger, .. } => Some(trigger.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(triggers, ["s", "s"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The built-in flow: every prompt is a run of it, and nothing else changes.
+#[test]
+fn the_builtin_flow_runs_each_prompt() {
+    let mut setup = Setup::new(FlowChoice::Builtin, |_: &Context| answer("Hello."));
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    let loaded = h.until("Loaded", |event| matches!(event, Event::Flow(FlowEvent::Loaded { .. })));
+    assert!(matches!(loaded, Event::Flow(FlowEvent::Loaded { flow, .. }) if &*flow == "flock"));
+    h.prompt("hi");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let notices: Vec<String> = h.notices().into_iter().filter(|notice| notice.starts_with("Report")).collect();
+    assert!(notices.is_empty(), "the built-in flow's answer is its report: {notices:?}");
+}

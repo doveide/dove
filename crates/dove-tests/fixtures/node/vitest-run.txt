@@ -1,0 +1,64 @@
+
+ RUN  v5.0.5 C:/Users/dev/AppData/Local/Temp/dove-script-fixtures/vit
+
+stdout | src/cart.test.js > cart > totals
+computing total
+
+ ✓ src/cart.test.js > cart > adds items 3ms
+ × src/cart.test.js > cart > totals 10ms
+   → expected 9976 to be 10000 // Object.is equality
+ × src/cart.test.js > cart > discounts > applies percent 3ms
+   → expected { a: 1 } to deeply equal { a: 2 }
+ ↓ src/cart.test.js > cart > discounts > stacks
+ ✓ src/cart.test.js > top level 0ms
+ □ src/cart.test.js > later
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  src/cart.test.js > cart > totals
+AssertionError: expected 9976 to be 10000 // Object.is equality
+
+- Expected
++ Received
+
+- 10000
++ 9976
+
+ ❯ src/cart.test.js:10:18
+      8|   it('totals', () => {
+      9|     console.log('computing total');
+     10|     expect(9976).toBe(10000);
+       |                  ^
+     11|   });
+     12|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  src/cart.test.js > cart > discounts > applies percent
+AssertionError: expected { a: 1 } to deeply equal { a: 2 }
+
+- Expected
++ Received
+
+  {
+-   "a": 2,
++   "a": 1,
+  }
+
+ ❯ src/cart.test.js:15:24
+     13|   describe('discounts', () => {
+     14|     it('applies percent', () => {
+     15|       expect({ a: 1 }).toEqual({ a: 2 });
+       |                        ^
+     16|     });
+     17|     it.skip('stacks', () => {});
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  2 failed | 2 passed | 1 skipped | 1 todo (6)
+   Start at  21:12:02
+   Duration  1.21s (import 52%, tests 19%, worker 15%, transform 14%)
+
+JSON report written to C:/Users/dev/code/dove/crates/dove-tests/fixtures/node/vitest-report.json

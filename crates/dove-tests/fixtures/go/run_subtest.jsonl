@@ -1,0 +1,14 @@
+{"Time":"2026-11-10T21:11:34.5348887-05:00","Action":"start","Package":"example.com/shop/orders"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"run","Package":"example.com/shop/orders","Test":"TestGetOrder"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Test":"TestGetOrder","Output":"=== RUN   TestGetOrder\n"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"run","Package":"example.com/shop/orders","Test":"TestGetOrder/missing_id"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Test":"TestGetOrder/missing_id","Output":"=== RUN   TestGetOrder/missing_id\n"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Test":"TestGetOrder/missing_id","Output":"    orders_test.go:16: looking up an empty id\n"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Test":"TestGetOrder/missing_id","Output":"    orders_test.go:19: Get(\"\") error = missing id, want nil\n"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Test":"TestGetOrder/missing_id","Output":"--- FAIL: TestGetOrder/missing_id (0.00s)\n"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"fail","Package":"example.com/shop/orders","Test":"TestGetOrder/missing_id","Elapsed":0}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Test":"TestGetOrder","Output":"--- FAIL: TestGetOrder (0.00s)\n"}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"fail","Package":"example.com/shop/orders","Test":"TestGetOrder","Elapsed":0}
+{"Time":"2026-11-10T21:11:35.5886768-05:00","Action":"output","Package":"example.com/shop/orders","Output":"FAIL\n"}
+{"Time":"2026-11-10T21:11:35.5905049-05:00","Action":"output","Package":"example.com/shop/orders","Output":"FAIL\texample.com/shop/orders\t1.054s\n"}
+{"Time":"2026-11-10T21:11:35.5905049-05:00","Action":"fail","Package":"example.com/shop/orders","Elapsed":1.055}

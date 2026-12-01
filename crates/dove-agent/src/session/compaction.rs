@@ -1,0 +1,518 @@
+//! Compaction: condensing the head of a long conversation into notes so it
+//! fits the window and stops costing a full re-read on every request.
+//!
+//! The pieces the agent loop puts together: when to compact (the window
+//! trigger, and early when carrying the conversation costs more than
+//! condensing it), what to condense (a plan with a cut point that never
+//! separates a tool result from its call), the requests that write the
+//! notes when the conversation cannot write them in place, and the stored
+//! summary with the files the condensed work touched.
+//!
+//! Token counts here are estimates (characters / 4) wherever the provider
+//! has not reported a measurement.
+
+mod files;
+mod transcript;
+
+use std::borrow::Cow;
+
+use dove_llm::{AssistantMessage, Content, Message, Model, StopReason, Usage, UserMessage};
+
+pub use files::FileAccess;
+pub(crate) use files::abandoned_edits;
+use files::files_block;
+
+use super::{
+    Entry, EntryBody, EntryId,
+    context::{entry_message, summary_message},
+};
+
+/// The layout of every set of notes (first, update, in place), written
+/// once and appended to each of those prompts.
+macro_rules! with_notes_layout {
+    ($template:literal) => {
+        concat!(include_str!($template), include_str!("../prompt/templates/notes-layout.md"))
+    };
+}
+
+/// The extra user message that asks the conversation itself for its notes.
+pub const COMPACTION_IN_PLACE_PROMPT: &str = with_notes_layout!("../prompt/templates/compaction-in-place.md");
+/// The instruction after a transcript condensed for the first time.
+const FIRST_NOTES_PROMPT: &str = with_notes_layout!("../prompt/templates/compaction-summary.md");
+/// The instruction after a transcript and the notes it continues.
+const UPDATE_NOTES_PROMPT: &str = with_notes_layout!("../prompt/templates/compaction-update-summary.md");
+/// The instruction after the start of a turn that is cut.
+const TURN_START_PROMPT: &str = include_str!("../prompt/templates/compaction-turn-prefix.md");
+/// The system prompt of a retold summary request.
+const SUMMARIZER_PROMPT: &str = include_str!("../prompt/templates/summarization-system.md");
+
+// Model-facing strings of the stored summary.
+
+/// Stored when there is nothing at all to summarize.
+const NOTHING_EARLIER: &str = "(No earlier conversation.)";
+/// Between the notes and the summary of the cut turn's start.
+const TURN_SEPARATOR: &str = "---";
+/// Heads the summary of the cut turn's start.
+const TURN_CAPTION: &str = "## Start of the current turn\nThe latest messages continue this turn:";
+
+/// The least room kept free below the window when no reserve is
+/// configured: one long reply (16k output is a common ceiling) plus about
+/// 8k of the tool results the step that crosses the line brings in.
+const RESERVE_FLOOR: u64 = 24_000;
+/// The room kept free as a share of the window (1/8): large windows get
+/// proportionally more, since their turns read and write more at a time.
+const RESERVE_DIVISOR: u64 = 8;
+/// What the notes come to: a page of Markdown is 1–3k tokens; 4k is the
+/// generous side, used both for what a compaction leaves and for the
+/// output it pays to write them.
+const NOTES_TOKENS: u64 = 4_000;
+/// One image: Anthropic's vision docs put a resized image at about 1 600
+/// tokens at most (1.15 megapixels / 750); dove does not look at its size.
+const IMAGE_TOKENS: u64 = 1_600;
+/// Upper bound of the notes' output: three times what they usually take,
+/// so a long session's notes are never cut off.
+const SUMMARY_TOKENS_CAP: u32 = 12_000;
+/// A summary request's window when the model reports none: the most common
+/// window of today's coding models.
+const ASSUMED_WINDOW: u64 = 200_000;
+/// A compacted context lands at most at this share of the trigger, in
+/// percent (with the notes): the 30 % left over is several steps of work
+/// before the next compaction, not one.
+const LANDING_PERCENT: u64 = 70;
+/// A threshold given as a share of the window is held within 5–95 %: below,
+/// every step would compact; above, the reply would not fit.
+const SHARE_RANGE: (f32, f32) = (0.05, 0.95);
+
+/// `compaction` in `agent_dir/config.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionSettings {
+    /// Off: never compacts by itself (a manual compaction still works).
+    pub enabled: bool,
+    /// `reserveTokens`: the room kept free below the window (the larger of
+    /// 24 000 and an eighth of the window when unset).
+    pub reserve_tokens: Option<u64>,
+    /// `keepRecentTokens`: the newest part of the conversation kept verbatim.
+    pub keep_recent_tokens: u64,
+    /// `thresholdTokens`: compact above this many tokens.
+    pub threshold_tokens: Option<u64>,
+    /// `thresholdPercent`: compact above this share of the window (0..1).
+    pub threshold_percent: Option<f32>,
+    /// `carryFactor`: compact once carrying the conversation has cost this
+    /// many compactions; `None` (configured `0` or less) is off.
+    pub carry_factor: Option<f32>,
+}
+
+impl Default for CompactionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reserve_tokens: None,
+            // About the last few steps of a turn: a couple of file reads,
+            // their edits and the replies around them.
+            keep_recent_tokens: 16_000,
+            threshold_tokens: None,
+            threshold_percent: None,
+            carry_factor: Some(4.0),
+        }
+    }
+}
+
+/// What to condense.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionPlan {
+    /// The oldest entry kept verbatim; never a tool result.
+    pub first_kept_entry_id: EntryId,
+    /// The messages the notes replace.
+    pub to_summarize: Vec<Message>,
+    /// The start of a turn the cut splits (from its user message up to the
+    /// first kept entry); empty when the cut falls on a turn's start.
+    pub turn_prefix: Vec<Message>,
+    /// The notes of the compaction before this one.
+    pub previous_summary: Option<String>,
+    /// The last context size a reply reported (0 when none did).
+    pub tokens_before: u64,
+    /// Files the condensed work read or changed, most recently touched
+    /// first, merged with the previous summary's list.
+    pub files: Vec<(String, FileAccess)>,
+}
+
+/// A retold summary request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SummaryRequest {
+    pub system: Vec<String>,
+    /// One user message: the transcript and the instruction.
+    pub messages: Vec<Message>,
+    pub max_tokens: u32,
+}
+
+// ===== when =====
+
+/// The output room a configured reserve gives, else the floor.
+fn configured_reserve(s: &CompactionSettings) -> u64 {
+    s.reserve_tokens.unwrap_or(RESERVE_FLOOR)
+}
+
+/// The room left free below a window of `window` tokens: the configured
+/// reserve, else the larger of the floor and an eighth of the window. A
+/// reserve that would take more than half the window (a small window, or a
+/// reserve set for a larger one) gives way to the eighth: compacting with
+/// less than half the window for the conversation would compact every step.
+fn window_reserve(window: u64, s: &CompactionSettings) -> u64 {
+    let share = (window / RESERVE_DIVISOR).max(1);
+    let reserve = s.reserve_tokens.unwrap_or(RESERVE_FLOOR.max(share));
+    if reserve > window / 2 { share } else { reserve }
+}
+
+/// The prompt size a window of `window` tokens allows.
+fn prompt_budget(window: u64, s: &CompactionSettings) -> u64 {
+    window.saturating_sub(window_reserve(window, s)).max(1)
+}
+
+/// The context size above which a conversation in a window of
+/// `context_window` tokens is compacted: the configured threshold (tokens,
+/// else share of the window), else the window less its reserve. A token
+/// threshold at or past the window cannot be met and is ignored.
+pub fn compaction_trigger(context_window: u32, s: &CompactionSettings) -> u64 {
+    let window = u64::from(context_window);
+    if let Some(threshold) = s.threshold_tokens.filter(|&threshold| threshold > 0 && threshold < window) {
+        return threshold;
+    }
+    if let Some(share) = s.threshold_percent.filter(|share| share.is_finite() && *share > 0.0) {
+        return (window as f64 * f64::from(share.clamp(SHARE_RANGE.0, SHARE_RANGE.1))).round() as u64;
+    }
+    prompt_budget(window, s)
+}
+
+/// Whether a context of `ctx_tokens` is past the trigger.
+pub fn needs_compaction(ctx_tokens: u64, model: &Model, s: &CompactionSettings) -> bool {
+    s.enabled && model.context_window > 0 && ctx_tokens > compaction_trigger(model.context_window, s)
+}
+
+/// What a compacted context holds: `fixed` (system prompt and tools), the
+/// notes and the kept tail.
+pub fn condensed_tokens(fixed: u64, s: &CompactionSettings) -> u64 {
+    fixed + NOTES_TOKENS + s.keep_recent_tokens
+}
+
+/// What one reply's request paid (USD) to carry the part of the
+/// conversation a compaction would have dropped (everything above
+/// `condensed`). `held`: the prompt tokens of the request before it, which
+/// the provider's cache could serve; what of the excess it held but did not
+/// read was sent again at the write (or input) price.
+pub fn carry_cost(usage: &Usage, held: u64, condensed: u64, model: &Model) -> f64 {
+    let prompt = usage.input + usage.cache_read + usage.cache_write;
+    let excess = prompt.saturating_sub(condensed);
+    let resent = held.min(prompt).saturating_sub(usage.cache_read).min(excess);
+    let prices = &model.pricing;
+    let resend_price = if usage.cache_write > 0 && prices.cache_write > 0.0 { prices.cache_write } else { prices.input };
+    ((excess - resent) as f64 * prices.cache_read + resent as f64 * resend_price) / 1e6
+}
+
+/// What one compaction of a `context`-token conversation costs (USD):
+/// reading it once more, writing the notes, caching what remains.
+fn compaction_cost(context: u64, model: &Model, s: &CompactionSettings) -> f64 {
+    let prices = &model.pricing;
+    let write_price = if prices.cache_write > 0.0 { prices.cache_write } else { prices.input };
+    (context as f64 * prices.cache_read
+        + NOTES_TOKENS as f64 * prices.output
+        + (NOTES_TOKENS + s.keep_recent_tokens) as f64 * write_price)
+        / 1e6
+}
+
+/// Whether compacting now pays: what the requests since the last
+/// compaction paid to carry the excess (`carried`) has reached
+/// `carry_factor` compactions. Never while a compaction would leave more
+/// than a third of the context.
+pub fn pays_to_compact(context_tokens: u64, carried: f64, condensed: u64, model: &Model, s: &CompactionSettings) -> bool {
+    let Some(factor) = s.carry_factor.filter(|factor| *factor > 0.0) else { return false };
+    s.enabled
+        && context_tokens >= condensed.saturating_mul(3)
+        && carried > 0.0
+        && carried >= f64::from(factor) * compaction_cost(context_tokens, model, s)
+}
+
+/// The estimated tokens of a message: characters / 4, rounded up, over its
+/// text, reasoning (with signatures), tool names and arguments; a fixed
+/// amount per image.
+pub fn estimate_tokens(message: &Message) -> u64 {
+    let content = match message {
+        Message::User(user) => &user.content,
+        Message::Assistant(reply) => &reply.content,
+        Message::ToolResult(result) => &result.content,
+    };
+    let mut chars = 0usize;
+    let mut images = 0u64;
+    for block in content {
+        match block {
+            Content::Text { text, .. } => chars += text.chars().count(),
+            Content::Thinking { thinking, thinking_signature } => {
+                chars += thinking.chars().count() + thinking_signature.as_deref().map_or(0, str::len);
+            }
+            Content::RedactedThinking { data } => chars += data.len(),
+            Content::Image { .. } => images += 1,
+            Content::ToolCall { name, arguments, .. } => chars += name.len() + arguments.to_string().chars().count(),
+        }
+    }
+    (chars as u64).div_ceil(4) + images * IMAGE_TOKENS
+}
+
+fn reported_tokens(usage: &Usage) -> u64 {
+    usage.input + usage.output + usage.cache_read + usage.cache_write
+}
+
+// ===== what =====
+
+/// One message of the span a plan looks at.
+struct Item<'a> {
+    entry: &'a Entry,
+    message: Cow<'a, Message>,
+    tokens: u64,
+}
+
+impl Item<'_> {
+    /// A cut may keep this item first: anything but a tool result, which
+    /// must follow its call.
+    fn cut_allowed(&self) -> bool {
+        !matches!(*self.message, Message::ToolResult(_))
+    }
+
+    /// The user's own message: where a turn starts. Guard corrections and
+    /// branch summaries read as user messages but start no turn.
+    fn starts_turn(&self) -> bool {
+        matches!(self.entry.body, EntryBody::Message { message: Message::User(_) })
+    }
+}
+
+/// What to condense of `branch`, or `None` when there is nothing new.
+pub fn plan_compaction(branch: &[Entry], s: &CompactionSettings, model: Option<&Model>) -> Option<CompactionPlan> {
+    if matches!(branch.last()?.body, EntryBody::Compaction { .. }) {
+        return None;
+    }
+    let previous = branch.iter().rposition(|entry| matches!(entry.body, EntryBody::Compaction { .. }));
+    let (start, previous_summary) = match previous {
+        Some(at) => {
+            let EntryBody::Compaction { summary, first_kept_entry_id, .. } = &branch[at].body else { unreachable!() };
+            let start = branch[..at].iter().position(|entry| entry.id == *first_kept_entry_id).unwrap_or(at + 1);
+            (start, Some(summary.clone()))
+        }
+        None => (0, None),
+    };
+    let items: Vec<Item> = branch[start..]
+        .iter()
+        .filter_map(|entry| {
+            let message = match &entry.body {
+                EntryBody::Message { message } => Cow::Borrowed(message),
+                EntryBody::Compaction { .. } => return None,
+                _ => Cow::Owned(entry_message(entry)?),
+            };
+            let tokens = estimate_tokens(&message);
+            Some(Item { entry, message, tokens })
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+
+    let reported = branch[previous.map_or(0, |at| at + 1)..].iter().rev().find_map(|entry| match &entry.body {
+        EntryBody::Message { message: Message::Assistant(reply) }
+            if !matches!(reply.stop_reason, StopReason::Error | StopReason::Aborted) && reported_tokens(&reply.usage) > 0 =>
+        {
+            Some(&reply.usage)
+        }
+        _ => None,
+    });
+    let tokens_before = reported.map_or(0, reported_tokens);
+
+    let budget = tail_budget(s, model, reported, &items, previous_summary.as_deref());
+    let first_kept = cut_point(&items, budget);
+    let turn_start = if items[first_kept].starts_turn() {
+        first_kept
+    } else {
+        items[..first_kept].iter().rposition(Item::starts_turn).unwrap_or(first_kept)
+    };
+    let to_summarize: Vec<Message> = items[..turn_start].iter().map(|item| item.message.clone().into_owned()).collect();
+    let turn_prefix: Vec<Message> =
+        items[turn_start..first_kept].iter().map(|item| item.message.clone().into_owned()).collect();
+    if to_summarize.is_empty() && turn_prefix.is_empty() {
+        return None;
+    }
+    let mut files = files::collect(to_summarize.iter().chain(&turn_prefix));
+    if let Some(previous) = &previous_summary {
+        files::merge_older(&mut files, files::parse_blocks(previous));
+    }
+    Some(CompactionPlan {
+        first_kept_entry_id: items[first_kept].entry.id.clone(),
+        to_summarize,
+        turn_prefix,
+        previous_summary,
+        tokens_before,
+        files,
+    })
+}
+
+/// How many (estimated) tokens of the newest messages to keep verbatim:
+/// `keepRecentTokens`, no more than leaves the compacted context (tail and
+/// notes) at most [`LANDING_PERCENT`] of the trigger (a quarter of it in
+/// windows too small for that), scaled down by how much the estimates
+/// undercount what the provider reported.
+fn tail_budget(
+    s: &CompactionSettings,
+    model: Option<&Model>,
+    reported: Option<&Usage>,
+    items: &[Item],
+    previous_summary: Option<&str>,
+) -> u64 {
+    let mut budget = s.keep_recent_tokens;
+    if let Some(model) = model.filter(|model| model.context_window > 0) {
+        let trigger = compaction_trigger(model.context_window, s);
+        let landing = trigger * LANDING_PERCENT / 100;
+        let tail = landing.saturating_sub(u64::from(summary_max_tokens(s))).max(trigger / 4);
+        budget = budget.min(tail.max(1));
+    }
+    if let Some(usage) = reported {
+        let prompt = match usage.input + usage.cache_read + usage.cache_write {
+            0 => reported_tokens(usage),
+            prompt => prompt,
+        };
+        // The report covers the summary at the head too; the items don't.
+        let summary = previous_summary.map_or(0, |summary| estimate_tokens(&summary_message(summary, 0)));
+        let measured = prompt.saturating_sub(summary);
+        let estimated: u64 = items.iter().map(|item| item.tokens).sum();
+        if estimated > 0 && measured > estimated {
+            budget = ((u128::from(budget) * u128::from(estimated) / u128::from(measured)) as u64).max(1);
+        }
+    }
+    budget
+}
+
+/// The index of the first item kept: the oldest allowed cut whose suffix
+/// fits `budget`, at least the newest allowed one; the first item when no
+/// cut is allowed.
+fn cut_point(items: &[Item], budget: u64) -> usize {
+    let mut kept = None;
+    let mut suffix = 0u64;
+    for (at, item) in items.iter().enumerate().rev() {
+        suffix += item.tokens;
+        if !item.cut_allowed() {
+            continue;
+        }
+        if suffix <= budget || kept.is_none() {
+            kept = Some(at);
+        }
+        if suffix > budget && kept.is_some() {
+            break;
+        }
+    }
+    kept.unwrap_or(0)
+}
+
+// ===== how =====
+
+/// The output limit of the notes (history and in-place requests): half the
+/// reserve, so the notes always fit beside the context that asks for them,
+/// at most [`SUMMARY_TOKENS_CAP`].
+pub fn summary_max_tokens(s: &CompactionSettings) -> u32 {
+    (configured_reserve(s) / 2).min(u64::from(SUMMARY_TOKENS_CAP)) as u32
+}
+
+/// The output limit of the summary of a cut turn's start: a third of the
+/// notes', since it covers one turn.
+fn turn_prefix_max_tokens(s: &CompactionSettings) -> u32 {
+    summary_max_tokens(s) / 3
+}
+
+/// The retold summary requests: the history (when there is anything to
+/// summarize before the cut turn) and the cut turn's start (when the cut
+/// splits one). A split turn alone keeps the previous notes as they are
+/// rather than asking to rewrite them from nothing new.
+pub fn summary_requests(
+    plan: &CompactionPlan,
+    model: &Model,
+    s: &CompactionSettings,
+) -> (Option<SummaryRequest>, Option<SummaryRequest>) {
+    let request = |body: String, max_tokens: u32| SummaryRequest {
+        system: vec![SUMMARIZER_PROMPT.trim().to_owned()],
+        messages: vec![Message::User(UserMessage {
+            content: vec![Content::Text { text: body, text_signature: None }],
+            timestamp: 0,
+        })],
+        max_tokens,
+    };
+    let history = (!plan.to_summarize.is_empty()).then(|| {
+        let max_tokens = summary_max_tokens(s);
+        let conversation = transcript::clamp(transcript::render(&plan.to_summarize), model, max_tokens);
+        let body = match &plan.previous_summary {
+            Some(previous) => format!(
+                "<conversation>\n{}\n</conversation>\n\n<previous-summary>\n{}\n</previous-summary>\n\n{}",
+                transcript::escape(&conversation),
+                transcript::escape(files::strip_blocks(previous).trim()),
+                UPDATE_NOTES_PROMPT.trim()
+            ),
+            None => format!(
+                "<conversation>\n{}\n</conversation>\n\n{}",
+                transcript::escape(&conversation),
+                FIRST_NOTES_PROMPT.trim()
+            ),
+        };
+        request(body, max_tokens)
+    });
+    let prefix = (!plan.turn_prefix.is_empty()).then(|| {
+        let max_tokens = turn_prefix_max_tokens(s);
+        let conversation = transcript::clamp(transcript::render(&plan.turn_prefix), model, max_tokens);
+        let body =
+            format!("<conversation>\n{}\n</conversation>\n\n{}", transcript::escape(&conversation), TURN_START_PROMPT.trim());
+        request(body, max_tokens)
+    });
+    (history, prefix)
+}
+
+/// The summary to store: the notes (`history`, else the previous notes),
+/// then the summary of a cut turn's start, then the file list in place of
+/// any list the text carried.
+pub fn assemble_summary(plan: &CompactionPlan, history: Option<&str>, turn_prefix: Option<&str>) -> String {
+    let present = |text: Option<&str>| text.map(|text| files::strip_blocks(text).trim().to_owned()).filter(|t| !t.is_empty());
+    let notes = present(history).or_else(|| present(plan.previous_summary.as_deref()));
+    let turn = present(turn_prefix);
+    let mut summary = match (notes, turn) {
+        (Some(notes), Some(turn)) => format!("{notes}\n\n{TURN_SEPARATOR}\n\n{TURN_CAPTION}\n\n{turn}"),
+        (Some(notes), None) => notes,
+        (None, Some(turn)) => format!("{TURN_CAPTION}\n\n{turn}"),
+        (None, None) => NOTHING_EARLIER.to_owned(),
+    };
+    let block = files_block(&plan.files);
+    if !block.is_empty() {
+        summary.push_str("\n\n");
+        summary.push_str(&block);
+    }
+    summary
+}
+
+/// Lines of a reply searched for the notes' first heading.
+const NOTES_HEADING_WITHIN: usize = 12;
+
+/// The notes in an in-place reply: it ended normally and its text opens as
+/// notes (a `## ` heading among its first lines) rather than going on with
+/// the work. Its tool calls never run. `None`: the reply is no use.
+pub(crate) fn in_place_notes(reply: &AssistantMessage) -> Option<String> {
+    if !matches!(reply.stop_reason, StopReason::Stop | StopReason::ToolUse) {
+        return None;
+    }
+    let text = reply
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let opens_as_notes = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(NOTES_HEADING_WITHIN)
+        .any(|line| line.trim_start().starts_with("## "));
+    opens_as_notes.then_some(text)
+}
+
+#[cfg(test)]
+mod tests;

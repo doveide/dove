@@ -1,0 +1,33 @@
+// The Projects sheet (Ctrl+Shift+Space): five projects open in one window,
+// each with its branch, changes and Alt+N slot, over tally's code view.
+{"setup": {"open": ["corner-shop", "atlas", "pixel-pipe", "field-notes"]}}
+{"sleep": 2500}
+// Show each project once (the sheet lists the shown one first), then tally again.
+{"key": "ctrl-shift-space"}
+{"sleep": 500}
+{"key": "down enter"}
+{"until": "workspace.root", "matches": "corner-shop"}
+{"sleep": 1500}
+{"key": "ctrl-shift-space"}
+{"sleep": 500}
+{"key": "down down enter"}
+{"until": "workspace.root", "matches": "atlas"}
+{"sleep": 1500}
+{"key": "ctrl-shift-space"}
+{"sleep": 500}
+{"key": "down down down enter"}
+{"until": "workspace.root", "matches": "pixel-pipe"}
+{"sleep": 1500}
+{"key": "ctrl-shift-space"}
+{"sleep": 500}
+{"key": "down down down down enter"}
+{"until": "workspace.root", "matches": "field-notes"}
+{"sleep": 1500}
+{"key": "ctrl-shift-space"}
+{"sleep": 500}
+{"key": "down enter"}
+{"until": "workspace.root", "matches": "tally"}
+{"sleep": 2500}
+{"key": "ctrl-shift-space"}
+{"sleep": 1500}
+{"shot": "projects"}

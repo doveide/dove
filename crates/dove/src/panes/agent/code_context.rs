@@ -1,0 +1,597 @@
+//! A prompt about code: the question, and the code it carries as typed
+//! parts.
+//!
+//! The editor's Ask actions (hover › Ask Flock, a problem's Explain, the
+//! quick fix's Explain, Ask about the selection) build their message from
+//! [`Part`]s: the question as text, the language server's declaration, the
+//! lines of a file. The model gets [`text`] of them, the markdown dove always
+//! sent; the chat shows the question with the code folded into chips.
+//!
+//! That text is what the chat history keeps, so [`parse`] reads the same
+//! parts back from a user message (live, after `/resume` and restore, and
+//! for messages saved before): the declaration and "Lines a-b of `path`:"
+//! blocks, and a fence right after a "`path:a-b`:" that names its lines.
+//! Any other fenced block is a [`Part::Code`], drawn as a code block rather
+//! than as raw markdown; the rest stays text.
+
+use std::ops::Range;
+
+use super::prose::{fence_closes, fence_open};
+
+/// What leads the declaration's fence.
+const DECLARATION_LABEL: &str = "\nThe language server's declaration:\n\n";
+/// Lines of a long block shown before "Show all".
+pub(crate) const SHOWN_LINES: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Part {
+    /// The question, as markdown.
+    Text(String),
+    /// The language server's declaration of the symbol asked about
+    /// (clangd's `// In main` scope line kept).
+    Declaration { language: String, code: String },
+    Lines(Excerpt),
+    /// Any other fenced block.
+    Code { language: String, code: String },
+}
+
+/// Lines `first..=last` (1-based) of the file at `path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Excerpt {
+    /// The path as the question names it (relative to the project).
+    pub path: String,
+    pub first: usize,
+    pub last: usize,
+    /// The fence's language ("cpp").
+    pub language: String,
+    /// The lines, without their line breaks.
+    pub code: String,
+    /// The line the question points at (`used at path:6`), when it does.
+    pub marked: Option<usize>,
+    /// Led by its own "Lines a-b of `path`:"; otherwise the text before it
+    /// names it ("Explain this code from `path:4-9`:").
+    pub labelled: bool,
+}
+
+/// A `path:line` the question names in inline code: `src/main.cpp:6`,
+/// `src/main.cpp:6:3`, `src/main.cpp:4-9`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileRef {
+    pub path: String,
+    pub line: usize,
+    /// 1-based; 0 when not given.
+    pub col: usize,
+    /// The range's last line, for `path:4-9`.
+    pub last: Option<usize>,
+}
+
+/// A piece of a line of text: plain, or inline code (a `FileRef` when it
+/// names one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Inline<'a> {
+    Plain(&'a str),
+    Code(&'a str),
+    File(FileRef),
+}
+
+/// The fence for `code`: four backticks when it holds three.
+fn fence(code: &str) -> &'static str {
+    if code.contains("```") { "````" } else { "```" }
+}
+
+impl Part {
+    /// `lines` of the file at `path` from 0-based row `first_row`, as the
+    /// agent gets them ("Lines a-b of `path`:").
+    pub(crate) fn lines(path: &str, first_row: usize, lines: Vec<String>, language: &str) -> Part {
+        Part::Lines(Excerpt {
+            path: path.to_owned(),
+            first: first_row + 1,
+            last: first_row + lines.len().max(1),
+            language: language.to_owned(),
+            code: lines.join("\n"),
+            marked: None,
+            labelled: true,
+        })
+    }
+
+    fn write(&self, out: &mut String) {
+        match self {
+            Part::Text(text) => out.push_str(text),
+            Part::Declaration { language, code } => {
+                let fence = fence(code);
+                out.push_str(&format!("{DECLARATION_LABEL}{fence}{language}\n{code}\n{fence}\n"));
+            }
+            Part::Lines(excerpt) => {
+                let Excerpt {
+                    path,
+                    first,
+                    last,
+                    language,
+                    code,
+                    labelled,
+                    ..
+                } = excerpt;
+                let fence = fence(code);
+                if *labelled {
+                    out.push_str(&format!("\nLines {first}-{last} of `{path}`:\n\n"));
+                }
+                out.push_str(&format!("{fence}{language}\n{code}\n{fence}\n"));
+            }
+            Part::Code { language, code } => {
+                let fence = fence(code);
+                out.push_str(&format!("{fence}{language}\n{code}\n{fence}\n"));
+            }
+        }
+    }
+
+    /// A declaration's or excerpt's code, or a block's.
+    pub(crate) fn code(&self) -> Option<&str> {
+        match self {
+            Part::Text(_) => None,
+            Part::Declaration { code, .. } | Part::Code { code, .. } => Some(code),
+            Part::Lines(excerpt) => Some(&excerpt.code),
+        }
+    }
+
+    pub(crate) fn language(&self) -> &str {
+        match self {
+            Part::Text(_) => "",
+            Part::Declaration { language, .. } | Part::Code { language, .. } => language,
+            Part::Lines(excerpt) => &excerpt.language,
+        }
+    }
+
+    /// Folded into a chip under the question (the declaration, lines of a
+    /// file), rather than drawn where it is.
+    pub(crate) fn is_context(&self) -> bool {
+        matches!(self, Part::Declaration { .. } | Part::Lines(_))
+    }
+}
+
+/// The message the model gets for `parts`.
+pub(crate) fn text(parts: &[Part]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        part.write(&mut out);
+    }
+    out
+}
+
+/// Mark in each excerpt the line the question names (`used at
+/// tests/queue_test.cpp:6`), when it names one inside it.
+fn mark(parts: &mut [Part]) {
+    let refs: Vec<FileRef> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.lines().flat_map(inlines))
+        .filter_map(|inline| match inline {
+            Inline::File(file) if file.last.is_none() => Some(file),
+            _ => None,
+        })
+        .collect();
+    for part in parts {
+        if let Part::Lines(excerpt) = part {
+            excerpt.marked = refs
+                .iter()
+                .find(|file| file.path == excerpt.path && (excerpt.first..=excerpt.last).contains(&file.line))
+                .map(|file| file.line);
+        }
+    }
+}
+
+/// `parts` with their marks set, as [`parse`] reads them back.
+#[cfg(test)]
+fn marked(mut parts: Vec<Part>) -> Vec<Part> {
+    mark(&mut parts);
+    parts
+}
+
+/// The parts of a user message: see the module docs.
+pub(crate) fn parse(text: &str) -> Vec<Part> {
+    let mut parts = Vec::new();
+    // Where the text not yet in a part starts.
+    let mut pending = 0;
+    let mut at = 0;
+    while at < text.len() {
+        let line_end = text[at..].find('\n').map_or(text.len(), |ix| at + ix + 1);
+        let line = text[at..line_end].trim_end_matches(['\n', '\r']);
+        let Some((marker, len, info)) = fence_open(line) else {
+            at = line_end;
+            continue;
+        };
+        if marker == '`' && info.contains('`') {
+            // An inline code span, not a fence.
+            at = line_end;
+            continue;
+        }
+        // The block's lines, up to its closing fence or the end.
+        let body = line_end;
+        let mut cursor = body;
+        let mut close = None;
+        while cursor < text.len() {
+            let end = text[cursor..].find('\n').map_or(text.len(), |ix| cursor + ix + 1);
+            if fence_closes(text[cursor..end].trim_end_matches(['\n', '\r']), marker, len) {
+                close = Some((cursor, end));
+                break;
+            }
+            cursor = end;
+        }
+        let (code_end, next) = close.unwrap_or((text.len(), text.len()));
+        let code = text[body.min(code_end)..code_end].strip_suffix('\n').unwrap_or(&text[body.min(code_end)..code_end]);
+        let code = code.strip_suffix('\r').unwrap_or(code).to_owned();
+        let language = info.split_whitespace().next().unwrap_or_default().to_owned();
+        let before = &text[pending..at];
+        let (kept, part) = classify(before, language, code, close.is_some());
+        if !kept.is_empty() {
+            parts.push(Part::Text(kept.to_owned()));
+        }
+        parts.push(part);
+        pending = next;
+        at = next;
+    }
+    if pending < text.len() {
+        parts.push(Part::Text(text[pending..].to_owned()));
+    }
+    mark(&mut parts);
+    parts
+}
+
+/// What a fenced block is, by the text before it: that text (less the
+/// block's own label) and the part.
+fn classify(before: &str, language: String, code: String, closed: bool) -> (&str, Part) {
+    let count = code.split('\n').count();
+    if closed {
+        if let Some(kept) = before.strip_suffix(DECLARATION_LABEL) {
+            return (kept, Part::Declaration { language, code });
+        }
+        if let Some((kept, path, first, last)) = lines_label(before)
+            && last + 1 == first + count
+        {
+            let excerpt = Excerpt {
+                path: path.to_owned(),
+                first,
+                last,
+                language,
+                code,
+                marked: None,
+                labelled: true,
+            };
+            return (kept, Part::Lines(excerpt));
+        }
+        if let Some(file) = named_before(before) {
+            let last = file.last.unwrap_or(file.line);
+            if file.col == 0 && last + 1 == file.line + count {
+                let excerpt = Excerpt {
+                    path: file.path,
+                    first: file.line,
+                    last,
+                    language,
+                    code,
+                    marked: None,
+                    labelled: false,
+                };
+                return (before, Part::Lines(excerpt));
+            }
+        }
+    }
+    (before, Part::Code { language, code })
+}
+
+/// `before` ending in "\nLines a-b of `path`:\n\n": the text before that
+/// label, the path and the lines.
+fn lines_label(before: &str) -> Option<(&str, &str, usize, usize)> {
+    let head = before.strip_suffix("`:\n\n")?;
+    let start = head.rfind("\nLines ")?;
+    let label = &head[start + "\nLines ".len()..];
+    let (range, path) = label.split_once(" of `")?;
+    let (first, last) = range.split_once('-')?;
+    let (first, last) = (first.parse().ok()?, last.parse().ok()?);
+    (!path.is_empty() && !path.contains(['`', '\n']) && first >= 1 && last >= first)
+        .then_some((&before[..start], path, first, last))
+}
+
+/// The file range `before` names right before a block: "… `path:4-9`:\n\n".
+fn named_before(before: &str) -> Option<FileRef> {
+    let head = before.strip_suffix("`:\n\n")?;
+    let open = head.rfind('`')?;
+    file_ref(&head[open + 1..])
+}
+
+/// `code` as a file reference: a path with an extension or a folder, then
+/// `:line`, `:line:col` or `:first-last`.
+pub(crate) fn file_ref(code: &str) -> Option<FileRef> {
+    let number = |text: &str| text.parse::<usize>().ok().filter(|n| *n >= 1 && text.bytes().all(|b| b.is_ascii_digit()));
+    let (rest, tail) = code.rsplit_once(':')?;
+    let (path, line, col, last) = if let Some((first, last)) = tail.split_once('-') {
+        let (first, last) = (number(first)?, number(last)?);
+        (rest, first, 0, (last >= first).then_some(last))
+    } else {
+        let tail = number(tail)?;
+        match rest.rsplit_once(':').and_then(|(path, line)| Some((path, number(line)?))) {
+            Some((path, line)) => (path, line, tail, None),
+            None => (rest, tail, 0, None),
+        }
+    };
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let looks_like_file = name.contains('.') || path.contains(['/', '\\']);
+    (looks_like_file && !path.is_empty() && !path.starts_with(' ') && !path.contains(['\n', '`'])).then(|| FileRef {
+        path: path.to_owned(),
+        line,
+        col,
+        last,
+    })
+}
+
+/// `line` split at its inline code spans.
+pub(crate) fn inlines(line: &str) -> Vec<Inline<'_>> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(open) = rest.find('`') {
+        let ticks = rest[open..].bytes().take_while(|b| *b == b'`').count();
+        let marker = &rest[open..open + ticks];
+        let after = &rest[open + ticks..];
+        let Some(close) = after.find(marker) else { break };
+        if !rest[..open].is_empty() {
+            out.push(Inline::Plain(&rest[..open]));
+        }
+        let code = &after[..close];
+        let trimmed = if ticks > 1 { code.trim() } else { code };
+        out.push(match file_ref(trimmed) {
+            Some(file) => Inline::File(file),
+            None => Inline::Code(trimmed),
+        });
+        rest = &after[close + ticks..];
+    }
+    if !rest.is_empty() {
+        out.push(Inline::Plain(rest));
+    }
+    out
+}
+
+/// clangd's scope line leading a declaration (`// In main`,
+/// `// In namespace render`): the scope, and the code after it.
+pub(crate) fn declaration_scope(code: &str) -> (Option<&str>, &str) {
+    let (first, rest) = code.split_once('\n').unwrap_or((code, ""));
+    let scope = first
+        .trim()
+        .strip_prefix("// In namespace ")
+        .or_else(|| first.trim().strip_prefix("// In "))
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty());
+    match scope {
+        Some(scope) => (Some(scope), rest),
+        None => (None, code),
+    }
+}
+
+/// Where the symbol a declaration is for is used: the question's first
+/// `path:line`, and the column of the symbol's name (its first inline code
+/// that names no file, the last segment of a qualified name) on that line of
+/// the excerpt from the same file. Opening there and going to its definition
+/// lands on the declaration.
+pub(crate) fn usage(parts: &[Part]) -> Option<FileRef> {
+    let inlines: Vec<Inline> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.lines().flat_map(inlines))
+        .collect();
+    let mut place = inlines.iter().find_map(|inline| match inline {
+        Inline::File(file) if file.last.is_none() => Some(file.clone()),
+        _ => None,
+    })?;
+    if place.col > 0 {
+        return Some(place);
+    }
+    let name = inlines.iter().find_map(|inline| match inline {
+        Inline::Code(code) => Some(*code),
+        _ => None,
+    });
+    let name = name.and_then(|name| name.rsplit([':', '.']).next()).filter(|name| !name.is_empty());
+    let line = parts.iter().find_map(|part| match part {
+        Part::Lines(excerpt) if excerpt.path == place.path && (excerpt.first..=excerpt.last).contains(&place.line) => {
+            excerpt.code.split('\n').nth(place.line - excerpt.first)
+        }
+        _ => None,
+    });
+    if let (Some(name), Some(line)) = (name, line) {
+        place.col = word_at(line, name).map_or(0, |ix| line[..ix].chars().count() + 1);
+    }
+    Some(place)
+}
+
+/// The byte offset of `word` standing alone in `line`.
+fn word_at(line: &str, word: &str) -> Option<usize> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(word).map(|(ix, _)| ix).find(|&ix| {
+        let before = line[..ix].chars().next_back().is_none_or(|c| !is_word(c));
+        let after = line[ix + word.len()..].chars().next().is_none_or(|c| !is_word(c));
+        before && after
+    })
+}
+
+/// The rows of a block of `count` lines shown before "Show all": all of a
+/// short one; [`SHOWN_LINES`] of a long one, from the top unless that
+/// leaves out `marked` (0-based), then around it.
+pub(crate) fn shown_rows(count: usize, marked: Option<usize>, all: bool) -> Range<usize> {
+    if all || count <= SHOWN_LINES {
+        return 0..count;
+    }
+    let start = match marked {
+        Some(marked) if marked >= SHOWN_LINES => marked.saturating_sub(SHOWN_LINES / 2).min(count - SHOWN_LINES),
+        _ => 0,
+    };
+    start..start + SHOWN_LINES
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    const QUEUE_TEST: [&str; 9] = [
+        "",
+        "#include \"render/queue.h\"",
+        "",
+        "int main() {",
+        "    render::Queue queue;",
+        "    for (int i = 0; i < 10; ++i) {",
+        "        queue.submit({i, 1.0f});",
+        "    }",
+        "    queue.end_frame();",
+    ];
+
+    fn hover_parts() -> Vec<Part> {
+        marked(vec![
+            Part::Text("Explain `queue` (local), used at `tests/queue_test.cpp:6`.\n".into()),
+            Part::Declaration {
+                language: "cpp".into(),
+                code: "// In main\nrender::Queue queue".into(),
+            },
+            Part::lines("tests/queue_test.cpp", 1, QUEUE_TEST.map(String::from).to_vec(), "cpp"),
+        ])
+    }
+
+    #[test]
+    fn the_parts_make_the_prompt_dove_always_sent_and_read_back_the_same() {
+        let parts = hover_parts();
+        let prompt = text(&parts);
+        assert_eq!(
+            prompt,
+            "Explain `queue` (local), used at `tests/queue_test.cpp:6`.\n\
+             \nThe language server's declaration:\n\n```cpp\n// In main\nrender::Queue queue\n```\n\
+             \nLines 2-10 of `tests/queue_test.cpp`:\n\n```cpp\n\n#include \"render/queue.h\"\n\nint main() {\n    render::Queue queue;\n    for (int i = 0; i < 10; ++i) {\n        queue.submit({i, 1.0f});\n    }\n    queue.end_frame();\n```\n"
+        );
+        assert!(matches!(&parts[2], Part::Lines(excerpt) if excerpt.marked == Some(6)));
+        assert_eq!(parse(&prompt), parts);
+    }
+
+    #[test]
+    fn a_problem_its_documentation_and_a_selection_read_back_the_same() {
+        let problem = marked(vec![
+            Part::Text("Explain this error E0308 from rustc at `src/main.rs:3:9` and how to fix it:\n\n> mismatched types\n> expected `u32`\n".into()),
+            Part::lines("src/main.rs", 0, ["fn main() {", "    let a = 1;", "    let b: u32 = \"x\";", "}", ""].map(String::from).to_vec(), "rust"),
+        ]);
+        assert!(matches!(&problem[1], Part::Lines(excerpt) if excerpt.marked == Some(3)));
+        assert_eq!(parse(&text(&problem)), problem);
+
+        // The documentation sits between the declaration and the lines.
+        let documented = marked(vec![
+            Part::Text("Explain `Queue` (class), used at `a.cpp:1`.\n".into()),
+            Part::Declaration { language: "cpp".into(), code: "class Queue {}".into() },
+            Part::Text("\nIts documentation:\n\n> Batches draw commands.\n".into()),
+            Part::lines("a.cpp", 0, vec!["Queue q;".to_owned()], "cpp"),
+        ]);
+        assert_eq!(parse(&text(&documented)), documented);
+
+        let selection = "Explain this code from `src/lib.rs:4-5`:\n\n```rust\nlet a = 1;\nlet b = 2;\n```\n";
+        let parts = parse(selection);
+        assert_eq!(
+            parts,
+            [
+                Part::Text("Explain this code from `src/lib.rs:4-5`:\n\n".into()),
+                Part::Lines(Excerpt {
+                    path: "src/lib.rs".into(),
+                    first: 4,
+                    last: 5,
+                    language: "rust".into(),
+                    code: "let a = 1;\nlet b = 2;".into(),
+                    marked: None,
+                    labelled: false,
+                }),
+            ]
+        );
+        assert_eq!(text(&parts), selection);
+    }
+
+    #[test]
+    fn code_with_backtick_fences_gets_four() {
+        let parts = vec![Part::Declaration { language: "md".into(), code: "```\nx\n```".into() }];
+        let prompt = text(&parts);
+        assert!(prompt.contains("````md\n```\nx\n```\n````\n"), "{prompt}");
+        assert_eq!(parse(&prompt), parts);
+    }
+
+    #[test]
+    fn other_fences_are_code_blocks_with_their_language() {
+        let parts = parse("Why does this fail?\n\n```rust title=x\nfn a() {}\n```\nand this:\n~~~\nplain\n~~~\n");
+        assert_eq!(
+            parts,
+            [
+                Part::Text("Why does this fail?\n\n".into()),
+                Part::Code { language: "rust".into(), code: "fn a() {}".into() },
+                Part::Text("and this:\n".into()),
+                Part::Code { language: String::new(), code: "plain".into() },
+            ]
+        );
+        // Text without a fence, and inline code that opens with backticks, stay text.
+        assert_eq!(parse("just `this`"), [Part::Text("just `this`".into())]);
+        assert_eq!(parse("```inline``` code"), [Part::Text("```inline``` code".into())]);
+    }
+
+    #[test]
+    fn an_unterminated_fence_runs_to_the_end() {
+        assert_eq!(
+            parse("Look:\n```cpp\nint a;\nint b;\n"),
+            [
+                Part::Text("Look:\n".into()),
+                Part::Code { language: "cpp".into(), code: "int a;\nint b;".into() },
+            ]
+        );
+        // Its label alone doesn't make it a declaration or lines of a file.
+        let cut = "x\n\nLines 1-2 of `a.rs`:\n\n```rust\nfn a() {}";
+        assert!(matches!(parse(cut).last(), Some(Part::Code { .. })));
+        // Lines whose count doesn't match their label are a plain block.
+        let wrong = "\nLines 1-3 of `a.rs`:\n\n```rust\nfn a() {}\n```\n";
+        assert!(matches!(parse(wrong).last(), Some(Part::Code { .. })));
+    }
+
+    #[test]
+    fn file_references() {
+        let file = |path: &str, line, col, last| Some(FileRef { path: path.into(), line, col, last });
+        assert_eq!(file_ref("tests/queue_test.cpp:6"), file("tests/queue_test.cpp", 6, 0, None));
+        assert_eq!(file_ref("src/main.rs:3:9"), file("src/main.rs", 3, 9, None));
+        assert_eq!(file_ref("src/lib.rs:4-9"), file("src/lib.rs", 4, 0, Some(9)));
+        assert_eq!(file_ref(r"C:\work\a.cpp:12"), file(r"C:\work\a.cpp", 12, 0, None));
+        assert_eq!(file_ref("Makefile/x:2"), file("Makefile/x", 2, 0, None));
+        assert_eq!(file_ref("std::vector"), None);
+        assert_eq!(file_ref("queue:6"), None);
+        assert_eq!(file_ref("a.rs:0"), None);
+        assert_eq!(
+            inlines("Explain `queue` (local), used at `tests/queue_test.cpp:6`."),
+            [
+                Inline::Plain("Explain "),
+                Inline::Code("queue"),
+                Inline::Plain(" (local), used at "),
+                Inline::File(FileRef { path: "tests/queue_test.cpp".into(), line: 6, col: 0, last: None }),
+                Inline::Plain("."),
+            ]
+        );
+        assert_eq!(inlines("an `` a`b `` and `open"), [Inline::Plain("an "), Inline::Code("a`b"), Inline::Plain(" and `open")]);
+    }
+
+    #[test]
+    fn the_declaration_opens_at_the_name_where_it_is_used() {
+        let usage = usage(&hover_parts()).unwrap();
+        assert_eq!((usage.path.as_str(), usage.line, usage.col), ("tests/queue_test.cpp", 6, 19));
+        assert_eq!(declaration_scope("// In main\nrender::Queue queue"), (Some("main"), "render::Queue queue"));
+        assert_eq!(declaration_scope("// In namespace render\nclass Queue {}"), (Some("render"), "class Queue {}"));
+        assert_eq!(declaration_scope("class Queue {}"), (None, "class Queue {}"));
+    }
+
+    #[test]
+    fn long_blocks_show_twelve_lines_with_the_marked_one() {
+        assert_eq!(shown_rows(9, Some(4), false), 0..9);
+        assert_eq!(shown_rows(12, None, false), 0..12);
+        assert_eq!(shown_rows(30, None, false), 0..12);
+        assert_eq!(shown_rows(30, Some(11), false), 0..12);
+        assert_eq!(shown_rows(30, Some(20), false), 14..26);
+        assert_eq!(shown_rows(30, Some(29), false), 18..30);
+        assert_eq!(shown_rows(30, Some(20), true), 0..30);
+    }
+}

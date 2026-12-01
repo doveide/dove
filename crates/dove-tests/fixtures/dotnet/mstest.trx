@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="9d1e2f3a-4b5c-4d6e-8f70-81a2b3c4d5e6" name="me@HOST 2026-11-10 11:00:00" runUser="HOST\me" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-11-10T11:00:00.1000000+01:00" queuing="2026-11-10T11:00:00.1000000+01:00" start="2026-11-10T11:00:00.0500000+01:00" finish="2026-11-10T11:00:00.9000000+01:00" />
+  <Results>
+    <UnitTestResult executionId="aaaaaaaa-0000-0000-0000-000000000001" testId="bbbbbbbb-0000-0000-0000-000000000001" testName="AreaIsComputed" computerName="HOST" duration="00:00:00.0210000" startTime="2026-11-10T11:00:00.2000000+01:00" endTime="2026-11-10T11:00:00.2210000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="aaaaaaaa-0000-0000-0000-000000000001">
+      <Output>
+        <ErrorInfo>
+          <Message>Assert.AreEqual failed. Expected:&lt;10000&gt;. Actual:&lt;9976&gt;. </Message>
+          <StackTrace>   at Shapes.Tests.AreaTests.AreaIsComputed() in C:\src\shapes\Shapes.Tests\AreaTests.cs:line 18&#xD;
+</StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+    <UnitTestResult executionId="aaaaaaaa-0000-0000-0000-000000000002" testId="bbbbbbbb-0000-0000-0000-000000000002" testName="Scales" computerName="HOST" duration="00:00:00.0050000" startTime="2026-11-10T11:00:00.2300000+01:00" endTime="2026-11-10T11:00:00.2350000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="aaaaaaaa-0000-0000-0000-000000000002" resultType="DataDrivenTest">
+      <InnerResults>
+        <UnitTestResult executionId="aaaaaaaa-0000-0000-0000-000000000003" parentExecutionId="aaaaaaaa-0000-0000-0000-000000000002" testId="bbbbbbbb-0000-0000-0000-000000000002" testName="Scales (2,4)" computerName="HOST" duration="00:00:00.0020000" startTime="2026-11-10T11:00:00.2300000+01:00" endTime="2026-11-10T11:00:00.2320000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="aaaaaaaa-0000-0000-0000-000000000003" resultType="DataDrivenDataRow" />
+        <UnitTestResult executionId="aaaaaaaa-0000-0000-0000-000000000004" parentExecutionId="aaaaaaaa-0000-0000-0000-000000000002" testId="bbbbbbbb-0000-0000-0000-000000000002" testName="Scales (3,9)" computerName="HOST" duration="00:00:00.0030000" startTime="2026-11-10T11:00:00.2320000+01:00" endTime="2026-11-10T11:00:00.2350000+01:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="aaaaaaaa-0000-0000-0000-000000000004" resultType="DataDrivenDataRow">
+          <Output>
+            <StdOut>scaling 3</StdOut>
+          </Output>
+        </UnitTestResult>
+      </InnerResults>
+    </UnitTestResult>
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="AreaIsComputed" storage="c:\src\shapes\shapes.tests\bin\debug\net8.0\shapes.tests.dll" id="bbbbbbbb-0000-0000-0000-000000000001">
+      <Execution id="aaaaaaaa-0000-0000-0000-000000000001" />
+      <TestMethod codeBase="C:\src\shapes\Shapes.Tests\bin\Debug\net8.0\Shapes.Tests.dll" adapterTypeName="executor://mstestadapter/v2" className="Shapes.Tests.AreaTests" name="AreaIsComputed" />
+    </UnitTest>
+    <UnitTest name="Scales" storage="c:\src\shapes\shapes.tests\bin\debug\net8.0\shapes.tests.dll" id="bbbbbbbb-0000-0000-0000-000000000002">
+      <Execution id="aaaaaaaa-0000-0000-0000-000000000002" />
+      <TestMethod codeBase="C:\src\shapes\Shapes.Tests\bin\Debug\net8.0\Shapes.Tests.dll" adapterTypeName="executor://mstestadapter/v2" className="Shapes.Tests.AreaTests" name="Scales" />
+    </UnitTest>
+  </TestDefinitions>
+  <ResultSummary outcome="Failed">
+    <Counters total="3" executed="3" passed="2" failed="1" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+  </ResultSummary>
+</TestRun>

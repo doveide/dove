@@ -1,0 +1,21 @@
+{"Time":"2026-11-10T21:11:29.415791-05:00","Action":"start","Package":"example.com/shop"}
+{"Time":"2026-11-10T21:11:29.4163168-05:00","Action":"start","Package":"example.com/shop/empty"}
+{"Time":"2026-11-10T21:11:29.4163168-05:00","Action":"start","Package":"example.com/shop/orders"}
+{"Time":"2026-11-10T21:11:29.4163168-05:00","Action":"start","Package":"example.com/shop/util"}
+{"Time":"2026-11-10T21:11:29.4163168-05:00","Action":"output","Package":"example.com/shop/util","Output":"?   \texample.com/shop/util\t[no test files]\n"}
+{"Time":"2026-11-10T21:11:29.4163168-05:00","Action":"skip","Package":"example.com/shop/util","Elapsed":0}
+{"Time":"2026-11-10T21:11:30.4367131-05:00","Action":"output","Package":"example.com/shop/empty","Output":"ok  \texample.com/shop/empty\t1.020s\n"}
+{"Time":"2026-11-10T21:11:30.4367131-05:00","Action":"pass","Package":"example.com/shop/empty","Elapsed":1.02}
+{"Time":"2026-11-10T21:11:30.4595704-05:00","Action":"output","Package":"example.com/shop/orders","Output":"TestGetOrder\n"}
+{"Time":"2026-11-10T21:11:30.4600945-05:00","Action":"output","Package":"example.com/shop/orders","Output":"TestSlow\n"}
+{"Time":"2026-11-10T21:11:30.4600945-05:00","Action":"output","Package":"example.com/shop/orders","Output":"TestParallel\n"}
+{"Time":"2026-11-10T21:11:30.4600945-05:00","Action":"output","Package":"example.com/shop/orders","Output":"TestPanics\n"}
+{"Time":"2026-11-10T21:11:30.4617317-05:00","Action":"output","Package":"example.com/shop/orders","Output":"ok  \texample.com/shop/orders\t1.045s\n"}
+{"Time":"2026-11-10T21:11:30.4617317-05:00","Action":"pass","Package":"example.com/shop/orders","Elapsed":1.045}
+{"Time":"2026-11-10T21:11:30.7749731-05:00","Action":"output","Package":"example.com/shop","Output":"TestTotal\n"}
+{"Time":"2026-11-10T21:11:30.7754949-05:00","Action":"output","Package":"example.com/shop","Output":"TestSkipped\n"}
+{"Time":"2026-11-10T21:11:30.7754949-05:00","Action":"output","Package":"example.com/shop","Output":"BenchmarkTotal\n"}
+{"Time":"2026-11-10T21:11:30.7754949-05:00","Action":"output","Package":"example.com/shop","Output":"FuzzTotal\n"}
+{"Time":"2026-11-10T21:11:30.7754949-05:00","Action":"output","Package":"example.com/shop","Output":"ExampleTotal\n"}
+{"Time":"2026-11-10T21:11:30.7783002-05:00","Action":"output","Package":"example.com/shop","Output":"ok  \texample.com/shop\t1.362s\n"}
+{"Time":"2026-11-10T21:11:30.7783002-05:00","Action":"pass","Package":"example.com/shop","Elapsed":1.362}

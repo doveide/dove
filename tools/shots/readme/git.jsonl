@@ -1,0 +1,18 @@
+// The Git view (Ctrl+Alt+G): the lane graph of tally's branches and merges,
+// the working tree's changes with four lines selected to stage, and the
+// checked-out stack of two branches.
+{"setup": {}}
+{"key": "ctrl-alt-g"}
+{"until": "panes", "matches": "\"Stack\"", "timeout": 10000}
+{"sleep": 2000}
+// More room for the diff; the stack keeps its two branches and buttons.
+{"move": [1110, 517]}
+{"drag": [1110, 517], "to": [1110, 612], "steps": 12}
+{"sleep": 400}
+// Down to Report::share, its new lines picked in the number column.
+{"scroll": [1100, 350], "dy": 6}
+{"sleep": 600}
+{"move": [865, 466]}
+{"drag": [865, 466], "to": [865, 530], "steps": 8}
+{"sleep": 800}
+{"shot": "git"}

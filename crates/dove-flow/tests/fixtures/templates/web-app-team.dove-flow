@@ -1,0 +1,330 @@
+{
+  "format": "dove-flow",
+  "version": 1,
+  "id": "",
+  "name": "Web app team",
+  "summary": "Lead → server, web and tests agents → reviewer",
+  "rev": 0,
+  "limits": {
+    "budget": 10.0,
+    "maxAgents": 16,
+    "maxDepth": 2
+  },
+  "talk": "wired",
+  "graph": {
+    "nodes": [
+      {
+        "id": "n1",
+        "at": [
+          0.0,
+          240.0
+        ],
+        "kind": "onPrompt"
+      },
+      {
+        "id": "n2",
+        "at": [
+          216.0,
+          210.0
+        ],
+        "kind": "teamLead",
+        "role": "Lead",
+        "model": "@lead",
+        "effort": "high",
+        "purpose": "Plans the feature, splits it between the server, web and tests agents and checks their work.",
+        "instructions": "Agree the API first, then hand the server, web and tests parts out at once. Check the tests agent's browser report before you finish.",
+        "tools": {
+          "builtin": [
+            "terminal"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n3",
+        "at": [
+          496.0,
+          0.0
+        ],
+        "kind": "agent",
+        "role": "Server agent",
+        "model": "@worker",
+        "effort": null,
+        "purpose": "Builds the server side: API endpoints, data and their unit tests.",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 2,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n4",
+        "at": [
+          496.0,
+          210.0
+        ],
+        "kind": "agent",
+        "role": "Web agent",
+        "model": "@worker",
+        "effort": null,
+        "purpose": "Builds the web UI: pages, components and styles, against the server's API.",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles",
+            "browser"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 2,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n5",
+        "at": [
+          496.0,
+          420.0
+        ],
+        "kind": "agent",
+        "role": "Tests agent",
+        "model": "@worker",
+        "effort": null,
+        "purpose": "Writes end-to-end tests and checks the running app in a browser before review.",
+        "instructions": "Run the app, go through the feature in the browser like a user would, and report what breaks with screenshots.",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles",
+            "browser"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n6",
+        "at": [
+          776.0,
+          210.0
+        ],
+        "kind": "agent",
+        "role": "Reviewer",
+        "model": "@reviewer",
+        "effort": null,
+        "purpose": "Reviews the whole change and the browser checks before it reaches you.",
+        "instructions": "Read the diff and the browser checks. Approve, or list what must change with file and line.",
+        "tools": {
+          "builtin": [
+            "terminal"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": {
+          "properties": {
+            "summary": {
+              "type": "string"
+            },
+            "verdict": {
+              "enum": [
+                "approve",
+                "changes"
+              ]
+            }
+          }
+        },
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n7",
+        "at": [
+          1040.0,
+          230.0
+        ],
+        "kind": "reportToYou",
+        "chat": true,
+        "destinations": [],
+        "when": "always"
+      }
+    ],
+    "wires": [
+      {
+        "id": "w1",
+        "kind": "runsNext",
+        "from": {
+          "node": "n1",
+          "port": "then"
+        },
+        "to": {
+          "node": "n2",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w2",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n1",
+          "port": "task"
+        },
+        "to": {
+          "node": "n2",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w3",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n2",
+          "port": "hands"
+        },
+        "to": {
+          "node": "n3",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w4",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n2",
+          "port": "hands"
+        },
+        "to": {
+          "node": "n4",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w5",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n2",
+          "port": "hands"
+        },
+        "to": {
+          "node": "n5",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w6",
+        "kind": "canTalk",
+        "from": {
+          "node": "n3",
+          "port": "talk"
+        },
+        "to": {
+          "node": "n4",
+          "port": "talk"
+        }
+      },
+      {
+        "id": "w7",
+        "kind": "runsNext",
+        "from": {
+          "node": "n2",
+          "port": "then"
+        },
+        "to": {
+          "node": "n6",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w8",
+        "kind": "results",
+        "from": {
+          "node": "n2",
+          "port": "result"
+        },
+        "to": {
+          "node": "n6",
+          "port": "inputs"
+        }
+      },
+      {
+        "id": "w9",
+        "kind": "runsNext",
+        "from": {
+          "node": "n6",
+          "port": "then"
+        },
+        "to": {
+          "node": "n7",
+          "port": "report"
+        }
+      },
+      {
+        "id": "w10",
+        "kind": "results",
+        "from": {
+          "node": "n2",
+          "port": "result"
+        },
+        "to": {
+          "node": "n7",
+          "port": "results"
+        }
+      },
+      {
+        "id": "w11",
+        "kind": "results",
+        "from": {
+          "node": "n6",
+          "port": "result"
+        },
+        "to": {
+          "node": "n7",
+          "port": "results"
+        }
+      }
+    ]
+  },
+  "swarms": {},
+  "template": "web-app-team"
+}

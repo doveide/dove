@@ -1,0 +1,235 @@
+{
+  "format": "dove-flow",
+  "version": 1,
+  "id": "",
+  "name": "Solo + reviewer",
+  "summary": "One agent, a second model reviews every change",
+  "rev": 0,
+  "limits": {
+    "budget": 5.0,
+    "maxAgents": 2,
+    "maxDepth": 1
+  },
+  "talk": "wired",
+  "graph": {
+    "nodes": [
+      {
+        "id": "n1",
+        "at": [
+          0.0,
+          120.0
+        ],
+        "kind": "onPrompt"
+      },
+      {
+        "id": "n2",
+        "at": [
+          216.0,
+          90.0
+        ],
+        "kind": "agent",
+        "role": "Solo",
+        "model": "@lead",
+        "effort": null,
+        "purpose": "Does the whole task: reads, plans, edits, builds and tests.",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles",
+            "browser",
+            "computer",
+            "web"
+          ],
+          "mcp": "all"
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n3",
+        "at": [
+          496.0,
+          90.0
+        ],
+        "kind": "agent",
+        "role": "Reviewer",
+        "model": "@reviewer",
+        "effort": null,
+        "purpose": "Reviews every change Solo makes, on a second model.",
+        "instructions": "Review what Solo changed (git diff). Approve, or list what must change with file and line.",
+        "tools": {
+          "builtin": [
+            "terminal"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": {
+          "properties": {
+            "summary": {
+              "type": "string"
+            },
+            "verdict": {
+              "enum": [
+                "approve",
+                "changes"
+              ]
+            }
+          }
+        },
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n4",
+        "at": [
+          760.0,
+          110.0
+        ],
+        "kind": "branch",
+        "condition": {
+          "type": "field",
+          "path": "verdict",
+          "equals": "approve"
+        }
+      },
+      {
+        "id": "n5",
+        "at": [
+          992.0,
+          120.0
+        ],
+        "kind": "reportToYou",
+        "chat": true,
+        "destinations": [],
+        "when": "always"
+      }
+    ],
+    "wires": [
+      {
+        "id": "w1",
+        "kind": "runsNext",
+        "from": {
+          "node": "n1",
+          "port": "then"
+        },
+        "to": {
+          "node": "n2",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w2",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n1",
+          "port": "task"
+        },
+        "to": {
+          "node": "n2",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w3",
+        "kind": "runsNext",
+        "from": {
+          "node": "n2",
+          "port": "then"
+        },
+        "to": {
+          "node": "n3",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w4",
+        "kind": "results",
+        "from": {
+          "node": "n2",
+          "port": "result"
+        },
+        "to": {
+          "node": "n3",
+          "port": "inputs"
+        }
+      },
+      {
+        "id": "w5",
+        "kind": "runsNext",
+        "from": {
+          "node": "n3",
+          "port": "then"
+        },
+        "to": {
+          "node": "n4",
+          "port": "check"
+        }
+      },
+      {
+        "id": "w6",
+        "kind": "results",
+        "from": {
+          "node": "n3",
+          "port": "result"
+        },
+        "to": {
+          "node": "n4",
+          "port": "value"
+        }
+      },
+      {
+        "id": "w7",
+        "kind": "runsNext",
+        "from": {
+          "node": "n4",
+          "port": "yes"
+        },
+        "to": {
+          "node": "n5",
+          "port": "report"
+        }
+      },
+      {
+        "id": "w8",
+        "kind": "runsNext",
+        "from": {
+          "node": "n4",
+          "port": "no"
+        },
+        "to": {
+          "node": "n2",
+          "port": "start"
+        },
+        "retry": 2
+      },
+      {
+        "id": "w9",
+        "kind": "results",
+        "from": {
+          "node": "n3",
+          "port": "result"
+        },
+        "to": {
+          "node": "n5",
+          "port": "results"
+        }
+      }
+    ]
+  },
+  "swarms": {},
+  "template": "solo-reviewer"
+}

@@ -1,0 +1,447 @@
+//! `write`: create a file, or replace one whose current version the agent
+//! names; several in one call with `files`. An existing file keeps its BOM
+//! and line endings.
+
+use std::{path::Path, time::SystemTime};
+
+use dove_agent_model::Diff;
+use dove_llm::{Json, ToolSpec};
+use serde_json::json;
+
+use super::{
+    Concurrency, EditStore, Tier, Tool, ToolCx, ToolOutput, ToolTier,
+    edit::{
+        diagnostics_after_edit,
+        version::{file_version, parse_version},
+    },
+    numbered::{self, thousands},
+    util,
+};
+
+pub const NAME: &str = "write";
+
+const DESCRIPTION: &str = "\
+Create a file, or replace a whole file.
+
+- `path`: the file; missing folders are created. `$TMPDIR/…` is the session's temp folder, for scratch files.
+- `content`: the complete new text.
+- `files`: several files in one call instead, each with these fields. Send every file whose content you already know together.
+- An existing file you created (with this tool or a command of yours), read or edited in this session is replaced as is. One you haven't seen, or that someone else changed since you last did, needs `version` (its current one, `v3K7Q9A`) or `overwrite: true`.
+
+A replaced file keeps its BOM and line endings (CRLF stays CRLF). To change part of a file, use `edit`.
+
+Several new files (a module and its tests): one `write` with `files`, or one `write` call each, all in the same step.
+
+Example: {\"path\": \"src/config.rs\", \"content\": \"pub const PORT: u16 = 8080;\\n\"}";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WriteTool;
+
+impl Tool for WriteTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: NAME.into(),
+            description: DESCRIPTION.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The file to create or replace." },
+                    "content": { "type": "string", "description": "The whole new text." },
+                    "version": { "type": "string", "description": "The existing file's current version (replacing only)." },
+                    "overwrite": { "type": "boolean", "description": "Replace an existing file without naming its version." },
+                    "files": { "type": "array", "description": "Several files: objects with the fields above.", "items": { "type": "object" } }
+                }
+            }),
+            strict: false,
+        }
+    }
+
+    fn tier(&self, _args: &Json) -> ToolTier {
+        ToolTier { tier: Tier::Write, override_reason: None }
+    }
+
+    /// Writes to different files run at once; a call writing several files
+    /// waits for any write or edit touching one of them.
+    fn concurrency(&self, args: &Json) -> Concurrency {
+        Concurrency::files(paths(args).into_iter().map(str::trim).filter(|path| !path.is_empty()).map(str::to_owned).collect())
+    }
+
+    /// One file, or each of `files` in turn: every file is checked on its
+    /// own, and the result says per file what happened.
+    fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
+        if args.get("files").is_none() {
+            return Self::one(&args, cx);
+        }
+        if !args["files"].as_array().is_some_and(|files| !files.is_empty()) {
+            return util::err("`files` is a list of files, each {\"path\": …, \"content\": …}.");
+        }
+        let entries = entries(&args);
+        if let [entry] = entries.as_slice() {
+            return Self::one(entry, cx);
+        }
+        let mut lines = Vec::new();
+        let mut combined = util::ok(String::new());
+        let mut diffs = Vec::new();
+        let mut written = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            let output = Self::one(entry, cx);
+            let text = output.content.iter().filter_map(|block| match block {
+                dove_llm::Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            let text = text.collect::<Vec<_>>().join("\n");
+            if output.is_error {
+                let which = util::str_arg(entry, "path").map_or_else(|| format!("file {}", index + 1), str::to_owned);
+                lines.push(format!("Not written: {which}: {text}"));
+                combined.is_error = true;
+                combined.details.error_kind = combined.details.error_kind.or(output.details.error_kind);
+                continue;
+            }
+            written += 1;
+            lines.push(text);
+            diffs.extend(output.details.diff);
+            combined.details.locations.extend(output.details.locations);
+            if combined.details.card.is_none() {
+                combined.details.card = output.details.card;
+            }
+        }
+        if combined.is_error {
+            lines.push(format!("{written} of {} files written; the others are as they were.", entries.len()));
+        }
+        combined.content = vec![util::text(lines.join("\n"))];
+        let mut diffs = diffs.into_iter();
+        combined.details.diff = diffs.next();
+        combined.details.more_diffs = diffs.collect();
+        combined
+    }
+}
+
+impl WriteTool {
+    fn one(args: &Json, cx: &ToolCx) -> ToolOutput {
+        let Some(path) = util::str_arg(&args, "path").map(str::trim).filter(|path| !path.is_empty()) else {
+            return util::err("`path` is required: the file to create or replace.");
+        };
+        let Some(content) = util::str_arg(&args, "content") else {
+            return util::err("`content` is required: the whole text of the file (\"\" for an empty file).");
+        };
+        if numbered::looks_numbered(content) {
+            return util::err(numbered::numbered_refusal("content"));
+        }
+        let abs = cx.resolve(path);
+        let display = util::display_path(cx.cwd, &abs);
+        if abs.is_dir() {
+            return util::err(format!("{display} is a folder; `path` names a file."));
+        }
+        let key = util::canonical_key(&abs);
+        let existing = match util::read_bytes(&abs) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return util::err(util::io_message(&error, &display)),
+        };
+        let cited = match util::str_arg(&args, "version").map(str::trim).filter(|version| !version.is_empty()) {
+            Some(raw) => match parse_version(raw) {
+                Some(version) => Some(version),
+                None => return util::err(format!("`version` \"{raw}\" is not a version; versions look like v3K7Q9A (a read's last line shows it).")),
+            },
+            None => None,
+        };
+        let overwrite = util::bool_arg(&args, "overwrite").unwrap_or(false);
+        let lf_content = util::normalize_to_lf(content);
+
+        let (bytes, old_text) = match &existing {
+            None => (content.as_bytes().to_vec(), None),
+            Some(old) => {
+                let current = file_version(old);
+                let lines = std::str::from_utf8(old).map_or(0, |text| util::split_lines(&util::normalize_to_lf(text)).len());
+                // The version this session last made or was shown, or one
+                // its own commands made: its own file, replaced without
+                // ceremony.
+                let own = cx.snapshots.text_of(&key, &current).is_some() || changed_by_own_command(cx.snapshots, &abs, cx.snapshots.knows(&key));
+                match &cited {
+                    Some(version) if *version == current => {}
+                    _ if own || overwrite => {}
+                    Some(version) => {
+                        return refused(format!(
+                            "{display} changed since {version}: it is now {current} ({} lines). Read it to see what changed, or send version: \"{current}\" to replace it anyway.",
+                            thousands(lines)
+                        ));
+                    }
+                    None if cx.snapshots.knows(&key) => {
+                        return refused(format!(
+                            "{display} changed since you last saw it (a command, the user or another agent): it is now {current} ({} lines). Read it to keep what changed, or send version: \"{current}\" to replace it anyway.",
+                            thousands(lines)
+                        ));
+                    }
+                    None => {
+                        return refused(format!(
+                            "{display} already exists ({current}, {} lines) and you haven't read it. To replace all of it, send version: \"{current}\" (or overwrite: true); to change part of it, read it and use edit.",
+                            thousands(lines)
+                        ));
+                    }
+                }
+                match String::from_utf8(old.clone()) {
+                    Ok(raw) => {
+                        let file = util::TextFile::decode(raw);
+                        (file.persist(&lf_content).into_bytes(), Some(file.text))
+                    }
+                    // Not text dove can keep conventions of: the new text as sent.
+                    Err(_) => (content.as_bytes().to_vec(), None),
+                }
+            }
+        };
+        let version = file_version(&bytes);
+        if existing.as_deref() == Some(bytes.as_slice()) {
+            cx.snapshots.remember(&key, &version, &lf_content);
+            return util::ok(format!("{display} already holds this text; nothing written · {version}"));
+        }
+        if let Err(error) = util::replace_file(&abs, &bytes) {
+            return util::err(format!("Writing {display} failed: {}", util::io_message(&error, &display)));
+        }
+        cx.snapshots.remember(&key, &version, &lf_content);
+        let count = util::split_lines(&lf_content).len();
+        let mut text = match (&existing, &old_text) {
+            (None, _) => format!("Created {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" }),
+            (Some(_), Some(old)) => format!(
+                "Replaced {display}: {} {} (was {}) · {version}",
+                thousands(count),
+                if count == 1 { "line" } else { "lines" },
+                thousands(util::split_lines(old).len())
+            ),
+            (Some(_), None) => format!("Replaced {display}: {} {} · {version}", thousands(count), if count == 1 { "line" } else { "lines" }),
+        };
+        let changed = super::edit::changed_lines(old_text.as_deref().unwrap_or(""), &lf_content);
+        let mut output = util::ok(String::new());
+        if let Some((note, card)) = diagnostics_after_edit(cx, &abs, old_text.as_deref(), &lf_content, &changed) {
+            text.push_str("\n\n");
+            text.push_str(&note);
+            output.details.card = Some(card);
+        }
+        output.content = vec![util::text(text)];
+        output.details.diff = Some(Diff { path: abs.clone(), old_text, new_text: lf_content.into_owned() });
+        output.details.locations = vec![abs];
+        output
+    }
+}
+
+fn refused(message: String) -> ToolOutput {
+    let mut output = util::err(message);
+    output.details.error_kind = Some("version");
+    output
+}
+
+/// The file last changed while one of the session's commands ran, and it
+/// is the session's: one it has seen, or one such a command created. A
+/// file that was there before the session and that it never saw is not.
+fn changed_by_own_command(store: &EditStore, abs: &Path, known: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(abs) else { return false };
+    let during = |time: std::io::Result<SystemTime>| time.is_ok_and(|time| store.during_command(time));
+    during(meta.modified()) && (known || during(meta.created()))
+}
+
+/// The files a call writes, as sent: the call itself when it names a
+/// `path` or `content` (or names no `files`), then each of `files`.
+pub fn entries(args: &Json) -> Vec<&Json> {
+    let files = args.get("files").and_then(Json::as_array);
+    let own = files.is_none() || args.get("path").is_some() || args.get("content").is_some();
+    own.then_some(args).into_iter().chain(files.into_iter().flatten()).collect()
+}
+
+/// The paths a call writes, as sent.
+pub fn paths(args: &Json) -> Vec<&str> {
+    entries(args).into_iter().filter_map(|entry| util::str_arg(entry, "path")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::tools::testing::Harness;
+
+    fn version_in(text: &str) -> String {
+        text.rsplit(" · ").next().unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn creating_is_free_and_says_the_version() {
+        let h = Harness::new();
+        let out = h.run(&WriteTool, json!({ "path": "a/b/new.txt", "content": "one\ntwo\n" }));
+        assert!(!out.is_error);
+        let text = h.text(&out);
+        assert_eq!(text, format!("Created a/b/new.txt: 2 lines · {}", file_version(b"one\ntwo\n")));
+        assert_eq!(h.read_file("a/b/new.txt"), "one\ntwo\n");
+    }
+
+    #[test]
+    fn an_unseen_file_needs_the_current_version_or_overwrite_and_the_refusal_says_it() {
+        let h = Harness::new();
+        h.write_file("f.txt", "theirs\n");
+        let current = file_version(b"theirs\n");
+        let out = h.run(&WriteTool, json!({ "path": "f.txt", "content": "mine\n" }));
+        assert!(out.is_error);
+        let message = h.text(&out);
+        assert!(message.contains("you haven't read it"), "{message}");
+        assert!(message.contains(&format!("version: \"{current}\"")) && message.contains("overwrite: true"), "{message}");
+        assert_eq!(h.read_file("f.txt"), "theirs\n");
+
+        // The retry the refusal asks for works.
+        let out = h.run(&WriteTool, json!({ "path": "f.txt", "content": "mine\n", "version": current }));
+        assert!(!out.is_error, "{}", h.text(&out));
+        assert_eq!(h.read_file("f.txt"), "mine\n");
+
+        // Someone else changes it: a stale version, or none, is refused with the new one.
+        h.write_file("f.txt", "changed\n");
+        let out = h.run(&WriteTool, json!({ "path": "f.txt", "content": "again\n", "version": current }));
+        assert!(out.is_error);
+        assert!(h.text(&out).contains(&file_version(b"changed\n")));
+        let out = h.run(&WriteTool, json!({ "path": "f.txt", "content": "again\n" }));
+        let message = h.text(&out);
+        assert!(out.is_error && message.contains("changed since you last saw it"), "{message}");
+        assert_eq!(h.read_file("f.txt"), "changed\n");
+
+        let out = h.run(&WriteTool, json!({ "path": "f.txt", "content": "forced\n", "overwrite": true }));
+        assert!(!out.is_error);
+        assert_eq!(h.read_file("f.txt"), "forced\n");
+    }
+
+    #[test]
+    fn a_file_the_session_created_or_read_is_replaced_without_ceremony() {
+        let h = Harness::new();
+        let out = h.run(&WriteTool, json!({ "path": "made.txt", "content": "one\n" }));
+        assert!(!out.is_error);
+        let out = h.run(&WriteTool, json!({ "path": "made.txt", "content": "two\n" }));
+        assert!(!out.is_error, "{}", h.text(&out));
+        assert_eq!(h.read_file("made.txt"), "two\n");
+
+        // Read (shown to the session), then written whole.
+        h.write_file("seen.txt", "old\n");
+        let read = h.run(&crate::tools::read::ReadTool, json!({ "path": "seen.txt" }));
+        assert!(!read.is_error);
+        let out = h.run(&WriteTool, json!({ "path": "seen.txt", "content": "new\n" }));
+        assert!(!out.is_error, "{}", h.text(&out));
+        assert_eq!(h.read_file("seen.txt"), "new\n");
+    }
+
+    #[test]
+    fn a_file_a_command_of_the_session_made_or_changed_is_its_own() {
+        let h = Harness::new();
+        h.write_file("before.toml", "theirs\n");
+        // Past the slack around a command's run, so `before.toml` predates it.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+
+        // `cargo init`, then `write Cargo.toml`.
+        let ran = h.run(&crate::tools::bash::BashTool, json!({ "command": "echo made > made.toml; echo more >> before.toml" }));
+        assert!(!ran.is_error, "{}", h.text(&ran));
+        let out = h.run(&WriteTool, json!({ "path": "made.toml", "content": "[package]\n" }));
+        assert!(!out.is_error, "{}", h.text(&out));
+        assert_eq!(h.read_file("made.toml"), "[package]\n");
+
+        // Changed by a command after the session wrote it: still its own.
+        let ran = h.run(&crate::tools::bash::BashTool, json!({ "command": "echo again >> made.toml" }));
+        assert!(!ran.is_error, "{}", h.text(&ran));
+        let out = h.run(&WriteTool, json!({ "path": "made.toml", "content": "[workspace]\n" }));
+        assert!(!out.is_error, "{}", h.text(&out));
+
+        // There before the session and never seen: a command changing it
+        // doesn't make it the session's.
+        let out = h.run(&WriteTool, json!({ "path": "before.toml", "content": "mine\n" }));
+        assert!(out.is_error && h.text(&out).contains("you haven't read it"), "{}", h.text(&out));
+
+        // Someone else changing it after the command: not the session's change.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        h.write_file("made.toml", "user\n");
+        let out = h.run(&WriteTool, json!({ "path": "made.toml", "content": "mine\n" }));
+        assert!(out.is_error && h.text(&out).contains("changed since you last saw it"), "{}", h.text(&out));
+        assert_eq!(h.read_file("made.toml"), "user\n");
+    }
+
+    #[test]
+    fn versions_are_read_loosely() {
+        let h = Harness::new();
+        h.write_file("f.txt", "x\n");
+        let current = file_version(b"x\n");
+        let lower = current.trim_start_matches('v').to_lowercase();
+        let out = h.run(&WriteTool, json!({ "path": "f.txt", "content": "y\n", "version": lower }));
+        assert!(!out.is_error, "{}", h.text(&out));
+    }
+
+    #[test]
+    fn bom_and_crlf_are_kept() {
+        let h = Harness::new();
+        h.write_bytes("w.txt", b"\xEF\xBB\xBFa\r\nb\r\n");
+        let current = file_version(b"\xEF\xBB\xBFa\r\nb\r\n");
+        let out = h.run(&WriteTool, json!({ "path": "w.txt", "content": "x\ny\nz\n", "version": current }));
+        assert!(!out.is_error, "{}", h.text(&out));
+        assert_eq!(std::fs::read(h.path("w.txt")).unwrap(), b"\xEF\xBB\xBFx\r\ny\r\nz\r\n");
+        let version = version_in(&h.text(&out));
+        assert_eq!(version, file_version(b"\xEF\xBB\xBFx\r\ny\r\nz\r\n"));
+    }
+
+    #[test]
+    fn pasted_numbered_rows_are_refused() {
+        let h = Harness::new();
+        let out = h.run(&WriteTool, json!({ "path": "n.rs", "content": "   1 | fn a() {}\n   2 | fn b() {}\n" }));
+        assert!(out.is_error);
+        assert!(h.text(&out).contains("numbered rows"));
+        assert!(!h.exists("n.rs"));
+    }
+
+    #[test]
+    fn several_files_go_in_one_call_each_reported() {
+        let h = Harness::new();
+        let args = json!({ "files": [
+            { "path": "src/a.rs", "content": "fn a() {}\n" },
+            { "path": "tests/b.rs", "content": "fn b() {}\nfn c() {}\n" },
+        ] });
+        assert_eq!(paths(&args), ["src/a.rs", "tests/b.rs"]);
+        let out = h.run(&WriteTool, args);
+        assert!(!out.is_error, "{}", h.text(&out));
+        assert_eq!(
+            h.text(&out),
+            format!(
+                "Created src/a.rs: 1 line · {}\nCreated tests/b.rs: 2 lines · {}",
+                file_version(b"fn a() {}\n"),
+                file_version(b"fn b() {}\nfn c() {}\n")
+            )
+        );
+        assert_eq!(h.read_file("src/a.rs"), "fn a() {}\n");
+        assert_eq!(h.read_file("tests/b.rs"), "fn b() {}\nfn c() {}\n");
+        // Each file is a diff of its own, as an edit of several files is.
+        assert_eq!(out.details.diff.as_ref().map(|diff| diff.new_text.as_str()), Some("fn a() {}\n"));
+        assert_eq!(out.details.more_diffs.len(), 1);
+        assert_eq!(out.details.locations.len(), 2);
+    }
+
+    #[test]
+    fn each_file_of_a_call_is_checked_on_its_own() {
+        let h = Harness::new();
+        h.write_file("theirs.txt", "theirs\n");
+        let out = h.run(
+            &WriteTool,
+            json!({ "path": "mine.txt", "content": "mine\n", "files": [
+                { "path": "theirs.txt", "content": "over\n" },
+                { "content": "no path\n" },
+                { "path": "new.txt", "content": "new\n" },
+            ] }),
+        );
+        assert!(out.is_error);
+        assert_eq!(out.details.error_kind, Some("version"));
+        let text = h.text(&out);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("Created mine.txt: 1 line"), "{text}");
+        assert!(lines[1].starts_with("Not written: theirs.txt: theirs.txt already exists"), "{text}");
+        assert!(lines[2].starts_with("Not written: file 3: `path` is required"), "{text}");
+        assert!(lines[3].starts_with("Created new.txt: 1 line"), "{text}");
+        assert_eq!(lines[4], "2 of 4 files written; the others are as they were.");
+        assert_eq!(h.read_file("theirs.txt"), "theirs\n");
+        assert_eq!(h.read_file("new.txt"), "new\n");
+
+        // A lone item is a plain write; an empty list says what it wants.
+        let out = h.run(&WriteTool, json!({ "files": [{ "path": "one.txt", "content": "1\n" }] }));
+        assert!(h.text(&out).starts_with("Created one.txt: 1 line"), "{}", h.text(&out));
+        let out = h.run(&WriteTool, json!({ "files": [] }));
+        assert!(out.is_error && h.text(&out).contains("`files` is a list"));
+    }
+}

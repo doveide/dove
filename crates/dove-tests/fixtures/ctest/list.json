@@ -1,0 +1,295 @@
+{
+  "backtraceGraph" : 
+  {
+    "commands" : 
+    [
+      "add_test",
+      "include"
+    ],
+    "files" : 
+    [
+      "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/CMakeLists.txt",
+      "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/tests/more.cmake"
+    ],
+    "nodes" : 
+    [
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 5,
+        "parent" : 0
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 6,
+        "parent" : 2
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 8,
+        "parent" : 4
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 9,
+        "parent" : 6
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 11,
+        "parent" : 8
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 0,
+        "file" : 0,
+        "line" : 13,
+        "parent" : 10
+      },
+      {
+        "file" : 0
+      },
+      {
+        "command" : 1,
+        "file" : 0,
+        "line" : 15,
+        "parent" : 12
+      },
+      {
+        "file" : 1,
+        "parent" : 13
+      },
+      {
+        "command" : 0,
+        "file" : 1,
+        "line" : 1,
+        "parent" : 14
+      }
+    ]
+  },
+  "kind" : "ctestInfo",
+  "tests" : 
+  [
+    {
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_gtest.exe",
+        "--gtest_filter=Calc.Adds",
+        "--gtest_also_run_disabled_tests"
+      ],
+      "name" : "Calc.Adds",
+      "properties" : 
+      [
+        {
+          "name" : "SKIP_REGULAR_EXPRESSION",
+          "value" : 
+          [
+            "\\[  SKIPPED \\]"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_gtest.exe",
+        "--gtest_filter=Calc.Divides",
+        "--gtest_also_run_disabled_tests"
+      ],
+      "name" : "Calc.Divides",
+      "properties" : 
+      [
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_gtest.exe",
+        "--gtest_filter=Calc.Rounds",
+        "--gtest_also_run_disabled_tests"
+      ],
+      "name" : "Calc.Rounds",
+      "properties" : 
+      [
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 1,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "adds"
+      ],
+      "name" : "adds",
+      "properties" : 
+      [
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 3,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "divides"
+      ],
+      "name" : "divides",
+      "properties" : 
+      [
+        {
+          "name" : "ENVIRONMENT",
+          "value" : 
+          [
+            "CALC_MODE=fast",
+            "CALC_SEED=7"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 5,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "crashes"
+      ],
+      "name" : "crashes",
+      "properties" : 
+      [
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 7,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "skips"
+      ],
+      "name" : "skips",
+      "properties" : 
+      [
+        {
+          "name" : "SKIP_RETURN_CODE",
+          "value" : 77
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 9,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "sleeps"
+      ],
+      "name" : "sleeps",
+      "properties" : 
+      [
+        {
+          "name" : "TIMEOUT",
+          "value" : 1.0
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 11,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "adds"
+      ],
+      "name" : "disabled_one",
+      "properties" : 
+      [
+        {
+          "name" : "DISABLED",
+          "value" : true
+        },
+        {
+          "name" : "LABELS",
+          "value" : 
+          [
+            "io",
+            "slow"
+          ]
+        },
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build"
+        }
+      ]
+    },
+    {
+      "backtrace" : 15,
+      "command" : 
+      [
+        "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build/calc_tests.exe",
+        "adds"
+      ],
+      "name" : "math.pow works",
+      "properties" : 
+      [
+        {
+          "name" : "WORKING_DIRECTORY",
+          "value" : "C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/tests"
+        }
+      ]
+    }
+  ],
+  "version" : 
+  {
+    "major" : 1,
+    "minor" : 0
+  }
+}

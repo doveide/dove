@@ -1,0 +1,217 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/dove-logo-cream.png">
+    <img src="assets/brand/dove-logo-ink.png" alt="dove" width="150">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>The code editor with an agent team built in.</strong>
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-58A6FF?style=flat&colorA=222222" alt="License: Apache-2.0"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust"></a>
+  <a href="https://www.gpui.rs"><img src="https://img.shields.io/badge/UI-GPUI-D97757?style=flat&colorA=222222" alt="GPUI"></a>
+  <img src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat&colorA=222222" alt="Platform: Windows">
+</p>
+
+<p align="center">
+  <img src="assets/readme/flow.webp" alt="A Flock run in dove: the lead hands a feature to three agents, they write the server, the page and the tests, check it in a real browser, the change is reviewed in Changes and committed.">
+</p>
+
+dove is a native desktop IDE written in Rust and drawn on the GPU. Its agent, **Flock**, takes a
+task, splits it across a team when that helps, writes the code, runs your builds, tests and
+browser, and hands you a change to review like a pull request. You watch every step and can step
+in at any of them.
+
+It uses the AI you already pay for. Sign in with Claude, ChatGPT, GitHub Copilot, Gemini or any of
+90+ providers, or bring an API key or a local model. No dove account, nothing between you and your
+provider. Free and open source.
+
+**90+** providers · **15+** languages with language servers · **8** test runners · **6** debug adapters · **0** accounts
+
+> [!NOTE]
+> dove runs on Windows 10 and 11. **dove v2**, a rebuild on our own GPU renderer with a new design,
+> is in the works and will land in this repository when it's ready.
+
+## Build and run
+
+You need Rust 1.85 or newer with the MSVC toolchain, and the Windows SDK (for `fxc.exe` and
+`rc.exe`; it comes with Visual Studio's C++ workload).
+
+```sh
+git clone https://github.com/doveide/dove
+cd dove
+cargo build --release
+target/release/dove.exe C:/path/to/project
+```
+
+`dove.exe` has no installer and needs no runtime: copy it (and `dove.pdb`, for readable crash
+reports) anywhere. On first launch dove shows what it found on your machine; pick a provider under
+**Settings › Providers** (Ctrl+,) to give Flock a model. Environment variables such as
+`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
+
+## What it does
+
+### 01 · A team, not a chat box
+
+Ask for a feature and the lead agent plans it. When parts can run in parallel it hands them to
+workers, each with a role and its own model, and shows the team live: who's reading, editing,
+messaging whom. A reviewer joins when the change is large or risky, or when you ask for one. Design
+your own team as a node graph with **Flock flows**, and let **guards** step in while it runs: the
+same failing command again and again, edits going back and forth, tests quietly weakened.
+
+<p align="center"><img src="assets/readme/flock.webp" alt="The Flock card: two workers on a task, a message passing between them, the change landing."></p>
+
+### 02 · Watch any agent work
+
+Double-click an agent to watch it: its assignment, every file it changed as a live diff, its
+transcript and its messages. Follow it as it moves, or steer it with a message of your own.
+
+<p align="center"><img src="assets/readme/watch.webp" alt="The watch view: an agent's diffs appearing as it writes them, beside its transcript."></p>
+
+### 03 · It checks its work in a real browser
+
+Agents drive a real Chromium: they load your page, type, click and read it back. A live view floats
+over your panes with the element each step acts on outlined, the pointer and every click, the
+console and network. Pause it, take it over, hand it back.
+
+<p align="center"><img src="assets/readme/browser.webp" alt="Flock's live browser view: typing a discount code into a checkout page, clicking Apply, the new total."></p>
+
+### 04 · Review it like a pull request
+
+Every change lands in **Changes**, the whole diff with word-level highlights. Keep or undo it by the
+file, the hunk or the line, and leave a comment on any line: the agent that wrote it answers with a
+fix. When it's right, commit it from the Git block or open a pull request.
+
+<p align="center"><img src="assets/readme/review.webp" alt="Changes: the team's diff, a hunk kept, a review comment and the agent's fix."></p>
+
+### 05 · It drives a real debugger
+
+A program crashes: Flock starts it under the debugger, stops where it fails and reads the frame
+and its variables, then tells you why. It's the Debug panel's own session, so you see its
+breakpoints, stack and console, and can take over. lldb, CodeLLDB, Delve, debugpy, js-debug and
+netcoredbg.
+
+<p align="center"><img src="assets/readme/debugger.webp" alt="Flock runs a crashing C++ program under the debugger and explains the null pointer."></p>
+
+### 06 · It can use your computer, in plain sight
+
+For apps with no API, agents can drive a window. First they ask, with a countdown and the steps
+they plan. Then the window is outlined in clay with Flock's cursor in it, a bar says what's being
+driven, and Esc anywhere stops it. They act on that window only, and never take the focus.
+
+<p align="center"><img src="assets/readme/computer.webp" alt="Flock asks to use a till app, then ticks two settings and saves, with its cursor, outline and step list on screen."></p>
+
+### 07 · An editor first
+
+Tree-sitter highlighting, language servers for Rust, C and C++, Go, TypeScript, Python and more
+(missing ones install in a click), completion, hover, go to definition, quick fixes. Every tool is a block you
+dock, tab, split and resize; each folder keeps its layout. Build, run and test with one key.
+
+<p align="center"><img src="assets/readme/hero.webp" alt="The code view: files, a Rust file with a language-server hover, the Git block, a terminal with a report and the flight bar."></p>
+
+### 08 · Git, all of it
+
+Gutter marks, staging down to single lines, a commit graph across every branch, stacked branches
+with restack and submit, pull requests and their review threads through `gh`.
+
+<p align="center"><img src="assets/readme/git.webp" alt="The Git view: the commit graph with four lanes and merges, a diff with four lines selected to stage, and a stack of two branches."></p>
+
+### 09 · Every test, one explorer
+
+cargo, go, pytest, jest, vitest, node, CTest and dotnet in one tree. A failure shows expected and
+actual, where it panicked and where the test is, with **Fix with agent** one click away.
+
+<p align="center"><img src="assets/readme/tests.webp" alt="The test explorer after a run: 17 passed, one failed, with expected and actual values."></p>
+
+### 10 · The models you already pay for
+
+Sign in with a subscription or add a key: Claude, ChatGPT, GitHub Copilot, Gemini, Cursor,
+OpenRouter, xAI, Bedrock, Vertex, LM Studio, Ollama and 80 more. Pick a model per role, see what
+each one cost this week. Logins are encrypted on your machine.
+
+<p align="center"><img src="assets/readme/providers.webp" alt="Settings, Providers: a searchable roster of 95 providers, three signed in."></p>
+
+### 11 · Every project, live
+
+Keep several projects open in one window. Each keeps its layout, terminals, builds and agents
+running while you look at another, and its pill in the top strip lights up when an agent needs you.
+Projects can live on this PC, an SSH host or WSL.
+
+<p align="center"><img src="assets/readme/projects.webp" alt="The Projects sheet: five open projects with their branches and changes."></p>
+
+### 12 · Everything at Ctrl+K
+
+Commands, files and blocks in one fuzzy list. Type a question instead and it goes to Flock.
+
+<p align="center"><img src="assets/readme/palette.webp" alt="The flight sheet with the query test: test commands, test files and blocks."></p>
+
+### Dusk and Ivory
+
+Two themes, glass window materials, and motion at the pace you pick.
+
+<p align="center"><img src="assets/readme/ivory.webp" alt="The code view in the light Ivory theme."></p>
+
+## Also in the box
+
+- **Terminals** on ConPTY, with persistent sessions on SSH hosts and WSL.
+- **Profiler**: samply, pprof, py-spy and dotnet-trace into one call tree and flame graph.
+- **Disassembly** with source lines, loops, `llvm-mca` and the compiler's optimisation remarks.
+- **MCP**: local and remote servers, OAuth sign-in, and the servers your other tools already have.
+- **Voice**: dictate to Flock; speech-to-text runs locally with whisper.cpp.
+- **`flock`**, the same agent from a terminal:
+  `cargo run -p dove-agents --bin flock -- "add a --verbose flag" --cwd path/to/project`
+
+The full tour is in [docs/features.md](docs/features.md), the shortcuts in
+[docs/features.md#keybindings](docs/features.md#keybindings).
+
+## Repository
+
+```
+crates/
+  dove/              the app
+  dove-agent/        Flock's runtime: turn loop, tools, sessions, subagents, MCP client
+  dove-agents/       Flock as the app runs it, and the `flock` CLI
+  dove-agent-model/  Flock's session model
+  dove-llm/          model providers, the model catalog, sign-ins
+  dove-flow/         Flock flows: the node graph and its format
+  dove-terminal/     the terminal (alacritty_terminal on ConPTY)
+  dove-git/          git: status, staging, graph, stacks
+  dove-lsp/          language-server client
+  dove-dap/          debug-adapter client
+  dove-build/        build-system detection and diagnostics
+  dove-tests/        test runners and their output parsers
+  dove-disasm/       disassembly, debug info, loop analysis
+  dove-profile/      profiles: recording, call trees, flame graphs
+  dove-remote/       SSH and WSL hosts, SFTP, the session daemon
+  dove-diff/         complete diffs with word-level changes
+  dove-review/       inline review threads
+  dove-voice/        voice input: microphone and local speech-to-text
+  dove-home/         where dove keeps its data
+  dove-ctl/          drives a running dove for scripted tests
+vendor/              GPUI and gpui-component, patched for dove
+tools/               the README's clips and stills, recorded from the real app
+```
+
+More in [docs/architecture.md](docs/architecture.md); scripted UI sessions in
+[docs/automation.md](docs/automation.md).
+
+## Contributing
+
+Issues and pull requests are welcome. Before sending a change, run:
+
+```sh
+cargo clippy --workspace --all-targets
+cargo test --workspace
+```
+
+## License
+
+dove is licensed under the [Apache License 2.0](LICENSE).
+
+It includes third-party work under its own licenses: Inter and JetBrains Mono (SIL OFL 1.1, in
+`assets/fonts`), Simple Icons (CC0), Lucide (ISC), GPUI and gpui-component (Apache-2.0, in
+`vendor/`), and provider integrations adapted from MIT-licensed code (notice in
+[crates/dove-llm/THIRD_PARTY.md](crates/dove-llm/THIRD_PARTY.md)).

@@ -1,0 +1,274 @@
+//! Crash logs. dove is a GUI program with no console, so a panic's message
+//! would go nowhere; and a panic in a GPUI task on the main thread unwinds
+//! into the window procedure, which cannot unwind, so the process aborts.
+//! The panic hook ([`install`]) first writes what happened to
+//! `<config dir>/crashes/<time>.txt`: message, location, thread, backtrace
+//! (symbolized from `dove.pdb` beside the exe), dove's version and commit.
+//! Every later panic of the same process goes into the same file (the abort
+//! above panics a second time, "panic in a function that cannot unwind").
+//!
+//! A panic on the main thread ends dove, so it also leaves a marker that the
+//! next start takes ([`take_last`]) to say "dove closed unexpectedly last
+//! time" ([`notice`]). Panics on other threads are logged without one: dove
+//! kept running.
+
+use std::{
+    backtrace::Backtrace,
+    fs::{self, OpenOptions},
+    io::{self, Write as _},
+    panic::{Location, PanicHookInfo},
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    notification::{Notification, NotificationType},
+};
+use gpui_kit::*;
+
+/// The marker a fatal panic leaves for the next start: the log's path.
+const LAST: &str = "last-crash";
+/// Logs kept; older ones go when dove starts.
+const KEEP: usize = 50;
+
+/// dove's version and the commit it was built from.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("DOVE_COMMIT"), ")");
+
+/// Where crash logs go: `crashes` in dove's config folder (`%APPDATA%\dove`).
+pub fn dir() -> PathBuf {
+    crate::settings::config_dir().join("crashes")
+}
+
+/// Log every panic, then hand it to the previous hook. `marks_crash`: a
+/// main-thread panic of this process means dove closed (the GUI, not the
+/// terminal daemon).
+pub fn install(marks_crash: bool) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log_panic(info, marks_crash);
+        previous(info);
+    }));
+}
+
+fn log_panic(info: &PanicHookInfo<'_>, marks_crash: bool) {
+    // This process's log: named after its first panic.
+    static FILE: LazyLock<String> =
+        LazyLock::new(|| format!("{}.txt", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S%.3f")));
+    let file = &*FILE;
+    let now = chrono::Local::now();
+    let thread = std::thread::current();
+    let thread = thread.name().unwrap_or("<unnamed>");
+    let fatal = marks_crash && thread == "main";
+    let message = info.payload_as_str().unwrap_or("<a panic payload that is not a string>");
+    let text = report(
+        &now.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string(),
+        message,
+        info.location(),
+        thread,
+        fatal,
+        &Backtrace::force_capture(),
+    );
+    // Nothing to do when the log can't be written: the previous hook still runs.
+    let _ = append(&dir(), file, &text, fatal);
+}
+
+/// One panic's entry in the log.
+fn report(
+    time: &str,
+    message: &str,
+    location: Option<&Location<'_>>,
+    thread: &str,
+    fatal: bool,
+    backtrace: &Backtrace,
+) -> String {
+    let location = location.map_or_else(|| "unknown".to_string(), |at| format!("{}:{}:{}", at.file(), at.line(), at.column()));
+    let outcome = if fatal { "dove closes" } else { "dove keeps running" };
+    format!(
+        "dove {VERSION} panicked at {time} ({outcome})\n\
+         thread: {thread}\n\
+         message: {message}\n\
+         location: {location}\n\
+         backtrace:\n{backtrace}\n\n"
+    )
+}
+
+/// Add `text` to `file` in `dir`; a fatal panic marks the log for the next start.
+fn append(dir: &Path, file: &str, text: &str, fatal: bool) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(file);
+    OpenOptions::new().create(true).append(true).open(&path)?.write_all(text.as_bytes())?;
+    if fatal {
+        fs::write(dir.join(LAST), path.to_string_lossy().as_bytes())?;
+    }
+    Ok(path)
+}
+
+/// The log of the crash that ended dove last time, once: the marker goes.
+/// Old logs go too, but the newest [`KEEP`].
+pub fn take_last() -> Option<PathBuf> {
+    take_last_in(&dir())
+}
+
+fn take_last_in(dir: &Path) -> Option<PathBuf> {
+    prune(dir, KEEP);
+    let marker = dir.join(LAST);
+    let path = fs::read_to_string(&marker).ok()?;
+    let _ = fs::remove_file(&marker);
+    let path = PathBuf::from(path.trim());
+    path.is_file().then_some(path)
+}
+
+/// Keep the newest `keep` logs (their names sort by time).
+fn prune(dir: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+        .collect();
+    if logs.len() <= keep {
+        return;
+    }
+    logs.sort();
+    for old in &logs[..logs.len() - keep] {
+        let _ = fs::remove_file(old);
+    }
+}
+
+/// "dove closed unexpectedly last time", with Open crash log and Dismiss.
+pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
+    let shown: SharedString = log.display().to_string().into();
+    let notification = Notification::new()
+        .with_type(NotificationType::Error)
+        .title("dove closed unexpectedly last time")
+        .message(shown)
+        .autohide(false)
+        .content(move |_, _, cx| {
+            let log = log.clone();
+            h_flex()
+                .mt(px(8.))
+                .gap(px(8.))
+                .child(
+                    Button::new("crash-open-log")
+                        .primary()
+                        .small()
+                        .label("Open crash log")
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            cx.open_with_system(&log);
+                            this.dismiss(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("crash-dismiss")
+                        .ghost()
+                        .small()
+                        .label("Dismiss")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.dismiss(window, cx))),
+                )
+                .into_any_element()
+        });
+    window.push_notification(notification, cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dove-crash-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_report_has_the_message_location_thread_version_and_backtrace() {
+        let location = Location::caller();
+        let text = report(
+            "2026-11-12 12:24:03.000 -05:00",
+            "cannot read dove::driving::DrivingIndicator while it is already being updated",
+            Some(location),
+            "main",
+            true,
+            &Backtrace::force_capture(),
+        );
+        assert!(text.starts_with(&format!("dove {VERSION} panicked at 2026-11-12 12:24:03.000 -05:00 (dove closes)\n")));
+        assert!(text.contains("\nthread: main\n"));
+        assert!(text.contains("\nmessage: cannot read dove::driving::DrivingIndicator while it is already being updated\n"));
+        assert!(text.contains(&format!("\nlocation: {}:{}:", location.file(), location.line())));
+        assert!(text.contains("\nbacktrace:\n"));
+        // Symbolized: this test's own frame is named.
+        assert!(text.contains("a_report_has_the_message_location_thread_version_and_backtrace"), "{text}");
+        assert!(!VERSION.contains("()"), "the commit is known: {VERSION}");
+    }
+
+    #[test]
+    fn panics_append_to_one_log_and_a_fatal_one_is_taken_once_at_the_next_start() {
+        let dir = temp_dir("append");
+        let first = append(&dir, "2026-11-12_12-24-03.000.txt", "first\n", false).unwrap();
+        assert_eq!(take_last_in(&dir), None, "a panic dove survived leaves no notice");
+        let second = append(&dir, "2026-11-12_12-24-03.000.txt", "second\n", true).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "first\nsecond\n");
+        assert_eq!(take_last_in(&dir), Some(first));
+        assert_eq!(take_last_in(&dir), None, "shown once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_logs_go() {
+        let dir = temp_dir("prune");
+        for n in 0..5 {
+            append(&dir, &format!("2026-11-1{n}_00-00-00.000.txt"), "x", false).unwrap();
+        }
+        prune(&dir, 2);
+        let mut left: Vec<String> =
+            fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["2026-11-13_00-00-00.000.txt", "2026-11-14_00-00-00.000.txt"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The hook itself, in a child process with a home of its own: the
+    /// panic is logged under its config folder and marked for the next start.
+    #[test]
+    fn the_hook_logs_a_panic() {
+        if let Some(root) = std::env::var_os("DOVE_CRASH_TEST_CHILD") {
+            // Never the user's own crash folder.
+            assert!(dir().starts_with(&root), "{} is not under {}", dir().display(), root.to_string_lossy());
+            install(true);
+            // The test harness names its threads after the test; act as the main thread.
+            std::thread::Builder::new()
+                .name("main".into())
+                .spawn(|| panic!("a forced test panic"))
+                .unwrap()
+                .join()
+                .unwrap_err();
+            return;
+        }
+        let root = temp_dir("hook");
+        let appdata = root.join("AppData").join("Roaming");
+        // Windows answers the config folder only when it exists.
+        fs::create_dir_all(&appdata).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::tests::the_hook_logs_a_panic", "--nocapture"])
+            .env("DOVE_CRASH_TEST_CHILD", &root)
+            .env("USERPROFILE", &root)
+            .env("APPDATA", &appdata)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dir = appdata.join("dove").join("crashes");
+        let log = take_last_in(&dir).expect("the panic is marked for the next start");
+        let text = fs::read_to_string(&log).unwrap();
+        assert!(text.contains("\nthread: main\n"), "{text}");
+        assert!(text.contains("\nmessage: a forced test panic\n"), "{text}");
+        assert!(text.contains("crash.rs:"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -1,0 +1,15 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Calc -> C:\src\calc\Calc\bin\Debug\net8.0\Calc.dll
+  Calc.Tests -> C:\src\calc\Calc.Tests\bin\Debug\net8.0\Calc.Tests.dll
+Test run for C:\src\calc\Calc.Tests\bin\Debug\net8.0\Calc.Tests.dll (.NETCoreApp,Version=v8.0)
+VSTest version 17.11.1 (x64)
+
+The following Tests are available:
+    Calc.Tests.CalculatorTests.Add_ReturnsSum
+    Calc.Tests.CalculatorTests.Multiply_Large
+    Calc.Tests.CalculatorTests.Divide(a: 10, b: 2, expected: 5)
+    Calc.Tests.CalculatorTests.Divide(a: 9, b: 3, expected: 3)
+    Calc.Tests.CalculatorTests.Subtract_Negative
+    Calc.Tests.CalculatorTests.Slow
+    Calc.Tests.Parsing.TokenizerTests+Numbers.ReadsDecimals

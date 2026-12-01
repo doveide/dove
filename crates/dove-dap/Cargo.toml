@@ -1,0 +1,27 @@
+[package]
+name = "dove-dap"
+description = "Debug Adapter Protocol client for dove: framing, sessions, the adapter registry (lldb-dap, CodeLLDB, Delve, debugpy, js-debug, netcoredbg), on-demand installs and launch configurations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-build.workspace = true
+anyhow.workspace = true
+dove-home.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+# Adapter downloads (js-debug, CodeLLDB, netcoredbg) and their archives.
+ureq.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+# The attach picker's process list.
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+tempfile = "3"
+dirs.workspace = true

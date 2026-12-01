@@ -1,0 +1,1013 @@
+# Features
+
+A reference of what dove does, block by block. The [README](../README.md) has the overview.
+
+- **Guards** — rules that step in while agents work: pattern guards (regex or ast-grep over
+  what the agent writes, streamed), behaviour guards (the same call bringing the same result
+  back, the same failure with nothing changed between, edits going back and forth, no
+  progress, spend spikes, weakened tests, edits out of scope; DeepSeek's pack adds a nudge, at
+  most every 30 steps, when the work left a plan item still `doing`) and judge guards (a light
+  model checks a candidate call). Each climbs a ladder for the same thing seen again: nudge,
+  rewind before the call runs, pause and ask. Sources: built-in packs, `.dove/guards/*.md` and your
+  personal folder; a guard saved meanwhile applies from the next
+  prompt. Chips in the chat, Settings › Guards (packs, files, editor with live test, stats,
+  latest firings with "This was wrong"), flow-node Guards sections. **Backtest**: the guard
+  editor's "Backtest on my chats" (and `flock guards backtest GUARD [--sessions N] [--days N]
+  [--project] [--json]`) replays a guard over your saved chats and their Flock workers without
+  calling a model: where it would have fired, what it would have done ("would have fired 7×
+  in 30 chats · ~$4 saved": a pause saves the rest of the loop it stops, a nudge the retries
+  that repeated the failure, a rewind the call and its undoing), each hit open to its context
+  and markable helpful / false alarm (counted in the guard's stats). **Learned guards**: when
+  you deny a call and say why (type while it waits), throw an agent's edit away (Changes ›
+  Discard, `git restore`) before your next message, write "don't / stop / never / instead of"
+  about something it did, or say the same thing twice, `@smol` (`guards.learnModel`) drafts
+  a guard; it must parse, fire on the step you corrected and not fire across your recent
+  chats before a "Make this a guard?" card offers Save to project / Save personal / Edit /
+  Dismiss (also under Settings › Guards › Suggested). Its cost counts in the chat's spend;
+  nothing is saved without your click; a dismissed suggestion never comes back for the same
+  correction. Off: Settings › Guards › Learn from my corrections (`guards.learn: false`).
+- **Docking shell** — gpui-component `DockArea` drawn as rounded islands with a gap between
+  them: centre tabs plus left/right/bottom docks, drag tabs to split or re-tab, resize,
+  maximize a pane (Shift+Esc), per-folder layout persistence. Pane headers show the pane's
+  details: cursor position, diff count, terminal size, branch and change count. **Every pane
+  closes**, however alone (a dock's last pane, the centre's last): the tab's ✕, the header's
+  ✕ and ⋯ Close, the bottom bar's block menu, Ctrl+W (files) and the palette's Close file /
+  Close pane all close through one path, after the pane's own question (unsaved changes, a
+  working agent). A dock left without panes goes; with nothing left the window is empty (one
+  muted line: "Empty. Add a block from the dock or Ctrl+K."), nothing is put back, and an
+  empty layout is restored empty. A block opened or a tab dropped there takes the centre.
+- **Views** — each project has a code view (the layout above, saved per folder) and
+  full-window views for the big tools: **Git** (History, Changes and Stack), **Flow** (the
+  board and its card pane), **Profiler** (Profile, Top functions and Source) and
+  **Orchestration** (the latest run's lead, Workers and Needs you). Each view keeps its own
+  live dock, so switching never reloads a pane, and the switch cross-fades at the Pace
+  setting. A tool view opens in its frame's arrangement with no side docks; the top strip
+  reads "kestrel › Git", and the project crumb, Esc (in a pane with no use for it), the
+  view's shortcut again (Ctrl+Alt+G) or the palette's "Show code view" go back to Code.
+  Opening a file, a terminal, an agent or a watch view from a tool view does it in the code
+  view; closing a view's last pane closes the view. Tool views aren't saved: they are built
+  again the next time they open.
+- **Top strip** — the dove mark, the breadcrumb path of the focused file, split buttons, the
+  notification bell and the Windows caption buttons. Clicking a folder in the path opens a
+  **path popover** to browse, filter and open files in place (Ctrl+Enter opens in a split,
+  Ctrl+B pins the folder as the files block).
+- **Projects** — several projects open in one window, each a live workspace of its own: its
+  dock layout, terminals, builds and agent blocks keep running while another project is shown,
+  and switching is instant. The top strip starts with a **pill per open project** (its agents'
+  progress ring, amber while one needs you; a badge for what needs you or finished in the
+  background; hover to peek at its branch, agents and the question waiting on you, with Deny /
+  Allow once; click to switch, Ctrl+click for a window of its own, middle-click to close; `+` opens
+  the sheet). A toast with Switch says when an agent in another project finishes or needs you.
+  The **Projects sheet** (Ctrl+Shift+Space) lists open and recent projects as Needs you / Active
+  / Idle with their live status (what the agents do, branch and changes, build and tests), fuzzy
+  search, Enter to switch, Ctrl+Enter for a new window, Alt+1…9 for the Nth open project, ×
+  to close one or forget a recent one, Open folder, and **clone from a git URL** typed into the
+  input (`git clone` with its progress, then opened). **All projects** (from the sheet or the
+  palette) shows every project live: approvals, agents' rings and progress, a finished agent's
+  changes to review, recent agent activity, builds, tests and spend, as Live / Grid / List. The
+  open projects and the shown one are restored on launch (settings from before projects open
+  their last folder); each keeps its own layout file. Ctrl+O opens a folder as a new project.
+- **Flight bar** — a floating glass bar at the bottom with one chip per block (Alt+1…9 jump to
+  them; the git chip shows the change count) and the input of the **flight sheet** (Ctrl+K):
+  fuzzy (nucleo) commands and files in All / Files / Commands tabs, with key chips. Clicking
+  the focused block's chip (or right-clicking any chip) opens its **dock menu**: the block's
+  tabs, recent files, Split, Focus and Close. With a query, the sheet's first row asks Flock
+  (`Ask Flock: …`), starting a session with the query as its first prompt.
+- **Agents** (`crates/dove-agents`) — dove runs one agent, **Flock**, its own. Each session is
+  an agent block (transcript, tool cards with the first rows of each edit's change and Show
+  full, plan, inline approvals, a composer to prompt, steer or stop). The flight bar's **agent
+  stack** shows the running agents (needs-you first); clicking it opens the **agents
+  popover**, and the **agents manager** shows every session as a tree with its workers, the
+  selected agent's task, model, usage and lineage.
+- **Flock** (`crates/dove-agent`, `crates/dove-llm`) — the lead agent works alone by default and
+  starts agents with `task` only for independent parts worth running in parallel or a broad
+  search: `worker` (implements, with the core tools: read, edit, shell, build, web; its listed
+  `task` is refused when called), `runner`
+  (read-only lookups) and `reviewer` (judges a change), plus your own definitions in
+  `.flock/agents/*.md` or `%APPDATA%\dove\agent\agents`. In the built-in flow `task` declines a
+  review agent (a `reviewer`, or one named to review, probe or audit) unless the user asked for a
+  review or the change is large or risky (8+ changed existing files, 400+ changed lines, or a
+  security-sensitive path); the lead checks its own work instead. Every agent's request starts
+  with the lead's static and project prompt blocks, byte for byte, so a new agent's first
+  request reads the lead's prompt cache. Settings live in
+  `%APPDATA%\dove\agent\config.json`: `roles` (`lead`/`worker`/`runner`/`reviewer` → a model
+  such as `anthropic/claude-haiku-5-5`), `routing` (`inherit`, the default: every agent runs on
+  its parent's model unless its role is assigned; `mixed`: unassigned roles take the newest
+  strong/mid/light model of the family you're signed in to, e.g. Opus/Sonnet/Haiku, and the lead
+  picks roles by difficulty), `thinking`, `approvals` (`mode`: `yolo`/`write`/`ask`, `tools`),
+  `compaction` and `tools.editMode` (`anchored`, the default: the `edit` tool leads with
+  line-numbered patches; `replace`: it leads with exact-text replacement, which smaller models
+  handle better; both are accepted either way; it applies to agents started afterwards). Running agents
+  pick changes up on their next turn (approvals from the next
+  tool call, thinking from the next request unless the session set its own, roles and routing for
+  agents spawned afterwards); the prompt prefix never changes. Without a model choice the lead runs on the newest Opus (or the strongest
+  model of your provider).
+  Remote MCP servers that need OAuth (they answer 401) show "needs sign-in"; signing in runs the
+  MCP authorization flow (protected-resource and server metadata discovery, a server without
+  S256 PKCE is refused, dynamic client registration, PKCE in the browser), stores the login
+  encrypted in `auth.db` and refreshes it. Servers are read from `mcp.json` (dove's agent dir,
+  then the project's `mcp.json`/`.mcp.json`; the first definition of a name wins). dove's files
+  take `${VAR}` / `${VAR:-default}` placeholders. `"type": "sse"` (or a URL that refuses streamable HTTP)
+  uses the older HTTP+SSE transport. A local (stdio) server defined by a project file runs only
+  after you allow its command line for that project in Settings › MCP (remembered in
+  `mcp-trust.json` in dove's agent dir). Local servers run in a Job Object on Windows (their own
+  process group elsewhere), so their child processes end with them. A server that drops is
+  reconnected when a call needs it or Settings › MCP opens (no background timer; a random wait of
+  up to 250 ms doubling to 30 s between failed attempts). A local server that exits within 3 s of
+  starting three times in a row is shown as failing, with its last error line, until you press
+  Retry or change its config.
+  MCP tools are frozen when a session's first request is built (servers get up to 3 s), so the
+  prompt prefix stays cacheable. When their schemas exceed 3 % of the model's context window
+  (estimated in tokens; at least 2k, at most 15k, 6k when the window is unknown) they are
+  *deferred*: the prompt carries a compact routing table and agents use `mcp_search`,
+  `mcp_describe` and `mcp_call`. A server that connects later is announced in the conversation.
+  Agent definitions can opt out with `mcp: false` (the bundled `runner` and `reviewer` do).
+  Tool names are `mcp__<server>_<tool>`; a name over 64 characters keeps its first 55 and ends in
+  `_` plus 8 base-36 digits of the full name's XXH64 (this suffix changed in this release:
+  approval rules naming such a long tool must be saved again).
+  - **Core and on-demand tools** — every request lists an agent's core tools only: `read`,
+    `edit`, `write`, `search`, `files`, `bash`, `plan`, `task` (`ask` for the lead, `yield` for
+    subagents), plus `tools` (lists the others with their purpose, finds them by `query`, shows
+    their parameters by `names`) and `tool` (runs one: `{"name": "browser", "args": {…}}`). The
+    system prompt names each on-demand tool in one line. The split is made when an agent's tools
+    are built, from its flow and role only, so its list never changes during a session; Flock's
+    coordination tools are listed when a user's flow wires agents together, on demand otherwise.
+    A `tool` call is approved, guarded, scheduled and shown as the tool it runs; calling an
+    on-demand tool by its own name works too, and a call that misses a required argument gets
+    that tool's parameters back. The first time an agent runs an on-demand tool through `tool`
+    without having read it with `tools`, the result brings the tool's description and argument
+    names along, once (`browser`'s `steps`, say). `tool` runs any tool the agent has: a listed one (`read`),
+    `tools` itself (`{"name": "tools", "args": {"names": [...]}}`), and a `tool` call wrapped in
+    another, so a call by the wrong route does what it asks instead of failing in a loop.
+  - **Tool friction** — `write` replaces a file the session created (itself or with one of its
+    commands), read or edited without a `version` (one never seen, or changed by someone else
+    since, still needs it, and the refusal says which);
+    an `edit` whose `old` equals `new` changes nothing and says so instead of failing; `service`
+    infers its `op` from its fields and names a started service after its program when `name` is
+    left out; `bash` with a `cwd` that doesn't exist names the nearest folder that does; `plan`
+    takes common status words (`in_progress`, `pending`, `completed`, `cancelled`, …); `read`
+    of an `artifact://` id copied with a trailing `;`, `.log` or `:10-20` still reads it. Each
+    session has its own temp folder (`TMPDIR`, `TMP`, `TEMP`, and `/tmp` in Git Bash and in tool
+    paths, where `$TMPDIR/…` works too), deleted when it ends; the prompt sends scratch scripts and
+    test data there, and writing in it is never out of scope nor asks for approval. On Windows a
+    command that started 200 processes or more, using 50 ms of CPU or less each (a shell loop
+    starting `date` per item), gets a note, on a timeout too, to do per-item work inside one
+    program. A test or
+    build command (`cargo test`, `pytest`, `npm test`, `go test`, `ctest`, …) that is the whole
+    command line and passes with 25 lines or more comes back as its summary lines (counts,
+    timing) with the full log saved; a failing one is shown as before. One inside a longer line
+    (a pipe, `&&`, `;`) gets a `[check: …]` line with its own exit status, and a check run again
+    on files unchanged since its last run says so. Writes and edits of different files in one
+    step run at once. A failed command that printed `No module named <x>` while it ran outside
+    the project (another folder, or a `cd` in the line), where `<x>` is the project's package
+    (`<x>/` or `src/<x>/`), says to run it from the project or install it (`pip install -e .`).
+    Tool-call arguments that aren't valid JSON are repaired before anything runs when a
+    conservative fix makes them parse and fit the tool's schema (a `"` left unescaped inside a
+    string, a raw line break or tab in one, a trailing comma, a last string or brackets left open,
+    arguments sent as a JSON string); the call is kept repaired and the session records a
+    `dove_args_repaired` entry with what was fixed. Otherwise a multi-file `write` writes every
+    entry that parsed (each broken one repaired on its own if it can be) and says which broke and
+    where; any other call's error gives the character where the JSON breaks and the text around it.
+  - **Fewer steps** — `write` takes several files in one call (`files: [{path, content}, …]`):
+    each is checked as a single write is, one approval covers the call, and the result says per
+    file what was written or why not. A session's first message opens with a digest of the
+    project as it was then (git branch, manifests with their names, scripts and test commands,
+    the toolchains they need found on `PATH` or not, files two levels down without hidden, ignored,
+    build and dependency folders), kept under 1.5k tokens by taking the most telling items
+    first; an empty folder is one line (and its toolchains, below). It is in the message, not the system prompt, so the
+    cached system block stays the same for every project; agents handed an assignment don't
+    get one. On OpenAI-style chat providers the project's and the agent's own system blocks
+    lead that first message too (then the digest, then the user's text), so the system message
+    and the tools after it are the same bytes for every project; Anthropic caches the shared
+    system block on its own. When a step that writes one file follows a step that only wrote others, its result
+    notes once a turn that independent files can go in one step. An empty folder's digest also
+    lists the toolchains installed for the common stacks with their versions (cargo, Python with
+    or without pytest, node, npm, cmake, ninja, g++, clang++, the Visual Studio with C++ that cmake
+    picks, go, dotnet, java) and the ones not found: looked up side by side once per process (3 s
+    a program at most), started when a new session opens in an empty folder.
+  - **Attachments and images** — a message can carry files: images go to the model as image
+    blocks (Anthropic, OpenAI Responses and Chat, Gemini; a text-only model gets a placeholder),
+    other files as a path mention it can `read`. `read` of a PNG, JPEG, GIF
+    or WebP returns the image to the model; `show_image(path, caption?)` shows an image file in
+    the chat (an image card) without sending it to the model. The IDE gives the lead a
+    `screenshot` tool (`target`: `window`, `pane:<title>` or `region`) that captures dove's own
+    window to `%APPDATA%\dove\agent\screenshots\<target>-<HHMMSS>.png`, shows it in the chat and lets the
+    model see it. Shown images and attachments come back when a session is resumed.
+  - **Code you send** — hover › Ask Flock, a problem's Explain and Ask about the selection
+    send the question with its code (the language server's declaration, the lines around
+    it) as markdown fences, unchanged for the model; the prompt card shows the question with
+    inline code as mono chips and `path:line` as file chips that open there, and the code
+    folded into chips under it. A click unfolds one in place: a code block with Open (the
+    lines at the line asked about; a declaration from where the symbol is used, through go to
+    definition) and Copy, the editor's syntax colours, the file's line numbers, the line
+    asked about marked, and long ranges cut at 12 lines with Show all. The chips come from
+    the message's text, so a resumed or restored chat shows them too; other fenced blocks in
+    a message draw as code blocks.
+  - **A real browser** — `browser` drives Chrome or Edge (else `DOVE_BROWSER`) over the DevTools
+    protocol with a throwaway profile in the temp folder (never the user's; removed when the
+    browser quits, or by the next start after dove exited without closing it; the browser's
+    processes die with dove's), headless unless `open` asks for `headed`. One tool with an `op`: `open`
+    (a URL or a local file), `navigate`, `back`, `reload`, `snapshot` (the accessibility tree with
+    `[ref=eN]` refs that stay valid while the document lives), `screenshot` (viewport, full page
+    or one element, shown in the chat and seen by the model), `click`/`type`/`press`/`select`
+    (real mouse, key and text input) and `scroll` by ref, CSS selector or role+name, `wait` (a
+    visible selector, text, or network idle), `eval`, `text` (the page's visible text, or an
+    element's), `console` and `network` (messages, page errors, failed and slow requests since the
+    last look), `tabs` and `close`. `steps` runs several ops in one call, in order, and returns one
+    result (each step's output under its number, screenshots as they came); it stops at the first
+    failure and adds the page as it was then, so a UI check (open, wait, click, read) is one model
+    step. `click`, `type`, `press` and `select` end with what they changed on the page once the
+    requests they started settle (1.5 s at most): the snapshot lines that appeared, with their refs,
+    and went (a list drawn again under new refs counts as unchanged; 30 lines at most), the address
+    it had before when it changed, and the console errors it logged, or that nothing changed; so a
+    `snapshot` after each action isn't needed. Each agent has its own browser, kept across turns until its last tab closes or the
+    agent ends; dialogs are accepted and logged, pages a tab opens become tabs. Clicking,
+    typing, keys, `select` and `eval` are `exec` (they ask under `approvals.mode: write`; `steps`
+    asks when any of its ops would); loading and reading are `read`.
+    In the IDE a running browser session shows in a floating live view over the panes (one per
+    session, stacked; `Flock’s browser`, or a worker's as `Scout’s browser`): the page as the
+    browser's screencast (redrawn only when the page changes), the element each op acts on
+    outlined in clay with its ref (`e5 · button “Bump”`, above or below the outline, where it
+    covers less of the page), the pointer and a ripple where it clicks (held 600 ms after the
+    op), and a caption of what it does, `step n of m` for calls the model made together, the last
+    value `eval` read, progress dots and the session's console errors and requests (all, and
+    failed). Pause holds the agent's next browser op; Take over relaunches the browser headed on
+    the same profile and pages for the user to drive while the agent's next op waits, until Hand
+    back (headless again); Stop fails the op in flight and closes the browser; ⟳ reloads the
+    page. The view drags by its header, resizes from its corner (remembered in `browser_view`),
+    maximizes over the panes, collapses to a chip (its LIVE pill), hides with × (the browser
+    keeps running; Show browser on the chat's browser rows brings it back) and closes with the
+    session. A test instance (`DOVE_AUTOMATION=1`) opens a taken-over window at
+    `DOVE_BROWSER_WINDOW_POSITION` (`x,y`).
+  - **Web** — every agent has `web`. `fetch` GETs an http(s) URL (redirects followed, 30 s, 5 MB)
+    and returns HTML as compact Markdown (the main content with headings, links, lists, tables and
+    code blocks; scripts, navigation and chrome dropped), JSON pretty-printed, text as is and
+    images as images; past 24k characters the page is cut and saved whole as `artifact://web-…`.
+    Every hop is checked: localhost, private, link-local and other local-network addresses are
+    refused unless the call says `local: true`, which always asks the user. `search` uses a
+    search API when a key for one is stored in Settings › Providers or set in its environment
+    variable: Parallel (`PARALLEL_API_KEY`), else Exa (`EXA_API_KEY`), Kagi (`KAGI_API_KEY`),
+    Tavily (`TAVILY_API_KEY`), in that order; it returns the API's answer, where it writes one,
+    and the ranked results with their excerpts. Without such a key `search` exists when
+    the provider searches on its own servers: Anthropic's `web_search` tool, OpenAI's and
+    Codex's `web_search`, Gemini's Google Search grounding (free-tier keys included). It runs one
+    request on the session's light model of the same provider (`@runner`, else the agent's own
+    model) and returns the cited answer with numbered sources and the passages they back; its
+    cost (tokens and the provider's per-search fee) is in the session's total. Chat Completions
+    providers have no such search, and `web` there only fetches.
+  - **Services and builds** — `service` runs a long-lived command (dev server, the app, a
+    watcher) as a named service in the bash tool's shell: `start` waits until `ready_port`
+    answers on localhost or a line matches `ready_log` (timeout, default 60 s), `logs` reads
+    the tail, what came `since_last` read, or the lines matching `grep`, `send` writes a line to
+    its stdin, plus `restart`, `stop` and `list`; its whole output goes to a log under the
+    session's artifacts, and the session's services (shared by its agents) stop when it ends,
+    or when dove or `flock` exits (also a headless `flock` run whose turn was stopped).
+    In the IDE each service opens a terminal tab showing its output (a line typed there goes
+    to its stdin; closing the tab leaves it running). `build` runs the project's build, check
+    or test (Cargo, CMake, ninja, make, go, package.json scripts; tests through the test
+    explorer's runners: libtest, CTest, vitest, jest, `node --test`, pytest, go test, dotnet)
+    and returns errors and warnings as `file:line:col` (deduplicated, capped), failing tests
+    with their assertion messages and locations, or the output's tail when nothing parsed;
+    `filter` runs matching tests only and `command` runs a command of the model's. In the IDE
+    it builds the configuration selected in the run configuration menu and shows the run in
+    the Build pane and its diagnostics in Problems (Stop stops the agent's run).
+  - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
+    `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
+    `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the
+    scale reported), `tree` reads a window's UI Automation elements (role, name, value, bounds in
+    the screenshot's pixels, ids like `e12`), and `focus`, `click`, `move`, `drag`, `scroll`,
+    `type`, `key` (`ctrl+s`, `alt+f enter`, `tab*3`) act on one named window, on an element
+    (invoked, toggled or selected through its pattern where it has one) or a point of the
+    screenshot; `clipboard_get`/`clipboard_set` only by op. Every op that acts is `exec` (asks
+    under `approvals.mode: write`) and fails rather than touch another window: a point must land
+    on that window or its popup, keys go only while it has the focus, element ids are checked
+    against it. dove's own windows are reachable only by id, password fields never, the Windows
+    key not at all. Acting ops take an optional `plan` (the next steps in a few words each).
+    Before an agent first acts on a window, and again when it moves to another one, dove shows a
+    heads-up in the bottom-right corner of the primary screen: who wants the computer and for
+    what, the window (its icon, title and exe; Show flashes its dashed outline), what it will do
+    (the plan, else the op), and a 3-second countdown with Start now (or Enter while dove's window
+    has the focus) and Not now (the op fails and the agent is told). It shows under every
+    approvals mode, on top of an approval; Settings ›
+    Models › "Heads-up before using your computer" (`computer.headsUp` in `config.json`) turns it
+    off. While an agent drives input, the driven window has a glowing clay outline that follows
+    it, labelled with what the agent does ("Flock is typing · Worker"), and Flock's cursor with
+    its name glides to each point it acts on and ripples on a click; a bar at the top of the
+    primary screen says what it drives in which window, with Stop, and Esc pressed anywhere stops
+    it too (a global hotkey held only while the bar shows; the agent's own Esc still reaches its
+    window); a step list in the corner shows the steps done, now and next, with Open in chat.
+    These windows never take the focus (the outline takes no input at all), stay a few seconds
+    after the last op and close. Stop and Esc fail the op and stop the turn of the agent that
+    drove: the lead's, or a worker's alone, whose result then tells its lead that the user stopped
+    it (not to restart that computer work unless asked; it can be resumed later).
+  - **Debugger** — the lead's `debug` tool drives a real debugger (any adapter dove-dap runs:
+    lldb-dap, CodeLLDB, Delve, debugpy, js-debug, netcoredbg) with one `op`: `start` (a
+    `program` with `args`, a launch.json `config`, an attach to a `pid`, or in dove what Run runs),
+    `break`/`clear`/`breakpoints` (conditions, hit counts, logpoints), `exceptions`,
+    `continue`/`pause`/`step_over`/`step_in`/`step_out` (an instruction in disassembly) and `wait`,
+    which return at the next stop with why (the breakpoint, the exception and its message), the top
+    frames, the source around the line, the frame's locals and new program output (or say what the
+    program is doing at `timeout`), then `threads`, `stack`, `vars` (`ref` expands a value, `depth`
+    levels) and `eval`, `output` and `stop`. In dove it is the Debug panel's own debugger: the user
+    sees the agent's breakpoints, execution line, stack, variables and console, and can take over;
+    `flock` runs a session of its own. Inspecting is a read, breakpoints a write, running and
+    evaluating an exec for approvals.
+  - **Tool cards** — `debug`, `service`, `build`, `lsp` (rename, references, diagnostics) and
+    `web` calls show in the chat as cards (`design/agent-tools/tool-cards.png`): a header with
+    the call's state, what it found (a stop's reason, source line, stack and locals; a service's
+    last log lines; failing tests with expected and actual values, and diagnostics; a rename's
+    files; references with their line, a click opens it; a search's answer and sources; a fetched
+    page's opening), and a footer one click from where it lives: Open in Debug panel; Open (its
+    port in the browser), Logs (its terminal tab) and Stop; Rerun failed (the test explorer) and
+    Problems; Review changes (the Changes view); the sources in the browser. A card updates in
+    place while its call runs (a service starting, tests running); an older one (a later card of
+    the same tool or service, or an earlier turn) folds to its header and opens on a click. The
+    model reads the tool's text, never the card; cards are saved with the chat, so a reopened
+    chat shows them.
+  - **Queue and steer** — a prompt sent while a turn runs never interrupts it: it waits and
+    runs as a turn of its own once the turn ends (after a stop or a failure it stays in the
+    conversation without running). *Send now* steers instead: the message is delivered at the
+    next step boundary, calls of the current batch that haven't started are skipped, and a
+    pending approval is declined.
+  - **One composer** — everywhere you write to an agent is the chat's composer: the watch
+    view's lead, the orchestration view's steer input (`@worker` offered as you type) and its
+    answers to a worker's question, the desktop dock's "Steer …" field and the field under a
+    review thread. Each takes files by the paperclip, a drop or a paste, pasted images (as
+    thumbnails), and dictation (the mic, or Ctrl+Space held), with the chat's keys; the
+    approval mode, model pill, queue and Stop stay in the chat. There a send goes at once (a
+    steer while the agent works, Enter or Ctrl+Enter) and carries its attachments as a prompt
+    does: the lead takes them with the steer, and a
+    Flock worker reached over the bus gets them as path mentions it `read`s (the bus carries
+    text). In the dock attachments show as chips over the field, which grows to three lines.
+    Enter sends the whole text, wherever the caret is; Shift+Enter breaks the line at the
+    caret; Enter does nothing in an empty box or while an IME is composing.
+  - **Effort per agent** — each `task` item can set `effort` (`low` … `max`): how hard that
+    agent thinks. Thinking is most of what an agent costs and most of the time it takes, and the
+    lead is told to choose it per task instead of handing its own level down (an item without
+    one uses its definition's level, else the effort the lead handed the work out with). The
+    lead is also told to hand out the problem rather than a solution it worked out first, and to
+    use the task board only for work that isn't handed out one-to-one.
+  - **Leading a flock with less thought** — once work is handed out, the agents do the thinking
+    and the lead coordinates and checks. At a high effort it does that slowly: on three small
+    fixes a lead at `max` took 32 to 52 minutes ($15 to $22) and one at `medium` 8 minutes
+    ($4.57), with the same tests passing. So a lead whose session thinks harder than
+    `flockThinking` (`medium` unless `config.json` says otherwise; `"off"`, or
+    `flock --flock-thinking off`, keeps the session's effort) works like this:
+    - It takes its first steps at a new job at that effort: it looks around (reads, searches,
+      runs commands), and if the work splits it hands it out. The look is not shown while it
+      runs; what stands of it appears in the transcript like any other step.
+    - Anything else the look would do (an answer, a change to a file, any other tool) is
+      dropped unseen and decided again at the session's effort. What the lead does alone is
+      always at the session's effort.
+    - After a hand-out it stays at that effort for the job: the waiting, the agents' questions,
+      the review and the report.
+    - A request at another effort makes the provider write the conversation into its cache
+      again, so the look is only taken while the conversation is short (about 20k tokens) or
+      when the lead last led a flock, and a lead that hands work out at its session's effort
+      changes over only in a conversation under about 120k tokens.
+  - **Auto effort** — `"thinking": "auto"` in `config.json` (Settings › Models › Thinking ›
+    Auto, or `flock --effort auto`; a model selector's `:effort` suffix wins) starts the
+    session at its model's lowest useful effort (`low`, else the nearest level up) and moves it
+    to `high` once, for good, when the task proves hard: the same check fails again after two
+    edits meant to fix it, a loop guard (same call, same failure, no progress) fires again on a
+    later step after its nudge (one repeat the model gets past, such as a mistyped tool name
+    tried twice, doesn't count), the plan reaches 8 items, a reply or a helper's result says
+    it is stuck, or the user asks for deep thinking or says the task is hard. The switch
+    happens at a step boundary, so the next request goes at `high`. Helpers start at the
+    lead's level when they start and run their own Auto (their own one switch, on the same
+    signals; the lead's assignment text doesn't count as the user asking). An `effort` the
+    lead puts on a `task` item (or a suffix on a model it picks) can lower a helper's level
+    but not raise it above the lead's; an effort the user pinned (a configured role's
+    `:effort`, an agent definition's or flow node's `thinking`) holds, without Auto. A request
+    at another effort makes the provider write the conversation into its cache again (DeepSeek
+    reads none of it), so the effort changes at most once, and an Auto lead doesn't change to
+    `flockThinking` either.
+    The model pill shows `auto · low` / `auto · high`, a notice says why it switched, and the
+    session keeps a `dove_auto_effort` custom entry: `{"state": "on", "level"}` when it starts,
+    `{"state": "escalated", "from", "to", "reason", "detail", "step"}` when it switches
+    (`reason`: `check-failing`, `loop-guard`, `big-plan`, `stuck`, `user-asked`). The
+    default stays `high`.
+  - **One loaded prompt for a batch** — the system prompt goes from most to least shared: a
+    static block, the `<project>` block (the project's rules files, which every agent follows,
+    not only the lead, and MCP notes; no working directory, paths inside the project relative,
+    so isolated copies get the same text), a batch's role block, and last an `<agent>` block
+    with what is one agent's own (working directory, name, peers). The rules files are your own
+    `%APPDATA%\dove\agent\AGENTS.md`, then, folder by folder from the repository root down to
+    the working directory, each one's `AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`
+    and `.dove/rules/*.md`, each labelled with its path; a file with the same bytes as an earlier
+    one is read once, and they are capped at 24 KiB each and 64 KiB in all, the nearest first. The
+    Anthropic prompt-cache breakpoints sit on the last two shared blocks, and agents started
+    together don't all send at once: the first loads the prompt into the provider's cache, the
+    others wait for its answer to begin (about a second) and read it. A 15-agent batch then
+    pays for one 18k-token prompt instead of fifteen.
+  - **Waiting without losing the cache** — a provider keeps a cached prompt five minutes after
+    it last read it. While a turn waits longer than that (a slow answer, a long command, agents
+    at work) Flock sends the turn's last request again every 4½ minutes and drops the reply as
+    it begins, so the next real request reads the conversation instead of paying to write it
+    again. Between turns it does the same: while agents the turn started are still running
+    (their results will wake the lead), and after a finished turn for the user's next message,
+    for an hour. A month of real sessions had 1,016 turn ends; 247 times the next message came
+    after more than five minutes, and 196 of those within the hour. A refresh costs a fiftieth
+    of sending the conversation again. When the hour is up the prompt is let go, unless sending
+    the conversation again on the user's return would by itself make condensing pay: then it is
+    condensed first, while the provider still reads it from its cache, and the return sends
+    the notes. A changed model or thinking level, a rewind and a stopped or failed turn end the
+    hold: nothing is refreshed that the next request would not read. (Asking for the one-hour
+    lifetime instead costs 60% more on every write, and one request cannot buy it late: asked
+    for the one-hour lifetime, a request read nothing of a conversation cached five seconds
+    earlier with five minutes and wrote all of it again.)
+  - **Agents start as the hand-out arrives** — the lead writes a `task` call item by item, and
+    a 15-agent call takes it about ten seconds. Each background item starts its agent as soon as
+    it and the call's `context` have arrived; the finished call adopts those agents and starts
+    the rest. Only a call that would run without asking starts early, and not blocking or
+    `resume` items. An agent whose call never runs (the response stopped or failed, a first
+    look's reply was dropped, the call was refused or invalid, or its item changed) is stopped,
+    tells nobody and leaves nothing behind but its cost.
+  - **One check for a shared tree** — agents that edit the lead's tree at the same time are told
+    by the runtime not to build, type-check or test (a build includes the others' half-written
+    files, and builds queue behind each other; three agents each ran a "narrow" `cargo test`
+    three or four times, a minute or more per agent). The lead builds once while they work, so
+    only what changed compiles later, builds and tests once when they have finished, and sends
+    each failure back to the agent that owns it: `task` with `resume: <name>` continues a
+    finished agent's own transcript. A revived agent runs with the preamble and the peers it
+    first had, so its system prompt is unchanged and the provider reads its transcript from the
+    cache; the new call's `context` comes with the instruction, and what it used before stays in
+    its total.
+  - **Rate limits** — when the provider answers 429 with a wait ("retry after N s"), Flock waits
+    that long before retrying (five minutes at most per attempt, ten attempts) and holds the
+    session's other agents back for the same time, instead of failing the turn.
+  - **Context and compaction** — usage reports the context's tokens, the model's window, a
+    system / conversation / files (`read` and `search` results) breakdown and the fraction at which
+    the session compacts itself. Compaction reports `Started { turns }`, then `Done { before,
+    after, kept_turns, summary }` (the summary is the markdown the model kept) or `Failed`;
+    *Compact now* (`Command::Compact`) compacts at once when idle, or before the next request
+    when busy. The notes are asked for in the conversation itself, as its next message: the
+    request repeats the last one, so the provider reads it from its cache, and the model writes
+    from everything it saw. Only when that reply is no use, or the conversation no longer fits
+    a request, is the conversation retold (tool results cut short) to a fresh request. What a
+    compaction costs is part of the session's usage. A session also compacts before its window
+    fills once that pays for itself: every request reads the whole conversation again, so when
+    the requests since the last compaction have paid `compaction.carryFactor` (default 4) times
+    what compacting costs to carry what a compaction would drop, it compacts (`carryFactor: 0`
+    waits for the window). Carrying is counted at what it really cost: a cache read normally,
+    but after a pause longer than the provider keeps a prompt (five minutes) the conversation
+    is sent whole again at some fifty times that. A long session that is left and picked up
+    again therefore reaches that point after one return (around 300k tokens) or a few
+    (smaller ones), instead of paying to send itself again on every return.
+  - **Isolated workers** — `isolated: true` on a `task` item (or `isolated: true` in a
+    definition's frontmatter) runs that agent in its own copy of the project: in git, a worktree
+    of `HEAD` plus your uncommitted (and untracked) changes at
+    `%APPDATA%\dove\agent\worktrees\<session>\<agent>`; elsewhere a directory copy that honours
+    `.gitignore`. Its commands get their own `CARGO_TARGET_DIR` inside the copy, and absolute
+    paths into your project are pointed at the copy, so a sibling's half-written file never
+    breaks its build. The copy lies outside your project, so what reaches a project by where it
+    lies goes along: the agent gets the rules files an agent in your tree gets (from your
+    repository's root down), and when rustup would run another toolchain in the copy (a directory
+    override, a `rust-toolchain` file above the repository) its commands get yours as
+    `RUSTUP_TOOLCHAIN`. When it finishes, its diff merges back into your tree (`git apply`, else a
+    3-way merge per file; outside git, a file both sides changed conflicts) and its result
+    lists the files. On a conflict your tree stays untouched, the patch is saved as
+    `worktrees\<session>\<agent>.patch` and the copy is kept; with `merge: "markers"` the merge
+    goes ahead with conflict markers instead. A clean merge removes the copy; an agent that
+    fails is not merged, and its patch is saved. Its edits still show in the Changes card with
+    your project's paths while it works, and leave the session's change if its merge doesn't
+    happen. The lead is told to isolate when 4 or more agents will build or test
+    the project at once, or when they might touch the same files. With `merge: "review"` (or
+    `isolation.merge: review` in `config.json`, the default for items that don't say) nothing
+    merges on its own: the change waits beside its copy, and the user lists, merges or discards
+    it (`dove_agent::isolation::{held_merges, merge_held, discard_held}`); changes kept by a
+    conflict are listed the same way. A held change's edits are none of the session's change
+    (nor do review findings go to its worker because of them) until the user merges it: then
+    they join it after every edit before; until then its Review diff shows them.
+  - **Watching and talking to workers** — each worker's own transcript (items, streamed text,
+    status, usage, approvals) reaches the UI tagged with its name, so it can be watched live;
+    a finished one's is read back from `dove.db`. The user can answer a worker's question to
+    the lead, or write to a worker or channel, as the lead.
+  - **Environment overrides** — variables for diagnosing a provider:
+    `DOVE_CACHE_RETENTION=none|short|long` (the prompt-cache lifetime asked for),
+    `DOVE_STREAM_FIRST_EVENT_TIMEOUT_MS` and `DOVE_STREAM_IDLE_TIMEOUT_MS` (how long a request
+    waits for the response's headers and for each read of its body; 300000 by default, `0` waits
+    forever), `DOVE_NO_THINKING_LOOP_GUARD=1` (no thinking-loop guard), `DOVE_ANTHROPIC_API_VERSION`
+    (the `anthropic-version` header), `DOVE_CLAUDE_CODE_VERSION` (the Claude Code version a Claude
+    subscription login reports), `DOVE_GEMINI_CLI_VERSION`, `DOVE_ANTIGRAVITY_VERSION`,
+    `DOVE_ANTIGRAVITY_OS`, `DOVE_ANTIGRAVITY_ARCH` and `DOVE_ANTIGRAVITY_CL` (the client identity
+    Gemini CLI and Antigravity logins report) and `DOVE_AUTH_NO_BORROW=1` (the Perplexity login
+    doesn't reuse the Perplexity desktop app's token). Earlier builds read these under
+    `PI_`-prefixed names, which are no longer read.
+    A Claude subscription login's device id (`metadata.user_id`) is derived from dove's install id;
+    since that derivation changed, Anthropic sees each install as a new device once, as after
+    reinstalling Claude Code.
+- **`flock` CLI** — `cargo run -p dove-agents --bin flock -- "prompt" [--cwd DIR] [--model SEL]
+  [--role-map role=sel,...] [--flow FLOW] [--routing inherit|mixed] [--approve yolo|write|ask] [--json]
+  [--resume ID] [--max-turns N] [--compact-at TOKENS] [--keep-recent TOKENS] [--then SECONDS
+  "prompt"]... [--stats]` runs one prompt through the same session the IDE starts and
+  streams the transcript: assistant text, tool calls with status and duration, subagent spawns
+  with role and model, their progress and results, agent messages, per-agent and total usage
+  and cost, and the session id. `--json` prints one event per line; exit code 0 when the turn
+  finishes, 1 when it fails. In `ask`/`write` mode approvals are asked on stdin. `--then 400
+  "next"` keeps the session open once the run has settled, waits that long and sends the next
+  prompt in it (repeatable), so a conversation with pauses can be run and measured. With
+  `DOVE_LLM_DUMP_DIR` set, every request body is also written to that folder (no headers), to
+  see exactly what an agent sent. `--flow` runs a Flock flow instead of the project's: a
+  `.dove-flow` file, a saved flow's id or name, or `flock` for the built-in; the transcript
+  shows its nodes, reports and outcome, `--json` prints its events as `{"flow": …}` lines, and
+  the CLI waits for the run (not only the lead's turn); a failed or stopped run exits 1.
+- **Flock flows at run time** (`crates/dove-agent/src/flow/`) — every prompt is a run of the
+  session's flow (the built-in one is today's Flock). When On prompt reaches one agent first,
+  that agent is the chat's own (entry mode): nodes before it run first and their outputs reach
+  it as an `# Inputs` block, and its "when done" fires once its turn ended and nothing it
+  started still runs. Otherwise the session runs no model (conductor mode): the flow starts its
+  agents, a message while it runs goes to them, the report's summary is the answer, and the
+  next prompt starts a new run with the last report as context. Runs-next wires move tokens
+  (fan-out, Parallel, Wait for all joining results, Loop until, Branch, Ask me first through the
+  approval card); tool nodes call the session's own `bash`, `build`, `git` and MCP tools under
+  its approval policy; a check after a delegated agent runs in that agent's copy of the repo,
+  and a retry wire revives the same copy with the failure as its instruction, so its parent
+  reads one result. Swarms are scopes of the same run. Report to you runs once when the run
+  settles, filtered by its outcome, and posts to MCP destinations (a Test run only shows what
+  it would post). Other triggers fire runs with `Command::Fire` (queued behind a running one).
+  The run's live state goes out as `Event::Flow` and its nodes' last states are kept with the
+  chat, so a resumed chat draws its last run.
+- **Agent watch view** — double-click an agent (its logo in the stack, its row in the popover
+  or the manager, its card in the nest) to see what it is working on: the files it changed
+  (+/− counts, a live dot on the one it is editing) and read, a tab per changed file, and
+  either Diff (the agent's whole change on the Changes view's diff surface, every file in
+  one scroll, with Keep and Undo per change; a tab jumps to its file) or File (its current
+  contents with the agent's caret and name flag), its live transcript
+  (the chat's work logs, prose, diagrams and images) or an activity feed, its pending
+  approval, and a composer that steers the lead. A Flock run adds a tab per agent ("Flock
+  (lead)", then the workers, running ones first, each with a status dot and its model);
+  a worker's tab shows its own transcript and edits, loaded from the saved session when it
+  finished before dove saw it. Clicking a row of the Flock card opens its agent's tab.
+  Following moves to the agent's newest edit (Diff opens to its line); Pop out moves the view
+  into a window of its own.
+- **Chat history** — an agent block remembers its chat in the project's saved layout, so
+  after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
+  replay from `dove.db` and the chat goes on where it was (a turn dove closed during says it
+  was interrupted; its agents show as interrupted). The block's ⋯ menu ("Chat history",
+  also in the palette) and `/resume` typed in the composer (`/resume text` filters as you
+  type, Enter opens the highlighted chat) list the project's earlier Flock chats, newest
+  first: title (else the first prompt), last activity, model and message count, with a
+  search field. A chat belongs to the project when it ran in its folder, inside it, or in
+  another worktree of the same repository; "All projects" lists the rest too, with their
+  folder's name. Picking one opens it in the block when the block holds no conversation, else
+  in a new block (or goes to the block already showing it); ↑/↓ move the highlight, also
+  while `/resume` is in the composer. The pencil renames a chat and the bin deletes it, after
+  asking (a block showing it empties). ⋯ → "New chat" starts over in the block; the old chat
+  stays in the history. A restored or emptied block starts Flock at once, as a new
+  block does, so the model pill and mode switch work before the first prompt; a reopened
+  transcript's ages read from when its messages were sent.
+- **Flock card** — while agents run, the chat shows a row per working agent (name, role,
+  what it is doing, a status chip, how long it has run; nested agents indented), the
+  finished ones on one line beside the latest agent message (a result reads as its first
+  line, a JSON one as its summary), and the board's progress; after the run it folds to one
+  line that "Show agents" opens. A changed activity, chip or footer line slides up and out as
+  the new one rises in, and rows open and close in height (instant with reduced motion).
+- **Orchestration view** (the Flock card's Watch, or "Orchestration view" in the palette) —
+  a full-window view of the latest Flock run, in three blocks.
+  - **Lead:** the prompt and its answer; the plan as numbered rows from the board, each with a
+    status icon; the workers with their context, cost and time; and a steer input that reaches
+    every agent, or one with `@worker`.
+  - **Workers:** a List (the default), a Graph (Plan → workers → Judge → Merge) or a Timeline
+    of their spans. Each card shows the worker's task, worktree, progress, files read and
+    edited, and cost.
+  - **Needs you:** approvals; isolated workers' changes held for review (Review diff opens the
+    Changes view on the worker's copy against the tree it started from, where Keep merges it
+    and Undo throws it away; Merge applies it); and workers' questions to the lead (Answer
+    replies as the lead).
+  - Its ⋯ menu turns "Hold isolated changes for review" (`isolation.merge: review`) on or off.
+- **Nest overview** (Ctrl+Tab) — every block as a card with a schematic of its contents. Hold
+  Ctrl and press Tab to step, release to jump; or set it to toggle.
+- **Settings sheet** (Ctrl+,) — Appearance (theme, window material), Navigation (dock labels,
+  nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
+  servers and debuggers found on this machine), Providers and Models & roles (Flock's
+  sign-ins and the model each role runs on) and MCP (servers configured for the project), with
+  search.
+  - **Routing** in Models & roles keeps selected and hovered row backgrounds inside the
+    card's rounded outer corners, with a square divider between the two choices.
+  - **Providers** lists every provider of the catalog's sign-in roster (in its order:
+    ChatGPT, Claude, Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100) under a
+    fuzzy search over names and ids and the count. Each row shows the provider's mark (a
+    coloured initial without one) and where it stands: *Signed in · login*, *API key* (masked, or
+    the environment variable it comes from), *Local · found*, or *Not configured* with the ways it
+    can be set up. Sign in runs the provider's login: a browser login waits with *Open the page
+    again*, a paste field and Cancel; a device login shows its code big with Copy and *Open page*;
+    logins of their own ask first (GitHub Enterprise domain, Snowflake account URL). Add key opens
+    a masked field with the provider's instructions and a link to its key page, checked as you
+    type. Logins with an account risk (Google Antigravity's suspensions) say so and ask first.
+    Claude has two rows that can both be signed in: *Claude (Pro/Max)* (`anthropic`, the
+    subscription's browser sign-in or `ANTHROPIC_OAUTH_TOKEN`) and *Anthropic API*
+    (`anthropic-api`, a Console key or `ANTHROPIC_API_KEY`, priced per token), with the same
+    models; a role or flow node picks either (`anthropic/claude-…`, `anthropic-api/claude-…`), and
+    model pickers tag the API's rows *API* where the subscription lists the same model. A key
+    stored for Claude before the split moves to *Anthropic API* once, on open; when it was the only
+    Claude credential it also stays, so settings naming `anthropic/…` keep working. Likewise
+    `anthropic` falls back to `ANTHROPIC_API_KEY` without a subscription credential, as before.
+- **First run** — on the very first launch (again from the palette's "Show welcome / first
+  run"), one card confirms what dove found: Flock (ready, or to sign in with one of the
+  catalog's first four subscription logins, or any provider in Settings, plus the
+  MCP servers other tools have that Flock lacks, added to it in one click), the languages (compilers and
+  tools found; a missing one installs with winget
+  or npm), the theme (Dusk, Ivory or matching Windows), the pace and the keys (Dove, VS Code,
+  JetBrains, or Vim's window keys). Then open a folder, clone a repository or connect to a
+  host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
+  is saved as it is made; settings from before the first run existed count as done.
+- **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
+  filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
+  empty area (the folder itself) for what applies: New file / New folder (into the folder
+  clicked, the clicked file's folder, or the top), Rename (F2), Duplicate (`name copy.ext`),
+  Delete (Del: moves it to the Recycle Bin after the in-app confirmation, Enter takes Move,
+  its open tabs close), Copy path / Copy relative path, Reveal in File Explorer, Open in
+  terminal, and Open to the side for files; the ⋯ menu and an empty folder's buttons have New
+  file / New folder too. New items and renames are named in a field in the tree, right where
+  the item goes: Enter makes it (a path like `src/a/b.rs` makes the folders on the way and a
+  new file opens), Esc or a click elsewhere cancels, and a name that exists or Windows can't
+  hold says why under the field and keeps it open. A rename selects the name up to its
+  extension, and an open file's tab and unsaved buffer follow it to the new path. The tree
+  updates at once, with the new or renamed item selected and in view. Folders on SSH hosts
+  are browse-only.
+- **Editor** — tree-sitter highlighting (Rust, TS/TSX, JS, Python, JSON, TOML, Markdown,
+  YAML, Bash, CSS, HTML), line numbers, dirty dot, Ctrl+S, cursor position in the pane
+  header, CRLF preserved, unsaved-changes prompt on close. Right-click menu (drawn like the
+  dock menu, with keycaps): cut, copy, paste, select all, copy path / relative path, reveal
+  in Files, open a terminal in the file's folder, and ask Flock about the
+  selection (Go to definition and code actions only when a language server provides them).
+- **Language servers** (`crates/dove-lsp`) — for C/C++ (clangd, given the build's
+  `compile_commands.json` folder, with clang-tidy), Rust (rust-analyzer), Go (gopls),
+  TypeScript/JavaScript (typescript-language-server), Python (pyright, else pylsp), JSON,
+  CSS/SCSS/LESS and HTML (the vscode-langservers-extracted servers), YAML
+  (yaml-language-server), TOML (taplo), Markdown (marksman), Shell (bash-language-server),
+  Dockerfile, CMake (neocmakelsp) and Lua (lua-language-server): one per language and
+  project, started without a console window when a matching file opens and restarted with
+  backoff when it crashes. Edits sync incrementally; the editor gets hover, go to
+  definition, completion and code actions; diagnostics fill the problems block under the
+  tool that reported them (clangd, clang-tidy, rustc, …). The file pane's header shows
+  "● clangd 22" while its server runs.
+  - **The registry** (`crates/dove-lsp/servers.toml`) is data, not code: each language's
+    file globs and servers in order of preference; each server's program, arguments,
+    version flag, root markers, initialization options, workspace settings and install
+    recipe. JSON gets schemas for well-known files (`package.json`, `tsconfig.json`, …) and
+    dove's own for `.dove/launch.json`; YAML picks GitHub workflows, compose files and more
+    from the SchemaStore catalog; TOML knows `Cargo.toml` and `pyproject.toml`.
+  - **Finding a server**: the program set for the language in Settings, then dove's own
+    install, then PATH and the usual install folders.
+  - **Installing**: opening a file whose server is missing shows a bar under the breadcrumb
+    ("JSON support needs vscode-json-language-server · Install"), with progress, Cancel,
+    the reason when it fails and Retry, "Don't ask for JSON" and a close button. Nothing is
+    installed without that click. Servers go into dove's own folder,
+    `%LOCALAPPDATA%\dove\servers\<server>\<version>` (`~/.local/share/dove/servers` on
+    Linux): no administrator rights, nothing global, npm's and Go's caches kept there too.
+    A download must match the SHA-256 pinned in the registry, an npm package its pinned
+    integrity, and the program must run, before the folder is put in place; a failed or
+    cancelled install leaves nothing behind and any earlier one as it was. npm servers run
+    on Node.js: one on PATH (22.22 or newer), else dove installs its own with the first
+    server that needs it. Servers built with Go or Python say so, with where to get them.
+  - **Settings › Toolchains › Language servers** lists every language with its server,
+    version, where it was found and its state (running, installed, missing, failed, off),
+    with Install, Update (when dove's install is older than the registry's version) and
+    Remove, a switch to turn the language's server off, and its own program and arguments.
+    Node.js has its own row with Install and Remove.
+  - `cargo test -p dove-lsp --test live -- --ignored` installs every server into the
+    target folder and checks each answers on a small file (diagnostics, hover, completion).
+
+  Ctrl+. (or clicking the inline diagnostic, or Show code actions)
+  opens the quick-fix popover under the squiggle: the server's fixes (Enter applies one) and
+  Explain with the agent (Tab), which starts Flock on the problem and its code. After an
+  agent's `write` or `edit`, a server that already runs for the file (none is started for
+  this) gets the new text, and for up to 1.5 s the agent waits for its word: errors the change
+  brought on the changed lines or within three of them (up to five, `L<line>: message`) and a
+  count of other new errors in the file are added to the result and shown on its card; a clean
+  change adds nothing. `tools.editDiagnostics: false` in `config.json` turns it off.
+- **Completion** — as VS Code's suggest widget: the server is asked once per word (or on a
+  trigger character, or Ctrl+Space) and the editor filters and ranks the list as you type,
+  fuzzy and camelCase-aware (`cdc` finds `count_description_chars`, typed characters in
+  bold), by match, then the server's order; the preselected item or your last pick for the
+  prefix starts highlighted. Rows show the kind's icon, the label's details and type; the
+  panel beside shows the highlighted item's signature and documentation, fetched when it
+  rests there. Enter, Tab or one of the item's commit characters (or the server's)
+  accept; snippets select their placeholders, Tab / Shift+Tab move between them (mirrors
+  edit together, choices open a menu) and Escape leaves; auto-imports and other additional
+  edits come with the insertion, also when accepted before the server described the item.
+  Files no server covers (Markdown, JSON, YAML, …), or whose server is starting or has
+  nothing to offer, complete the words of the open documents in that language.
+- **Git** — gutter and scrollbar marks for added/modified/deleted lines vs the index,
+  "N vs index" badge, git panel with branch and ahead/behind, staged/unstaged files with
+  per-file and bulk stage/unstage, line counts, commit box with amend.
+- **Git graph & stacks** (Ctrl+Alt+G; again goes back) — the Git view's three blocks.
+  History: the commit graph in
+  coloured lanes (the checked-out branch's line and the trunk pinned as straight rails),
+  merges, branch/remote/tag pills, the uncommitted changes on top; All branches / This
+  stack / trunk scopes, search, virtualized rows that read further as you scroll. Changes:
+  what the history has selected on the Changes view's diff surface: a commit's message,
+  author and id over everything it changed, or the working tree's unstaged or staged
+  changes (a switch in the header, with each side's file count), staged (S or Space),
+  unstaged or discarded (U) a change, a selection of lines or a file at a time; a discard
+  can be put back. Its ⋯ menu steps between files and opens the same change in the Changes
+  view. Stack: the local branches the current one builds on and
+  that build on it, with each branch's pull request and review/check state (`gh`), a
+  warning when the trunk moved, Restack (one `git rebase --update-refs`, autostashed) and
+  Submit (push, `--force-with-lease` for rewritten branches, and a pull request per
+  branch into the one below); both ask first. The top strip shows the branch's place in
+  its stack.
+- **Changes** (`crates/dove-diff`, `panes/diff_surface`, `panes/changes_view`; the
+  `dove::OpenChanges` action) — the complete diff of a change in one scroll: every file
+  with a header that stays at the top while its file scrolls under it, every line of both
+  versions, unchanged code behind fold rows that open in place (Up, Down, All; folded again
+  from the mark in the lane), word-level emphasis on paired lines, each side coloured from
+  its own whole file, long lines wrapped (W) or scrolled sideways, an overview ruler of
+  the changes on the scrollbar. Renamed, binary, image (side by side, swipe, onion) and
+  generated files (collapsed at first, with the reason) each say what they are. Rows are
+  drawn only while on screen and row heights are known without shaping, so a change of a
+  hundred thousand rows scrolls like a small one; files are read, diffed and coloured off
+  the UI thread and appear as they come. Text is selected by dragging in the code and
+  whole lines in the number column (Shift click extends; a selection may cross folds and
+  files, and Ctrl+C copies the lines themselves, folded ones included). Ctrl+F finds in
+  the whole change and opens the fold a match is behind. J / K go to the next and previous
+  change, ] / [ to the next and previous file, X opens the fold under the pointer, Z folds
+  it again, V marks the file viewed, O opens it in the editor. Over a name on the new side
+  the editor's hover card shows, and F12 or Ctrl+click goes to the definition, while that
+  side is the file as it is on disk.
+  L shows the two sides side by side (and back): a changed line beside what it became,
+  nothing beside a line that was only added or removed, each side with its own numbers,
+  and a selection that stays on its side. The layout picked is remembered.
+  The bar under the pane's header says what is compared and picks something else: the
+  working tree, what is staged, the checked-out branch against the trunk, another branch,
+  a recent commit, any two revisions, or an agent's change (with a second chip for its
+  range of edits). The same bar switches Unified and Split, Wrap, Hide whitespace (H) and
+  Expand all (Shift+X); in a narrow pane its buttons are icons. The pane's header counts
+  files, added and removed lines, files viewed, and for an agent's change the changes
+  kept. The files panel at the left is the change as a folder tree (single-folder chains
+  merged) with each file's status, counts and viewed mark; it marks the file at the top of
+  the scroll and the others on screen, a click goes to a file, `/` filters, and it can be
+  hidden or dragged wider.
+  The change under the pointer, and the one J / K are on, has a bar of what can be done
+  to it: Stage (S or Space) and Discard (U) in the working tree, Unstage in what is
+  staged, Keep (Y, taken back with Shift+Y) and Undo (U) for an agent's change; with
+  lines picked in the number column the bar acts on those lines alone. A kept change
+  stays in the diff with a Kept mark; Ctrl+Y keeps every change and settles it. What
+  Discard or Undo threw away can be put back (Shift+U, or the pill at the bottom). A
+  file's ⋯ menu does the same to the whole file or to every file, copies its path, and
+  collapses or shows every file.
+  A file whose new side is the file on disk (the working tree, an agent's change) can be
+  edited where it is read: Edit on its header, E or Enter turn its rows into the code
+  editor on that file, at the file's full height and in the same scroll, with the changed
+  lines marked in the gutter and the language server's hover and go to definition. The
+  text is written a moment after the last key and on Ctrl+S (never over a change somebody
+  else made to the file meanwhile, unless Ctrl+S asks for it: the header says when the
+  file changed on disk under the editor); Done or Esc shows the diff again, worked out
+  for what was written. Collapsing the file or marking it viewed does the same first.
+  Review comments (`crates/dove-review`, `panes/review`) sit on the lines they are about.
+  C comments on the selected lines, the line under the pointer or the change the keys are
+  on; a click or a drag in the lane (left of the numbers, where a + shows on hover) does
+  the same, and so does Comment on a change's or a selection's bar. The composer opens as
+  a row of the diff under the lines, addressed to the change's agent (or the agent a new
+  session would start; the chip picks another). Enter adds the comment to the review, Esc
+  keeps it as a one-line draft (Continue, Discard), Alt+S adds a suggested replacement
+  for the lines, and Ctrl+Alt+Enter applies your own suggestion to the file yourself (Undo
+  on the block puts the lines back). The lane shows each thread's state (draft, pending,
+  resolved, outdated) and a bar down its range; a fold row says how many threads it hides
+  and opens just enough to show one, file headers and the files tree count them. A thread
+  whose lines another edit changed goes outdated and offers Move to (where its text is
+  now) and Resolve (Alt+R, which also reopens). F7 / Shift+F7 go from thread to thread, R
+  edits a pending comment or writes in a sent thread. The review bar under the diff counts
+  the comments and what is pending; the Threads list under the files tree shows them all,
+  open or resolved, and goes to one on a click or Enter. Threads follow their lines as the
+  files change and are kept beside the repository (`.git/dove-review/`) for a git
+  comparison, or in dove's folder by session for an agent's change. Send (Ctrl+Shift+Enter)
+  delivers one message per agent addressed, Send now (Ctrl+Enter) a single comment: a
+  prompt to an idle agent, a steer to a working one; a Flock worker gets it on the bus while
+  it runs, or its lead revives it with the review (`task` with `resume`) once it finished.
+  The message ends by asking the agent to answer each thread in a paragraph that starts
+  with its id (`[t5] …`); those answers land in their threads, and when the turn ends a
+  thread left unanswered gets the agent's last words. Threads are "sent", then "working"
+  (the marker breathes, the card glows, the bar times it; Stop cancels the turn) from the
+  agent's first tool call or reply, then "to check". Its edits to a file while it answers
+  threads on it are linked to them ("Edit 5 gutter.rs +1 −1 · View edit" opens that edit's
+  own diff; the bar takes you back to the whole change), and the threads follow the code it
+  put in their place. The field under a sent thread adds to it, steers the agent, or
+  replies (which sends the thread back to it). A Flock reviewer's `issues` arrive as
+  finding threads by severity: Send to the change's author, Add to review, or Dismiss.
+  Applying your own suggestion on a thread already sent tells the agent to drop it, and
+  Undo sends it again. Keep (also Ctrl+Y) asks first while comments were never sent or
+  answers never checked. Review all on an agent's Changes card and Review diff on the
+  dashboard open this view on that session's change; Show full on a work log's edit opens it
+  on that edit alone. The same diff surface is the watch view's Diff, the Git view's
+  Changes and an isolated worker's Review diff.
+- **Flow board** (palette: Flow board) — the Flow view (the board and its card pane):
+  the project's work as cards in Backlog / In
+  progress / Review / Merged. Cards come from GitHub issues and pull requests through `gh`
+  when it is signed in (reviews, CI checks, linked issues, the open milestone as the
+  sprint), from `TODO.md` as a local backlog (`- [ ] KES-142: title #label @who`, indented
+  checkboxes as its checklist), and from local git (branches with ahead/behind, last
+  commit and merged state, uncommitted work on the default branch). Without GitHub it
+  works on local data and offers Install GitHub CLI / Connect GitHub / Publish to GitHub
+  (runs `gh` in a terminal). Dragging a card runs the transition the workflow strip shows
+  (`.dove/flow.json`): create the branch, push and open a draft PR, squash-merge and
+  close the issue or check off the item, or locally squash-merge; external and
+  destructive steps ask first. Board, List and Timeline views, filters, New items and
+  branches; cards show their language, labels, owner, age, CI dots (the PR's checks, else
+  the local Build/Check/Test results on that branch) and the agent sessions on their
+  branch. The card pane shows the description, the checklist (checked in `TODO.md` or the
+  issue body), the branch's commits, its checks with Open problems, its agents, and the
+  next step with buttons (Fix with agent, Move to Review, Mark ready, Merge…).
+- **Pull requests** (`github/`, `panes/pull_requests`; palette: Pull requests) — a block
+  with the project's pull requests through `gh`, as the user signed in there (dove holds no
+  token): Waiting for your review, Yours, Recently merged (folded). Rows show the review
+  state, the checks (✓ 12/12, running 4/9, ✗ 1 failing) and the comments, with a dot for
+  comments since you last opened the PR. A filter, Refresh, and a minute's refresh while
+  the block is drawn (a hidden block asks nothing). Enter or a click opens the PR in the
+  Changes view, R with the Submit review popover up, F asks Flock to address its review.
+  In Changes a PR is its head against where it left its base, fetched into
+  `refs/dove/pr/<n>/{head,base}` (the checkout is never switched), under a header with
+  its title, author, head → base, checks, threads, Submit review and Open on GitHub.
+  GitHub's review threads sit on their lines (outdated ones under their file) with Reply
+  and Resolve / Unresolve straight to GitHub; a comment you write on a line is Pending,
+  kept in `<git dir>/dove-pr/drafts/` until Submit review (Comment, Approve or Request
+  changes, with a summary) posts them all as one review. When each PR was last seen is
+  `<git dir>/dove-pr/seen.json`. Without `gh`, signed out, with no GitHub remote or rate
+  limited, the block says so and how to fix it.
+- **Flock on pull requests** (`pr_flock/`; `design/app/pr-3-flock.png`) — through `gh` as
+  the signed-in user.
+  - **Open pull request** (the finished Flock card's Open PR, the Git panel's
+    pull-request button, the inbox's New, palette: Open pull request…): a sheet with From
+    and Into branch selects, the title, the description (after a Flock run written from it:
+    the lead's answer, a line per worker's result, "Made with dove · N agents · T"; else
+    from the branch's commits), all editable, Open as draft and reviewers picked from the
+    repository's collaborators. Open PR ↵ (Enter, or Ctrl+Enter in the description) pushes
+    the branch and runs `gh pr create`. Without `gh`, a sign-in or a GitHub remote a notice
+    says what is missing instead.
+  - **Ask Flock to address the review** (the inbox's F, the PR header's button): every
+    unresolved review thread becomes one job for a Flock worker on the PR's branch, checked
+    out detached in a worktree of dove's own (local data, `pr-runs/`), so the user's
+    checkout and branches never change. The lead gets the jobs as a brief with the
+    workers' names and tasks. When a worker finishes, dove commits the files it edited,
+    pushes the commit to the PR's branch and only then replies on its thread with what
+    the worker said it changed and the commit; a rejected push takes the commit back,
+    replies nothing and marks the job failed. Threads are never resolved by dove. The
+    run's Flock card lists the jobs (who said what where, the commit or what the worker is
+    doing, pushed / working), "Review pushed fixes" opens the PR in Changes, and each
+    reply posted shows under the card.
+- **Build and problems** (`crates/dove-build`) — detects Cargo, CMake (configured into
+  `build/` when it isn't yet), ninja, make, Go and npm/pnpm/yarn/bun scripts. Build, Check
+  and Test run without a console window and stream into the build block with the tools'
+  colours, ninja/make/cargo progress, the duration, Stop / Rerun and Build on save (Build,
+  Check, Test and Clear output are in the block's ⋯ menu). Paths in the log are relative
+  to the project, and the compiler command ninja echoes after `FAILED:` folds behind a
+  "› command" toggle on that line.
+  The top strip's run configuration pill shows the target, configuration, compiler and
+  architecture ("kestrel Debug clang 19 · x64", read from CMake's file API, `cargo
+  metadata` or `go list`); its menu picks the target and configuration, kept per project.
+  Run (F5) builds that target and runs it in a terminal tab (the same tab again while it
+  is open); the flask runs every test in the test explorer.
+  Diagnostics from cargo's JSON, gcc, clang and clang-tidy, MSVC and tsc, CMake, go build,
+  vet and test, and eslint fill the problems block (grouped by file, error and warning
+  toggles, a chip per tool, search; clicking one opens the file at its line) and the
+  editor's squiggles and scrollbar marks; F8 steps through them. A failed build opens the
+  problems block at its first error without taking focus (Settings → Toolchains turns this
+  off). The flight bar's build chip counts the build's steps, and the error count shows on
+  the problems chip (on the build chip while the problems block isn't showing).
+- **Test explorer** (`crates/dove-tests`) — one explorer for every test runner the folder
+  uses: `cargo test` (or cargo nextest when installed), `go test`, CTest, pytest, vitest,
+  jest, `node --test` and `dotnet test`, each found by its project markers and tool. Folders
+  with no runner can have a test command of their own (⋯ → Add a test command), read as
+  regex lines, TAP or a JUnit XML report. Tests are listed project › package › file › test
+  (⋯ groups by project or file), filtered by text and status, and run all, by group, one
+  at a time, failed only or again; results stream in live with status icons, times,
+  pass/fail/skip totals and progress (also on the flight bar's Tests chip). Watch reruns a
+  project's tests when one of its files is saved. The test result pane shows a failure's
+  message, expected and actual values side by side (with the difference for numbers), where
+  it failed as a link, the captured output and Fix with agent; Debug test starts dove's
+  debugger on that one test. Failures and test build errors also fill the problems block,
+  so the failing line is marked in the editor.
+- **Terminal** (`crates/dove-terminal`) — alacritty_terminal grid on ConPTY (Unix pty
+  elsewhere) running pwsh → Windows PowerShell → cmd (or `$SHELL`), true colour, cursor
+  shapes, 10k-line scrollback, mouse selection, copy/paste, resize propagation, many
+  terminals as tabs or splits. Terminals are kept by the **persistence daemon**: `dove
+  --daemon` (started on demand, from a copy of dove in `%LOCALAPPDATA%\dove\daemon\<build>`
+  so the app's exe stays replaceable) owns every PTY, so blocks keep running with the window
+  closed; reopening reattaches them with their scrollback ("Back on studio · 4 blocks resumed
+  with scrollback · offline 2.1 s"). Each build has its own daemon (the handshake checks the
+  build): a new build starts its own for new blocks and reattaches older blocks through
+  their daemon, which exits once idle. A block whose daemon is gone comes back as a fresh
+  shell in the same folder; without any daemon a terminal runs a PTY of its own.
+- **Remote hosts** (`crates/dove-remote`) — a project can live on this PC, an SSH host from
+  `~/.ssh/config` or a WSL distro (`wsl -l -v`). The host switcher (Ctrl+Shift+J, or the
+  host pill in the top strip on a remote host) lists every host with its transport and
+  latency (a TCP connect; Tailscale addresses are named) and its sessions (folders with
+  running blocks, "4 blocks · up 3 d"); "Add a host…" adds `user@host[:port]` to
+  `~/.ssh/config`. On an SSH host terminals run the system `ssh -tt` (keys, agents and
+  ProxyJump just work) and files are browsed and edited over SFTP (russh with the ssh-agent
+  or unencrypted `~/.ssh` keys, checked against `known_hosts`; else `ssh -s <host> sftp`); on
+  WSL terminals run `wsl.exe -d <distro>` and files are `\\wsl.localhost\<distro>` paths.
+  Crumbs, file headers and terminal tabs show the host. The daemon runs on this PC: SSH
+  blocks survive the window, not this PC going away (no `dove remote serve` yet).
+- **Markdown block** — Rendered/Source toggle in the pane header (headings, lists, task
+  checkboxes, code spans and highlighted blocks).
+- **Image block** — PNG, JPEG, GIF (animated), WebP, BMP, ICO, TIFF and SVG files (and a
+  binary file whose first bytes are a picture's) open as the picture, fitted to the pane
+  (never past 100%) on a checkerboard for transparency. The bar under it shows the pixel
+  size, file size and format and zooms: Fit, 100% (a pixel per screen pixel), out, in;
+  Ctrl+= / Ctrl+- / Ctrl+0, or Ctrl+wheel around the pointer. A picture larger than the pane
+  pans by dragging or with the wheel. Reading and decoding happen off the UI thread (with
+  halved copies for zoomed-out views; an SVG is rasterized again for the zoom); the picture
+  reloads when the file changes on disk, and a file that doesn't decode says why. An SVG
+  has an Image/Source toggle. Nothing draws at rest; a GIF plays only while it is shown.
+- **Themes and motion** — Dusk (warm charcoal, default) and Ivory (warm light) with a clay
+  accent; Glass, Clear or Solid window material (Solid only on Windows 10, where a blurred
+  window lags behind the mouse while it is dragged); every state change animates with springs
+  and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
+  Windows light/dark theme.
+- **Desktop dock** (Windows) — when dove is minimized while agents run (or always, per
+  Settings → Desktop dock), a small glass bar floats on the desktop: the dove mark (click
+  restores the window, double-click maximizes it or opens the agents manager, per setting),
+  an avatar with a progress ring for each session and Flock worker (+N past three), "N needs
+  you" and "N working · $cost". A question shows as a toast over it with Deny / Always /
+  Allow once; done, failed and edit toasts follow the "Notify me when" chips, and a
+  Windows notification is posted when a full-screen app hides the dock. Hovering expands
+  it into the project, branch and spend, the question, every agent with its progress and
+  cost, and a "Steer …" field for the picked or lead agent; it stays open while that field
+  has the keys or holds text or attachments, and after a send until the pointer leaves
+  (typing doesn't count as the pointer leaving). Drag it anywhere: the guides
+  show the eight snap points (corners and edge centres, 48 px magnet, 16 px margin); the
+  left and right edges turn it vertical, with a hover card per agent. Its place is kept
+  per monitor; size, opacity and staying on top are settings.
+- **Debugger** (`crates/dove-dap`, `panes/debug`) — any language through the Debug Adapter
+  Protocol: lldb-dap or CodeLLDB (C, C++, Rust, Zig, Swift), Delve (Go), debugpy (Python),
+  vscode-js-debug (JavaScript, TypeScript, with its child sessions) and netcoredbg (.NET),
+  picked by what the project builds; a missing adapter is offered for install in the Debug
+  pane (go install, pip, or the GitHub release) with progress and Cancel. F5 builds what
+  Run runs and debugs it (`.dove/launch.json`, or `.vscode/launch.json`, overrides it; a
+  Python or JS file in front is debugged as a script); "Attach to process" lists the
+  running processes with their runtime. The Debug pane shows threads (goroutines for Go),
+  the call stack, variables read as they are opened, watch expressions, breakpoints with
+  on/off switches and the adapter's exception breakpoints; the debug console evaluates in
+  the selected frame. In the editor: click the lane right of the line numbers (or F9) for
+  a breakpoint, right-click for a condition, hit count or log message (a logpoint); the
+  execution line is tinted with an arrow, values show at the ends of the function's lines,
+  and a glass toolbar floats over the file with Continue, the steps, Restart and Stop. A
+  frame with no source file on this computer (a system DLL's, a runtime built elsewhere)
+  opens its function's disassembly as the adapter serves it, with the current instruction
+  marked the same way, and steps there go one instruction; a watch that can't resolve in
+  such a frame says "not available in this frame". Breakpoints and watches are kept per
+  project.
+- **Disassembly** (`crates/dove-disasm`, `panes/disasm`; Ctrl+Alt+D, the editor's right-click
+  "Show disassembly", or the palette's "Show disassembly") — the function at the cursor,
+  found in the build's output (PE, ELF, Mach-O; lines from DWARF, `.dSYM` or the PDB) and
+  disassembled with llvm-objdump, opens in an **Assembly** pane right of the file: each
+  source line and its instructions share a colour band (in the editor too), jump arrows,
+  register highlighting on hover, an instruction tooltip (what it does, latency and ports),
+  the profiler's hot instructions, and Asm / LLVM IR / Opt remarks views (clang, GCC via
+  `compile_commands.json`, `cargo rustc`, `go build`); ⋯ picks another function or binary.
+  The **Loop analysis** pane under it runs llvm-mca on the loop around the selection
+  (cycles per iteration, IPC, vector width, the bottleneck, branches and loads) and compares
+  it with an -O3, -O2 or native-CPU build; the compiler's "not vectorized" remarks show as
+  pills in the editor. Missing LLVM tools are offered for install (winget, brew, rustup).
+
+
+## Keybindings
+
+| Keys | Command |
+| --- | --- |
+| Ctrl+K | Flight sheet: commands and files |
+| Ctrl+Shift+P | Flight sheet: commands |
+| Ctrl+P | Flight sheet: files |
+| Ctrl+, | Settings |
+| Ctrl+Tab | Nest overview (hold Ctrl, Tab to step, release to open) |
+| Alt+1 … Alt+9 | Focus the block of the Nth flight-bar chip |
+| Ctrl+O | Open folder (as a new project of the window) |
+| Ctrl+Shift+Space | Projects sheet: open and recent projects, clone (Alt+1 … Alt+9 inside it jump to the Nth open project) |
+| Ctrl+Shift+J | Host switcher: this PC, SSH hosts, WSL, and their sessions |
+| Ctrl+S / Ctrl+W | Save / close file |
+| Ctrl+Shift+V | Markdown preview (rendered view) |
+| Ctrl+= / Ctrl+- / Ctrl+0 (image) | Zoom the picture in / out / fit it to the pane |
+| Alt+Shift+C / Ctrl+Alt+Shift+C (editor) | Copy the file's path / relative path |
+| Alt+Shift+R (editor) | Reveal the file in the files block |
+| Ctrl+Alt+\` (editor) | Terminal in the file's folder |
+| Ctrl+I (editor) | Ask Flock about the selection |
+| Ctrl+. (editor) | Quick fix for the problem under the cursor |
+| Ctrl+Shift+\` | New terminal |
+| Ctrl+\` | Toggle terminal dock |
+| Ctrl+\\ / Ctrl+Shift+\\ | Split focused pane right / down with a terminal |
+| Ctrl+B | Toggle the files block (in a path popover: pin that folder) |
+| F2 / Del (files block) | Rename the selected file or folder / move it to the Recycle Bin |
+| Ctrl+Shift+G | Toggle git panel |
+| Ctrl+Alt+G | Git view: graph & stacks (history, line staging, stack); again: back to Code |
+| Esc (tool view) | Back to the code view (when the pane has no use for Esc) |
+| Ctrl+Shift+B / Ctrl+Alt+B | Build / check the project |
+| Ctrl+Shift+T / Ctrl+Alt+T | Run every test / rerun failed tests (test explorer) |
+| F5 | Build and debug the selected target (continue when paused) |
+| Ctrl+F5 | Build and run the selected target without the debugger |
+| Ctrl+Alt+D | Show disassembly of the function at the cursor (assembly and loop analysis) |
+| F9 (editor) | Toggle a breakpoint on the cursor's line |
+| F10 / F11 / Shift+F11 | Step over / into / out |
+| Shift+F5 / Ctrl+Shift+F5 / F6 | Stop / restart / pause debugging |
+| Ctrl+Shift+M | Problems block |
+| F8 / Shift+F8 | Next / previous problem |
+| Ctrl+Shift+A | New agent (Flock, in a new block) |
+| Alt+A | Running agents popover |
+| Alt+Shift+A | Agents manager |
+| Ctrl+Enter (commit box) | Commit staged changes |
+| Shift+Esc | Maximize / restore pane |
+| Ctrl+Shift+C / Ctrl+Shift+V, Shift+Insert (terminal) | Copy / paste |
+| Shift+PageUp / PageDown (terminal) | Scroll back |
+

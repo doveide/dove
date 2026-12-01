@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="calc" tests="3" failures="1" skipped="1" time="0.015">
+  <testsuite name="calc" tests="3" failures="1" skipped="1" time="0.015">
+    <testcase classname="calc.Sums" name="adds" time="0.002" />
+    <testcase classname="calc.Sums" name="divides" time="0.010">
+      <failure message="expected 2, got 3" type="AssertionError">AssertionError: expected 2, got 3</failure>
+    </testcase>
+    <testcase classname="calc.Net" name="fetches" time="0">
+      <skipped message="offline" />
+    </testcase>
+  </testsuite>
+</testsuites>

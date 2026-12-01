@@ -1,0 +1,124 @@
+use core::prelude::v1::test;
+
+use serde_json::json;
+
+use super::{edit, kind, read, text};
+use crate::tools::{edit::fail_writes_to, testing::Harness};
+
+#[test]
+fn a_diff_lands_by_its_context_whatever_its_numbers_say() {
+    let h = Harness::new();
+    h.write_file("app.py", "import os\n\ndef load(path):\n    return open(path)\n");
+    let diff = "--- a/app.py\n+++ b/app.py\n@@ -40,2 +40,2 @@\n def load(path):\n-    return open(path)\n+    return open(path, encoding='utf-8')\n";
+    let out = edit(&h, json!({ "kind": "diff", "diff": diff }));
+    assert!(!out.is_error, "{}", text(&h, &out));
+    assert_eq!(h.read_file("app.py"), "import os\n\ndef load(path):\n    return open(path, encoding='utf-8')\n");
+}
+
+#[test]
+fn diff_context_tolerates_whitespace_and_a_bare_path() {
+    let h = Harness::new();
+    h.write_file("a.txt", "alpha\n  beta  \ngamma\n");
+    let out = edit(&h, json!({ "path": "a.txt", "diff": "@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n" }));
+    assert!(!out.is_error, "{}", text(&h, &out));
+    assert_eq!(h.read_file("a.txt"), "alpha\nBETA\ngamma\n");
+    assert!(text(&h, &out).contains("whitespace ignored"));
+}
+
+#[test]
+fn a_diff_creates_and_deletes_files_and_refuses_missing_context() {
+    let h = Harness::new();
+    h.write_file("old.txt", "bye\n");
+    let out = edit(&h, json!({ "diff": "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+hello\n+world\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n" }));
+    assert!(!out.is_error, "{}", text(&h, &out));
+    assert_eq!(h.read_file("new.txt"), "hello\nworld\n");
+    assert!(!h.exists("old.txt"));
+    let out = edit(&h, json!({ "diff": "--- a/new.txt\n+++ b/new.txt\n@@\n-goodbye\n+x\n" }));
+    assert_eq!(kind(&out), "no_match");
+    assert!(text(&h, &out).contains("aren't in the file"));
+}
+
+#[test]
+fn files_are_deleted_and_moved_and_a_move_never_overwrites() {
+    let h = Harness::new();
+    h.write_file("a.txt", "a\n");
+    h.write_file("b.txt", "b\n");
+    h.write_bytes("logo.bin", b"\x00\x01\x02");
+    let out = edit(&h, json!({ "kind": "file", "path": "a.txt", "op": "move", "to": "b.txt" }));
+    assert_eq!(kind(&out), "file_exists");
+    assert!(text(&h, &out).contains("never replaces"));
+    assert_eq!((h.read_file("a.txt"), h.read_file("b.txt")), ("a\n".into(), "b\n".into()));
+    let out = edit(&h, json!({ "kind": "file", "path": "a.txt", "op": "move", "to": "sub/dir/c.txt" }));
+    assert!(!out.is_error, "{}", text(&h, &out));
+    assert!(!h.exists("a.txt"));
+    assert_eq!(h.read_file("sub/dir/c.txt"), "a\n");
+    let out = edit(&h, json!({ "kind": "file", "path": "logo.bin", "op": "move", "to": "img/logo.bin" }));
+    assert!(!out.is_error, "binary files move too: {}", text(&h, &out));
+    assert_eq!(std::fs::read(h.path("img/logo.bin")).unwrap(), b"\x00\x01\x02");
+    let out = edit(&h, json!({ "op": "delete", "path": "b.txt" }));
+    assert!(!out.is_error, "{}", text(&h, &out));
+    assert!(!h.exists("b.txt"));
+}
+
+#[test]
+fn a_multi_file_call_that_fails_validation_changes_nothing() {
+    let h = Harness::new();
+    h.write_file("a.txt", "a\n");
+    h.write_file("b.txt", "b\n");
+    let out = edit(&h, json!({ "files": [
+        { "kind": "replace", "path": "a.txt", "edits": [{ "old": "a", "new": "A" }] },
+        { "kind": "replace", "path": "b.txt", "edits": [{ "old": "missing", "new": "B" }] }
+    ] }));
+    assert_eq!(kind(&out), "no_match");
+    let message = text(&h, &out);
+    assert!(
+        message.starts_with(
+            "No file was changed. files[0] (a.txt) would apply; send it again unchanged, with these corrected:\n\nfiles[1]: `old` is not in b.txt."
+        ),
+        "{message}"
+    );
+    assert_eq!((h.read_file("a.txt"), h.read_file("b.txt")), ("a\n".into(), "b\n".into()));
+    // When none applies, every reason is given.
+    let out = edit(&h, json!({ "files": [
+        { "path": "a.txt", "edits": [{ "old": "gone", "new": "x" }] },
+        { "path": "b.txt", "edits": [{ "old": "missing", "new": "B" }] }
+    ] }));
+    assert_eq!(kind(&out), "no_match");
+    let message = text(&h, &out);
+    assert!(message.starts_with("No file was changed. files[0]: ") && message.contains("\n\nfiles[1]: "), "{message}");
+}
+
+#[test]
+fn a_failed_write_midway_puts_every_file_back() {
+    let h = Harness::new();
+    h.write_file("a.txt", "a\n");
+    h.write_file("b.txt", "b\n");
+    h.write_file("c.txt", "c\n");
+    let b = h.path("b.txt");
+    fail_writes_to(&b, true);
+    let out = edit(&h, json!({ "files": [
+        { "path": "a.txt", "edits": [{ "old": "a", "new": "A" }] },
+        { "path": "c.txt", "op": "move", "to": "moved/c.txt" },
+        { "path": "b.txt", "edits": [{ "old": "b", "new": "B" }] }
+    ] }));
+    fail_writes_to(&b, false);
+    assert_eq!(kind(&out), "write_failed");
+    assert!(text(&h, &out).contains("put back"), "{}", text(&h, &out));
+    assert_eq!(h.read_file("a.txt"), "a\n");
+    assert_eq!(h.read_file("b.txt"), "b\n");
+    assert_eq!(h.read_file("c.txt"), "c\n");
+    assert!(!h.exists("moved/c.txt"));
+}
+
+#[test]
+fn a_file_changed_twice_in_one_call_combines_its_changes() {
+    let h = Harness::new();
+    h.write_file("a.txt", "one\ntwo\nthree\n");
+    let v = read(&h, "a.txt");
+    let out = edit(&h, json!({ "files": [
+        { "kind": "lines", "path": "a.txt", "version": v, "changes": [{ "from": 1, "to": 1, "expect": ["one"], "text": "1" }] },
+        { "kind": "replace", "path": "a.txt", "edits": [{ "old": "three", "new": "3" }] }
+    ] }));
+    assert!(!out.is_error, "{}", text(&h, &out));
+    assert_eq!(h.read_file("a.txt"), "1\ntwo\n3\n");
+}

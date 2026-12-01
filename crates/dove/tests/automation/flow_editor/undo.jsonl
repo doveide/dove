@@ -1,0 +1,24 @@
+// Drag-connect a port, drop a palette node, then Ctrl+Z twice: the graph is back where it started.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01"}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"sleep":500}
+{"save_state":"start"}
+{"drag_ports":["n3.then","n7.report"]}
+{"until":"workspace.flowEditor.wires.length","equals":13}
+{"expect":"workspace.flowEditor.wires[12].from","equals":"n3.then"}
+{"drag_palette":"runCommand","to":[760,820]}
+{"until":"workspace.flowEditor.nodes.length","equals":8}
+{"expect":"workspace.flowEditor.nodes[7].kind","equals":"runCommand"}
+{"shot":"undo-before"}
+{"cmd":"key","keys":"ctrl-z"}
+{"until":"workspace.flowEditor.nodes.length","equals":7}
+{"cmd":"key","keys":"ctrl-z"}
+{"until":"workspace.flowEditor.wires.length","equals":12}
+{"expect_state":"start","path":"workspace.flowEditor.nodes"}
+{"expect_state":"start","path":"workspace.flowEditor.wires"}
+{"cmd":"key","keys":"ctrl-shift-z"}
+{"until":"workspace.flowEditor.wires.length","equals":13}
+{"cmd":"key","keys":"ctrl-z"}
+{"until":"workspace.flowEditor.saved","equals":"saved","timeout":5000}
+{"idle":1000}

@@ -1,0 +1,1373 @@
+//! Live subagents of a session: ids, roles, models, status, activity and
+//! usage for `Event::Subagents`, and the [`Spawner`] the `task` tool runs
+//! batches through: in the background by default (the call returns at once
+//! and each result reaches the parent as a Flock bus message), or blocking.
+//! A background item can start while its call still streams
+//! ([`Spawner::start_early`]); the finished call adopts it, and one whose
+//! call never runs leaves without a trace ([`Spawner::settle`]).
+//!
+//! Each subagent is an in-memory [`Agent`] on its own thread. Its
+//! definition, the batch `context` and Flock's subagent preamble frame it;
+//! it runs headless (a call that would need the user is refused) and ends
+//! with `yield`. Its model comes from the task item (`model`, then `role`),
+//! then its definition (`model`, then `role`), then its parent, with roles
+//! anchored on the parent's model so a flock stays on one family. A
+//! background agent stops when its parent cancels or ends.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use dove_agent_model::{
+    Approval, Command, Event, Item, NodeState, Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage as UiUsage,
+};
+use dove_llm::{AbortSignal, Effort, Json, Model, Usage};
+
+use super::{
+    AgentDef, DEFAULT_AGENT, Started, SubagentSpawner, TaskResult, TaskSpec,
+    bus::{End, Member, SavedAgent},
+    isolation::{Isolation, Merged, MergeMode, PathMap},
+    policy,
+    watch::Watch,
+};
+use crate::{
+    agent_loop::{Agent, ChildOutcome, ChildSetup, Emit, Inbox, auto_effort::AutoEffort, clamp_effort, effort_name, model_id},
+    approval::ApprovalPolicy,
+    flow::{Compiled, FlowRun, McpAllow, NodePath, run::CopyRun},
+    roles::split_effort,
+    runtime::Shared,
+    session::Entry,
+    tools::{EditStore, Hosted, Scratch, Tool, task::{is_read_only, result_envelope, roster_agent}, yield_::YieldTool},
+};
+
+/// How many agents of one `task` call run at once outside a flow run (a
+/// run's gates hold its copies at once and agents at once instead).
+pub(crate) const MAX_CONCURRENCY: usize = 32;
+/// How often an agent waiting for a slot, or started early, looks at its
+/// abort signals.
+const POLL: Duration = Duration::from_millis(50);
+/// The status of an agent the user stopped ([`Command::StopWorker`]).
+const STOPPED_BY_USER: &str = "Stopped by the user";
+
+/// Subagents' approval requests, relayed to the session's UI (the IDE's
+/// approval card, the CLI's prompt) one at a time, first come first
+/// served; the others wait their turn.
+pub(crate) struct Desk {
+    /// The session's UI.
+    emit: Emit,
+    queue: Mutex<DeskQueue>,
+}
+
+#[derive(Default)]
+struct DeskQueue {
+    /// The request on screen.
+    shown: Option<Ticket>,
+    waiting: VecDeque<Ticket>,
+}
+
+struct Ticket {
+    approval: Approval,
+    /// The asking agent's inbox: the answer goes there as a `Respond`.
+    reply: mpsc::Sender<Inbox>,
+}
+
+impl Desk {
+    pub fn new(emit: Emit) -> Arc<Self> {
+        Arc::new(Self { emit, queue: Mutex::default() })
+    }
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, DeskQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue `approval` for the UI; the answer comes back through `reply`.
+    pub fn request(&self, approval: Approval, reply: mpsc::Sender<Inbox>) {
+        let mut queue = self.queue();
+        queue.waiting.push_back(Ticket { approval, reply });
+        self.show_next(&mut queue);
+    }
+
+    /// The UI answered `id` (the shown request, or one still queued, from
+    /// the worker's own watch view): hand it to its agent. False when `id`
+    /// isn't a relayed request (the lead's own dialogs).
+    pub fn answer(&self, id: &str, option: &str) -> bool {
+        self.relay(id, |approval| Command::Respond { approval, option: option.into() })
+    }
+
+    /// [`Self::answer`] for a guard's pause ([`Command::GuardAnswer`]).
+    pub fn answer_guard(&self, id: &str, answer: &dove_agent_model::GuardAnswer) -> bool {
+        self.relay(id, |approval| Command::GuardAnswer { approval, answer: answer.clone() })
+    }
+
+    fn relay(&self, id: &str, command: impl FnOnce(Arc<str>) -> Command) -> bool {
+        let mut queue = self.queue();
+        let ticket = if queue.shown.as_ref().is_some_and(|ticket| &*ticket.approval.id == id) {
+            let ticket = queue.shown.take();
+            (self.emit)(Event::ApprovalResolved { id: id.into() });
+            ticket
+        } else if let Some(at) = queue.waiting.iter().position(|ticket| &*ticket.approval.id == id) {
+            queue.waiting.remove(at)
+        } else {
+            return false;
+        };
+        if let Some(ticket) = ticket {
+            let _ = ticket.reply.send(Inbox::Ui(command(ticket.approval.id)));
+        }
+        self.show_next(&mut queue);
+        true
+    }
+
+    /// The asking agent stopped (abort, end): take its request back.
+    pub fn withdraw(&self, id: &str) {
+        let mut queue = self.queue();
+        queue.waiting.retain(|ticket| &*ticket.approval.id != id);
+        if queue.shown.as_ref().is_some_and(|ticket| &*ticket.approval.id == id) {
+            queue.shown = None;
+            (self.emit)(Event::ApprovalResolved { id: id.into() });
+            self.show_next(&mut queue);
+        }
+    }
+
+    fn show_next(&self, queue: &mut DeskQueue) {
+        if queue.shown.is_none()
+            && let Some(ticket) = queue.waiting.pop_front()
+        {
+            (self.emit)(Event::ApprovalRequested(ticket.approval.clone()));
+            queue.shown = Some(ticket);
+        }
+    }
+}
+
+/// Every subagent the session started, for `Event::Subagents`, and the
+/// inboxes of those running (to stop one's turn).
+pub(crate) struct Registry {
+    emit: Emit,
+    list: Mutex<Vec<Subagent>>,
+    running: Mutex<HashMap<Arc<str>, mpsc::Sender<Inbox>>>,
+}
+
+impl Registry {
+    pub fn new(emit: Emit) -> Arc<Self> {
+        Arc::new(Self { emit, list: Mutex::new(Vec::new()), running: Mutex::default() })
+    }
+
+    /// The user stops running agent `id`'s turn ([`Command::StopWorker`]),
+    /// `reason` being its result. False when no such agent runs.
+    pub fn stop_turn(&self, id: &str, reason: String) -> bool {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        running
+            .get(id)
+            .is_some_and(|inbox| inbox.send(Inbox::Ui(Command::StopWorker { name: id.into(), reason })).is_ok())
+    }
+
+    /// A resumed session's earlier agents, as the bus saved them, listed
+    /// again (finished; `interrupted` ones failed) and published once.
+    pub fn restore(&self, saved: Vec<SavedAgent>) {
+        if saved.is_empty() {
+            return;
+        }
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        for agent in saved {
+            if list.iter().any(|known| *known.id == *agent.name) {
+                continue;
+            }
+            list.push(restored(agent));
+        }
+        (self.emit)(Event::Subagents(list.clone()));
+    }
+
+    /// Register `name` (made unique), running definition `agent` (a copy of
+    /// flow node `node`), under `parent`, and publish.
+    fn add(&self, name: &str, agent: &str, task: &str, role: Option<&str>, model: Option<&Model>, parent: Option<&Arc<str>>, node: Option<&NodePath>) -> Arc<str> {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut id = name.to_owned();
+        let mut n = 2;
+        while list.iter().any(|known| *known.id == *id) {
+            id = format!("{name}-{n}");
+            n += 1;
+        }
+        let id: Arc<str> = id.into();
+        list.push(Subagent {
+            id: id.clone(),
+            name: id.to_string(),
+            task: task.to_owned(),
+            status: Status::Starting,
+            usage: UiUsage::default(),
+            role: role.map(Into::into),
+            model: model.map(model_id),
+            activity: None,
+            parent: parent.cloned(),
+            agent: Some(agent.into()),
+            node: node.cloned(),
+        });
+        (self.emit)(Event::Subagents(list.clone()));
+        id
+    }
+
+    /// An earlier agent of the session (finished or stopped) comes back
+    /// under its name (listed again if this session hadn't listed it yet).
+    fn revive(&self, name: &str, agent: &str, task: &str, role: Option<&str>, model: Option<&Model>, parent: Option<&Arc<str>>, node: Option<&NodePath>) -> Arc<str> {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(known) = list.iter_mut().find(|known| *known.id == *name) else {
+            drop(list);
+            return self.add(name, agent, task, role, model, parent, node);
+        };
+        known.task = task.to_owned();
+        known.status = Status::Starting;
+        known.role = role.map(Into::into);
+        known.model = model.map(model_id);
+        known.activity = None;
+        known.parent = parent.cloned();
+        known.agent = Some(agent.into());
+        known.node = node.cloned();
+        let id = known.id.clone();
+        (self.emit)(Event::Subagents(list.clone()));
+        id
+    }
+
+    /// Apply `change` and publish, unless it changed nothing.
+    fn update(&self, id: &str, change: impl FnOnce(&mut Subagent)) {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(subagent) = list.iter_mut().find(|subagent| &*subagent.id == id) {
+            let before = subagent.clone();
+            change(subagent);
+            if *subagent != before {
+                (self.emit)(Event::Subagents(list.clone()));
+            }
+        }
+    }
+
+    /// Forget `id` (an agent that leaves no trace) and publish.
+    fn remove(&self, id: &str) {
+        let mut list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        list.retain(|subagent| &*subagent.id != id);
+        (self.emit)(Event::Subagents(list.clone()));
+    }
+
+    /// What `id` has used so far: nothing for an agent that just started,
+    /// its earlier life's total for one that was sent on.
+    fn usage_of(&self, id: &str) -> UiUsage {
+        let list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        list.iter().find(|subagent| &*subagent.id == id).map(|subagent| subagent.usage.clone()).unwrap_or_default()
+    }
+
+    /// Pass an event to the session's UI.
+    fn forward(&self, event: Event) {
+        (self.emit)(event);
+    }
+}
+
+/// A saved agent as `Event::Subagents` lists it.
+fn restored(agent: SavedAgent) -> Subagent {
+    let status = match agent.status.as_str() {
+        "done" => Status::Done,
+        "failed" => Status::Failed("failed".into()),
+        // `running` can't be: the bus marks those `interrupted` on resume.
+        _ => Status::Failed("interrupted when dove closed".into()),
+    };
+    Subagent {
+        id: agent.name.as_str().into(),
+        name: agent.name,
+        task: agent.task,
+        status,
+        usage: UiUsage::default(),
+        role: agent.role.map(Into::into),
+        model: None,
+        activity: agent.activity,
+        parent: None,
+        agent: Some(agent.agent.into()),
+        node: None,
+    }
+}
+
+/// What a task item runs as, worked out before the batch starts.
+struct Plan {
+    def: AgentDef,
+    model: Model,
+    effort: Option<Effort>,
+    /// Its own Auto ([`Spawner::auto`]).
+    auto: Option<AutoEffort>,
+    role: Option<String>,
+    /// The flow node it is a copy of, in the flow the batch started on.
+    node: NodePath,
+    flow: Arc<Compiled>,
+}
+
+/// One task item, ready to run: its id, spec, plan and seat on the bus.
+struct Job {
+    id: Arc<str>,
+    spec: TaskSpec,
+    plan: Result<Plan, String>,
+    seat: Option<Arc<Member>>,
+    /// What a revived agent continues from.
+    revival: Option<Revival>,
+}
+
+/// What the session saved of an agent that `resume` brings back.
+struct Revival {
+    /// Its transcript.
+    history: Vec<Entry>,
+    /// The preamble it ran with; `None` when it was saved before preambles
+    /// were kept.
+    preamble: Option<String>,
+    /// It had yielded, rather than been stopped.
+    finished: bool,
+}
+
+/// Room for [`MAX_CONCURRENCY`] running agents of one `task` call.
+#[derive(Default)]
+struct Slots {
+    taken: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A taken slot, given back when dropped.
+struct Slot(Arc<Slots>);
+
+impl Slots {
+    /// Wait for a free slot; `None` when `abort` fires first.
+    fn take(self: &Arc<Self>, abort: &AbortSignal) -> Option<Slot> {
+        let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        while *taken >= MAX_CONCURRENCY {
+            if abort.is_aborted() {
+                return None;
+            }
+            taken = self.freed.wait_timeout(taken, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        *taken += 1;
+        Some(Slot(self.clone()))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        *self.0.taken.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The `task` calls of one response: the slots each call's agents share,
+/// and the agents started while their call streamed.
+#[derive(Default)]
+pub(crate) struct Calls {
+    calls: Mutex<HashMap<String, CallAgents>>,
+    /// What dropped agents used, until the agent loop counts it.
+    dropped: Mutex<Vec<Usage>>,
+}
+
+impl Calls {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, CallAgents>> {
+        self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Default)]
+struct CallAgents {
+    slots: Arc<Slots>,
+    /// The `context` its early agents started with.
+    context: String,
+    early: Vec<Early>,
+    /// How many early agents it adopted edit the lead's tree.
+    editing: usize,
+}
+
+/// An agent started while its call streamed, until the call adopts it.
+struct Early {
+    /// Its item's index in the call, and the item.
+    index: usize,
+    spec: TaskSpec,
+    started: Started,
+    id: Arc<str>,
+    seat: Option<Arc<Member>>,
+    edits: bool,
+    /// Stops it alone; its parent's cancel and end fire it too.
+    abort: AbortSignal,
+    thread: Option<thread::JoinHandle<TaskResult>>,
+}
+
+/// Spawns the children of one agent, from a snapshot of its state when the
+/// batch started.
+#[derive(Clone)]
+pub(crate) struct Spawner {
+    pub shared: Arc<Shared>,
+    pub cwd: PathBuf,
+    /// The parent's model and effort: the anchor for roles and the
+    /// fallback for children.
+    pub model: Option<Model>,
+    pub effort: Option<Effort>,
+    /// The parent runs Auto: its helpers start at its level and run Auto
+    /// too (this is theirs to start from), unless something pins theirs.
+    pub auto: Option<AutoEffort>,
+    /// The parent's policies, without its session grants.
+    pub policy: ApprovalPolicy,
+    pub depth: usize,
+    pub registry: Arc<Registry>,
+    pub snapshots: Arc<EditStore>,
+    pub artifacts_dir: PathBuf,
+    /// The session's scratch folder, shared with its workers.
+    pub scratch: Arc<Scratch>,
+    /// The parent's seat on the Flock bus; its workers join under it.
+    pub flock: Option<Arc<Member>>,
+    /// Stops the parent's background agents (its cancel, its end).
+    pub background_abort: AbortSignal,
+    /// The session's approval desk: children's requests reach its UI.
+    pub desk: Option<Arc<Desk>>,
+    /// The parent's name; `None` for the lead.
+    pub parent: Option<Arc<str>>,
+    /// The session's id (or a stand-in): isolated agents' copies live in
+    /// `agent_dir/worktrees/<session>`.
+    pub session: String,
+    /// The `task` calls it ran or is about to run.
+    pub calls: Arc<Calls>,
+    /// The flow node whose children it spawns (`None`: the conductor,
+    /// which runs nodes by path, [`Self::run_node`]).
+    pub node: Option<NodePath>,
+    /// The flow run its agents belong to: its gates, budget and events.
+    pub run: Option<Arc<FlowRun>>,
+    /// The parent's static system block: its children send it byte for
+    /// byte, so their first request reads the cache the lead wrote.
+    pub static_block: Option<String>,
+    /// The parent was asked for a review (by the user, or in its own
+    /// assignment): review agents start whatever the change.
+    pub review_asked: bool,
+}
+
+impl SubagentSpawner for Spawner {
+    fn run_batch(&self, call: &str, context: &str, tasks: Vec<TaskSpec>, abort: &AbortSignal) -> Vec<TaskResult> {
+        let jobs = self.prepare(tasks);
+        let (slots, _) = self.call_slots(call);
+        // The tool call returns the results; the bus copy is history.
+        self.run_jobs(&jobs, context, &slots, 0, abort, true)
+    }
+
+    fn spawn_batch(&self, call: &str, context: &str, tasks: Vec<TaskSpec>) -> Vec<Started> {
+        let jobs = self.prepare(tasks);
+        let started = jobs.iter().map(started_of).collect();
+        let (slots, editing) = self.call_slots(call);
+        let spawner = self.clone();
+        let context = context.to_owned();
+        let spawned = thread::Builder::new().name("dove-flock-batch".into()).spawn(move || {
+            let abort = spawner.background_abort.clone();
+            spawner.run_jobs(&jobs, &context, &slots, editing, &abort, false);
+        });
+        if let Err(error) = spawned {
+            log::error!("can't start the background batch: {error}");
+        }
+        started
+    }
+
+    fn adopt(&self, call: &str, context: &str, tasks: &[TaskSpec]) -> Vec<Option<Started>> {
+        let mut adopted = vec![None; tasks.len()];
+        let dropped = {
+            let mut calls = self.calls.lock();
+            let Some(entry) = calls.get_mut(call) else { return adopted };
+            let early = std::mem::take(&mut entry.early);
+            let (kept, dropped): (Vec<Early>, Vec<Early>) = early
+                .into_iter()
+                .partition(|early| entry.context == context && tasks.get(early.index) == Some(&early.spec));
+            for early in kept {
+                entry.editing += usize::from(early.edits);
+                adopted[early.index] = Some(early.started);
+            }
+            dropped
+        };
+        // Before the rest start: their names are free again.
+        self.drop_early(dropped);
+        adopted
+    }
+
+    fn declined(&self, tasks: &[TaskSpec]) -> Option<String> {
+        if !self.shared.flow().is_builtin() {
+            return None;
+        }
+        policy::review_declined(tasks, self.review_asked, || policy::Change::of_tree(&self.cwd))
+    }
+}
+
+/// What `spawn_batch` reports of `job`.
+fn started_of(job: &Job) -> Started {
+    Started {
+        id: job.id.to_string(),
+        agent: job.spec.agent.clone().unwrap_or_else(|| DEFAULT_AGENT.to_owned()),
+        model: job.plan.as_ref().ok().map(|plan| match plan.effort {
+            Some(effort) => format!("{}:{}", model_id(&plan.model), effort_name(effort)),
+            None => model_id(&plan.model).to_string(),
+        }),
+        error: job.plan.as_ref().err().cloned(),
+    }
+}
+
+impl Spawner {
+    /// Start `spec`, item `index` of `call`, while the call still streams:
+    /// as the finished call would start it, but on its own, so that it can
+    /// be dropped ([`Self::settle`]) or adopted ([`SubagentSpawner::adopt`]).
+    /// Whether another agent of the call will edit the lead's tree too
+    /// isn't known yet, so one that edits it is told it shares it.
+    pub fn start_early(&self, call: &str, context: &str, index: usize, spec: TaskSpec) {
+        // One the call will refuse (not an agent this one hands work to, or
+        // a review it declines) never starts.
+        if self.agent_name(&self.shared.flow(), index, &spec).is_err() || self.declined(std::slice::from_ref(&spec)).is_some() {
+            return;
+        }
+        let Some(job) = self.prepare(vec![spec.clone()]).pop() else { return };
+        let (started, edits, id, seat) = (started_of(&job), edits_lead_tree(&job), job.id.clone(), job.seat.clone());
+        let slots = {
+            let mut calls = self.calls.lock();
+            let entry = calls.entry(call.to_owned()).or_default();
+            if entry.early.is_empty() {
+                entry.context = context.to_owned();
+            }
+            entry.slots.clone()
+        };
+        let abort = AbortSignal::default();
+        let (spawner, own, context) = (self.clone(), abort.clone(), context.to_owned());
+        let spawned = thread::Builder::new().name("dove-flock-early".into()).spawn(move || {
+            let (relayed, parent) = (own.clone(), spawner.background_abort.clone());
+            thread::spawn(move || {
+                while !relayed.is_aborted() {
+                    if parent.is_aborted() {
+                        relayed.abort();
+                    }
+                    thread::sleep(POLL);
+                }
+            });
+            let result = spawner.run_seated(&job, &context, &slots, true, &own, false);
+            // Ends the relay.
+            own.abort();
+            result
+        });
+        let thread = spawned.map_err(|error| log::error!("can't start {id} early: {error}")).ok();
+        let early = Early { index, spec, started, id, seat, edits, abort, thread };
+        self.calls.lock().entry(call.to_owned()).or_default().early.push(early);
+    }
+
+    /// The call's id changed (it was made unique) after its agents started.
+    pub fn rename_call(&self, from: &str, to: &str) {
+        let mut calls = self.calls.lock();
+        if let Some(call) = calls.remove(from) {
+            calls.insert(to.to_owned(), call);
+        }
+    }
+
+    /// Drop every agent started early that no call adopted, and forget the
+    /// calls. Returns what the agents dropped since the last time used.
+    pub fn settle(&self) -> Vec<Usage> {
+        let early: Vec<Early> = self.calls.lock().drain().flat_map(|(_, call)| call.early).collect();
+        self.drop_early(early);
+        std::mem::take(&mut *self.calls.dropped.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Stop `agents` without a trace: they tell nobody and leave the
+    /// registry, the bus and the saved agents; what they used is kept.
+    fn drop_early(&self, agents: Vec<Early>) {
+        for agent in &agents {
+            self.registry.remove(&agent.id);
+            if let Some(seat) = &agent.seat {
+                seat.discard();
+            }
+            agent.abort.abort();
+        }
+        let used: Vec<Usage> = agents
+            .into_iter()
+            .filter_map(|agent| agent.thread?.join().ok())
+            .map(|result| result.usage)
+            .collect();
+        self.calls.dropped.lock().unwrap_or_else(PoisonError::into_inner).extend(used);
+    }
+
+    /// `call`'s slots, and how many agents it adopted edit the lead's tree.
+    fn call_slots(&self, call: &str) -> (Arc<Slots>, usize) {
+        let mut calls = self.calls.lock();
+        let entry = calls.entry(call.to_owned()).or_default();
+        (entry.slots.clone(), entry.editing)
+    }
+
+    /// Register every item (so `Event::Subagents` lists it) and seat it on
+    /// the bus before any starts, so peers can reach each other from their
+    /// first step.
+    fn prepare(&self, tasks: Vec<TaskSpec>) -> Vec<Job> {
+        self.prepare_with(tasks, None)
+    }
+
+    /// [`Self::prepare`]; `fixed`: every item runs that node, whoever its
+    /// parent may hand work to (the conductor, a continuation's sibling).
+    fn prepare_with(&self, tasks: Vec<TaskSpec>, fixed: Option<&NodePath>) -> Vec<Job> {
+        let flow = self.shared.flow();
+        // Names the session's earlier agents used stay theirs (any of them
+        // can be revived under its own).
+        let taken = self.flock.as_ref().map(|parent| parent.saved_names()).unwrap_or_default();
+        tasks
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut spec)| {
+                let mut revival = None;
+                let mut peers = None;
+                let mut failure = None;
+                if let Some(name) = spec.resume.clone() {
+                    match self.flock.as_ref().map(|parent| parent.saved(&name)) {
+                        Some(Ok((saved, history))) => {
+                            spec.agent.get_or_insert(saved.agent);
+                            if spec.role.is_none() {
+                                spec.role = saved.role;
+                            }
+                            spec.name = Some(saved.name);
+                            peers = saved.peers;
+                            revival = Some(Revival { history, preamble: saved.preamble, finished: saved.status == "done" });
+                        },
+                        Some(Err(error)) => failure = Some(error),
+                        None => failure = Some("Resuming an agent needs the Flock bus.".to_owned()),
+                    }
+                }
+                let resolved = match fixed {
+                    Some(node) => {
+                        flow.agent(node).map(|agent| agent.def.name.clone()).ok_or_else(|| format!("No agent node `{node}` in this flow."))
+                    },
+                    None => self.agent_name(&flow, index, &spec),
+                };
+                let agent = match &resolved {
+                    Ok(agent) => agent.clone(),
+                    Err(_) => spec.agent.clone().unwrap_or_else(|| DEFAULT_AGENT.to_owned()),
+                };
+                spec.agent = Some(agent.clone());
+                let mut name = spec.name.clone().unwrap_or_else(|| default_name(&agent, index));
+                if spec.resume.is_none() {
+                    let base = name.clone();
+                    let mut n = 2;
+                    while taken.iter().any(|known| known.eq_ignore_ascii_case(&name)) {
+                        name = format!("{base}-{n}");
+                        n += 1;
+                    }
+                }
+                let plan = match (failure, resolved) {
+                    (Some(error), _) | (None, Err(error)) => Err(error),
+                    (None, Ok(agent)) => self.plan(&flow, fixed, &agent, &spec),
+                };
+                let (role, model, node) = match &plan {
+                    Ok(plan) => (plan.role.as_deref(), Some(&plan.model), Some(&plan.node)),
+                    Err(_) => (None, None, None),
+                };
+                let id = match spec.resume {
+                    Some(_) => self.registry.revive(&name, &agent, &spec.task, role, model, self.parent.as_ref(), node),
+                    None => self.registry.add(&name, &agent, &spec.task, role, model, self.parent.as_ref(), node),
+                };
+                if let Err(error) = &plan {
+                    self.registry.update(&id, |subagent| subagent.status = Status::Failed(error.as_str().into()));
+                }
+                if let (Some(run), Some(node)) = (&self.run, node) {
+                    run.copy_state(node, &id, NodeState::Queued);
+                }
+                let seat = match (&self.flock, &plan) {
+                    (Some(parent), Ok(plan)) => {
+                        let bus_role = plan.role.as_deref().or(plan.def.role.as_deref()).unwrap_or(&plan.def.name);
+                        let seat = parent.join_child(&id, bus_role, &model_id(&plan.model), Some(plan.node.clone()));
+                        if let Some(peers) = &peers {
+                            seat.revive_prompt_block(peers);
+                        }
+                        seat.record_start(&plan.def.name, plan.role.as_deref(), &spec.task);
+                        Some(seat)
+                    },
+                    _ => None,
+                };
+                Job { id, spec, plan, seat, revival }
+            })
+            .collect()
+    }
+
+    /// The agent `spec` (item `index`) names among this spawner's node's
+    /// children: in the built-in flow `worker` when it names none, as
+    /// Flock always did; in a user's flow the only child when there is one.
+    fn agent_name(&self, flow: &Compiled, index: usize, spec: &TaskSpec) -> Result<String, String> {
+        if flow.is_builtin() {
+            return Ok(spec.agent.clone().unwrap_or_else(|| DEFAULT_AGENT.to_owned()));
+        }
+        let roster: Vec<String> = flow.children_of(self.node.as_ref()).iter().map(|child| child.def.name.clone()).collect();
+        roster_agent(index, spec.agent.as_deref(), &roster)
+    }
+
+    /// Run `jobs` to completion, each once it has a seat (its run's, else
+    /// a slot of its call); results in job order. `editing`: the call's
+    /// agents already running that edit the lead's tree.
+    fn run_jobs(&self, jobs: &[Job], context: &str, slots: &Arc<Slots>, editing: usize, abort: &AbortSignal, quiet: bool) -> Vec<TaskResult> {
+        // Two or more of them editing the lead's tree at once: each is told.
+        let shared_tree = editing + jobs.iter().filter(|job| edits_lead_tree(job)).count() >= 2;
+        let results: Vec<Mutex<Option<TaskResult>>> = jobs.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        // A run's gates queue its copies (each listed as queued meanwhile).
+        let workers = if self.run.is_some() { jobs.len() } else { jobs.len().min(MAX_CONCURRENCY) };
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(job) = jobs.get(index) else { return };
+                        let result = self.run_seated(job, context, slots, shared_tree, abort, quiet);
+                        *results[index].lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+                    }
+                });
+            }
+        });
+        results
+            .into_iter()
+            .map(|result| result.into_inner().unwrap_or_else(PoisonError::into_inner).expect("every task ran"))
+            .collect()
+    }
+
+    /// Run `job` once it has a seat: its run's (copies at once of its node,
+    /// agents at once of the run), else a slot of its call. Stopped while
+    /// it waited, it ends as stopped all the same.
+    fn run_seated(&self, job: &Job, context: &str, slots: &Arc<Slots>, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
+        match (&self.run, &job.plan) {
+            (Some(run), Ok(plan)) => {
+                let _seat = run.admit(&plan.node, abort);
+                self.run_one(job, context, shared_tree, abort, quiet)
+            },
+            _ => {
+                let _slot = slots.take(abort);
+                self.run_one(job, context, shared_tree, abort, quiet)
+            },
+        }
+    }
+
+    /// Run one copy of flow node `node` to its end on this thread, as a
+    /// child of this spawner's agent: registered, seated, admitted, its
+    /// continuation run, finished. For the agents the flow itself starts
+    /// (the conductor's, a continuation's sibling).
+    pub fn run_node(&self, node: &NodePath, task: String, context: &str, abort: &AbortSignal) -> TaskResult {
+        let spec = TaskSpec {
+            name: None,
+            agent: None,
+            task,
+            role: None,
+            model: None,
+            effort: None,
+            output_schema: None,
+            resume: None,
+            isolated: false,
+            merge: None,
+        };
+        let jobs = self.prepare_with(vec![spec], Some(node));
+        self.run_jobs(&jobs, context, &Arc::default(), 0, abort, true).pop().expect("one job ran")
+    }
+
+    /// The definition and model an item running `agent` (a child of this
+    /// spawner's node, or `fixed`) runs with.
+    fn plan(&self, flow: &Arc<Compiled>, fixed: Option<&NodePath>, agent: &str, spec: &TaskSpec) -> Result<Plan, String> {
+        let child = match fixed {
+            Some(node) => flow.agent(node),
+            None => flow.child_named(self.node.as_ref(), agent),
+        };
+        let Some(child) = child else {
+            let known: Vec<&str> = flow.children_of(self.node.as_ref()).iter().map(|child| child.def.name.as_str()).collect();
+            return Err(format!("Unknown agent `{agent}`. Available: {}.", known.join(", ")));
+        };
+        // The parent picks a model per task where the flow lets it (and in
+        // the built-in flow, where an explicit one was always honoured).
+        let picks = child.parent_picks_model || flow.is_builtin();
+        let (model, effort, auto, role) = self.child_model(spec, &child.def, picks).ok_or("No model is available for the agent.")?;
+        Ok(Plan { def: child.def.clone(), model, effort, auto, role, node: child.path.clone(), flow: flow.clone() })
+    }
+
+    /// Run one job (`shared_tree`: its batch has several agents editing the
+    /// lead's tree); its result also goes to the parent over the bus
+    /// (`quiet`: already read, for a blocking batch). In a flow run, the
+    /// copy's continuation (tests, retries, a sibling) runs before its
+    /// parent reads the result.
+    fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
+        let Job { id, spec, plan, seat, revival } = job;
+        let started = Instant::now();
+        let agent_name = spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned();
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => {
+                return TaskResult {
+                    id: id.to_string(),
+                    agent: agent_name,
+                    model: None,
+                    exit_code: 1,
+                    output: error.clone(),
+                    structured_output: None,
+                    usage: Usage::default(),
+                    duration: started.elapsed(),
+                };
+            },
+        };
+        let copy_ended = |result: &TaskResult| {
+            if let Some(run) = &self.run {
+                let state = if result.exit_code == 0 { NodeState::Done } else { NodeState::Failed(result.output.as_str().into()) };
+                run.copy_state(&plan.node, id, state);
+            }
+        };
+        // Stopped before it began (its call was dropped, or its parent
+        // cancelled while it waited for a slot): ended as the agent would
+        // have, without asking the model first.
+        if abort.is_aborted() {
+            let result = TaskResult {
+                id: id.to_string(),
+                agent: agent_name,
+                model: Some(model_id(&plan.model).to_string()),
+                exit_code: 1,
+                output: "Aborted.".to_owned(),
+                structured_output: None,
+                usage: Usage::default(),
+                duration: started.elapsed(),
+            };
+            self.registry.update(id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
+            copy_ended(&result);
+            if let Some(seat) = seat {
+                seat.finish(&result_envelope(&result), true, End::Stopped);
+            }
+            return result;
+        }
+        let def = &plan.def;
+        let node = plan.flow.agent(&plan.node);
+        let schema = spec.output_schema.clone().or_else(|| def.output.clone());
+        let tools = self.child_tools(plan, schema.clone());
+        // A revived agent runs with the preamble it had: its system prompt
+        // is unchanged, so the provider's cache still holds its transcript.
+        let role = match revival.as_ref().and_then(|revival| revival.preamble.as_deref()) {
+            Some(saved) => saved.to_owned(),
+            None => {
+                let role = role_block(def, context, shared_tree && edits_lead_tree(job), schema.as_ref());
+                if let Some(seat) = seat {
+                    seat.record_preamble(&role);
+                }
+                role
+            },
+        };
+        let isolation = if spec.isolated || def.isolated {
+            let dir = self.shared.agent_dir.join("worktrees").join(&self.session);
+            match Isolation::create(&self.cwd, &dir, id) {
+                Ok(isolation) => Some(isolation),
+                Err(error) => {
+                    let result = TaskResult {
+                        id: id.to_string(),
+                        agent: agent_name,
+                        model: Some(model_id(&plan.model).to_string()),
+                        exit_code: 1,
+                        output: format!("Couldn't give {id} its own copy of the project: {error}"),
+                        structured_output: None,
+                        usage: Usage::default(),
+                        duration: started.elapsed(),
+                    };
+                    self.registry.update(id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
+                    copy_ended(&result);
+                    if let Some(seat) = seat {
+                        seat.finish(&result_envelope(&result), quiet, End::Failed);
+                    }
+                    return result;
+                },
+            }
+        } else {
+            None
+        };
+        let paths = isolation.as_ref().map(Isolation::map);
+        // How its change goes back, fixed when it starts: with `review` its
+        // edits wait in its copy for the user and are none of the lead's
+        // tree until merged.
+        let merge = spec
+            .merge
+            .or_else(|| node.and_then(|node| node.merge))
+            .unwrap_or_else(|| self.shared.live_settings().isolation_merge);
+        let held = isolation.is_some() && merge == MergeMode::Review;
+
+        let registry = self.registry.clone();
+        let child_id = id.clone();
+        let recorder = seat.clone();
+        let last_activity = Mutex::new(String::new());
+        // A revived agent counts from nothing again: what it used before
+        // stays in its total.
+        let earlier = self.registry.usage_of(id);
+        let emit_paths = paths.clone();
+        // Its own transcript, for watching it.
+        let forward = self.registry.clone();
+        let watch = Watch::start(id.clone(), Arc::new(move |event| forward.forward(event)));
+        let watcher = watch.clone();
+        let emit: Emit = Arc::new(move |event| {
+            // An isolated agent's paths, as the lead's tree has them.
+            let event = match (&emit_paths, event) {
+                (Some(map), Event::ItemAdded(Item::Tool(call))) => Event::ItemAdded(Item::Tool(in_main_tree(map, call))),
+                (Some(map), Event::ItemUpdated(Item::Tool(call))) => Event::ItemUpdated(Item::Tool(in_main_tree(map, call))),
+                (_, event) => event,
+            };
+            let watched = matches!(
+                event,
+                Event::ItemAdded(_)
+                    | Event::ItemUpdated(_)
+                    | Event::TextDelta { .. }
+                    | Event::Status(_)
+                    | Event::Usage(_)
+                    | Event::ApprovalRequested(_)
+                    | Event::ApprovalResolved { .. }
+            )
+            .then(|| event.clone());
+            match event {
+                Event::Usage(usage) => registry.update(&child_id, |subagent| subagent.usage = on_top_of(&earlier, usage)),
+                Event::ItemAdded(Item::Tool(call)) | Event::ItemUpdated(Item::Tool(call)) => {
+                    // What it is doing and what it changed, for a revival
+                    // after a restart (which may cut a call off before it
+                    // even runs).
+                    let fresh = {
+                        let mut last = last_activity.lock().unwrap_or_else(PoisonError::into_inner);
+                        let fresh = *last != call.title || call.status == ToolStatus::Done;
+                        last.clone_from(&call.title);
+                        fresh
+                    };
+                    if fresh && let Some(seat) = &recorder {
+                        let files: Vec<String> = match (call.status, call.kind) {
+                            (ToolStatus::Done, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => {
+                                call.locations.iter().map(|path| path.to_string_lossy().replace('\\', "/")).collect()
+                            },
+                            _ => Vec::new(),
+                        };
+                        seat.record_activity(&call.title, &files);
+                    }
+                    // A worker's file changes join the session's changes
+                    // (`held` ones once the user merges them).
+                    if matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) {
+                        registry.forward(Event::WorkerTool { agent: child_id.clone(), call: call.clone(), held });
+                    }
+                    registry.update(&child_id, |subagent| subagent.activity = Some(call.title))
+                },
+                // Waiting for an approval, and back to work.
+                Event::Status(status @ (Status::NeedsYou | Status::Working)) => {
+                    registry.update(&child_id, |subagent| subagent.status = status)
+                },
+                _ => {},
+            }
+            if let Some(event) = watched {
+                watcher.event(event);
+            }
+        });
+        if let Some(run) = &self.run {
+            run.copy_state(&plan.node, id, NodeState::Running);
+        }
+        self.registry.update(id, |subagent| subagent.status = Status::Working);
+        let cwd = isolation.as_ref().map_or_else(|| self.cwd.clone(), |isolation| isolation.cwd().to_path_buf());
+        let mcp = match node {
+            Some(node) => node.mcp.clone(),
+            None if def.mcp => McpAllow::All,
+            None => McpAllow::None,
+        };
+        // The copy, from `history` (its own transcript when it goes on),
+        // run with `prompt` to its end.
+        let run_copy = |history: Vec<Entry>, prompt: String| {
+            let child = Agent::child(
+                self.shared.clone(),
+                ChildSetup {
+                    cwd: cwd.clone(),
+                    model: plan.model.clone(),
+                    effort: plan.effort,
+                    auto: plan.auto.clone(),
+                    tools: tools.clone(),
+                    role: role.clone(),
+                    policy: self.policy.clone(),
+                    depth: self.depth + 1,
+                    abort: abort.clone(),
+                    emit: emit.clone(),
+                    registry: self.registry.clone(),
+                    snapshots: self.snapshots.clone(),
+                    artifacts_dir: self.artifacts_dir.clone(),
+                    flock: seat.clone(),
+                    mcp: mcp.clone(),
+                    desk: self.desk.clone(),
+                    name: id.clone(),
+                    history,
+                    env: isolation.as_ref().map(Isolation::env).unwrap_or_default(),
+                    scratch: self.scratch.clone(),
+                    paths: paths.clone(),
+                    session: self.session.clone(),
+                    node: Some(plan.node.clone()),
+                    flow_run: self.run.clone(),
+                    budget_per_task: node.and_then(|node| node.budget_per_task),
+                    leads: node.is_some_and(|node| node.leads),
+                    static_block: self.static_block.clone(),
+                },
+            );
+            self.registry.running.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), child.inbox());
+            let outcome = child.run_child(prompt);
+            self.registry.running.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+            outcome
+        };
+        let prompt = match revival {
+            // Its saved preamble has the context of its first batch; this
+            // batch's comes with the instruction.
+            Some(revival) => {
+                revive_prompt(revival.finished, &spec.task, if revival.preamble.is_some() { context } else { "" })
+            },
+            None => user_prompt(&spec.task),
+        };
+        let result_of = |outcome: &ChildOutcome| TaskResult {
+            id: id.to_string(),
+            agent: agent_name.clone(),
+            model: Some(model_id(&plan.model).to_string()),
+            exit_code: outcome.exit_code,
+            output: outcome.output.clone(),
+            structured_output: outcome.structured.clone(),
+            usage: outcome.usage.clone(),
+            duration: started.elapsed(),
+        };
+        let outcome = run_copy(revival.as_ref().map(|revival| revival.history.clone()).unwrap_or_default(), prompt);
+        let mut result = result_of(&outcome);
+        let stopped_by_user = std::cell::Cell::new(outcome.stopped_by_user);
+        if let Some(run) = &self.run {
+            let transcript = Mutex::new(outcome.history);
+            // The same copy goes on from its transcript (the continuation's
+            // retry, with the failing tests as the instruction).
+            let rerun = |instruction: &str| {
+                let history = std::mem::take(&mut *transcript.lock().unwrap_or_else(PoisonError::into_inner));
+                self.registry.update(id, |subagent| subagent.status = Status::Working);
+                let outcome = run_copy(history, revive_prompt(true, instruction, ""));
+                stopped_by_user.set(outcome.stopped_by_user);
+                let result = result_of(&outcome);
+                *transcript.lock().unwrap_or_else(PoisonError::into_inner) = outcome.history;
+                result
+            };
+            let copy = CopyRun { node: &plan.node, agent: id, cwd: &cwd, abort, rerun: &rerun };
+            result = run.continuation(copy, result, self);
+        }
+        let stopped_by_user = stopped_by_user.get();
+        let status = match result.exit_code {
+            0 => Status::Done,
+            _ if stopped_by_user => Status::Failed(STOPPED_BY_USER.into()),
+            _ => Status::Failed(result.output.as_str().into()),
+        };
+        watch.event(Event::Status(status.clone()));
+        watch.stop();
+        self.registry.update(id, |subagent| {
+            subagent.status = status;
+            subagent.activity = None;
+        });
+        if let Some(isolation) = isolation {
+            let finished = result.exit_code == 0 && !abort.is_aborted();
+            let merged = isolation.finish(merge, finished);
+            let in_tree = matches!(merged, Merged::Nothing | Merged::Clean { .. } | Merged::Conflict { markers: true, .. });
+            if !in_tree {
+                self.registry.forward(Event::WorkerUnmerged { agent: id.clone() });
+            }
+            let report = merged.report();
+            result.output = if result.output.trim().is_empty() { report } else { format!("{}\n\n{report}", result.output) };
+        }
+        result.duration = started.elapsed();
+        copy_ended(&result);
+        if let Some(seat) = seat {
+            let end = if stopped_by_user { End::Stopped } else { outcome_end(result.exit_code, abort.is_aborted()) };
+            // An agent stopped by its parent's cancel tells nobody to wake;
+            // one the user stopped tells its parent.
+            seat.finish(&result_envelope(&result), quiet || (end == End::Stopped && !stopped_by_user), end);
+        }
+        result
+    }
+
+    /// The item's `model` and `role` (when the parent may pick: `picks`),
+    /// the definition's `model` list, the definition's `role`, else the
+    /// parent's model; roles are anchored on the parent's model. The
+    /// effort: the item's `effort`, else a selector suffix, else the
+    /// definition's `thinking`, else the parent's. Under Auto the parent
+    /// may ask (`effort`, a suffix on its own pick) for less than it thinks
+    /// with, never more; else what the user pinned (a configured role's
+    /// suffix, the definition's or flow node's `thinking`) holds, and
+    /// otherwise the child runs its own Auto from the parent's level. Also
+    /// returns the role that picked the model, if one did.
+    fn child_model(
+        &self,
+        spec: &TaskSpec,
+        def: &AgentDef,
+        picks: bool,
+    ) -> Option<(Model, Option<Effort>, Option<AutoEffort>, Option<String>)> {
+        let as_role = |role: &String| format!("@{role}");
+        let picked_by_parent = || spec.model.iter().cloned().chain(spec.role.iter().map(as_role));
+        let candidates = picks
+            .then(picked_by_parent)
+            .into_iter()
+            .flatten()
+            .map(|selector| (selector, true))
+            .chain(def.model.iter().cloned().map(|selector| (selector, false)))
+            .chain(def.role.iter().map(as_role).map(|selector| (selector, false)));
+        let anchor = self.model.as_ref();
+        let picked = candidates.into_iter().find_map(|(selector, by_parent)| {
+            let (model, suffix) = self.shared.resolve_model_for(&selector, anchor)?;
+            let role = selector.strip_prefix('@').map(|role| role.split(':').next().unwrap_or(role).to_owned());
+            // A suffix the parent wrote on its own pick is its choice.
+            let parents = by_parent && selector.split(',').any(|piece| split_effort(piece.trim()).1.is_some());
+            Some((model, suffix, role, parents))
+        });
+        let (model, suffix, role, parents_suffix) = match picked {
+            Some(found) => found,
+            None => (self.model.clone()?, None, None, false),
+        };
+        // `Some(None)`: off.
+        let thinking = def.thinking.map(Some);
+        let (asked, pinned) = match parents_suffix {
+            true => (spec.effort.map(Some).or(suffix), thinking),
+            false => (spec.effort.map(Some), suffix.or(thinking)),
+        };
+        let Some(auto) = &self.auto else {
+            let effort = clamp_effort(&model, asked.or(pinned).unwrap_or(self.effort));
+            return Some((model, effort, None, role));
+        };
+        let (effort, auto) = match (asked, pinned) {
+            (Some(lower), _) if lower < self.effort => (clamp_effort(&model, lower), None),
+            (_, Some(pinned)) => (clamp_effort(&model, pinned), None),
+            _ => (auto.level(&model), Some(auto.clone())),
+        };
+        Some((model, effort, auto, role))
+    }
+
+    /// What its flow node grants (every tool when its definition lists
+    /// none), `task` listing its own children unless it is as deep as the
+    /// flow goes, its host tools (`debug`), plus `yield`. MCP tools come
+    /// from its view of the session's frozen set.
+    fn child_tools(&self, plan: &Plan, schema: Option<Json>) -> Vec<Arc<dyn Tool>> {
+        let mut tools = self.shared.agent_tools(&plan.flow, Some(&plan.node), self.depth + 1);
+        if let Some(node) = plan.flow.agent(&plan.node) {
+            let hosted = self.shared.host_tools.iter().filter(|tool| node.host_tools.contains(&tool.name()));
+            tools.extend(hosted.map(|tool| Arc::new(Hosted(tool.clone())) as Arc<dyn Tool>));
+        }
+        tools.push(Arc::new(YieldTool::new(schema)));
+        tools
+    }
+}
+
+/// `Worker1`, `Runner2`, ...
+pub(crate) fn default_name(agent: &str, index: usize) -> String {
+    let mut chars = agent.chars();
+    let head: String = chars.next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
+    format!("{head}{}{}", chars.as_str(), index + 1)
+}
+
+/// The first user message of a subagent.
+fn user_prompt(assignment: &str) -> String {
+    format!("Your assignment:\n\n{assignment}")
+}
+
+/// The message a revived agent continues with, after its saved transcript:
+/// it had `finished` (yielded), or was stopped. `context` is the new
+/// batch's, for an agent whose preamble has its first batch's.
+fn revive_prompt(finished: bool, instruction: &str, context: &str) -> String {
+    let mut out = if finished {
+        format!("Your lead read your result and has more for you. Your work so far is above.\n\n{instruction}")
+    } else {
+        format!(
+            "You were stopped before you finished (dove restarted, or your lead or the user stopped you). Your work so far is above; \
+             check what is already done before redoing anything. Continue with this:\n\n{instruction}"
+        )
+    };
+    if !context.trim().is_empty() {
+        out.push_str(&format!("\n\nEvery agent in this batch got this context:\n\n{}", context.trim()));
+    }
+    out
+}
+
+/// Whether `job`'s agent edits the lead's own tree: it starts, can edit and
+/// has no copy of the project to itself.
+fn edits_lead_tree(job: &Job) -> bool {
+    job.plan.as_ref().is_ok_and(|plan| !is_read_only(&plan.def) && !(job.spec.isolated || plan.def.isolated))
+}
+
+/// How an agent with `exit_code` ended; `aborted` when its parent stopped it.
+fn outcome_end(exit_code: i32, aborted: bool) -> End {
+    match (exit_code, aborted) {
+        (_, true) => End::Stopped,
+        (0, false) => End::Done,
+        _ => End::Failed,
+    }
+}
+
+/// `now`, an agent's usage since it last started, on top of what it had
+/// used `earlier`: tokens and cost add up, the context is today's.
+fn on_top_of(earlier: &UiUsage, now: UiUsage) -> UiUsage {
+    UiUsage {
+        input_tokens: earlier.input_tokens + now.input_tokens,
+        output_tokens: earlier.output_tokens + now.output_tokens,
+        cache_read_tokens: earlier.cache_read_tokens + now.cache_read_tokens,
+        cost_usd: match (earlier.cost_usd, now.cost_usd) {
+            (None, None) => None,
+            (earlier, now) => Some(earlier.unwrap_or(0.) + now.unwrap_or(0.)),
+        },
+        ..now
+    }
+}
+
+/// `call` with its locations, diff and card in the lead's tree.
+fn in_main_tree(map: &PathMap, mut call: ToolCall) -> ToolCall {
+    for location in &mut call.locations {
+        *location = map.to_main(location);
+    }
+    if let Some(diff) = &mut call.diff {
+        diff.path = map.to_main(&diff.path);
+    }
+    if let Some(card) = &mut call.card {
+        card.paths_mut(|path| *path = map.to_main(path));
+    }
+    call
+}
+
+/// The heading the role block opens with, over a definition's body or a
+/// flow node's instructions.
+pub(crate) const ROLE_HEADING: &str = "# Your role";
+
+/// `body` under [`ROLE_HEADING`].
+pub(crate) fn role_text(body: &str) -> String {
+    format!("{ROLE_HEADING}\n{}", body.trim())
+}
+
+/// A subagent's role block, after the project block: its definition, the
+/// batch context, the shared-tree rule when other agents of the batch edit
+/// the same tree (`sharing`), and how to work for its parent and hand the
+/// result in. What comes before it is its lead's, byte for byte. A pure
+/// function of its inputs, so every agent of one batch and definition sends
+/// the same bytes and they share one cached prompt.
+fn role_block(def: &AgentDef, context: &str, sharing: bool, schema: Option<&Json>) -> String {
+    let mut out = role_text(&def.system_prompt);
+    out.push_str("\n\n");
+    if !context.trim().is_empty() {
+        out.push_str(&format!(
+            "# Batch context\nYour parent wrote this for every agent it started with you:\n\n{}\n\n",
+            context.trim()
+        ));
+    }
+    if sharing {
+        out.push_str(
+            "# Shared working tree\n\
+             Other agents of your batch are editing this same tree right now. Don't build, type-check or run tests: \
+             their half-made changes would fail your run, and your build would get in their way. Check your work by \
+             reading it. Your parent builds and tests once everyone has handed in, and sends each failure back to \
+             the agent that owns it. Edit only the files your assignment gives you; if you need a change elsewhere, \
+             ask the agent that owns the file, or your parent.\n\n",
+        );
+    }
+    out.push_str(
+        "# Working for your parent\n\
+         Another agent of this run, your parent, started you for this one assignment. You don't see its \
+         conversation or the user's: what you need is in your role, the batch context and your assignment. The \
+         guidance before the project block is the same for every agent of the run: where it names tools, use the \
+         ones you have; where it speaks of the user, your parent and your result take their place.\n\
+         Your parent sees what you hand in, nothing else. It will check your work, and it may send it back to you \
+         with a follow-up instruction; you then continue where you left off. If you are stuck on a decision only it \
+         can make, ask it (`ask_agent` to `@parent`) when you can reach it, and keep working on what the question \
+         doesn't block; otherwise take the conservative option and say so in your result.\n\n\
+         # Handing in\n\
+         `yield` hands your result to your parent and ends your run. A reply without a tool call doesn't hand \
+         anything in. Your parent reads your result, not your steps, and decides from it what to do next: lead \
+         with the outcome, then say what you changed (files), what you checked and how it came out, and what you \
+         left undone. Keep what you ran and saw apart from what you only expect, and label the second as \
+         unchecked.\n",
+    );
+    // The schema itself is the `result` parameter of `yield`, not repeated here.
+    out.push_str(match schema {
+        Some(_) => {
+            "Your result must match the schema of `result`. Put the object itself in `result`: not a JSON string, \
+             and nothing beside `result`. `yield` checks it and tells you what to fix.\n"
+        },
+        None => {
+            "Put your result in `result` (text or any JSON):\n\
+             - Without `part` the call is final. Leave out `result` and your last reply's text becomes the result, \
+             so you can write the report as a reply and then yield.\n\
+             - `part: [\"section\"]` (a list) hands in one part of a long result and keeps you running; the parts \
+             are kept in order until your final `yield`.\n"
+        },
+    });
+    out.push_str(
+        "If you can't do the assignment, `yield` with `failed` instead of `result`: say what stands in the way and \
+         quote what you saw that proves it, so your parent can decide without redoing your search.",
+    );
+    out
+}
+
+/// What the last reminder adds: there is no further one.
+const FINAL_REMINDER: &str = "\nThis was the last reminder. Reply once more without calling a tool and dove closes your \
+                              run, keeping that reply's text as what you hand in.";
+
+/// Added when a subagent's turn ends with neither a tool call nor a
+/// finished `yield`; the same text for the same `(count, max)`. Its first
+/// line labels the step in the worklog.
+pub(crate) fn yield_reminder(count: u32, max: u32) -> String {
+    let last = if count >= max { FINAL_REMINDER } else { "" };
+    format!(
+        "<system-reminder>\nReminder {count} of {max}: your reply had no tool call, so nothing was handed in.\n\
+         Only `yield` hands your work to your parent. Done: call `yield` with your result now. Not done: go on with \
+         your next tool call. Can't finish: `yield` with `failed` and say what stops you.{last}\n</system-reminder>"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn names_and_prompts() {
+        assert_eq!(default_name("runner", 0), "Runner1");
+        assert!(user_prompt("Fix it").ends_with("\n\nFix it"));
+        let def = AgentDef {
+            name: "runner".into(),
+            description: "d".into(),
+            tools: None,
+            role: Some("runner".into()),
+            model: Vec::new(),
+            thinking: None,
+            output: None,
+            mcp: true,
+            isolated: false,
+            system_prompt: "Look around.".into(),
+        };
+        let block = role_block(&def, "shared context", false, None);
+        let order = |block: &str, parts: &[&str]| {
+            let at: Vec<usize> = parts.iter().map(|part| block.find(part).unwrap_or_else(|| panic!("{part}: {block}"))).collect();
+            assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{parts:?} in order: {block}");
+        };
+        order(&block, &[ROLE_HEADING, "Look around.", "# Batch context", "shared context", "# Working for your parent", "# Handing in"]);
+        assert!(!block.contains("# Shared working tree") && !block.contains("```json"));
+        assert!(block.contains("`part`"), "without a schema, the part option is explained");
+        // Agents that share the tree are told so after the context, before the rest.
+        let sharing = role_block(&def, "shared context", true, None);
+        order(&sharing, &["shared context", "# Shared working tree", "# Working for your parent"]);
+        assert_eq!(sharing, role_block(&def, "shared context", true, None), "one batch, one text");
+        let schema = serde_json::json!({"properties": {"summary": {"type": "string"}}});
+        let structured = role_block(&def, " ", false, Some(&schema));
+        assert!(!structured.contains("# Batch context"), "a blank context is left out");
+        // The output schema lives in `yield`'s `result` parameter, not in the prompt.
+        assert!(structured.contains("the schema of `result`") && !structured.contains("summary"), "{structured}");
+        assert_eq!(role_text(" Look around.\n"), format!("{ROLE_HEADING}\nLook around."));
+        // A finished agent isn't told it was stopped; the new batch's context follows the instruction.
+        assert_eq!(
+            revive_prompt(true, "fix the test", " "),
+            "Your lead read your result and has more for you. Your work so far is above.\n\nfix the test"
+        );
+        let stopped = revive_prompt(false, "fix the test", "The build is green.\n");
+        assert!(stopped.starts_with("You were stopped before you finished (dove restarted, or your lead or the user stopped you)."), "{stopped}");
+        assert!(
+            stopped.ends_with("Continue with this:\n\nfix the test\n\nEvery agent in this batch got this context:\n\nThe build is green."),
+            "{stopped}"
+        );
+        let reminder = yield_reminder(2, 3);
+        assert!(reminder.starts_with("<system-reminder>") && reminder.contains("2 of 3") && reminder == yield_reminder(2, 3));
+        assert!(!reminder.contains(FINAL_REMINDER) && yield_reminder(3, 3).contains(FINAL_REMINDER));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let registry = Registry::new(Arc::new(move |event| sink.lock().unwrap().push(event)));
+        let first = registry.add("Runner1", "runner", "a", Some("runner"), None, None, Some(&"runner".into()));
+        let lead_of_second: Arc<str> = "Runner1".into();
+        let second = registry.add("Runner1", "reviewer", "b", None, None, Some(&lead_of_second), None);
+        assert_eq!((&*first, &*second), ("Runner1", "Runner1-2"));
+        registry.update(&second, |subagent| subagent.status = Status::Done);
+        let published = events.lock().unwrap().len();
+        registry.update(&second, |subagent| subagent.status = Status::Done);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), published, "an update that changes nothing isn't published");
+        assert!(matches!(events.last(), Some(Event::Subagents(list))
+            if list[1].status == Status::Done && list[0].role.as_deref() == Some("runner")
+                && list[0].parent.is_none() && list[1].parent.as_deref() == Some("Runner1")
+                && list[0].agent.as_deref() == Some("runner") && list[1].agent.as_deref() == Some("reviewer")));
+    }
+}

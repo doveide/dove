@@ -1,0 +1,1 @@
+Above, inside `<conversation>`, is the part of the session about to be removed from the agent's context. Its paragraphs are labelled `User:`, `Assistant:` (the agent's replies), `Assistant (reasoning):` (its reasoning), `Assistant called:` (a tool call) and `Tool result (tool):` (results cut to 3,000 characters). Write the agent's notes on it.

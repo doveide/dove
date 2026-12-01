@@ -1,0 +1,90 @@
+//! LSP base-protocol framing: a `Content-Length` header block, a blank
+//! line, then that many bytes of JSON.
+
+use std::io::{self, BufRead, Write};
+
+/// A message larger than this is a broken stream, not a real message.
+const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+
+/// Read one message body. `None` at a clean end of stream.
+pub(crate) fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut length: Option<usize> = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let header = line.trim_end_matches(['\r', '\n']);
+        if header.is_empty() {
+            match length {
+                Some(_) => break,
+                // Stray blank lines between messages.
+                None => continue,
+            }
+        }
+        let Some((name, value)) = header.split_once(':') else {
+            return Err(invalid(format!("bad header line {header:?}")));
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let value: usize = value
+                .trim()
+                .parse()
+                .map_err(|_| invalid(format!("bad Content-Length {value:?}")))?;
+            if value > MAX_MESSAGE {
+                return Err(invalid(format!("message of {value} bytes")));
+            }
+            length = Some(value);
+        }
+        // Content-Type is always JSON in UTF-8; other headers are ignored.
+    }
+    let mut body = vec![0; length.unwrap_or_default()];
+    reader.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+/// Write one message body with its header.
+pub(crate) fn write_message(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(body)?;
+    writer.flush()
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn round_trip() {
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, br#"{"a":1}"#).unwrap();
+        write_message(&mut bytes, "{\"é\":2}".as_bytes()).unwrap();
+        assert!(bytes.starts_with(b"Content-Length: 7\r\n\r\n{\"a\":1}"));
+        let mut reader = Cursor::new(bytes);
+        assert_eq!(read_message(&mut reader).unwrap().unwrap(), br#"{"a":1}"#);
+        assert_eq!(read_message(&mut reader).unwrap().unwrap(), "{\"é\":2}".as_bytes());
+        assert!(read_message(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn other_headers_and_case() {
+        let raw = b"content-length: 2\r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}";
+        let mut reader = Cursor::new(&raw[..]);
+        assert_eq!(read_message(&mut reader).unwrap().unwrap(), b"{}");
+    }
+
+    #[test]
+    fn broken_streams() {
+        let mut reader = Cursor::new(&b"Content-Length: x\r\n\r\n"[..]);
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let mut reader = Cursor::new(&b"Content-Length: 10\r\n\r\n{}"[..]);
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        let mut reader = Cursor::new(&b"garbage\r\n"[..]);
+        assert_eq!(read_message(&mut reader).unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+}

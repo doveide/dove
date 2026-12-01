@@ -1,0 +1,29 @@
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"kestrel","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\src\\lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.exe","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.pdb"],"executable":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.exe","fresh":true}
+{"reason":"build-finished","success":true}
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.01s
+     Running unittests src\lib.rs (target\debug\deps\kestrel-41cdf8625795d085.exe)
+
+running 2 tests
+test top_level_works ... ok
+test grid::tests::resize_keeps_scrollback ... FAILED
+
+failures:
+
+---- grid::tests::resize_keeps_scrollback stdout ----
+resizing to 80x24
+
+thread 'grid::tests::resize_keeps_scrollback' (31244) panicked at kestrel\src\grid\mod.rs:12:9:
+assertion `left == right` failed: scrollback lost lines on shrink
+  left: 9976
+ right: 10000
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    grid::tests::resize_keeps_scrollback
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p kestrel --lib`
+error: 1 target failed:
+    `-p kestrel --lib`

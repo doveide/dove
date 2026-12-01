@@ -1,0 +1,21 @@
+// IDA Agent's tools sheet with Slack unfolded, then the Report to you sheet, beside flock-flow-tools.png.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01","settings":{}}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"sleep":500}
+{"click_node":"n5"}
+{"until":"workspace.flowEditor.selection.nodes","equals":["n5"]}
+{"click_target":"tool-chip"}
+{"until":"workspace.flowEditor.inspector.sheet","equals":"tools"}
+{"sleep":1500}
+{"shot":"tools-sheet","design":"tools"}
+{"cmd":"key","keys":"escape"}
+{"until":"workspace.flowEditor.inspector.sheet","equals":null}
+{"click_node":"n7"}
+{"until":"workspace.flowEditor.inspector.sheet","equals":"report"}
+{"sleep":800}
+{"shot":"report-sheet","design":"tools"}
+{"cmd":"key","keys":"escape"}
+{"until":"workspace.flowEditor.inspector.sheet","equals":null}
+{"sleep":800}
+{"idle":1000}

@@ -1,0 +1,664 @@
+# The whole dove patch of gpui-base and gpui-component, against
+# gpui-component@39ab849a93b5f15507b969164d49891db8d5b470 (crates/base and
+# crates/component). Apply to fresh copies from vendor/:
+#   git apply --directory=vendor/gpui-component vendor/gpui-component/editor-gutter.patch
+diff --git a/gpui-base/Cargo.toml b/gpui-base/Cargo.toml
+--- a/gpui-base/Cargo.toml
++++ b/gpui-base/Cargo.toml
+@@ -1,3 +1,7 @@
++# dove: vendored from gpui-component@39ab849 (crates/base) and patched; see
++# vendor/README.md. Workspace inheritance is written out with the values of
++# gpui-component's workspace manifest, and the dev-dependencies, benches and
++# workspace lints are dropped, so this builds outside its own workspace.
+ [package]
+ description = "Behavior, interaction, and infrastructure foundations for GPUI applications."
+ keywords = ["desktop", "gpui", "ui", "foundation"]
+@@ -11,19 +15,11 @@ homepage = "https://gpui-kit.com"
+ documentation = "https://docs.rs/gpui-base"
+ version = "0.9.1"
+ publish = true
+-edition.workspace = true
++edition = "2024"
+ 
+ [lib]
+ doctest = false
+ 
+-[[bench]]
+-name = "motion"
+-harness = false
+-
+-[[bench]]
+-name = "text_view_scroll"
+-harness = false
+-
+ [features]
+ gpui-fast = ["dep:gpui-fast"]
+ decimal = ["dep:rust_decimal"]
+@@ -31,63 +27,56 @@ test-support = ["gpui/test-support", "gpui-fast?/test-support"]
+ inspector = ["gpui_macros/inspector", "gpui/inspector", "gpui-fast?/inspector"]
+ 
+ [dependencies]
+-anyhow.workspace = true
++anyhow = "1"
+ aho-corasick = "1.1.3"
+ chrono = "0.4.38"
+ data-url = "0.3"
+ futures = "0.3"
+-gpui.workspace = true
+-gpui-fast = { workspace = true, optional = true }
+-gpui_macros.workspace = true
+-instant.workspace = true
++gpui = { package = "gpui-pre", version = "=0.3.12" }
++gpui-fast = { package = "gpui-fast", version = "0.1.14", features = ["windows-manifest-provided-by-host"], optional = true }
++gpui_macros = { package = "gpui-pre-macros", version = "=0.3.12" }
++instant = { version = "0.1", features = ["wasm-bindgen"] }
+ itertools = "0.13.0"
+-lsp-types.workspace = true
++lsp-types = { version = "0.97.0", features = ["proposed"] }
+ markdown = { version = "1.0.0", features = ["serde"] }
+ html5ever = "0.27"
+ markup5ever_rcdom = "0.3.0"
+ num-traits = "0.2"
+-ropey.workspace = true
++ropey = { version = "=2.0.0-beta.1", features = [
++    "metric_chars",
++    "metric_lines_lf",
++    "metric_utf16",
++] }
+ regex = "1"
+ rust_decimal = { version = "1.37.0", optional = true }
+-schemars.workspace = true
+-serde.workspace = true
+-serde_json.workspace = true
+-smallvec.workspace = true
+-sum-tree.workspace = true
+-tracing.workspace = true
++schemars = "1"
++serde = { version = "1.0.219", features = ["derive"] }
++serde_json = "1"
++smallvec = "1"
++sum-tree = { package = "gpui-pre-sum-tree", version = "=0.3.12" }
++tracing = "0.1.41"
+ unicode-linebreak = "0.1.5"
+ unicode-segmentation = "1.12.0"
+ web-time = "1"
+ 
+ [target.'cfg(not(target_family = "wasm"))'.dependencies]
+-smol.workspace = true
++smol = "2"
+ 
+ [target.'cfg(target_family = "wasm")'.dependencies]
+ async-channel = "2.3.1"
+ 
+ [target.'cfg(target_os = "macos")'.dependencies]
+-raw-window-handle.workspace = true
++raw-window-handle = "0.6.2"
+ objc2 = "0.6"
+ objc2-app-kit = { version = "0.3", features = ["NSAccessibility", "NSView", "NSWindow", "NSWorkspace"] }
+ objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString"] }
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ # The reduced-motion preference (SystemParametersInfoW).
+-windows = { workspace = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
++windows = { version = "0.58.0", features = ["Wdk", "Wdk_System", "Wdk_System_SystemServices", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+ 
+ [target.'cfg(target_os = "linux")'.dependencies]
+ # The reduced-motion preference, through the XDG desktop portal's Settings
+ # interface. The same version and features `gpui-pre-linux` already pulls in.
+ ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+ 
+-[dev-dependencies]
+-criterion = "0.8"
+-gpui = { workspace = true, features = ["test-support", "bench-support"] }
+-gpui-fast = { workspace = true, features = ["test-support", "bench-support"] }
+-gpui_platform = { workspace = true, features = ["bench-support"] }
+-gpui-fast-platform = { workspace = true, features = ["bench-support"] }
+-indoc = "2"
+-reqwest_client.workspace = true
+-
+-[lints]
+-workspace = true
+diff --git a/gpui-base/src/input/base/element.rs b/gpui-base/src/input/base/element.rs
+--- a/gpui-base/src/input/base/element.rs
++++ b/gpui-base/src/input/base/element.rs
+@@ -53,8 +53,13 @@ pub(super) const RIGHT_MARGIN: Pixels = px(10.);
+ pub(super) const LINE_NUMBER_RIGHT_MARGIN: Pixels = px(6.);
+ const FOLD_ICON_WIDTH: Pixels = px(14.);
+ const FOLD_ICON_HITBOX_WIDTH: Pixels = px(18.);
+-/// Space between the gutter decoration strip and the line numbers.
+-const GUTTER_DECORATION_GAP: Pixels = px(4.);
++// dove patch (editor gutter): the decoration strip sits right of the line
++// numbers (and of the fold icons), this far from the text.
++/// Space between the gutter decoration strip and the text.
++const GUTTER_DECORATION_GAP: Pixels = px(14.);
++// dove patch (editor gutter)
++/// How far a gutter decoration bar stops short of its rows' top and bottom.
++const GUTTER_MARK_INSET: Pixels = px(2.);
+ /// Height of the pill an empty gutter decoration paints on a line boundary.
+ const GUTTER_BOUNDARY_MARK_HEIGHT: Pixels = px(8.);
+ const MIN_OVERVIEW_RULER_MARK_HEIGHT: Pixels = px(6.);
+@@ -70,6 +75,15 @@ fn line_number_len(total_lines: usize) -> usize {
+ fn displayed_line_number(number: usize) -> usize {
+     number.min(MAX_DISPLAYED_LINE_NUMBER)
+ }
++
++// dove patch (editor gutter)
++/// The part of the gutter right of the line numbers and fold icons: the
++/// decoration strip and its gap to the text, or else the line number margin.
++fn gutter_tail(decorations_width: Option<Pixels>) -> Pixels {
++    decorations_width.map_or(LINE_NUMBER_RIGHT_MARGIN, |width| {
++        width + GUTTER_DECORATION_GAP
++    })
++}
+ const FOLD_CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
+ const FOLD_CHEVRON_DOWN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
+ 
+@@ -744,8 +758,8 @@ struct FoldedLines {
+ struct FoldIconLayout {
+     /// Hitbox for the line number area (used for hover detection)
+     line_number_hitbox: Hitbox,
+-    /// List of (display_row, is_folded, icon_element) pairs for each fold candidate
+-    icons: Vec<(usize, bool, gpui::AnyElement)>,
++    /// (is_folded, icon_element) for each fold candidate
++    icons: Vec<(bool, gpui::AnyElement)>,
+ }
+ 
+ pub(super) struct TextElement<M: InputModeKind> {
+@@ -1462,6 +1476,10 @@ impl<M: InputModeKind> TextElement<M> {
+         // line count up to seven digits.
+         let line_number_len = line_number_len(total_lines);
+ 
++        // dove patch (editor gutter): the numbers may be drawn smaller than
++        // the text, and the decoration strip follows them (and the fold
++        // icons) instead of preceding them.
++        let font_size = state.line_number_text_size.unwrap_or(font_size);
+         let mut line_number_width = if state.mode.line_number() {
+             let empty_line_number = window.text_system().shape_line(
+                 "+".repeat(line_number_len).into(),
+@@ -1477,20 +1495,25 @@ impl<M: InputModeKind> TextElement<M> {
+                 None,
+             );
+ 
+-            empty_line_number.width + LINE_NUMBER_RIGHT_MARGIN
+-        } else if state.is_code_editor() {
+-            LINE_NUMBER_RIGHT_MARGIN
++            empty_line_number.width
+         } else {
+             px(0.)
+         };
++        let has_gutter = state.mode.line_number() || state.is_code_editor();
++        let folding = state.mode.is_folding();
+ 
+-        if state.mode.is_folding() {
++        if folding {
+             // Add extra space for fold icons
+             line_number_width += FOLD_ICON_HITBOX_WIDTH
+         }
+ 
+-        if let Some(width) = state.extras.gutter_decorations_width() {
+-            line_number_width += width + GUTTER_DECORATION_GAP;
++        let decorations_width = state.extras.gutter_decorations_width();
++        if decorations_width.is_some() && !folding {
++            // Keep the strip off the numbers.
++            line_number_width += LINE_NUMBER_RIGHT_MARGIN;
++        }
++        if decorations_width.is_some() || has_gutter {
++            line_number_width += gutter_tail(decorations_width);
+         }
+ 
+         (line_number_width, line_number_len)
+@@ -1641,9 +1664,10 @@ impl<M: InputModeKind> TextElement<M> {
+     ///
+     /// This creates hitboxes for the fold icon area, positioned to the right of line numbers.
+     /// Icons are created and prepainted here to avoid panics.
+-    /// Bars and boundary pills for gutter decorations, in the strip at `origin_x`
+-    /// before the line numbers. Rows below `ghost_rows.0` move down by the
+-    /// inline completion's ghost lines, `ghost_rows.1` tall, as line numbers do.
++    /// Bars and boundary pills for gutter decorations, in the strip right of
++    /// the line numbers and fold icons, measured from `origin_x`. Rows below
++    /// `ghost_rows.0` move down by the inline completion's ghost lines,
++    /// `ghost_rows.1` tall, as line numbers do.
+     fn layout_gutter_decorations(
+         &self,
+         origin_x: Pixels,
+@@ -1658,6 +1682,9 @@ impl<M: InputModeKind> TextElement<M> {
+             return Vec::new();
+         };
+         let line_height = last_layout.line_height;
++        // dove patch (editor gutter): the strip ends `GUTTER_DECORATION_GAP`
++        // before the text, and a bar stops short of its rows' edges.
++        let origin_x = origin_x + last_layout.line_number_width - gutter_tail(Some(width));
+         let span = visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
+         let top = |row: usize| {
+             let ghost = ghost_rows
+@@ -1669,11 +1696,12 @@ impl<M: InputModeKind> TextElement<M> {
+             let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
+             fill(
+                 Bounds::from_corners(
+-                    point(origin_x, top(rows.start)),
+-                    point(origin_x + width, bottom),
++                    point(origin_x, top(rows.start) + GUTTER_MARK_INSET),
++                    point(origin_x + width, bottom - GUTTER_MARK_INSET),
+                 ),
+                 color,
+             )
++            .corner_radii(width.half())
+         };
+ 
+         let foreground = state.editor_style.foreground;
+@@ -1733,7 +1761,6 @@ impl<M: InputModeKind> TextElement<M> {
+         struct FoldInfo {
+             buffer_line: usize,
+             is_folded: bool,
+-            display_row: usize,
+             offset_y: Pixels,
+         }
+ 
+@@ -1769,7 +1796,6 @@ impl<M: InputModeKind> TextElement<M> {
+                     infos.push(FoldInfo {
+                         buffer_line,
+                         is_folded,
+-                        display_row: buffer_line,
+                         offset_y,
+                     });
+                 }
+@@ -1782,8 +1808,11 @@ impl<M: InputModeKind> TextElement<M> {
+ 
+         // Second pass: create and prepaint icons
+         let line_height = last_layout.line_height;
+-        let line_number_width =
+-            last_layout.line_number_width - LINE_NUMBER_RIGHT_MARGIN - FOLD_ICON_HITBOX_WIDTH;
++        // dove patch (editor gutter): the fold icons sit right after the
++        // numbers, before the decoration strip.
++        let line_number_width = last_layout.line_number_width
++            - gutter_tail(self.state.read(cx).extras.gutter_decorations_width())
++            - FOLD_ICON_HITBOX_WIDTH;
+         let icon_relative_pos = point(
+             (FOLD_ICON_HITBOX_WIDTH - FOLD_ICON_WIDTH).half(),
+             (line_height - FOLD_ICON_WIDTH).half(),
+@@ -1856,9 +1885,7 @@ impl<M: InputModeKind> TextElement<M> {
+                 cx,
+             );
+ 
+-            icon_layout
+-                .icons
+-                .push((info.display_row, info.is_folded, icon));
++            icon_layout.icons.push((info.is_folded, icon));
+         }
+ 
+         icon_layout
+@@ -1970,11 +1997,10 @@ impl<M: InputModeKind> TextElement<M> {
+     /// - Rendering fold icons (chevron-right for folded, chevron-down for expanded)
+     /// - Mouse click handling to toggle fold state
+     /// - Cursor style changes on hover
+-    /// - Only show icon on hover or for current line
++    /// - Only show icon on hover over the gutter or for a folded line
+     fn paint_fold_icons(
+         &mut self,
+         fold_icon_layout: &mut FoldIconLayout,
+-        current_row: Option<usize>,
+         window: &mut Window,
+         cx: &mut App,
+     ) {
+@@ -1996,10 +2022,10 @@ impl<M: InputModeKind> TextElement<M> {
+                 }
+             });
+         }
+-        for (display_row, is_folded, icon) in fold_icon_layout.icons.iter_mut() {
+-            let is_current_line = current_row == Some(*display_row);
+-
+-            if !is_hovered && !is_current_line && !*is_folded {
++        // dove patch (editor gutter): not on the cursor's line, which made one
++        // chevron look always visible.
++        for (is_folded, icon) in fold_icon_layout.icons.iter_mut() {
++            if !is_hovered && !*is_folded {
+                 continue;
+             }
+ 
+@@ -2916,8 +2942,6 @@ pub(super) struct PrepaintState {
+     range_decoration_fills: Vec<(Path<Pixels>, Hsla)>,
+     range_decoration_frames: Vec<(Path<Pixels>, Hsla)>,
+     gutter_decorations: Vec<PaintQuad>,
+-    /// How far the gutter decoration strip pushes the line numbers right.
+-    line_number_offset: Pixels,
+     hover_definition_hitbox: Option<Hitbox>,
+     indent_guides_path: Option<Path<Pixels>>,
+     /// The whole input, for deciding whether a long press started in it.
+@@ -3578,10 +3602,16 @@ impl<M: InputModeKind> Element for TextElement<M> {
+         let state = self.state.read(cx);
+         let line_numbers = if state.mode.line_number() {
+             let mut line_numbers = Vec::with_capacity(last_layout.visible_buffer_lines.len());
++            // dove patch (editor gutter): the theme's line number colours and
++            // size, when it has them.
++            let line_number_size = state.line_number_text_size.unwrap_or(text_size);
+             let other_line_runs = vec![TextRun {
+                 len: line_number_len,
+                 font: style.font(),
+-                color: state.editor_style.muted_foreground,
++                color: state
++                    .editor_style
++                    .editor_line_number
++                    .unwrap_or(state.editor_style.muted_foreground),
+                 background_color: None,
+                 underline: None,
+                 strikethrough: None,
+@@ -3589,7 +3619,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             let current_line_runs = vec![TextRun {
+                 len: line_number_len,
+                 font: style.font(),
+-                color: state.editor_style.foreground,
++                color: state
++                    .editor_style
++                    .editor_active_line_number
++                    .unwrap_or(state.editor_style.foreground),
+                 background_color: None,
+                 underline: None,
+                 strikethrough: None,
+@@ -3618,7 +3651,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
+                 sub_lines.push(
+                     window
+                         .text_system()
+-                        .shape_line(line_no, text_size, &runs, None),
++                        .shape_line(line_no, line_number_size, &runs, None),
+                 );
+                 for _ in 0..line.wrapped_lines.len().saturating_sub(1) {
+                     sub_lines.push(ShapedLine::default());
+@@ -3667,12 +3700,6 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             ghost_rows,
+             cx,
+         );
+-        let line_number_offset = self
+-            .state
+-            .read(cx)
+-            .extras
+-            .gutter_decorations_width()
+-            .map_or(px(0.), |width| width + GUTTER_DECORATION_GAP);
+         let hitbox = window.insert_hitbox(input_bounds, HitboxBehavior::Normal);
+         self.request_reveal(
+             input_bounds,
+@@ -3768,7 +3795,6 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             range_decoration_fills,
+             range_decoration_frames,
+             gutter_decorations,
+-            line_number_offset,
+             indent_guides_path,
+             fold_icon_layout,
+             folded_lines,
+@@ -4079,7 +4105,6 @@ impl<M: InputModeKind> Element for TextElement<M> {
+                     }
+                 }
+ 
+-                let p = point(p.x + prepaint.line_number_offset, p.y);
+                 for line in lines {
+                     _ = line.paint(p, line_height, TextAlign::Left, None, window, cx);
+                     offset_y += line_height;
+@@ -4096,13 +4121,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
+             window.paint_quad(mark);
+         }
+ 
+-        // Paint fold icons (only visible on hover or for current line)
+-        self.paint_fold_icons(
+-            &mut prepaint.fold_icon_layout,
+-            prepaint.current_row,
+-            window,
+-            cx,
+-        );
++        // Paint fold icons (only visible on hover or for folded lines)
++        self.paint_fold_icons(&mut prepaint.fold_icon_layout, window, cx);
+ 
+         if let Some(hitbox) = prepaint.hover_definition_hitbox.as_ref()
+             && !window.modifiers().alt
+@@ -5473,7 +5493,9 @@ mod tests {
+             window.draw(cx).clear(cx);
+             assert_eq!(
+                 gutter_width(cx),
+-                without + px(3.) + GUTTER_DECORATION_GAP,
++                // dove patch (editor gutter): the strip and its gap replace
++                // the line number margin after the fold icons.
++                without + px(3.) + GUTTER_DECORATION_GAP - LINE_NUMBER_RIGHT_MARGIN,
+                 "an empty collection still reserves the strip"
+             );
+ 
+@@ -5525,8 +5547,13 @@ mod tests {
+                 assert_eq!(
+                     marks[0].bounds,
+                     Bounds::new(
+-                        point(bounds.origin.x, bounds.origin.y + line_height),
+-                        size(px(3.), line_height * 2.)
++                        point(
++                            bounds.origin.x + layout.line_number_width
++                                - GUTTER_DECORATION_GAP
++                                - px(3.),
++                            bounds.origin.y + line_height + GUTTER_MARK_INSET
++                        ),
++                        size(px(3.), line_height * 2. - GUTTER_MARK_INSET * 2.)
+                     )
+                 );
+                 assert_eq!(marks[0].background, gpui::red().into());
+diff --git a/gpui-base/src/input/base/state.rs b/gpui-base/src/input/base/state.rs
+--- a/gpui-base/src/input/base/state.rs
++++ b/gpui-base/src/input/base/state.rs
+@@ -556,6 +556,8 @@ pub struct InputBaseState<M: InputModeKind> {
+     projected_editor_style: InputEditorStyle,
+     pub(super) fold_placeholder_renderer: Option<FoldPlaceholderRenderer>,
+     pub(super) fold_background: Option<Hsla>,
++    // dove patch (editor gutter): line numbers may be smaller than the text.
++    pub(super) line_number_text_size: Option<Pixels>,
+     accessibility: Option<InputAccessibility>,
+     /// What paints in place of Base's editor scrollbar, when a consumer
+     /// supplies its own.
+@@ -1046,6 +1048,7 @@ impl<M: InputModeKind> InputBaseState<M> {
+             projected_editor_style: InputEditorStyle::default(),
+             fold_placeholder_renderer: None,
+             fold_background: None,
++            line_number_text_size: None,
+             accessibility: None,
+             scrollbar_renderer: None,
+             diagnostic_popover: None,
+@@ -12990,6 +12993,13 @@ impl InputBaseState<crate::input::EditorMode> {
+         self
+     }
+ 
++    // dove patch (editor gutter)
++    /// Set the size line numbers are drawn at. Default: the text's size.
++    pub fn line_number_text_size(mut self, size: Pixels) -> Self {
++        self.line_number_text_size = Some(size);
++        self
++    }
++
+     /// Set line number.
+     pub fn set_line_number(&mut self, line_number: bool, _: &mut Window, cx: &mut Context<Self>) {
+         if let LayoutMode::CodeEditor { line_number: l, .. } = &mut self.mode {
+diff --git a/gpui-base/src/input/editor/highlighting.rs b/gpui-base/src/input/editor/highlighting.rs
+--- a/gpui-base/src/input/editor/highlighting.rs
++++ b/gpui-base/src/input/editor/highlighting.rs
+@@ -119,6 +119,10 @@ pub struct InputEditorStyle {
+     pub editor_invisible: Option<Hsla>,
+     pub editor_active_line: Option<Hsla>,
+     pub editor_gutter_background: Option<Hsla>,
++    // dove patch (editor gutter): the theme's line number colours. Unset,
++    // line numbers use `muted_foreground` and the current one `foreground`.
++    pub editor_line_number: Option<Hsla>,
++    pub editor_active_line_number: Option<Hsla>,
+     pub fold_icon_renderer: Option<FoldIconRenderer>,
+ }
+ 
+@@ -174,6 +178,8 @@ impl Default for InputEditorStyle {
+             editor_invisible: None,
+             editor_active_line: None,
+             editor_gutter_background: None,
++            editor_line_number: None,
++            editor_active_line_number: None,
+             fold_icon_renderer: None,
+         }
+     }
+diff --git a/gpui-component/Cargo.toml b/gpui-component/Cargo.toml
+--- a/gpui-component/Cargo.toml
++++ b/gpui-component/Cargo.toml
+@@ -1,3 +1,7 @@
++# dove: vendored from gpui-component@39ab849 (crates/component) and patched; see
++# vendor/README.md. Workspace inheritance is written out with the values of
++# gpui-component's workspace manifest, and the dev-dependencies, benches and
++# workspace lints are dropped, so this builds outside its own workspace.
+ [package]
+ description = "GPUI Component: the styled component library of GPUI Kit, with 60+ desktop UI components for GPUI."
+ keywords = ["desktop", "gpui", "shadcn", "ui", "uikit"]
+@@ -6,10 +10,9 @@ name = "gpui-component"
+ documentation = "https://docs.rs/gpui-component"
+ homepage = "https://gpui-kit.com"
+ repository = "https://github.com/longbridge/gpui-kit"
+-readme = "../../README.md"
+ version = "0.9.1"
+ publish = true
+-edition.workspace = true
++edition = "2024"
+ 
+ [lib]
+ doctest = false
+@@ -122,24 +125,29 @@ unicode-width = "0.2"
+ unicode-segmentation = "1"
+ similar = { version = "2.7", features = ["unicode"] }
+ regex = "1"
+-anyhow.workspace = true
+-gpui = { workspace = true }
+-gpui-fast = { workspace = true, optional = true }
+-gpui_macros.workspace = true
+-gpui-base.workspace = true
+-gpui-component-macros = { workspace = true }
+-gpui-kit-assets = { workspace = true }
+-notify.workspace = true
+-ropey.workspace = true
+-rust-i18n.workspace = true
+-schemars.workspace = true
+-serde.workspace = true
+-serde_json.workspace = true
+-serde_repr.workspace = true
+-smallvec.workspace = true
+-sum-tree.workspace = true
+-tracing.workspace = true
+-log.workspace = true
++anyhow = "1"
++gpui = { package = "gpui-pre", version = "=0.3.12" }
++gpui-fast = { package = "gpui-fast", version = "0.1.14", features = ["windows-manifest-provided-by-host"], optional = true }
++gpui_macros = { package = "gpui-pre-macros", version = "=0.3.12" }
++gpui-base = { path = "../gpui-base", version = "0.9.1" }
++# Not patched: the same git source and revision as dove's gpui-kit.
++gpui-component-macros = { git = "https://github.com/longbridge/gpui-component", rev = "39ab849a93b5f15507b969164d49891db8d5b470", version = "0.9.1" }
++gpui-kit-assets = { git = "https://github.com/longbridge/gpui-component", rev = "39ab849a93b5f15507b969164d49891db8d5b470", version = "0.9.1" }
++notify = "8.2.0"
++ropey = { version = "=2.0.0-beta.1", features = [
++    "metric_chars",
++    "metric_lines_lf",
++    "metric_utf16",
++] }
++rust-i18n = "4.2.0"
++schemars = "1"
++serde = { version = "1.0.219", features = ["derive"] }
++serde_json = "1"
++serde_repr = "0.1"
++smallvec = "1"
++sum-tree = { package = "gpui-pre-sum-tree", version = "=0.3.12" }
++tracing = "0.1.41"
++log = "0.4"
+ markdown = { version = "1.0.0", features = ["serde"] }
+ 
+ enum-iterator = "2.1.0"
+@@ -155,17 +163,21 @@ num-traits = "0.2"
+ chrono = "0.4.38"
+ 
+ # Code Editor
+-lsp-types.workspace = true
++lsp-types = { version = "0.97.0", features = ["proposed"] }
+ # The `syntect` highlighter, portable to WASM.
+-syntect = { workspace = true, optional = true }
+-two-face = { workspace = true, optional = true }
++syntect = { version = "5.3.0", default-features = false, features = [
++    "parsing",
++    "default-syntaxes",
++    "regex-fancy",
++], optional = true }
++two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"], optional = true }
+ 
+ # Cross-platform time APIs (zero-cost on native, uses web APIs on WASM)
+-instant.workspace = true
++instant = { version = "0.1", features = ["wasm-bindgen"] }
+ 
+ # Native-only dependencies (not available on WASM)
+ [target.'cfg(not(target_family = "wasm"))'.dependencies]
+-smol.workspace = true
++smol = "2"
+ cpal = { version = "0.15.3", optional = true }
+ tree-sitter = { version = "0.26.13", optional = true }
+ tree-sitter-astro-next = { version="0.1.1", optional = true }
+@@ -206,7 +218,7 @@ tree-sitter-zig = { version = "1.1.2", optional = true }
+ [target.'cfg(target_os = "macos")'.dependencies]
+ core-text = "=21.0.0"
+ # Native menu (NativeMenu) — drives AppKit NSMenu via objc2.
+-raw-window-handle = { workspace = true }
++raw-window-handle = "0.6.2"
+ objc2 = "0.6"
+ objc2-app-kit = { version = "0.3", features = [
+     "NSMenu",
+@@ -245,9 +257,12 @@ objc2-speech = { version = "0.3", default-features = false, features = [
+ 
+ [target.'cfg(target_os = "windows")'.dependencies]
+ # Native menu (NativeMenu) — drives Win32 popup menus.
+-raw-window-handle = { workspace = true }
++raw-window-handle = "0.6.2"
+ resvg = "0.45.1"
+-windows = { workspace = true, features = [
++windows = { version = "0.58.0", features = [
++    "Wdk",
++    "Wdk_System",
++    "Wdk_System_SystemServices",
+     "Win32_Foundation",
+     "Win32_Graphics_Gdi",
+     "Win32_Graphics_GdiPlus",
+@@ -259,13 +274,6 @@ windows = { workspace = true, features = [
+     "Win32_UI_WindowsAndMessaging",
+ ] }
+ 
+-[dev-dependencies]
+-gpui = { workspace = true, features = ["test-support"] }
+-gpui-fast = { workspace = true, features = ["test-support"] }
+-indoc = "2"
+-
+-[lints]
+-workspace = true
+ 
+ [package.metadata.cargo-machete]
+ ignored = ["gpui_macros"]
+diff --git a/gpui-component/src/input/input.rs b/gpui-component/src/input/input.rs
+--- a/gpui-component/src/input/input.rs
++++ b/gpui-component/src/input/input.rs
+@@ -577,6 +577,13 @@ impl RenderOnce for Input {
+                 editor_invisible: cx.theme().highlight_theme.style.editor_invisible,
+                 editor_active_line: cx.theme().highlight_theme.style.editor_active_line,
+                 editor_gutter_background: cx.theme().highlight_theme.style.editor_gutter_background,
++                // dove patch (editor gutter)
++                editor_line_number: cx.theme().highlight_theme.style.editor_line_number,
++                editor_active_line_number: cx
++                    .theme()
++                    .highlight_theme
++                    .style
++                    .editor_active_line_number,
+                 fold_icon_renderer: Some(Rc::new(|ix, is_folded| {
+                     Button::new(("fold-icon", ix))
+                         .ghost()
+diff --git a/gpui-component/src/highlighter/languages/go/highlights.scm b/gpui-component/src/highlighter/languages/go/highlights.scm
+--- a/gpui-component/src/highlighter/languages/go/highlights.scm
++++ b/gpui-component/src/highlighter/languages/go/highlights.scm
+@@ -128,9 +128,9 @@
+   (false)
+ ] @boolean
+ 
+-[
+-  (nil)
+-  (iota)
+-] @constant.builtin
++; dove patch (go nil): `nil` reads as a keyword, as in dove's design.
++(nil) @keyword
++
++(iota) @constant.builtin
+ 
+ (comment) @comment

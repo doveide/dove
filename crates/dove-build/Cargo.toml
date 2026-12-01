@@ -1,0 +1,14 @@
+[package]
+name = "dove-build"
+description = "Builds for dove: build system detection, build/check/test runs and compiler diagnostics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dirs.workspace = true
+dove-home.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true

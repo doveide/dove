@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)"
+	tests="4"
+	failures="1"
+	disabled="1"
+	skipped="1"
+	hostname=""
+	time="0"
+	timestamp="2026-11-10T21:11:49"
+	>
+	<testcase name="math.adds" classname="math.adds" time="0.0483248" status="run">
+		<properties/>
+		<system-out>adding numbers
+</system-out>
+	</testcase>
+	<testcase name="math.totals" classname="math.totals" time="0.0687548" status="fail">
+		<failure message="Failed"/>
+		<properties/>
+		<system-out>C:/src/cart.cpp:12: Failure
+Expected equality of these values:
+  total()
+    Which is: 9976
+  10000
+</system-out>
+	</testcase>
+	<testcase name="math.later" classname="math.later" time="0" status="disabled">
+		<properties/>
+		<system-out>Disabled</system-out>
+	</testcase>
+	<testcase name="math.skips" classname="math.skips" time="0.0538051" status="notrun">
+		<skipped message="SKIP_RETURN_CODE=4"/>
+		<properties/>
+		<system-out>skipping: no database
+</system-out>
+	</testcase>
+</testsuite>

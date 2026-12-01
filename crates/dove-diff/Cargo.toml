@@ -1,0 +1,10 @@
+[package]
+name = "dove-diff"
+description = "Complete diffs for dove: every line of both texts aligned, changed blocks paired line by line with word-level emphasis, folds, hunks, line mapping and rename pairing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+imara-diff.workspace = true

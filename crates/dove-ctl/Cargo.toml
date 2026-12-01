@@ -1,0 +1,10 @@
+[package]
+name = "dove-ctl"
+description = "Drive a dove started with DOVE_AUTOMATION=1 over its automation pipe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json.workspace = true

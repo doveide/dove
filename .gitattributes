@@ -1,0 +1,4 @@
+# Text is LF in every checkout. Prompts, agent definitions and tool
+# descriptions are embedded with include_str!, so a CRLF checkout (Git for
+# Windows' default) would put \r into what the models read.
+* text=auto eol=lf

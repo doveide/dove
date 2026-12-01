@@ -1,0 +1,26 @@
+[package]
+name = "dove-remote"
+description = "Remote hosts for dove: ssh_config and WSL discovery, latency probes, SFTP, and the persistence daemon that owns terminal PTYs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dove-home.workspace = true
+log.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The daemon's PTYs (ConPTY on Windows): blocking reader/writer, resize, wait.
+portable-pty = "0.9"
+# SFTP: russh for direct connections (ring, the crypto provider the
+# workspace already builds, instead of russh's default aws-lc-rs), and
+# russh-sftp, also spoken over a `ssh -s <host> sftp` child as a fallback.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "process", "io-util", "time", "sync", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }

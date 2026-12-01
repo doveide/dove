@@ -1,0 +1,16 @@
+[package]
+name = "dove-tests"
+description = "Tests for dove: pluggable test runners (cargo, go, CTest, pytest, vitest, jest, node --test, dotnet, custom), discovery, streamed runs and result parsing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-build.workspace = true
+dirs.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true

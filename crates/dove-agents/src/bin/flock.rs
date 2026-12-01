@@ -1,0 +1,1713 @@
+//! `flock`: Flock without the IDE. Runs one prompt (and any `--then` ones
+//! after it) through exactly the session the IDE starts
+//! (`dove_agents::native::start_overridden`) and streams a readable
+//! transcript, or one `Event` JSON per line with `--json`.
+//!
+//! ```text
+//! flock [-p|--print] "prompt" [--cwd DIR] [--model SEL] [--role-map role=sel,...] [--flow FLOW]
+//!       [--routing inherit|mixed] [--approve yolo|write|ask] [--json] [--resume ID] [--max-turns N]
+//!       [--compact-at TOKENS] [--keep-recent TOKENS] [--then SECONDS "prompt"]...
+//! ```
+//!
+//! Exit code 0 when the turn finishes, 1 when it fails, 2 on bad arguments.
+
+use std::{
+    collections::HashMap,
+    io::{BufRead, Write},
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::Context as _;
+use dove_agent::{ApprovalMode, Overrides, Routing, Thinking, approval::REJECT_ONCE, tools::task::format_duration};
+use dove_agents::{
+    model::{
+        Approval, ApprovalKind, Command, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, RunOutcome, Session,
+        StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage, ask_reply,
+    },
+    native,
+};
+use dove_llm::{Effort, catalog::roles::ROLES};
+use serde_json::Value;
+
+const USAGE: &str = "\
+usage: flock [-p|--print] \"prompt\" [options]
+
+Runs one prompt with Flock, dove's agent, and prints what it does.
+
+options:
+  --cwd DIR              project directory (default: the current directory)
+  --model SEL            the lead's model: provider/id or @role, optionally :effort (wins over --effort)
+  --effort LEVEL         how hard the session thinks: auto (low, then high once the task proves hard),
+                         off, or an effort (low, medium, high, xhigh, max); default: `thinking` in config.json
+  --role-map R=SEL,...   assign roles for this run (lead, worker, runner, reviewer)
+  --flow FLOW            the Flock flow to run: a .dove-flow file, a saved flow's id or name, or
+                         `flock` for the built-in (default: the project's)
+  --routing MODE         inherit (agents use the lead's model) or mixed (tiers by role)
+  --approve MODE         yolo (default), write (ask before commands), ask (ask before edits and commands)
+  --json                 print every event as one JSON object per line (a flow's as {\"flow\": …})
+  --resume ID            continue a saved session
+  --max-turns N          stop after N model requests in this prompt
+  --compact-at TOKENS    condense the conversation into notes once it is larger than this
+  --keep-recent TOKENS   how much of the newest conversation a condensing leaves as it is
+  --then SECONDS PROMPT  once the run has settled, wait that long with the session open, then send
+                         PROMPT in it (repeatable: a conversation with pauses)
+  --flock-thinking LEVEL the effort a lead that hands work out thinks with (default medium; off: its own)
+  --stats                print the estimated token size of the first request (no prompt needed)
+  -h, --help             show this help
+
+environment:
+  FLOCK_LOG=LEVEL        print the runtime's log lines to stderr (warn, info, debug)
+
+guards:
+  flock guards list [--cwd DIR] [--json]
+                         the guards a session in the project runs (built-in packs, .dove/guards,
+                         your guards folder) and the guard files that can't be used
+  flock guards test GUARD [--text TEXT | --file PATH] [--tool NAME] [--path FILE] [--model SEL]
+                    [--stream text|thinking|tool] [--role NAME] [--cwd DIR]
+                         check one guard (an id, or a guard file) against a sample (--text, --file,
+                         or stdin); exit 0 when it matches, 1 when it doesn't
+  flock guards backtest GUARD [--sessions N] [--days N] [--project] [--cwd DIR] [--json]
+                         replay one guard over your saved chats (and their workers) without calling
+                         a model: where it would have fired, what it would have done, and the tokens
+                         and dollars it would have saved (default: the last 30 chats; --project:
+                         only this project's)
+";
+
+/// The runtime's log lines on stderr, when `FLOCK_LOG` names a level.
+struct StderrLog;
+
+impl log::Log for StderrLog {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        eprintln!("[{} {}] {}", record.level(), record.target(), record.args());
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_log() {
+    let level = std::env::var("FLOCK_LOG").ok().and_then(|level| level.parse::<log::LevelFilter>().ok());
+    if let Some(level) = level
+        && log::set_logger(&StderrLog).is_ok()
+    {
+        log::set_max_level(level);
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Cli {
+    prompt: String,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    roles: Vec<(String, String)>,
+    routing: Option<Routing>,
+    approve: Option<ApprovalMode>,
+    json: bool,
+    resume: Option<String>,
+    max_turns: Option<u32>,
+    compact_at: Option<u64>,
+    keep_recent: Option<u64>,
+    /// Prompts sent after the first has settled, each after its pause.
+    then: Vec<(Duration, String)>,
+    flock_thinking: Option<Option<Effort>>,
+    /// `--effort`: the session's `thinking`.
+    effort: Option<Thinking>,
+    stats: bool,
+    /// `--flow`: a file, a saved flow's id or name, or `flock`.
+    flow: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Parsed {
+    Run(Cli),
+    Help,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
+    let mut cli = Cli::default();
+    let mut prompt: Option<String> = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag.to_owned(), Some(value.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, String> {
+            inline.clone().or_else(|| args.next()).ok_or_else(|| format!("{name} needs a value"))
+        };
+        match flag.as_str() {
+            "-h" | "--help" => return Ok(Parsed::Help),
+            "-p" | "--print" => set_prompt(&mut prompt, value(&flag)?)?,
+            "--cwd" => cli.cwd = Some(PathBuf::from(value(&flag)?)),
+            "--model" => cli.model = Some(value(&flag)?),
+            "--role-map" => cli.roles.extend(parse_role_map(&value(&flag)?)?),
+            "--flow" => cli.flow = Some(value(&flag)?),
+            "--routing" => {
+                let mode = value(&flag)?;
+                cli.routing = Some(Routing::parse(&mode).ok_or(format!("--routing is inherit or mixed, not `{mode}`"))?);
+            },
+            "--approve" => {
+                let mode = value(&flag)?;
+                cli.approve =
+                    Some(ApprovalMode::parse(&mode).ok_or(format!("--approve is yolo, write or ask, not `{mode}`"))?);
+            },
+            "--json" => cli.json = true,
+            "--stats" => cli.stats = true,
+            "--resume" => cli.resume = Some(value(&flag)?),
+            "--max-turns" => {
+                let n = value(&flag)?;
+                let n: u32 = n.parse().ok().filter(|n| *n > 0).ok_or(format!("--max-turns needs a positive number, not `{n}`"))?;
+                cli.max_turns = Some(n);
+            },
+            "--compact-at" | "--keep-recent" => {
+                let n = value(&flag)?;
+                let tokens: u64 = n.parse().ok().filter(|n| *n > 0).ok_or(format!("{flag} needs a positive number of tokens, not `{n}`"))?;
+                *(if flag == "--compact-at" { &mut cli.compact_at } else { &mut cli.keep_recent }) = Some(tokens);
+            },
+            "--then" => {
+                let seconds = value(&flag)?;
+                let pause: u64 = seconds.parse().map_err(|_| format!("--then needs seconds and a prompt, not `{seconds}`"))?;
+                let text = args.next().filter(|text| !text.trim().is_empty()).ok_or("--then needs seconds and a prompt")?;
+                cli.then.push((Duration::from_secs(pause), text));
+            },
+            "--effort" => {
+                let level = value(&flag)?;
+                cli.effort = Some(Thinking::parse(&level).ok_or_else(|| {
+                    format!("--effort is auto, off or an effort (low, medium, high, xhigh, max), not `{level}`")
+                })?);
+            },
+            "--flock-thinking" => {
+                let level = value(&flag)?.to_lowercase();
+                let effort = match level.as_str() {
+                    "off" => None,
+                    _ => Some(
+                        serde_json::from_value(Value::String(level.clone()))
+                            .map_err(|_| format!("--flock-thinking is an effort (low, medium, high) or off, not `{level}`"))?,
+                    ),
+                };
+                cli.flock_thinking = Some(effort);
+            },
+            other if other.starts_with('-') && other.len() > 1 => return Err(format!("unknown option `{other}`")),
+            _ => set_prompt(&mut prompt, arg)?,
+        }
+    }
+    match prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        Some(prompt) => cli.prompt = prompt,
+        None if cli.stats => {},
+        None => return Err("a prompt is required".into()),
+    }
+    Ok(Parsed::Run(cli))
+}
+
+fn set_prompt(prompt: &mut Option<String>, text: String) -> Result<(), String> {
+    if prompt.is_some() {
+        return Err("only one prompt; quote it".into());
+    }
+    *prompt = Some(text);
+    Ok(())
+}
+
+/// `runner=anthropic/claude-haiku-5-5,lead=@x,openai/gpt-5`: a piece
+/// without `=` continues the previous selector's candidate list.
+fn parse_role_map(text: &str) -> Result<Vec<(String, String)>, String> {
+    let mut roles: Vec<(String, String)> = Vec::new();
+    for piece in text.split(',').map(str::trim).filter(|piece| !piece.is_empty()) {
+        match piece.split_once('=') {
+            Some((role, selector)) => {
+                let role = role.trim().trim_start_matches('@');
+                if !ROLES.iter().any(|(known, _)| *known == role) {
+                    let known: Vec<&str> = ROLES.iter().map(|(known, _)| *known).collect();
+                    return Err(format!("`{role}` isn't a role; use {}", known.join(", ")));
+                }
+                if selector.trim().is_empty() {
+                    return Err(format!("--role-map {role}= needs a model"));
+                }
+                roles.push((role.to_owned(), selector.trim().to_owned()));
+            },
+            None => match roles.last_mut() {
+                Some((_, selector)) => {
+                    selector.push(',');
+                    selector.push_str(piece);
+                },
+                None => return Err(format!("--role-map expects role=model, got `{piece}`")),
+            },
+        }
+    }
+    Ok(roles)
+}
+
+/// `flock guards …`'s flags.
+#[derive(Debug, Default)]
+struct GuardsCli {
+    command: String,
+    guard: Option<String>,
+    cwd: Option<PathBuf>,
+    json: bool,
+    text: Option<String>,
+    file: Option<PathBuf>,
+    sample: dove_agent::guards::Sample,
+    /// `backtest`: how many chats, how many days back, only this project's.
+    sessions: Option<usize>,
+    days: Option<u32>,
+    project: bool,
+}
+
+fn parse_guards_args(args: Vec<String>) -> Result<GuardsCli, String> {
+    let mut cli = GuardsCli::default();
+    let mut args = args.into_iter();
+    cli.command = args.next().ok_or("guards needs `list`, `test` or `backtest`")?;
+    if !matches!(cli.command.as_str(), "list" | "test" | "backtest") {
+        return Err(format!("guards needs `list`, `test` or `backtest`, not `{}`", cli.command));
+    }
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag.to_owned(), Some(value.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        let mut value = |name: &str| -> Result<String, String> {
+            inline.clone().or_else(|| args.next()).ok_or_else(|| format!("{name} needs a value"))
+        };
+        match flag.as_str() {
+            "--cwd" => cli.cwd = Some(PathBuf::from(value(&flag)?)),
+            "--json" => cli.json = true,
+            "--text" => cli.text = Some(value(&flag)?),
+            "--file" => cli.file = Some(PathBuf::from(value(&flag)?)),
+            "--tool" => cli.sample.tool = Some(value(&flag)?),
+            "--path" => cli.sample.path = Some(PathBuf::from(value(&flag)?)),
+            "--model" => cli.sample.model = Some(value(&flag)?),
+            "--role" => cli.sample.role = Some(value(&flag)?),
+            "--sessions" => {
+                let n = value(&flag)?;
+                cli.sessions = Some(n.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--sessions takes a number, not `{n}`"))?);
+            },
+            "--days" => {
+                let n = value(&flag)?;
+                cli.days = Some(n.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("--days takes a number, not `{n}`"))?);
+            },
+            "--project" => cli.project = true,
+            "--stream" => {
+                let stream = value(&flag)?;
+                cli.sample.stream = Some(match stream.as_str() {
+                    "text" => dove_agents::model::GuardStream::Text,
+                    "thinking" => dove_agents::model::GuardStream::Thinking,
+                    "tool" => dove_agents::model::GuardStream::Tool,
+                    other => return Err(format!("--stream is text, thinking or tool, not `{other}`")),
+                });
+            },
+            other if other.starts_with('-') && other.len() > 1 => return Err(format!("unknown option `{other}`")),
+            _ if cli.command != "list" && cli.guard.is_none() => cli.guard = Some(arg),
+            _ => return Err(format!("unexpected `{arg}`")),
+        }
+    }
+    if cli.command != "list" && cli.guard.is_none() {
+        return Err(format!("guards {} needs a guard: its id, or a guard file", cli.command));
+    }
+    Ok(cli)
+}
+
+/// `flock guards list|test|backtest`: list, test, and a backtest over the
+/// saved chats.
+fn guards_cli(args: Vec<String>) -> ExitCode {
+    let cli = match parse_guards_args(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            eprintln!("flock: {error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        },
+    };
+    let agent_dir = match native::agent_dir() {
+        Some(dir) => dir,
+        None => {
+            eprintln!("flock: no configuration directory");
+            return ExitCode::from(2);
+        },
+    };
+    match run_guards(&cli, &agent_dir) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("flock: {error:#}");
+            ExitCode::from(2)
+        },
+    }
+}
+
+fn run_guards(cli: &GuardsCli, agent_dir: &Path) -> anyhow::Result<bool> {
+    use dove_agent::guards;
+    use dove_agents::model::{GuardOrigin, GuardSource};
+    let cwd = match &cli.cwd {
+        Some(dir) => std::path::absolute(dir)?,
+        None => std::env::current_dir()?,
+    };
+    let catalog = guards::catalog(&cwd, &agent_dir);
+    if cli.command == "list" {
+        if cli.json {
+            let list: Vec<Value> = catalog
+                .guards
+                .iter()
+                .map(|guard| {
+                    serde_json::json!({
+                        "id": guard.id, "name": guard.name, "kind": guard.kind, "source": guard.source,
+                        "enabled": guard.enabled, "ladder": guard.ladder, "repeat": guard.repeat.label(),
+                        "description": guard.description,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::json!({ "enabled": catalog.enabled, "guards": list, "problems": catalog.problems }));
+            return Ok(true);
+        }
+        if !catalog.enabled {
+            println!("guards are off (config.json `guards.enabled`)");
+        }
+        for guard in &catalog.guards {
+            let origin = match guard.source.origin {
+                GuardOrigin::Builtin => format!("pack {}", guard.source.pack.as_deref().unwrap_or("?")),
+                _ => guard.source.path.as_deref().map_or_else(String::new, |path| path.display().to_string()),
+            };
+            let ladder: Vec<String> = guard.ladder.iter().map(|step| format!("{step:?}").to_lowercase()).collect();
+            let kind = format!("{:?}", guard.kind).to_lowercase();
+            println!(
+                "{} {:<28} {:<9} {:<18} {}  {}",
+                if guard.enabled { "on " } else { "off" },
+                guard.id,
+                kind,
+                ladder.join("→"),
+                guard.name,
+                origin
+            );
+        }
+        for problem in &catalog.problems {
+            let at = problem.path.as_deref().map_or_else(String::new, |path| format!("{}: ", path.display()));
+            println!("! {at}{}", problem.error);
+        }
+        return Ok(true);
+    }
+    let wanted = cli.guard.as_deref().unwrap_or_default();
+    let path = Path::new(wanted);
+    let guard = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) && path.is_file() {
+        let text = std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))?;
+        let id = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("guard");
+        let source = GuardSource { origin: GuardOrigin::Project, pack: None, path: Some(path.to_path_buf()) };
+        guards::parse_guard(id, &text, source).map_err(anyhow::Error::msg)?
+    } else {
+        guards::find(&catalog, wanted).cloned().with_context(|| format!("no guard `{wanted}` (see `flock guards list`)"))?
+    };
+    if cli.command == "backtest" {
+        return backtest(cli, &guard, &cwd, agent_dir);
+    }
+    let text = match (&cli.text, &cli.file) {
+        (Some(text), _) => text.clone(),
+        (None, Some(file)) => std::fs::read_to_string(file).with_context(|| format!("can't read {}", file.display()))?,
+        (None, None) => std::io::read_to_string(std::io::stdin())?,
+    };
+    let sample = guards::Sample { text, ..cli.sample.clone() };
+    let outcome = guards::test(&guard, &sample);
+    for error in &outcome.errors {
+        println!("! {error}");
+    }
+    if let Some(why) = &outcome.not_applicable {
+        println!("{}: doesn't apply ({why})", guard.id);
+        return Ok(false);
+    }
+    if outcome.matches.is_empty() {
+        println!("{}: no match", guard.id);
+        return Ok(false);
+    }
+    for found in &outcome.matches {
+        println!("{}: matched `{}` at {}..{}: {}", guard.id, found.condition, found.span.start, found.span.end, found.excerpt);
+    }
+    Ok(true)
+}
+
+/// `flock guards backtest`: the guard replayed over the saved chats.
+fn backtest(cli: &GuardsCli, guard: &dove_agent::guards::Guard, cwd: &Path, agent_dir: &Path) -> anyhow::Result<bool> {
+    use dove_agent::guards::{backtest, replay::Scope};
+    use dove_agents::model::GuardResponse;
+    let store = dove_agent::SessionStore::open(agent_dir)?;
+    let scope = Scope {
+        cwd: cli.project.then(|| cwd.to_path_buf()),
+        sessions: cli.sessions.unwrap_or(Scope::default().sessions),
+        days: cli.days,
+        skip: None,
+    };
+    let found = backtest::run(&store, agent_dir, guard, &scope, &std::sync::atomic::AtomicBool::new(false))?;
+    let response = |response: Option<GuardResponse>| match response {
+        Some(GuardResponse::Nudge) => "nudge",
+        Some(GuardResponse::Rewind) => "rewind",
+        Some(GuardResponse::Pause) => "pause",
+        None => "judge",
+    };
+    if cli.json {
+        let hits: Vec<Value> = found
+            .hits
+            .iter()
+            .map(|hit| {
+                serde_json::json!({
+                    "id": hit.id, "session": hit.session, "title": hit.title, "agent": hit.agent, "turn": hit.turn,
+                    "step": hit.step, "entry": hit.entry, "at": hit.at, "response": response(hit.response),
+                    "summary": hit.summary, "excerpt": hit.excerpt, "tokensSaved": hit.tokens_saved,
+                    "usdSaved": hit.usd_saved, "verdict": hit.verdict,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::json!({
+                "guard": guard.id, "chats": found.chats, "steps": found.steps, "hits": hits,
+                "tokensSaved": found.tokens_saved, "usdSaved": found.usd_saved,
+            })
+        );
+        return Ok(true);
+    }
+    println!("{}: {}", guard.id, backtest::headline(&found));
+    for hit in &found.hits {
+        let chat = hit.title.as_deref().unwrap_or(&hit.session);
+        let agent = hit.agent.as_deref().map(|agent| format!(" · {agent}")).unwrap_or_default();
+        let saved = if hit.usd_saved >= 0.005 { format!(" · ~${:.2}", hit.usd_saved) } else { String::new() };
+        println!("  {} · turn {} step {}{agent} · {} · {}{saved}", chat, hit.turn + 1, hit.step + 1, response(hit.response), hit.summary);
+        println!("      {}", hit.excerpt.lines().next().unwrap_or_default());
+    }
+    Ok(true)
+}
+
+fn main() -> ExitCode {
+    init_log();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|first| first == "guards") {
+        args.remove(0);
+        return guards_cli(args);
+    }
+    let cli = match parse_args(args) {
+        Ok(Parsed::Run(cli)) => cli,
+        Ok(Parsed::Help) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        },
+        Err(error) => {
+            eprintln!("flock: {error}\n\n{USAGE}");
+            return ExitCode::from(2);
+        },
+    };
+    if cli.stats {
+        return match stats(&cli) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("flock: {error:#}");
+                ExitCode::FAILURE
+            },
+        };
+    }
+    match run(cli) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("flock: {error:#}");
+            ExitCode::FAILURE
+        },
+    }
+}
+
+/// The session's directory, overrides and start options from the flags.
+fn session_args(cli: &Cli) -> anyhow::Result<(PathBuf, Overrides, StartOptions)> {
+    let cwd = match &cli.cwd {
+        Some(dir) => std::path::absolute(dir)?,
+        None => std::env::current_dir()?,
+    };
+    anyhow::ensure!(cwd.is_dir(), "{} isn't a directory", cwd.display());
+    let overrides = Overrides {
+        approval: cli.approve,
+        roles: cli.roles.clone(),
+        routing: cli.routing,
+        max_turns: cli.max_turns,
+        compact_at: cli.compact_at,
+        keep_recent: cli.keep_recent,
+        flock_thinking: cli.flock_thinking,
+        thinking: cli.effort,
+        // Without dove the `debug` tool runs a session of its own.
+        host_tools: vec![dove_agent::tools::debug::standalone_tool()],
+        watch: Default::default(),
+    };
+    let options = StartOptions {
+        cwd: cwd.clone(),
+        model: cli.model.as_deref().map(Arc::from),
+        resume: cli.resume.as_deref().map(Arc::from),
+        flow: cli.flow.as_deref().map(flow_choice).transpose()?,
+    };
+    Ok((cwd, overrides, options))
+}
+
+/// `--flow`: a `.dove-flow` file, a saved flow (by id, or by name in any
+/// case), or `flock` / `default` for the built-in Flock.
+fn flow_choice(arg: &str) -> anyhow::Result<FlowChoice> {
+    let path = Path::new(arg);
+    if path.is_file() {
+        return Ok(FlowChoice::File(std::path::absolute(path)?));
+    }
+    if matches!(arg.to_lowercase().as_str(), "flock" | "default") {
+        return Ok(FlowChoice::Builtin);
+    }
+    let dir = native::agent_dir().context("no configuration directory")?;
+    let saved = dove_flow::FlowStore::open(&dir)
+        .list()
+        .into_iter()
+        .find(|flow| flow.id.as_str() == arg || flow.name.eq_ignore_ascii_case(arg))
+        .with_context(|| format!("no Flock flow `{arg}`: not a .dove-flow file, nor a saved flow's id or name"))?;
+    Ok(FlowChoice::Saved(saved.id.as_str().into()))
+}
+
+/// Estimated tokens (characters / 4, the context estimate's rule).
+fn tokens(chars: usize) -> usize {
+    chars.div_ceil(4)
+}
+
+fn tool_tokens(spec: &dove_llm::ToolSpec) -> usize {
+    tokens(spec.name.len() + spec.description.len() + spec.parameters.to_string().len())
+}
+
+/// `--stats`: the first request's size, by part.
+fn stats(cli: &Cli) -> anyhow::Result<()> {
+    let (cwd, overrides, options) = session_args(cli)?;
+    let preview = native::preview(options, overrides)?;
+    println!("First request of a new Flock session in {} (estimated tokens = characters / 4)", cwd.display());
+    let system: Vec<usize> = preview.system.iter().map(|block| tokens(block.len())).collect();
+    let names = ["static prompt", "project block (rules, MCP notes and table)"];
+    println!("\nsystem prompt: {}", system.iter().sum::<usize>());
+    for (n, size) in system.iter().enumerate() {
+        println!("  {:<44} {size:>7}", names.get(n).copied().unwrap_or("agent block (role or flock)"));
+    }
+    let mut builtin: Vec<(usize, &str)> = Vec::new();
+    let mut mcp: Vec<(usize, &str)> = Vec::new();
+    for spec in &preview.tools {
+        let size = tool_tokens(spec);
+        if spec.name.starts_with("mcp_") { mcp.push((size, &spec.name)) } else { builtin.push((size, &spec.name)) }
+    }
+    builtin.sort_unstable_by(|a, b| b.cmp(a));
+    println!("\nbuilt-in tools: {} ({} tools)", builtin.iter().map(|(size, _)| size).sum::<usize>(), builtin.len());
+    for (size, name) in &builtin {
+        println!("  {name:<44} {size:>7}");
+    }
+    let mcp_total: usize = mcp.iter().map(|(size, _)| size).sum();
+    match &preview.mcp {
+        Some(info) => println!(
+            "\nMCP tool schemas: {mcp_total} ({}; {} server tools, {} sent as tools)",
+            if info.deferred { "deferred: routing table in the project block" } else { "direct" },
+            info.server_tools,
+            mcp.len()
+        ),
+        None => println!("\nMCP: none configured"),
+    }
+    let total = system.iter().sum::<usize>() + builtin.iter().map(|(size, _)| size).sum::<usize>() + mcp_total;
+    println!("\ntotal: {total}");
+    Ok(())
+}
+
+/// Runs the prompt and the `--then` ones; `Ok(true)` when every turn
+/// finished.
+fn run(cli: Cli) -> anyhow::Result<bool> {
+    let (cwd, overrides, options) = session_args(&cli)?;
+    let session = native::start_overridden(options, overrides)?;
+    let events = session.events();
+    let mut out = Transcript::new(cli.json);
+    let mut answers = Answers::new(std::io::stdin().lock());
+    let mut outcome = drive(&session, &cli.prompt, true, &mut out, &mut answers)?;
+    for (pause, prompt) in &cli.then {
+        if !matches!(outcome, Some(Ok(()))) {
+            break;
+        }
+        idle(&session, *pause, &mut out);
+        outcome = drive(&session, prompt, false, &mut out, &mut answers)?;
+    }
+    // Let the session save and finish (titles, MCP) before reporting.
+    let _ = session.send(Command::Close);
+    let drain = async {
+        while let Ok(event) = events.recv().await {
+            out.event(&event);
+            if matches!(event, Event::Exited { .. }) {
+                break;
+            }
+        }
+    };
+    smol::block_on(smol::future::or(drain, async {
+        smol::Timer::after(Duration::from_secs(10)).await;
+    }));
+    drop(session);
+    let session_id = match &cli.resume {
+        Some(id) => Some(id.clone()),
+        None => native::sessions()?.list_recent(&cwd, 1)?.into_iter().next().map(|info| info.id.to_string()),
+    };
+    out.summary(session_id.as_deref(), outcome.as_ref());
+    Ok(matches!(outcome, Some(Ok(()))))
+}
+
+/// Show what the open session does for `pause` (it keeps its cached
+/// prompt alive), as a user who reads before writing again would leave it.
+fn idle(session: &Session, pause: Duration, out: &mut Transcript) {
+    let events = session.events();
+    let until = Instant::now() + pause;
+    smol::block_on(async {
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let event = smol::future::or(async { events.recv().await.ok() }, async {
+                smol::Timer::after(left).await;
+                None
+            });
+            match event.await {
+                Some(event) => out.event(&event),
+                None => return,
+            }
+        }
+    });
+}
+
+/// Send `prompt` (the `first` one once the session is idle), answer its
+/// dialogs from `answers`, and return once the flock has settled (`None`:
+/// the session ended first).
+fn drive(
+    session: &Session,
+    prompt: &str,
+    first: bool,
+    out: &mut Transcript,
+    answers: &mut Answers<impl BufRead>,
+) -> anyhow::Result<Option<Result<(), String>>> {
+    let events = session.events();
+    let send = || session.send(Command::Prompt { text: prompt.to_owned(), attachments: Vec::new() });
+    let mut prompted = !first;
+    if prompted {
+        send()?;
+    }
+    let mut lead: Option<Status> = None;
+    // The lead's turn began: an idle lead after that is a stopped turn.
+    let mut worked = false;
+    let mut agents: Vec<Subagent> = Vec::new();
+    // Flock flow runs started and not finished, and how the last one ended:
+    // a run goes on after its lead's turn (Report to you, the rest of the graph).
+    let mut runs = 0usize;
+    let mut ended: Option<RunOutcome> = None;
+    while let Ok(event) = smol::block_on(events.recv()) {
+        out.event(&event);
+        match &event {
+            Event::Status(Status::Idle) if !prompted => {
+                prompted = true;
+                send()?;
+            },
+            Event::Status(status) if prompted => {
+                worked |= *status == Status::Working;
+                lead = Some(status.clone());
+            },
+            Event::Subagents(list) => agents = list.clone(),
+            // One at a time, in the order they come: workers' requests
+            // queue behind each other.
+            Event::ApprovalRequested(approval) => {
+                let option = answers.answer(approval);
+                session.send(Command::Respond { approval: approval.id.clone(), option })?;
+            },
+            Event::Flow(FlowEvent::RunStarted { .. }) => runs += 1,
+            Event::Flow(FlowEvent::RunFinished { outcome, .. }) => {
+                runs = runs.saturating_sub(1);
+                ended = Some(outcome.clone());
+            },
+            Event::Exited { .. } => return Ok(None),
+            _ => {},
+        }
+        if runs == 0
+            && let Some(outcome) = settled(lead.as_ref(), worked, &agents)
+        {
+            return Ok(Some(match (outcome, &ended) {
+                (Ok(()), Some(RunOutcome::Failure(reason))) => Err(format!("the flow run failed: {reason}")),
+                (Ok(()), Some(RunOutcome::Stopped)) => Err("the flow run was stopped".to_owned()),
+                (outcome, _) => outcome,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The run's outcome, once the lead has finished its turn (`Done` or
+/// `Failed`, or `Idle` after `worked`: the turn was stopped) and no agent
+/// of the flock is still starting, working or waiting for an approval:
+/// background workers keep the run going after the lead's turn ends.
+fn settled(lead: Option<&Status>, worked: bool, agents: &[Subagent]) -> Option<Result<(), String>> {
+    let outcome = match lead? {
+        Status::Done => Ok(()),
+        Status::Failed(error) => Err(error.to_string()),
+        Status::Idle if worked => Err("the turn was stopped".to_owned()),
+        _ => return None,
+    };
+    let running = agents.iter().any(|agent| matches!(agent.status, Status::Starting | Status::Working | Status::NeedsYou));
+    (!running).then_some(outcome)
+}
+
+/// Answers dialogs from a line reader (stdin). Once it hits EOF every
+/// dialog, now and later, is refused at once: approvals are denied and
+/// `ask` questions come back unanswered, so the run carries on.
+struct Answers<R> {
+    input: R,
+    closed: bool,
+}
+
+impl<R: BufRead> Answers<R> {
+    fn new(input: R) -> Self {
+        Self { input, closed: false }
+    }
+
+    /// The chosen option's id; never blocks once the input is closed.
+    fn answer(&mut self, approval: &Approval) -> Arc<str> {
+        // A question has no allow: "deny" (its Dismiss) dismisses it.
+        let refuse = approval
+            .options
+            .iter()
+            .find(|option| matches!(option.kind, ApprovalKind::RejectOnce | ApprovalKind::RejectAlways))
+            .map_or_else(|| Arc::from(REJECT_ONCE), |option| option.id.clone());
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "\n? {}", approval.title);
+        if let Some(detail) = &approval.detail {
+            for line in detail.lines() {
+                let _ = writeln!(err, "  {line}");
+            }
+        }
+        for (n, option) in approval.options.iter().enumerate() {
+            match option.kind {
+                ApprovalKind::Typed => {
+                    let _ = writeln!(err, "  {}) {}: type your answer instead of a number", n + 1, option.label);
+                },
+                _ => {
+                    let _ = writeln!(err, "  {}) {}", n + 1, option.label);
+                },
+            }
+        }
+        let several = approval.options.iter().any(|option| option.kind == ApprovalKind::Pick);
+        let typed = approval.options.iter().any(|option| option.kind == ApprovalKind::Typed);
+        let hint = match (several, typed) {
+            _ if !approval.options.iter().any(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick | ApprovalKind::Typed)) => {
+                "y = approve, a = always, n = deny"
+            },
+            (true, true) => "several as 1,3, or your own words; n = dismiss",
+            (true, false) => "several as 1,3; n = dismiss",
+            (false, true) => "or your own words; n = dismiss",
+            (false, false) => "n = dismiss",
+        };
+        loop {
+            if self.closed {
+                let _ = writeln!(err, "(no answer: refused)");
+                return refuse;
+            }
+            let _ = write!(err, "choose 1-{} ({hint}): ", approval.options.len());
+            let _ = err.flush();
+            let mut line = String::new();
+            match self.input.read_line(&mut line) {
+                Ok(0) | Err(_) => self.closed = true,
+                Ok(_) => {
+                    if let Some(option) = pick(approval, line.trim()) {
+                        return option;
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// `2`, an option's label, or y/yes (approve), a/always (approve for the
+/// session), n/no (deny), any case. An `ask` question also takes several
+/// of its options as `1,3` when it allows that, and any other text as the
+/// user's own answer when it has "Other…".
+fn pick(approval: &Approval, answer: &str) -> Option<Arc<str>> {
+    let by_kind = |kinds: &[ApprovalKind]| approval.options.iter().find(|option| kinds.contains(&option.kind));
+    let by_number = |text: &str| text.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|n| approval.options.get(n));
+    let option = match answer.to_ascii_lowercase().as_str() {
+        "y" | "yes" => by_kind(&[ApprovalKind::AllowOnce]),
+        "a" | "always" => by_kind(&[ApprovalKind::AllowAlways]),
+        "n" | "no" => by_kind(&[ApprovalKind::RejectOnce, ApprovalKind::RejectAlways]),
+        _ => by_number(answer).or_else(|| approval.options.iter().find(|option| option.label.eq_ignore_ascii_case(answer))),
+    };
+    match option {
+        // "Other…" is answered with the words themselves.
+        Some(option) if option.kind == ApprovalKind::Typed => None,
+        Some(option) => Some(option.id.clone()),
+        None if answer.contains(',') && by_kind(&[ApprovalKind::Pick]).is_some() => {
+            let picked: Option<Vec<&str>> = answer
+                .split(',')
+                .map(|part| by_number(part).filter(|option| option.kind == ApprovalKind::Pick).map(|option| &*option.id))
+                .collect();
+            picked.map(|picked| ask_reply(&picked, None))
+        },
+        None if !answer.is_empty() && by_kind(&[ApprovalKind::Typed]).is_some() => Some(ask_reply(&[], Some(answer))),
+        None => None,
+    }
+}
+
+/// Renders events: the human transcript, or JSON lines.
+struct Transcript {
+    json: bool,
+    /// The cursor is mid-line (streamed text without a trailing newline).
+    open_line: bool,
+    /// Bytes of each assistant item already printed.
+    assistant: HashMap<Arc<str>, usize>,
+    tools: HashMap<Arc<str>, ToolStatus>,
+    subagents: Vec<Subagent>,
+    usage: Usage,
+    model: Option<Arc<str>>,
+    /// The running flow's nodes by path, as people call them (roles, titles).
+    nodes: HashMap<String, String>,
+}
+
+impl Transcript {
+    fn new(json: bool) -> Self {
+        Self {
+            json,
+            open_line: false,
+            assistant: HashMap::new(),
+            tools: HashMap::new(),
+            subagents: Vec::new(),
+            usage: Usage::default(),
+            model: None,
+            nodes: HashMap::new(),
+        }
+    }
+
+    fn event(&mut self, event: &Event) {
+        match event {
+            Event::Usage(usage) => self.usage = usage.clone(),
+            Event::Subagents(list) if self.json => self.subagents = list.clone(),
+            Event::Models { current: Some(current), .. } if self.json => self.model = Some(current.clone()),
+            _ => {},
+        }
+        if self.json {
+            if let Some(line) = json_line(event) {
+                println!("{line}");
+            }
+            return;
+        }
+        match event {
+            Event::ItemAdded(Item::Assistant { id, text }) => {
+                self.assistant.insert(id.clone(), 0);
+                self.stream(id, text);
+            },
+            Event::TextDelta { id, delta } if self.assistant.contains_key(id) => {
+                let printed = self.assistant[id];
+                self.print_inline(delta);
+                self.assistant.insert(id.clone(), printed + delta.len());
+            },
+            Event::ItemUpdated(Item::Assistant { id, text }) => self.stream(id, text),
+            Event::ItemAdded(Item::Tool(call)) | Event::ItemUpdated(Item::Tool(call)) => self.tool(call),
+            Event::ItemAdded(Item::Notice { level, text, .. }) | Event::ItemUpdated(Item::Notice { level, text, .. }) => {
+                let mark = match level {
+                    NoticeLevel::Info => "i",
+                    NoticeLevel::Warning => "!",
+                    NoticeLevel::Error => "✗",
+                };
+                self.line(&format!("{mark} {text}"));
+            },
+            Event::ItemAdded(Item::Plan { entries, .. }) | Event::ItemUpdated(Item::Plan { entries, .. }) => {
+                let done = entries.iter().filter(|entry| entry.status == dove_agents::model::PlanStatus::Done).count();
+                self.line(&format!("☰ plan {done}/{}", entries.len()));
+            },
+            Event::Subagents(list) => self.subagents(list),
+            Event::Title(title) => self.line(&format!("# {title}")),
+            Event::Models { current: Some(current), .. } => {
+                if self.model.as_ref() != Some(current) {
+                    self.model = Some(current.clone());
+                    self.line(&format!("model: {current}"));
+                }
+            },
+            Event::Status(Status::Failed(error)) => self.line(&format!("✗ failed: {error}")),
+            Event::Exited { error: Some(error), .. } => self.line(&format!("✗ exited: {error}")),
+            Event::Flow(flow) => self.flow(flow),
+            Event::Guard(firing) => {
+                let response = match (&firing.answer, firing.response) {
+                    (Some(answer), _) => format!("answered {answer:?}"),
+                    (None, dove_agents::model::GuardResponse::Nudge) => "nudged".to_owned(),
+                    (None, dove_agents::model::GuardResponse::Rewind) => "rewound".to_owned(),
+                    (None, dove_agents::model::GuardResponse::Pause) => "paused".to_owned(),
+                };
+                self.line(&format!("⛨ guard {}: {} · {response}", firing.name, firing.summary));
+            },
+            Event::GuardProblems(problems) => {
+                for problem in problems {
+                    self.line(&format!("! guard skipped: {}", problem.error));
+                }
+            },
+            // Additive event kinds (agent messages, the task board) by their
+            // serialized shape, so the CLI renders them without knowing them.
+            other => self.extension(other),
+        }
+    }
+
+    /// A Flock flow's run, in short: what started, what each node did,
+    /// where it reported, how it ended.
+    fn flow(&mut self, event: &FlowEvent) {
+        match event {
+            FlowEvent::Loaded { name, flow, file, .. } => {
+                self.nodes = dove_flow::parse(file).map(|flow| node_names(&flow)).unwrap_or_default();
+                if &**flow != dove_flow::BUILTIN_ID {
+                    self.line(&format!("Flock flow: {name}"));
+                }
+            },
+            FlowEvent::Node { node, state, detail, .. } => {
+                let detail = detail.as_deref().map(|detail| format!(" ({detail})")).unwrap_or_default();
+                let node = self.nodes.get(&**node).cloned().unwrap_or_else(|| node.to_string());
+                match state {
+                    NodeState::Done => self.line(&format!("  ◆ {node} done{detail}")),
+                    NodeState::Failed(reason) => self.line(&format!("  ◆ {node} failed: {}", clip(reason, 200))),
+                    NodeState::NeedsYou => self.line(&format!("  ◆ {node} needs you")),
+                    NodeState::Waiting if !detail.is_empty() => self.line(&format!("  ◆ {node} waiting{detail}")),
+                    _ => {},
+                }
+            },
+            FlowEvent::Reported { destination, ok, preview, detail, .. } => {
+                let mark = if *preview { "would post" } else if *ok { "posted" } else { "couldn't post" };
+                self.line(&format!("⚑ {mark} to {destination}: {}", clip(detail.trim(), 200)));
+            },
+            FlowEvent::Budget { total_usd, limit_usd, state, .. } => {
+                self.line(&format!("$ budget {state:?}: ${total_usd:.2} of ${limit_usd:.2}"));
+            },
+            FlowEvent::RunFinished { outcome, cost_usd, duration_ms, .. } => {
+                let outcome = match outcome {
+                    RunOutcome::Success => "succeeded".to_owned(),
+                    RunOutcome::Failure(reason) => format!("failed: {reason}"),
+                    RunOutcome::Stopped => "was stopped".to_owned(),
+                };
+                let took = format_duration(Duration::from_millis(*duration_ms));
+                self.line(&format!("◆ flow run {outcome} (${cost_usd:.4}, {took})"));
+            },
+            _ => {},
+        }
+    }
+
+    fn extension(&mut self, event: &Event) {
+        let Ok(Value::Object(map)) = serde_json::to_value(event) else { return };
+        let Some((kind, body)) = map.into_iter().next() else { return };
+        let field = |key: &str| body.get(key).and_then(Value::as_str).unwrap_or("?").to_owned();
+        match kind.as_str() {
+            "AgentMessage" => {
+                let text = field("body");
+                self.line(&format!("✉ {} → {}: {}", field("from"), field("to"), text.trim()));
+            },
+            "TaskBoard" => {
+                let tasks = body.as_array().cloned().unwrap_or_default();
+                self.line(&format!("☰ board: {} task(s)", tasks.len()));
+                for task in tasks {
+                    let get = |key: &str| task.get(key).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()));
+                    let title = get("title").or_else(|| get("text")).unwrap_or_default();
+                    let state = get("state").unwrap_or_default();
+                    let owner = get("owner").or_else(|| get("claimed_by")).map(|o| format!(" ({o})")).unwrap_or_default();
+                    self.line(&format!("  [{state}] {title}{owner}"));
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Print the part of an assistant item not printed yet.
+    fn stream(&mut self, id: &Arc<str>, text: &str) {
+        let printed = self.assistant.get(id).copied().unwrap_or(0);
+        if let Some(rest) = text.get(printed..)
+            && !rest.is_empty()
+        {
+            self.print_inline(rest);
+            self.assistant.insert(id.clone(), text.len());
+        }
+    }
+
+    fn print_inline(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        print!("{text}");
+        let _ = std::io::stdout().flush();
+        self.open_line = !text.ends_with('\n');
+    }
+
+    fn line(&mut self, text: &str) {
+        if self.open_line {
+            println!();
+            self.open_line = false;
+        }
+        println!("{text}");
+    }
+
+    fn tool(&mut self, call: &ToolCall) {
+        let before = self.tools.insert(call.id.clone(), call.status);
+        if before == Some(call.status) {
+            return;
+        }
+        match call.status {
+            ToolStatus::Pending => {},
+            ToolStatus::Running => {
+                if matches!(call.kind, ToolKind::Task | ToolKind::Execute) {
+                    self.line(&format!("→ {}", call.title));
+                }
+            },
+            ToolStatus::Done | ToolStatus::Failed => {
+                let took = call.duration.map(|d| format!(" ({})", format_duration(d))).unwrap_or_default();
+                if call.status == ToolStatus::Done {
+                    self.line(&format!("✓ {}{took}", call.title));
+                } else {
+                    let why = call.output.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+                    self.line(&format!("✗ {}{took}: {}", call.title, clip(why, 200)));
+                }
+            },
+        }
+    }
+
+    fn subagents(&mut self, list: &[Subagent]) {
+        for agent in list {
+            let known = self.subagents.iter().find(|known| known.id == agent.id).cloned();
+            let Some(known) = known else {
+                let role = agent.role.as_deref().map(|role| format!("{role} · ")).unwrap_or_default();
+                let model = agent.model.as_deref().unwrap_or("parent's model");
+                let task = agent.task.lines().find(|line| !line.trim().is_empty()).unwrap_or("").trim();
+                self.line(&format!("⇉ {} [{role}{model}]: {}", agent.name, clip(task, 160)));
+                continue;
+            };
+            if known.status != agent.status {
+                match &agent.status {
+                    Status::Working => self.line(&format!("  {} working", agent.name)),
+                    Status::Done => self.line(&format!("  {} done{}", agent.name, cost(&agent.usage))),
+                    Status::Failed(error) => {
+                        self.line(&format!("  {} failed: {}", agent.name, clip(error.lines().next().unwrap_or(""), 200)))
+                    },
+                    _ => {},
+                }
+            }
+            if known.activity != agent.activity
+                && let Some(activity) = &agent.activity
+            {
+                self.line(&format!("  {} · {}", agent.name, clip(activity, 160)));
+            }
+        }
+        self.subagents = list.to_vec();
+    }
+
+    fn summary(&mut self, session: Option<&str>, outcome: Option<&Result<(), String>>) {
+        let mut lines = Vec::new();
+        let lead = self.model.as_deref().unwrap_or("?");
+        lines.push(format!("  lead [{lead}]: {}", usage_text(&self.usage)));
+        let mut total = self.usage.clone();
+        for agent in &self.subagents {
+            let model = agent.model.as_deref().unwrap_or("?");
+            lines.push(format!("  {} [{model}]: {}", agent.name, usage_text(&agent.usage)));
+            total.input_tokens += agent.usage.input_tokens;
+            total.output_tokens += agent.usage.output_tokens;
+            total.cache_read_tokens += agent.usage.cache_read_tokens;
+            total.cost_usd = match (total.cost_usd, agent.usage.cost_usd) {
+                (None, None) => None,
+                (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+            };
+        }
+        lines.push(format!("  total: {}", usage_text(&total)));
+        let status = match outcome {
+            Some(Ok(())) => "done".to_owned(),
+            Some(Err(error)) => format!("failed: {error}"),
+            None => "ended before finishing".to_owned(),
+        };
+        if self.json {
+            let mut err = std::io::stderr().lock();
+            let _ = writeln!(err, "{status}");
+            for line in lines {
+                let _ = writeln!(err, "{line}");
+            }
+            if let Some(session) = session {
+                let _ = writeln!(err, "session: {session}");
+            }
+            return;
+        }
+        self.line("");
+        self.line(&format!("── {status}"));
+        for line in lines {
+            self.line(&line);
+        }
+        if let Some(session) = session {
+            self.line(&format!("session: {session}"));
+        }
+    }
+}
+
+/// Every node of `flow` by path (`n3`, `n3/s2` inside a swarm) as the
+/// transcript names it: an agent's role, a tool's title, else its kind.
+fn node_names(flow: &dove_flow::Flow) -> HashMap<String, String> {
+    use dove_flow::NodeKind;
+    fn walk(flow: &dove_flow::Flow, graph: &dove_flow::Graph, prefix: &str, out: &mut HashMap<String, String>, depth: usize) {
+        for node in &graph.nodes {
+            let path = format!("{prefix}{}", node.id);
+            let name = match &node.kind {
+                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => agent.role.clone(),
+                NodeKind::RunCommand { title, .. }
+                | NodeKind::RunTests { title, .. }
+                | NodeKind::Build { title, .. }
+                | NodeKind::McpTool { title, .. }
+                    if !title.trim().is_empty() =>
+                {
+                    title.clone()
+                },
+                NodeKind::Swarm { swarm } => {
+                    if let Some(inner) = flow.swarms.get(swarm).filter(|_| depth < 8) {
+                        walk(flow, &inner.graph, &format!("{path}/"), out, depth + 1);
+                        inner.name.clone()
+                    } else {
+                        path.clone()
+                    }
+                },
+                other => serde_json::to_value(other)
+                    .ok()
+                    .and_then(|value| value.get("kind").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| path.clone()),
+            };
+            out.insert(path, name);
+        }
+    }
+    let mut out = HashMap::new();
+    walk(flow, &flow.graph, "", &mut out, 0);
+    out
+}
+
+fn usage_text(usage: &Usage) -> String {
+    format!(
+        "{} in, {} out, {} cached{}",
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cost_usd.map(|cost| format!(", ${cost:.4}")).unwrap_or_default()
+    )
+}
+
+fn cost(usage: &Usage) -> String {
+    usage.cost_usd.map(|cost| format!(" (${cost:.4})")).unwrap_or_default()
+}
+
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Parsed, String> {
+        parse_args(list.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn guards_list_and_test() {
+        let dir = std::env::temp_dir().join(format!("flock-guards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rules = dir.join("project").join(".dove").join("guards");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(rules.join("no-leak.md"), "---\ncondition: 'Box::leak'\nscope: 'tool:edit(*.rs)'\n---\nNever leak.\n").unwrap();
+        let agent_dir = dir.join("agent");
+        let cwd = dir.join("project").display().to_string();
+        let parse = |list: &[&str]| parse_guards_args(list.iter().map(|arg| arg.to_string()).collect()).unwrap();
+        assert!(run_guards(&parse(&["list", "--cwd", &cwd]), &agent_dir).unwrap());
+        let matched = ["test", "no-leak", "--cwd", &cwd, "--tool", "edit", "--path", "src/a.rs", "--text", "Box::leak(b)"];
+        assert!(run_guards(&parse(&matched), &agent_dir).unwrap());
+        let prose = ["test", "no-leak", "--cwd", &cwd, "--text", "Box::leak(b)"];
+        assert!(!run_guards(&parse(&prose), &agent_dir).unwrap(), "out of its scope");
+        assert!(run_guards(&parse(&["test", "ghost", "--cwd", &cwd, "--text", "x"]), &agent_dir).is_err());
+        assert!(parse_guards_args(vec!["frobnicate".into()]).is_err());
+        assert!(parse_guards_args(vec!["test".into()]).is_err());
+        // A saved chat whose edit leaked a box: the backtest finds it.
+        let store = dove_agent::SessionStore::open(&agent_dir).unwrap();
+        let session = store.create(&dir.join("project")).unwrap();
+        let edit = dove_llm::Content::ToolCall {
+            id: "e".into(),
+            name: "edit".into(),
+            arguments: serde_json::json!({ "path": "src/a.rs", "new_string": "Box::leak(b)" }),
+            thought_signature: None,
+        };
+        let message = dove_llm::AssistantMessage {
+            content: vec![edit],
+            api: dove_llm::Api::AnthropicMessages,
+            provider: "fake".into(),
+            model: "m1".into(),
+            usage: dove_llm::Usage::default(),
+            stop_reason: dove_llm::StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        };
+        let body = dove_agent::EntryBody::Message { message: dove_llm::Message::Assistant(message) };
+        store.append(&session.id, body).unwrap();
+        drop(store);
+        assert!(run_guards(&parse(&["backtest", "no-leak", "--cwd", &cwd, "--project", "--json"]), &agent_dir).unwrap());
+        let found = dove_agent::guards::backtest::run(
+            &dove_agent::SessionStore::open(&agent_dir).unwrap(),
+            &agent_dir,
+            &dove_agent::guards::parse_guard("no-leak", "---\ncondition: 'Box::leak'\nscope: 'tool:edit(*.rs)'\n---\nNever leak.\n", dove_agents::model::GuardSource { origin: dove_agents::model::GuardOrigin::Project, pack: None, path: None }).unwrap(),
+            &dove_agent::guards::replay::Scope::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!((found.chats, found.hits.len()), (1, 1));
+        let backtest = parse(&["backtest", "no-leak", "--sessions", "5", "--days", "7"]);
+        assert_eq!((backtest.sessions, backtest.days, backtest.project), (Some(5), Some(7), false));
+        assert!(parse_guards_args(vec!["backtest".into()]).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_every_flag() {
+        let Parsed::Run(cli) = args(&[
+            "-p",
+            "fix the bug",
+            "--cwd",
+            "C:/repo",
+            "--model=anthropic/claude-opus-5-5:high",
+            "--role-map",
+            "runner=anthropic/claude-haiku-5-5,@reviewer=@lead,openai/gpt-6.1-sol",
+            "--routing",
+            "mixed",
+            "--approve",
+            "ask",
+            "--json",
+            "--resume",
+            "0193-abc",
+            "--max-turns",
+            "12",
+            "--compact-at=60000",
+            "--keep-recent",
+            "8000",
+            "--flock-thinking",
+            "Low",
+            "--effort",
+            "auto",
+            "--then",
+            "400",
+            "and the tests?",
+            "--then=0",
+            "thanks",
+            "--flow",
+            "Reverse engineering",
+        ])
+        .unwrap() else {
+            panic!("not a run")
+        };
+        assert_eq!(
+            cli,
+            Cli {
+                prompt: "fix the bug".into(),
+                cwd: Some("C:/repo".into()),
+                model: Some("anthropic/claude-opus-5-5:high".into()),
+                roles: vec![
+                    ("runner".into(), "anthropic/claude-haiku-5-5".into()),
+                    ("reviewer".into(), "@lead,openai/gpt-6.1-sol".into()),
+                ],
+                routing: Some(Routing::Mixed),
+                approve: Some(ApprovalMode::AlwaysAsk),
+                json: true,
+                resume: Some("0193-abc".into()),
+                max_turns: Some(12),
+                compact_at: Some(60_000),
+                keep_recent: Some(8_000),
+                then: vec![
+                    (Duration::from_secs(400), "and the tests?".into()),
+                    (Duration::ZERO, "thanks".into()),
+                ],
+                flock_thinking: Some(Some(Effort::Low)),
+                effort: Some(Thinking::Auto),
+                stats: false,
+                flow: Some("Reverse engineering".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_bare_prompt_and_defaults() {
+        let Parsed::Run(cli) = args(&["what does main do?"]).unwrap() else { panic!("not a run") };
+        assert_eq!(cli, Cli { prompt: "what does main do?".into(), ..Cli::default() });
+        assert_eq!(args(&["--help"]).unwrap(), Parsed::Help);
+        let Parsed::Run(stats) = args(&["--stats", "--cwd", "x"]).unwrap() else { panic!("not a run") };
+        assert!(stats.stats && stats.prompt.is_empty(), "--stats needs no prompt");
+        for (flag, thinking) in [("off", Thinking::Off), ("HIGH", Thinking::Level(Effort::High)), ("auto", Thinking::Auto)] {
+            let Parsed::Run(cli) = args(&["go", "--effort", flag]).unwrap() else { panic!("not a run") };
+            assert_eq!(cli.effort, Some(thinking));
+            let (_, overrides, _) = session_args(&cli).unwrap();
+            assert_eq!(overrides.thinking, Some(thinking), "--effort reaches the session's settings");
+        }
+        assert!(args(&["go", "--effort", "hard"]).unwrap_err().contains("--effort is auto, off or an effort"));
+    }
+
+    #[test]
+    fn rejects_bad_arguments() {
+        assert_eq!(args(&[]).unwrap_err(), "a prompt is required");
+        assert_eq!(args(&["a", "b"]).unwrap_err(), "only one prompt; quote it");
+        assert_eq!(args(&["x", "--approve", "always"]).unwrap_err(), "--approve is yolo, write or ask, not `always`");
+        assert_eq!(args(&["x", "--routing", "cheap"]).unwrap_err(), "--routing is inherit or mixed, not `cheap`");
+        assert_eq!(args(&["x", "--max-turns", "0"]).unwrap_err(), "--max-turns needs a positive number, not `0`");
+        assert_eq!(args(&["x", "--model"]).unwrap_err(), "--model needs a value");
+        assert_eq!(args(&["x", "--frobnicate"]).unwrap_err(), "unknown option `--frobnicate`");
+        assert_eq!(args(&["x", "--then", "soon", "y"]).unwrap_err(), "--then needs seconds and a prompt, not `soon`");
+        assert_eq!(args(&["x", "--then", "5"]).unwrap_err(), "--then needs seconds and a prompt");
+        assert_eq!(
+            args(&["x", "--role-map", "smol=a/b"]).unwrap_err(),
+            "`smol` isn't a role; use lead, worker, runner, reviewer"
+        );
+        assert_eq!(args(&["x", "--role-map", "a/b"]).unwrap_err(), "--role-map expects role=model, got `a/b`");
+    }
+
+    #[test]
+    fn spawns_are_tracked_and_usage_formats() {
+        let mut out = Transcript::new(false);
+        // A subagent list diff prints spawns with role and model.
+        let agent = Subagent {
+            id: "Runner1".into(),
+            name: "Runner1".into(),
+            task: "find the parser\nmore".into(),
+            status: Status::Starting,
+            usage: Usage::default(),
+            role: Some("runner".into()),
+            model: Some("anthropic/claude-haiku-5-5".into()),
+            activity: None,
+            parent: None,
+            agent: Some("runner".into()),
+            node: None,
+        };
+        out.subagents(std::slice::from_ref(&agent));
+        let working = Subagent { status: Status::Working, activity: Some("grep parse".into()), ..agent.clone() };
+        out.subagents(std::slice::from_ref(&working));
+        assert_eq!(out.subagents, [working]);
+        assert_eq!(clip("abcdef", 3), "abc…");
+        assert_eq!(usage_text(&Usage { input_tokens: 5, output_tokens: 2, cost_usd: Some(0.5), ..Usage::default() }), "5 in, 2 out, 0 cached, $0.5000");
+    }
+
+    fn dialog(options: &[(&str, ApprovalKind)]) -> Approval {
+        Approval {
+            id: "a1".into(),
+            title: "[Base64] $ cargo test".into(),
+            detail: None,
+            tool: None,
+            options: options
+                .iter()
+                .map(|(id, kind)| dove_agents::model::ApprovalOption { id: (*id).into(), label: format!("{id} label"), kind: *kind })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn answers_take_numbers_labels_and_words() {
+        let approval = dialog(&[
+            ("allow", ApprovalKind::AllowOnce),
+            ("allow-always", ApprovalKind::AllowAlways),
+            ("deny", ApprovalKind::RejectOnce),
+        ]);
+        for (answer, id) in [("y", "allow"), ("YES", "allow"), ("a", "allow-always"), ("Always", "allow-always"), ("n", "deny"), ("No", "deny"), ("2", "allow-always"), ("deny label", "deny")] {
+            assert_eq!(pick(&approval, answer).as_deref(), Some(id), "{answer}");
+        }
+        assert_eq!(pick(&approval, "maybe"), None);
+        // Invalid lines are asked again; EOF then refuses, and every later dialog at once.
+        let mut answers = Answers::new(std::io::Cursor::new("x\nmaybe\n"));
+        assert_eq!(&*answers.answer(&approval), "deny");
+        let question = dialog(&[("0", ApprovalKind::Choice), ("1", ApprovalKind::Choice), ("dismiss", ApprovalKind::RejectOnce)]);
+        assert_eq!(&*answers.answer(&question), "dismiss", "a question is dismissed");
+        let mut answers = Answers::new(std::io::Cursor::new("y\n"));
+        assert_eq!(&*answers.answer(&approval), "allow");
+    }
+
+    #[test]
+    fn a_question_takes_several_choices_or_the_users_own_words() {
+        let several = dialog(&[
+            ("0", ApprovalKind::Pick),
+            ("1", ApprovalKind::Pick),
+            ("2", ApprovalKind::Pick),
+            ("other", ApprovalKind::Typed),
+            ("dismiss", ApprovalKind::RejectOnce),
+        ]);
+        assert_eq!(pick(&several, "2").as_deref(), Some("1"));
+        assert_eq!(pick(&several, "1, 3").as_deref(), Some("0,2"));
+        assert_eq!(pick(&several, "1,5"), None, "Dismiss isn't a choice to tick");
+        assert_eq!(pick(&several, "4"), None, "Other… is answered with the words");
+        assert_eq!(pick(&several, "in memory").as_deref(), Some("\nin memory"));
+        assert_eq!(pick(&several, "n").as_deref(), Some("dismiss"));
+        let closed = dialog(&[("0", ApprovalKind::Choice), ("dismiss", ApprovalKind::RejectOnce)]);
+        assert_eq!(pick(&closed, "anything"), None, "no Other…: words are asked again");
+    }
+
+    /// Regression: an `ask` answered by a closed stdin used to leave the
+    /// session waiting forever.
+    #[test]
+    fn a_closed_stdin_never_hangs_the_run() {
+        use dove_llm::{
+            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Message,
+            Model, Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
+        };
+
+        struct Fake;
+        impl Provider for Fake {
+            fn api(&self) -> Api {
+                Api::AnthropicMessages
+            }
+
+            fn stream(
+                &self,
+                _model: &Model,
+                ctx: &Context,
+                _opts: &StreamOptions,
+                _auth: &ResolvedAuth,
+                sink: &mut dyn FnMut(StreamEvent) -> std::ops::ControlFlow<()>,
+            ) {
+                let asked = ctx.messages.iter().any(|m| matches!(m, Message::ToolResult(_)));
+                let (content, stop_reason) = if ctx.tools.is_empty() || asked {
+                    (vec![Content::Text { text: "done".into(), text_signature: None }], StopReason::Stop)
+                } else {
+                    let questions = serde_json::json!({ "questions": [{ "id": "q", "text": "Pick one",
+                        "options": [{ "label": "a" }, { "label": "b" }, { "label": "c" }] }] });
+                    let call = Content::ToolCall { id: "c1".into(), name: "ask".into(), arguments: questions, thought_signature: None };
+                    (vec![call], StopReason::ToolUse)
+                };
+                let _ = sink(StreamEvent::Done(AssistantMessage {
+                    content,
+                    api: Api::AnthropicMessages,
+                    provider: "fake".into(),
+                    model: "m1".into(),
+                    usage: Default::default(),
+                    stop_reason,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 0,
+                }));
+            }
+        }
+        struct Creds;
+        impl CredentialSource for Creds {
+            fn resolve(&self, _provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
+                Ok(Some(ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), ..Default::default() }))
+            }
+            fn report_failure(&self, _credential_id: i64, _class: ErrorClass) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut providers = Providers::default();
+        providers.register(Arc::new(Fake));
+        let model = Model {
+            provider: "fake".into(),
+            id: "m1".into(),
+            name: "Fake".into(),
+            api: Api::AnthropicMessages,
+            base_url: "http://fake.invalid".into(),
+            context_window: 100_000,
+            max_tokens: 4096,
+            images: false,
+            thinking: None,
+            pricing: Pricing { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 },
+            compat: Compat::default(),
+            headers: Vec::new(),
+        };
+        let deps = dove_agent::RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(vec![model])),
+            creds: Arc::new(Creds),
+            sessions: Arc::new(dove_agent::SessionStore::open(dir.path()).unwrap()),
+            mcp: None,
+            agent_dir: dir.path().to_path_buf(),
+            overrides: Overrides::default(),
+        };
+        let options = StartOptions { cwd: dir.path().to_path_buf(), model: None, resume: None, flow: None };
+        let session = dove_agent::start(deps, options).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Transcript::new(true);
+            let mut answers = Answers::new(std::io::empty());
+            let outcome = drive(&session, "pick something", true, &mut out, &mut answers);
+            let _ = session.send(Command::Close);
+            let _ = done.send(outcome.map_err(|error| error.to_string()));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(10)).expect("the run finished with stdin closed");
+        assert_eq!(outcome, Ok(Some(Ok(()))));
+    }
+
+    #[test]
+    fn the_run_ends_when_the_lead_and_every_worker_are_done() {
+        let worker = |status: Status| Subagent {
+            id: "Worker1".into(),
+            name: "Worker1".into(),
+            task: "t".into(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: Some("worker".into()),
+            node: None,
+        };
+        // The lead's turn ended but a background worker still runs.
+        assert_eq!(settled(Some(&Status::Done), true, &[worker(Status::Working)]), None);
+        assert_eq!(settled(Some(&Status::Working), true, &[worker(Status::Done)]), None);
+        assert_eq!(settled(None, false, &[]), None);
+        assert_eq!(settled(Some(&Status::Done), true, &[worker(Status::Done), worker(Status::Failed("x".into()))]), Some(Ok(())));
+        assert_eq!(settled(Some(&Status::Failed("boom".into())), true, &[]), Some(Err("boom".into())));
+        // A turn stopped (a guard's pause answered Stop, an abort) ends idle:
+        // the run is over, so flock exits and the session's services stop.
+        assert_eq!(settled(Some(&Status::Idle), true, &[]), Some(Err("the turn was stopped".into())));
+        assert_eq!(settled(Some(&Status::Idle), false, &[]), None, "idle before the turn began");
+    }
+
+    #[test]
+    fn the_flow_flag_takes_a_file_or_the_builtin() {
+        let Ok(Parsed::Run(cli)) = args(&["--flow", "x.dove-flow", "go"]) else { panic!("parses") };
+        assert_eq!(cli.flow.as_deref(), Some("x.dove-flow"));
+        assert_eq!(flow_choice("flock").unwrap(), FlowChoice::Builtin);
+        assert_eq!(flow_choice("Default").unwrap(), FlowChoice::Builtin);
+        let file = fixture("reverse-engineering.dove-flow");
+        assert!(matches!(flow_choice(file.to_str().unwrap()).unwrap(), FlowChoice::File(path) if path.is_absolute()));
+        // A flow's events print as `{"flow": …}`.
+        let event = Event::Flow(FlowEvent::Node { run: "r1".into(), node: "n4".into(), state: NodeState::Done, detail: None });
+        let line: Value = serde_json::from_str(&json_line(&event).unwrap()).unwrap();
+        assert_eq!((&line["flow"]["Node"]["node"], &line["flow"]["Node"]["state"]), (&Value::from("n4"), &Value::from("Done")));
+        let names = node_names(&dove_flow::parse(&std::fs::read_to_string(fixture("research-build.dove-flow")).unwrap()).unwrap());
+        assert_eq!(names["n3"], "Research swarm");
+        assert_eq!(names["n3/s2"], "Research lead");
+        assert_eq!(names["n5"], "waitForAll");
+    }
+
+    fn fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../dove-flow/tests/fixtures").join(name)
+    }
+
+    /// `flock --flow <file> --json` headless: the Reverse engineering flow
+    /// (its MCP servers left out: none runs here) on the fake provider runs
+    /// to its report, and the CLI waits for the run, not just the lead.
+    #[test]
+    fn a_flow_file_runs_headless_to_its_report() {
+        use dove_llm::{
+            Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Model,
+            Pricing, Provider, Providers, ResolvedAuth, StopReason, StreamEvent, StreamOptions,
+        };
+
+        struct Fake;
+        impl Provider for Fake {
+            fn api(&self) -> Api {
+                Api::AnthropicMessages
+            }
+
+            fn stream(
+                &self,
+                model: &Model,
+                ctx: &Context,
+                _opts: &StreamOptions,
+                _auth: &ResolvedAuth,
+                sink: &mut dyn FnMut(StreamEvent) -> std::ops::ControlFlow<()>,
+            ) {
+                // Workers yield; the lead answers at once.
+                let content = match ctx.tools.iter().any(|tool| tool.name == "yield") {
+                    true => Content::ToolCall {
+                        id: "y1".into(),
+                        name: "yield".into(),
+                        arguments: serde_json::json!({ "result": "done" }),
+                        thought_signature: None,
+                    },
+                    false => Content::Text { text: "Nothing to reverse today.".into(), text_signature: None },
+                };
+                let stop_reason = if matches!(content, Content::ToolCall { .. }) { StopReason::ToolUse } else { StopReason::Stop };
+                let _ = sink(StreamEvent::Done(AssistantMessage {
+                    content: vec![content],
+                    api: Api::AnthropicMessages,
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    usage: Default::default(),
+                    stop_reason,
+                    error_message: None,
+                    response_id: None,
+                    timestamp: 0,
+                }));
+            }
+        }
+        struct Creds;
+        impl CredentialSource for Creds {
+            fn resolve(&self, _provider: &str) -> anyhow::Result<Option<ResolvedAuth>> {
+                Ok(Some(ResolvedAuth { kind: AuthKind::ApiKey, token: "k".into(), ..Default::default() }))
+            }
+            fn report_failure(&self, _credential_id: i64, _class: ErrorClass) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut flow = dove_flow::parse(&std::fs::read_to_string(fixture("reverse-engineering.dove-flow")).unwrap()).unwrap();
+        for node in &mut flow.graph.nodes {
+            match &mut node.kind {
+                dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) => agent.tools.mcp = Default::default(),
+                dove_flow::NodeKind::ReportToYou(report) => report.destinations.clear(),
+                _ => {},
+            }
+        }
+        let file = dir.path().join("reverse-engineering.dove-flow");
+        std::fs::write(&file, dove_flow::to_json(&flow)).unwrap();
+        let mut providers = Providers::default();
+        providers.register(Arc::new(Fake));
+        let models = ["anthropic/claude-opus-5-5", "openai/gpt-6-astra", "deepseek/deepseek-v4.1-flash"]
+            .iter()
+            .map(|selector| {
+                let (provider, id) = selector.split_once('/').unwrap();
+                Model {
+                    provider: provider.into(),
+                    id: id.into(),
+                    name: id.into(),
+                    api: Api::AnthropicMessages,
+                    base_url: "http://fake.invalid".into(),
+                    context_window: 100_000,
+                    max_tokens: 4096,
+                    images: false,
+                    thinking: None,
+                    pricing: Pricing { input: 0.0, output: 0.0, cache_read: 0.0, cache_write: 0.0 },
+                    compat: Compat::default(),
+                    headers: Vec::new(),
+                }
+            })
+            .collect();
+        let sessions = Arc::new(dove_agent::SessionStore::open(dir.path()).unwrap());
+        let deps = dove_agent::RuntimeDeps {
+            providers: Arc::new(providers),
+            catalog: Arc::new(Catalog::from_models(models)),
+            creds: Arc::new(Creds),
+            sessions: sessions.clone(),
+            mcp: None,
+            agent_dir: dir.path().to_path_buf(),
+            overrides: Overrides::default(),
+        };
+        let cli = Cli { prompt: "Reverse the parser.".into(), flow: Some(file.to_string_lossy().into_owned()), cwd: Some(dir.path().into()), json: true, ..Cli::default() };
+        let (cwd, _, options) = session_args(&cli).unwrap();
+        assert!(matches!(&options.flow, Some(FlowChoice::File(path)) if *path == file));
+        let session = dove_agent::start(deps, options).unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Transcript::new(true);
+            let mut answers = Answers::new(std::io::empty());
+            let outcome = drive(&session, &cli.prompt, true, &mut out, &mut answers);
+            let _ = session.send(Command::Close);
+            let _ = done.send(outcome.map_err(|error| error.to_string()));
+        });
+        let outcome = finished.recv_timeout(Duration::from_secs(30)).expect("the run finished");
+        assert_eq!(outcome, Ok(Some(Ok(()))));
+        // The run was saved with the chat: the Orchestrator done, the report reached.
+        let session = sessions.list_recent(&cwd, 1).unwrap().remove(0);
+        let (_, nodes) = sessions.last_flow_run(&session.id).unwrap().expect("the run was saved");
+        let nodes: Value = serde_json::from_str(&nodes).unwrap();
+        assert_eq!(nodes["n2"], "Done", "{nodes}");
+        assert_eq!(nodes["n7"], "Done", "{nodes}");
+    }
+
+    /// Live: one real prompt through the IDE's session code.
+    #[test]
+    #[ignore = "live: needs a signed-in provider (cargo test -p dove-agents --bin flock -- --ignored)"]
+    fn live_round_trip() {
+        let cli = Cli { prompt: "Reply with the single word OK and nothing else.".into(), max_turns: Some(2), ..Cli::default() };
+        assert!(run(cli).unwrap());
+    }
+}
+
+/// One event as a `--json` line: a flow's as `{"flow": …}`.
+fn json_line(event: &Event) -> Option<String> {
+    match event {
+        Event::Flow(flow) => serde_json::to_string(&serde_json::json!({ "flow": flow })).ok(),
+        other => serde_json::to_string(other).ok(),
+    }
+}

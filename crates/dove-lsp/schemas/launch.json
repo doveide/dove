@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "dove debug configurations (.dove/launch.json)",
+  "description": "What dove's debugger can start or attach to in this project. The VS Code launch.json layout: dove reads the configurations of the debuggers it drives.",
+  "type": "object",
+  "properties": {
+    "version": { "type": "string", "description": "The file format's version, \"0.2.0\"." },
+    "configurations": {
+      "type": "array",
+      "description": "The configurations the Debug pane offers, in this order.",
+      "items": { "$ref": "#/definitions/configuration" }
+    },
+    "compounds": { "type": "array", "description": "Read by VS Code; dove ignores them." }
+  },
+  "definitions": {
+    "configuration": {
+      "type": "object",
+      "required": ["name", "type"],
+      "properties": {
+        "name": { "type": "string", "description": "What the Debug pane calls it." },
+        "type": {
+          "type": "string",
+          "description": "The debugger: lldb (CodeLLDB), lldb-dap, cppdbg or cppvsdbg (lldb-dap), go (Delve), python or debugpy, node, pwa-node, chrome, msedge (js-debug), coreclr or netcoredbg.",
+          "enum": [
+            "lldb", "lldb-dap", "cppdbg", "cppvsdbg", "go", "python", "debugpy", "node", "pwa-node", "node-terminal",
+            "chrome", "pwa-chrome", "msedge", "pwa-msedge", "coreclr", "netcoredbg"
+          ]
+        },
+        "request": { "type": "string", "enum": ["launch", "attach"], "default": "launch", "description": "Start the program, or attach to one running." },
+        "program": { "type": "string", "description": "What to run. ${workspaceFolder}, ${file} and the other VS Code variables work." },
+        "args": {
+          "description": "Its command-line arguments.",
+          "oneOf": [{ "type": "array", "items": { "type": "string" } }, { "type": "string" }]
+        },
+        "cwd": { "type": "string", "description": "Where it runs; the project folder by default." },
+        "env": {
+          "type": "object",
+          "description": "Environment variables to add; null removes one.",
+          "additionalProperties": { "type": ["string", "number", "boolean", "null"] }
+        },
+        "environment": {
+          "type": "array",
+          "description": "Environment variables, cppdbg's way.",
+          "items": {
+            "type": "object",
+            "properties": { "name": { "type": "string" }, "value": { "type": "string" } },
+            "required": ["name", "value"]
+          }
+        },
+        "stopOnEntry": { "type": "boolean", "description": "Pause on the program's first line." },
+        "stopAtEntry": { "type": "boolean", "description": "Pause on the program's first line (cppdbg's name)." },
+        "processId": { "type": ["string", "integer"], "description": "The process to attach to; ${command:pickProcess} asks." },
+        "pid": { "type": ["string", "integer"], "description": "The process to attach to." },
+        "mode": { "type": "string", "description": "Delve's mode: debug, test, exec or remote." },
+        "preLaunchTask": { "type": "string", "description": "Read by VS Code; dove builds with its own Run configuration instead." },
+        "postDebugTask": { "type": "string", "description": "Read by VS Code; dove ignores it." },
+        "presentation": { "type": "object", "description": "Read by VS Code; dove ignores it." }
+      }
+    }
+  }
+}

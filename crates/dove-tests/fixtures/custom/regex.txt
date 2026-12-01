@@ -1,0 +1,7 @@
+building suite...
+[PASS] parser::reads_numbers (3.5 ms)
+[FAIL] parser::reads_strings (12 ms) at tests/parser_test.c:42: expected "abc", got "abd"
+some output the regex does not match
+[SKIP] net::timeouts (0 ms)
+[PASS] parser::reads_numbers (1 ms)
+done: 2 passed, 1 failed, 1 skipped

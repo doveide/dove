@@ -1,0 +1,268 @@
+//! dove: a native Rust IDE built on GPUI.
+//!
+//! `dove [FOLDER]` reopens the projects open last time (none, when the
+//! last one was closed) and shows FOLDER among them (default: the project
+//! shown last, then the current directory). While dove runs, a launch
+//! hands FOLDER to it and exits
+//! (`projects::instance`); `dove --new-instance FOLDER` (implied by
+//! `DOVE_AUTOMATION=1`) runs apart with FOLDER alone.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// The theme file built with `serde_json::json!` nests deeply, and with this
+// many test modules `#[test]` expansion needs more depth too.
+#![recursion_limit = "1024"]
+
+mod actions;
+mod agents;
+mod assets;
+mod automation;
+mod browser_live;
+mod capture;
+mod changes;
+mod chrome;
+mod crash;
+mod desktop_dock;
+mod diagram;
+mod driving;
+mod elevate;
+mod first_run;
+mod flow_editor;
+mod flow_triggers;
+mod fuzzy;
+mod github;
+mod guards;
+mod lean;
+mod lsp;
+pub mod motion;
+mod palette;
+mod panes;
+mod pr_flock;
+mod project;
+mod projects;
+mod remote;
+mod settings;
+mod settings_sheet;
+mod theme;
+mod tool_watch;
+mod toolchains;
+mod user;
+mod views;
+mod viewport_math;
+mod win_icon;
+mod workspace;
+
+use std::path::PathBuf;
+
+use gpui_kit::*;
+
+use crate::settings::Settings;
+
+/// dove's version (`dove --version`).
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn usage() -> ! {
+    println!(
+        "dove {}\n\nUsage: dove [--new-instance] [FOLDER]\n\n  --new-instance  run apart from the running dove: open only FOLDER, restore and save nothing",
+        VERSION
+    );
+    std::process::exit(0);
+}
+
+/// The folder argument `path` (a file stands for its folder), canonical; a
+/// path that is no folder ends the launch.
+fn folder_argument(path: PathBuf) -> PathBuf {
+    let path = if path.is_file() {
+        path.parent().map(PathBuf::from).unwrap_or(path)
+    } else {
+        path
+    };
+    if path.is_dir() {
+        return workspace::dunce_canonical(&path);
+    }
+    eprintln!("dove: {} is not a folder", path.display());
+    std::process::exit(2);
+}
+
+fn main() {
+    env_logger_init();
+    // `dove --oauth-callback <file> <url>`: Windows hands a sign-in's custom
+    // scheme redirect (`zcode://…`) to this short-lived copy, which passes
+    // it to the dove waiting for it and exits.
+    if dove_llm::auth::scheme::relay_if_asked() {
+        return;
+    }
+    // Every panic goes to a crash log; one of the terminal daemon's doesn't
+    // count as dove closing.
+    crash::install(!std::env::args_os().skip(1).any(|arg| arg == "--daemon"));
+    // `dove --daemon`: the persistence daemon that keeps terminals running.
+    if remote::run_daemon_if_asked() {
+        return;
+    }
+    let mut args = projects::instance::parse_args(std::env::args_os().skip(1));
+    if args.help {
+        usage();
+    }
+    if args.version {
+        println!("dove {VERSION}");
+        std::process::exit(0);
+    }
+    args.folder = args.folder.take().map(folder_argument);
+    let automation = std::env::var_os("DOVE_AUTOMATION").is_some_and(|value| value == "1");
+    if automation {
+        // A test instance must not read the user's files: say where it looks.
+        let home = dove_home::home_dir();
+        log::info!(
+            "automation: home folder {:?} (DOVE_HOME {})",
+            home,
+            if dove_home::overridden().is_some() { "set" } else { "not set" },
+        );
+    }
+    // The directory the launch came from: an elevated relaunch passes it as
+    // `--cwd=`, since it starts in another one.
+    let launched_in = args
+        .cwd
+        .clone()
+        .filter(|path| path.is_dir())
+        .or_else(|| std::env::current_dir().ok());
+    let fallback = launched_in
+        .as_deref()
+        .map(workspace::dunce_canonical)
+        .unwrap_or_else(|| PathBuf::from("."));
+    // dove runs as administrator (the profiler's recorder needs it): a
+    // launch without the rights relaunches through UAC and exits here.
+    elevate::ensure(&args, &fallback, automation);
+    let mut settings = Settings::load();
+    // One dove per user: a launch while dove runs hands its folder over and
+    // exits. Otherwise the projects open last time (or the last folder of
+    // settings from before projects), with the argument's folder shown; the
+    // current directory when there is nothing else. `--new-instance` (and
+    // the automation harness) opens only its folder and saves nothing over
+    // the main instance's projects.
+    let (set, main_instance) = match projects::instance::decide(&args, automation) {
+        projects::instance::Launch::Shared { folder } => {
+            let request = match &folder {
+                Some(folder) => projects::instance::Request::Open(folder.clone()),
+                None => projects::instance::Request::Show,
+            };
+            if projects::instance::hand_off(&request) {
+                return;
+            }
+            let set = projects::launch_set(&mut settings, folder, fallback);
+            if let Err(err) = settings.save() {
+                log::warn!("could not save settings: {err:#}");
+            }
+            (set, true)
+        }
+        projects::instance::Launch::Isolated { folder } => {
+            (projects::model::OpenSet::new(folder.unwrap_or(fallback)), false)
+        }
+    };
+    // Solid on Windows 10 whatever the setting says (`Material::on_this_system`).
+    let material = settings.material.on_this_system();
+    let pace = settings.pace;
+    // The crash that ended dove last time, said once in the first window.
+    let last_crash = crash::take_last();
+
+    gpui_kit::application()
+        .with_assets(assets::DoveAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            // Every window's confirmation card: before the first window.
+            chrome::confirm::init(cx);
+            // Every window's Open pull request sheet, likewise.
+            pr_flock::init(cx);
+            assets::load_fonts(cx);
+            lean::init(settings.lean_look, cx);
+            motion::set_pace(pace, cx);
+            settings.apply_motion(cx);
+            automation::force_reduced_motion(cx);
+            // A stored "System" theme follows the system's light or dark.
+            let theme_id = first_run::theme_choice::startup_theme(settings.theme.as_deref(), cx);
+            theme::init(theme_id, material, cx);
+            // Before any settings sheet: it reads the store when built.
+            agents::AgentStore::init(cx);
+            // The saved Flock flows (the composer's chip) and their triggers.
+            flow_triggers::init(cx);
+            desktop_dock::DesktopDock::init(cx);
+            driving::DrivingIndicator::init(cx);
+            actions::bind_keys(cx);
+            first_run::keymap::install(settings.keymap, cx);
+            projects::init(cx);
+            panes::register(cx);
+            remote::init(cx);
+            panes::debug::init(cx);
+
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let mut window_size = size(px(1500.), px(940.));
+            if let Some(display) = cx.primary_display() {
+                let display_size = display.bounds().size;
+                window_size.width = window_size.width.min(display_size.width * 0.92);
+                window_size.height = window_size.height.min(display_size.height * 0.92);
+            }
+            // The window and taskbar icon follow dove's theme; the window
+            // shows the open projects (crate::projects).
+            let opened = projects::open_window(
+                set,
+                main_instance,
+                window_size,
+                cx,
+                |window, cx| {
+                    // Without a graphics card, the lean look: before the first frame.
+                    lean::detect(window, cx);
+                    // `DOVE_AUTOMATION=1`: serve the automation pipe for this
+                    // window.
+                    automation::start(window, cx);
+                },
+                |window, _, cx| {
+                    // The desktop dock shows while this window is minimized.
+                    desktop_dock::DesktopDock::attach_main(window, cx);
+                    // Once the window has its notification layer.
+                    if let Some(log) = last_crash {
+                        window.defer(cx, move |window, cx| crash::notice(log, window, cx));
+                    }
+                },
+            );
+            // Later launches hand their folders to this instance.
+            if main_instance && opened.is_ok() {
+                projects::instance::serve(cx);
+            }
+            if let Err(err) = opened {
+                eprintln!("dove: could not open a window: {err:#}");
+                cx.quit();
+            }
+            cx.activate(true);
+        });
+}
+
+/// Log to stderr at `RUST_LOG` level (default warn).
+fn env_logger_init() {
+    struct StderrLogger(log::LevelFilter);
+    impl log::Log for StderrLogger {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= self.0
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                let line = format!("[{} {}] {}", record.level(), record.target(), record.args());
+                automation::log_line(&line);
+                eprintln!("{line}");
+            }
+        }
+        fn flush(&self) {}
+    }
+    let level = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|level| level.parse().ok())
+        .unwrap_or(log::LevelFilter::Warn);
+    static LOGGER: std::sync::OnceLock<StderrLogger> = std::sync::OnceLock::new();
+    let logger = LOGGER.get_or_init(|| StderrLogger(level));
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(level);
+    }
+}

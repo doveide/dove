@@ -1,0 +1,770 @@
+//! Flock flows on the app's side (flow-design.md §3.10).
+//!
+//! [`FlowLibrary`] is the user's saved flows and `flows/index.json`, read off
+//! the UI thread and kept for the composer's flow chip and the triggers. It
+//! is read again at launch, after Settings › Models & roles changes a flow
+//! or a mapping, after the flow editor saves ([`FlowLibrary::refresh`]), and
+//! every minute.
+//!
+//! [`Triggers`] fires a flow's On PR comment, On file save and On schedule
+//! nodes **only while dove runs with the project open** (no catch-up for
+//! what happened while it was closed): for each open project whose flow
+//! (as `FlowStore::resolve` picks it) has such a node,
+//!
+//! - **file save**: a saved file of the project whose path (relative, `/`)
+//!   matches the node's glob, after its debounce (saves in between join);
+//! - **schedule**: a background timer to the next time ([`next_fire`]);
+//! - **PR comment**: every two minutes, the project's open pull requests
+//!   (yours and those waiting on your review) that changed are read with
+//!   `gh`; review comments written since the trigger was armed that pass its
+//!   filter fire it, one firing per comment.
+//!
+//! A firing starts a headless Flock session on that flow (listed in the
+//! agents popover and manager), or reuses the one this trigger started, and
+//! sends `Command::Fire` (the runtime queues it behind a running run). A
+//! toast says so and offers Open.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use chrono::{DateTime, Datelike as _, Local, NaiveDateTime, NaiveTime, Timelike as _, Utc, Weekday};
+use dove_agents::{FlowChoice, TriggerPayload};
+use dove_flow::{
+    BUILTIN_ID,
+    model::{Flow, FlowId, NodeId, NodeKind, PrCommentFilter, Schedule},
+    store::{FlowStore, Index},
+};
+use gpui_kit::component::{
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    notification::Notification,
+};
+use gpui_kit::*;
+
+use crate::{
+    agents::{AgentSession, AgentStore},
+    github,
+};
+
+/// How often the library and the armed triggers are read again (new
+/// projects opened, a flow edited outside dove).
+const REARM_EVERY: Duration = Duration::from_secs(60);
+/// How often a PR comment trigger asks GitHub.
+const PR_POLL: Duration = Duration::from_secs(120);
+
+/// [`PR_POLL`], or under automation (`DOVE_AUTOMATION=1`) what
+/// `DOVE_FLOW_PR_POLL_MS` says, so a test needn't wait two minutes.
+fn pr_poll() -> Duration {
+    let automation = std::env::var_os("DOVE_AUTOMATION").is_some_and(|value| value == "1");
+    std::env::var("DOVE_FLOW_PR_POLL_MS")
+        .ok()
+        .filter(|_| automation)
+        .and_then(|ms| ms.parse().ok())
+        .map_or(PR_POLL, Duration::from_millis)
+}
+
+/// One saved flow, as the chip's menu and the triggers need it.
+#[derive(Clone, Debug)]
+pub struct LibraryFlow {
+    pub id: FlowId,
+    pub name: String,
+    /// Structural errors: it can't run.
+    pub errors: usize,
+    /// `None` when its file doesn't open.
+    pub flow: Option<Arc<Flow>>,
+    /// A chat can run it (it has an On prompt; `validate::chat_problem`).
+    pub chat: bool,
+}
+
+struct GlobalLibrary(Entity<FlowLibrary>);
+
+impl Global for GlobalLibrary {}
+
+/// The user's saved flows and their mapping (`flows/`, `flows/index.json`).
+pub struct FlowLibrary {
+    flows: Vec<LibraryFlow>,
+    index: Index,
+    loaded: bool,
+    task: Option<Task<()>>,
+    /// A refresh was asked for while one ran.
+    again: bool,
+}
+
+impl FlowLibrary {
+    pub fn global(cx: &App) -> Option<Entity<FlowLibrary>> {
+        cx.try_global::<GlobalLibrary>().map(|global| global.0.clone())
+    }
+
+    /// Read the library again (after a flow or a mapping changed).
+    pub fn refresh_global(cx: &mut App) {
+        if let Some(library) = Self::global(cx) {
+            library.update(cx, |library, cx| library.refresh(cx));
+        }
+    }
+
+    fn new() -> Self {
+        Self { flows: Vec::new(), index: Index::default(), loaded: false, task: None, again: false }
+    }
+
+    pub fn flows(&self) -> &[LibraryFlow] {
+        &self.flows
+    }
+
+    pub fn index(&self) -> &Index {
+        &self.index
+    }
+
+    /// Whether it has been read once.
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn flow(&self, id: &str) -> Option<&LibraryFlow> {
+        self.flows.iter().find(|flow| flow.id.as_str() == id)
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.task.is_some() {
+            self.again = true;
+            return;
+        }
+        let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
+        let work = cx.background_executor().spawn(async move {
+            let store = FlowStore::open(&agent_dir);
+            let flows: Vec<LibraryFlow> = store
+                .list()
+                .into_iter()
+                .map(|summary| {
+                    let flow = store.load(&summary.id).ok().map(Arc::new);
+                    LibraryFlow {
+                        name: if summary.name.is_empty() { summary.id.to_string() } else { summary.name },
+                        errors: summary.errors,
+                        chat: flow.as_ref().is_some_and(|flow| dove_flow::validate::chat_problem(flow).is_none()),
+                        flow,
+                        id: summary.id,
+                    }
+                })
+                .collect();
+            (flows, store.index())
+        });
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let (flows, index) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.task = None;
+                let changed = !this.loaded
+                    || this.index != index
+                    || this.flows.len() != flows.len()
+                    || this
+                        .flows
+                        .iter()
+                        .zip(&flows)
+                        .any(|(old, new)| old.id != new.id || old.name != new.name || old.errors != new.errors || old.flow.as_ref().map(|flow| flow.rev) != new.flow.as_ref().map(|flow| flow.rev));
+                this.flows = flows;
+                this.index = index;
+                this.loaded = true;
+                if changed {
+                    cx.notify();
+                }
+                if std::mem::take(&mut this.again) {
+                    this.refresh(cx);
+                }
+            });
+        }));
+    }
+}
+
+/// Start the library and the triggers. Call once at startup, after the
+/// agent store.
+pub fn init(cx: &mut App) {
+    let library = cx.new(|_| FlowLibrary::new());
+    cx.set_global(GlobalLibrary(library.clone()));
+    let triggers = cx.new(|cx| Triggers::new(library.clone(), cx));
+    cx.set_global(GlobalTriggers(triggers));
+    library.update(cx, |library, cx| library.refresh(cx));
+}
+
+/// A file of an open project was saved (the editor's save).
+pub fn file_saved(path: &Path, cx: &mut App) {
+    if let Some(triggers) = cx.try_global::<GlobalTriggers>().map(|global| global.0.clone()) {
+        triggers.update(cx, |triggers, cx| triggers.file_saved(path, cx));
+    }
+}
+
+// Schedules.
+
+/// "09:30" → 9:30.
+fn parse_at(at: &str) -> Option<NaiveTime> {
+    NaiveTime::parse_from_str(at.trim(), "%H:%M").ok()
+}
+
+/// When `schedule` fires next after `now` (local time): every N minutes
+/// from `now`; daily at its time; weekdays (Monday to Friday) at its time.
+/// `None` for a time that doesn't parse.
+pub fn next_fire(schedule: &Schedule, now: NaiveDateTime) -> Option<NaiveDateTime> {
+    match schedule {
+        Schedule::EveryMinutes { minutes } => Some(now + chrono::Duration::minutes(i64::from((*minutes).max(1)))),
+        Schedule::Daily { at } | Schedule::Weekdays { at } => {
+            let at = parse_at(at)?;
+            let weekdays = matches!(schedule, Schedule::Weekdays { .. });
+            let mut day = now.date();
+            loop {
+                let candidate = day.and_time(at);
+                let workday = !matches!(day.weekday(), Weekday::Sat | Weekday::Sun);
+                if candidate > now && (!weekdays || workday) {
+                    return Some(candidate);
+                }
+                day = day.succ_opt()?;
+            }
+        }
+    }
+}
+
+/// "every 15 min", "daily 09:00", "weekdays 09:00".
+fn schedule_words(schedule: &Schedule) -> String {
+    match schedule {
+        Schedule::EveryMinutes { minutes } => format!("every {minutes} min"),
+        Schedule::Daily { at } => format!("daily {at}"),
+        Schedule::Weekdays { at } => format!("weekdays {at}"),
+    }
+}
+
+// PR comments.
+
+/// A review comment that fires a PR comment trigger.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrComment {
+    pub pr: u64,
+    pub title: String,
+    pub url: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub author: String,
+    pub body: String,
+    pub created: DateTime<Utc>,
+    /// The thread's earlier comments, oldest first ("@ana: …").
+    pub thread: Vec<String>,
+}
+
+/// `detail`'s review comments written after `since` that pass `filter`
+/// (`labelled`: whether the PR carries the filter's label), oldest first.
+pub fn new_comments(detail: &github::PrDetail, since: DateTime<Utc>, filter: &PrCommentFilter, labelled: bool) -> Vec<PrComment> {
+    let passes = |body: &str| match filter {
+        PrCommentFilter::Any => true,
+        PrCommentFilter::Mentions => body.to_lowercase().contains("@flock"),
+        PrCommentFilter::Label { .. } => labelled,
+    };
+    let mut found: Vec<PrComment> = Vec::new();
+    for thread in &detail.threads {
+        for (ix, comment) in thread.comments.iter().enumerate() {
+            if comment.created <= since || !passes(&comment.body) {
+                continue;
+            }
+            found.push(PrComment {
+                pr: detail.summary.number,
+                title: detail.summary.title.clone(),
+                url: detail.summary.url.clone(),
+                path: thread.path.clone(),
+                line: thread.line.or(thread.original_line),
+                author: comment.author.clone(),
+                body: comment.body.clone(),
+                created: comment.created,
+                thread: thread.comments[..ix].iter().map(|earlier| format!("@{}: {}", earlier.author, earlier.body)).collect(),
+            });
+        }
+    }
+    found.sort_by_key(|comment| comment.created);
+    found
+}
+
+impl PrComment {
+    /// The run's work: the comment, where it is, and its thread.
+    pub fn payload(&self) -> TriggerPayload {
+        let place = match self.line {
+            Some(line) => format!("{}:{line}", self.path),
+            None => self.path.clone(),
+        };
+        let mut text = format!("PR #{} ({}) — @{} commented on {place}:\n\n{}", self.pr, self.title, self.author, self.body);
+        if !self.thread.is_empty() {
+            text.push_str("\n\nEarlier in the thread:\n");
+            for line in &self.thread {
+                text.push_str("- ");
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        text.push_str(&format!("\n{}", self.url));
+        TriggerPayload {
+            text,
+            files: vec![PathBuf::from(&self.path)],
+            data: Some(serde_json::json!({
+                "pr": self.pr,
+                "url": self.url,
+                "comment": { "author": self.author, "path": self.path, "line": self.line, "body": self.body },
+            })),
+        }
+    }
+}
+
+/// The open pull requests of `root` carrying `label` (`gh pr list`).
+fn labelled(root: &Path, label: &str) -> Vec<u64> {
+    let Some(program) = crate::panes::flow::gh::program() else { return Vec::new() };
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["pr", "list", "--state", "open", "--label", label, "--json", "number"])
+        .current_dir(root)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = command.output() else { return Vec::new() };
+    serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|pr| pr["number"].as_u64())
+        .collect()
+}
+
+/// One poll of a PR comment trigger: the comments since `since`.
+fn poll_comments(root: &Path, since: DateTime<Utc>, filter: &PrCommentFilter) -> Result<Vec<PrComment>, String> {
+    let inbox = github::inbox(root).map_err(|err| err.to_string())?;
+    let with_label = match filter {
+        PrCommentFilter::Label { label } => Some(labelled(root, label)),
+        _ => None,
+    };
+    let mut found = Vec::new();
+    let mut seen = Vec::new();
+    for summary in inbox.mine.iter().chain(&inbox.review_requested) {
+        if summary.updated <= since || seen.contains(&summary.number) {
+            continue;
+        }
+        seen.push(summary.number);
+        let labelled = with_label.as_ref().is_none_or(|numbers| numbers.contains(&summary.number));
+        if !labelled {
+            continue;
+        }
+        let detail = github::pr(root, summary.number).map_err(|err| err.to_string())?;
+        found.extend(new_comments(&detail, since, filter, labelled));
+    }
+    found.sort_by_key(|comment| comment.created);
+    Ok(found)
+}
+
+// The armed triggers.
+
+struct GlobalTriggers(Entity<Triggers>);
+
+impl Global for GlobalTriggers {}
+
+/// Who a trigger is: its project, flow and node.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TriggerKey {
+    root: PathBuf,
+    flow: FlowId,
+    node: NodeId,
+}
+
+enum Armed {
+    FileSave {
+        glob: globset::GlobMatcher,
+        debounce: Duration,
+        pending: Vec<PathBuf>,
+        timer: Option<Task<()>>,
+    },
+    Schedule {
+        schedule: Schedule,
+        timer: Option<Task<()>>,
+    },
+    PrComment {
+        filter: PrCommentFilter,
+        since: DateTime<Utc>,
+        poll: Option<Task<()>>,
+    },
+}
+
+struct Trigger {
+    key: TriggerKey,
+    flow_name: String,
+    /// The node as armed (its JSON), so an edit re-arms it.
+    config: String,
+    armed: Armed,
+}
+
+pub struct Triggers {
+    library: Entity<FlowLibrary>,
+    triggers: Vec<Trigger>,
+    /// The session each trigger started, reused for its next firings.
+    sessions: HashMap<TriggerKey, WeakEntity<AgentSession>>,
+    /// Re-reads the library and re-arms every [`REARM_EVERY`].
+    _tick: Task<()>,
+    rearm: Option<Task<()>>,
+    _subscription: Subscription,
+}
+
+/// The trigger nodes of a flow's top level.
+fn trigger_nodes(flow: &Flow) -> impl Iterator<Item = (&NodeId, &NodeKind)> {
+    flow.graph
+        .nodes
+        .iter()
+        .filter(|node| matches!(node.kind, NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. }))
+        .map(|node| (&node.id, &node.kind))
+}
+
+/// `path` relative to `root` with `/` separators, when it is inside.
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    if !crate::projects::model::contains(root, path) {
+        return None;
+    }
+    let root = root.to_string_lossy().replace('\\', "/");
+    let path = path.to_string_lossy().replace('\\', "/");
+    let rest = path.get(root.trim_end_matches('/').len()..)?.trim_start_matches('/');
+    Some(rest.to_owned())
+}
+
+/// A file-save trigger's glob: `*` crosses folders, so `*.rs` matches any
+/// Rust file and `src/**/*.ts` what it says.
+fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
+    globset::GlobBuilder::new(pattern.trim()).literal_separator(false).case_insensitive(cfg!(windows)).build().ok().map(|glob| glob.compile_matcher())
+}
+
+impl Triggers {
+    fn new(library: Entity<FlowLibrary>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&library, |this, _, cx| this.rearm(cx));
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REARM_EVERY).await;
+                let Ok(library) = this.read_with(cx, |this, _| this.library.clone()) else { return };
+                // A refresh that changes nothing doesn't notify: re-arm for
+                // projects opened or closed meanwhile.
+                let _ = library.update(cx, |library, cx| library.refresh(cx));
+                if this.update(cx, |this, cx| this.rearm(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { library, triggers: Vec::new(), sessions: HashMap::new(), _tick: tick, rearm: None, _subscription: subscription }
+    }
+
+    /// Resolve each open project's flow (off the UI thread: git), then arm
+    /// its trigger nodes; keep the ones already armed as they are.
+    fn rearm(&mut self, cx: &mut Context<Self>) {
+        let roots = crate::projects::open_roots(cx);
+        let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
+        let work = cx.background_executor().spawn(async move {
+            let store = FlowStore::open(&agent_dir);
+            roots.into_iter().map(|root| (store.resolve(&root).0, root)).collect::<Vec<_>>()
+        });
+        self.rearm = Some(cx.spawn(async move |this, cx| {
+            let resolved = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.rearm = None;
+                this.arm(resolved, cx);
+            });
+        }));
+    }
+
+    fn arm(&mut self, resolved: Vec<(Option<FlowId>, PathBuf)>, cx: &mut Context<Self>) {
+        let library = self.library.read(cx);
+        let mut wanted: Vec<(TriggerKey, String, String, NodeKind)> = Vec::new();
+        for (flow, root) in resolved {
+            let Some(flow) = flow.filter(|flow| flow.as_str() != BUILTIN_ID) else { continue };
+            let Some(entry) = library.flow(flow.as_str()) else { continue };
+            let Some(graph) = entry.flow.as_ref().filter(|_| entry.errors == 0) else { continue };
+            for (node, kind) in trigger_nodes(graph) {
+                let config = serde_json::to_string(kind).unwrap_or_default();
+                let key = TriggerKey { root: root.clone(), flow: flow.clone(), node: node.clone() };
+                wanted.push((key, entry.name.clone(), config, kind.clone()));
+            }
+        }
+        // Keep what is armed as wanted; drop the rest (their tasks stop).
+        self.triggers.retain(|trigger| wanted.iter().any(|(key, _, config, _)| *key == trigger.key && *config == trigger.config));
+        for (key, flow_name, config, kind) in wanted {
+            if self.triggers.iter().any(|trigger| trigger.key == key) {
+                continue;
+            }
+            let armed = match kind {
+                NodeKind::OnFileSave { pattern, debounce_ms } => {
+                    let Some(glob) = compile_glob(&pattern) else { continue };
+                    Armed::FileSave { glob, debounce: Duration::from_millis(u64::from(debounce_ms)), pending: Vec::new(), timer: None }
+                }
+                NodeKind::OnSchedule { schedule } => Armed::Schedule { schedule, timer: None },
+                NodeKind::OnPrComment { filter } => Armed::PrComment { filter, since: Utc::now(), poll: None },
+                _ => continue,
+            };
+            log::info!("flow trigger armed: {} {} in {}", flow_name, key.node, key.root.display());
+            self.triggers.push(Trigger { key: key.clone(), flow_name, config, armed });
+            self.start(&key, cx);
+        }
+        self.sessions.retain(|key, _| self.triggers.iter().any(|trigger| trigger.key == *key));
+    }
+
+    /// Start a schedule's timer or a PR trigger's polling.
+    fn start(&mut self, key: &TriggerKey, cx: &mut Context<Self>) {
+        let Some(trigger) = self.triggers.iter_mut().find(|trigger| trigger.key == *key) else { return };
+        match &mut trigger.armed {
+            Armed::FileSave { .. } => {}
+            Armed::Schedule { schedule, timer } => {
+                let now = Local::now().naive_local();
+                let Some(next) = next_fire(schedule, now) else { return };
+                let wait = (next - now).to_std().unwrap_or_default();
+                let words = schedule_words(schedule);
+                let key = key.clone();
+                *timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    let _ = this.update(cx, |this, cx| {
+                        let text = format!("The schedule ({words}) fired at {:02}:{:02}.", next.hour(), next.minute());
+                        this.fire(&key, TriggerPayload { text, files: Vec::new(), data: None }, format!("schedule, {words}"), cx);
+                        this.start(&key, cx);
+                    });
+                }));
+            }
+            Armed::PrComment { filter, since, poll } => {
+                let (filter, since) = (filter.clone(), *since);
+                let key = key.clone();
+                *poll = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(pr_poll()).await;
+                    let root = key.root.clone();
+                    let found = cx.background_executor().spawn(async move { poll_comments(&root, since, &filter) }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match found {
+                            Ok(comments) => {
+                                if let Some(newest) = comments.last().map(|comment| comment.created)
+                                    && let Some(Trigger { armed: Armed::PrComment { since, .. }, .. }) =
+                                        this.triggers.iter_mut().find(|trigger| trigger.key == key)
+                                {
+                                    *since = newest;
+                                }
+                                for comment in comments {
+                                    let what = format!("PR #{} comment by @{}", comment.pr, comment.author);
+                                    this.fire(&key, comment.payload(), what, cx);
+                                }
+                            }
+                            Err(err) => log::warn!("flow trigger {}: PR comments not read: {err}", key.node),
+                        }
+                        this.start(&key, cx);
+                    });
+                }));
+            }
+        }
+    }
+
+    fn file_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut due: Vec<TriggerKey> = Vec::new();
+        for trigger in &mut self.triggers {
+            let Armed::FileSave { glob, pending, .. } = &mut trigger.armed else { continue };
+            let Some(rel) = relative(&trigger.key.root, path) else { continue };
+            if glob.is_match(&rel) {
+                if !pending.iter().any(|known| known == path) {
+                    pending.push(path.to_path_buf());
+                }
+                due.push(trigger.key.clone());
+            }
+        }
+        for key in due {
+            let Some(Trigger { armed: Armed::FileSave { debounce, timer, .. }, .. }) = self.triggers.iter_mut().find(|trigger| trigger.key == key) else {
+                continue;
+            };
+            let debounce = *debounce;
+            // Every save restarts the wait: a burst fires once.
+            *timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(debounce).await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(Trigger { armed: Armed::FileSave { pending, timer, .. }, .. }) =
+                        this.triggers.iter_mut().find(|trigger| trigger.key == key)
+                    else {
+                        return;
+                    };
+                    *timer = None;
+                    let files = std::mem::take(pending);
+                    if files.is_empty() {
+                        return;
+                    }
+                    let names: Vec<String> = files.iter().filter_map(|file| relative(&key.root, file)).collect();
+                    let text = format!("Saved: {}", names.join(", "));
+                    let what = match names.as_slice() {
+                        [one] => format!("{one} saved"),
+                        many => format!("{} files saved", many.len()),
+                    };
+                    this.fire(&key, TriggerPayload { text, files, data: None }, what, cx);
+                });
+            }));
+        }
+    }
+
+    /// Fire trigger `key` with `payload`: the session it started before
+    /// (the runtime queues the run), or a new headless one; a toast.
+    fn fire(&mut self, key: &TriggerKey, payload: TriggerPayload, what: String, cx: &mut Context<Self>) {
+        let Some(name) = self.triggers.iter().find(|trigger| trigger.key == *key).map(|trigger| trigger.flow_name.clone()) else { return };
+        let store = AgentStore::global(cx);
+        let alive = self
+            .sessions
+            .get(key)
+            .and_then(WeakEntity::upgrade)
+            .filter(|session| store.read(cx).sessions().iter().any(|open| open == session));
+        let session = match alive {
+            Some(session) => session,
+            None => {
+                let Some(flock) = store.read(cx).startable().cloned() else {
+                    log::warn!("flow trigger {}: Flock can't start", key.node);
+                    return;
+                };
+                let choice = FlowChoice::Saved(key.flow.as_str().into());
+                let session = store.update(cx, |store, cx| store.start_with_flow(&flock, key.root.clone(), choice, cx));
+                self.sessions.insert(key.clone(), session.downgrade());
+                session
+            }
+        };
+        log::info!("flow trigger fired: {name} {} ({what})", key.node);
+        session.update(cx, |session, cx| session.fire(key.node.as_str().into(), payload, cx));
+        toast(format!("Flock flow ‘{name}’ started: {what}"), key.root.clone(), session, cx);
+    }
+}
+
+/// "Flock flow ‘Reviewer’ started: PR #12 comment by @ana" with Open, in
+/// every window.
+fn toast(text: String, root: PathBuf, session: Entity<AgentSession>, cx: &mut App) {
+    for handle in cx.windows() {
+        let (text, root, session) = (text.clone(), root.clone(), session.downgrade());
+        let _ = handle.update(cx, |_, window, cx| {
+            let note = Notification::info(text.clone())
+                .action(move |_, _, _| {
+                    let (root, session) = (root.clone(), session.clone());
+                    Button::new("flow-trigger-open").label("Open").ghost().on_click(move |_, window, cx| {
+                        open(root.clone(), session.clone(), window, cx);
+                    })
+                })
+                .autohide(true);
+            window.push_notification(note, cx);
+            if let Some(deps) = cx.try_global::<crate::panes::PaneDeps>() {
+                let project = deps.project.clone();
+                project.update(cx, |project, cx| project.push_notice(crate::project::NoticeLevel::Info, SharedString::from(text), cx));
+            }
+        });
+    }
+}
+
+/// Show `root`'s project and the session's block.
+fn open(root: PathBuf, session: WeakEntity<AgentSession>, window: &mut Window, cx: &mut App) {
+    let Some(session) = session.upgrade() else { return };
+    crate::projects::open_project(root, window, cx);
+    window.defer(cx, move |window, cx| {
+        if let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) {
+            workspace.update(cx, |workspace, cx| workspace.open_session(session, window, cx));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+    use chrono::NaiveDate;
+
+    fn at(day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        // 2026-11-13 is a Friday.
+        NaiveDate::from_ymd_opt(2026, 11, day).unwrap().and_hms_opt(hour, minute, 0).unwrap()
+    }
+
+    #[test]
+    fn schedules_fire_at_their_next_time() {
+        let every = Schedule::EveryMinutes { minutes: 15 };
+        assert_eq!(next_fire(&every, at(13, 10, 0)), Some(at(13, 10, 15)));
+        assert_eq!(next_fire(&Schedule::EveryMinutes { minutes: 0 }, at(13, 10, 0)), Some(at(13, 10, 1)), "at least a minute");
+        let daily = Schedule::Daily { at: "09:30".into() };
+        assert_eq!(next_fire(&daily, at(13, 9, 0)), Some(at(13, 9, 30)));
+        assert_eq!(next_fire(&daily, at(13, 9, 30)), Some(at(14, 9, 30)), "not again at the same minute");
+        let weekdays = Schedule::Weekdays { at: "09:00".into() };
+        assert_eq!(next_fire(&weekdays, at(13, 8, 0)), Some(at(13, 9, 0)), "Friday");
+        assert_eq!(next_fire(&weekdays, at(13, 10, 0)), Some(at(16, 9, 0)), "Friday after nine: Monday");
+        assert_eq!(next_fire(&Schedule::Daily { at: "nine".into() }, at(13, 8, 0)), None);
+        assert_eq!(schedule_words(&weekdays), "weekdays 09:00");
+    }
+
+    fn time(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&Utc)
+    }
+
+    fn detail() -> github::PrDetail {
+        let comment = |id: &str, author: &str, body: &str, created: &str| github::Comment {
+            id: id.into(),
+            author: author.into(),
+            body: body.into(),
+            created: time(created),
+        };
+        github::PrDetail {
+            id: "PR_1".into(),
+            login: "me".into(),
+            summary: github::PrSummary {
+                number: 12,
+                title: "v2 auth".into(),
+                author: "me".into(),
+                head: "auth".into(),
+                base: "main".into(),
+                updated: time("2026-11-13T10:00:00Z"),
+                merged: None,
+                draft: false,
+                review: github::ReviewState::None,
+                checks: github::Checks::default(),
+                comments: 3,
+                unread: 1,
+                url: "https://github.com/o/r/pull/12".into(),
+            },
+            base_sha: "a".into(),
+            head_sha: "b".into(),
+            files: Vec::new(),
+            threads: vec![github::Thread {
+                id: "T1".into(),
+                path: "src/auth.rs".into(),
+                line: Some(42),
+                original_line: Some(40),
+                side: github::Side::Right,
+                resolved: false,
+                outdated: false,
+                comments: vec![
+                    comment("c1", "ana", "Tokens expire in 15 min here?", "2026-11-13T08:00:00Z"),
+                    comment("c2", "me", "Yes, v2 tokens do.", "2026-11-13T09:00:00Z"),
+                    comment("c3", "ana", "@Flock please add a refresh before expiry", "2026-11-13T09:30:00Z"),
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn new_comments_since_the_trigger_was_armed_pass_its_filter() {
+        let since = time("2026-11-13T08:30:00Z");
+        let any = new_comments(&detail(), since, &PrCommentFilter::Any, true);
+        assert_eq!(any.iter().map(|comment| comment.author.as_str()).collect::<Vec<_>>(), ["me", "ana"]);
+        let mentions = new_comments(&detail(), since, &PrCommentFilter::Mentions, true);
+        assert_eq!(mentions.len(), 1);
+        let comment = &mentions[0];
+        assert_eq!((comment.pr, comment.line, comment.path.as_str()), (12, Some(42), "src/auth.rs"));
+        assert_eq!(comment.thread, ["@ana: Tokens expire in 15 min here?", "@me: Yes, v2 tokens do."]);
+        let payload = comment.payload();
+        assert!(payload.text.starts_with("PR #12 (v2 auth) — @ana commented on src/auth.rs:42:\n\n@Flock please add a refresh"));
+        assert!(payload.text.contains("- @me: Yes, v2 tokens do.\n"));
+        assert_eq!(payload.files, [PathBuf::from("src/auth.rs")]);
+        assert_eq!(payload.data.as_ref().unwrap()["pr"], 12);
+        let label = PrCommentFilter::Label { label: "flock".into() };
+        assert!(new_comments(&detail(), since, &label, false).is_empty());
+        assert_eq!(new_comments(&detail(), since, &label, true).len(), 2);
+        assert!(new_comments(&detail(), time("2026-11-13T09:30:00Z"), &PrCommentFilter::Any, true).is_empty(), "nothing new");
+    }
+
+    #[test]
+    fn saved_files_match_the_glob_relative_to_the_project() {
+        let root = Path::new(if cfg!(windows) { r"C:\work\kestrel" } else { "/work/kestrel" });
+        let file = root.join("src").join("net").join("auth.rs");
+        assert_eq!(relative(root, &file).as_deref(), Some("src/net/auth.rs"));
+        assert_eq!(relative(root, Path::new(if cfg!(windows) { r"C:\elsewhere\a.rs" } else { "/elsewhere/a.rs" })), None);
+        assert!(compile_glob("*.rs").unwrap().is_match("src/net/auth.rs"));
+        assert!(compile_glob("src/**/*.rs").unwrap().is_match("src/net/auth.rs"));
+        assert!(!compile_glob("docs/*.md").unwrap().is_match("src/net/auth.rs"));
+    }
+}

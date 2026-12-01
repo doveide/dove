@@ -1,0 +1,59 @@
+FAIL src/cart.test.js
+  cart
+    √ adds items (2 ms)
+    × totals (4 ms)
+    discounts
+      × applies percent (3 ms)
+      ○ skipped stacks
+  √ top level
+  ✎ todo later
+
+  ● cart › totals
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 10000
+    Received: 9976
+
+       8 |   it('totals', () => {
+       9 |     console.log('computing total');
+    > 10 |     expect(9976).toBe(10000);
+         |                  ^
+      11 |   });
+      12 |
+
+      at Object.toBe (src/cart.test.js:10:18)
+
+  ● cart › discounts › applies percent
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  - 1
+    + Received  + 1
+
+      Object {
+    -   "a": 2,
+    +   "a": 1,
+      }
+
+      13 |   describe('discounts', () => {
+      14 |     it('applies percent', () => {
+    > 15 |       expect({ a: 1 }).toEqual({ a: 2 });
+         |                        ^
+      16 |     });
+
+      at Object.toEqual (src/cart.test.js:15:24)
+
+PASS test/orders.test.js
+  console.log
+    creating order
+
+      at Object.log (test/orders.test.js:3:11)
+
+  √ creates an order (1 ms)
+
+Test Suites: 1 failed, 1 passed, 2 total
+Tests:       2 failed, 1 skipped, 1 todo, 3 passed, 7 total
+Snapshots:   0 total
+Time:        0.912 s, estimated 1 s
+Ran all test suites.

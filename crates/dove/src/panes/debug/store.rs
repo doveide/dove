@@ -1,0 +1,2216 @@
+//! [`DebugStore`]: the app's debugger. It holds the breakpoints and
+//! watches (kept per project), runs one debug session at a time through
+//! dove-dap, and keeps what the panes show of it: threads, the selected
+//! thread's stack, the selected frame's scopes and variables (read when
+//! opened), watch values and the debug console. File panes read their
+//! breakpoint marks, execution line and inline values from it.
+//!
+//! Starting (F5) finds the launch configuration (`.dove/launch.json`, else
+//! what Run starts, else the script in front), finds its adapter (offering
+//! to install a missing one, never silently), builds what Run builds, then
+//! starts the session.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use dove_dap::{
+    AdapterCommand, AdapterId, LaunchConfig, RequestKind, install, launch,
+    process::ProcessInfo,
+    protocol::{
+        EvaluateResponse, ExceptionBreakpointsFilter, OutputEvent, Scope, Source, SourceBreakpoint, StackFrame,
+        StoppedEvent, Variable,
+    },
+    session::{Granularity, Session, SessionEvent, StartOptions, Started},
+};
+use gpui_kit::*;
+
+use super::model::{BreakpointField, BreakpointKind, BreakpointSpec, Persisted, ValueKind, path_key, thread_label, value_kind};
+use crate::{
+    panes::{PaneDeps, build},
+    project::NoticeLevel,
+    settings,
+    workspace::{Workspace, notify},
+};
+
+/// The console keeps this many lines.
+const MAX_CONSOLE: usize = 5000;
+/// Frames read per stop (deeper stacks show "N more").
+const STACK_LEVELS: u32 = 64;
+
+/// Where a session is.
+pub enum Phase {
+    Idle,
+    /// Finding the launch configuration and its adapter.
+    Preparing,
+    /// The adapter is missing: the pane offers to install it.
+    NeedsAdapter {
+        adapter: AdapterId,
+        config: LaunchConfig,
+        /// What installing does ("go install …").
+        how: SharedString,
+    },
+    Installing {
+        adapter: AdapterId,
+        config: LaunchConfig,
+        progress: install::Progress,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Building what Run builds (run `run` of the build runner).
+    Building {
+        run: u64,
+        config: LaunchConfig,
+        command: AdapterCommand,
+    },
+    Starting { config: LaunchConfig },
+    Live(Live),
+    /// The last session ended (`message`: why, or how the program exited).
+    Ended { message: SharedString },
+}
+
+/// Whether the program runs or waits.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Running,
+    Paused {
+        /// "breakpoint", "step", "exception", "pause", "entry".
+        reason: SharedString,
+        /// The adapter's description or exception text, when it gave one.
+        text: Option<SharedString>,
+    },
+}
+
+/// Which way a step goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepKind {
+    Over,
+    In,
+    Out,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThreadRow {
+    pub id: i64,
+    pub name: SharedString,
+    pub paused: bool,
+}
+
+/// A variables reference's children, as far as they are read.
+#[derive(Clone, Debug)]
+pub enum Children {
+    Loading,
+    Loaded(Vec<Variable>),
+    Failed(SharedString),
+}
+
+/// A watch expression's value in the selected frame.
+#[derive(Clone, Debug)]
+pub enum WatchValue {
+    Pending,
+    Value(EvaluateResponse),
+    Error(SharedString),
+    /// It failed in a frame without a source (a system library's code): the
+    /// adapter's reason, for the tooltip.
+    Unavailable(SharedString),
+}
+
+/// Where a frame's code shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrameCode {
+    /// Its source file.
+    File(PathBuf),
+    /// What the adapter serves for it (`source`), written to this scratch
+    /// file; `disassembly` when that is the frame's instructions (lldb-dap's
+    /// for code without a source), where a step is an instruction.
+    Served { path: PathBuf, disassembly: bool },
+    /// Nothing: no file here and nothing served.
+    Missing,
+}
+
+impl FrameCode {
+    fn of(frame: &StackFrame) -> Self {
+        let Some(source) = frame.source.as_ref() else { return FrameCode::Missing };
+        if let Some(path) = source.file(Path::is_file) {
+            return FrameCode::File(path.to_path_buf());
+        }
+        if source.has_reference() {
+            return FrameCode::Served {
+                path: served_path(source),
+                disassembly: source.module().is_some(),
+            };
+        }
+        FrameCode::Missing
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            FrameCode::File(path) | FrameCode::Served { path, .. } => Some(path),
+            FrameCode::Missing => None,
+        }
+    }
+
+    pub fn is_file(&self) -> bool {
+        matches!(self, FrameCode::File(_))
+    }
+
+    pub fn is_disassembly(&self) -> bool {
+        matches!(self, FrameCode::Served { disassembly: true, .. })
+    }
+}
+
+/// A running session and what is read of it.
+pub struct Live {
+    /// Every session of this run (js-debug adds a child per process), by id;
+    /// the first is the one dove started.
+    sessions: Vec<(u64, Arc<Session>)>,
+    /// The session whose threads are shown.
+    active: u64,
+    pub config: LaunchConfig,
+    pub status: Status,
+    pub threads: Vec<ThreadRow>,
+    pub thread: Option<i64>,
+    pub frames: Vec<StackFrame>,
+    /// Where each of `frames` shows its code (same order).
+    pub code: Vec<FrameCode>,
+    /// How many frames the thread has in all, when more than were read.
+    pub total_frames: Option<u32>,
+    pub frame: usize,
+    pub scopes: Vec<Scope>,
+    pub children: HashMap<i64, Children>,
+    pub watches: Vec<WatchValue>,
+    /// Counts stops and resumes: an answer for an older one is dropped.
+    epoch: u64,
+}
+
+impl Live {
+    pub fn session(&self) -> Option<&Arc<Session>> {
+        self.sessions
+            .iter()
+            .find(|(id, _)| *id == self.active)
+            .or_else(|| self.sessions.first())
+            .map(|(_, session)| session)
+    }
+
+    pub fn adapter(&self) -> AdapterId {
+        self.config.adapter
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self.status, Status::Paused { .. })
+    }
+
+    pub fn selected_frame(&self) -> Option<&StackFrame> {
+        self.frames.get(self.frame)
+    }
+
+    /// Where the selected frame's code shows.
+    pub fn selected_code(&self) -> &FrameCode {
+        self.code.get(self.frame).unwrap_or(&FrameCode::Missing)
+    }
+
+    /// `g18` (a goroutine) or the thread's short name ("Thread 1"), for the
+    /// toolbar.
+    pub fn thread_short(&self) -> Option<SharedString> {
+        let id = self.thread?;
+        Some(match self.config.adapter {
+            AdapterId::Delve => format!("g{id}").into(),
+            _ => self.thread_name(id),
+        })
+    }
+
+    /// "goroutine 18", or the thread's short name, for the console.
+    pub fn thread_long(&self) -> Option<SharedString> {
+        let id = self.thread?;
+        Some(match self.config.adapter {
+            AdapterId::Delve => format!("goroutine {id}").into(),
+            _ => self.thread_name(id),
+        })
+    }
+
+    /// A thread's name when it is short, else "Thread N" by its place in id
+    /// order (native thread ids are long system numbers).
+    fn thread_name(&self, id: i64) -> SharedString {
+        if let Some(row) = self.threads.iter().find(|row| row.id == id)
+            && !row.name.is_empty()
+            && row.name.len() <= 18
+            && !row.name.ends_with(&id.to_string())
+        {
+            return row.name.clone();
+        }
+        let place = self.threads.iter().filter(|row| row.id < id).count() + 1;
+        format!("Thread {place}").into()
+    }
+}
+
+/// What a console line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    /// An expression the user evaluated.
+    Input,
+    /// Its result.
+    Value(ValueKind),
+    Error,
+    Stdout,
+    Stderr,
+    /// The adapter's and dove's own messages.
+    Info,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConsoleLine {
+    pub kind: LineKind,
+    pub text: SharedString,
+}
+
+/// A breakpoint as the adapter set it.
+#[derive(Clone, Debug, Default)]
+pub struct BreakpointStatus {
+    pub id: Option<i64>,
+    pub verified: bool,
+    pub message: Option<SharedString>,
+}
+
+/// A row of the variables or watch tree.
+#[derive(Clone, Debug)]
+pub struct VarRow {
+    /// Stable across stops: the names from the scope down.
+    pub key: SharedString,
+    pub depth: usize,
+    pub name: SharedString,
+    pub type_: Option<SharedString>,
+    pub value: SharedString,
+    /// The tooltip, when it says more than the value.
+    pub tooltip: Option<SharedString>,
+    pub kind: ValueKind,
+    /// Non-zero when it has children.
+    pub reference: i64,
+    pub expanded: bool,
+    pub loading: bool,
+    /// A scope's header row (Locals, Registers).
+    pub header: bool,
+    /// For a watch row: its index in the watches.
+    pub watch: Option<usize>,
+}
+
+/// What the store tells the workspace beyond `cx.notify()`.
+#[derive(Clone, Debug)]
+pub enum DebugEvent {
+    /// What the top strip and the flight bar show of the debugger changed.
+    Activity,
+}
+
+pub struct DebugStore {
+    root: Option<PathBuf>,
+    persisted: Persisted,
+    statuses: HashMap<(String, u32), BreakpointStatus>,
+    phase: Phase,
+    console: VecDeque<ConsoleLine>,
+    /// Bumped whenever the console changes.
+    console_revision: u64,
+    /// Console lines pushed in all (the agent's `debug` tool reads on
+    /// from a count).
+    console_pushed: u64,
+    /// Stops of every session: a later stop has a higher count.
+    stops: u64,
+    /// Program output after its last newline, with its kind.
+    partial: Option<(LineKind, String)>,
+    /// Bumped whenever what file panes draw changes (breakpoints, the
+    /// execution line, inline values).
+    revision: u64,
+    /// Variables and watch rows open, by key; scope headers closed, by key.
+    expanded: HashSet<SharedString>,
+    collapsed_scopes: HashSet<SharedString>,
+    /// The last adapter's exception filters, for the exceptions list when
+    /// no session runs.
+    filters: Option<(AdapterId, Vec<ExceptionBreakpointsFilter>)>,
+    /// The file the debug toolbar floats over: where the program last
+    /// stopped.
+    toolbar_path: Option<PathBuf>,
+    /// The window F5 came from: stops reveal their line there.
+    window: Option<AnyWindowHandle>,
+    next_session: u64,
+    tasks: Vec<Task<()>>,
+    pumps: Vec<Task<()>>,
+    _builds: Option<Subscription>,
+    _builds_changed: Option<Subscription>,
+    /// F5 on a project with no run target yet: the build that configures
+    /// it, then the targets read after it.
+    configuring: Option<Configuring>,
+    /// What the top strip and flight bar last showed (see [`super::activity`]).
+    last_activity: Option<SharedString>,
+    _activity: Option<Subscription>,
+}
+
+struct Configuring {
+    /// The build in progress; `None` once it succeeded and the targets are
+    /// being read.
+    run: Option<u64>,
+    root: PathBuf,
+    active_file: Option<PathBuf>,
+    /// The build runner's run generation when the targets were asked for.
+    generation: u64,
+}
+
+impl EventEmitter<DebugEvent> for DebugStore {}
+
+struct StoreGlobal(Entity<DebugStore>);
+
+impl Global for StoreGlobal {}
+
+/// The app's debugger (created on first use).
+pub fn store(cx: &mut App) -> Entity<DebugStore> {
+    if let Some(store) = cx.try_global::<StoreGlobal>() {
+        return store.0.clone();
+    }
+    let store = cx.new(|cx| {
+        let builds = build::builds(cx);
+        let subscription = cx.subscribe(&builds, |this: &mut DebugStore, _, event: &build::BuildsEvent, cx| {
+            let build::BuildsEvent::Finished { run, success, .. } = *event;
+            this.build_finished(run, success, cx);
+        });
+        let builds_changed = cx.observe(&builds, |this: &mut DebugStore, _, cx| this.builds_changed(cx));
+        let activity = cx.observe_self(|this: &mut DebugStore, cx| {
+            let activity = super::activity_of(this);
+            if activity != this.last_activity {
+                this.last_activity = activity;
+                cx.emit(DebugEvent::Activity);
+            }
+        });
+        DebugStore {
+            root: None,
+            persisted: Persisted::default(),
+            statuses: HashMap::new(),
+            phase: Phase::Idle,
+            console: VecDeque::new(),
+            console_revision: 0,
+            revision: 0,
+            console_pushed: 0,
+            stops: 0,
+            partial: None,
+            expanded: HashSet::new(),
+            collapsed_scopes: HashSet::new(),
+            filters: None,
+            toolbar_path: None,
+            window: None,
+            next_session: 1,
+            tasks: Vec::new(),
+            pumps: Vec::new(),
+            _builds: Some(subscription),
+            _builds_changed: Some(builds_changed),
+            configuring: None,
+            last_activity: None,
+            _activity: Some(activity),
+        }
+    });
+    cx.set_global(StoreGlobal(store.clone()));
+    if let Some(root) = project_root(cx) {
+        store.update(cx, |store, cx| store.ensure_root(&root, cx));
+    }
+    store
+}
+
+/// The store, when it exists (for drawing without creating it).
+pub fn read(cx: &App) -> Option<&DebugStore> {
+    cx.try_global::<StoreGlobal>().map(|store| store.0.read(cx))
+}
+
+/// Where the debugger's state for `root` is kept.
+fn state_path(root: &Path) -> PathBuf {
+    let layout = settings::layout_path(root);
+    let name = layout.file_name().map(|name| name.to_owned()).unwrap_or_default();
+    settings::config_dir().join("debug").join(name)
+}
+
+/// The project folder the workspace has open.
+fn project_root(cx: &App) -> Option<PathBuf> {
+    cx.try_global::<PaneDeps>()
+        .map(|deps| deps.project.read(cx).root().to_path_buf())
+}
+
+impl DebugStore {
+    /// Load the breakpoints and watches of the project in `root` (again
+    /// only when the folder changed).
+    pub fn ensure_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if self.root.as_deref() == Some(root) {
+            return;
+        }
+        self.root = Some(root.to_path_buf());
+        self.persisted = std::fs::read_to_string(state_path(root))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        self.statuses.clear();
+        self.revision += 1;
+        cx.notify();
+    }
+
+    fn ensure_current_root(&mut self, cx: &mut Context<Self>) {
+        if let Some(root) = project_root(cx) {
+            self.ensure_root(&root, cx);
+        }
+    }
+
+    fn save(&self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let persisted = self.persisted.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(err) = settings::write_json(&state_path(&root), &persisted) {
+                    log::warn!("could not save the debugger's state: {err:#}");
+                }
+            })
+            .detach();
+    }
+
+    pub fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    pub fn live(&self) -> Option<&Live> {
+        match &self.phase {
+            Phase::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    fn live_mut(&mut self) -> Option<&mut Live> {
+        match &mut self.phase {
+            Phase::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// Whether F5 is building a project that had no run target yet.
+    pub fn is_configuring(&self) -> bool {
+        self.configuring.is_some()
+    }
+
+    /// Whether a session runs, or is on its way.
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Preparing | Phase::Building { .. } | Phase::Starting { .. } | Phase::Live(_)
+        )
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn console_revision(&self) -> u64 {
+        self.console_revision
+    }
+
+    /// Console lines pushed since the store was made (the first line shown
+    /// is number `console_pushed() - console().len()`).
+    pub fn console_pushed(&self) -> u64 {
+        self.console_pushed
+    }
+
+    /// Stops of every session so far.
+    pub fn stops(&self) -> u64 {
+        self.stops
+    }
+
+    pub fn console(&self) -> &VecDeque<ConsoleLine> {
+        &self.console
+    }
+
+    pub fn breakpoints(&self) -> &[BreakpointSpec] {
+        &self.persisted.breakpoints
+    }
+
+    pub fn toolbar_path(&self) -> Option<&Path> {
+        self.toolbar_path.as_deref()
+    }
+
+    pub fn status_of(&self, spec: &BreakpointSpec) -> Option<&BreakpointStatus> {
+        self.statuses.get(&(path_key(&spec.path), spec.line))
+    }
+
+    /// The breakpoints of `path` for its gutter: line, kind, enabled and
+    /// whether the adapter set it (`None` with no session).
+    pub fn marks(&self, path: &Path) -> Vec<(u32, BreakpointKind, bool, Option<bool>)> {
+        let live = self.live().is_some();
+        self.persisted
+            .breakpoints_in(path)
+            .into_iter()
+            .map(|spec| {
+                let verified = live.then(|| self.status_of(spec).is_some_and(|status| status.verified));
+                (spec.line, spec.kind(), spec.enabled, verified)
+            })
+            .collect()
+    }
+
+    /// The execution lines in `path` (a source file, or the scratch file of
+    /// a frame's disassembly): the top frame's line, and the selected
+    /// frame's when another frame is selected, with whether each is the top
+    /// frame (1-based lines).
+    pub fn pointers(&self, path: &Path) -> Vec<(u32, bool)> {
+        let Some(live) = self.live().filter(|live| live.is_paused()) else {
+            return Vec::new();
+        };
+        let key = path_key(path);
+        let shown_here = |ix: usize| {
+            live.code
+                .get(ix)
+                .and_then(FrameCode::path)
+                .is_some_and(|shown| path_key(shown) == key)
+        };
+        let mut pointers = Vec::new();
+        if let Some(top) = live.frames.first().filter(|_| shown_here(0)) {
+            pointers.push((top.line, true));
+        }
+        if live.frame > 0
+            && let Some(frame) = live.selected_frame().filter(|_| shown_here(live.frame))
+        {
+            pointers.push((frame.line, false));
+        }
+        pointers
+    }
+
+    /// The selected frame's line in `path` (1-based) and its variables, for
+    /// the inline values, when it is in that file and they are read.
+    pub fn frame_values(&self, path: &Path) -> Option<(u32, Vec<(String, String)>)> {
+        let live = self.live().filter(|live| live.is_paused())?;
+        let frame = live.selected_frame()?;
+        let FrameCode::File(frame_path) = live.selected_code() else { return None };
+        if path_key(frame_path) != path_key(path) {
+            return None;
+        }
+        let mut values = Vec::new();
+        for scope in live.scopes.iter().filter(|scope| !closed_by_default(scope)) {
+            if let Some(Children::Loaded(variables)) = live.children.get(&scope.variables_reference) {
+                values.extend(
+                    variables
+                        .iter()
+                        .filter(|variable| !variable.name.is_empty())
+                        .map(|variable| (variable.name.clone(), variable.value.clone())),
+                );
+            }
+        }
+        Some((frame.line, values))
+    }
+
+    /// The exception filters to list and whether each is on.
+    pub fn exception_filters(&self) -> Vec<(ExceptionBreakpointsFilter, bool)> {
+        let Some((adapter, filters)) = self.current_filters() else {
+            return Vec::new();
+        };
+        let enabled = self.persisted.exception_filters.get(adapter.label());
+        filters
+            .into_iter()
+            .filter(|filter| relevant_filter(adapter, filter))
+            .map(|filter| {
+                let on = match enabled {
+                    Some(enabled) => enabled.contains(&filter.filter),
+                    None => filter.default,
+                };
+                (filter, on)
+            })
+            .collect()
+    }
+
+    fn current_filters(&self) -> Option<(AdapterId, Vec<ExceptionBreakpointsFilter>)> {
+        if let Some(live) = self.live()
+            && let Some(session) = live.session()
+        {
+            return Some((live.adapter(), session.capabilities().exception_breakpoint_filters.clone()));
+        }
+        self.filters.clone()
+    }
+
+    // Breakpoints.
+
+    /// Add a breakpoint on 1-based `line` of `path`, or remove the one there.
+    pub fn toggle_breakpoint(&mut self, path: &Path, line: u32, cx: &mut Context<Self>) {
+        self.ensure_current_root(cx);
+        self.persisted.toggle(path, line);
+        self.breakpoints_changed(path, cx);
+    }
+
+    /// Turn the breakpoint on `line` on or off (keeping it).
+    pub fn set_enabled(&mut self, path: &Path, line: u32, enabled: bool, cx: &mut Context<Self>) {
+        if let Some(ix) = self.persisted.find(path, line) {
+            self.persisted.breakpoints[ix].enabled = enabled;
+            self.breakpoints_changed(path, cx);
+        }
+    }
+
+    /// Set a breakpoint's condition, hit count or log message, adding the
+    /// breakpoint when there is none on `line`.
+    pub fn edit_breakpoint(&mut self, path: &Path, line: u32, field: BreakpointField, value: Option<String>, cx: &mut Context<Self>) {
+        self.ensure_current_root(cx);
+        let ix = match self.persisted.find(path, line) {
+            Some(ix) => ix,
+            None => {
+                self.persisted.breakpoints.push(BreakpointSpec::new(path.to_path_buf(), line));
+                self.persisted.breakpoints.len() - 1
+            }
+        };
+        field.set(&mut self.persisted.breakpoints[ix], value);
+        self.persisted.breakpoints[ix].enabled = true;
+        self.breakpoints_changed(path, cx);
+    }
+
+    pub fn remove_breakpoint(&mut self, path: &Path, line: u32, cx: &mut Context<Self>) {
+        if let Some(ix) = self.persisted.find(path, line) {
+            self.persisted.breakpoints.remove(ix);
+            self.breakpoints_changed(path, cx);
+        }
+    }
+
+    /// Set `spec` (its condition, hit count and log message as given),
+    /// replacing the breakpoint on its line.
+    pub fn put_breakpoint(&mut self, spec: BreakpointSpec, cx: &mut Context<Self>) {
+        self.ensure_current_root(cx);
+        let path = spec.path.clone();
+        match self.persisted.find(&path, spec.line) {
+            Some(ix) => self.persisted.breakpoints[ix] = spec,
+            None => self.persisted.breakpoints.push(spec),
+        }
+        self.breakpoints_changed(&path, cx);
+    }
+
+    pub fn remove_all_breakpoints(&mut self, cx: &mut Context<Self>) {
+        let files = self.persisted.files();
+        self.persisted.breakpoints.clear();
+        for file in files {
+            self.breakpoints_changed(&file, cx);
+        }
+    }
+
+    /// The file's breakpoints moved with edits (see [`Persisted::relocate`]).
+    pub fn relocate(&mut self, path: &Path, lines: &[u32], cx: &mut Context<Self>) {
+        if self.persisted.relocate(path, lines) {
+            self.breakpoints_changed(path, cx);
+        }
+    }
+
+    fn breakpoints_changed(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.revision += 1;
+        self.save(cx);
+        self.sync_file(path, cx);
+        cx.notify();
+    }
+
+    /// The enabled breakpoints of `path`, as DAP asks for them.
+    fn source_breakpoints(&self, path: &Path) -> Vec<SourceBreakpoint> {
+        self.persisted
+            .breakpoints_in(path)
+            .into_iter()
+            .filter(|spec| spec.enabled)
+            .map(|spec| SourceBreakpoint {
+                line: spec.line,
+                column: None,
+                condition: spec.condition.clone(),
+                hit_condition: spec.hit_condition.clone(),
+                log_message: spec.log_message.clone(),
+            })
+            .collect()
+    }
+
+    /// Send `path`'s breakpoints to every running session.
+    fn sync_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(live) = self.live() else { return };
+        let breakpoints = self.source_breakpoints(path);
+        let sessions: Vec<Arc<Session>> = live.sessions.iter().map(|(_, session)| session.clone()).collect();
+        let path = path.to_path_buf();
+        let task = cx.spawn(async move |this, cx| {
+            for session in sessions {
+                let result = session.set_breakpoints(&path, &breakpoints).await;
+                let path = path.clone();
+                let requested = breakpoints.clone();
+                if this
+                    .update(cx, |this, cx| match result {
+                        Ok(set) => this.apply_statuses(&path, &requested, &set, cx),
+                        Err(err) => this.push_console(LineKind::Error, format!("Breakpoints in {}: {err}", path.display()), cx),
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    /// Record what the adapter made of `requested` (same order).
+    fn apply_statuses(
+        &mut self,
+        path: &Path,
+        requested: &[SourceBreakpoint],
+        set: &[dove_dap::protocol::Breakpoint],
+        cx: &mut Context<Self>,
+    ) {
+        let key = path_key(path);
+        self.statuses.retain(|(file, _), _| *file != key);
+        for (asked, got) in requested.iter().zip(set) {
+            self.statuses.insert(
+                (key.clone(), asked.line),
+                BreakpointStatus {
+                    id: got.id,
+                    verified: got.verified,
+                    message: got.message.clone().map(Into::into),
+                },
+            );
+        }
+        self.revision += 1;
+        cx.notify();
+    }
+
+    // Exceptions.
+
+    pub fn set_exception_filter(&mut self, filter: &str, on: bool, cx: &mut Context<Self>) {
+        let Some((adapter, _)) = self.current_filters() else { return };
+        let mut enabled: Vec<String> = self
+            .exception_filters()
+            .into_iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(filter, _)| filter.filter)
+            .collect();
+        enabled.retain(|existing| existing != filter);
+        if on {
+            enabled.push(filter.to_owned());
+        }
+        self.persisted
+            .exception_filters
+            .insert(adapter.label().to_owned(), enabled.clone());
+        self.save(cx);
+        cx.notify();
+        let Some(live) = self.live() else { return };
+        let sessions: Vec<Arc<Session>> = live.sessions.iter().map(|(_, session)| session.clone()).collect();
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            for session in sessions {
+                if let Err(err) = session.set_exception_breakpoints(&enabled).await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_console(LineKind::Error, format!("Exception breakpoints: {err}"), cx)
+                    });
+                }
+            }
+        }));
+    }
+
+    // Watches.
+
+    pub fn add_watch(&mut self, expression: String, cx: &mut Context<Self>) {
+        let expression = expression.trim().to_owned();
+        if expression.is_empty() {
+            return;
+        }
+        self.ensure_current_root(cx);
+        self.persisted.watches.push(expression);
+        self.save(cx);
+        self.evaluate_watches(cx);
+        cx.notify();
+    }
+
+    pub fn remove_watch(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.persisted.watches.len() {
+            self.persisted.watches.remove(ix);
+            if let Some(live) = self.live_mut()
+                && ix < live.watches.len()
+            {
+                live.watches.remove(ix);
+            }
+            self.save(cx);
+            cx.notify();
+        }
+    }
+
+    // Starting.
+
+    /// F5: continue when paused; else start debugging what Run runs (or
+    /// the launch configuration, or the script in front).
+    pub fn start_or_continue(&mut self, active_file: Option<PathBuf>, window: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
+        match &self.phase {
+            Phase::Live(live) if live.is_paused() => {
+                self.resume(cx);
+                return;
+            }
+            Phase::Live(_) | Phase::Preparing | Phase::Building { .. } | Phase::Starting { .. } | Phase::Installing { .. } => {
+                return;
+            }
+            Phase::Idle | Phase::Ended { .. } | Phase::NeedsAdapter { .. } => {}
+        }
+        let Some(root) = project_root(cx) else { return };
+        self.ensure_root(&root, cx);
+        self.window = window.or(self.window);
+        // A new session: the last one's messages are history.
+        self.clear_console(cx);
+        self.prepare(root, active_file, true, cx);
+    }
+
+    /// Find the launch configuration (in the background) and go on with it.
+    /// When the project builds but has no run target yet (a CMake project
+    /// never configured), and `may_build`, build it first (that configures
+    /// it) and try again once its targets are read.
+    fn prepare(&mut self, root: PathBuf, active_file: Option<PathBuf>, may_build: bool, cx: &mut Context<Self>) {
+        self.phase = Phase::Preparing;
+        cx.notify();
+        let target = build::run_target(cx);
+        let buildable = may_build && build::has_build_system(cx);
+        let task = cx.spawn(async move |this, cx| {
+            let file = active_file.clone();
+            let found = cx
+                .background_executor()
+                .spawn(async move { pick_config(&root, target, file.as_deref(), buildable).map(|config| (config, root)) })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok((Some(config), _)) => this.resolve_adapter(config, cx),
+                Ok((None, root)) => this.configure_first(root, active_file, cx),
+                // Nothing to debug: the notification says so; the console
+                // keeps only what sessions said.
+                Err(message) => this.fail_quietly(message, cx),
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Build the project (configuring it), then debug what it runs.
+    fn configure_first(&mut self, root: PathBuf, active_file: Option<PathBuf>, cx: &mut Context<Self>) {
+        build::start(dove_build::Job::Build, root.clone(), cx);
+        let Some(run) = build::running_id(cx) else {
+            self.fail_quietly("Could not start the build".to_owned(), cx);
+            return;
+        };
+        self.push_console(
+            LineKind::Info,
+            "Building the project first: it has no run target yet".to_owned(),
+            cx,
+        );
+        self.configuring = Some(Configuring {
+            run: Some(run),
+            root,
+            active_file,
+            generation: build::run_generation(cx),
+        });
+        self.with_workspace(cx, |workspace, window, cx| workspace.show_build_block(window, cx));
+    }
+
+    /// The build runner changed: once the configuring build's targets are
+    /// read, start debugging.
+    fn builds_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(configuring) = &self.configuring else { return };
+        if configuring.run.is_some() || build::run_generation(cx) == configuring.generation {
+            return;
+        }
+        if build::run_target(cx).is_none() {
+            return;
+        }
+        let Some(configuring) = self.configuring.take() else { return };
+        self.prepare(configuring.root, configuring.active_file, false, cx);
+    }
+
+    /// Debug a process that already runs.
+    pub fn attach(&mut self, process: &ProcessInfo, window: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
+        self.launch_config(launch::attach(process), window, cx);
+    }
+
+    /// Debug `config` (a test binary with its filter, `go test` through
+    /// Delve's `mode: "test"`, pytest through debugpy's `module`, a test
+    /// runner under js-debug, an attach to a waiting `dotnet test` host...),
+    /// stopping the session that runs. Finds its adapter (offering to
+    /// install a missing one), builds first when `config.build_first`, and
+    /// shows the Debug pane and console. `window`: where stops reveal their
+    /// line (the active window when `None`).
+    pub fn launch_config(&mut self, config: LaunchConfig, window: Option<AnyWindowHandle>, cx: &mut Context<Self>) {
+        if self.live().is_some() {
+            self.stop(cx);
+        }
+        self.ensure_current_root(cx);
+        self.clear_console(cx);
+        self.window = window.or(self.window).or_else(|| cx.active_window());
+        self.phase = Phase::Preparing;
+        cx.notify();
+        self.resolve_adapter(config, cx);
+    }
+
+    /// Find `config`'s adapter (in the background): start, or offer to
+    /// install it.
+    fn resolve_adapter(&mut self, config: LaunchConfig, cx: &mut Context<Self>) {
+        self.phase = Phase::Preparing;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut config = config;
+                    let command = launch::find_adapter(&mut config);
+                    (config, command)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match found {
+                (config, Ok(command)) => this.build_then_launch(config, command, cx),
+                (config, Err(adapter)) => {
+                    let how: SharedString = install::describe(adapter).into();
+                    this.push_console(
+                        LineKind::Info,
+                        format!("{} needs {}, which isn't installed. Install it: {how}", config.name, adapter.label()),
+                        cx,
+                    );
+                    this.notify_window(
+                        NoticeLevel::Info,
+                        format!("Debugging {} needs {}: install it from the Debug pane", config.name, adapter.label()),
+                        cx,
+                    );
+                    this.phase = Phase::NeedsAdapter { adapter, config, how };
+                    this.show_panes(cx);
+                    cx.notify();
+                }
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// The user asked to install the missing adapter.
+    pub fn install_adapter(&mut self, cx: &mut Context<Self>) {
+        let Phase::NeedsAdapter { adapter, config, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.phase = Phase::Installing {
+            adapter,
+            config: config.clone(),
+            progress: install::Progress {
+                message: format!("Installing {}…", adapter.label()),
+                fraction: None,
+            },
+            cancel: cancel.clone(),
+        };
+        self.push_console(LineKind::Info, format!("Installing {}: {}", adapter.label(), install::describe(adapter)), cx);
+        cx.notify();
+        let (progress_tx, progress_rx) = smol::channel::unbounded::<install::Progress>();
+        let worker = cx.background_executor().spawn(async move {
+            let mut report = |progress: install::Progress| {
+                let _ = progress_tx.try_send(progress);
+            };
+            install::install(adapter, &mut report, &cancel).map_err(|err| format!("{err:#}"))
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let progress = async {
+                while let Ok(progress) = progress_rx.recv().await {
+                    if this
+                        .update(cx, |this, cx| {
+                            if let Phase::Installing { progress: shown, .. } = &mut this.phase {
+                                *shown = progress;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let (result, ()) = futures_join(worker, progress).await;
+            let _ = this.update(cx, |this, cx| {
+                let Phase::Installing { config, cancel, .. } = std::mem::replace(&mut this.phase, Phase::Idle) else {
+                    return;
+                };
+                match result {
+                    Ok(command) => {
+                        this.push_console(LineKind::Info, format!("Installed {}", adapter.label()), cx);
+                        let mut config = config;
+                        config.adapter = command.id;
+                        this.build_then_launch(config, command, cx);
+                    }
+                    Err(_) if cancel.load(Ordering::Relaxed) => {
+                        this.push_console(LineKind::Info, format!("Installing {} was cancelled", adapter.label()), cx);
+                        this.phase = Phase::NeedsAdapter {
+                            adapter,
+                            how: install::describe(adapter).into(),
+                            config,
+                        };
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.phase = Phase::NeedsAdapter {
+                            adapter,
+                            how: install::describe(adapter).into(),
+                            config,
+                        };
+                        this.push_console(LineKind::Error, format!("Installing {} failed: {err}", adapter.label()), cx);
+                        this.notify_window(NoticeLevel::Error, format!("Installing {} failed: {err}", adapter.label()), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Stop the install in progress.
+    pub fn cancel_install(&mut self, cx: &mut Context<Self>) {
+        if let Phase::Installing { cancel, .. } = &self.phase {
+            cancel.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
+    }
+
+    /// Forget the adapter offer.
+    pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.phase, Phase::NeedsAdapter { .. } | Phase::Ended { .. }) {
+            self.phase = Phase::Idle;
+            cx.notify();
+        }
+    }
+
+    fn build_then_launch(&mut self, config: LaunchConfig, command: AdapterCommand, cx: &mut Context<Self>) {
+        self.show_panes(cx);
+        if config.build_first
+            && let Some(root) = self.root.clone()
+        {
+            match build::build_for_run(root, cx) {
+                Ok(run) => {
+                    self.phase = Phase::Building { run, config, command };
+                    self.with_workspace(cx, |workspace, window, cx| workspace.show_build_block(window, cx));
+                    cx.notify();
+                    return;
+                }
+                Err(message) => {
+                    self.push_console(LineKind::Info, format!("Not building first: {message}"), cx);
+                }
+            }
+        }
+        self.launch(config, command, cx);
+    }
+
+    fn build_finished(&mut self, run: u64, success: bool, cx: &mut Context<Self>) {
+        if let Some(configuring) = self.configuring.as_mut()
+            && configuring.run == Some(run)
+        {
+            if success {
+                configuring.run = None;
+                configuring.generation = build::run_generation(cx);
+                let root = configuring.root.clone();
+                build::load_targets(root, cx);
+            } else {
+                self.configuring = None;
+                self.fail_quietly("The build failed: nothing was started".to_owned(), cx);
+            }
+            return;
+        }
+        let Phase::Building { run: waiting, .. } = &self.phase else { return };
+        if *waiting != run {
+            return;
+        }
+        let Phase::Building { config, command, .. } = std::mem::replace(&mut self.phase, Phase::Idle) else {
+            return;
+        };
+        if success {
+            self.launch(config, command, cx);
+        } else {
+            self.phase = Phase::Ended {
+                message: format!("The build failed: {} was not started", config.name).into(),
+            };
+            cx.notify();
+        }
+    }
+
+    /// The handshake's options: every file's enabled breakpoints and the
+    /// exception filters last used with this adapter.
+    fn start_options(&self, adapter: AdapterId) -> StartOptions {
+        StartOptions {
+            breakpoints: self
+                .persisted
+                .files()
+                .into_iter()
+                .map(|file| {
+                    let breakpoints = self.source_breakpoints(&file);
+                    (file, breakpoints)
+                })
+                .filter(|(_, breakpoints)| !breakpoints.is_empty())
+                .collect(),
+            function_breakpoints: Vec::new(),
+            exception_filters: self.persisted.exception_filters.get(adapter.label()).cloned(),
+        }
+    }
+
+    fn launch(&mut self, config: LaunchConfig, command: AdapterCommand, cx: &mut Context<Self>) {
+        self.phase = Phase::Starting { config: config.clone() };
+        self.statuses.clear();
+        self.toolbar_path = None;
+        self.revision += 1;
+        let verb = match config.request {
+            RequestKind::Launch => "Launching",
+            RequestKind::Attach => "Attaching to",
+        };
+        let what = if config.description.is_empty() { config.name.clone() } else { config.description.clone() };
+        self.push_console(LineKind::Info, format!("{verb} {what} with {}", command.id.label()), cx);
+        cx.notify();
+        let options = self.start_options(config.adapter);
+        let started = cx.background_executor().spawn(async move {
+            let started = Session::start(&command, config, &options).await;
+            (started, options)
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let (started, options) = started.await;
+            let _ = this.update(cx, |this, cx| this.started(started, &options, None, cx));
+        });
+        self.tasks.push(task);
+    }
+
+    /// A session (or, with `parent`, a child session) finished its
+    /// handshake.
+    fn started(
+        &mut self,
+        started: Result<Started, dove_dap::client::ClientError>,
+        options: &StartOptions,
+        parent: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Started { session, breakpoints } = match started {
+            Ok(started) => started,
+            Err(err) => {
+                if parent.is_none() {
+                    let name = match &self.phase {
+                        Phase::Starting { config } => config.name.clone(),
+                        _ => String::new(),
+                    };
+                    self.fail(format!("Could not start debugging {name}: {err}"), cx);
+                } else {
+                    self.push_console(LineKind::Error, format!("A child session failed: {err}"), cx);
+                }
+                return;
+            }
+        };
+        let session = Arc::new(session);
+        let id = self.next_session;
+        self.next_session += 1;
+        for ((path, set), (_, requested)) in breakpoints.iter().zip(&options.breakpoints) {
+            self.apply_statuses(path, requested, set, cx);
+        }
+        let filters = session.capabilities().exception_breakpoint_filters.clone();
+        self.filters = Some((session.adapter(), filters));
+        match (&mut self.phase, parent) {
+            (Phase::Live(live), Some(_)) => {
+                // js-debug's real program: show its threads from now on.
+                live.sessions.push((id, session.clone()));
+                live.active = id;
+            }
+            (_, Some(_)) => return,
+            (phase, None) => {
+                let Phase::Starting { config } = std::mem::replace(phase, Phase::Idle) else {
+                    // Stopped while starting.
+                    let session = session.clone();
+                    cx.background_executor().spawn(async move { session.stop().await }).detach();
+                    return;
+                };
+                *phase = Phase::Live(Live {
+                    sessions: vec![(id, session.clone())],
+                    active: id,
+                    config,
+                    status: Status::Running,
+                    threads: Vec::new(),
+                    thread: None,
+                    frames: Vec::new(),
+                    code: Vec::new(),
+                    total_frames: None,
+                    frame: 0,
+                    scopes: Vec::new(),
+                    children: HashMap::new(),
+                    watches: Vec::new(),
+                    epoch: 0,
+                });
+            }
+        }
+        let events = session.events();
+        let pump = cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let event = SessionEvent::from_client(event);
+                let closed = matches!(event, SessionEvent::Closed(_));
+                if this.update(cx, |this, cx| this.on_event(id, event, cx)).is_err() || closed {
+                    break;
+                }
+            }
+        });
+        self.pumps.push(pump);
+        self.refresh_threads(cx);
+        cx.notify();
+    }
+
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.push_console(LineKind::Error, message.clone(), cx);
+        self.fail_quietly(message, cx);
+    }
+
+    /// End with a notification only (nothing for the console).
+    fn fail_quietly(&mut self, message: String, cx: &mut Context<Self>) {
+        self.notify_window(NoticeLevel::Error, message.clone(), cx);
+        self.phase = Phase::Ended { message: message.into() };
+        cx.notify();
+    }
+
+    // Events.
+
+    fn session_by_id(&self, id: u64) -> Option<Arc<Session>> {
+        self.live()?
+            .sessions
+            .iter()
+            .find(|(session, _)| *session == id)
+            .map(|(_, session)| session.clone())
+    }
+
+    fn on_event(&mut self, id: u64, event: SessionEvent, cx: &mut Context<Self>) {
+        let active = self.live().is_some_and(|live| live.active == id);
+        match event {
+            SessionEvent::Stopped(stopped) => {
+                if let Some(live) = self.live_mut() {
+                    live.active = id;
+                }
+                self.on_stopped(stopped, cx);
+            }
+            SessionEvent::Continued(continued) if active => {
+                let Some(live) = self.live_mut() else { return };
+                let all = continued.all_threads_continued.unwrap_or(true);
+                if all || live.thread == Some(continued.thread_id) {
+                    self.on_resumed(cx);
+                }
+            }
+            SessionEvent::Thread(thread) if active => {
+                let Some(live) = self.live_mut() else { return };
+                if thread.reason == "exited" {
+                    live.threads.retain(|row| row.id != thread.thread_id);
+                } else if !live.threads.iter().any(|row| row.id == thread.thread_id) {
+                    live.threads.push(ThreadRow {
+                        id: thread.thread_id,
+                        name: format!("Thread {}", thread.thread_id).into(),
+                        paused: false,
+                    });
+                }
+                cx.notify();
+            }
+            SessionEvent::Output(output) => self.on_output(output, cx),
+            SessionEvent::Breakpoint(event) => {
+                let breakpoint = event.breakpoint;
+                let Some(bp_id) = breakpoint.id else { return };
+                let found = self.statuses.iter_mut().find(|(_, status)| status.id == Some(bp_id));
+                if let Some((_, status)) = found {
+                    status.verified = breakpoint.verified;
+                    status.message = breakpoint.message.map(Into::into);
+                    self.revision += 1;
+                    cx.notify();
+                }
+            }
+            SessionEvent::Exited(exited) => {
+                self.flush_output(cx);
+                self.push_console(LineKind::Info, format!("The program exited with code {}", exited.exit_code), cx);
+            }
+            SessionEvent::Terminated(_) | SessionEvent::Closed(_) => {
+                let root = self.live().is_some_and(|live| live.sessions.first().map(|(first, _)| *first) == Some(id));
+                if root {
+                    self.end("The debug session ended", cx);
+                } else if let Some(live) = self.live_mut() {
+                    live.sessions.retain(|(session, _)| *session != id);
+                    if live.active == id {
+                        live.active = live.sessions.last().map_or(0, |(last, _)| *last);
+                    }
+                    cx.notify();
+                }
+            }
+            SessionEvent::StartDebugging { request, arguments } => {
+                let Some(parent) = self.session_by_id(id) else { return };
+                let _ = parent.respond(&request, true);
+                let options = self.start_options(parent.adapter());
+                let task = cx.spawn(async move |this, cx| {
+                    let started = parent.start_child(arguments, &options).await;
+                    let _ = this.update(cx, |this, cx| this.started(started, &options, Some(id), cx));
+                });
+                self.tasks.push(task);
+            }
+            SessionEvent::Request(request) => {
+                // dove offers no reverse requests besides startDebugging.
+                if let Some(session) = self.session_by_id(id) {
+                    let _ = session.respond(&request, false);
+                }
+            }
+            SessionEvent::Invalidated if active => self.reload_frame(cx),
+            // Delve and CodeLLDB run the program with their own stdio, so its
+            // output is theirs; their own startup line is not the program's.
+            SessionEvent::Log(line) if !line.starts_with("DAP server listening at") => {
+                self.push_console(LineKind::Stdout, line, cx)
+            }
+            _ => {}
+        }
+    }
+
+    fn on_output(&mut self, output: OutputEvent, cx: &mut Context<Self>) {
+        let kind = match output.category.as_deref() {
+            Some("telemetry") => return,
+            Some("stderr") => LineKind::Stderr,
+            Some("stdout") => LineKind::Stdout,
+            Some("important") => LineKind::Error,
+            _ => LineKind::Info,
+        };
+        if self.partial.as_ref().is_some_and(|(pending, _)| *pending != kind) {
+            self.flush_output(cx);
+        }
+        // Adapters split lines across events (lldb-dap sends a stderr
+        // line's first letter alone): the end without a newline waits.
+        let mut text = self.partial.take().map(|(_, text)| text).unwrap_or_default();
+        text.push_str(&output.output);
+        let mut rest = text.as_str();
+        while let Some(end) = rest.find('\n') {
+            self.push_console(kind, rest[..end].trim_end_matches('\r').to_owned(), cx);
+            rest = &rest[end + 1..];
+        }
+        if !rest.is_empty() {
+            self.partial = Some((kind, rest.to_owned()));
+        }
+    }
+
+    /// Show the output line not ended yet (the program stopped or ended).
+    fn flush_output(&mut self, cx: &mut Context<Self>) {
+        if let Some((kind, text)) = self.partial.take() {
+            self.push_console(kind, text.trim_end_matches('\r').to_owned(), cx);
+        }
+    }
+
+    fn on_stopped(&mut self, stopped: StoppedEvent, cx: &mut Context<Self>) {
+        self.flush_output(cx);
+        let Some(live) = self.live_mut() else { return };
+        live.epoch += 1;
+        let text = stopped.text.clone().or(stopped.description.clone());
+        live.status = Status::Paused {
+            reason: stopped.reason.clone().into(),
+            text: text.map(Into::into),
+        };
+        let thread = stopped.thread_id.or(live.thread).or_else(|| live.threads.first().map(|row| row.id));
+        live.thread = thread;
+        for row in &mut live.threads {
+            row.paused = stopped.all_threads_stopped || Some(row.id) == thread;
+        }
+        live.frames.clear();
+        live.code.clear();
+        live.frame = 0;
+        live.scopes.clear();
+        live.children.clear();
+        let watches = self.persisted.watches.len();
+        let Some(live) = self.live_mut() else { return };
+        live.watches = vec![WatchValue::Pending; watches];
+        self.revision += 1;
+        self.stops += 1;
+        cx.notify();
+        self.refresh_threads(cx);
+        self.load_stack(true, cx);
+    }
+
+    fn on_resumed(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut() else { return };
+        live.epoch += 1;
+        live.status = Status::Running;
+        for row in &mut live.threads {
+            row.paused = false;
+        }
+        live.frames.clear();
+        live.code.clear();
+        live.scopes.clear();
+        live.children.clear();
+        self.revision += 1;
+        cx.notify();
+    }
+
+    fn end(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.flush_output(cx);
+        if let Phase::Live(live) = std::mem::replace(&mut self.phase, Phase::Idle) {
+            for (_, session) in live.sessions {
+                cx.background_executor().spawn(async move { session.stop().await }).detach();
+            }
+        }
+        self.pumps.clear();
+        self.statuses.clear();
+        self.push_console(LineKind::Info, message.to_owned(), cx);
+        self.phase = Phase::Ended { message: message.to_owned().into() };
+        self.revision += 1;
+        cx.notify();
+    }
+
+    // Reading the paused program.
+
+    fn refresh_threads(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live() else { return };
+        let Some(session) = live.session().cloned() else { return };
+        let task = cx.spawn(async move |this, cx| {
+            let Ok(threads) = session.threads().await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let Some(live) = this.live_mut() else { return };
+                let paused_all = live.threads.iter().all(|row| row.paused) && !live.threads.is_empty();
+                let paused: HashSet<i64> = live.threads.iter().filter(|row| row.paused).map(|row| row.id).collect();
+                let is_paused = live.is_paused();
+                live.threads = threads
+                    .into_iter()
+                    .map(|thread| ThreadRow {
+                        paused: is_paused && (paused_all || paused.contains(&thread.id) || Some(thread.id) == live.thread),
+                        name: thread_label(&thread.name).into(),
+                        id: thread.id,
+                    })
+                    .collect();
+                // The stopped thread first, then by id.
+                let selected = live.thread;
+                live.threads.sort_by_key(|row| (Some(row.id) != selected, row.id));
+                cx.notify();
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Read the selected thread's stack; `reveal` opens the top frame.
+    fn load_stack(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Some(live) = self.live() else { return };
+        let (Some(session), Some(thread)) = (live.session().cloned(), live.thread) else { return };
+        let epoch = live.epoch;
+        let task = cx.spawn(async move |this, cx| {
+            let result = session.stack_trace(thread, STACK_LEVELS).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(live) = this.live_mut().filter(|live| live.epoch == epoch) else { return };
+                match result {
+                    Ok((frames, total)) => {
+                        live.total_frames = total.filter(|total| *total as usize > frames.len());
+                        live.code = frames.iter().map(FrameCode::of).collect();
+                        // The first frame with a source file is where the
+                        // user looks (not inside a runtime without sources),
+                        // unless a step stopped where it went.
+                        let stepped = matches!(&live.status, Status::Paused { reason, .. } if reason.as_ref() == "step");
+                        live.frame = live
+                            .code
+                            .iter()
+                            .position(FrameCode::is_file)
+                            .filter(|ix| *ix < 3 && !stepped)
+                            .unwrap_or(0);
+                        live.frames = frames;
+                        this.frame_selected(reveal, cx);
+                    }
+                    Err(err) => this.push_console(LineKind::Error, format!("Reading the stack: {err}"), cx),
+                }
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Pick the thread whose stack the pane shows.
+    pub fn select_thread(&mut self, thread: i64, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut() else { return };
+        if live.thread == Some(thread) {
+            return;
+        }
+        live.thread = Some(thread);
+        live.epoch += 1;
+        live.frames.clear();
+        live.code.clear();
+        live.scopes.clear();
+        live.children.clear();
+        let paused = live.is_paused();
+        self.revision += 1;
+        cx.notify();
+        if paused {
+            self.load_stack(true, cx);
+        }
+    }
+
+    /// Pick the frame whose variables the pane shows (and open its line).
+    pub fn select_frame(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut() else { return };
+        if ix >= live.frames.len() {
+            return;
+        }
+        live.frame = ix;
+        live.epoch += 1;
+        live.scopes.clear();
+        live.children.clear();
+        self.frame_selected(true, cx);
+    }
+
+    fn reload_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut().filter(|live| live.is_paused()) else { return };
+        live.epoch += 1;
+        live.scopes.clear();
+        live.children.clear();
+        self.frame_selected(false, cx);
+    }
+
+    /// The selected frame changed: read its scopes, the variables of the
+    /// open ones, the watches; open its line when `reveal`.
+    fn frame_selected(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        self.revision += 1;
+        cx.notify();
+        let Some(live) = self.live() else { return };
+        let Some(frame) = live.selected_frame().cloned() else { return };
+        let Some(session) = live.session().cloned() else { return };
+        let epoch = live.epoch;
+        match live.selected_code().clone() {
+            FrameCode::File(path) => {
+                self.toolbar_path = Some(path.clone());
+                if reveal && frame.line > 0 {
+                    let line = frame.line;
+                    self.with_workspace(cx, move |workspace, window, cx| {
+                        workspace.open_file_at(path, line, frame.column.max(1), window, cx)
+                    });
+                }
+            }
+            FrameCode::Served { path, .. } => {
+                self.toolbar_path = Some(path.clone());
+                if reveal && let Some(source) = frame.source.clone() {
+                    self.reveal_served(&session, source, path, frame.line, epoch, cx);
+                }
+            }
+            FrameCode::Missing if reveal => {
+                let missing = frame.source.as_ref().and_then(|source| source.path.as_deref());
+                let message = match missing {
+                    Some(path) => format!("No source to show for {}: {path} is not on this computer", frame.name),
+                    None => format!("No source to show for {}", frame.name),
+                };
+                self.push_console(LineKind::Info, message, cx);
+            }
+            FrameCode::Missing => {}
+        }
+        let task = cx.spawn(async move |this, cx| {
+            let result = session.scopes(frame.id).await;
+            let _ = this.update(cx, |this, cx| {
+                let expanded = this.expanded.clone();
+                let Some(live) = this.live_mut().filter(|live| live.epoch == epoch) else { return };
+                match result {
+                    Ok(scopes) => {
+                        live.scopes = scopes;
+                        let open: Vec<i64> = live
+                            .scopes
+                            .iter()
+                            .filter(|scope| !closed_by_default(scope))
+                            .map(|scope| scope.variables_reference)
+                            .collect();
+                        let reopened: Vec<i64> = live
+                            .scopes
+                            .iter()
+                            .filter(|scope| closed_by_default(scope))
+                            .filter(|scope| expanded.contains(&scope_key(scope)))
+                            .map(|scope| scope.variables_reference)
+                            .collect();
+                        cx.notify();
+                        for reference in open.into_iter().chain(reopened) {
+                            this.load_children(reference, cx);
+                        }
+                    }
+                    Err(err) => this.push_console(LineKind::Error, format!("Reading the scopes: {err}"), cx),
+                }
+            });
+        });
+        self.tasks.push(task);
+        self.evaluate_watches(cx);
+    }
+
+    /// Show a frame's served source (lldb-dap: its function's disassembly)
+    /// at `line`: read it from the adapter into `path`, its scratch file, and
+    /// open that (read again when it was open with older text: the same
+    /// function loads elsewhere in another run).
+    fn reveal_served(&mut self, session: &Arc<Session>, source: Source, path: PathBuf, line: u32, epoch: u64, cx: &mut Context<Self>) {
+        let session = session.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let text = match session.source(&source).await {
+                Ok(text) => text,
+                Err(err) => {
+                    let name = source.name.clone().unwrap_or_default();
+                    let _ = this.update(cx, |this, cx| {
+                        this.push_console(LineKind::Error, format!("Reading the code of {name}: {err}"), cx)
+                    });
+                    return;
+                }
+            };
+            let write_path = path.clone();
+            let written = cx
+                .background_executor()
+                .spawn(async move {
+                    if std::fs::read_to_string(&write_path).is_ok_and(|old| old == text) {
+                        return Ok(false);
+                    }
+                    if let Some(dir) = write_path.parent() {
+                        std::fs::create_dir_all(dir)?;
+                    }
+                    std::fs::write(&write_path, text).map(|()| true)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.live().is_none_or(|live| live.epoch != epoch) {
+                    return;
+                }
+                let changed = match written {
+                    Ok(changed) => changed,
+                    Err(err) => {
+                        this.push_console(LineKind::Error, format!("Writing {}: {err}", path.display()), cx);
+                        return;
+                    }
+                };
+                this.with_workspace(cx, move |workspace, window, cx| {
+                    if changed && let Some(file) = workspace.open_file_panel(&path, cx) {
+                        file.update(cx, |file, cx| file.reload(window, cx));
+                    }
+                    workspace.open_file_at(path, line, 1, window, cx)
+                });
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Read a variables reference's children (once per stop).
+    fn load_children(&mut self, reference: i64, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut() else { return };
+        if reference <= 0 || live.children.contains_key(&reference) {
+            return;
+        }
+        live.children.insert(reference, Children::Loading);
+        let Some(session) = live.session().cloned() else { return };
+        let epoch = live.epoch;
+        let task = cx.spawn(async move |this, cx| {
+            let result = session.variables(reference).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(live) = this.live_mut().filter(|live| live.epoch == epoch) else { return };
+                let loaded = match result {
+                    Ok(variables) => Children::Loaded(variables),
+                    Err(err) => Children::Failed(err.to_string().into()),
+                };
+                live.children.insert(reference, loaded);
+                this.revision += 1;
+                cx.notify();
+                // Children the user had open last time open again.
+                this.reopen_expanded(cx);
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Load the children of every open row whose own children are not read.
+    fn reopen_expanded(&mut self, cx: &mut Context<Self>) {
+        let wanted: Vec<i64> = self
+            .variable_rows()
+            .into_iter()
+            .chain(self.watch_rows())
+            .filter(|row| row.expanded && row.reference > 0)
+            .filter(|row| self.live().is_some_and(|live| !live.children.contains_key(&row.reference)))
+            .map(|row| row.reference)
+            .collect();
+        for reference in wanted {
+            self.load_children(reference, cx);
+        }
+    }
+
+    /// Open or close a variables, watch or scope row.
+    pub fn toggle_row(&mut self, row: &VarRow, cx: &mut Context<Self>) {
+        if row.header {
+            if !self.collapsed_scopes.remove(&row.key) {
+                self.collapsed_scopes.insert(row.key.clone());
+            }
+            // Expensive scopes are closed unless opened: remember those too.
+            if !self.expanded.remove(&row.key) {
+                self.expanded.insert(row.key.clone());
+            }
+        } else if !self.expanded.remove(&row.key) {
+            self.expanded.insert(row.key.clone());
+        }
+        if !row.expanded && row.reference > 0 {
+            self.load_children(row.reference, cx);
+        }
+        cx.notify();
+    }
+
+    fn evaluate_watches(&mut self, cx: &mut Context<Self>) {
+        let watches = self.persisted.watches.clone();
+        let Some(live) = self.live_mut().filter(|live| live.is_paused()) else { return };
+        let Some(session) = live.session().cloned() else { return };
+        live.watches = vec![WatchValue::Pending; watches.len()];
+        // Watches are read in the selected frame, once the stack is read.
+        let Some(frame) = live.selected_frame().map(|frame| frame.id) else { return };
+        // A frame shown as its disassembly (or not at all) has no symbols
+        // to resolve names with.
+        let has_source = !matches!(live.selected_code(), FrameCode::Missing) && !live.selected_code().is_disassembly();
+        let epoch = live.epoch;
+        let task = cx.spawn(async move |this, cx| {
+            for (ix, expression) in watches.into_iter().enumerate() {
+                let result = session.evaluate(&expression, Some(frame), "watch").await;
+                let stale = this
+                    .update(cx, |this, cx| {
+                        let Some(live) = this.live_mut().filter(|live| live.epoch == epoch) else { return true };
+                        if let Some(slot) = live.watches.get_mut(ix) {
+                            *slot = match result {
+                                Ok(value) => WatchValue::Value(value),
+                                Err(err) if has_source => WatchValue::Error(err.to_string().into()),
+                                Err(err) => WatchValue::Unavailable(err.to_string().into()),
+                            };
+                        }
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(true);
+                if stale {
+                    return;
+                }
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    /// The variables tree as rows: the selected frame's scopes (a lone
+    /// scope's variables at the top level), and the open rows' children.
+    pub fn variable_rows(&self) -> Vec<VarRow> {
+        let Some(live) = self.live().filter(|live| live.is_paused()) else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        // The frame's own variables (one scope open by default: Locals) at
+        // the top level, as the design lists them; the other scopes
+        // (Globals, Registers) follow as headers, closed until opened.
+        let open_scopes = live.scopes.iter().filter(|scope| !closed_by_default(scope)).count();
+        let flat = open_scopes == 1;
+        if flat && let Some(scope) = live.scopes.iter().find(|scope| !closed_by_default(scope)) {
+            self.push_children(live, scope.variables_reference, &scope_key(scope), 0, None, &mut rows);
+        }
+        for scope in &live.scopes {
+            let key = scope_key(scope);
+            let default_open = !closed_by_default(scope);
+            if flat && default_open {
+                continue;
+            }
+            let open = if default_open {
+                !self.collapsed_scopes.contains(&key)
+            } else {
+                self.expanded.contains(&key)
+            };
+            rows.push(VarRow {
+                key: key.clone(),
+                depth: 0,
+                name: scope.name.clone().into(),
+                type_: None,
+                value: SharedString::default(),
+                tooltip: None,
+                kind: ValueKind::Other,
+                reference: scope.variables_reference,
+                expanded: open,
+                loading: matches!(live.children.get(&scope.variables_reference), Some(Children::Loading)),
+                header: true,
+                watch: None,
+            });
+            if open {
+                self.push_children(live, scope.variables_reference, &key, 1, None, &mut rows);
+            }
+        }
+        rows
+    }
+
+    /// Whether the selected frame's scopes are read and hold none of its
+    /// own variables (a system library's code has Globals and Registers at
+    /// most), for the pane to say so.
+    pub fn no_locals(&self) -> bool {
+        let Some(live) = self.live().filter(|live| live.is_paused()) else {
+            return false;
+        };
+        !live.scopes.is_empty()
+            && live
+                .scopes
+                .iter()
+                .filter(|scope| !closed_by_default(scope))
+                .all(|scope| match live.children.get(&scope.variables_reference) {
+                    Some(Children::Loaded(variables)) => variables.is_empty(),
+                    Some(Children::Loading | Children::Failed(_)) => false,
+                    None => scope.variables_reference <= 0,
+                })
+    }
+
+    /// The watch expressions as rows, with their values and open children.
+    pub fn watch_rows(&self) -> Vec<VarRow> {
+        let live = self.live().filter(|live| live.is_paused());
+        let mut rows = Vec::new();
+        for (ix, expression) in self.persisted.watches.iter().enumerate() {
+            let key: SharedString = format!("watch:{ix}:{expression}").into();
+            let value = live.and_then(|live| live.watches.get(ix));
+            let (text, tooltip, type_, reference, kind) = match value {
+                Some(WatchValue::Value(value)) => (
+                    SharedString::from(value.result.clone()),
+                    None,
+                    value.type_.clone().map(SharedString::from),
+                    value.variables_reference,
+                    value_kind(&value.result),
+                ),
+                Some(WatchValue::Error(err)) => (err.clone(), None, None, 0, ValueKind::Other),
+                Some(WatchValue::Unavailable(reason)) => (
+                    SharedString::new_static("not available in this frame"),
+                    Some(reason.clone()),
+                    None,
+                    0,
+                    ValueKind::Other,
+                ),
+                Some(WatchValue::Pending) => (SharedString::new_static("…"), None, None, 0, ValueKind::Other),
+                None => (SharedString::new_static("not available"), None, None, 0, ValueKind::Other),
+            };
+            let expanded = reference > 0 && self.expanded.contains(&key);
+            rows.push(VarRow {
+                key: key.clone(),
+                depth: 0,
+                name: expression.clone().into(),
+                type_,
+                value: text,
+                tooltip,
+                kind,
+                reference,
+                expanded,
+                loading: false,
+                header: false,
+                watch: Some(ix),
+            });
+            if expanded && let Some(live) = live {
+                self.push_children(live, reference, &key, 1, Some(ix), &mut rows);
+            }
+        }
+        rows
+    }
+
+    fn push_children(&self, live: &Live, reference: i64, parent: &str, depth: usize, watch: Option<usize>, rows: &mut Vec<VarRow>) {
+        let Some(Children::Loaded(variables)) = live.children.get(&reference) else {
+            if let Some(Children::Failed(err)) = live.children.get(&reference) {
+                rows.push(VarRow {
+                    key: format!("{parent}/!").into(),
+                    depth,
+                    name: SharedString::new_static("error"),
+                    type_: None,
+                    value: err.clone(),
+                    tooltip: None,
+                    kind: ValueKind::Other,
+                    reference: 0,
+                    expanded: false,
+                    loading: false,
+                    header: false,
+                    watch,
+                });
+            }
+            return;
+        };
+        for variable in variables {
+            let key: SharedString = format!("{parent}/{}", variable.name).into();
+            let expanded = variable.variables_reference > 0 && self.expanded.contains(&key);
+            rows.push(VarRow {
+                key: key.clone(),
+                depth,
+                name: variable.name.clone().into(),
+                type_: variable.type_.clone().filter(|type_| !type_.is_empty()).map(Into::into),
+                value: variable.value.clone().into(),
+                tooltip: None,
+                kind: value_kind(&variable.value),
+                reference: variable.variables_reference,
+                expanded,
+                loading: matches!(live.children.get(&variable.variables_reference), Some(Children::Loading)),
+                header: false,
+                watch,
+            });
+            if expanded && depth < 32 {
+                self.push_children(live, variable.variables_reference, &key, depth + 1, watch, rows);
+            }
+        }
+    }
+
+    // Stepping.
+
+    fn with_session(&mut self, cx: &mut Context<Self>, run: impl AsyncFnOnce(Arc<Session>, i64) -> Result<(), dove_dap::client::ClientError> + 'static) {
+        let Some(live) = self.live() else { return };
+        let Some(session) = live.session().cloned() else { return };
+        let thread = live.thread.or_else(|| live.threads.first().map(|row| row.id)).unwrap_or(0);
+        let task = cx.spawn(async move |this, cx| {
+            if let Err(err) = run(session, thread).await {
+                let _ = this.update(cx, |this, cx| this.push_console(LineKind::Error, err.to_string(), cx));
+            }
+        });
+        self.tasks.push(task);
+    }
+
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        if !self.live().is_some_and(Live::is_paused) {
+            return;
+        }
+        self.with_session(cx, async |session, thread| session.resume(thread).await.map(drop));
+        self.on_resumed(cx);
+    }
+
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        if self.live().is_some_and(|live| !live.is_paused()) {
+            self.with_session(cx, async |session, thread| session.pause(thread).await);
+        }
+    }
+
+    /// How far a step goes: an instruction where the thread is in code shown
+    /// as its disassembly (each line an instruction), else a line.
+    fn granularity(&self) -> Granularity {
+        let disassembly = self.live().and_then(|live| live.code.first()).is_some_and(FrameCode::is_disassembly);
+        if disassembly { Granularity::Instruction } else { Granularity::Line }
+    }
+
+    pub fn step_over(&mut self, cx: &mut Context<Self>) {
+        self.step(StepKind::Over, self.granularity(), cx);
+    }
+
+    pub fn step_in(&mut self, cx: &mut Context<Self>) {
+        self.step(StepKind::In, self.granularity(), cx);
+    }
+
+    pub fn step_out(&mut self, cx: &mut Context<Self>) {
+        self.step(StepKind::Out, Granularity::Line, cx);
+    }
+
+    /// Step the selected thread by `granularity` (a step out leaves the
+    /// function whatever it is).
+    pub fn step(&mut self, kind: StepKind, granularity: Granularity, cx: &mut Context<Self>) {
+        if !self.live().is_some_and(Live::is_paused) {
+            return;
+        }
+        match kind {
+            StepKind::Over => self.with_session(cx, async move |session, thread| session.step_over(thread, granularity).await),
+            StepKind::In => self.with_session(cx, async move |session, thread| session.step_in(thread, granularity).await),
+            StepKind::Out => self.with_session(cx, async |session, thread| session.step_out(thread).await),
+        }
+        self.on_resumed(cx);
+    }
+
+    /// Stop the session (or what is on its way: the build, the install).
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        match &self.phase {
+            Phase::Live(_) => self.end("Stopped debugging", cx),
+            Phase::Installing { .. } => self.cancel_install(cx),
+            Phase::Building { .. } | Phase::Starting { .. } | Phase::Preparing => {
+                let configuring = self.configuring.take().is_some_and(|configuring| configuring.run.is_some());
+                if matches!(self.phase, Phase::Building { .. }) || configuring {
+                    build::stop(cx);
+                }
+                self.phase = Phase::Ended {
+                    message: "Stopped before the program started".into(),
+                };
+                self.tasks.clear();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Restart: the adapter's own restart when it has one, else stop and
+    /// start the same configuration again (building first as F5 does).
+    pub fn restart(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live() else { return };
+        let Some(session) = live.sessions.first().map(|(_, session)| session.clone()) else { return };
+        if session.can_restart() && !live.config.build_first {
+            self.push_console(LineKind::Info, "Restarting".to_owned(), cx);
+            self.on_resumed(cx);
+            self.with_session(cx, async move |_, _| session.restart().await);
+            return;
+        }
+        let config = live.config.clone();
+        self.end("Restarting", cx);
+        self.resolve_adapter(config, cx);
+    }
+
+    // The console.
+
+    pub fn push_console(&mut self, kind: LineKind, text: String, cx: &mut Context<Self>) {
+        while self.console.len() >= MAX_CONSOLE {
+            self.console.pop_front();
+        }
+        self.console.push_back(ConsoleLine { kind, text: text.into() });
+        self.console_revision += 1;
+        self.console_pushed += 1;
+        cx.notify();
+    }
+
+    pub fn clear_console(&mut self, cx: &mut Context<Self>) {
+        self.console.clear();
+        self.console_revision += 1;
+        cx.notify();
+    }
+
+    /// Evaluate `expression` in the selected frame, as the console's REPL.
+    pub fn evaluate(&mut self, expression: String, cx: &mut Context<Self>) {
+        let expression = expression.trim().to_owned();
+        if expression.is_empty() {
+            return;
+        }
+        self.push_console(LineKind::Input, expression.clone(), cx);
+        let Some(live) = self.live() else {
+            self.push_console(LineKind::Error, "Start debugging to evaluate expressions".to_owned(), cx);
+            return;
+        };
+        let Some(session) = live.session().cloned() else { return };
+        let frame = live.selected_frame().map(|frame| frame.id);
+        let task = cx.spawn(async move |this, cx| {
+            let result = session.evaluate(&expression, frame, "repl").await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(value) => {
+                    let kind = value_kind(&value.result);
+                    for line in value.result.lines() {
+                        this.push_console(LineKind::Value(kind), line.to_owned(), cx);
+                    }
+                    // The value may have changed state (a call, an assignment).
+                    this.reload_frame(cx);
+                }
+                Err(err) => this.push_console(LineKind::Error, err.to_string(), cx),
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    // Workspace.
+
+    /// Run `f` on the workspace, in the window debugging started from.
+    fn with_workspace(
+        &self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else {
+            return;
+        };
+        let Some(window) = self.window.or_else(|| cx.active_window()).or_else(|| cx.windows().first().copied()) else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| f(workspace, window, cx));
+            });
+        });
+    }
+
+    fn notify_window(&self, level: NoticeLevel, text: String, cx: &mut Context<Self>) {
+        let Some(window) = self.window.or_else(|| cx.active_window()) else { return };
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| notify(window, cx, level, text));
+        });
+    }
+
+    /// The Debug pane and the debug console, docked.
+    fn show_panes(&self, cx: &mut Context<Self>) {
+        self.with_workspace(cx, |workspace, window, cx| super::show_panes(workspace, window, cx));
+    }
+}
+
+/// Whether an adapter's exception filter applies to programs on this
+/// platform: lldb's Objective-C and Swift filters only on Apple systems.
+fn relevant_filter(adapter: AdapterId, filter: &ExceptionBreakpointsFilter) -> bool {
+    if !matches!(adapter, AdapterId::LldbDap | AdapterId::CodeLldb) || cfg!(target_vendor = "apple") {
+        return true;
+    }
+    let id = filter.filter.to_ascii_lowercase();
+    let label = filter.label.to_ascii_lowercase();
+    !(id.starts_with("objc") || id.starts_with("swift") || label.contains("objective-c") || label.contains("swift"))
+}
+
+/// Registers and globals stay closed until opened: they are long (a C++
+/// program's globals are mostly the standard library's), and the frame's
+/// own variables are what one looks for.
+fn closed_by_default(scope: &Scope) -> bool {
+    let hint = scope.presentation_hint.as_deref();
+    let name = scope.name.to_ascii_lowercase();
+    scope.expensive
+        || matches!(hint, Some("registers" | "globals"))
+        || matches!(name.as_str(), "registers" | "globals" | "global" | "statics" | "static")
+}
+
+fn scope_key(scope: &Scope) -> SharedString {
+    format!("scope:{}", scope.name).into()
+}
+
+/// The scratch file a served source is shown from: named as lldb names
+/// code without a source (``ntdll.dll`NtWaitForWorkViaWorkerFactory``, so
+/// its tab says whose code it is), else by the source's name.
+fn served_path(source: &Source) -> PathBuf {
+    let name = match source.module() {
+        Some(_) => source.path.as_deref().and_then(|path| path.rsplit(['/', '\\']).next()),
+        None => source.name.as_deref(),
+    };
+    std::env::temp_dir()
+        .join("dove-debug-sources")
+        .join(sanitize(name.filter(|name| !name.is_empty()).unwrap_or("source")))
+}
+
+/// A file name safe to write.
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '`') { c } else { '_' })
+        .collect()
+}
+
+/// The configuration F5 debugs: the first of `.dove/launch.json` (or
+/// `.vscode/launch.json`), else what Run starts, else the script in front.
+/// `Ok(None)` when there is none yet but the project can be built
+/// (`buildable`), which configures it. Blocking.
+fn pick_config(
+    root: &Path,
+    target: Option<(dove_build::Project, dove_build::RunOptions, dove_build::Selection)>,
+    active_file: Option<&Path>,
+    buildable: bool,
+) -> Result<Option<LaunchConfig>, String> {
+    let file_error = match launch::load_file(root, active_file) {
+        Ok(configs) => match configs.into_iter().next() {
+            Some(config) => return Ok(Some(config)),
+            None => None,
+        },
+        Err(err) => Some(err),
+    };
+    if let Some((project, options, selection)) = &target
+        && !options.targets.is_empty()
+    {
+        return launch::from_target(project, options, selection).map(Some);
+    }
+    if let Some(config) = active_file.and_then(|file| launch::for_file(file, root)) {
+        return Ok(Some(config));
+    }
+    if buildable && file_error.is_none() {
+        return Ok(None);
+    }
+    Err(match file_error {
+        Some(err) => err,
+        None => "Nothing to debug: no .dove/launch.json, no run target, and the file in front is not a script dove can debug"
+            .to_owned(),
+    })
+}
+
+/// Run two futures to completion together.
+async fn futures_join<A, B>(a: impl Future<Output = A>, b: impl Future<Output = B>) -> (A, B) {
+    let a = std::pin::pin!(a);
+    let b = std::pin::pin!(b);
+    smol::future::zip(a, b).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
+    use core::prelude::v1::test;
+
+    fn frame(source: serde_json::Value) -> StackFrame {
+        dove_dap::protocol::parse_body(&serde_json::json!({"id": 1, "name": "f", "line": 6, "source": source}))
+    }
+
+    #[test]
+    fn frames_show_their_file_or_the_code_the_adapter_serves() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let file = frame(serde_json::json!({"name": "Cargo.toml", "path": manifest}));
+        assert_eq!(FrameCode::of(&file), FrameCode::File(manifest.clone()));
+        // lldb-dap's disassembly of a system DLL's function: its scratch
+        // file is named for the module and symbol.
+        let ntdll = frame(serde_json::json!({
+            "name": "NtWaitForWorkViaWorkerFactory",
+            "path": "C:\\Windows\\System32\\ntdll.dll`NtWaitForWorkViaWorkerFactory",
+            "sourceReference": 1
+        }));
+        let code = FrameCode::of(&ntdll);
+        assert!(code.is_disassembly());
+        assert_eq!(
+            code.path().and_then(Path::file_name).and_then(|name| name.to_str()),
+            Some("ntdll.dll`NtWaitForWorkViaWorkerFactory")
+        );
+        // A served source that is not disassembly (js-debug's eval code).
+        let eval = FrameCode::of(&frame(serde_json::json!({"name": "<eval>/VM12", "sourceReference": 12})));
+        assert!(!eval.is_disassembly() && !eval.is_file());
+        assert_eq!(eval.path().and_then(Path::file_name).and_then(|name| name.to_str()), Some("_eval__VM12"));
+        // A runtime built elsewhere, without a served copy.
+        let crt = frame(serde_json::json!({"name": "crtexe.c", "path": "/home/runner/work/crt/crtexe.c"}));
+        assert_eq!(FrameCode::of(&crt), FrameCode::Missing);
+        assert_eq!(FrameCode::of(&StackFrame::default()), FrameCode::Missing);
+    }
+}

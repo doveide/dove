@@ -1,0 +1,11 @@
+tests/test_cart.py::test_adds
+tests/test_cart.py::test_total
+tests/test_cart.py::TestDiscounts::test_percent[10-90]
+tests/test_cart.py::TestDiscounts::test_percent[50-50]
+tests/test_cart.py::TestDiscounts::test_async
+tests/test_cart.py::test_later
+tests/test_cart.py::TestRefunds::test_percent
+tests/unit/test_api.py::test_get
+test_root.py::test_smoke
+
+9 tests collected in 0.02s

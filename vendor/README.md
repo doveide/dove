@@ -1,0 +1,497 @@
+# Vendored crates
+
+## gpui-pre, gpui-pre-windows: backdrop blur
+
+`gpui-pre/` and `gpui-pre-windows/` are `gpui-pre` and `gpui-pre-windows`
+0.3.12 from crates.io (snapshots of zed@d2a4fb6; Apache-2.0, see each crate's
+`LICENSE-APACHE`), patched with **backdrop blur** and **drop shadows clipped to
+outside their element**. The workspace `Cargo.toml` points `[patch.crates-io]`
+at these copies, so everything that depends on `gpui-pre` (dove, gpui-kit,
+gpui-component) builds against them. `vendor/` is excluded from the
+workspace, so they are not members.
+
+Every change is marked with a `dove patch` comment (`grep -rn "dove patch"`).
+`backdrop-blur.patch` is the whole diff against the crates.io sources.
+
+### Attribution
+
+The blur is ported from **sonorahq/gpui** (https://github.com/sonorahq/gpui,
+commit 6f271bf), Sonora's fork of GPUI, licensed Apache-2.0. Its NOTICE:
+
+> Copyright 2022 - 2025 Zed Industries, Inc.
+>
+> Licensed under the Apache License, Version 2.0 (the "License"); you may not
+> use this file except in compliance with the License. You may obtain a copy
+> of the License at http://www.apache.org/licenses/LICENSE-2.0
+>
+> Unless required by applicable law or agreed to in writing, software
+> distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+> WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+> License for the specific language governing permissions and limitations
+> under the License.
+>
+> This repository is a fork of GPUI from the Zed repository
+> (https://github.com/zed-industries/zed). Sonora contributors have modified
+> the files since the fork.
+
+Taken from it, with header comments in each file:
+
+- `gpui-pre/src/scene.rs`: `GAUSSIAN_SIGMA`, `GAUSSIAN_REACH`,
+  `KAWASE_LEVELS`, `KAWASE_SPREAD`, `BlurPasses`, `Kawase` (how a radius
+  becomes passes: a full-resolution separable gaussian up to 4 device px,
+  else a dual Kawase blur of 2 to 6 down passes, one up pass and a bilinear
+  stretch, calibrated by measurement to spread like the gaussian), unchanged.
+- `gpui-pre-windows/src/shaders.hlsl`: the `kawase_down`, `kawase_up` and
+  `gaussian` kernels (same taps and weights), and the drop-shadow clip in
+  `shadow_fragment`.
+- `gpui-pre-windows/src/directx_renderer/backdrop_blur.rs`: targets created
+  on first use and released after 2 s unused; `GPUI_FILTERS=0` turns blurs
+  off (sonorahq/gpui has that switch in its Metal renderer).
+
+Not taken: their `Styled::blur` / `layer_scale` / `layer_translate` layers,
+squircle corners (`corner_smoothing`), and how their DirectX renderer reaches
+the frame. Theirs draws every frame that has a backdrop offscreen and blits it
+to the swap chain at the end (an extra full-size target, plus a full-frame
+copy per frame), and blurs each batch of backdrops once with the widest
+radius over the union of their bounds. Here the swap chain buffers are
+created shader-readable, so a frame without blurs is drawn exactly as before,
+and each blur run reads only the regions it needs, per radius.
+
+### API
+
+```rust
+div()
+    .rounded(px(16.))
+    .bg(hsla(0., 0., 1., 0.12)) // translucent, drawn over the blur
+    .backdrop_blur(px(30.))     // like CSS `backdrop-filter: blur(30px)`
+```
+
+`Styled::backdrop_blur(radius)` (any `AbsoluteLength`) sets
+`Style::backdrop_blur`. When the element paints, its rounded rect (corner
+radii included, clipped by the content mask) takes what was painted before
+it in the frame, blurs it with standard deviation `radius` (as CSS does), and
+puts the result under the element's shadows, background, children and
+border. The element's opacity fades the blur too. Lower level,
+`Window::paint_backdrop_blur(bounds, corner_radii, radius)` inserts the scene
+primitive `BackdropBlur { order, radius, bounds, content_mask, corner_radii,
+opacity }` (sonorahq/gpui calls it `Backdrop` with `blur` for `radius`).
+
+Only the DirectX renderer (Windows) draws it. Renderers that call
+`Scene::batches()` (Metal, wgpu) never receive the primitive and draw the
+element unblurred; their code is unchanged and still compiles, because
+`PrimitiveBatch` keeps its variants. A renderer opts in by iterating
+`Scene::batches_with_backdrop_blurs()`, which yields
+`RenderStep::Batch(PrimitiveBatch)` and `RenderStep::BackdropBlurs(range)` in
+paint order.
+
+Drop shadows (`box_shadow` without `inset`) are now clipped to outside their
+element, as in CSS, so a glow or focus ring around a translucent element
+does not show through its fill. DirectX only; Metal and wgpu still draw the
+shadow under the element.
+
+### What changed
+
+`gpui-pre`:
+
+- `src/scene.rs`: `BackdropBlur`, `Scene::backdrop_blurs`, `RenderStep`,
+  `Scene::batches_with_backdrop_blurs`, and the ported `BlurPasses`/`Kawase`.
+  A blur is ordered against everything within three radii of it (what it
+  samples), and a run of blurs with nothing between them comes out as one
+  step. `batches()` is built with no blurs, so its output is as before.
+- `src/style.rs`: `Style::backdrop_blur`; `Style::paint` paints the blur
+  first, before the drop shadows.
+- `src/styled.rs`: `Styled::backdrop_blur`.
+- `src/window.rs`: `Window::paint_backdrop_blur`.
+
+`gpui-pre-windows`:
+
+- `src/directx_renderer/backdrop_blur.rs` (new): the blur renderer.
+- `src/directx_renderer.rs`: swap chain buffers get
+  `DXGI_USAGE_SHADER_INPUT`; the render loop uses
+  `batches_with_backdrop_blurs`; the blur renderer is created by the first
+  blur, releases idle targets every frame, drops its targets on resize and
+  is dropped on device loss; four shader modules.
+- `src/shaders.hlsl`: the blur shaders (appended at the end) and the
+  drop-shadow clip.
+- `build.rs`: compiles the four modules in release builds.
+
+### How the DirectX renderer draws it
+
+A run of blurs (blurs painted with nothing between them) interrupts the
+frame between two primitive batches:
+
+1. Each blur's region (bounds clipped to the content mask, plus the kernel's
+   reach, at most three radii, aligned to the deepest Kawase level) is read
+   straight from the back buffer by the first pass. Only when the regions of
+   two blurs of one run overlap are they first copied to the path
+   intermediate texture (unused between path batches) and read from there,
+   so both see the backdrop as it was.
+2. The passes of `BlurPasses::for_sigma(radius)` run over that region only:
+   two full-size gaussian passes, or Kawase down passes into 1/2 ... 1/64
+   size targets and one up pass. Taps are clamped to the texels the level
+   before holds.
+3. The result is drawn straight into the render target with one bilinear
+   sample per pixel, instanced per blur, clipped to the rounded rect with the
+   quad shader's SDF and antialiasing and to the content mask.
+   Dual-source blending lerps the target toward the blur by the coverage, so
+   transparent windows keep their alpha (sonorahq/gpui does the same mix as
+   two draws).
+
+Blurs with the same passes whose regions overlap enough are blurred once over
+their union.
+
+`GPUI_BACKDROP_BLUR_TIMING=1` times each run with D3D11 timestamp queries
+and prints median, p90, max and mean to stderr every 120 runs.
+
+### Cost
+
+GPU time of one blur run, D3D11 timestamp queries, NVIDIA RTX A3000 Laptop,
+blur demo at 3200x2000 device px (250 % scale), median of 120 frames:
+
+| What is blurred                                    | GPU time |
+| -------------------------------------------------- | -------: |
+| 900x56 px bar, radius 30 px (75 device px)         | 0.05 ms  |
+| 520x340 px panel, radius 30 px                     | 0.07 ms  |
+| that panel plus a 360x72 px pill at 12 px          | 0.09 ms  |
+| 1100x520 px panel (3.6 Mpx), radius 30 px          | 0.16 ms  |
+| 1100x520 px panel, radius 1.5 px (gaussian path)   | 0.50 ms  |
+
+The gaussian path (radii up to 4 device px) works at full resolution, so it
+costs more than a wide blur on large areas.
+
+### Demo
+
+```
+cargo run --release --example blur_demo
+GPUI_BACKDROP_BLUR_TIMING=1 cargo run --release --example blur_demo -- --no-pill
+```
+
+`crates/dove/examples/blur_demo.rs`: moving coloured stripes and text under
+a draggable glass panel and a pill. Keys: `b` toggles the blur, up/down
+change the radius, `[`/`]` resize the panel, `a` pauses the animation.
+Options: `--radius <px>`, `--panel <w>x<h>`, `--no-pill`, `--still`,
+`--maximized`.
+
+### Updating GPUI
+
+1. Copy the new `gpui-pre-X` and `gpui-pre-windows-X` from
+   `~/.cargo/registry/src/index.crates.io-*/` over `gpui-pre/` and
+   `gpui-pre-windows/` (delete `.cargo-ok`), and bump the versions in the
+   workspace `Cargo.toml` together with gpui-kit.
+2. From the repository root: `git apply --directory=vendor
+   vendor/backdrop-blur.patch`, or by hand where it no longer applies (the
+   hunks are small and commented).
+3. Regenerate `backdrop-blur.patch` (instructions at its top) and build the
+   demo.
+
+## gpui-pre: eased mouse-wheel scrolling
+
+- `gpui-pre/src/scroll_motion.rs` (new): `ScrollMotion { smooth }` global (re-exported as `gpui::ScrollMotion`, smooth when unset) and the `WheelScroll` 120ms cubic ease-out toward an accumulating wheel target, timed by the executor clock; `elements/div.rs` (`paint_scroll_listener`, `clamp_scroll_position`, `Interactivity::last_scroll_max`, new `ScrollHandle::scroll_by_wheel`), `gestures.rs` (`OngoingScroll::wheel`/`wheel_from`/`wheel_at`) and `elements/list.rs` (new `ListState::scroll_by_wheel`, `push_wheel`, `run_wheel_frame`, `StateInner::push_wheel`/`step_wheel`) ease `ScrollDelta::Lines` on overflow-scroll divs, `uniform_list` and `list`; pixel deltas stay direct. Marked `// dove patch`.
+- `gpui-component/gpui-base/src/scrollbar.rs`: `ScrollbarHandle::scroll_by_wheel` (default jumps; `ScrollHandle`, `UniformListScrollHandle` and `ListState` ease). `scrollable_mask.rs` and `scroll_bounce.rs` route wheel lines through it instead of `set_offset`; two `scroll_bounce` tests advance the clock past the ease. Marked `// dove patch`.
+
+## gpui-base: input motion
+
+- `gpui-component/gpui-base/src/input/base/motion.rs` (new, module `input::input_motion`): `InputMotion { smooth_caret, smooth_scroll, typing_animation }` global (re-exported as `gpui_base::input::InputMotion` and `gpui_component::input::InputMotion`; all on when unset, all off when unset under GPUI's test scheduler), `CaretMotion` (critically damped caret spring; keys, typing and clicks glide over 70 ms + 12 ms per row, capped at 160 ms, stiffened to land within 0.25 px; jumps past 40 rows, when its old place is outside the view the scroll lands on, while a drag selection follows the pointer, and on focus), `ScrollTween` (120 ms cubic ease-out, retargetable, ends when something else moves the scroll), `TypedGlyphs` (90 ms fade and 2 px rise of keystroke text). Wired through `base/state.rs` (`on_scroll_wheel`, `clamp_scroll_offset`, `scroll_to_with_padding`, `caret_opacity` replacing `show_cursor`, `note_typed`, drag hints in `on_drag_move` and its auto-scroll), `base/touch.rs` (drag hint in `extend_edge_drag_to`), `base/element.rs` (`layout_cursors` returns a `ScrollFollow`, `prepaint` steps the scroll and caret, `fade_typed_runs`, `paint`), `base/blink_cursor.rs` (`BlinkCursor::opacity`, blink and focus fades), `editor/display_map/text_wrapper.rs` (`LineLayout::paint_glyphs`) and `inline_line.rs` (`InputLine::shaped`). Marked `// dove patch`.
+
+## gpui-base: a caret blinks only where it is seen
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: the blink cursor's observer stops the blink instead of redrawing when the caret isn't shown (`InputBaseState::caret_shown`: focused or its context menu open, enabled, in the active window); the window going inactive stops it; `InputBaseState::focus` starts it only in the active window. GPUI sends no focus or blur events in an inactive window, so a caret started there (a click, a programmatic `focus`) never got its blur and blinked, redrawing the window twice a second, for good, also after focus moved on.
+- `gpui-component/gpui-base/src/input/base/blink_cursor.rs`: with `App::reduce_motion` the caret stays on and no timer runs.
+
+Marked `// dove patch (idle frames)`.
+
+## gpui-component: a spinner turns in steps
+
+- `gpui-component/src/spinner.rs`: a spinning `Spinner` turns in steps 100 ms apart (`TICK`), 24 to a turn (15°, a third of the 8-spoke loader's symmetry) at the default speed, linear. It no longer animates with `with_animation`, which asked for every frame. The angle comes from one clock shared by every spinner (`epoch`), rounded down to the step. New `spinner::step_time(window, cx)` returns that step's time and schedules one timer for the view being drawn (`Window::current_view`), at most one per view (`PENDING`); the timer notifies the view at the next step. The spinner calls it, and so do dove's progress rings, so their redraws land in the same frames. With `App::reduce_motion` the spinner is still and runs no timer.
+- Test: `spinning_redraws_its_view_once_a_step` (three draws in one step give one redraw, then one redraw per step). The crate's tests don't build from the root (see the debug gutter's note for gpui-base); the same test ran from dove's tests against the vendored crate.
+
+A redraw marks every view up to the window's root dirty. A tool card's 12px spinner therefore redrew the whole window about 30 times a second for as long as an agent ran a tool: 327 of 372 frames in 15 s of a running `bash` came from the spinner's animation frame, at 4–6 ms each. Marked `// dove patch (spinner frames)`.
+
+## gpui-component: popup style (menus and tooltips)
+
+- `gpui-component/src/popup_style.rs` (new, `gpui_component::popup_style::PopupStyle`): a global the host installs (`PopupStyle::install`, dove does it in `theme::apply`) with the look of drawn popup menus and tooltips: glass fill, hairline, backdrop blur, shadows, row and keycap geometry, colours, the entrance and highlight springs, and `draw_native_menus`. Unset, everything below keeps the stock look.
+- `menu/popup_menu.rs`: with a style, `PopupMenu` renders through `render_styled`/`render_styled_item` (so dropdown, tab and context menus all do): a blurred card (radius, padding), 30px rows at radius 8 with a 15px icon slot, nowrap labels (ending in "…" when wider than the menu's widest), one keycap per shortcut part (resolved once per item into `key_chips`), section labels, inset hairline separators, a spring-eased highlight for the hovered or selected row, disabled rows at reduced opacity, and a spring entrance (fade, 6px drop, widening from 94% of the width it measured on its first frame, `natural_width`). `rebuild` resets that state. The hover handler and the submenu layer are factored out (`hover_listener`, `render_submenu_layer`) and shared with the stock path; `render_key_binding` looks bindings up through `find_key_binding`.
+- `menu/menu_item.rs`: `MenuItemElement::bare()` skips its own hover, selected and disabled colours.
+- `kbd.rs`: `Kbd::parts` returns a keystroke's modifiers and key one per entry; `Kbd::format` joins them (same output as before).
+- `native_menu/mod.rs`, `native_menu/fallback.rs`: with `draw_native_menus`, `NativeMenu::show` draws the menu with the fallback `PopupMenu` overlay on every platform instead of the OS menu, and the focused input keeps its selection drawn while the menu has focus (`set_selection_focus`). The fallback's `dead_code` allowances are gone (it is reachable everywhere now).
+- `input/input.rs`: the default input context menu lists Go to Definition and Show Code Actions only when a language server provides them, and gives every item a Lucide icon (`gpui_kit_assets::IconName`).
+- `tooltip.rs`: with a style, `Tooltip` is a small glass card (radius, 5×9 padding, 12px text, hairline, shadow, keycaps, a margin that is the gap to its anchor) and `render_tooltip` uses its fade-and-rise duration and distance. `ManagedTooltipExt` is public, so the host can give any stateful element the trigger-anchored tooltip with `TooltipDefaults`' delay and grace-period switching (`.managed_tooltip(...)`).
+- `gpui-base/src/tooltip.rs`: `TooltipOverlay` keeps the view it built for the shown request (`view`) instead of building a new one on every frame of the enter animation.
+
+All marked `// dove patch (popup style)` (or `// dove patch` in `gpui-base/src/tooltip.rs`).
+
+## gpui-component: toast alignment
+
+- `gpui-component/src/notification.rs`, `Notification::render`: the icon and the close button sit in the toast's row, each in a box one text line (20px) tall, and the title and message use a 20px line, so both centre on the first line of the message. They were absolutely placed: the icon 2px below the text's centre and the close button in the top-right corner. The close button keeps its space while hidden, so a long message never runs under it. The right padding (`pr_2p5`, against `pl_4` on the left) puts the ✕'s ink as far from the right edge as the icon's is from the left (14px at dove's 13px rem).
+- The side controls align to the first line's visible capital-height centre using the theme font's ascent, descent magnitude and cap height, rather than the geometric line-box centre. This keeps the success check and hover close icon level with both single-line and wrapped messages; Windows font metrics expose descent as a negative value.
+
+Marked `// dove patch (toast-alignment)`.
+
+## gpui-base: a textarea that submits on Enter takes the key
+
+- `gpui-component/gpui-base/src/input/base/state.rs`, `InputBaseState::enter`: in a multi-line input with `submit_on_enter`, a plain Enter (or Ctrl+Enter) emits `PressEnter` and no longer calls `cx.propagate()`; a single-line input still propagates it (a dialog confirms on it). Propagating left the keystroke unhandled, so `Window::dispatch_keystroke` (the automation's and the tests' path) then typed Enter's `"\n"` at the caret before the subscriber read the value: with the caret in "line fo|ur", Enter sent "line fou" and "r" on two lines. While an IME composes (a marked range), a submitting Enter does nothing, so it never sends a half-composed word. Shift+Enter still breaks the line at the caret.
+- Tests: `test_submit_on_enter_*` (mid-text Enter submits the text unchanged, Shift+Enter breaks the line at the caret, Ctrl+Enter, an empty field, composing).
+
+dove's composer (the chat, the watch view, the desktop dock, the orchestration view, review replies) and the review comment field use it. Marked `// dove patch (submit on enter)`.
+
+## gpui-base: diff line numbers
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: `InputBaseState::line_number_labels` and `EditorState::set_line_number_labels(Option<Rc<[u32]>>)`, the number drawn for each buffer line (0 draws none). The agent watch view shows a diff as editor text and numbers each line with its old or new file line.
+- `input/base/element.rs`: `layout_line_numbers` sizes the column for the largest label, and the line-number shaping draws the label (blank for 0) instead of `line + 1`.
+
+Marked `// dove patch (diff line numbers)`.
+
+## gpui-base: line annotations
+
+- `gpui-component/gpui-base/src/input/editor/decorations.rs`: `LineAnnotation { range, severity, message }` (first line of the message only) and `LineAnnotationCollection` (`set`, `clear`, `dispose`, `get_ranges`), made with `EditorState::create_line_annotations_collection`. Ranges track edits as gutter decorations do (empty ranges kept).
+- `input/base/kind.rs`, `input/editor/mod.rs`: `EditorExtras::line_annotations` and `line_annotation_click`, `InputExtras::line_annotations` (visible spans) and `line_annotation_click`, cleared and edit-adjusted with the other decorations; `input/mod.rs` exports the types.
+- `EditorState::set_line_annotation_click(Option<LineAnnotationClickHandler>)` (`Rc<dyn Fn(usize, &mut Window, &mut App)>`): with a handler, each pill gets a `BlockMouseExceptScroll` hitbox (its part right of the gutter), a pointing hand, and a capture-phase left press that focuses the editor, moves the cursor to the annotation's start and calls the handler with that offset.
+- `input/base/element.rs`: `layout_line_annotations` lays out, for each visible line, its most severe annotation as a pill 18px after the line's last glyph (on its last wrapped row): an 11% tint of the severity's `DiagnosticColors` colour, radius 6, padding 1×8, a 12px Lucide icon (circle-x, triangle-alert, info, lightbulb), a 6px gap and the message in the theme's sans font at 12px. Painted after the text and before the gutter, clipped to the input's bounds. `visible_buffer_spans` is factored out of `layout_range_decorations` and shared.
+
+dove's file panes feed it the build's problems (`panes/problems.rs`, `EditorProblems`). Marked `// dove patch (line annotations)`.
+
+## gpui-base, gpui-component: breadcrumb symbols
+
+- `gpui-component/gpui-base/src/input/editor/highlighting.rs`: `InputHighlighter::symbol_at(text, offset)` (default `None`); `input/editor/mod.rs`: `EditorState::symbol_at(offset)`.
+- `gpui-component/src/highlighter/input_adapter.rs`: the tree-sitter highlighter answers it from its tree: the innermost function, method or type definition around the offset (C, C++, Rust, Go, TypeScript/JavaScript, Python node kinds), qualified by the enclosing types (`Queue::submit`; `.` outside C, C++ and Rust), or the enclosing namespaces/modules when there is neither. The last answer is cached by offset, tree root and text length.
+
+dove's file pane breadcrumb shows it as `{} Name`. Marked `// dove patch (breadcrumb symbols)`.
+
+## gpui-base, gpui-component: debug gutter
+
+- `gpui-component/gpui-base/src/input/editor/decorations.rs`: `DebugMarkKind` (`Breakpoint`, `ConditionalBreakpoint`, `Logpoint`, `DisabledBreakpoint`, `UnverifiedBreakpoint`, `ExecutionPointer`, `FramePointer`), `DebugMark { range, kind, color }` and `DebugMarkCollection` (`set`, `clear`, `dispose`, `get`, the marks with their tracked ranges), `InlineValue { range, text, color }` (line breaks become spaces; `with_color`) and `InlineValueCollection` (`set`, `clear`, `dispose`), `DebugLaneClick { line, button, position, modifiers }` and `DebugLaneClickHandler` (`Rc<dyn Fn(&DebugLaneClick, &mut Window, &mut App)>`). `EditorState::create_debug_marks_collection`, `create_inline_values_collection`, `set_debug_lane_click(Option<DebugLaneClickHandler>)` and `set_debug_lane_hover_color(Option<Hsla>)`. Both kinds implement `TrackedDecoration` (empty ranges kept) and are normalized like the other decorations.
+- `input/base/kind.rs`, `input/editor/mod.rs`: `EditorExtras::debug_marks`, `inline_values`, `debug_lane_click`, `debug_lane_hover`; `InputExtras::has_debug_lane` (any debug mark collection, even empty), `debug_marks` and `inline_values` (visible spans), `debug_lane_click`, `debug_lane_hover_color`; cleared and edit-adjusted with the other decorations. `input/mod.rs` exports the types, and `gpui-component/src/input/mod.rs` re-exports them (`gpui_component::input`, `gpui_kit::component::input`).
+- `input/base/element.rs`:
+  - `layout_line_numbers` reserves a 14px debug lane right of the numbers and fold icons, left of the decoration strip (or the line number margin), while a debug mark collection exists, and keeps it off the numbers with the line number margin when there are no fold icons; `layout_fold_icons` moves the icons left of it; `debug_lane_offset` places it.
+  - `layout_debug_lane` (prepaint, after the input's hitbox): each visible line's rows (folded and wrapped rows map to their buffer line) and an 11px box per mark on its line's first row, vertically centred (x+3; pointers 7×11 at x+5), breakpoints before pointers, culled to the viewport; with a click handler or hover colour, a `Normal` hitbox over the lane.
+  - `paint_debug_lane` (after the fold icons): the hover circle (on a line without a breakpoint), then each mark (`paint_debug_mark`: circle; circle with a 5×1.5 `=` pair cut in the gutter background; diamond; 1.5px ring; the ring at 55% opacity; filled triangle; 1.5px triangle outline), a pointing hand, a capture-phase left/right press that stops propagation (no caret move, selection or fold toggle) and calls the handler, and a mouse-move repaint when the hovered line changes.
+  - `layout_inline_values`: each visible line's values joined by three spaces in insertion order, shaped in the editor's font, italic, at 12px (each in its colour, else `muted_foreground`), 18px after the line's last glyph on its last wrapped row; painted after the text, clipped to the text area. `layout_line_annotations` takes them and puts a line's pill 18px after its values.
+  - Tests: the lane is reserved only while a collection exists; marks track an inserted line and pointers draw last; a press on the lane reports its buffer line (with a fold above) and keeps the cursor and the fold; inline values follow the line end and push the annotation pill after them. gpui-base's manifest has no dev-dependencies and the workspace enables no `test-support`, so `cargo test -p gpui-base` from the root does not build its tests; they run from a scratch package outside the workspace whose `[lib] path` is `vendor/gpui-component/gpui-base/src/lib.rs`, with gpui-base's dependencies, the dev-dependencies `indoc = "2"` and `gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }`, the `[patch.crates-io]` of `gpui-pre`/`gpui-pre-windows` and an empty `[workspace]`: `cargo test --features test-support --lib`.
+
+Marked `// dove patch (debug gutter)`.
+
+## gpui-base: line backgrounds
+
+- `gpui-component/gpui-base/src/input/editor/decorations.rs`: `LineBackground { range, color }` (every line the range touches is filled; an empty range fills its line) and `LineBackgroundCollection` (`set`, `clear`, `dispose`, `get_ranges`), made with `EditorState::create_line_backgrounds_collection`. Ranges track edits as gutter decorations do (empty ranges kept).
+- `input/base/kind.rs`, `input/editor/mod.rs`: `EditorExtras::line_backgrounds`, `InputExtras::line_backgrounds` (visible spans), cleared and edit-adjusted with the other decorations; `input/mod.rs` exports the types, and `gpui-component/src/input/mod.rs` re-exports them (`gpui_kit::component::input`).
+- `input/base/element.rs`: `line_background_fills` picks each visible buffer line's fill (the last background covering it); `paint` fills the line's full row, text area and gutter, right after the folded-line backgrounds and before the active line's highlight, the selections and the text.
+
+dove's disassembly view draws its source ↔ assembly colour bands with it, and the debugger its execution line. Marked `// dove patch (line backgrounds)`.
+
+## gpui-base: remove a panel by id
+
+- `gpui-component/gpui-base/src/dock/dock_area.rs`: `DockArea::remove_panel_id` is public (it was the private body of `remove_panel`). dove closes every pane by its `PanelId` (the tab's ✕, the menus, the bottom bar's block menu), so all of them go through the same removal and `on_removed` as a typed `remove_panel`. Marked `// dove patch (remove by id)`.
+
+## gpui-component: close guard
+
+- `gpui-component/src/dock/panel.rs`: `Panel::confirm_close(&mut self, window, cx) -> bool` (default `true`), mirrored on `PanelView` and its `Entity<T>` implementation, so a host holding any panel's handle can ask it before closing it. `false` means the panel asks first and removes itself once answered.
+
+dove closes every pane through one path (`Workspace::close_panel`): the pane's `confirm_close` (a file with unsaved changes asks to save, a Flock block confirms stopping a running turn), then removal from the dock by id. Marked `// dove patch (close guard)`.
+
+## gpui-base: empty centre
+
+- `gpui-component/gpui-base/src/dock/dock_area.rs`: `DockAreaRenderer::render_empty_center(root, window, cx) -> Option<AnyElement>` (default `None`), which `DockArea::render` draws in place of the centre's root split while the centre holds no visible panel. `root` is the centre's root split, the node a panel dropped there is inserted beside.
+
+dove's skin draws its empty canvas line there and takes a dragged tab dropped on it into the centre. Marked `// dove patch (empty centre)`.
+
+## gpui-base, gpui-component: hover cards
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: `InputBaseState::host_hover_cards` and `EditorState::set_host_hover_cards(bool)` / `host_hover_cards()`: the application draws the LSP hover and the diagnostic under the pointer itself, from `hover_popover()` and `diagnostic_popover()`.
+- `gpui-component/src/input/overlay.rs`: with it set, `lsp_snapshot` reports neither, so the stock `HoverPopover` and `DiagnosticPopover` are never built for that editor. The hover delay, the hover request and the diagnostic lookup under the pointer are unchanged.
+
+dove's file panes set it and draw one hover card for both (`crates/dove/src/chrome/hover_card`). Marked `// dove patch (hover cards)`.
+
+## gpui-base, gpui-component: completion
+
+The editor's completion works like VS Code's suggest widget: the provider is asked once per word, the editor filters and ranks the list itself, and accepting applies snippets, auto-imports and commands.
+
+- `gpui-component/gpui-base/src/input/editor/lsp/completions.rs`:
+  - A session per word (`CompletionSession` in `CompletionMenuState`): a request when a word starts, after a trigger character or on `ShowCompletions`; later keystrokes in the same word (at the caret the session left, one edit since, a single caret, no IME) refilter the stored items (`refilter_completions`) instead of asking again. It asks again (`TriggerForIncompleteCompletions`) only when the list was `isIncomplete` or the answer is still pending; deleting back past a typed word's start, moving the caret, an edit that isn't typing, or a list that no longer matches ends it. Late answers and resolves for an older list are dropped by a generation counter; the old guards (focus, revision, caret, IME, disabled, readonly) stay.
+  - The provider is asked on the next turn, not inside the keystroke: an `InputEditsEvent` reaches its listeners only once the keystroke's update ends, so a request sent inside it went out before the language client's `didChange` for that keystroke, and the server answered for the text before it.
+  - Item ranges stay in the coordinates of the request; `map_position`/`map_item` move every `textEdit` and `additionalTextEdits` range to the current text on each refilter (text typed or deleted at the caret since), a range starting at the request caret keeps its start there (`map_start`: asked right after `corner.`, clangd's edit takes in the `tp` typed since), `unmap_position` takes a resolved item back, so each range is shifted once. An item whose edit starts before the word (at a `.`, `$`, `#`) is filtered with the text from its edit's start.
+  - `CompletionProvider`: `resolve_completions` (never called) is replaced by `resolve_completion(item, cx) -> Task<Result<CompletionItem>>` (default: the item; the item and the answer are in the current text) and `completion_accepted(item, window, cx)` (default nothing). The `CompletionHighlighter` / `highlight_prefix` / `highlight_contains` / `highlight_characters` API is removed: the editor sends the matched ranges.
+  - `InputBaseState::set_completion_selection(ix)` (the menu's highlighted row, for commit characters), `resolve_completion_at(ix)` (once per item; the answer replaces the row's item and bumps the revision so the docs panel repaints), `completion_accepting` (records the pick for its prefix, ends the session; called first by `insert_completion`), `resolve_accepted_completion` (an item accepted before its resolve answered is resolved then, and the additional edits before the insertion, an auto-import, are applied as their own undo step when the text up to the insertion is unchanged, as VS Code does) and `completion_accepted_hook` (calls `completion_accepted`; called last).
+  - Commit characters: `accept_completion_on_commit_character` accepts the highlighted item when the typed character is one of its `commitCharacters`, then the character is typed after it. `base/kind.rs` `InputModeKind::before_text_typed`, called from `replace_text_in_range` for typed text (not IME, silent or history replays); `editor/mod.rs` implements it.
+  - `hide_context_menu` also cancels the pending request; the session survives it, so the next keystroke in the word refilters.
+- `gpui-component/gpui-base/src/input/editor/lsp/completion_filter.rs` (new): `fuzzy_match(query, target) -> Option<FuzzyMatch { score, ranges }>`, VS Code's fuzzy score: the query's characters in order, case-insensitive, the first on a word start (`matchOnWordStartOnly`), bonuses for the target's start, word starts and camelCase humps, consecutive runs and exact case; `score_completion` matches the `filterText` (else the label) and maps the ranges to the label when one contains the other ignoring case (else no highlights rather than wrong ones). `rank_completions`: score, then `sortText` (else label), stable in the server's order. `initial_selection`: the matching `preselect` item, else the most recent pick for the longest remembered prefix (`RecentCompletions`, a global map prefix → label capped at 500, like `recentlyUsedByPrefix`), else 0. `input/mod.rs` exports `CompletionMatch`, `FuzzyMatch`, `fuzzy_match`, `score_completion`.
+- `gpui-component/gpui-base/src/input/editor/lsp/overlay.rs`: `CompletionMatch { item: Rc<CompletionItem>, highlights }`; `CompletionMenuState::items: Vec<CompletionMatch>` (filtered, ranked) and `selected`; `present_completion_items` starts a session with the given items. `insert_completion` inserts like VS Code: the `textEdit` (the `insert` range of an `InsertReplaceEdit`, VS Code's default), else `insertText`/label over the typed word (before, it inserted at the range end and doubled the prefix); snippets when `insertTextFormat` is 2; continuation lines indented like the line unless `insertTextMode` is `asIs`; the `additionalTextEdits` in the same undo step; at every caret.
+- `gpui-component/gpui-base/src/input/editor/snippet.rs` (new, text only): the LSP snippet grammar (tabstops, nested placeholders, choices, variables with defaults, regex transforms of variables and mirrors with `/upcase`, `/downcase`, `/capitalize`, `/camelcase`, `/pascalcase` and `+if`/`?if:else`/`-else`, escapes); mirrors take their tabstop's text, unknown variables become placeholders holding their name, a final tabstop at the end when there is no `$0`, anything that doesn't parse is text. `SnippetSession` keeps every tabstop's occurrences per inserted copy, steps through them, rewrites transform mirrors when their tabstop is left, follows edits (`adjust_for_edit`) and splices a snippet inserted inside the active tabstop into the running session.
+- `gpui-component/gpui-base/src/input/editor/snippet_session.rs` (new): `insert_snippet(SnippetInsertion)` (per caret, one undo step, selections recorded), `move_snippet_tabstop` (the active tabstop's occurrences become the selections, placeholders selected, mirrors as extra carets; the final tabstop ends the session; a caret outside the snippet ends it and the key keeps its meaning), `leave_snippet`, choices offered in the completion menu, and the variables an editor knows (`TM_SELECTED_TEXT`, `TM_CURRENT_LINE`, `TM_CURRENT_WORD`, `TM_LINE_INDEX`, `TM_LINE_NUMBER`, `CLIPBOARD`). `base/kind.rs`: `EditorExtras::snippet_session`, `InputModeKind::move_snippet_tabstop` and `leave_snippet`; `editor/mod.rs` adjusts the session with the other annotations and clears it with them.
+- Keys: `editor/indent.rs` Tab goes to the open completion menu first (it accepts), then the inline completion, then the next tabstop, then indents; Shift+Tab goes to the previous tabstop, then outdents. `base/state.rs` Escape leaves the snippet (after closing a menu). `base/movement.rs` PageUp/PageDown go to the open menu.
+- `gpui-component/src/input/popovers/completion_menu.rs`: mirrors `items` and `selected` (scrolled into view); rows of 22px: the kind's icon coloured by group (callables magenta, values blue, types yellow, the rest muted), the label with the matched characters bold and blue, `labelDetails.detail` muted after it, `labelDetails.description` (else `detail`) muted, right-aligned and truncated, deprecated items struck through; 12 rows high. Up/Down wrap, PageUp/PageDown move 12 rows and clamp, the pointer highlights; every move reports the row (`set_completion_selection`) and resolves it 100ms after it rests (`resolve_completion_at`). Enter and Tab (`IndentInline`) accept, Escape closes. The docs panel beside (or under, without room) shows the highlighted item's detail as a code line and its documentation (markdown or text), hidden when it has neither. The GPUI-free parts are in `completion_rows.rs` (new): the icon for every `CompletionItemKind`, highlight ranges kept within the label, steps, the description and docs parts. `src/input/overlay.rs` mirrors the editor's state into the menu; `src/input/mod.rs` re-exports `CompletionMatch`.
+- `gpui-component/src/inspector.rs`: the inspector's completion items filter on `.name` (the text from their edit's start) instead of the prefix typed when they were asked for, which the client-side filter would hide.
+- Tests: the scorer (camelCase and word starts, prefix before scattered matches, exact case, `sortText` ties, highlights in multibyte labels, preselect and recent picks), the position maps, the session (refiltering without asking again, incomplete lists asked again, the request going out after the edit is reported, deleting the word or moving away, commit characters, recent picks, resolving once, edits following the typed word, resolved edits shifted once, accepting before the resolve), the snippet parser and session (nesting, escapes, choices, mirrors, transforms, `$0` at the end, Tab and Shift+Tab, ranges after typing, nested snippets, multiple carets, one undo step), in `completion_filter.rs`, `completions.rs`, `snippet.rs`, `snippet_session.rs` and `base/state.rs`; `completion_rows.rs`, and in `src/input/overlay.rs` Tab accepting the highlighted item once. gpui-base's run from the scratch package described under "debug gutter"; gpui-component's from a scratch package outside the workspace made from its manifest (`[lib] path` into a copy of the upstream layout: `crates/component/src` and `crates/base/src` copied from `vendor/`, `crates/assets`, `examples/fixtures` and `themes` from the gpui-component checkout at the root's rev, which its `include_bytes!`/fixtures read), the `gpui-base` dependency at `vendor/gpui-component/gpui-base`, the same dev-dependencies and `[patch.crates-io]`, the root's `Cargo.lock` and `.cargo/config.toml`, `cargo +1.99.1-x86_64-pc-windows-msvc test --offline --features test-support --lib`.
+
+dove's side (`crates/dove-lsp/src/client.rs` capabilities, `completionItem/resolve` and `itemDefaults`; `crates/dove/src/lsp.rs` resolve, commands, `allCommitCharacters` and the open documents' words; Ctrl+Space in `crates/dove/src/actions.rs`) is ordinary dove code. Marked `// dove patch (completion)`.
+
+## gpui-pre: frame and entity counters
+
+- `gpui-pre/src/window.rs`: `Window::frames_drawn()`, `Window::frames_presented()` and `Window::input_events()`, counted in `Window::draw`, `Window::present` and `Window::dispatch_event` since the window opened. `gpui-pre/src/app.rs`, `app/entity_map.rs`: `App::entity_count()`, the entities alive.
+
+dove's automation `stats` query reports them, so a script can measure whether dove draws while idle (and tell an idle stretch from one where somebody moved the mouse over the window) and whether a loop of actions leaves entities behind. Marked `// dove patch (frame counters)` and `// dove patch (entity count)`.
+
+## gpui-pre: frame times
+
+- `gpui-pre/src/window.rs`: `Window::take_frame_times()` returns how long each `Window::draw` and each present since the last call took, in microseconds (the most recent `Window::FRAME_TIMES_KEPT` of each), recorded in `Window::draw` and `Window::present`.
+
+dove's automation `stats` query reports their count, median, 95th percentile and longest as `draw_us` and `present_us`, so two queries around an interaction give its frame times in a release build. Marked `// dove patch (frame times)`.
+
+## gpui-pre: frame sources
+
+- `gpui-pre/src/frame_sources.rs`: `record_frame_sources(bool)` and `take_frame_sources(WindowId)`. While recording is on, every request that takes a clean window to dirty is counted under what asked and the source line that asked: `App::notify` (now `#[track_caller]`, through `App::notify_from`), `Context::notify` (named by the entity's type), `Window::refresh`, `App::refresh_windows` and `Window::request_animation_frame` (all `#[track_caller]`).
+- `gpui-pre/src/elements/animation.rs`: `with_animation`, `with_animations` and `with_spring` are `#[track_caller]`, and the element asks for its frames (`Window::request_animation_frame_from`, also the `max_fps` timer) on behalf of that call, so an animation that never stops is named by the line that built it.
+
+dove's automation turns recording on and its `stats` query reports `frame_sources` per window: a window at rest draws nothing, so what shows up there while nothing changes is a leak with its line. Off (any normal launch) it costs one thread-local read per notify. Marked `// dove patch (frame sources)`.
+
+## gpui-pre: active status
+
+- `gpui-pre/src/window.rs`: `Window::set_active_status(bool, cx)`, what the window does when the platform reports it became active or inactive (the platform callback now calls it).
+
+dove's automation `active` command calls it, so a parked test window can be told it is active (its focused caret shows and blinks) without taking the foreground from the user. Marked `// dove patch (active status)`.
+
+## gpui-pre, gpui-base: tooltip block
+
+- `gpui-pre/src/window.rs`: `Window::block_tooltips(bool)` and `Window::tooltips_blocked()` (a refresh when it changes).
+- `gpui-pre/src/elements/div.rs` (shared by `div` and `InteractiveText` tooltips): while blocked, `handle_tooltip_mouse_move` schedules no show, `show_tooltip` drops a delayed show that comes due, and `handle_tooltip_check_visible_and_update` hides a shown tooltip on the next frame's prepaint.
+- `gpui-component/gpui-base/src/tooltip.rs`: `TooltipOverlay::request_show` ignores requests while blocked, and its render drops what it shows or has pending.
+
+dove's confirmation card (`crates/dove/src/chrome/confirm.rs`) blocks tooltips while it is open, so a tooltip of the button that asked (whichever API made it) neither stays over the card nor opens under it. Marked `// dove patch (tooltip block)`.
+
+## gpui-component: an open menu holds tooltips
+
+- `gpui-component/src/tooltip.rs` (`ManagedTooltipExt`, the tooltips of `Button` and every managed trigger): no hover shows a tooltip while a `PopupMenu` has the focus (it does while it is open: a dropdown's, a context menu's), and a right press dismisses the trigger's tooltip and keeps it away until the pointer leaves, as a left press did.
+- `gpui-component/src/menu/popup_menu.rs`, `menu/mod.rs`: the menu's key context, crate-visible as `menu::POPUP_MENU_CONTEXT`.
+
+Without it a button with a tooltip and a menu (the top strip's bell) showed its tooltip over its own open menu once the pointer came back to it, and a right-click menu opened under a tooltip already showing. Marked `// dove patch (menu holds tooltips)`.
+
+## gpui-component: a button's own hover style
+
+- `gpui-component/src/button/button.rs`: `Button::hover(f)` (shadowing `InteractiveElement::hover`) keeps the caller's hover style, and `render` lays it over the variant's hover colors. Test: `test_hover_style_lays_over_the_variants`.
+
+GPUI keeps one hover style per element and debug-asserts on a second ("hover style already set"); `Button::render` always sets the variant's, so any `Button` given `.hover(...)` panicked in a debug build as it drew, with no caller frame in the backtrace, and in a release build lost its hover style. dove's composer Flock-flow chip (shown once a flow of your own is saved) does it. Marked `// dove patch (button hover)`.
+
+## gpui-component: rows in view
+
+- `gpui-component/src/message_scroller.rs`: `MessageScrollerState::item_in_view(ix)`, whether a row shows in the viewport as the list was last laid out (`ListState::item_is_above_viewport`/`item_is_below_viewport`), `None` before the list knows.
+
+The list draws 400px of rows above and below what shows. dove's chat (`crates/dove/src/panes/agent.rs`, `AgentPanel::arm_ticker`) redraws for a clock or a prompt's age only when one that shows reads differently, not for one drawn in that margin. Marked `// dove patch (rows in view)`.
+
+## gpui-component: compiled highlight queries are shared
+
+- `gpui-component/src/highlighter/highlighter.rs`: `CompiledQueries` (the combined highlight query, the injections query and the pattern indices read off them) is compiled once per language and shared by every `SyntaxHighlighter` of it (`SyntaxHighlighter::query` is an `Arc<Query>`); the highlights query injected layers are styled with is shared the same way, by language, instead of compiled once per document. Both caches are keyed by language name and checked against `LanguageRegistry::generation()` and the grammar, so a language registered again (or parsed by another grammar) compiles again. Test: `test_highlighters_of_a_language_share_its_compiled_queries`.
+
+`Query::new` analyses every pattern of a query: 16 to 22 ms for C++ on the UI thread, paid before for every opened file, every hover card with a signature and the first code block of each markdown view. Marked `// dove patch (query cache)`.
+
+## gpui-component: the injection pass keeps to the edit's time budget
+
+- `gpui-component/src/highlighter/highlighter.rs`: `SyntaxHighlighter::injection_cost` is how long the last injection pass over the document took. `update`/`update_edits` with a `timeout` return `false` after the main parse, without running the pass, when that was longer than the timeout: the tree is the new one, the layers keep their edited ranges. `apply_background_tree` takes the cost of the background pass.
+- `gpui-component/src/highlighter/input_adapter.rs`: the background parse times its injection pass and hands the cost over, so a document whose injections became cheap goes back to running them with the edit. Test: `test_slow_injection_pass_is_left_to_the_background`.
+
+The pass runs the injection query over the whole tree and parses every layer again (in Rust every macro invocation is one): 11 ms per keystroke on the UI thread in a 3,800-line Rust file, where the main parse has a 2 ms budget. The editor already finishes a parse it could not complete in time on a background thread 150 ms after the last edit; the injected highlights now arrive that way too when they cost more than the budget. Marked `// dove patch (bounded injections)`.
+
+## gpui-base: an editor lays out only the rows its content mask shows
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: `InputBaseState::viewport_clip`, the part of a multi-line input's own height that the window's content mask shows (its top within the input and its height), set by each prepaint and `None` when the mask shows all of it.
+- `gpui-component/gpui-base/src/input/base/element.rs`: the prepaint measures it, and `calculate_visible_range` chooses the rows for that part (with one row to spare above) instead of for the input's whole height.
+- `gpui-component/gpui-base/src/input/base/movement.rs`: Page Up and Page Down move by that part's height.
+
+An editor always laid out every row inside its own bounds, which is right while its bounds are its viewport. dove's Changes pane puts the editor of a file being edited inside the diff at the file's full height, in the diff's own scroll (`crates/dove/src/panes/diff_surface/edit.rs`): without this a 20,000-line file would shape 20,000 rows every frame. An editor whose bounds are all on screen behaves as before. Marked `// dove patch (clipped rows)`.
+
+## gpui-pre-windows: drawing without a graphics card
+
+- `gpui-pre-windows/src/directx_devices.rs`: with `DOVE_GPU=software` in the environment, `get_adapter` passes over the real adapters and takes the software one (Microsoft Basic Render Driver), so a machine with a GPU draws the way a VDI or a remote desktop without one does. For measuring and testing; nothing changes when the variable is unset.
+
+Marked `// dove patch (software GPU)`.
+
+### Running dove without a graphics card
+
+On a virtual desktop, or in a remote desktop session on a machine without a GPU, Windows gives dove the software adapter (Microsoft Basic Render Driver): every pixel is computed on the processor. Drawing the whole window for every frame, as GPUI does, then costs about half a second of processor time a frame at 1888x1200 and two seconds at 3533x2208, whatever the frame changed. (Zed, on the same GPUI, is unusable there: zed-industries/zed#42632.) Two things make dove usable:
+
+- Partial repaint (the next section): only what a frame changed is drawn and presented.
+- The lean look (`crates/dove/src/lean.rs`): when the adapter the first window's renderer reports (`Window::gpu_specs`) is a software one, dove draws an opaque window (the Solid material whatever the Material setting says: no blurred desktop behind the window, no backdrop blurs), turns motion off (`App::set_reduce_motion(true)`, and the caret, scroll and typing motion of inputs) and keeps the caret from blinking, so a window at rest draws nothing. It is decided as the first window opens, before its first frame, and holds for the session. The saved Material and motion settings are not changed. Settings > Appearance > Graphics names the adapter dove draws on and, on a software one, says that the lean look is on and why, with a switch (`lean_look` in `settings.json`, read at launch, as Material is); while it is on, the Material and Motion rows say that it holds them.
+
+Motion is off as well, with any adapter, when Windows has "Animation effects" switched off (`SPI_GETCLIENTAREAANIMATION`): `gpui_kit::init` reads that into `App::reduce_motion` at launch (`gpui-base/src/reduce_motion.rs`).
+
+To see dove as such a machine shows it, on one with a graphics card: `DOVE_GPU=software dove <folder>`.
+
+What the two do, measured with `target/vdi/vdi.mjs` (not tracked) on the software adapter (`DOVE_GPU=software`) with the window at 1888x1200 and the process pinned to four cores, medians of four runs (two for the diff view, the command sheet and rest). Before is GPUI's whole frames and the Glass look (`DOVE_REPAINT=full`, the lean look switched off); after is the default. Processor time is the whole process's.
+
+| Scenario | Before: frames, CPU s, CPU s a frame | After: frames, CPU s, CPU s a frame | Share of the window painted |
+| --- | --- | --- | --- |
+| Diff view, 200 wheel steps (pane maximized) | 401, 193.8 s, 0.484 | 210, 28.7 s, 0.137 | 31 % |
+| Typing a 58-character line | 65, 34.3 s, 0.523 | 54, 1.5 s, 0.028 | 0.03 % |
+| 80 caret moves | 82, 42.8 s, 0.522 | 63, 3.7 s, 0.058 | 8.5 % |
+| Editor, 200 wheel steps (pane maximized) | 562, 297.2 s, 0.528 | 200, 33.3 s, 0.166 | 39 % |
+| Command sheet opened and closed 8 times | 79, 48.4 s, 0.612 | 16, 9.8 s, 0.613 | 100 % |
+| 5 s at rest | 11, 5.2 s | 0, 0.5 s | – |
+
+Scrolling stays at about 7 frames a second either way, now with about one core busy instead of four. Starting a rect's drawing at the opaque quad that hides everything under it (step 5 of "How it works" below) takes about a quarter off scrolling: without it, 0.183 CPU s a frame in the diff view, 0.222 in the editor and 0.066 moving the caret.
+
+## gpui-pre, gpui-pre-windows: partial repaint
+
+GPUI's DirectX renderer cleared the window and drew every primitive of the scene for every frame, then presented the whole frame, whatever the frame changed: a blinking caret cost as much as a scroll. On a graphics card that is cheap. Where Windows draws on the processor (see the section above) it is all there is to pay for. There the renderer now repaints only what a frame changed, and a frame that changed nothing is neither drawn nor presented.
+
+`DOVE_REPAINT` in the environment chooses, for comparing: `partial` paints in part with any adapter, `full` keeps the old behaviour with any adapter (every frame handed over is drawn whole and presented), and `check` paints in part and then also draws every frame whole and compares the two pixel by pixel, a frame it took as unchanged with the one on screen; what differs goes to stderr as `dove repaint check: ...`, with a count every 50 frames. `DOVE_REPAINT_LOG=1` prints every 120 frames how many were unchanged, drawn whole (and why) and drawn in part, how much of the window those painted, and how long comparing took; `DOVE_REPAINT_LOG=frames` also prints, for every frame presented, its number, how much of the window was painted for it and the rects it changed.
+
+Without `DOVE_REPAINT` it is on where a software adapter draws (`RepaintMode::of`, when the renderer is made and again after a lost device), where it is the difference between usable and not (the numbers are under "Running dove without a graphics card"). A graphics card keeps GPUI's whole frames: there comparing the frames (about 0.09 ms a frame scrolling at 3533x2208), copying what the back buffer lacks and drawing rect by rect cost more than drawing everything. On an RTX A3000 at 3533x2208 (`target/vdi/vdi.mjs`, medians of three or four runs each, whole against partial), the renderer's time for a frame (`present_us`) went from 0.36 to 0.54 ms at the median and from 0.62 to 0.96 ms at the 95th percentile scrolling a file, from 0.36 to 0.56 ms scrolling the diff view and from 0.35 to 0.47 ms typing, at the same frames per second and with the process's processor time within the spread of the runs; only moving the caret got cheaper (2.21 against 1.86 processor seconds for 80 moves). With a graphics card, `DOVE_REPAINT=partial` also leaves out the frames GPUI draws twice a second for an unfocused caret's blink timer, which change nothing, and tells the compositor (and a remote-desktop encoder behind it) which rects of a frame changed.
+
+### What changed
+
+`gpui-pre`:
+
+- `src/scene.rs`: `Scene::generation()`, a number `Scene::finish` gives each finished scene, so the renderer knows a scene handed over again without comparing it.
+- `src/platform.rs`: `PlatformWindow::presented_last_draw()` (default `true`): whether the last `draw` put a frame on screen.
+- `src/window.rs`: `Window::present` counts a frame in `frames_presented`, and records its time, only when the platform says it was put on screen. dove's automation `stats` therefore reports the frames really presented.
+
+`gpui-pre-windows`:
+
+- `src/directx_renderer/damage.rs` (new): what a frame changed. `Marks` (one `Mark` per primitive: a hash of everything the renderer reads of it but its `order`, the pixels it can touch, its place in the drawing order), `Differ::diff` (the pixels that can differ between two frames), `Rects` (damage as at most six rects that do not overlap), `Damage` and `stale` (what a buffer some presents old lacks of the frame presented last), `covers`, `stretches` (the primitives of a batch that reach into a rect), `Cover` and `Marks::covered_from` (the opaque quad under which nothing of a rect shows). Unit tests in the file.
+- `src/directx_renderer.rs`: `Repaint` (what the renderer knows of the frames in the swap chain's buffers), `RepaintMode` and `RepaintMode::of` (the mode for the adapter, or `DOVE_REPAINT`), `draw_changed`, `copy_last_frame`, `render_rects`, `present_dirty`, `check_against_whole`, `read_render_target`; `DirectXRenderer::draw` goes through `draw_changed` in the partial and check modes; `pre_draw` clears only when given a colour; `draw_paths_to_intermediate` takes the rect a frame painted in part is clipped to; `DirectXResources` keeps two rasterizer states, without and with the scissor test (`create_rasterizer_state`, was `set_rasterizer_state`); `DirectXRendererDevices::device_context1` (for `ClearView`); `resize`, a lost device and `render_to_image` make the next frame a whole one.
+- `src/directx_renderer/backdrop_blur.rs`: `reads` (the pixels a run of blurs reads); the blur passes set the scissor rect to their own target and the composite sets it back to the frame's (`draw` and `draw_backdrop_blurs` take it).
+- `src/directx_atlas.rs`: `DirectXAtlas::rewrites()`, which goes up when texels an earlier frame's sprite may still name can have changed (a tile removed, a tile put into a kind of texture that has lost one, a lost device).
+- `src/window.rs`: `presented_last_draw`.
+
+Marked `// dove patch (partial repaint)`.
+
+### How it works
+
+1. What changed. The scene just painted is compared with the one on screen by their marks, kind by kind (shadows, quads, underlines, the three kinds of sprite, batches of paths, runs of backdrop blurs). Marks are matched by hash whatever their position in the list, so a primitive inserted early costs only itself. A mark without a match is damage: where the primitive was, and where it is. A shadow reaches three blur radii past its bounds, a sprite with a transformation covers the box around its four transformed corners, and everything is cut to its content mask. A batch of paths is one mark (the paths are rasterised together and copied to the frame as one rect when their orders differ, so what shares a batch is part of what is drawn), and so is a run of blurs.
+2. Order. A primitive's `order` is left out of its hash, because it is not stable: it is one more than the deepest primitive painted before it under the same bounds, and an element's border is painted after its children, so one glyph typed into a line can lift the order of the border of every container around it. What `order` decides is the drawing order of primitives that overlap, and that is compared directly: every mark carries its rank in the frame's drawing order, the matched marks are checked to come in the same order in both frames, and when some do not, the longest run that does is kept and every other one (a mover) is compared with all of them: two that swapped are damage where they overlap. A pixel outside all damage is then covered by the same primitives, drawn in the same order, in both frames.
+3. Which buffer. The swap chain is flip-sequential with three buffers, so the back buffer holds the frame of three presents ago: it lacks what the two frames before the last one changed. Those rects are copied (`CopySubresourceRegion`) from the buffer of the frame presented last, which is the last of the chain's buffers (`GetBuffer(2)`, read-only). What this frame changed is then painted over that, and presented as dirty (`Present1` with `DXGI_PRESENT_PARAMETERS`). After a whole frame the copy is of the whole buffer, so the frame after it can be painted in part again.
+4. Blurs. A backdrop blur reads the frame as it was before the blur drew, up to three radii around it. A rect that touches what a run of blurs reads is grown to hold all of it, so the blur finds its whole backdrop repainted in the same pass.
+5. Painting. For each rect: the scissor rect is set (a second rasterizer state has the scissor test on), the rect is cleared (`ID3D11DeviceContext1::ClearView`), and the frame's batches are drawn in order, of each only the stretches of primitives whose mark reaches into the rect. A batch of paths that reaches into the rect is drawn whole: its rect of the multisampled texture, a pixel wider, is cleared and drawn, and the texture resolved. When a quad of one fully opaque colour holds the whole rect clear of its border, corners and edge (a pane's background under a line of text), nothing drawn before it shows there: the rect is not cleared, and drawing starts with that quad.
+6. Nothing changed: no draw, no present. The same scene handed over again (GPUI presents again for a second after input) is known by its generation and costs nothing; another scene with the same marks costs the comparison.
+
+The whole frame is painted, as before the patch, when the marks can't tell the pixels or there is no last frame to start from:
+
+- no frame presented yet;
+- the window resized (which covers a change of scale), the device lost, a frame rendered for an image (`render_to_image`), a draw or present that failed;
+- another background appearance (the clear colour);
+- an atlas texture rewritten in place (`DirectXAtlas::rewrites`): an image dropped, or a tile added to a kind of texture that has dropped one;
+- bounds that are not finite even inside their content mask;
+- no `ID3D11DeviceContext1` (then nothing can clear a rect), or no access to the buffer of the last frame;
+- damage of 85 % of the window or more (as cheap whole).
+
+A present with dirty rects that Windows refuses is presented whole, and so are the frames after it (they are still painted in part).
+
+### Tests
+
+`cargo test -p gpui-pre-windows --lib damage` from the repository root: an inserted primitive damages only itself (also when it lifts the order of a border around it), a moved one both places, an identical scene nothing, a shadow its reach, a clipped primitive what its mask leaves, two swapped overlapping primitives their overlap; what a buffer lacks is the union over the frames since, and everything while one of them changed everything; rects joining and staying within six; a rect growing over a blur it touches; an opaque quad hiding what is under its inside but not at its rounded corners or across its edge, and a translucent one hiding nothing; the stretches of a batch that reach into a rect, without what a cover hides.
+
+`target/vdi/equal.mjs` (not tracked) drives a session through the automation pipe (typing, caret moves, a selection, hover, scrolling an editor and the diff view, the command sheet and a context menu opening and closing, switching tabs, a pane and a window resize) and takes a screenshot after every step; run once with `DOVE_REPAINT=partial` and once with `DOVE_REPAINT=full`, on a graphics card and with `DOVE_GPU=software`, and `node equal.mjs compare` checks each pair byte for byte.
+
+## gpui-pre-windows: frame tap
+
+- `gpui-pre-windows/src/directx_renderer.rs`: `FrameTap` and `set_frame_tap` (re-exported from the crate root). While a tap is set, every frame a window presents is copied from the back buffer just before `Present`/`Present1` into one of two staging textures (`tap_frame`, `tap_copy`), and read back at the next present, when the GPU has long finished it, so a present never waits for the GPU; the tap gets the window's `HWND`, when the frame was presented, its size and top-down BGRA pixels. The last frame before a pause reaches the tap with the next present (the recorder draws one more frame when it stops). Setting a tap bumps a generation, and a window's next `draw` forgets what its buffers hold (`repaint.known = false`) and drops frames copied for an earlier tap, so even a partial-repaint window gives the tap a whole first frame; a lost device drops the staging textures. With no tap set a present reads one atomic. dove's automation `record` (`crates/dove/src/automation/record.rs`) is the only user: `tools/reel` records the website's clips from it.
+
+Marked `// dove patch (frame tap)`.
+
+## gpui-pre-windows: click-through frames
+
+- `gpui-pre-windows/src/platform.rs`: on each vsync, a window with `WS_EX_TRANSPARENT` (`is_click_through`) is sent `WM_GPUI_VSYNC_DRAW` (`post_vsync_draw`: visible and not minimised, at most one in its queue, `TrackedWindow::vsync_draw_posted`) instead of being invalidated with `RedrawWindow`.
+- `src/events.rs`: `WM_GPUI_VSYNC_DRAW` (`WM_USER + 8`) clears the flag and draws the window as `WM_PAINT` does (`draw_window`, not forced).
+- `src/window.rs`: `WindowsWindowState::vsync_draw_posted`.
+
+Windows gives a `WS_EX_TRANSPARENT` window its `WM_PAINT` only after every window of the same thread under it has painted. The vsync thread invalidates every window on every vsync, so while the main window's frames took longer than a vsync, dove's computer-use outline (layered and transparent, the only way its clicks reach another process's window under it; `HTTRANSPARENT` reaches only windows of the same thread) was starved: it drew a few times a second, and Flock's cursor jumped late with no glide or ripple. A posted message comes before any `WM_PAINT`, so the outline now draws on every vsync the UI thread gets to. In the reel's `computer` scenario the outline presented 28 frames in 13 s before (gaps up to 3 s), and 175 frames in 7 s after, 20–25 ms apart while the cursor glides and ripples (the main window drew 42 frames a second on the same thread). Other windows are invalidated as before.
+
+Marked `// dove patch (click-through frames)`.

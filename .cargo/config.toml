@@ -1,0 +1,19 @@
+# rustc overflows its default stack compiling the dove crate's tests
+# (deep GPUI element types); 256 MiB is plenty.
+[env]
+RUST_MIN_STACK = "268435456"
+# The static C runtime below for whisper.cpp in every profile: whisper-rs-sys
+# passes CMAKE_* variables to its CMake, and debug builds it as
+# RelWithDebInfo but compiles the Release config, whose default flags carry
+# /MD. With CMP0091 the runtime comes from CMAKE_MSVC_RUNTIME_LIBRARY
+# instead (ignored by compilers other than MSVC's).
+CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+
+# dove.exe ships bare (no installer): link the C runtime and the C++
+# standard library statically, so it starts on a Windows without the Visual
+# C++ Redistributable (no VCRUNTIME140/MSVCP140/api-ms-win-crt-* imports).
+# `cc` and `cmake` build scripts read the target feature and compile their
+# C/C++ with /MT too (whisper.cpp is the C++ one).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

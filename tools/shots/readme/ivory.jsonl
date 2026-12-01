@@ -1,0 +1,26 @@
+{"setup": {"theme": "Ivory"}}
+{"until": "language_servers.servers", "matches": "\"rust-analyzer\".*\"status\":\"running\"", "timeout": 30000}
+{"sleep": 800}
+// A wider right column, so the README block's title fits.
+{"move": [1036, 300]}
+{"drag": [1036, 300], "to": [986, 300], "steps": 12}
+{"key": "ctrl-p"}
+{"type": "report.rs"}
+{"sleep": 400}
+{"key": "enter"}
+{"sleep": 800}
+// A taller terminal for the whole report.
+{"move": [650, 518.5]}
+{"drag": [650, 518.5], "to": [650, 440]}
+{"click": [600, 700]}
+{"type": "cls\n"}
+{"sleep": 800}
+{"type": "cargo run -q -- examples/november.ledger\n"}
+{"sleep": 12000}
+// report.rs at Report::for_month, its new sort in the gutter, the caret in it.
+{"scroll": [600, 250], "dy": 22}
+{"sleep": 600}
+{"click": [620, 378]}
+{"move": [500, 252]}
+{"sleep": 3000}
+{"shot": "ivory"}

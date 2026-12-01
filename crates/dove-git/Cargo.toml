@@ -1,0 +1,15 @@
+[package]
+name = "dove-git"
+description = "Git integration for dove: status, staging (down to single lines), commits, the commit graph and stacked branches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+git2.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# The one rule for "is this text" ([`compare::Content`]), shared with the diff.
+dove-diff.workspace = true

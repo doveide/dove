@@ -1,0 +1,14 @@
+[package]
+name = "dove-agent-model"
+description = "The session model dove's agent runtime speaks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+smol.workspace = true
+# `Serialize` on the event types (`flock --json`).
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true

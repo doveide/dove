@@ -1,0 +1,82 @@
+{
+  "format": "dove-flow",
+  "version": 1,
+  "id": "0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01",
+  "name": "Reverse engineering",
+  "summary": "IDA agent + summarizer swarm, C++ agent with a test loop",
+  "rev": 7,
+  "limits": { "budget": 10.0, "maxAgents": 16, "maxDepth": 2 },
+  "talk": "wired",
+  "graph": {
+    "nodes": [
+      { "id": "n1", "at": [16, 412], "kind": "onPrompt" },
+      {
+        "id": "n2", "at": [214, 382], "kind": "teamLead",
+        "role": "Orchestrator", "model": "anthropic/claude-opus-5-5", "effort": "high",
+        "purpose": "Plans the work and hands it to the agents that can do it.",
+        "instructions": "",
+        "tools": { "builtin": ["terminal", "web"], "mcp": {} },
+        "limits": { "copies": 1, "budgetPerTask": null, "ownWorktree": false, "merge": null }
+      },
+      {
+        "id": "n3", "at": [412, 148], "kind": "agent",
+        "role": "C++ Agent", "model": "openai/gpt-6-astra", "effort": "high",
+        "purpose": "Writes and fixes the engine's C++ code; builds and debugs it.",
+        "instructions": "Keep the engine's coding style. Build before you report.",
+        "tools": { "builtin": ["terminal", "editFiles", "debugger"], "mcp": {} },
+        "limits": { "copies": 3, "budgetPerTask": 3.0, "ownWorktree": true, "merge": "patch" }
+      },
+      {
+        "id": "n4", "at": [610, 148], "kind": "runTests",
+        "title": "Tests pass?", "filter": null
+      },
+      {
+        "id": "n5", "at": [412, 550], "kind": "agent",
+        "role": "IDA Agent", "model": "anthropic/claude-opus-5-5", "effort": "xhigh",
+        "purpose": "Reverses the target binary in IDA: finds the functions that matter and explains them.",
+        "instructions": "Name functions as you go. Never patch the binary.",
+        "tools": { "builtin": ["terminal", "web"], "mcp": { "ida": "all" } },
+        "limits": { "copies": 2, "budgetPerTask": 5.0, "ownWorktree": true, "merge": null }
+      },
+      {
+        "id": "n6", "at": [610, 698], "kind": "agent",
+        "role": "Summarizer", "model": "deepseek/deepseek-v4.1-flash", "effort": "low",
+        "purpose": "Names one function from its decompiled code and a short note of what it does.",
+        "instructions": "Answer with the name and one sentence.",
+        "tools": { "builtin": [], "mcp": { "ida": ["decompile", "get_function"] } },
+        "limits": { "copies": 12, "budgetPerTask": 0.05, "ownWorktree": false, "merge": null },
+        "output": {
+          "properties": { "name": { "type": "string" }, "note": { "type": "string" } }
+        }
+      },
+      {
+        "id": "n7", "at": [808, 392], "kind": "reportToYou",
+        "chat": true,
+        "destinations": [
+          {
+            "server": "slack", "tool": "post_message",
+            "args": { "channel": "#eng-builds", "text": "{summary}" },
+            "content": "summary", "enabled": true, "when": null
+          }
+        ],
+        "when": "always"
+      }
+    ],
+    "wires": [
+      { "id": "w1", "kind": "runsNext", "from": { "node": "n1", "port": "then" }, "to": { "node": "n2", "port": "start" } },
+      { "id": "w2", "kind": "handsWorkTo", "from": { "node": "n1", "port": "task" }, "to": { "node": "n2", "port": "task" } },
+      { "id": "w3", "kind": "handsWorkTo", "from": { "node": "n2", "port": "hands" }, "to": { "node": "n3", "port": "task" } },
+      { "id": "w4", "kind": "handsWorkTo", "from": { "node": "n2", "port": "hands" }, "to": { "node": "n5", "port": "task" } },
+      { "id": "w5", "kind": "handsWorkTo", "from": { "node": "n5", "port": "hands" }, "to": { "node": "n6", "port": "task" } },
+      { "id": "w6", "kind": "runsNext", "from": { "node": "n3", "port": "then" }, "to": { "node": "n4", "port": "check" } },
+      { "id": "w7", "kind": "runsNext", "from": { "node": "n4", "port": "no" }, "to": { "node": "n3", "port": "start" }, "retry": 3 },
+      { "id": "w8", "kind": "runsNext", "from": { "node": "n4", "port": "yes" }, "to": { "node": "n7", "port": "report" } },
+      { "id": "w9", "kind": "runsNext", "from": { "node": "n2", "port": "then" }, "to": { "node": "n7", "port": "report" } },
+      { "id": "w10", "kind": "results", "from": { "node": "n3", "port": "result" }, "to": { "node": "n7", "port": "results" } },
+      { "id": "w11", "kind": "results", "from": { "node": "n5", "port": "result" }, "to": { "node": "n7", "port": "results" } },
+      { "id": "w12", "kind": "canTalk", "from": { "node": "n3", "port": "talk" }, "to": { "node": "n5", "port": "talk" } }
+    ]
+  },
+  "swarms": {},
+  "template": "reverse-engineering"
+}

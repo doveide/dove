@@ -1,0 +1,504 @@
+//! A run's money and seats (flow-design.md §3.8): the budget, which pauses
+//! the run when spent and asks the user whether to go on up to a higher
+//! amount (a warning at 80 % first), and the gates for copies at once and
+//! agents at once. Owned by the agents-on-flows slice.
+//!
+//! Caps are checked between requests, never mid-stream: one request may
+//! overshoot either. The question goes through the session's [`Desk`], so it
+//! shows in the chat, Needs you and the project pill like any approval; the
+//! user's answer (or `Command::SetRunBudget`) releases the waiting agents.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, BudgetState, Command, Event, FlowEvent};
+use dove_llm::AbortSignal;
+
+use super::{Compiled, NodePath, RunId};
+use crate::{
+    agent_loop::{Emit, Inbox},
+    subagent::registry::Desk,
+};
+
+/// How often a waiting agent looks at its abort signal.
+const POLL: Duration = Duration::from_millis(50);
+/// The share of the budget that warns.
+const WARN_AT: f64 = 0.8;
+const CONTINUE_LITTLE: &str = "flow-budget-continue-1.5";
+const CONTINUE_MORE: &str = "flow-budget-continue-2";
+const STOP_RUN: &str = "flow-budget-stop";
+const TASK_CONTINUE: &str = "flow-task-budget-continue";
+const TASK_RAISE: &str = "flow-task-budget-raise";
+const TASK_STOP: &str = "flow-task-budget-stop";
+
+/// One run's budget. Every agent charges its usage deltas; every agent waits
+/// in [`Budget::wait`] before each request while the run is paused.
+pub(crate) struct Budget(Arc<Meter>);
+
+struct Meter {
+    run: RunId,
+    /// The flow's name, for the question.
+    flow: String,
+    emit: Emit,
+    desk: Option<Arc<Desk>>,
+    spent_micros: AtomicU64,
+    state: Mutex<MeterState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct MeterState {
+    limit_usd: Option<f64>,
+    /// The 80 % warning went out for the current limit.
+    warned: bool,
+    /// The share of the budget (spent and reserved, in %) the warning saw.
+    warned_pct: u32,
+    /// Bumped by every warning: agents remind themselves once per warning.
+    warnings: u64,
+    paused: bool,
+    /// The user chose "Stop the run".
+    stopped: bool,
+    /// The question on the desk while paused.
+    asking: Option<Arc<str>>,
+    /// "Raise it for every copy": a node's raised budget per task.
+    task_limits: HashMap<NodePath, f64>,
+    /// What the requests going out now are expected to cost (USD micros):
+    /// admitted against the limit before they start.
+    reserved: u64,
+}
+
+/// Whether a request may go out now ([`Budget::try_reserve`]).
+pub(crate) enum Admit {
+    /// Yes: what it is expected to cost stays reserved until the guard drops
+    /// (once its real cost was charged).
+    Go(Reservation),
+    /// Not yet: the run is paused, or what's spent and reserved leaves no
+    /// room until other requests finish.
+    Wait,
+    /// Never: the user stopped the run.
+    Stop(String),
+}
+
+/// A request's expected cost, held against the run's budget while it runs.
+pub(crate) struct Reservation {
+    meter: Arc<Meter>,
+    micros: u64,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut state = self.meter.lock();
+        state.reserved = state.reserved.saturating_sub(self.micros);
+        drop(state);
+        self.meter.changed.notify_all();
+    }
+}
+
+/// The user's answer when a copy reached its budget per task.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum TaskBudget {
+    /// Go on up to this much.
+    Continue(f64),
+    Stop,
+}
+
+/// `$15`, `$0.10`, `$12.50`.
+pub(crate) fn usd(amount: f64) -> String {
+    if amount >= 1.0 && (amount - amount.round()).abs() < 1e-9 { format!("${}", amount.round() as i64) } else { format!("${amount:.2}") }
+}
+
+fn micros(usd: f64) -> u64 {
+    (usd.max(0.0) * 1e6).round() as u64
+}
+
+impl Budget {
+    /// The budget of run `run` of flow `flow_name`: `limit_usd` (`None`:
+    /// none), its events on `emit`, its questions on `desk` (`None`: nobody
+    /// to ask; a paused run waits for `Command::SetRunBudget`).
+    pub fn new(run: RunId, flow_name: String, limit_usd: Option<f64>, emit: Emit, desk: Option<Arc<Desk>>) -> Self {
+        let state = MeterState { limit_usd: limit_usd.filter(|limit| *limit > 0.0), ..MeterState::default() };
+        Self(Arc::new(Meter {
+            run,
+            flow: flow_name,
+            emit,
+            desk,
+            spent_micros: AtomicU64::new(0),
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        }))
+    }
+
+    /// Add `delta_usd` spent by `node` (`None`: the run's own requests, a
+    /// Branch judge, a report summary); the state after it. Crossing 80 %
+    /// warns once; reaching the limit pauses the run and raises the question.
+    pub fn charge(&self, node: Option<&NodePath>, delta_usd: f64) -> BudgetState {
+        let _ = node;
+        let meter = &self.0;
+        if delta_usd > 0.0 {
+            meter.spent_micros.fetch_add(micros(delta_usd), Ordering::SeqCst);
+        }
+        let spent = self.spent();
+        let mut state = meter.lock();
+        let Some(limit) = state.limit_usd else { return BudgetState::Ok };
+        if state.stopped || state.paused {
+            return if state.paused { BudgetState::Paused } else { BudgetState::Ok };
+        }
+        if spent >= limit {
+            state.paused = true;
+            meter.event(spent, limit, BudgetState::Paused);
+            let ask = meter.desk.is_some() && state.asking.is_none();
+            if ask {
+                let id: Arc<str> = format!("flow-budget-{}-{}", meter.run, uuid::Uuid::now_v7()).into();
+                state.asking = Some(id.clone());
+                drop(state);
+                Meter::ask_run(&self.0, id, spent, limit);
+            }
+            return BudgetState::Paused;
+        }
+        let reserved = state.reserved as f64 / 1e6;
+        if spent + reserved >= limit * WARN_AT {
+            if !state.warned {
+                state.warned = true;
+                state.warned_pct = ((spent + reserved) / limit * 100.0).floor().min(100.0) as u32;
+                state.warnings += 1;
+                meter.event(spent, limit, BudgetState::Warning);
+            }
+            return BudgetState::Warning;
+        }
+        BudgetState::Ok
+    }
+
+    /// Admit a request expected to cost `estimate_usd` (its prompt at the
+    /// input price plus an output estimate): while what's spent plus what
+    /// requests in flight reserved plus this one stays within the limit, or
+    /// when nothing else is in flight and some budget is left (so one
+    /// request may overshoot the limit, by at most its own cost). Crossing
+    /// 80 % with it warns; nothing left pauses the run.
+    pub fn try_reserve(&self, estimate_usd: f64) -> Admit {
+        let meter = &self.0;
+        let spent = self.spent();
+        let state = meter.lock();
+        if state.stopped {
+            let limit = state.limit_usd.map(usd).unwrap_or_default();
+            return Admit::Stop(format!("Stopped: the run spent its {limit} budget and you chose to stop it."));
+        }
+        if state.paused {
+            return Admit::Wait;
+        }
+        let estimate = micros(estimate_usd);
+        let Some(limit) = state.limit_usd else {
+            return Admit::Go(self.hold(state, estimate));
+        };
+        if spent >= limit {
+            drop(state);
+            self.charge(None, 0.0);
+            return Admit::Wait;
+        }
+        let committed = spent + (state.reserved + estimate) as f64 / 1e6;
+        if committed > limit && state.reserved > 0 {
+            return Admit::Wait;
+        }
+        let reservation = self.hold(state, estimate);
+        self.charge(None, 0.0);
+        Admit::Go(reservation)
+    }
+
+    fn hold(&self, mut state: MutexGuard<'_, MeterState>, micros: u64) -> Reservation {
+        state.reserved += micros;
+        Reservation { meter: self.0.clone(), micros }
+    }
+
+    /// What requests in flight reserved (USD).
+    pub fn reserved(&self) -> f64 {
+        self.0.lock().reserved as f64 / 1e6
+    }
+
+    /// Block while the run is paused, until the user raises the limit
+    /// ([`Self::set_limit`]), stops (`abort`), or there is no pause; `Err`
+    /// says why the agent must stop.
+    pub fn wait(&self, abort: &AbortSignal) -> Result<(), String> {
+        let meter = &self.0;
+        let mut state = meter.lock();
+        loop {
+            if state.stopped {
+                let limit = state.limit_usd.map(usd).unwrap_or_default();
+                return Err(format!("Stopped: the run spent its {limit} budget and you chose to stop it."));
+            }
+            if !state.paused {
+                return Ok(());
+            }
+            if abort.is_aborted() {
+                return Err("Aborted.".to_owned());
+            }
+            state = meter.changed.wait_timeout(state, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// `Command::SetRunBudget`: the new limit (`None`: none); paused agents go on.
+    pub fn set_limit(&self, limit_usd: Option<f64>) {
+        let meter = &self.0;
+        let spent = self.spent();
+        let limit_usd = limit_usd.filter(|limit| *limit > 0.0);
+        let mut state = meter.lock();
+        state.limit_usd = limit_usd;
+        state.warned = limit_usd.is_some_and(|limit| spent >= limit * WARN_AT);
+        let asking = state.asking.take();
+        state.paused = false;
+        drop(state);
+        if let (Some(id), Some(desk)) = (asking, &meter.desk) {
+            desk.withdraw(&id);
+        }
+        meter.changed.notify_all();
+        if let Some(limit) = limit_usd {
+            let state = if spent >= limit * WARN_AT { BudgetState::Warning } else { BudgetState::Ok };
+            meter.event(spent, limit, state);
+        }
+        // Lowered below what was spent: paused again at once.
+        self.charge(None, 0.0);
+    }
+
+    /// "Stop the run": every agent of it stops at its next request.
+    pub fn stop(&self) {
+        let meter = &self.0;
+        let asking = {
+            let mut state = meter.lock();
+            state.stopped = true;
+            state.asking.take()
+        };
+        if let (Some(id), Some(desk)) = (asking, &meter.desk) {
+            desk.withdraw(&id);
+        }
+        meter.changed.notify_all();
+    }
+
+    /// The user stopped the run at its budget: it finishes `Stopped`.
+    pub fn stopped(&self) -> bool {
+        self.0.lock().stopped
+    }
+
+    pub fn paused(&self) -> bool {
+        self.0.lock().paused
+    }
+
+    pub fn spent(&self) -> f64 {
+        self.0.spent_micros.load(Ordering::SeqCst) as f64 / 1e6
+    }
+
+    pub fn limit(&self) -> Option<f64> {
+        self.0.lock().limit_usd
+    }
+
+    /// The warnings so far, and the reminder agents get once per warning.
+    pub fn warning(&self) -> (u64, Option<String>) {
+        let state = self.0.lock();
+        let text = state.limit_usd.filter(|_| state.warned).map(|limit| {
+            format!(
+                "<system-reminder>\nThe run has used {} % of its {} budget; finish what you're doing and report.\n</system-reminder>",
+                state.warned_pct.max(((self.spent() / limit) * 100.0).floor().min(100.0) as u32),
+                usd(limit)
+            )
+        });
+        (state.warnings, text)
+    }
+
+    /// A copy of `node`'s budget per task: the node's own (`budget`), or
+    /// what the user raised it to for every copy in this run.
+    pub fn task_limit(&self, node: &NodePath, budget: f64) -> f64 {
+        self.0.lock().task_limits.get(node).copied().unwrap_or(budget).max(budget)
+    }
+
+    /// `copy` (an agent of `node`, `role` its role's name) has spent its
+    /// budget per task, `limit`: ask the user, blocking until they answer
+    /// or `abort` fires (then [`TaskBudget::Stop`]). Without a desk nobody
+    /// can answer: the copy stops.
+    pub fn ask_task(&self, node: &NodePath, copy: &str, role: &str, limit: f64, abort: &AbortSignal) -> TaskBudget {
+        let meter = &self.0;
+        let Some(desk) = &meter.desk else { return TaskBudget::Stop };
+        let more = limit * 2.0;
+        let option = |id: &str, label: String, kind| ApprovalOption { id: id.into(), label, kind };
+        let id: Arc<str> = format!("flow-task-budget-{}-{}", meter.run, uuid::Uuid::now_v7()).into();
+        let approval = Approval {
+            id: id.clone(),
+            title: format!("{copy} reached its {} task budget. Continue?", usd_exact(limit)),
+            detail: Some(format!("Flock flow ‘{}’: the other agents of the run go on meanwhile.", meter.flow)),
+            tool: None,
+            options: vec![
+                option(TASK_CONTINUE, format!("Continue up to {}", usd(more)), ApprovalKind::Choice),
+                option(TASK_RAISE, format!("Raise it for every {role} copy in this run"), ApprovalKind::Choice),
+                option(TASK_STOP, "Stop this copy".to_owned(), ApprovalKind::RejectOnce),
+            ],
+        };
+        let (reply, answers) = mpsc::channel();
+        desk.request(approval, reply);
+        loop {
+            match answers.recv_timeout(POLL) {
+                Ok(Inbox::Ui(Command::Respond { option, .. })) => {
+                    return match &*option {
+                        TASK_CONTINUE => TaskBudget::Continue(more),
+                        TASK_RAISE => {
+                            meter.lock().task_limits.insert(node.clone(), more);
+                            meter.changed.notify_all();
+                            TaskBudget::Continue(more)
+                        },
+                        _ => TaskBudget::Stop,
+                    };
+                },
+                Ok(_) => {},
+                Err(mpsc::RecvTimeoutError::Timeout) if !abort.is_aborted() => {},
+                Err(_) => {
+                    desk.withdraw(&id);
+                    return TaskBudget::Stop;
+                },
+            }
+        }
+    }
+}
+
+/// `$10.00`, `$0.05`.
+fn usd_exact(amount: f64) -> String {
+    format!("${amount:.2}")
+}
+
+impl Meter {
+    fn lock(&self) -> MutexGuard<'_, MeterState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn event(&self, spent: f64, limit: f64, state: BudgetState) {
+        (self.emit)(Event::Flow(FlowEvent::Budget { run: self.run.clone(), total_usd: spent, limit_usd: limit, state }));
+    }
+
+    /// Raise "‘<flow>’ has spent its $10.00 budget. Continue?" on the desk
+    /// and act on the answer on a thread of its own (charging never blocks).
+    fn ask_run(meter: &Arc<Self>, id: Arc<str>, spent: f64, limit: f64) {
+        let Some(desk) = &meter.desk else { return };
+        let option = |id: &str, label: String, kind| ApprovalOption { id: id.into(), label, kind };
+        let (little, more) = (limit * 1.5, limit * 2.0);
+        let approval = Approval {
+            id,
+            title: format!("‘{}’ has spent its {} budget. Continue?", meter.flow, usd_exact(limit)),
+            detail: Some(format!(
+                "The run has spent {} of {}. Its agents wait before their next request until you answer.",
+                usd_exact(spent),
+                usd_exact(limit)
+            )),
+            tool: None,
+            options: vec![
+                option(CONTINUE_LITTLE, format!("Continue up to {}", usd(little)), ApprovalKind::Choice),
+                option(CONTINUE_MORE, format!("Continue up to {}", usd(more)), ApprovalKind::Choice),
+                option(STOP_RUN, "Stop the run".to_owned(), ApprovalKind::RejectOnce),
+            ],
+        };
+        let (reply, answers) = mpsc::channel();
+        desk.request(approval, reply);
+        let budget = Budget(meter.clone());
+        let spawned = thread::Builder::new().name("dove-flow-budget".into()).spawn(move || {
+            // Withdrawn (SetRunBudget, stop, the session ended): the sender goes, and so does this.
+            while let Ok(answer) = answers.recv() {
+                let Inbox::Ui(Command::Respond { option, .. }) = answer else { continue };
+                {
+                    let mut state = budget.0.lock();
+                    state.asking = None;
+                }
+                match &*option {
+                    CONTINUE_LITTLE => budget.set_limit(Some(little)),
+                    CONTINUE_MORE => budget.set_limit(Some(more)),
+                    _ => budget.stop(),
+                }
+                return;
+            }
+        });
+        if let Err(error) = spawned {
+            log::error!("can't wait for the budget answer: {error}");
+        }
+    }
+}
+
+/// Seats: copies at once per node, agents at once per run.
+pub(crate) struct Gates(Arc<Seats>);
+
+struct Seats {
+    /// Copies at once by node.
+    copies: HashMap<NodePath, usize>,
+    max_agents: usize,
+    taken: Mutex<SeatsTaken>,
+    freed: Condvar,
+}
+
+#[derive(Default)]
+struct SeatsTaken {
+    total: usize,
+    by_node: HashMap<NodePath, usize>,
+}
+
+impl Default for Gates {
+    /// No limits worth the name (a run of no flow).
+    fn default() -> Self {
+        Self(Arc::new(Seats { copies: HashMap::new(), max_agents: usize::MAX, taken: Mutex::default(), freed: Condvar::new() }))
+    }
+}
+
+impl Gates {
+    /// The gates of a run of `compiled`: each agent node's copies at once
+    /// and the flow's agents at once.
+    pub fn new(compiled: &Compiled) -> Self {
+        let copies = compiled.agents.iter().map(|(path, agent)| (path.clone(), usize::from(agent.copies.max(1)))).collect();
+        let max_agents = usize::from(compiled.limits.max_agents.max(1));
+        Self(Arc::new(Seats { copies, max_agents, taken: Mutex::default(), freed: Condvar::new() }))
+    }
+
+    /// Wait for a seat for a copy of `node` (its `copies` and the run's
+    /// `max_agents`); `None` when `abort` fired first.
+    pub fn admit(&self, node: &NodePath, abort: &AbortSignal) -> Option<Admission> {
+        let seats = &self.0;
+        let copies = seats.copies.get(node).copied().unwrap_or(usize::MAX);
+        let mut taken = seats.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let of_node = taken.by_node.get(node).copied().unwrap_or(0);
+            if of_node < copies && taken.total < seats.max_agents {
+                taken.total += 1;
+                *taken.by_node.entry(node.clone()).or_default() += 1;
+                return Some(Admission { seats: self.0.clone(), node: node.clone() });
+            }
+            if abort.is_aborted() {
+                return None;
+            }
+            taken = seats.freed.wait_timeout(taken, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Copies of `node` running now, and agents of the run.
+    pub fn running(&self, node: &NodePath) -> (usize, usize) {
+        let taken = self.0.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        (taken.by_node.get(node).copied().unwrap_or(0), taken.total)
+    }
+}
+
+/// A held seat; dropping it frees it.
+pub(crate) struct Admission {
+    seats: Arc<Seats>,
+    node: NodePath,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut taken = self.seats.taken.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.total = taken.total.saturating_sub(1);
+        if let Some(count) = taken.by_node.get_mut(&self.node) {
+            *count = count.saturating_sub(1);
+        }
+        drop(taken);
+        self.seats.freed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests;

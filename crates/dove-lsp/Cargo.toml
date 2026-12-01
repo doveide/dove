@@ -1,0 +1,28 @@
+[package]
+name = "dove-lsp"
+description = "Language-server client for dove: JSON-RPC over a server's stdio, supervised and restarted on crash; the registry of servers dove knows, finding them and installing them into dove's own folder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dove-build.workspace = true
+dove-home.workspace = true
+log.workspace = true
+lsp-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+# servers.toml, the registry.
+toml = "0.8"
+# Server installs: downloads, their checksums and archives.
+ureq.workspace = true
+sha2.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

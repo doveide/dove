@@ -1,0 +1,15 @@
+[package]
+name = "dove-disasm"
+description = "Disassembly for dove: native binaries (PE/ELF/Mach-O) through llvm-objdump, source lines from DWARF and PDB, control flow, loops and their analysis (llvm-mca), jump-arrow lanes, compiler IR and optimisation remarks, and the profiler's hot-instruction samples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-build.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+object = { version = "0.37", default-features = false, features = ["read", "std", "compression"] }
+gimli = { version = "0.32", default-features = false, features = ["read", "std"] }
+pdb = { package = "pdb2", version = "0.9" }

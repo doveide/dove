@@ -1,0 +1,14 @@
+[package]
+name = "dove-terminal"
+description = "Terminal emulator view for dove: alacritty_terminal grid + PTY rendered with GPUI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+alacritty_terminal.workspace = true
+anyhow.workspace = true
+log.workspace = true
+smol.workspace = true

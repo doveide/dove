@@ -1,0 +1,2462 @@
+//! Flock's coordination bus: how the agents of a run (the session root and
+//! every subagent it spawns) talk and divide the work. An in-process
+//! mailbox per agent, plus conversations, briefings, questions, a shared
+//! task board, presence and handoffs, all local.
+//!
+//! - **Members.** Every live agent joins the process-global [`Hub`] with a
+//!   name unique in its run (roots are unique across runs: `Flock`,
+//!   `Flock-2`, ...), its role, its parent and its model. A subagent that
+//!   yields leaves; it stays listed as `done`, and messages to it fail.
+//! - **Conversations.** `#flock` (everyone in the run), team channels
+//!   (`#<name>`, created by a lead or the orchestrator), direct messages
+//!   (names, `@parent`, `@children`, `@<role>`) and threads (`reply_to`).
+//! - **Delivery.** A message is stored in SQLite (`messages`, with one
+//!   `message_recipients` row per recipient carrying `delivered_at`,
+//!   `read_at` and `acked_at`), queued in the recipient's mailbox (capped at
+//!   [`MAILBOX_CAP`]) and the recipient is pinged. A busy agent gets a short
+//!   briefing digest of its new messages at its next step boundary (marked
+//!   delivered); an idle root is woken with a turn unless its wake flag is
+//!   off; a pending `inbox` or `ask_agent` wait takes it directly.
+//! - **Questions.** `ask_agent` blocks (with a timeout) until the target
+//!   `answer`s; a late answer arrives like any message.
+//! - **Results.** A finishing worker sends its parent its whole report
+//!   (kind `result`) and leaves; briefings show a summary of it.
+//!   `wait_agents` blocks until the awaited workers finish or other mail
+//!   arrives, and returns the results and the mail. Mail holds it a moment
+//!   longer, so that messages arriving together are read together; a
+//!   question or a handoff ends it at once.
+//! - **Board.** A per-run task list (`T-n`, open → claimed → done/dropped):
+//!   a claim is exclusive and one agent holds one claim at a time.
+//! - **Flock flows.** A user's flow says who may talk: parents and children
+//!   always, other agents only over its can-talk wires (copies of one node
+//!   through a loop on it). Recipients outside the run's [`TalkPolicy`] are
+//!   refused, and rosters list only reachable agents. The user, writing as
+//!   the lead, is never filtered; the built-in flow (no policy) is open.
+//!
+//! The UI sees `Event::AgentMessage` and `Event::TaskBoard` on the session
+//! of every run involved.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{
+        Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use dove_agent_model::{BoardTask, Event, FlowEvent, MessageKind, Pulse, TaskState};
+use dove_llm::{AbortSignal, Content, Message, ToolResultMessage};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::{
+    agent_loop::{Emit, now_ms},
+    flow::{Kin, NodePath, RunId, TalkPolicy},
+    session::{Entry, EntryBody, SessionStore},
+};
+
+/// Undelivered messages kept per agent; the oldest go first beyond it (they
+/// stay unread in the database, for `inbox`).
+pub(crate) const MAILBOX_CAP: usize = 100;
+/// A briefing's size budget, about 1.5k tokens.
+pub(crate) const BRIEFING_CHARS: usize = 6000;
+/// One message's excerpt in a briefing.
+const BRIEFING_ITEM_CHARS: usize = 700;
+/// A result's summary in a briefing (the report itself is never cut).
+const RESULT_SUMMARY_CHARS: usize = 300;
+/// The channel of everyone in a run.
+pub(crate) const FLOCK_CHANNEL: &str = "#flock";
+/// The name roots take (`Flock`, `Flock-2`, ...).
+const ROOT_NAME: &str = "Flock";
+/// How often waits look at the abort signal.
+const POLL: Duration = Duration::from_millis(50);
+/// How long after its first message `wait_agents` goes on, for more to
+/// come: agents that finish together write together, and every return costs
+/// the waiting agent a request.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// Pings an agent's thread that mail arrived.
+pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
+
+/// What an agent is doing, as peers see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Presence {
+    Starting,
+    Working,
+    /// Blocked until the user answers its approval request.
+    Approval,
+    Idle,
+    /// Gone: a subagent that yielded.
+    Done,
+}
+
+/// How a message reached one recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Receipt {
+    /// A pending `inbox`/`ask_agent` wait took it.
+    Waiting,
+    /// Busy: it sees it at its next step.
+    NextStep,
+    /// Idle: woken with a turn.
+    Woken,
+    /// Idle, not taking wake-ups (or not started yet): it sees it on its next turn.
+    Queued,
+}
+
+impl Receipt {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Receipt::Waiting => "received by its wait",
+            Receipt::NextStep => "working; sees it at its next step",
+            Receipt::Woken => "was idle; woken",
+            Receipt::Queued => "queued; sees it on its next turn",
+        }
+    }
+}
+
+/// A message as stored, with the reading recipient's state when it was
+/// fetched for one.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Stored {
+    pub id: i64,
+    pub session: String,
+    /// `#flock`, `#<team>` or `dm:<names>`.
+    pub conversation: String,
+    pub from: String,
+    /// The channel, or the recipients' names joined by `, `.
+    pub to: String,
+    pub kind: MessageKind,
+    pub body: String,
+    pub reply_to: Option<i64>,
+    pub requires_ack: bool,
+    pub created_at: i64,
+    pub delivered_at: Option<i64>,
+    pub read_at: Option<i64>,
+    pub acked_at: Option<i64>,
+}
+
+impl Stored {
+    fn is_channel(&self) -> bool {
+        self.conversation.starts_with('#')
+    }
+}
+
+/// What `send` did.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Sent {
+    pub id: i64,
+    /// `#flock`, `#<team>`, or `None` for a direct message.
+    pub channel: Option<String>,
+    pub receipts: Vec<(Arc<str>, Receipt)>,
+}
+
+/// How `ask` ended.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Asked {
+    Answered { question: i64, answer: Stored },
+    TimedOut { question: i64, to: Arc<str> },
+}
+
+/// What `wait_agents` collected.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AgentsWaited {
+    /// Unread results of finished workers, oldest first.
+    pub results: Vec<Stored>,
+    /// Every other unread message.
+    pub mail: Vec<Stored>,
+    /// The awaited workers still running.
+    pub running: Vec<Arc<str>>,
+    pub timed_out: bool,
+}
+
+/// An agent of a run as the database remembers it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedAgent {
+    pub name: String,
+    /// Its definition (`worker`, `runner`, ...).
+    pub agent: String,
+    pub role: Option<String>,
+    pub task: String,
+    /// `running`, `done`, `failed` or `interrupted`.
+    pub status: String,
+    /// Its last tool call's title.
+    pub activity: Option<String>,
+    /// Files it changed.
+    pub files: Vec<String>,
+    /// The preamble it ran with (the spawner's role block), which a revival
+    /// runs with again; `None` in a row saved before preambles were kept.
+    pub preamble: Option<String>,
+    /// The peers its prompt block named when it started, likewise.
+    pub peers: Option<String>,
+}
+
+/// How an agent left the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum End {
+    /// It yielded.
+    Done,
+    Failed,
+    /// Stopped before finishing (cancel, crash, its parent ended).
+    Stopped,
+}
+
+/// `task_claim`'s outcome.
+enum Claim {
+    Claimed,
+    Yours,
+    HeldBy(String),
+    Closed(TaskState),
+    Missing,
+}
+
+// ===== the database =====
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id   TEXT NOT NULL,
+    conversation TEXT NOT NULL,
+    from_agent   TEXT NOT NULL,
+    to_agent     TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    reply_to     INTEGER,
+    thread_id    INTEGER,
+    requires_ack INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_session ON messages(session_id, id);
+CREATE INDEX IF NOT EXISTS messages_reply ON messages(reply_to);
+
+CREATE TABLE IF NOT EXISTS message_recipients (
+    message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    session_id   TEXT NOT NULL,
+    agent        TEXT NOT NULL,
+    delivered_at INTEGER,
+    read_at      INTEGER,
+    acked_at     INTEGER,
+    PRIMARY KEY (message_id, session_id, agent)
+);
+CREATE INDEX IF NOT EXISTS message_recipients_agent ON message_recipients(session_id, agent, read_at);
+
+CREATE TABLE IF NOT EXISTS flock_tasks (
+    session_id TEXT NOT NULL,
+    number     INTEGER NOT NULL,
+    title      TEXT NOT NULL,
+    detail     TEXT,
+    status     TEXT NOT NULL,
+    claimed_by TEXT,
+    note       TEXT,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, number)
+);
+
+CREATE TABLE IF NOT EXISTS flock_agents (
+    session_id TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    agent      TEXT NOT NULL,
+    role       TEXT,
+    task       TEXT NOT NULL,
+    status     TEXT NOT NULL,
+    activity   TEXT,
+    files      TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL,
+    preamble   TEXT,
+    peers      TEXT,
+    PRIMARY KEY (session_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS flock_entries (
+    session_id TEXT NOT NULL,
+    agent      TEXT NOT NULL,
+    seq        INTEGER NOT NULL,
+    entry      TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent, seq)
+);
+";
+
+const COLUMNS: &str =
+    "m.id, m.session_id, m.conversation, m.from_agent, m.to_agent, m.kind, m.body, m.reply_to, m.requires_ack, m.created_at";
+const RECIPIENT_COLUMNS: &str = "r.delivered_at, r.read_at, r.acked_at";
+
+/// A message to store.
+struct NewMessage<'a> {
+    session: &'a str,
+    conversation: &'a str,
+    from: &'a str,
+    to: &'a str,
+    kind: MessageKind,
+    body: &'a str,
+    reply_to: Option<i64>,
+    requires_ack: bool,
+    at: i64,
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    Delivered,
+    Read,
+    Acked,
+}
+
+/// Create the bus tables in `db`; `flock_agents` of a database created
+/// before its newer columns gets them in place.
+fn create_schema(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(SCHEMA)?;
+    for column in ["preamble", "peers"] {
+        let present = db.prepare("SELECT 1 FROM pragma_table_info('flock_agents') WHERE name = ?1")?.exists([column])?;
+        if !present {
+            db.execute_batch(&format!("ALTER TABLE flock_agents ADD COLUMN {column} TEXT"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The bus tables: in `dove.db` on the [`SessionStore`]'s own connection
+/// (so the two never race each other's transactions), or in memory.
+pub(crate) enum Store {
+    Sessions(Arc<SessionStore>),
+    Memory(Mutex<Connection>),
+}
+
+impl Store {
+    pub fn sessions(sessions: Arc<SessionStore>) -> anyhow::Result<Self> {
+        create_schema(&sessions.connection())?;
+        Ok(Self::Sessions(sessions))
+    }
+
+    pub fn memory() -> Self {
+        let db = Connection::open_in_memory().expect("SQLite opens in memory");
+        db.pragma_update(None, "foreign_keys", true).expect("foreign keys switch on");
+        create_schema(&db).expect("the bus schema applies");
+        Self::Memory(Mutex::new(db))
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        match self {
+            Store::Sessions(sessions) => sessions.connection(),
+            Store::Memory(db) => db.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+
+    /// Store `message` for `recipients` (session, name); its id.
+    fn insert(&self, message: &NewMessage<'_>, recipients: &[(String, Arc<str>)]) -> anyhow::Result<i64> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let thread: Option<i64> = match message.reply_to {
+            Some(parent) => tx
+                .query_row("SELECT COALESCE(thread_id, id) FROM messages WHERE id = ?1", [parent], |row| row.get(0))
+                .optional()?,
+            None => None,
+        };
+        tx.execute(
+            "INSERT INTO messages (session_id, conversation, from_agent, to_agent, kind, body, reply_to, thread_id, \
+             requires_ack, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                message.session,
+                message.conversation,
+                message.from,
+                message.to,
+                kind_name(message.kind),
+                message.body,
+                message.reply_to,
+                thread,
+                message.requires_ack,
+                message.at,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        for (session, agent) in recipients {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_recipients (message_id, session_id, agent) VALUES (?1, ?2, ?3)",
+                params![id, session, &**agent],
+            )?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn message(&self, id: i64) -> anyhow::Result<Option<Stored>> {
+        let query = format!("SELECT {COLUMNS}, NULL, NULL, NULL FROM messages m WHERE m.id = ?1");
+        Ok(self.db().query_row(&query, [id], stored_row).optional()?)
+    }
+
+    /// Messages `ids` as received by `agent`, in id order (unknown ones left out).
+    fn received(&self, session: &str, agent: &str, ids: &[i64]) -> anyhow::Result<Vec<Stored>> {
+        let db = self.db();
+        let query = format!(
+            "SELECT {COLUMNS}, {RECIPIENT_COLUMNS} FROM messages m JOIN message_recipients r ON r.message_id = m.id \
+             WHERE m.id = ?1 AND r.session_id = ?2 AND r.agent = ?3"
+        );
+        let mut statement = db.prepare_cached(&query)?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(row) = statement.query_row(params![id, session, agent], stored_row).optional()? {
+                out.push(row);
+            }
+        }
+        out.sort_by_key(|message| message.id);
+        Ok(out)
+    }
+
+    fn mark(&self, session: &str, agent: &str, ids: &[i64], mark: Mark, at: i64) -> anyhow::Result<()> {
+        let sql = match mark {
+            Mark::Delivered => "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4)",
+            Mark::Read => {
+                "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4), read_at = COALESCE(read_at, ?4)"
+            },
+            Mark::Acked => {
+                "UPDATE message_recipients SET delivered_at = COALESCE(delivered_at, ?4), read_at = COALESCE(read_at, ?4), \
+                 acked_at = COALESCE(acked_at, ?4)"
+            },
+        };
+        let sql = format!("{sql} WHERE message_id = ?1 AND session_id = ?2 AND agent = ?3");
+        let db = self.db();
+        let mut statement = db.prepare_cached(&sql)?;
+        for id in ids {
+            statement.execute(params![id, session, agent, at])?;
+        }
+        Ok(())
+    }
+
+    /// `agent`'s messages, oldest first: the newest `limit` (unread only, or all).
+    pub fn inbox(&self, session: &str, agent: &str, unread_only: bool, limit: usize) -> anyhow::Result<Vec<Stored>> {
+        let query = format!(
+            "SELECT {COLUMNS}, {RECIPIENT_COLUMNS} FROM messages m JOIN message_recipients r ON r.message_id = m.id \
+             WHERE r.session_id = ?1 AND r.agent = ?2 AND (?3 = 0 OR r.read_at IS NULL) ORDER BY m.id DESC LIMIT ?4"
+        );
+        let db = self.db();
+        let mut statement = db.prepare_cached(&query)?;
+        let rows = statement.query_map(params![session, agent, unread_only, limit as i64], stored_row)?;
+        let mut out = rows.collect::<Result<Vec<_>, _>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Messages whose text, sender or recipients contain `query`, newest
+    /// first; within `session` when given.
+    pub fn search(&self, session: Option<&str>, query: &str, limit: usize) -> anyhow::Result<Vec<Stored>> {
+        let escaped = query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let sql = format!(
+            "SELECT {COLUMNS}, NULL, NULL, NULL FROM messages m WHERE (?1 IS NULL OR m.session_id = ?1) AND \
+             (m.body LIKE ?2 ESCAPE '\\' OR m.from_agent LIKE ?2 ESCAPE '\\' OR m.to_agent LIKE ?2 ESCAPE '\\') \
+             ORDER BY m.id DESC LIMIT ?3"
+        );
+        let db = self.db();
+        let mut statement = db.prepare_cached(&sql)?;
+        let rows = statement.query_map(params![session, pattern, limit as i64], stored_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Whether `agent` received message `id`.
+    fn is_recipient(&self, session: &str, agent: &str, id: i64) -> anyhow::Result<bool> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT 1 FROM message_recipients WHERE message_id = ?1 AND session_id = ?2 AND agent = ?3",
+                params![id, session, agent],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// The answer to question `id`, if any.
+    fn answer_of(&self, id: i64) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .db()
+            .query_row("SELECT id FROM messages WHERE kind = 'answer' AND reply_to = ?1 LIMIT 1", [id], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// A provisional session id became the real one.
+    fn rename_session(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for table in ["messages", "message_recipients", "flock_tasks", "flock_agents", "flock_entries"] {
+            tx.execute(&format!("UPDATE {table} SET session_id = ?2 WHERE session_id = ?1"), params![old, new])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ----- agents and their transcripts -----
+
+    /// An agent of the run started (or was revived): `running`.
+    fn agent_started(&self, session: &str, name: &str, agent: &str, role: Option<&str>, task: &str, at: i64) -> anyhow::Result<()> {
+        self.db().execute(
+            "INSERT INTO flock_agents (session_id, name, agent, role, task, status, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6) \
+             ON CONFLICT (session_id, name) DO UPDATE SET agent = ?3, role = ?4, task = ?5, status = 'running', updated_at = ?6",
+            params![session, name, agent, role, task, at],
+        )?;
+        Ok(())
+    }
+
+    fn agent_ended(&self, session: &str, name: &str, status: &str, at: i64) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flock_agents SET status = ?3, updated_at = ?4 WHERE session_id = ?1 AND name = ?2",
+            params![session, name, status, at],
+        )?;
+        Ok(())
+    }
+
+    /// Keep `text` in `column` (`preamble` or `peers`) of `name`'s row: what
+    /// a revival needs to run with the system prompt it had.
+    fn agent_prompt_part(&self, session: &str, name: &str, column: &str, text: &str) -> anyhow::Result<()> {
+        self.db().execute(
+            &format!("UPDATE flock_agents SET {column} = ?3 WHERE session_id = ?1 AND name = ?2"),
+            params![session, name, text],
+        )?;
+        Ok(())
+    }
+
+    /// What it did last, and the files it changed (added to the ones
+    /// before).
+    fn agent_activity(&self, session: &str, name: &str, activity: &str, files: &[String], at: i64) -> anyhow::Result<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let known: Option<String> = tx
+            .query_row("SELECT files FROM flock_agents WHERE session_id = ?1 AND name = ?2", params![session, name], |row| row.get(0))
+            .optional()?;
+        let mut all: Vec<String> = known.unwrap_or_default().lines().map(str::to_owned).collect();
+        for file in files {
+            if !all.contains(file) {
+                all.push(file.clone());
+            }
+        }
+        tx.execute(
+            "UPDATE flock_agents SET activity = ?3, files = ?4, updated_at = ?5 WHERE session_id = ?1 AND name = ?2",
+            params![session, name, activity, all.join("\n"), at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn saved_agents(&self, session: &str) -> anyhow::Result<Vec<SavedAgent>> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT name, agent, role, task, status, activity, files, preamble, peers FROM flock_agents \
+             WHERE session_id = ?1 ORDER BY updated_at",
+        )?;
+        let rows = statement.query_map([session], |row| {
+            Ok(SavedAgent {
+                name: row.get(0)?,
+                agent: row.get(1)?,
+                role: row.get(2)?,
+                task: row.get(3)?,
+                status: row.get(4)?,
+                activity: row.get(5)?,
+                files: row.get::<_, String>(6)?.lines().map(str::to_owned).collect(),
+                preamble: row.get(7)?,
+                peers: row.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Every `running` agent of `session` (none is, after a restart) is
+    /// `interrupted`.
+    fn interrupt_running(&self, session: &str, at: i64) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flock_agents SET status = 'interrupted', updated_at = ?2 WHERE session_id = ?1 AND status = 'running'",
+            params![session, at],
+        )?;
+        Ok(())
+    }
+
+    fn save_entry(&self, session: &str, agent: &str, seq: i64, entry: &str) -> anyhow::Result<()> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO flock_entries (session_id, agent, seq, entry) VALUES (?1, ?2, ?3, ?4)",
+            params![session, agent, seq, entry],
+        )?;
+        Ok(())
+    }
+
+    fn entries(&self, session: &str, agent: &str) -> anyhow::Result<Vec<String>> {
+        let db = self.db();
+        let mut statement =
+            db.prepare_cached("SELECT entry FROM flock_entries WHERE session_id = ?1 AND agent = ?2 ORDER BY seq")?;
+        let rows = statement.query_map(params![session, agent], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Remove every trace of `agent` in `session`: its row, its transcript,
+    /// what it sent (whose ids it returns) and was sent; its claims open
+    /// again (true when it held one).
+    fn forget_agent(&self, session: &str, agent: &str, at: i64) -> anyhow::Result<(Vec<i64>, bool)> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let sent = {
+            let mut statement = tx.prepare("SELECT id FROM messages WHERE session_id = ?1 AND from_agent = ?2")?;
+            let rows = statement.query_map(params![session, agent], |row| row.get(0))?;
+            rows.collect::<Result<Vec<i64>, _>>()?
+        };
+        tx.execute(
+            "DELETE FROM message_recipients WHERE message_id IN \
+             (SELECT id FROM messages WHERE session_id = ?1 AND from_agent = ?2) OR (session_id = ?1 AND agent = ?2)",
+            params![session, agent],
+        )?;
+        tx.execute("DELETE FROM messages WHERE session_id = ?1 AND from_agent = ?2", params![session, agent])?;
+        tx.execute("DELETE FROM flock_agents WHERE session_id = ?1 AND name = ?2", params![session, agent])?;
+        tx.execute("DELETE FROM flock_entries WHERE session_id = ?1 AND agent = ?2", params![session, agent])?;
+        let released = tx.execute(
+            "UPDATE flock_tasks SET status = 'open', claimed_by = NULL, updated_at = ?3 \
+             WHERE session_id = ?1 AND claimed_by = ?2 AND status = 'claimed'",
+            params![session, agent, at],
+        )?;
+        tx.commit()?;
+        Ok((sent, released > 0))
+    }
+
+    // ----- the board -----
+
+    fn task_add(&self, session: &str, title: &str, detail: Option<&str>, by: &str, at: i64) -> anyhow::Result<BoardTask> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        let number: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(number), 0) + 1 FROM flock_tasks WHERE session_id = ?1",
+            [session],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO flock_tasks (session_id, number, title, detail, status, created_by, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6, ?6)",
+            params![session, number, title, detail, by, at],
+        )?;
+        tx.commit()?;
+        Ok(BoardTask {
+            id: task_ref(number).into(),
+            title: title.to_owned(),
+            detail: detail.map(str::to_owned),
+            status: TaskState::Open,
+            claimed_by: None,
+            note: None,
+        })
+    }
+
+    pub fn tasks(&self, session: &str) -> anyhow::Result<Vec<BoardTask>> {
+        let db = self.db();
+        let mut statement = db.prepare_cached(
+            "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks WHERE session_id = ?1 ORDER BY number",
+        )?;
+        let rows = statement.query_map([session], task_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn task(&self, session: &str, number: i64) -> anyhow::Result<Option<BoardTask>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks WHERE session_id = ?1 AND number = ?2",
+                params![session, number],
+                task_row,
+            )
+            .optional()?)
+    }
+
+    /// The task `agent` holds.
+    fn claimed_by(&self, session: &str, agent: &str) -> anyhow::Result<Option<BoardTask>> {
+        Ok(self
+            .db()
+            .query_row(
+                "SELECT number, title, detail, status, claimed_by, note FROM flock_tasks \
+                 WHERE session_id = ?1 AND claimed_by = ?2 AND status = 'claimed' ORDER BY number LIMIT 1",
+                params![session, agent],
+                task_row,
+            )
+            .optional()?)
+    }
+
+    /// Claim `number` for `agent` when it is open (one conditional update,
+    /// so two claimers can't both win).
+    fn claim(&self, session: &str, number: i64, agent: &str, at: i64) -> anyhow::Result<Claim> {
+        let changed = self.db().execute(
+            "UPDATE flock_tasks SET status = 'claimed', claimed_by = ?3, updated_at = ?4 \
+             WHERE session_id = ?1 AND number = ?2 AND status = 'open'",
+            params![session, number, agent, at],
+        )?;
+        if changed == 1 {
+            return Ok(Claim::Claimed);
+        }
+        Ok(match self.task(session, number)? {
+            None => Claim::Missing,
+            Some(task) if task.status == TaskState::Claimed => match task.claimed_by {
+                Some(holder) if *holder == *agent => Claim::Yours,
+                holder => Claim::HeldBy(holder.map(|h| h.to_string()).unwrap_or_default()),
+            },
+            Some(task) => Claim::Closed(task.status),
+        })
+    }
+
+    fn set_task(
+        &self,
+        session: &str,
+        number: i64,
+        status: TaskState,
+        claimed_by: Option<&str>,
+        note: Option<&str>,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flock_tasks SET status = ?3, claimed_by = ?4, note = COALESCE(?5, note), updated_at = ?6 \
+             WHERE session_id = ?1 AND number = ?2",
+            params![session, number, state_name(status), claimed_by, note, at],
+        )?;
+        Ok(())
+    }
+}
+
+fn stored_row(row: &Row<'_>) -> rusqlite::Result<Stored> {
+    Ok(Stored {
+        id: row.get(0)?,
+        session: row.get(1)?,
+        conversation: row.get(2)?,
+        from: row.get(3)?,
+        to: row.get(4)?,
+        kind: parse_kind(&row.get::<_, String>(5)?),
+        body: row.get(6)?,
+        reply_to: row.get(7)?,
+        requires_ack: row.get(8)?,
+        created_at: row.get(9)?,
+        delivered_at: row.get(10)?,
+        read_at: row.get(11)?,
+        acked_at: row.get(12)?,
+    })
+}
+
+fn task_row(row: &Row<'_>) -> rusqlite::Result<BoardTask> {
+    Ok(BoardTask {
+        id: task_ref(row.get(0)?).into(),
+        title: row.get(1)?,
+        detail: row.get(2)?,
+        status: parse_state(&row.get::<_, String>(3)?),
+        claimed_by: row.get::<_, Option<String>>(4)?.map(Into::into),
+        note: row.get(5)?,
+    })
+}
+
+fn kind_name(kind: MessageKind) -> &'static str {
+    match kind {
+        MessageKind::Message => "message",
+        MessageKind::Question => "question",
+        MessageKind::Answer => "answer",
+        MessageKind::Handoff => "handoff",
+        MessageKind::Result => "result",
+    }
+}
+
+fn parse_kind(name: &str) -> MessageKind {
+    match name {
+        "question" => MessageKind::Question,
+        "answer" => MessageKind::Answer,
+        "handoff" => MessageKind::Handoff,
+        "result" => MessageKind::Result,
+        _ => MessageKind::Message,
+    }
+}
+
+/// A question or a handoff: someone is held up until it is read.
+fn is_urgent(kind: MessageKind) -> bool {
+    matches!(kind, MessageKind::Question | MessageKind::Handoff)
+}
+
+fn state_name(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Open => "open",
+        TaskState::Claimed => "claimed",
+        TaskState::Done => "done",
+        TaskState::Dropped => "dropped",
+    }
+}
+
+fn parse_state(name: &str) -> TaskState {
+    match name {
+        "claimed" => TaskState::Claimed,
+        "done" => TaskState::Done,
+        "dropped" => TaskState::Dropped,
+        _ => TaskState::Open,
+    }
+}
+
+pub(crate) fn task_ref(number: i64) -> String {
+    format!("T-{number}")
+}
+
+/// `T-3`, `t-3`, `3` → 3.
+pub(crate) fn parse_task_ref(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let digits = text.strip_prefix("T-").or_else(|| text.strip_prefix("t-")).unwrap_or(text);
+    digits.parse().ok().filter(|n| *n > 0)
+}
+
+/// `12`, `#12` → 12.
+pub(crate) fn parse_message_ref(text: &str) -> Option<i64> {
+    text.trim().trim_start_matches('#').parse().ok().filter(|n| *n > 0)
+}
+
+// ===== the hub =====
+
+struct Seat {
+    run: u64,
+    name: Arc<str>,
+    role: Arc<str>,
+    parent: Option<u64>,
+    model: Arc<str>,
+    presence: Presence,
+    wake: bool,
+    notify: Option<Notify>,
+    /// Message ids not yet in its context, oldest first.
+    pending: VecDeque<i64>,
+    /// Running `inbox`/`ask_agent`/`wait_agents` waits.
+    waiting: usize,
+    /// Messages other than results it has received: `wait_agents` returns
+    /// early when this moves.
+    mail: u64,
+    /// The questions and handoffs among them: those end it at once.
+    urgent: u64,
+    /// The Flock flow node it is a copy of (`None`: the conductor, or a
+    /// session outside flows).
+    node: Option<NodePath>,
+}
+
+struct Run {
+    /// The root's session id (provisional until the session is created).
+    session: String,
+    store: Arc<Store>,
+    /// The root session's UI.
+    emit: Emit,
+    /// Team channels (`#ui`) and their members.
+    channels: BTreeMap<String, BTreeSet<u64>>,
+    /// What a resumed run found interrupted, for the lead's first briefing.
+    notice: Option<String>,
+    /// Who may message whom (a user's Flock flow); `None`: anyone.
+    talk: Option<Arc<TalkPolicy>>,
+    /// The flow run its agents work in now, for the live view's message
+    /// pulses.
+    flow_run: Option<RunId>,
+}
+
+#[derive(Default)]
+struct State {
+    next: u64,
+    seats: HashMap<u64, Seat>,
+    runs: HashMap<u64, Run>,
+    /// Bus stores by the session store they live in (0: in memory).
+    stores: HashMap<usize, Weak<Store>>,
+    /// Questions an `ask_agent` is waiting on (by store and message id, as
+    /// ids are per database) → the answer, once given.
+    asks: HashMap<(usize, i64), Option<i64>>,
+    /// Bumped by every message, answer and departure: waits look again.
+    version: u64,
+}
+
+/// Who a message goes to.
+enum Target {
+    Channel { name: String, keys: Vec<u64> },
+    Direct(Vec<u64>),
+}
+
+/// The process-global bus.
+pub(crate) struct Hub {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+static GLOBAL: LazyLock<Arc<Hub>> = LazyLock::new(Hub::new);
+
+impl Hub {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(State::default()), changed: Condvar::new() })
+    }
+
+    pub fn global() -> Arc<Self> {
+        GLOBAL.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A session root joins with a run of its own: messages and the board
+    /// live in `sessions`' database (in memory without one). `session` is
+    /// the session id when it exists already (resume: its board and
+    /// messages carry on). Runs on one session store share its bus store,
+    /// so messages between them are found on both ends.
+    pub fn join_root(
+        self: &Arc<Self>,
+        sessions: Option<Arc<SessionStore>>,
+        session: Option<&str>,
+        emit: Emit,
+    ) -> Arc<Member> {
+        let mut st = self.lock();
+        let slot = sessions.as_ref().map_or(0, |sessions| Arc::as_ptr(sessions) as usize);
+        let store = match st.stores.get(&slot).and_then(Weak::upgrade) {
+            Some(store) => store,
+            None => {
+                let store = match sessions.map(Store::sessions) {
+                    Some(Ok(store)) => Arc::new(store),
+                    Some(Err(error)) => {
+                        log::warn!("flock: can't create the bus tables: {error:#}; messages stay in memory");
+                        Arc::new(Store::memory())
+                    },
+                    None => Arc::new(Store::memory()),
+                };
+                st.stores.retain(|_, weak| weak.strong_count() > 0);
+                st.stores.insert(slot, Arc::downgrade(&store));
+                store
+            },
+        };
+        st.next += 1;
+        let key = st.next;
+        let mut name: Arc<str> = ROOT_NAME.into();
+        let mut n = 2;
+        while st.seats.values().any(|seat| seat.parent.is_none() && seat.name.eq_ignore_ascii_case(&name)) {
+            name = format!("{ROOT_NAME}-{n}").into();
+            n += 1;
+        }
+        let resumed = session.is_some();
+        let session = session.map_or_else(|| format!("run-{}", uuid::Uuid::now_v7()), str::to_owned);
+        let notice = if resumed { recover(&store, &session) } else { None };
+        let run = Run { session, store, emit, channels: BTreeMap::new(), notice, talk: None, flow_run: None };
+        if run.notice.is_some() {
+            emit_board(&run);
+        }
+        st.runs.insert(key, run);
+        st.seats.insert(key, seat(key, name.clone(), "lead".into(), None, ""));
+        Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), prompt: OnceLock::new() })
+    }
+
+    fn join_child(self: &Arc<Self>, parent: u64, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
+        let mut st = self.lock();
+        let run = st.seats.get(&parent).map_or(0, |seat| seat.run);
+        st.next += 1;
+        let key = st.next;
+        let base = name.trim().trim_start_matches(['@', '#']);
+        let base = if base.is_empty() { "agent" } else { base };
+        let mut unique: Arc<str> = base.into();
+        let mut n = 2;
+        // Finished agents keep their name: a revived one takes it back.
+        while st.seats.values().any(|seat| seat.run == run && seat.presence != Presence::Done && seat.name.eq_ignore_ascii_case(&unique)) {
+            unique = format!("{base}-{n}").into();
+            n += 1;
+        }
+        let mut seat = seat(run, unique.clone(), role.into(), Some(parent), model);
+        seat.node = node;
+        st.seats.insert(key, seat);
+        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), prompt: OnceLock::new() })
+    }
+
+    fn leave(&self, key: u64, end: End) {
+        let mut st = self.lock();
+        let Some(seat) = st.seats.get_mut(&key) else { return };
+        let run = seat.run;
+        if seat.parent.is_none() {
+            st.runs.remove(&run);
+            st.seats.retain(|_, seat| seat.run != run);
+        } else {
+            seat.presence = Presence::Done;
+            seat.notify = None;
+            seat.pending.clear();
+            let name = seat.name.clone();
+            let parent = seat.parent;
+            // The parent re-checks what it is waiting on (it may be idle
+            // with nothing left running).
+            if let Some(notify) = parent.and_then(|parent| st.seats.get(&parent)).and_then(|seat| seat.notify.clone()) {
+                notify();
+            }
+            // Work it held goes back on the board.
+            if let Some(run_state) = st.runs.get(&run) {
+                let (store, session) = (&run_state.store, &run_state.session);
+                let released = store.claimed_by(session, &name).ok().flatten();
+                if let Some(task) = released {
+                    let number = parse_task_ref(&task.id).unwrap_or_default();
+                    let note = match end {
+                        End::Done => format!("Released: @{name} finished without marking it done."),
+                        End::Failed | End::Stopped => format!("interrupted: @{name} stopped before finishing"),
+                    };
+                    if let Err(error) = store.set_task(session, number, TaskState::Open, None, Some(&note), now_ms()) {
+                        log::warn!("flock: can't release {}: {error:#}", task.id);
+                    }
+                    emit_board(run_state);
+                }
+                let status = match end {
+                    End::Done => "done",
+                    End::Failed => "failed",
+                    End::Stopped => "interrupted",
+                };
+                if let Err(error) = store.agent_ended(session, &name, status, now_ms()) {
+                    log::warn!("flock: can't record how @{name} ended: {error:#}");
+                }
+            }
+        }
+        st.version += 1;
+        self.changed.notify_all();
+    }
+
+    /// Wait until `check` yields, `deadline` passes or `abort` fires; the
+    /// member counts as waiting meanwhile.
+    fn wait_for<T>(
+        &self,
+        key: u64,
+        deadline: Instant,
+        abort: &AbortSignal,
+        mut check: impl FnMut(&mut State) -> Option<T>,
+    ) -> Waited<T> {
+        let mut st = self.lock();
+        if let Some(seat) = st.seats.get_mut(&key) {
+            seat.waiting += 1;
+        }
+        let mut seen = None;
+        let out = loop {
+            if seen != Some(st.version) {
+                seen = Some(st.version);
+                if let Some(found) = check(&mut st) {
+                    break Waited::Got(found);
+                }
+            }
+            if abort.is_aborted() {
+                break Waited::Aborted;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break Waited::TimedOut;
+            }
+            st = self.changed.wait_timeout(st, (deadline - now).min(POLL)).unwrap_or_else(PoisonError::into_inner).0;
+        };
+        if let Some(seat) = st.seats.get_mut(&key) {
+            seat.waiting = seat.waiting.saturating_sub(1);
+        }
+        out
+    }
+}
+
+enum Waited<T> {
+    Got(T),
+    TimedOut,
+    Aborted,
+}
+
+fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &str) -> Seat {
+    Seat {
+        run,
+        name,
+        role,
+        parent,
+        model: model.into(),
+        presence: Presence::Starting,
+        wake: true,
+        notify: None,
+        pending: VecDeque::new(),
+        waiting: 0,
+        mail: 0,
+        urgent: 0,
+        node: None,
+    }
+}
+
+/// A resumed run: agents the restart cut off are `interrupted`, and tasks
+/// still claimed (nobody is live yet) go back on the board. The notice for
+/// the lead's first briefing, when anything was interrupted.
+fn recover(store: &Store, session: &str) -> Option<String> {
+    let at = now_ms();
+    if let Err(error) = store.interrupt_running(session, at) {
+        log::warn!("flock: can't mark interrupted agents: {error:#}");
+    }
+    let mut freed = Vec::new();
+    for task in store.tasks(session).unwrap_or_default() {
+        if task.status != TaskState::Claimed {
+            continue;
+        }
+        let holder = task.claimed_by.as_deref().unwrap_or("?");
+        let note = format!("interrupted: @{holder} stopped before finishing");
+        let number = parse_task_ref(&task.id).unwrap_or_default();
+        match store.set_task(session, number, TaskState::Open, None, Some(&note), at) {
+            Ok(()) => freed.push(format!("{} \"{}\" (was @{holder})", task.id, task.title)),
+            Err(error) => log::warn!("flock: can't release {}: {error:#}", task.id),
+        }
+    }
+    let agents: Vec<SavedAgent> =
+        store.saved_agents(session).unwrap_or_default().into_iter().filter(|agent| agent.status == "interrupted").collect();
+    if freed.is_empty() && agents.is_empty() {
+        return None;
+    }
+    let mut text = "<flock-briefing>\nThe last run stopped before its agents finished.\n".to_owned();
+    if !freed.is_empty() {
+        let count = match freed.len() {
+            1 => "1 task was".to_owned(),
+            n => format!("{n} tasks were"),
+        };
+        text.push_str(&format!(
+            "{count} interrupted when dove stopped and {} open again: {}.\n",
+            if freed.len() == 1 { "is" } else { "are" },
+            freed.join(", ")
+        ));
+    }
+    if !agents.is_empty() {
+        text.push_str(
+            "Interrupted agents (revive one with `task` and `resume: \"<name>\"` on an item: it continues its own \
+             transcript with your new instruction):\n",
+        );
+        for agent in &agents {
+            text.push_str(&format!("- @{} ({}): {}", agent.name, agent.agent, excerpt(&agent.task, 200)));
+            if let Some(activity) = &agent.activity {
+                text.push_str(&format!("; last: {activity}"));
+            }
+            if !agent.files.is_empty() {
+                text.push_str(&format!("; changed: {}", agent.files.join(", ")));
+            }
+            text.push('\n');
+        }
+    }
+    text.push_str("</flock-briefing>");
+    Some(text)
+}
+
+/// Which database a run's message ids belong to.
+fn store_key(run: &Run) -> usize {
+    Arc::as_ptr(&run.store) as usize
+}
+
+fn emit_board(run: &Run) {
+    match run.store.tasks(&run.session) {
+        Ok(tasks) => (run.emit)(Event::TaskBoard { tasks }),
+        Err(error) => log::warn!("flock: can't read the board: {error:#}"),
+    }
+}
+
+/// A name as written (`@Task1`, `task1`) matches `name`.
+fn same_name(name: &str, written: &str) -> bool {
+    name.eq_ignore_ascii_case(written.trim().trim_start_matches('@'))
+}
+
+impl State {
+    fn seat(&self, key: u64) -> Option<&Seat> {
+        self.seats.get(&key)
+    }
+
+    fn run_of(&self, key: u64) -> Result<(&Seat, &Run), String> {
+        let seat = self.seats.get(&key).ok_or("You have left the Flock.")?;
+        let run = self.runs.get(&seat.run).ok_or("Your Flock run has ended.")?;
+        Ok((seat, run))
+    }
+
+    /// Everyone in `run`, oldest first.
+    fn members(&self, run: u64) -> Vec<u64> {
+        let mut keys: Vec<u64> = self.seats.iter().filter(|(_, seat)| seat.run == run).map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn live(&self, key: u64) -> bool {
+        self.seats.get(&key).is_some_and(|seat| seat.presence != Presence::Done)
+    }
+
+    /// `key` is below `ancestor` (its child, grandchild, ...).
+    fn descends_from(&self, key: u64, ancestor: u64) -> bool {
+        let mut parent = self.seats.get(&key).and_then(|seat| seat.parent);
+        while let Some(at) = parent {
+            if at == ancestor {
+                return true;
+            }
+            parent = self.seats.get(&at).and_then(|seat| seat.parent);
+        }
+        false
+    }
+
+    /// A lead: the orchestrator, or an agent that spawned workers.
+    fn is_lead(&self, key: u64) -> bool {
+        self.seats.get(&key).is_some_and(|seat| seat.parent.is_none())
+            || self.seats.values().any(|seat| seat.parent == Some(key))
+    }
+
+    /// Whether `from` may address `to` in its run's Flock flow: parents and
+    /// children always, others over a can-talk wire; anyone without a flow
+    /// policy (the built-in flow) or across runs.
+    fn may_talk(&self, from: u64, to: u64) -> bool {
+        let (Some(me), Some(them)) = (self.seats.get(&from), self.seats.get(&to)) else { return true };
+        if me.run != them.run {
+            return true;
+        }
+        let Some(policy) = self.runs.get(&me.run).and_then(|run| run.talk.as_ref()) else { return true };
+        let kin = if me.parent == Some(to) || them.parent == Some(from) { Kin::ParentOrChild } else { Kin::Other };
+        policy.allows(me.node.as_ref(), them.node.as_ref(), kin)
+    }
+
+    /// "@X isn't someone you can talk to in this flow. You can reach: …"
+    fn refusal(&self, from: u64, address: &str) -> String {
+        format!("{address} isn't someone you can talk to in this flow. You can reach: {}.", self.reach(from))
+    }
+
+    /// Whom `from` can reach in its run: `@parent`, then the others by name.
+    fn reach(&self, from: u64) -> String {
+        let me = self.seats.get(&from);
+        let parent = me.and_then(|me| me.parent);
+        let mut reach: Vec<String> = Vec::new();
+        if parent.is_some_and(|parent| self.live(parent)) {
+            reach.push("@parent".to_owned());
+        }
+        for key in me.map(|me| self.members(me.run)).unwrap_or_default() {
+            if key != from && Some(key) != parent && self.live(key) && self.may_talk(from, key) {
+                reach.push(format!("@{}", self.seats[&key].name));
+            }
+        }
+        if reach.is_empty() { "nobody yet".to_owned() } else { reach.join(", ") }
+    }
+
+    /// `to` (one address) for `from`: agents in its run by name, then by
+    /// role, then other runs' roots by name. `filtered`: only those its
+    /// flow lets it reach (the user, writing as the lead, isn't filtered).
+    fn resolve_one(&self, from: u64, written: &str, filtered: bool) -> Result<Vec<u64>, String> {
+        let me = self.seats.get(&from).ok_or("You have left the Flock.")?;
+        let address = written.trim();
+        let bare = address.trim_start_matches('@');
+        match address.to_ascii_lowercase().as_str() {
+            "@parent" | "parent" => {
+                let parent = me.parent.ok_or("You are the orchestrator of this run: you have no parent.")?;
+                if !self.live(parent) {
+                    return Err("Your parent has finished.".into());
+                }
+                return Ok(vec![parent]);
+            },
+            "@children" | "children" => {
+                let children: Vec<u64> = self
+                    .members(me.run)
+                    .into_iter()
+                    .filter(|key| self.seats[key].parent == Some(from) && self.live(*key))
+                    .collect();
+                if children.is_empty() {
+                    return Err("You have no live workers (spawn them with `task`).".into());
+                }
+                return Ok(children);
+            },
+            _ => {},
+        }
+        let in_run = self.members(me.run);
+        // A live agent first: a finished one may share a revived agent's name.
+        let named = |live: bool| in_run.iter().find(|key| self.live(**key) == live && same_name(&self.seats[*key].name, bare));
+        if let Some(key) = named(true).or_else(|| named(false)) {
+            let seat = &self.seats[key];
+            if filtered && !self.may_talk(from, *key) {
+                return Err(self.refusal(from, &format!("@{}", seat.name)));
+            }
+            if seat.presence == Presence::Done {
+                return Err(format!(
+                    "@{} has finished (it yielded), so it can't receive messages; message @parent or a live peer instead \
+                     (`agents` lists them).",
+                    seat.name
+                ));
+            }
+            return Ok(vec![*key]);
+        }
+        if address.starts_with('@') {
+            let by_role: Vec<u64> = in_run
+                .iter()
+                .copied()
+                .filter(|key| *key != from && self.live(*key) && same_name(&self.seats[key].role, bare))
+                .collect();
+            let reachable: Vec<u64> = by_role.iter().copied().filter(|key| !filtered || self.may_talk(from, *key)).collect();
+            if !reachable.is_empty() {
+                return Ok(reachable);
+            }
+            if !by_role.is_empty() {
+                return Err(self.refusal(from, address));
+            }
+        }
+        let roots: Vec<u64> = self
+            .seats
+            .iter()
+            .filter(|(_, seat)| seat.parent.is_none() && seat.run != me.run && same_name(&seat.name, bare))
+            .map(|(key, _)| *key)
+            .collect();
+        if let [root] = roots[..] {
+            return Ok(vec![root]);
+        }
+        let known: Vec<String> = in_run
+            .iter()
+            .filter(|key| **key != from && self.live(**key) && (!filtered || self.may_talk(from, **key)))
+            .map(|key| format!("@{}", self.seats[key].name))
+            .collect();
+        Err(format!(
+            "No agent `{address}` in this run. Live: {}; also @parent, @children, @<role>, #flock.",
+            if known.is_empty() { "nobody else".to_owned() } else { known.join(", ") }
+        ))
+    }
+
+    /// `keys` of channel `name` that `from` may reach (all of them
+    /// unfiltered); refused when it reaches none of them.
+    fn channel_keys(&self, from: u64, name: &str, keys: Vec<u64>, filtered: bool) -> Result<Vec<u64>, String> {
+        if !filtered || keys.is_empty() {
+            return Ok(keys);
+        }
+        let reachable: Vec<u64> = keys.into_iter().filter(|key| self.may_talk(from, *key)).collect();
+        if reachable.is_empty() {
+            return Err(format!("Nobody in {name} is someone you can talk to in this flow. You can reach: {}.", self.reach(from)));
+        }
+        Ok(reachable)
+    }
+
+    /// `to` for `from`: a channel, or one or more comma-separated agents.
+    /// `members` create or extend a `#team` channel (leads only).
+    /// `filtered`: only whom its flow lets it reach.
+    fn resolve(&mut self, from: u64, to: &str, members: &[String], filtered: bool) -> Result<Target, String> {
+        let to = to.trim();
+        if to.is_empty() {
+            return Err("Say who it is for: `to` is an agent, @parent, @children, @<role>, #flock or #<channel>.".into());
+        }
+        let run = self.seats.get(&from).ok_or("You have left the Flock.")?.run;
+        let lower = to.to_ascii_lowercase();
+        if matches!(lower.as_str(), "#flock" | "@all" | "#all") {
+            if !members.is_empty() {
+                return Err("#flock always has everyone; `members` is for team channels.".into());
+            }
+            let keys = self.members(run).into_iter().filter(|key| *key != from && self.live(*key)).collect();
+            let keys = self.channel_keys(from, FLOCK_CHANNEL, keys, filtered)?;
+            return Ok(Target::Channel { name: FLOCK_CHANNEL.into(), keys });
+        }
+        if let Some(channel) = lower.strip_prefix('#') {
+            let valid = !channel.is_empty() && channel.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if !valid {
+                return Err("Channel names are letters, digits, `-` and `_` (`#ui-team`).".into());
+            }
+            let name = format!("#{channel}");
+            if !members.is_empty() {
+                if !self.is_lead(from) {
+                    return Err("Only the orchestrator or a lead (an agent with workers) creates or extends channels.".into());
+                }
+                let mut added = BTreeSet::from([from]);
+                for member in members {
+                    for key in self.resolve_one(from, member, filtered)? {
+                        if self.seats[&key].run != run {
+                            return Err(format!("@{} is in another run; channels are per run.", self.seats[&key].name));
+                        }
+                        added.insert(key);
+                    }
+                }
+                let Some(run_state) = self.runs.get_mut(&run) else { return Err("Your Flock run has ended.".into()) };
+                run_state.channels.entry(name.clone()).or_default().extend(added);
+            }
+            let Some(channel_members) = self.runs.get(&run).and_then(|run| run.channels.get(&name)) else {
+                let known: Vec<&str> =
+                    self.runs.get(&run).map(|run| run.channels.keys().map(String::as_str).collect()).unwrap_or_default();
+                return Err(format!(
+                    "No channel {name}. Channels: #flock{}. A lead creates one by posting to it with `members`.",
+                    known.iter().map(|c| format!(", {c}")).collect::<String>()
+                ));
+            };
+            if !channel_members.contains(&from) {
+                return Err(format!("You aren't in {name}; ask its lead to add you."));
+            }
+            let keys = channel_members.iter().copied().filter(|key| *key != from && self.live(*key)).collect();
+            let keys = self.channel_keys(from, &name, keys, filtered)?;
+            return Ok(Target::Channel { name, keys });
+        }
+        if !members.is_empty() {
+            return Err("`members` only applies when posting to a #channel.".into());
+        }
+        let mut keys = Vec::new();
+        for part in to.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+            for key in self.resolve_one(from, part, filtered)? {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        keys.retain(|key| *key != from);
+        if keys.is_empty() {
+            return Err("That's you; message someone else.".into());
+        }
+        Ok(Target::Direct(keys))
+    }
+}
+
+/// One agent's membership: what its tools and its loop use. Leaving (or
+/// dropping it) takes it off the bus.
+pub(crate) struct Member {
+    hub: Arc<Hub>,
+    key: u64,
+    name: Arc<str>,
+    left: AtomicBool,
+    /// Its system-prompt block, built once: the system prompt stays
+    /// byte-identical for the whole session (prompt caching).
+    prompt: OnceLock<String>,
+}
+
+impl Drop for Member {
+    fn drop(&mut self) {
+        self.leave();
+    }
+}
+
+impl Member {
+    /// A worker of this agent joins, before it starts: a copy of flow node
+    /// `node` when it is one.
+    pub fn join_child(&self, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
+        self.hub.join_child(self.key, name, role.trim().trim_start_matches('@'), model, node)
+    }
+
+    /// This root's Flock flow: the node it is (the entry agent's; `None`:
+    /// the conductor) and who may talk to whom in its run (`None`: anyone).
+    pub fn set_flow(&self, node: Option<NodePath>, talk: Option<Arc<TalkPolicy>>) {
+        let mut st = self.hub.lock();
+        let Some(seat) = st.seats.get_mut(&self.key) else { return };
+        seat.node = node;
+        let run = seat.run;
+        if let Some(run) = st.runs.get_mut(&run) {
+            run.talk = talk;
+        }
+    }
+
+    /// The flow run this root's agents work in now (messages between agents
+    /// joined by a can-talk wire pulse it in the live view).
+    pub fn set_flow_run(&self, flow_run: Option<RunId>) {
+        let mut st = self.hub.lock();
+        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        if let Some(run) = st.runs.get_mut(&run) {
+            run.flow_run = flow_run;
+        }
+    }
+
+    /// Where pings about new mail go (the agent's inbox).
+    pub fn connect(&self, notify: Notify) {
+        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key) {
+            seat.notify = Some(notify);
+        }
+    }
+
+    /// A worker is done: its result `envelope` goes to its parent (`quiet`
+    /// when the parent gets it from a blocking `task` already), then it
+    /// leaves.
+    pub fn finish(&self, envelope: &str, quiet: bool, end: End) {
+        if !self.left.load(Ordering::SeqCst) {
+            let mut st = self.hub.lock();
+            let parent = st.seat(self.key).and_then(|seat| seat.parent).filter(|parent| st.live(*parent));
+            if let Some(parent) = parent
+                && let Err(error) =
+                    self.post_with(&mut st, Target::Direct(vec![parent]), MessageKind::Result, envelope, None, false, quiet)
+            {
+                log::warn!("flock: @{}'s result didn't reach its parent: {error}", self.name);
+            }
+        }
+        self.leave_as(end);
+    }
+
+    /// Agents below this one that haven't finished.
+    pub fn running_descendants(&self) -> usize {
+        let st = self.hub.lock();
+        st.seats
+            .iter()
+            .filter(|(key, seat)| seat.presence != Presence::Done && st.descends_from(**key, self.key))
+            .count()
+    }
+
+    /// Wait until `names` (default: every running worker of this agent)
+    /// have finished, or a message other than a result arrives, or
+    /// `timeout` passes; then take the unread results and mail. The wait
+    /// goes on until [`LINGER`] after the first message came, so that
+    /// messages arriving together are read together; a question, a handoff
+    /// or the last of `names` finishing ends it at once.
+    pub fn wait_agents(&self, names: &[String], timeout: Duration, abort: &AbortSignal) -> Result<AgentsWaited, String> {
+        let (targets, (start_mail, start_urgent), waiting) = {
+            let st = self.hub.lock();
+            let (me, run) = st.run_of(self.key)?;
+            let children: Vec<u64> =
+                st.members(me.run).into_iter().filter(|key| st.seats[key].parent == Some(self.key)).collect();
+            let mut targets = Vec::new();
+            for name in names.iter().map(|name| name.trim()).filter(|name| !name.is_empty()) {
+                let found = children.iter().find(|key| same_name(&st.seats[*key].name, name));
+                targets.push(*found.ok_or(format!("`{name}` isn't one of your workers (`agents` lists them)."))?);
+            }
+            if names.is_empty() {
+                targets = children.into_iter().filter(|key| st.live(*key)).collect();
+            }
+            let unread = run.store.inbox(&run.session, &self.name, true, 100).map_err(db_error)?;
+            // How much longer mail that waits already holds the wait: the
+            // rest of its moment, or none of it for a question or a handoff.
+            let now = now_ms();
+            let waiting = unread
+                .iter()
+                .filter(|row| row.kind != MessageKind::Result)
+                .map(|row| {
+                    let waited = Duration::from_millis((now - row.created_at).max(0) as u64);
+                    if is_urgent(row.kind) { Duration::ZERO } else { LINGER.saturating_sub(waited) }
+                })
+                .min();
+            (targets, (me.mail, me.urgent), waiting)
+        };
+        let finished = |st: &State| targets.iter().all(|key| !st.live(*key));
+        let key = self.key;
+        let deadline = Instant::now() + timeout;
+        let mut timed_out = false;
+        if waiting.is_none() && !finished(&self.hub.lock()) {
+            let waited = self.hub.wait_for(key, deadline, abort, |st| {
+                let mail = st.seat(key).map_or(start_mail, |seat| seat.mail);
+                (finished(st) || mail > start_mail).then_some(())
+            });
+            match waited {
+                Waited::Got(()) => {},
+                Waited::TimedOut => timed_out = true,
+                Waited::Aborted => return Err("Aborted.".into()),
+            }
+        }
+        // Mail came (or nobody is left to wait for): more gets a moment to arrive.
+        if !timed_out {
+            let lingered = self.hub.wait_for(key, deadline.min(Instant::now() + waiting.unwrap_or(LINGER)), abort, |st| {
+                let urgent = st.seat(key).map_or(start_urgent, |seat| seat.urgent);
+                (finished(st) || urgent > start_urgent).then_some(())
+            });
+            if let Waited::Aborted = lingered {
+                return Err("Aborted.".into());
+            }
+        }
+        let mut st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        let rows = run.store.inbox(&run.session, &self.name, true, 100).map_err(db_error)?;
+        let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
+        run.store.mark(&run.session, &self.name, &ids, Mark::Read, now_ms()).map_err(db_error)?;
+        let running = targets.iter().filter(|key| st.live(**key)).map(|key| st.seats[key].name.clone()).collect();
+        if let Some(seat) = st.seats.get_mut(&self.key) {
+            seat.pending.retain(|id| !ids.contains(id));
+        }
+        let (results, mail) = rows.into_iter().partition(|row| row.kind == MessageKind::Result);
+        Ok(AgentsWaited { results, mail, running, timed_out })
+    }
+
+    /// Leave without a result: stopped before finishing.
+    pub fn leave(&self) {
+        self.leave_as(End::Stopped);
+    }
+
+    /// Leave without a trace, for a worker that should never have run (its
+    /// `task` call didn't): it tells nobody, and its seat, saved row,
+    /// transcript and messages go.
+    pub fn discard(&self) {
+        self.left.store(true, Ordering::SeqCst);
+        let mut guard = self.hub.lock();
+        let st = &mut *guard;
+        let Some(seat) = st.seats.remove(&self.key) else { return };
+        let Some(run) = st.runs.get_mut(&seat.run) else { return };
+        for members in run.channels.values_mut() {
+            members.remove(&self.key);
+        }
+        match run.store.forget_agent(&run.session, &seat.name, now_ms()) {
+            Ok((sent, released)) => {
+                if released {
+                    emit_board(run);
+                }
+                for other in st.seats.values_mut().filter(|other| other.run == seat.run) {
+                    other.pending.retain(|id| !sent.contains(id));
+                }
+            },
+            Err(error) => log::warn!("flock: can't forget @{}: {error:#}", seat.name),
+        }
+        st.version += 1;
+        self.hub.changed.notify_all();
+    }
+
+    /// Its run's session and its store.
+    fn with_run<T>(&self, f: impl FnOnce(&Run) -> anyhow::Result<T>) -> Result<T, String> {
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        f(run).map_err(db_error)
+    }
+
+    /// This agent started (or was revived) on `task` as `agent`.
+    pub fn record_start(&self, agent: &str, role: Option<&str>, task: &str) {
+        if let Err(error) =
+            self.with_run(|run| run.store.agent_started(&run.session, &self.name, agent, role, task, now_ms()))
+        {
+            log::warn!("flock: can't record @{}: {error}", self.name);
+        }
+    }
+
+    /// The preamble it runs with, kept so that a revival runs with the same.
+    pub fn record_preamble(&self, preamble: &str) {
+        if let Err(error) =
+            self.with_run(|run| run.store.agent_prompt_part(&run.session, &self.name, "preamble", preamble))
+        {
+            log::warn!("flock: can't save @{}'s preamble: {error}", self.name);
+        }
+    }
+
+    /// Its latest tool call, and the files it changed.
+    pub fn record_activity(&self, activity: &str, files: &[String]) {
+        if let Err(error) =
+            self.with_run(|run| run.store.agent_activity(&run.session, &self.name, activity, files, now_ms()))
+        {
+            log::warn!("flock: can't record @{}'s activity: {error}", self.name);
+        }
+    }
+
+    /// One entry of its transcript, kept so it can be revived.
+    pub fn save_entry(&self, entry: &Entry) {
+        let json = serde_json::json!({
+            "id": &*entry.id,
+            "parentId": entry.parent_id.as_deref(),
+            "seq": entry.seq,
+            "createdAt": entry.created_at,
+            "body": entry.body,
+        });
+        if let Err(error) =
+            self.with_run(|run| run.store.save_entry(&run.session, &self.name, entry.seq, &json.to_string()))
+        {
+            log::warn!("flock: can't save @{}'s transcript: {error}", self.name);
+        }
+    }
+
+    /// The names this run's agents have used (live or not).
+    pub fn saved_names(&self) -> Vec<String> {
+        self.with_run(|run| run.store.saved_agents(&run.session)).unwrap_or_default().into_iter().map(|agent| agent.name).collect()
+    }
+
+    /// Every agent this run kept, oldest change first (empty outside a
+    /// saved run): a resumed session lists them again.
+    pub(crate) fn saved_agents(&self) -> Vec<SavedAgent> {
+        self.with_run(|run| run.store.saved_agents(&run.session)).unwrap_or_default()
+    }
+
+    /// An agent of this run that isn't running (it finished or was stopped)
+    /// and its transcript, to revive it.
+    pub fn saved(&self, name: &str) -> Result<(SavedAgent, Vec<Entry>), String> {
+        let agents = self.with_run(|run| run.store.saved_agents(&run.session))?;
+        let Some(agent) = agents.into_iter().find(|agent| same_name(&agent.name, name)) else {
+            return Err(format!("No agent `{name}` ran in this session, so there is nothing to resume."));
+        };
+        if agent.status == "running" {
+            return Err(format!("@{} is still running; message it instead.", agent.name));
+        }
+        let rows = self.with_run(|run| run.store.entries(&run.session, &agent.name))?;
+        let mut entries = parse_entries(&rows);
+        close_open_calls(&mut entries);
+        Ok((agent, entries))
+    }
+
+    fn leave_as(&self, end: End) {
+        if !self.left.swap(true, Ordering::SeqCst) {
+            self.hub.leave(self.key, end);
+        }
+    }
+
+    pub fn set_presence(&self, presence: Presence, model: Option<&str>) {
+        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key)
+            && seat.presence != Presence::Done
+        {
+            seat.presence = presence;
+            if let Some(model) = model
+                && *seat.model != *model
+            {
+                seat.model = model.into();
+            }
+        }
+    }
+
+    /// Whether messages may wake this agent when it is idle.
+    pub fn set_wake(&self, wake: bool) {
+        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key) {
+            seat.wake = wake;
+        }
+    }
+
+    pub fn wakes(&self) -> bool {
+        self.hub.lock().seat(self.key).is_some_and(|seat| seat.wake)
+    }
+
+    /// The root's session now exists: rows written under the provisional id
+    /// move to it.
+    pub fn set_session(&self, session: &str) {
+        let mut st = self.hub.lock();
+        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        let Some(run) = st.runs.get_mut(&run) else { return };
+        if run.session == session {
+            return;
+        }
+        if let Err(error) = run.store.rename_session(&run.session, session) {
+            log::warn!("flock: can't move the run to session {session}: {error:#}");
+        }
+        run.session = session.to_owned();
+    }
+
+    /// Mail is waiting for this agent's next step.
+    pub fn has_pending(&self) -> bool {
+        self.hub.lock().seat(self.key).is_some_and(|seat| !seat.pending.is_empty())
+    }
+
+    /// This run's messages (any sender or recipient) whose text or
+    /// participants contain `query`, newest first.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Stored>, String> {
+        if query.trim().len() < 2 {
+            return Err("Search for at least two characters.".into());
+        }
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        run.store.search(Some(&run.session), query.trim(), limit).map_err(db_error)
+    }
+
+    /// The digest of new messages for the agent's next step (≤
+    /// [`BRIEFING_CHARS`]); what it shows is marked delivered. `None` when
+    /// nothing is new.
+    pub fn briefing(&self) -> Option<String> {
+        match (self.take_notice(), self.mail_briefing()) {
+            (Some(notice), Some(mail)) => Some(format!("{notice}\n{mail}")),
+            (notice, mail) => notice.or(mail),
+        }
+    }
+
+    /// What a resumed run found interrupted; the lead's, once.
+    fn take_notice(&self) -> Option<String> {
+        let mut st = self.hub.lock();
+        let seat = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?;
+        let run = seat.run;
+        st.runs.get_mut(&run)?.notice.take()
+    }
+
+    fn mail_briefing(&self) -> Option<String> {
+        let mut st = self.hub.lock();
+        let seat = st.seats.get_mut(&self.key)?;
+        if seat.pending.is_empty() || seat.presence == Presence::Done {
+            return None;
+        }
+        let ids: Vec<i64> = seat.pending.drain(..).collect();
+        let run = st.runs.get(&st.seats[&self.key].run)?;
+        let rows = match run.store.received(&run.session, &self.name, &ids) {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::warn!("flock: can't read @{}'s messages: {error:#}", self.name);
+                return None;
+            },
+        };
+        let mut rows: Vec<Stored> = rows.into_iter().filter(|row| row.read_at.is_none()).collect();
+        if rows.is_empty() {
+            return None;
+        }
+        // What blocks someone, asks for an answer or ends a worker comes first.
+        rows.sort_by_key(|row| {
+            let urgent = matches!(row.kind, MessageKind::Question | MessageKind::Handoff | MessageKind::Result);
+            (!(urgent || row.requires_ack), row.id)
+        });
+        let mut text = format!(
+            "<flock-briefing>\nNew messages for @{}. Reply with `message` (`to`, or `reply_to` to keep a thread); `inbox` \
+             has them in full.\n",
+            self.name
+        );
+        let mut shown = Vec::new();
+        for row in &rows {
+            let line = briefing_line(row);
+            if text.len() + line.len() > BRIEFING_CHARS && !shown.is_empty() {
+                break;
+            }
+            text.push_str(&line);
+            shown.push(row.id);
+        }
+        let more = rows.len() - shown.len();
+        if more > 0 {
+            text.push_str(&format!("+{more} more unread: call `inbox`.\n"));
+        }
+        text.push_str("</flock-briefing>");
+        if let Err(error) = run.store.mark(&run.session, &self.name, &shown, Mark::Delivered, now_ms()) {
+            log::warn!("flock: can't mark messages delivered: {error:#}");
+        }
+        Some(text)
+    }
+
+    /// Post `body`: to an address, or into the thread of `reply_to` when
+    /// `to` is empty.
+    pub fn send(&self, to: Option<&str>, body: &str, reply_to: Option<i64>, requires_ack: bool, members: &[String]) -> Result<Sent, String> {
+        self.send_filtered(to, body, reply_to, requires_ack, members, true)
+    }
+
+    /// [`Self::send`] by the user, writing as the lead: the flow's talk
+    /// rules don't apply to them.
+    pub fn send_as_user(&self, to: &str, body: &str) -> Result<Sent, String> {
+        self.send_filtered(Some(to), body, None, false, &[], false)
+    }
+
+    fn send_filtered(
+        &self,
+        to: Option<&str>,
+        body: &str,
+        reply_to: Option<i64>,
+        requires_ack: bool,
+        members: &[String],
+        filtered: bool,
+    ) -> Result<Sent, String> {
+        if body.trim().is_empty() {
+            return Err("The message is empty.".into());
+        }
+        let mut st = self.hub.lock();
+        let target = match (to.map(str::trim).filter(|to| !to.is_empty()), reply_to) {
+            (Some(to), _) => st.resolve(self.key, to, members, filtered)?,
+            (None, Some(parent)) => self.thread_target(&mut st, parent, filtered)?,
+            (None, None) => return Err("Say who it is for (`to`), or which message it answers (`reply_to`).".into()),
+        };
+        if let Some(parent) = reply_to {
+            let (_, run) = st.run_of(self.key)?;
+            if run.store.message(parent).map_err(db_error)?.is_none() {
+                return Err(format!("There is no message #{parent} to reply to."));
+            }
+        }
+        self.post(&mut st, target, MessageKind::Message, body, reply_to, requires_ack)
+    }
+
+    /// Where a reply to `parent` goes: its channel, or everyone else in its
+    /// direct conversation.
+    fn thread_target(&self, st: &mut State, parent: i64, filtered: bool) -> Result<Target, String> {
+        let (_, run) = st.run_of(self.key)?;
+        let original = run.store.message(parent).map_err(db_error)?.ok_or(format!("There is no message #{parent}."))?;
+        if original.is_channel() {
+            return st.resolve(self.key, &original.conversation, &[], filtered);
+        }
+        let others: Vec<&str> = original
+            .conversation
+            .trim_start_matches("dm:")
+            .split(',')
+            .filter(|name| !same_name(&self.name, name))
+            .collect();
+        st.resolve(self.key, &others.join(","), &[], filtered)
+    }
+
+    fn post(
+        &self,
+        st: &mut State,
+        target: Target,
+        kind: MessageKind,
+        body: &str,
+        reply_to: Option<i64>,
+        requires_ack: bool,
+    ) -> Result<Sent, String> {
+        self.post_with(st, target, kind, body, reply_to, requires_ack, false)
+    }
+
+    /// `quiet`: stored and shown in the UI, but already read: no mailbox,
+    /// no ping (a result the parent got some other way).
+    #[allow(clippy::too_many_arguments)]
+    fn post_with(
+        &self,
+        st: &mut State,
+        target: Target,
+        kind: MessageKind,
+        body: &str,
+        reply_to: Option<i64>,
+        requires_ack: bool,
+        quiet: bool,
+    ) -> Result<Sent, String> {
+        let (channel, keys) = match target {
+            Target::Channel { name, keys } => (Some(name), keys),
+            Target::Direct(keys) => (None, keys),
+        };
+        if keys.is_empty() {
+            return Err(format!("Nobody else is in {} yet.", channel.as_deref().unwrap_or("that conversation")));
+        }
+        let (me, run) = st.run_of(self.key)?;
+        let recipients: Vec<(String, Arc<str>)> = keys
+            .iter()
+            .map(|key| {
+                let seat = &st.seats[key];
+                let session = st.runs.get(&seat.run).map_or_else(String::new, |run| run.session.clone());
+                (session, seat.name.clone())
+            })
+            .collect();
+        let names: Vec<&str> = recipients.iter().map(|(_, name)| &**name).collect();
+        let to = channel.clone().unwrap_or_else(|| names.join(", "));
+        let conversation = channel.clone().unwrap_or_else(|| {
+            let mut everyone: Vec<&str> = names.iter().copied().chain([&*me.name]).collect();
+            everyone.sort_unstable_by_key(|name| name.to_ascii_lowercase());
+            everyone.dedup();
+            format!("dm:{}", everyone.join(","))
+        });
+        let at = now_ms();
+        let message = NewMessage {
+            session: &run.session,
+            conversation: &conversation,
+            from: &self.name,
+            to: &to,
+            kind,
+            body,
+            reply_to,
+            requires_ack,
+            at,
+        };
+        let id = run.store.insert(&message, &recipients).map_err(db_error)?;
+        if quiet {
+            for (session, name) in &recipients {
+                run.store.mark(session, name, &[id], Mark::Read, at).map_err(db_error)?;
+            }
+        }
+        let mut runs = vec![me.run];
+        let mut receipts = Vec::new();
+        for key in &keys {
+            let Some(seat) = st.seats.get_mut(key) else { continue };
+            if quiet {
+                receipts.push((seat.name.clone(), Receipt::Queued));
+                continue;
+            }
+            seat.pending.push_back(id);
+            if seat.pending.len() > MAILBOX_CAP {
+                let dropped = seat.pending.pop_front();
+                log::debug!("flock: @{}'s mailbox is full; #{dropped:?} waits for `inbox`", seat.name);
+            }
+            if kind != MessageKind::Result {
+                seat.mail += 1;
+            }
+            if is_urgent(kind) {
+                seat.urgent += 1;
+            }
+            let receipt = match seat.presence {
+                _ if seat.waiting > 0 => Receipt::Waiting,
+                Presence::Working | Presence::Approval => Receipt::NextStep,
+                Presence::Idle if seat.wake => Receipt::Woken,
+                _ => Receipt::Queued,
+            };
+            receipts.push((seat.name.clone(), receipt));
+            if let Some(notify) = &seat.notify {
+                notify();
+            }
+            if !runs.contains(&seat.run) {
+                runs.push(seat.run);
+            }
+        }
+        st.version += 1;
+        self.hub.changed.notify_all();
+        // A message over a can-talk wire pulses it in the live view.
+        if let Some(run) = st.runs.get(&runs[0])
+            && let (Some(policy), Some(flow_run)) = (&run.talk, &run.flow_run)
+        {
+            let from = st.seats.get(&self.key).and_then(|seat| seat.node.clone());
+            let mut pulsed: Vec<Arc<str>> = Vec::new();
+            for key in &keys {
+                let to = st.seats.get(key).and_then(|seat| seat.node.clone());
+                if let Some(wire) = policy.wire(from.as_ref(), to.as_ref())
+                    && !pulsed.contains(&wire)
+                {
+                    let label = excerpt(body, 60);
+                    (run.emit)(Event::Flow(FlowEvent::Wire { run: flow_run.clone(), wire: wire.clone(), pulse: Pulse::Message, label }));
+                    pulsed.push(wire);
+                }
+            }
+        }
+        for run in runs {
+            if let Some(run) = st.runs.get(&run) {
+                (run.emit)(Event::AgentMessage {
+                    id: id.to_string().into(),
+                    from: self.name.clone(),
+                    to: to.as_str().into(),
+                    body: body.to_owned(),
+                    at,
+                    kind,
+                    reply_to: reply_to.map(|parent| parent.to_string().into()),
+                });
+            }
+        }
+        Ok(Sent { id, channel, receipts })
+    }
+
+    /// The agent's messages (unread only, or the latest), waiting up to
+    /// `wait` for one when none is unread. Unread ones are marked read.
+    pub fn inbox(&self, unread_only: bool, limit: usize, wait: Duration, abort: &AbortSignal) -> Result<Vec<Stored>, String> {
+        let deadline = Instant::now() + wait;
+        let key = self.key;
+        let name = self.name.clone();
+        let mut failure = None;
+        let found = self.hub.wait_for(key, deadline, abort, |st| {
+            let (_, run) = match st.run_of(key) {
+                Ok(found) => found,
+                Err(error) => {
+                    failure = Some(error);
+                    return Some(Vec::new());
+                },
+            };
+            match run.store.inbox(&run.session, &name, true, limit) {
+                Ok(unread) if !unread.is_empty() => Some(unread),
+                Ok(_) => None,
+                Err(error) => {
+                    failure = Some(db_error(error));
+                    Some(Vec::new())
+                },
+            }
+        });
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if matches!(found, Waited::Aborted) {
+            return Err("Aborted.".into());
+        }
+        let mut st = self.hub.lock();
+        let (_, run) = st.run_of(key)?;
+        let mut rows = run.store.inbox(&run.session, &name, unread_only, limit).map_err(db_error)?;
+        let unread: Vec<i64> = rows.iter().filter(|row| row.read_at.is_none()).map(|row| row.id).collect();
+        let at = now_ms();
+        run.store.mark(&run.session, &name, &unread, Mark::Read, at).map_err(db_error)?;
+        for row in &mut rows {
+            row.delivered_at.get_or_insert(at);
+            row.read_at.get_or_insert(at);
+        }
+        if let Some(seat) = st.seats.get_mut(&key) {
+            seat.pending.retain(|id| !unread.contains(id));
+        }
+        Ok(rows)
+    }
+
+    /// Acknowledge message `id` (one that was sent to this agent).
+    pub fn ack(&self, id: i64) -> Result<Stored, String> {
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        if !run.store.is_recipient(&run.session, &self.name, id).map_err(db_error)? {
+            return Err(format!("Message #{id} wasn't sent to you."));
+        }
+        run.store.mark(&run.session, &self.name, &[id], Mark::Acked, now_ms()).map_err(db_error)?;
+        run.store.message(id).map_err(db_error)?.ok_or(format!("There is no message #{id}."))
+    }
+
+    /// Ask one agent `question` and block until it answers, `timeout`
+    /// passes or `abort` fires.
+    pub fn ask(&self, to: &str, question: &str, timeout: Duration, abort: &AbortSignal) -> Result<Asked, String> {
+        if question.trim().is_empty() {
+            return Err("The question is empty.".into());
+        }
+        let (slot, target) = {
+            let mut st = self.hub.lock();
+            let target = match st.resolve(self.key, to, &[], true)? {
+                Target::Direct(keys) if keys.len() == 1 => keys[0],
+                _ => return Err("Ask one agent (a name or @parent); for many, `message` a channel instead.".into()),
+            };
+            let sent = self.post(&mut st, Target::Direct(vec![target]), MessageKind::Question, question, None, false)?;
+            let slot = (store_key(st.run_of(self.key)?.1), sent.id);
+            st.asks.insert(slot, None);
+            (slot, target)
+        };
+        let qid = slot.1;
+        let target_name = self.hub.lock().seat(target).map_or_else(|| Arc::from("?"), |seat| seat.name.clone());
+        let deadline = Instant::now() + timeout;
+        let waited = self.hub.wait_for(self.key, deadline, abort, |st| match st.asks.get(&slot) {
+            Some(Some(answer)) => Some(Ok(*answer)),
+            _ if !st.live(target) => Some(Err(())),
+            _ => None,
+        });
+        let mut st = self.hub.lock();
+        st.asks.remove(&slot);
+        match waited {
+            Waited::Got(Ok(answer)) => {
+                let (_, run) = st.run_of(self.key)?;
+                let rows = run.store.received(&run.session, &self.name, &[answer]).map_err(db_error)?;
+                run.store.mark(&run.session, &self.name, &[answer], Mark::Read, now_ms()).map_err(db_error)?;
+                if let Some(seat) = st.seats.get_mut(&self.key) {
+                    seat.pending.retain(|id| *id != answer);
+                }
+                let answer = rows.into_iter().next().ok_or("The answer went missing.")?;
+                Ok(Asked::Answered { question: qid, answer })
+            },
+            Waited::Got(Err(())) => Err(format!("@{target_name} finished without answering question #{qid}.")),
+            Waited::TimedOut => Ok(Asked::TimedOut { question: qid, to: target_name }),
+            Waited::Aborted => Err("Aborted.".into()),
+        }
+    }
+
+    /// Answer question `question` (one asked of this agent).
+    pub fn answer(&self, question: i64, text: &str) -> Result<Sent, String> {
+        if text.trim().is_empty() {
+            return Err("The answer is empty.".into());
+        }
+        let mut st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        let asked = run.store.message(question).map_err(db_error)?.ok_or(format!("There is no question #{question}."))?;
+        if asked.kind != MessageKind::Question {
+            return Err(format!("#{question} isn't a question; reply with `message` and `reply_to` instead."));
+        }
+        if !run.store.is_recipient(&run.session, &self.name, question).map_err(db_error)? {
+            return Err(format!("Question #{question} was asked of someone else."));
+        }
+        if run.store.answer_of(question).map_err(db_error)?.is_some() {
+            return Err(format!("Question #{question} is answered already."));
+        }
+        run.store.mark(&run.session, &self.name, &[question], Mark::Acked, now_ms()).map_err(db_error)?;
+        let slot = (store_key(run), question);
+        // Whoever asked could reach this agent, so the answer reaches them.
+        let asker = st.resolve(self.key, &asked.from, &[], false)?;
+        let sent = self.post(&mut st, asker, MessageKind::Answer, text, Some(question), false)?;
+        if let Some(answer) = st.asks.get_mut(&slot) {
+            *answer = Some(sent.id);
+        }
+        Ok(sent)
+    }
+
+    /// Pass the claimed task (if any) and `summary` to `to`, moving the claim.
+    pub fn handoff(&self, to: &str, summary: &str) -> Result<(Sent, Option<BoardTask>), String> {
+        if summary.trim().is_empty() {
+            return Err("Summarize the state of the work for the next agent.".into());
+        }
+        let mut st = self.hub.lock();
+        let target = match st.resolve(self.key, to, &[], true)? {
+            Target::Direct(keys) if keys.len() == 1 => keys[0],
+            _ => return Err("Hand off to one agent.".into()),
+        };
+        let (me, run) = st.run_of(self.key)?;
+        if st.seats[&target].run != me.run {
+            return Err("Hand off within your run.".into());
+        }
+        let target_name = st.seats[&target].name.clone();
+        let task = run.store.claimed_by(&run.session, &self.name).map_err(db_error)?;
+        let mut body = String::new();
+        if let Some(task) = &task {
+            if let Some(held) = run.store.claimed_by(&run.session, &target_name).map_err(db_error)? {
+                return Err(format!("@{target_name} already holds {} \"{}\"; it must finish or release it first.", held.id, held.title));
+            }
+            let number = parse_task_ref(&task.id).unwrap_or_default();
+            let note = format!("Handed from @{} to @{target_name}.", self.name);
+            run.store
+                .set_task(&run.session, number, TaskState::Claimed, Some(&target_name), Some(&note), now_ms())
+                .map_err(db_error)?;
+            body.push_str(&format!("Handoff: {} \"{}\" is now yours.\n", task.id, task.title));
+            if let Some(detail) = task.detail.as_deref().filter(|d| !d.trim().is_empty()) {
+                body.push_str(&format!("Task: {detail}\n"));
+            }
+            body.push('\n');
+        }
+        body.push_str(summary.trim());
+        let sent = self.post(&mut st, Target::Direct(vec![target]), MessageKind::Handoff, &body, None, false)?;
+        if task.is_some()
+            && let Ok((_, run)) = st.run_of(self.key)
+        {
+            emit_board(run);
+        }
+        Ok((sent, task))
+    }
+
+    // ----- the board -----
+
+    pub fn tasks(&self) -> Result<Vec<BoardTask>, String> {
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        run.store.tasks(&run.session).map_err(db_error)
+    }
+
+    pub fn task_add(&self, items: &[(String, Option<String>)]) -> Result<Vec<BoardTask>, String> {
+        if items.is_empty() || items.iter().any(|(title, _)| title.trim().is_empty()) {
+            return Err("Every task needs a title.".into());
+        }
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        let mut added = Vec::new();
+        for (title, detail) in items {
+            let detail = detail.as_deref().map(str::trim).filter(|d| !d.is_empty());
+            added.push(run.store.task_add(&run.session, title.trim(), detail, &self.name, now_ms()).map_err(db_error)?);
+        }
+        emit_board(run);
+        Ok(added)
+    }
+
+    pub fn task_claim(&self, id: &str) -> Result<BoardTask, String> {
+        let number = parse_task_ref(id).ok_or(format!("`{id}` isn't a task id (T-3)."))?;
+        let st = self.hub.lock();
+        let (_, run) = st.run_of(self.key)?;
+        if let Some(held) = run.store.claimed_by(&run.session, &self.name).map_err(db_error)?
+            && parse_task_ref(&held.id) != Some(number)
+        {
+            return Err(format!(
+                "You already hold {} \"{}\"; `task_done` or `task_release` it first (one claim at a time).",
+                held.id, held.title
+            ));
+        }
+        match run.store.claim(&run.session, number, &self.name, now_ms()).map_err(db_error)? {
+            Claim::Claimed => emit_board(run),
+            Claim::Yours => {},
+            Claim::HeldBy(holder) => return Err(format!("{} is already claimed by @{holder}; pick another open task.", task_ref(number))),
+            Claim::Closed(state) => return Err(format!("{} is {}; pick an open task.", task_ref(number), state_name(state))),
+            Claim::Missing => return Err(format!("There is no {} on the board (`tasks` lists it).", task_ref(number))),
+        }
+        run.store.task(&run.session, number).map_err(db_error)?.ok_or("The task went missing.".into())
+    }
+
+    pub fn task_done(&self, id: &str, note: Option<&str>) -> Result<BoardTask, String> {
+        self.close_task(id, note, TaskState::Done)
+    }
+
+    /// Give a task back (`open`), or drop it.
+    pub fn task_release(&self, id: &str, note: Option<&str>, drop: bool) -> Result<BoardTask, String> {
+        self.close_task(id, note, if drop { TaskState::Dropped } else { TaskState::Open })
+    }
+
+    fn close_task(&self, id: &str, note: Option<&str>, to: TaskState) -> Result<BoardTask, String> {
+        let number = parse_task_ref(id).ok_or(format!("`{id}` isn't a task id (T-3)."))?;
+        let st = self.hub.lock();
+        let (me, run) = st.run_of(self.key)?;
+        let task = run.store.task(&run.session, number).map_err(db_error)?.ok_or(format!("There is no {}.", task_ref(number)))?;
+        let orchestrator = me.parent.is_none();
+        let mine = task.status == TaskState::Claimed && task.claimed_by.as_deref() == Some(&*self.name);
+        if !mine && !orchestrator {
+            return Err(match (task.status, &task.claimed_by) {
+                (TaskState::Claimed, Some(holder)) => format!("{} is claimed by @{holder}, not you.", task.id),
+                (TaskState::Open, _) => format!("{} isn't claimed; `task_claim` it first.", task.id),
+                (state, _) => format!("{} is {} already.", task.id, state_name(state)),
+            });
+        }
+        let holder = match to {
+            TaskState::Done => Some(task.claimed_by.as_deref().unwrap_or(&self.name).to_owned()),
+            _ => None,
+        };
+        let note = note.map(str::trim).filter(|note| !note.is_empty());
+        run.store.set_task(&run.session, number, to, holder.as_deref(), note, now_ms()).map_err(db_error)?;
+        emit_board(run);
+        run.store.task(&run.session, number).map_err(db_error)?.ok_or("The task went missing.".into())
+    }
+
+    // ----- presence -----
+
+    /// `agents`: everyone in the run, its channels and the board, plus
+    /// other runs' roots.
+    pub fn roster(&self) -> Result<String, String> {
+        let st = self.hub.lock();
+        let (me, run) = st.run_of(self.key)?;
+        let mut out = format!("You are @{}.\n", self.name);
+        // Only whom its flow lets it reach (everyone in the built-in flow).
+        for key in st.members(me.run).into_iter().filter(|key| *key == self.key || st.may_talk(self.key, *key)) {
+            let seat = &st.seats[&key];
+            let relation = if key == self.key {
+                " (you)"
+            } else if Some(key) == me.parent {
+                " (your parent)"
+            } else if seat.parent == Some(self.key) {
+                " (your worker)"
+            } else if seat.parent.is_some() && seat.parent == me.parent {
+                " (sibling)"
+            } else {
+                ""
+            };
+            let status = match seat.presence {
+                Presence::Done => "done",
+                _ if seat.waiting > 0 => "waiting",
+                Presence::Starting => "starting",
+                Presence::Working => "working",
+                Presence::Approval => "waiting for approval",
+                Presence::Idle => "idle",
+            };
+            out.push_str(&format!("- @{}{relation} — {}, {status}", seat.name, seat.role));
+            if !seat.model.is_empty() {
+                out.push_str(&format!(", {}", seat.model));
+            }
+            if seat.presence != Presence::Done
+                && let Ok(Some(task)) = run.store.claimed_by(&run.session, &seat.name)
+            {
+                out.push_str(&format!(" — holds {} \"{}\"", task.id, task.title));
+            }
+            out.push('\n');
+        }
+        out.push_str("Channels: #flock (everyone)");
+        for (name, members) in &run.channels {
+            let names: Vec<String> = members.iter().filter_map(|key| st.seat(*key)).map(|seat| format!("@{}", seat.name)).collect();
+            out.push_str(&format!(", {name} ({})", names.join(" ")));
+        }
+        out.push('\n');
+        if let Ok(tasks) = run.store.tasks(&run.session)
+            && !tasks.is_empty()
+        {
+            let count = |state| tasks.iter().filter(|task| task.status == state).count();
+            out.push_str(&format!(
+                "Board: {} open, {} claimed, {} done, {} dropped (`tasks` lists them).\n",
+                count(TaskState::Open),
+                count(TaskState::Claimed),
+                count(TaskState::Done),
+                count(TaskState::Dropped)
+            ));
+        }
+        let others: Vec<String> = st
+            .seats
+            .values()
+            .filter(|seat| seat.parent.is_none() && seat.run != me.run)
+            .map(|seat| format!("@{}", seat.name))
+            .collect();
+        if !others.is_empty() {
+            out.push_str(&format!("Other Flock sessions (message their root by name): {}.\n", others.join(", ")));
+        }
+        Ok(out)
+    }
+
+    /// The system prompt block: who the agent is in the run and how to use
+    /// the coordination tools. Built on first use (by then a batch's
+    /// workers have all joined) and never changed after; what changes
+    /// later reaches the agent in briefings and `agents`.
+    pub fn prompt_block(&self) -> String {
+        self.prompt.get_or_init(|| self.build_prompt_block(None)).clone()
+    }
+
+    /// A revived agent's block names the peers it first started with
+    /// (`peers`, as saved) instead of today's, so that its system prompt is
+    /// the one it ran with and the provider's cache still holds its
+    /// transcript.
+    pub fn revive_prompt_block(&self, peers: &str) {
+        let _ = self.prompt.set(self.build_prompt_block(Some(peers)));
+    }
+
+    fn build_prompt_block(&self, saved_peers: Option<&str>) -> String {
+        let st = self.hub.lock();
+        let Ok((me, run)) = st.run_of(self.key) else { return String::new() };
+        let Some(parent) = me.parent else {
+            return format!(
+                "You are @{name}, the lead of this Flock run: the user talks to you, and the agents you start report to \
+                 you.\n\
+                 - Their messages arrive as a `<flock-briefing>` between your steps; `inbox` has them in full. An agent \
+                 that asked you with `ask_agent` can't go on until you `answer`: put its question ahead of your own work.\n\
+                 - `message` reaches an agent by name, a role (`@worker`), your children (`@children`) or everyone \
+                 (`@all`). `agents` shows who is live, what each is doing and which board item it holds.\n\
+                 - The board (`task_add`) is for work not assigned one-to-one: a queue several agents `task_claim` \
+                 from, or items found along the way.\n\
+                 - An agent leaves the run when it yields, and messages to it fail after that; to give it more work, \
+                 `resume` it with `task`.",
+                name = self.name
+            );
+        };
+        let parent_name = st.seat(parent).map_or_else(|| "?".to_owned(), |seat| seat.name.to_string());
+        let peers = match saved_peers {
+            Some(peers) => peers.to_owned(),
+            None => {
+                let peers: Vec<String> = st
+                    .members(me.run)
+                    .into_iter()
+                    .filter(|key| *key != self.key && *key != parent && st.live(*key) && st.may_talk(self.key, *key))
+                    .map(|key| format!("@{}", st.seats[&key].name))
+                    .collect();
+                let peers = if peers.is_empty() { "nobody yet".to_owned() } else { peers.join(", ") };
+                // Kept for a revival (`revive_prompt_block`).
+                if let Err(error) = run.store.agent_prompt_part(&run.session, &self.name, "peers", &peers) {
+                    log::warn!("flock: can't save @{}'s peers: {error:#}", self.name);
+                }
+                peers
+            },
+        };
+        format!(
+            "You are @{name} ({role}) in a Flock run, started by @{parent_name}. Peers when you joined: {peers}. \
+             `agents` shows who is live now.\n\
+             - Messages reach you as a `<flock-briefing>` between your steps; `inbox` has them in full, and `ack` \
+             confirms one that asks for it. An agent that asked you with `ask_agent` can't go on until you \
+             `answer`: put its question ahead of your own work.\n\
+             - `message` reaches an agent by name, your parent (`@parent`), a role (`@reviewer`) or everyone \
+             (`@all`); `reply_to` keeps a thread. Settle shared details (an interface, who edits which file) with \
+             the agent concerned instead of guessing, and keep @{parent_name} for decisions only it can make. If a message \
+             is refused, the agent is out of your reach in this flow; the refusal names who you can reach.\n\
+             - On the board you hold one item at a time: `task_claim` it before you start, then `task_done`, or \
+             `task_release` if you stop; `handoff` passes it on to another agent with a summary.\n\
+             - When you `yield` you leave the run: messages to you fail, and agents you started are stopped. Collect \
+             them with `wait_agents` first.",
+            name = self.name,
+            role = me.role,
+        )
+    }
+}
+
+/// The saved transcript of `agent`, a Flock agent of the session
+/// `session` (empty when it never ran), oldest entry first.
+pub(crate) fn saved_transcript(sessions: Arc<SessionStore>, session: &str, agent: &str) -> anyhow::Result<Vec<Entry>> {
+    let store = Store::sessions(sessions)?;
+    let name = store.saved_agents(session)?.into_iter().find(|saved| same_name(&saved.name, agent)).map(|saved| saved.name);
+    Ok(parse_entries(&store.entries(session, name.as_deref().unwrap_or(agent))?))
+}
+
+/// Saved transcript rows as entries; unreadable ones are skipped.
+fn parse_entries(rows: &[String]) -> Vec<Entry> {
+    rows.iter().filter_map(|row| crate::session::store::worker_entry(row)).collect()
+}
+
+fn briefing_line(row: &Stored) -> String {
+    let body = excerpt(&row.body, BRIEFING_ITEM_CHARS);
+    let thread = row.reply_to.map(|parent| format!(" (reply to #{parent})")).unwrap_or_default();
+    let place = if row.is_channel() { format!(" in {}", row.conversation) } else { String::new() };
+    let ack = if row.requires_ack { format!(" [ack requested: `ack` {}]", row.id) } else { String::new() };
+    match row.kind {
+        MessageKind::Question => format!(
+            "- Question #{} from @{}: they wait for your `answer` (question_id {}): {body}\n",
+            row.id, row.from, row.id
+        ),
+        MessageKind::Answer => format!("- Answer #{} from @{}{thread}: {body}\n", row.id, row.from),
+        MessageKind::Handoff => format!("- Handoff #{} from @{}{ack}: {body}\n", row.id, row.from),
+        MessageKind::Message => format!("- Message #{} from @{}{place}{thread}{ack}: {body}\n", row.id, row.from),
+        MessageKind::Result => format!(
+            "- Result #{} from @{}: {}. Its full report: `wait_agents` or `inbox`.\n",
+            row.id,
+            row.from,
+            result_summary(&row.body)
+        ),
+    }
+}
+
+/// `done: <the report's opening>` from a result envelope.
+fn result_summary(envelope: &str) -> String {
+    let status = envelope
+        .split("status=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("finished");
+    let output = envelope
+        .split_once("<output>")
+        .map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
+    format!("{status}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
+}
+
+/// `text` on one line, at most `max` bytes (on a char boundary), marked
+/// when cut.
+fn excerpt(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = text.as_str();
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… (cut; `inbox` has the rest)", &text[..end])
+}
+
+/// Tool calls a crash cut off get a result saying so: providers refuse a
+/// call without one.
+fn close_open_calls(entries: &mut Vec<Entry>) {
+    let answered: Vec<String> = entries
+        .iter()
+        .filter_map(|entry| match &entry.body {
+            EntryBody::Message { message: Message::ToolResult(result) } => Some(result.tool_call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let open: Vec<(String, String)> = entries
+        .iter()
+        .filter_map(|entry| match &entry.body {
+            EntryBody::Message { message: Message::Assistant(assistant) } => Some(assistant),
+            _ => None,
+        })
+        .flat_map(|assistant| &assistant.content)
+        .filter_map(|content| match content {
+            Content::ToolCall { id, name, .. } if !answered.contains(id) => Some((id.clone(), name.clone())),
+            _ => None,
+        })
+        .collect();
+    for (id, name) in open {
+        let seq = entries.last().map_or(0, |last| last.seq + 1);
+        let result = ToolResultMessage {
+            tool_call_id: id,
+            tool_name: name,
+            content: vec![Content::Text { text: "Interrupted: dove stopped before this call finished.".into(), text_signature: None }],
+            is_error: true,
+            timestamp: now_ms(),
+        };
+        entries.push(Entry {
+            id: uuid::Uuid::now_v7().to_string().into(),
+            parent_id: entries.last().map(|last| last.id.clone()),
+            seq,
+            created_at: now_ms(),
+            body: EntryBody::Message { message: Message::ToolResult(result) },
+        });
+    }
+}
+
+fn db_error(error: anyhow::Error) -> String {
+    format!("The Flock database failed: {error:#}")
+}
+
+#[cfg(test)]
+#[path = "bus_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "bus_scenarios.rs"]
+mod scenarios;

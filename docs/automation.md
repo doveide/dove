@@ -1,0 +1,53 @@
+# Automation
+
+`DOVE_AUTOMATION=1 dove <folder>` serves the named pipe `\\.\pipe\dove-automation-<pid>` (the
+name is printed to stderr) for scripted sessions that drive the real UI without OS input, e.g.
+while the desktop is locked. Each request is one JSON line. Input goes through the window's
+own input paths (synthesized key and mouse events), and after each step the harness waits for
+the window to draw. A test instance's home folder (where dove reads `~/.ssh`,
+`~/.claude.json` and the like) is `DOVE_HOME` when set: Windows reports the real profile
+whatever `USERPROFILE` says, so a harness sets both. dove's data folders follow it, before any
+system lookup: `%APPDATA%\dove` (settings, the agent directory with its sessions and guards, which
+`flock guards backtest` reads too) becomes `<DOVE_HOME>\AppData\Roaming\dove` and
+`%LOCALAPPDATA%\dove` (servers, adapters, tools) `<DOVE_HOME>\AppData\Local\dove`, the
+folders the automation harness points `APPDATA` and `LOCALAPPDATA` at; without `DOVE_HOME`, set
+`APPDATA` / `LOCALAPPDATA` variables come before Windows' known folders. With `DOVE_AUTOMATION=1` dove logs the home
+folder it resolved at startup. The pipe serves the window from the moment it opens.
+Test builds (`cargo build -p dove --features dev-logins`, never a release) also honour
+`DOVE_DEV_LOGINS=1` (with `DOVE_AUTOMATION=1` only), which makes Settings › Providers run scripted
+sign-ins: a browser login that never answers, the device code `WDJB-MJHT`, a key containing `bad`
+refused and any other accepted; nothing reaches a provider. A test instance's credential store
+keeps its master key in `auth.key` beside its `auth.db`, never in Credential Manager.
+`dove-ctl` (`cargo build -p dove-ctl`) is the client:
+
+```sh
+dove-ctl auto '{"cmd":"key","keys":"ctrl-p"}' '{"cmd":"type","text":"main.rs\n"}'
+dove-ctl <pid> --script session.jsonl     # one request per line, # comments
+dove-ctl list                             # pids serving automation
+```
+
+Commands: `key {keys}` (GPUI keystrokes, sequences separated by spaces), `type {text}`,
+`click {x,y,button?,count?,modifiers?}`, `move {x,y}`, `drag {from,to,steps?}`,
+`scroll {x,y,dx?,dy}` (lines, positive down/right), `drop {x,y,paths}` (files dropped there,
+as from the file manager), `action {name,data?}` (e.g.
+`dove::OpenSettings`), `screenshot {path}`, `state` (window, focus contexts, the shown view,
+dock blocks, panes and bounds, active file, overlays, the open confirmation under `confirm`:
+its title, detail and buttons with their bounds and which one Enter and Esc take, answered
+with `click` or `key`; last 50 log lines), `stats` (live
+entity count, and per window the frames drawn and presented and the input events dispatched
+since it opened; reading it draws nothing, so two readings tell whether dove is drawing and
+whether anything, a mouse over the window included, gave it a reason to; `frame_sources`
+names what started each frame since the previous `stats`: the view that notified, or a
+refresh or animation frame, and the source line that asked), `active {active}` (tell the
+window it is the active window, or not, without taking the foreground, so a parked test
+window shows and blinks its caret), `wait {ms}`, `record {dir,fps?,seconds}` (the window
+sampled `fps` times a second, 30 by default, into `dir` as PNGs, an unchanged frame written
+once, with `frames.json` saying when each sample was taken; it blocks its connection until
+`seconds` pass or `record_stop` arrives on another one; `tools/reel` turns the frames into the
+website's clips), `panic` (a panic in a UI task, as a bug
+would: dove writes its crash log and closes) and
+`quit`. Positions are logical pixels from the window's top left. Answers are
+`{"ok":true,…}` or `{"ok":false,"error":…}`, echoing a request's `id`. A request with
+`"window":"dock"` goes to the desktop dock's window instead (input, `screenshot`), while
+the dock is open.
+

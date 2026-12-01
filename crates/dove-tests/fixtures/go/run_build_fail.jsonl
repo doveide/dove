@@ -1,0 +1,6 @@
+{"ImportPath":"example.com/shop/broken [example.com/shop/broken.test]","Action":"build-output","Output":"# example.com/shop/broken [example.com/shop/broken.test]\n"}
+{"ImportPath":"example.com/shop/broken [example.com/shop/broken.test]","Action":"build-output","Output":"broken\\broken.go:4:9: cannot use \"42\" (untyped string constant) as int value in return statement\n"}
+{"ImportPath":"example.com/shop/broken [example.com/shop/broken.test]","Action":"build-fail"}
+{"Time":"2026-11-10T21:11:50.5686633-05:00","Action":"start","Package":"example.com/shop/broken"}
+{"Time":"2026-11-10T21:11:50.5691971-05:00","Action":"output","Package":"example.com/shop/broken","Output":"FAIL\texample.com/shop/broken [build failed]\n"}
+{"Time":"2026-11-10T21:11:50.5691971-05:00","Action":"fail","Package":"example.com/shop/broken","Elapsed":0.001,"FailedBuild":"example.com/shop/broken [example.com/shop/broken.test]"}

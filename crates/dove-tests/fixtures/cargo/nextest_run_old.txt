@@ -1,0 +1,36 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+    Starting 4 tests across 2 binaries (run ID: 37120dd7-4992-4197-bb44-2725f7054d71, nextest profile: default)
+       START             kestrel grid::tests::resize_grows
+        PASS [   0.004s] kestrel grid::tests::resize_grows
+       START             kestrel grid::tests::resize_keeps_scrollback
+        FAIL [   0.006s] kestrel grid::tests::resize_keeps_scrollback
+
+--- STDOUT:              kestrel grid::tests::resize_keeps_scrollback ---
+
+running 1 test
+resizing to 80x24
+test grid::tests::resize_keeps_scrollback ... FAILED
+
+failures:
+
+failures:
+    grid::tests::resize_keeps_scrollback
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+
+--- STDERR:              kestrel grid::tests::resize_keeps_scrollback ---
+thread 'grid::tests::resize_keeps_scrollback' panicked at kestrel\src\grid\mod.rs:12:9:
+assertion `left == right` failed: scrollback lost lines on shrink
+  left: 9976
+ right: 10000
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+       START             kestrel::api adds_through_api
+        PASS [   0.003s] kestrel::api adds_through_api
+       START             kestrel grid::tests::resize_huge
+        SKIP [         ] kestrel grid::tests::resize_huge
+------------
+     Summary [   0.015s] 3 tests run: 2 passed, 1 failed, 1 skipped
+        FAIL [   0.006s] kestrel grid::tests::resize_keeps_scrollback
+error: test run failed

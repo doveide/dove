@@ -1,0 +1,12 @@
+[package]
+name = "dove-flow"
+description = "Flock flows: the node graph a user designs for Flock (model, ports, rules, templates, store); no GPUI, no LLM"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

@@ -1,0 +1,17 @@
+// Templates in the title bar: pick Research + build; the canvas shows it, fitted.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01"}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"sleep":500}
+{"cmd":"click","x":1194,"y":24}
+{"until":"workspace.flowEditor.templates","equals":true}
+{"sleep":500}
+{"shot":"templates-picker"}
+{"cmd":"key","keys":"left"}
+{"cmd":"key","keys":"enter"}
+{"until":"workspace.flowEditor.templates","equals":false}
+{"sleep":800}
+{"shot":"templates-used"}
+{"expect":"workspace.flowEditor.nodes.length","matches":"^[1-9]"}
+{"sleep":800}
+{"idle":1000}

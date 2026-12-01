@@ -1,0 +1,400 @@
+//! An in-process daemon in a temp state dir, driven through the public
+//! client, with real shells in real PTYs.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+use std::{io, thread};
+
+use super::protocol::{ClientMsg, ErrorCode, Frame, ServerMsg, read_frame, write_control};
+use super::*;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> TempDir {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "dove-daemon-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        TempDir(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spec(program: &str, args: &[&str]) -> SpawnSpec {
+    SpawnSpec {
+        program: program.into(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+        cwd: Some(std::env::temp_dir()),
+        env: vec![("DOVE_DAEMON_TEST".into(), "1".into())],
+        cols: 80,
+        rows: 24,
+        host: "local".into(),
+        group: "tests".into(),
+        title: "shell".into(),
+    }
+}
+
+/// Prints `dove-marker-1`, then echoes input lines.
+fn shell_spec() -> SpawnSpec {
+    if cfg!(windows) {
+        spec("cmd.exe", &["/q", "/k", "echo dove-marker-1"])
+    } else {
+        spec("sh", &["-c", "echo dove-marker-1; exec cat"])
+    }
+}
+
+// The markers as printed, with the line ending: ConPTY also puts the running
+// command (marker included) in the window title, which mustn't count.
+const MARKER: &str = "dove-marker-1\r\n";
+const INPUT_ECHO: &str = "dove-input-2\r\n";
+const BYE: &str = "dove-bye\r\n";
+
+/// Input whose effect shows up as [`INPUT_ECHO`].
+fn input_line() -> &'static [u8] {
+    // cmd echoes the typed line (with the caret) and then runs it.
+    if cfg!(windows) { b"echo dove-in^put-2\r" } else { b"dove-input-2\n" }
+}
+
+fn exit3_spec() -> SpawnSpec {
+    if cfg!(windows) {
+        spec("cmd.exe", &["/c", "echo dove-bye& exit 3"])
+    } else {
+        spec("sh", &["-c", "echo dove-bye; exit 3"])
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    find(haystack, needle).is_some()
+}
+
+/// Collects output until `done` holds for everything collected so far.
+fn read_until(events: &Receiver<AttachEvent>, what: &str, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let deadline = Instant::now() + WAIT;
+    let mut out = Vec::new();
+    while !done(&out) {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(AttachEvent::Output(bytes)) => out.extend_from_slice(&bytes),
+            Ok(other) => panic!("{other:?} while waiting for {what}; output: {:?}", String::from_utf8_lossy(&out)),
+            Err(err) => panic!("{err:?} waiting for {what}; output: {:?}", String::from_utf8_lossy(&out)),
+        }
+    }
+    out
+}
+
+fn read_until_text(events: &Receiver<AttachEvent>, needle: &str) -> Vec<u8> {
+    read_until(events, needle, |out| contains(out, needle.as_bytes()))
+}
+
+/// Skips output until `want` arrives.
+fn expect_event(events: &Receiver<AttachEvent>, want: &AttachEvent) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(event) if &event == want => return,
+            Ok(AttachEvent::Output(_)) => {}
+            Ok(other) => panic!("got {other:?}, expected {want:?}"),
+            Err(RecvTimeoutError::Timeout) => panic!("timed out waiting for {want:?}"),
+            Err(RecvTimeoutError::Disconnected) => panic!("events ended before {want:?}"),
+        }
+    }
+}
+
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !cond() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn session_survives_detach_and_replays() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    assert_eq!(client.daemon_info().pid, std::process::id());
+    assert_eq!(client.daemon_info().version, PROTOCOL_VERSION);
+
+    let id = client.create(&shell_spec()).unwrap();
+    let listed = client.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, id);
+    assert_eq!(listed[0].title, "shell");
+    assert!(!listed[0].attached);
+    assert_eq!(listed[0].detached_ms, None);
+
+    let first = client.attach(id, 80, 24).unwrap();
+    assert_eq!(first.offline, None);
+    assert!(first.info.attached);
+    read_until_text(&first.events, MARKER);
+    first.link.write(input_line()).unwrap();
+    read_until_text(&first.events, INPUT_ECHO);
+
+    first.link.resize(100, 30).unwrap();
+    #[cfg(windows)]
+    {
+        // ConPTY reports the new size to console programs.
+        first.link.write(b"mode con\r").unwrap();
+        read_until(&first.events, "mode con columns", |out| {
+            find(out, b"Columns:").is_some_and(|at| contains(&out[at..], b"100"))
+        });
+    }
+
+    first.link.detach();
+    expect_event(&first.events, &AttachEvent::Closed);
+    drop(first);
+    wait_for("the detach", || !client.list().unwrap()[0].attached);
+    thread::sleep(Duration::from_millis(200));
+    let listed = client.list().unwrap();
+    assert!(listed[0].detached_ms.is_some());
+    assert!(listed[0].scrollback_bytes > 0);
+    assert_eq!(listed[0].exit_code, None);
+
+    let second = client.attach(id, 100, 30).unwrap();
+    let offline = second.offline.expect("offline since the detach");
+    assert!(offline >= Duration::from_millis(150), "offline {offline:?}");
+    assert!(second.info.attached);
+    assert_eq!(second.info.detached_ms, None);
+    assert!(second.replay_len > 0);
+    match second.events.recv_timeout(WAIT).unwrap() {
+        AttachEvent::Output(replay) => {
+            assert_eq!(replay.len(), second.replay_len);
+            assert!(contains(&replay, MARKER.as_bytes()));
+            assert!(contains(&replay, INPUT_ECHO.as_bytes()));
+        }
+        other => panic!("expected the replay first, got {other:?}"),
+    }
+    // Still live after the reattach.
+    second.link.write(input_line()).unwrap();
+    read_until_text(&second.events, INPUT_ECHO);
+
+    client.kill(id).unwrap();
+    expect_event(&second.events, &AttachEvent::Closed);
+    assert!(client.list().unwrap().is_empty());
+    assert_eq!(client.kill(id).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert_eq!(client.attach(id, 80, 24).err().unwrap().kind(), io::ErrorKind::NotFound);
+
+    server.shutdown();
+    assert!(!state_path(&dir.0).exists());
+}
+
+#[test]
+fn exit_code_is_reported_and_replayed() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    let id = client.create(&exit3_spec()).unwrap();
+
+    // Whether this attach lands before or after the exit, it ends the same.
+    let first = client.attach(id, 80, 24).unwrap();
+    let mut out = Vec::new();
+    loop {
+        match first.events.recv_timeout(WAIT).unwrap() {
+            AttachEvent::Output(bytes) => out.extend_from_slice(&bytes),
+            AttachEvent::Exited(code) => {
+                assert_eq!(code, 3);
+                break;
+            }
+            AttachEvent::Closed => panic!("closed before the exit"),
+        }
+    }
+    assert!(contains(&out, BYE.as_bytes()), "output: {:?}", String::from_utf8_lossy(&out));
+    drop(first);
+
+    wait_for("the detach", || !client.list().unwrap()[0].attached);
+    let listed = client.list().unwrap();
+    assert_eq!(listed[0].exit_code, Some(3));
+
+    let again = client.attach(id, 80, 24).unwrap();
+    assert_eq!(again.info.exit_code, Some(3));
+    match again.events.recv_timeout(WAIT).unwrap() {
+        AttachEvent::Output(replay) => assert!(contains(&replay, BYE.as_bytes())),
+        other => panic!("expected the replay first, got {other:?}"),
+    }
+    assert_eq!(again.events.recv_timeout(WAIT).unwrap(), AttachEvent::Exited(3));
+    // Input and resizes to an exited session are harmless.
+    again.link.write(b"ignored\r").unwrap();
+    again.link.resize(90, 20).unwrap();
+
+    client.kill(id).unwrap();
+    expect_event(&again.events, &AttachEvent::Closed);
+    server.shutdown();
+}
+
+#[test]
+fn newer_attach_steals_the_session() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    let id = client.create(&shell_spec()).unwrap();
+
+    let first = client.attach(id, 80, 24).unwrap();
+    read_until_text(&first.events, MARKER);
+    let second = client.attach(id, 80, 24).unwrap();
+    expect_event(&first.events, &AttachEvent::Closed);
+    // A steal isn't time offline.
+    assert_eq!(second.offline, None);
+    read_until_text(&second.events, MARKER);
+    second.link.write(input_line()).unwrap();
+    read_until_text(&second.events, INPUT_ECHO);
+    assert!(client.list().unwrap()[0].attached);
+
+    server.shutdown();
+    expect_event(&second.events, &AttachEvent::Closed);
+}
+
+#[test]
+fn spawn_failure_is_an_error() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    let err = client.create(&spec("dove-no-such-program-7f3a", &[])).unwrap_err();
+    assert!(err.to_string().contains("dove-no-such-program-7f3a"), "{err}");
+    assert!(client.list().unwrap().is_empty());
+    server.shutdown();
+}
+
+#[test]
+fn bad_token_is_rejected() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let state = read_state(&dir.0).unwrap();
+    assert_eq!(state.token.len(), 64);
+    assert_eq!(state.pid, std::process::id());
+
+    let stream = std::net::TcpStream::connect(("127.0.0.1", state.port)).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    let hello = ClientMsg::Hello { token: "0".repeat(64), version: PROTOCOL_VERSION, build: super::build_of(&dir.0) };
+    write_control(&mut &stream, &hello).unwrap();
+    let Some(Frame::Control(json)) = read_frame(&mut &stream).unwrap() else { panic!("expected a reply") };
+    let reply: ServerMsg = super::protocol::parse_control(&json).unwrap();
+    assert!(matches!(reply, ServerMsg::Error { code: ErrorCode::PermissionDenied, .. }), "{reply:?}");
+    // And the daemon hangs up.
+    assert!(matches!(read_frame(&mut &stream), Ok(None) | Err(_)));
+
+    // The same through the client, with a tampered state file.
+    let tampered = StateFile { token: "f".repeat(64), ..state };
+    write_state(&dir.0, &tampered).unwrap();
+    assert_eq!(Client::connect(&dir.0).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    server.shutdown();
+}
+
+/// The reply to a raw hello.
+fn hello_reply(port: u16, token: &str, version: u32, build: &str) -> ServerMsg {
+    let stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(WAIT)).unwrap();
+    write_control(&mut &stream, &ClientMsg::Hello { token: token.into(), version, build: build.into() }).unwrap();
+    let Some(Frame::Control(json)) = read_frame(&mut &stream).unwrap() else { panic!("expected a reply") };
+    super::protocol::parse_control(&json).unwrap()
+}
+
+#[test]
+fn version_mismatch_is_unsupported() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    assert!(state_path(&dir.0).ends_with(format!("daemon-v{PROTOCOL_VERSION}.json")));
+    let state = read_state(&dir.0).unwrap();
+    let build = super::build_of(&dir.0);
+
+    let reply = hello_reply(state.port, &state.token, PROTOCOL_VERSION + 1, &build);
+    assert!(matches!(reply, ServerMsg::Error { code: ErrorCode::Unsupported, .. }), "{reply:?}");
+
+    write_state(&dir.0, &StateFile { version: PROTOCOL_VERSION + 1, ..state }).unwrap();
+    let err = Client::connect(&dir.0).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("protocol"), "{err}");
+    server.shutdown();
+}
+
+#[test]
+fn another_build_is_refused() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let state = read_state(&dir.0).unwrap();
+    let build = super::build_of(&dir.0);
+    let reply = hello_reply(state.port, &state.token, PROTOCOL_VERSION, &format!("{build}-other"));
+    assert!(matches!(reply, ServerMsg::Error { code: ErrorCode::Unsupported, .. }), "{reply:?}");
+    let client = Client::connect(&dir.0).unwrap();
+    assert_eq!(client.daemon_info().build, build);
+    server.shutdown();
+}
+
+#[test]
+fn install_copies_once_per_build_and_clears_dead_builds() {
+    let root = TempDir::new();
+    let source = TempDir::new();
+    let exe = source.0.join("dove-test.exe");
+    std::fs::create_dir_all(&source.0).unwrap();
+    std::fs::write(&exe, b"pretend exe").unwrap();
+    // A dead build's dir (no daemon) and a dir that isn't a build.
+    let dead = root.0.join("00000000deadbeef");
+    std::fs::create_dir_all(&dead).unwrap();
+    std::fs::create_dir_all(root.0.join("keep-me")).unwrap();
+
+    let installed = super::install(&root.0, &exe).unwrap();
+    assert_eq!(installed.build, super::build_id(&exe).unwrap());
+    assert_eq!(installed.build.len(), 16);
+    assert_eq!(installed.dir, root.0.join(&installed.build));
+    assert_eq!(std::fs::read(&installed.exe).unwrap(), b"pretend exe");
+    assert!(!dead.exists());
+    assert!(root.0.join("keep-me").exists());
+    assert_eq!(super::builds(&root.0), [installed.dir.clone()]);
+    // Again: same build, same copy.
+    assert_eq!(super::install(&root.0, &exe).unwrap(), installed);
+
+    // A rebuild is another build, in its own dir; the first one's daemon
+    // isn't running, so its dir goes.
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&exe, b"pretend exe, rebuilt").unwrap();
+    let rebuilt = super::install(&root.0, &exe).unwrap();
+    assert_ne!(rebuilt.build, installed.build);
+    assert!(!installed.dir.exists());
+}
+
+#[test]
+fn stale_state_file_does_not_block_spawning() {
+    let dir = TempDir::new();
+    // A daemon that died: its pid is gone and its port refuses.
+    let mut exited = if cfg!(windows) {
+        std::process::Command::new("cmd.exe").args(["/c", "exit"]).spawn().unwrap()
+    } else {
+        std::process::Command::new("true").spawn().unwrap()
+    };
+    exited.wait().unwrap();
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+    write_state(
+        &dir.0,
+        &StateFile { port, token: "0".repeat(64), pid: exited.id(), version: PROTOCOL_VERSION, started_ms: 0 },
+    )
+    .unwrap();
+    let started = Instant::now();
+    assert_eq!(Client::connect(&dir.0).err().unwrap().kind(), io::ErrorKind::ConnectionRefused);
+    assert!(started.elapsed() < Duration::from_secs(1), "stale check took {:?}", started.elapsed());
+    // connect_or_spawn goes on to spawn, which fails here only because the
+    // exe doesn't exist.
+    let err = Client::connect_or_spawn(&dir.0, std::path::Path::new("dove-no-such-exe-7f3a")).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+}
+
+#[test]
+fn connect_without_daemon_fails() {
+    let dir = TempDir::new();
+    assert_eq!(Client::connect(&dir.0).err().unwrap().kind(), io::ErrorKind::NotFound);
+}

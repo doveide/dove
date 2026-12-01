@@ -1,0 +1,643 @@
+//! Git integration for dove, on libgit2, with the git CLI (and `gh`) for
+//! what should behave exactly as in a terminal: applying line patches,
+//! rebasing, pushing and pull requests.
+//!
+//! Every operation opens the repository afresh from its root, so callers can
+//! run them on any thread and never hold a `git2::Repository` across awaits.
+
+mod cli;
+pub mod compare;
+pub mod graph;
+pub mod log;
+pub mod patch;
+pub mod stack;
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context as _, Result, anyhow};
+use git2::{
+    BranchType, DiffOptions, ErrorCode, IndexAddOption, Patch, Repository, Status, StatusOptions,
+};
+
+/// How one side of a file changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed,
+    TypeChange,
+    Untracked,
+    Conflicted,
+}
+
+impl ChangeKind {
+    /// The one-letter code shown next to a file, as in `git status --short`.
+    pub fn letter(self) -> &'static str {
+        match self {
+            ChangeKind::Added => "A",
+            ChangeKind::Modified => "M",
+            ChangeKind::Deleted => "D",
+            ChangeKind::Renamed => "R",
+            ChangeKind::TypeChange => "T",
+            ChangeKind::Untracked => "U",
+            ChangeKind::Conflicted => "!",
+        }
+    }
+}
+
+/// A file with changes, relative to the repository root with `/` separators.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStatus {
+    pub path: String,
+    /// Change between HEAD and the index.
+    pub staged: Option<ChangeKind>,
+    /// Change between the index and the working tree.
+    pub unstaged: Option<ChangeKind>,
+    /// Lines added/removed in the staged change.
+    pub staged_stat: LineStat,
+    /// Lines added/removed in the unstaged change.
+    pub unstaged_stat: LineStat,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineStat {
+    pub added: usize,
+    pub deleted: usize,
+}
+
+/// The checked-out branch and how it relates to its upstream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BranchInfo {
+    /// Branch name, or the short commit id when HEAD is detached.
+    pub name: String,
+    pub detached: bool,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+}
+
+/// A snapshot of the repository state the UI shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RepoState {
+    pub root: PathBuf,
+    pub branch: BranchInfo,
+    pub files: Vec<FileStatus>,
+}
+
+impl RepoState {
+    pub fn staged(&self) -> impl Iterator<Item = &FileStatus> {
+        self.files.iter().filter(|file| file.staged.is_some())
+    }
+
+    pub fn unstaged(&self) -> impl Iterator<Item = &FileStatus> {
+        self.files.iter().filter(|file| file.unstaged.is_some())
+    }
+
+    /// The status of `path` (relative to the root), preferring the working-tree side.
+    pub fn status_of(&self, path: &str) -> Option<ChangeKind> {
+        self.files
+            .iter()
+            .find(|file| file.path == path)
+            .and_then(|file| file.unstaged.or(file.staged))
+    }
+}
+
+/// What a run of lines in the buffer did relative to the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HunkKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// A changed region of the buffer, in 0-based buffer lines.
+///
+/// For [`HunkKind::Deleted`] `lines` is 0 and `start` is the line the removed
+/// lines used to precede.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hunk {
+    pub kind: HunkKind,
+    pub start: usize,
+    pub lines: usize,
+}
+
+/// Find the repository containing `path`, returning its working-tree root.
+pub fn discover_root(path: &Path) -> Option<PathBuf> {
+    let repo = Repository::discover(path).ok()?;
+    repo.workdir().map(normalize_root)
+}
+
+fn normalize_root(path: &Path) -> PathBuf {
+    // libgit2 reports roots with a trailing separator and forward slashes.
+    let text = path.to_string_lossy();
+    PathBuf::from(text.trim_end_matches(['/', '\\']).replace('/', std::path::MAIN_SEPARATOR_STR))
+}
+
+fn open(root: &Path) -> Result<Repository> {
+    Repository::open(root).with_context(|| format!("opening git repository at {}", root.display()))
+}
+
+/// `path` relative to `root`, with `/` separators, as git names it.
+pub fn relative_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let parts: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Read branch and file status.
+pub fn read_state(root: &Path) -> Result<RepoState> {
+    let repo = open(root)?;
+    let branch = branch_info(&repo)?;
+    let files = file_statuses(&repo)?;
+    Ok(RepoState {
+        root: root.to_path_buf(),
+        branch,
+        files,
+    })
+}
+
+fn branch_info(repo: &Repository) -> Result<BranchInfo> {
+    let head = match repo.head() {
+        Ok(head) => head,
+        Err(err) if err.code() == ErrorCode::UnbornBranch => {
+            // A fresh repository: HEAD names a branch with no commits yet.
+            let name = repo
+                .find_reference("HEAD")
+                .ok()
+                .and_then(|head| head.symbolic_target().ok().flatten().map(str::to_owned))
+                .map(|target| target.trim_start_matches("refs/heads/").to_owned())
+                .unwrap_or_else(|| "main".into());
+            return Ok(BranchInfo {
+                name,
+                ..BranchInfo::default()
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
+
+    if !head.is_branch() {
+        let id = head
+            .target()
+            .map(|oid| oid.to_string()[..7].to_owned())
+            .unwrap_or_default();
+        return Ok(BranchInfo {
+            name: id,
+            detached: true,
+            ..BranchInfo::default()
+        });
+    }
+
+    let name = head.shorthand().unwrap_or("HEAD").to_owned();
+    let mut info = BranchInfo {
+        name: name.clone(),
+        ..BranchInfo::default()
+    };
+    if let Ok(branch) = repo.find_branch(&name, BranchType::Local)
+        && let Ok(upstream) = branch.upstream()
+    {
+        info.upstream = upstream.name().ok().flatten().map(str::to_owned);
+        if let (Some(local), Some(remote)) = (branch.get().target(), upstream.get().target()) {
+            let (ahead, behind) = repo.graph_ahead_behind(local, remote)?;
+            info.ahead = ahead;
+            info.behind = behind;
+        }
+    }
+    Ok(info)
+}
+
+fn staged_kind(status: Status) -> Option<ChangeKind> {
+    if status.contains(Status::CONFLICTED) {
+        Some(ChangeKind::Conflicted)
+    } else if status.contains(Status::INDEX_NEW) {
+        Some(ChangeKind::Added)
+    } else if status.contains(Status::INDEX_DELETED) {
+        Some(ChangeKind::Deleted)
+    } else if status.contains(Status::INDEX_RENAMED) {
+        Some(ChangeKind::Renamed)
+    } else if status.contains(Status::INDEX_TYPECHANGE) {
+        Some(ChangeKind::TypeChange)
+    } else if status.contains(Status::INDEX_MODIFIED) {
+        Some(ChangeKind::Modified)
+    } else {
+        None
+    }
+}
+
+fn unstaged_kind(status: Status) -> Option<ChangeKind> {
+    if status.contains(Status::CONFLICTED) {
+        Some(ChangeKind::Conflicted)
+    } else if status.contains(Status::WT_NEW) {
+        Some(ChangeKind::Untracked)
+    } else if status.contains(Status::WT_DELETED) {
+        Some(ChangeKind::Deleted)
+    } else if status.contains(Status::WT_RENAMED) {
+        Some(ChangeKind::Renamed)
+    } else if status.contains(Status::WT_TYPECHANGE) {
+        Some(ChangeKind::TypeChange)
+    } else if status.contains(Status::WT_MODIFIED) {
+        Some(ChangeKind::Modified)
+    } else {
+        None
+    }
+}
+
+fn file_statuses(repo: &Repository) -> Result<Vec<FileStatus>> {
+    let mut options = StatusOptions::new();
+    options
+        .include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .include_ignored(false)
+        .renames_head_to_index(true)
+        // The stat data of files that turn out unchanged goes back into the
+        // index, as `git status` writes it: else every poll hashes again
+        // each file the index has stale stat data for (a touched or freshly
+        // checked-out 5 MB file: 150 ms of a background thread every poll).
+        .update_index(true);
+    let statuses = match repo.statuses(Some(&mut options)) {
+        // Another git holds the index: it stays as it is this time.
+        Err(error) if error.code() == ErrorCode::Locked => repo.statuses(Some(options.update_index(false)))?,
+        result => result?,
+    };
+
+    let mut files: Vec<FileStatus> = statuses
+        .iter()
+        .filter_map(|entry| {
+            let status = entry.status();
+            let path = entry.path().ok()?.to_owned();
+            let staged = staged_kind(status);
+            let unstaged = unstaged_kind(status);
+            (staged.is_some() || unstaged.is_some()).then(|| FileStatus {
+                path,
+                staged,
+                unstaged,
+                staged_stat: LineStat::default(),
+                unstaged_stat: LineStat::default(),
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let staged_stats = line_stats(repo, true)?;
+    let unstaged_stats = line_stats(repo, false)?;
+    let workdir = repo.workdir().map(Path::to_path_buf);
+    for file in &mut files {
+        if let Some(stat) = staged_stats.get(&file.path) {
+            file.staged_stat = *stat;
+        }
+        if let Some(stat) = unstaged_stats.get(&file.path) {
+            file.unstaged_stat = *stat;
+        } else if file.unstaged == Some(ChangeKind::Untracked)
+            && let Some(workdir) = &workdir
+        {
+            file.unstaged_stat = LineStat {
+                added: untracked_lines(&workdir.join(&file.path)),
+                deleted: 0,
+            };
+        }
+    }
+    Ok(files)
+}
+
+/// Largest untracked file whose lines are counted; past it (and for
+/// binary files) the count is 0, as git's own diffstat shows binaries.
+const UNTRACKED_COUNT_LIMIT: u64 = 1 << 20;
+
+/// Lines in an untracked file, read directly: diffing every untracked file's
+/// content through libgit2 took seconds in a repository with big untracked
+/// assets.
+fn untracked_lines(path: &Path) -> usize {
+    let Ok(meta) = fs::metadata(path) else { return 0 };
+    if !meta.is_file() || meta.len() > UNTRACKED_COUNT_LIMIT {
+        return 0;
+    }
+    let Ok(bytes) = fs::read(path) else { return 0 };
+    if bytes[..bytes.len().min(8000)].contains(&0) {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&byte| byte == b'\n').count();
+    newlines + usize::from(bytes.last().is_some_and(|&byte| byte != b'\n'))
+}
+
+/// Added/deleted line counts per path, for HEAD→index (`staged`) or index→workdir.
+fn line_stats(repo: &Repository, staged: bool) -> Result<HashMap<String, LineStat>> {
+    // Untracked files are counted by `untracked_lines`, not diffed here.
+    let mut options = DiffOptions::new();
+    options.context_lines(0);
+    let diff = if staged {
+        let head_tree = match repo.head() {
+            Ok(head) => Some(head.peel_to_tree()?),
+            Err(_) => None,
+        };
+        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut options))?
+    } else {
+        repo.diff_index_to_workdir(None, Some(&mut options))?
+    };
+
+    let mut stats = HashMap::new();
+    for ix in 0..diff.deltas().len() {
+        let Some(delta) = diff.get_delta(ix) else {
+            continue;
+        };
+        let Some(path) = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+        else {
+            continue;
+        };
+        if let Ok(Some(patch)) = Patch::from_diff(&diff, ix)
+            && let Ok((_, added, deleted)) = patch.line_stats()
+        {
+            stats.insert(path, LineStat { added, deleted });
+        }
+    }
+    Ok(stats)
+}
+
+/// Stage `paths` (relative): new and modified files are added, deleted ones removed.
+pub fn stage(root: &Path, paths: &[String]) -> Result<()> {
+    let repo = open(root)?;
+    let mut index = repo.index()?;
+    for path in paths {
+        if root.join(path).exists() {
+            index.add_path(Path::new(path))?;
+        } else {
+            index.remove_path(Path::new(path))?;
+        }
+    }
+    index.write()?;
+    Ok(())
+}
+
+/// Stage every change in the working tree, like `git add -A`.
+pub fn stage_all(root: &Path) -> Result<()> {
+    let repo = open(root)?;
+    let mut index = repo.index()?;
+    index.add_all(["*"], IndexAddOption::DEFAULT, None)?;
+    index.update_all(["*"], None)?;
+    index.write()?;
+    Ok(())
+}
+
+/// Stage every change in the working tree except what is under `excluded`
+/// (a folder relative to the root): `git add -A` with that folder left out.
+pub fn stage_all_except(root: &Path, excluded: &str) -> Result<()> {
+    cli::git(root, &["add", "-A", "--", ".", &format!(":(exclude){excluded}")])?;
+    Ok(())
+}
+
+/// Put `paths` (relative) back as they are in `revision`, in the index and
+/// on disk. A path the revision does not have leaves the index and is
+/// deleted.
+pub fn restore(root: &Path, revision: &str, paths: &[String]) -> Result<()> {
+    let repo = open(root)?;
+    let tree = repo
+        .revparse_single(revision)
+        .with_context(|| format!("resolving {revision}"))?
+        .peel_to_tree()?;
+    let (known, unknown): (Vec<&String>, Vec<&String>) =
+        paths.iter().partition(|path| tree.get_path(Path::new(path.as_str())).is_ok());
+    if !unknown.is_empty() {
+        let mut index = repo.index()?;
+        for path in unknown {
+            if index.get_path(Path::new(path), 0).is_some() {
+                index.remove_path(Path::new(path))?;
+            }
+            match fs::remove_file(root.join(path)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(anyhow!("deleting {path}: {err}")),
+            }
+        }
+        index.write()?;
+    }
+    if !known.is_empty() {
+        // The paths are names, not patterns.
+        let mut args = vec!["--literal-pathspecs", "checkout", revision, "--"];
+        args.extend(known.iter().map(|path| path.as_str()));
+        cli::git(root, &args)?;
+    }
+    Ok(())
+}
+
+/// Unstage `paths` (relative), restoring their index entries from HEAD.
+pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
+    let repo = open(root)?;
+    match repo.head() {
+        Ok(head) => {
+            let commit = head.peel_to_commit()?;
+            repo.reset_default(Some(commit.as_object()), paths.iter().map(String::as_str))?;
+        }
+        Err(_) => {
+            // Nothing committed yet: unstaging means dropping the entry.
+            let mut index = repo.index()?;
+            for path in paths {
+                index.remove_path(Path::new(path))?;
+            }
+            index.write()?;
+        }
+    }
+    Ok(())
+}
+
+/// Unstage everything.
+pub fn unstage_all(root: &Path) -> Result<()> {
+    let state = read_state(root)?;
+    let paths: Vec<String> = state.staged().map(|file| file.path.clone()).collect();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    unstage(root, &paths)
+}
+
+/// Commit the index. With `amend`, replace the HEAD commit instead.
+/// Returns the short id of the new commit.
+pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String> {
+    let message = message.trim();
+    if message.is_empty() {
+        return Err(anyhow!("the commit message is empty"));
+    }
+    let repo = open(root)?;
+    let signature = repo
+        .signature()
+        .context("set user.name and user.email in your git config to commit")?;
+    let mut index = repo.index()?;
+    let tree_id = index.write_tree()?;
+    let tree = repo.find_tree(tree_id)?;
+    let head = match repo.head() {
+        Ok(head) => Some(head.peel_to_commit()?),
+        Err(err) if err.code() == ErrorCode::UnbornBranch => None,
+        Err(err) => return Err(err.into()),
+    };
+
+    let oid = if amend {
+        let head = head.ok_or_else(|| anyhow!("there is no commit to amend"))?;
+        head.amend(
+            Some("HEAD"),
+            None,
+            Some(&signature),
+            None,
+            Some(message),
+            Some(&tree),
+        )?
+    } else {
+        if let Some(head) = &head
+            && head.tree_id() == tree_id
+        {
+            return Err(anyhow!("nothing staged to commit"));
+        }
+        let parents: Vec<&git2::Commit<'_>> = head.iter().collect();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            message,
+            &tree,
+            &parents,
+        )?
+    };
+    Ok(oid.to_string()[..7].to_owned())
+}
+
+/// The message of the HEAD commit, for amending.
+pub fn head_message(root: &Path) -> Result<Option<String>> {
+    let repo = open(root)?;
+    let head = match repo.head() {
+        Ok(head) => head.peel_to_commit()?,
+        Err(_) => return Ok(None),
+    };
+    Ok(head.message().ok().map(str::to_owned))
+}
+
+/// Changed regions of `content` (the editor buffer for `relative`) against the
+/// file's index entry. `None` when the file is not tracked.
+pub fn diff_against_index(root: &Path, relative: &str, content: &str) -> Result<Option<Vec<Hunk>>> {
+    let repo = open(root)?;
+    let index = repo.index()?;
+    let Some(entry) = index.get_path(Path::new(relative), 0) else {
+        return Ok(None);
+    };
+    let blob = repo.find_blob(entry.id)?;
+    let mut options = DiffOptions::new();
+    options.context_lines(0);
+    let patch = Patch::from_blob_and_buffer(
+        &blob,
+        Some(Path::new(relative)),
+        content.as_bytes(),
+        Some(Path::new(relative)),
+        Some(&mut options),
+    )?;
+    Ok(Some(hunks_of(&patch)?))
+}
+
+fn hunks_of(patch: &Patch<'_>) -> Result<Vec<Hunk>> {
+    let mut hunks = Vec::with_capacity(patch.num_hunks());
+    for ix in 0..patch.num_hunks() {
+        let (hunk, _) = patch.hunk(ix)?;
+        let new_lines = hunk.new_lines() as usize;
+        let old_lines = hunk.old_lines() as usize;
+        let new_start = hunk.new_start() as usize;
+        let (kind, start, lines) = if old_lines == 0 {
+            (HunkKind::Added, new_start.saturating_sub(1), new_lines)
+        } else if new_lines == 0 {
+            // For a pure deletion git reports the line before the gap.
+            (HunkKind::Deleted, new_start, 0)
+        } else {
+            (HunkKind::Modified, new_start.saturating_sub(1), new_lines)
+        };
+        hunks.push(Hunk { kind, start, lines });
+    }
+    Ok(hunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn scratch_repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dove-git-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Dove Test").unwrap();
+        config.set_str("user.email", "dove@example.com").unwrap();
+        dir
+    }
+
+    #[test]
+    fn stage_commit_and_diff() {
+        let root = scratch_repo("flow");
+        fs::write(root.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+
+        let state = read_state(&root).unwrap();
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.files[0].unstaged, Some(ChangeKind::Untracked));
+        assert_eq!(state.files[0].unstaged_stat.added, 3);
+
+        stage(&root, &["a.txt".into()]).unwrap();
+        let state = read_state(&root).unwrap();
+        assert_eq!(state.files[0].staged, Some(ChangeKind::Added));
+        commit(&root, "first", false).unwrap();
+        assert!(read_state(&root).unwrap().files.is_empty());
+
+        let hunks = diff_against_index(&root, "a.txt", "one\n2\nthree\nfour\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hunks,
+            vec![
+                Hunk { kind: HunkKind::Modified, start: 1, lines: 1 },
+                Hunk { kind: HunkKind::Added, start: 3, lines: 1 },
+            ]
+        );
+        let hunks = diff_against_index(&root, "a.txt", "one\nthree\n").unwrap().unwrap();
+        assert_eq!(hunks, vec![Hunk { kind: HunkKind::Deleted, start: 1, lines: 0 }]);
+
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage(&root, &["a.txt".into()]).unwrap();
+        unstage(&root, &["a.txt".into()]).unwrap();
+        let state = read_state(&root).unwrap();
+        assert_eq!(state.files[0].staged, None);
+        assert_eq!(state.files[0].unstaged, Some(ChangeKind::Modified));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn status_writes_back_the_stat_data_of_an_unchanged_file() {
+        let root = scratch_repo("stat");
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage(&root, &["a.txt".into()]).unwrap();
+        commit(&root, "first", false).unwrap();
+        // The same content, but stat data the index no longer has: an hour
+        // older than when it was staged.
+        let an_hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(root.join("a.txt"))
+            .unwrap()
+            .set_modified(an_hour_ago)
+            .unwrap();
+        let indexed_mtime = || {
+            let repo = Repository::open(&root).unwrap();
+            let entry = repo.index().unwrap().get_path(Path::new("a.txt"), 0).unwrap();
+            entry.mtime.seconds()
+        };
+        let file_mtime = an_hour_ago.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i32;
+        assert_ne!(indexed_mtime(), file_mtime);
+
+        assert!(read_state(&root).unwrap().files.is_empty());
+        assert_eq!(indexed_mtime(), file_mtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+}

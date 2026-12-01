@@ -1,0 +1,100 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+────────────
+ Nextest run ID 6b1e1c1a-35d3-4f6e-9a0b-8f6e2b4c1d07 with nextest profile: default
+    Starting 10 tests across 4 binaries (1 test skipped)
+        PASS [   0.004s] ( 1/10) kestrel grid::tests::resize_grows
+        PASS [   0.005s] ( 2/10) falcon tests::doubles
+        PASS [   0.005s] ( 3/10) kestrel parse::tests::parses_numbers
+        FAIL [   0.006s] ( 4/10) kestrel grid::tests::resize_keeps_scrollback
+  stdout ───
+
+    running 1 test
+    resizing to 80x24
+    test grid::tests::resize_keeps_scrollback ... FAILED
+
+    failures:
+
+    failures:
+        grid::tests::resize_keeps_scrollback
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'grid::tests::resize_keeps_scrollback' (31244) panicked at kestrel\src\grid\mod.rs:12:9:
+    assertion `left == right` failed: scrollback lost lines on shrink
+      left: 9976
+     right: 10000
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.005s] ( 5/10) kestrel parse::tests::rejects_words
+  stdout ───
+
+    running 1 test
+    test parse::tests::rejects_words ... FAILED
+
+    failures:
+
+    failures:
+        parse::tests::rejects_words
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+    parsing a word
+
+    thread 'parse::tests::rejects_words' (20596) panicked at kestrel\src\parse.rs:2:18:
+    not a number: ParseIntError { kind: InvalidDigit }
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        FAIL [   0.005s] ( 6/10) kestrel parse::tests::explicit_panic
+  stdout ───
+
+    running 1 test
+    test parse::tests::explicit_panic ... FAILED
+
+    failures:
+
+    failures:
+        parse::tests::explicit_panic
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'parse::tests::explicit_panic' (72340) panicked at kestrel\src\parse.rs:20:9:
+    unexpected token at 3
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        PASS [   0.004s] ( 7/10) kestrel top_level_works
+        PASS [   0.004s] ( 8/10) kestrel::bin/tool tests::tool_works
+        PASS [   0.004s] ( 9/10) kestrel::api adds_through_api
+        FAIL [   0.005s] (10/10) kestrel::api api_fails
+  stdout ───
+
+    running 1 test
+    test api_fails ... FAILED
+
+    failures:
+
+    failures:
+        api_fails
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+  stderr ───
+
+    thread 'api_fails' (9096) panicked at kestrel\tests\api.rs:8:5:
+    assertion `left != right` failed
+      left: 2
+     right: 2
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+        SKIP [         ] (─────) kestrel grid::tests::resize_huge
+────────────
+     Summary [   0.031s] 10 tests run: 6 passed, 4 failed, 1 skipped
+        FAIL [   0.006s] ( 4/10) kestrel grid::tests::resize_keeps_scrollback
+        FAIL [   0.005s] ( 5/10) kestrel parse::tests::rejects_words
+        FAIL [   0.005s] ( 6/10) kestrel parse::tests::explicit_panic
+        FAIL [   0.005s] (10/10) kestrel::api api_fails
+error: test run failed

@@ -1,0 +1,30 @@
+// The test explorer after `cargo test` on tally with a rounding bug in the
+// working tree: 17 passed, 1 failed, the failure's expected and actual
+// values open, and the change that broke it in the terminal.
+{"setup": {"variant": "failing-test"}}
+{"until": "language_servers.servers", "matches": "\"rust-analyzer\".*\"status\":\"running\"", "timeout": 30000}
+{"sleep": 800}
+// The right column a little wider, so the README block's title fits.
+{"move": [1036, 300]}
+{"drag": [1036, 300], "to": [986, 300], "steps": 12}
+// Room in the Git block for its three changes.
+{"move": [1200, 429]}
+{"drag": [1200, 429], "to": [1200, 472], "steps": 10}
+{"key": "ctrl-shift-t"}
+{"until": "panes", "matches": "\"Tests\"", "timeout": 10000}
+{"sleep": 25000}
+// A wider explorer for the test names.
+{"move": [257, 400]}
+{"drag": [257, 400], "to": [417, 400], "steps": 12}
+{"sleep": 500}
+{"click": [160, 416]}
+{"until": "panes", "matches": "Test result", "timeout": 5000}
+{"sleep": 500}
+{"move": [700, 518]}
+{"drag": [700, 518], "to": [700, 420], "steps": 10}
+{"click": [700, 650]}
+{"type": "git -P diff --color src/money.rs\n"}
+{"sleep": 2000}
+{"move": [300, 820]}
+{"sleep": 800}
+{"shot": "tests"}

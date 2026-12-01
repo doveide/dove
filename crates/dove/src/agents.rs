@@ -1,0 +1,3104 @@
+//! The agent store: Flock's readiness, the running sessions and the MCP
+//! servers configured for the project.
+//!
+//! [`AgentStore`] is a global entity ([`AgentStore::global`]). Flock's entry
+//! and the MCP servers load on the background executor at
+//! [`AgentStore::init`].
+//!
+//! Each [`AgentSession`] owns a [`dove_agents::Session`] and a foreground task
+//! that applies the backend's events to the transcript: deltas are appended
+//! in place and items are replaced by id through an id → index map, so a
+//! streamed token costs no scan of the transcript. Sessions are ordered as
+//! `design/NOTES.md` asks: "needs you" first, then by last activity, newest
+//! first. An activity (a tool starting or ending, an approval, a turn ending)
+//! moves a session to the front and emits [`AgentStoreEvent::Activity`].
+//! A Flock lead keeps each worker's own transcript as a session of its own,
+//! fed by the same reducer from `Event::Worker` (or from the saved session
+//! on first view), for the watch view's worker tabs. A session running a
+//! Flock flow keeps its [`FlowView`] (the flow and its run) from the
+//! backend's `Event::Flow`s.
+
+mod flow_view;
+
+pub use flow_view::{FlowView, RunView, clock, usd};
+#[cfg(test)]
+pub use flow_view::Finished;
+
+use std::{
+    cell::RefCell,
+    cmp::Reverse,
+    collections::{HashMap, VecDeque},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant, SystemTime},
+};
+
+use dove_agents::{
+    AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer,
+    GuardFiring, GuardSuggestion, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel,
+    RunId, StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
+    mcp::{self, McpServer},
+};
+use gpui_kit::*;
+
+use crate::{
+    capture::{self, CaptureTarget},
+    changes::edits,
+    panes::{PaneDeps, agent::composer::QueuedPrompt},
+    project::{Project, ProjectEvent},
+    theme::Tokens,
+};
+
+/// Events applied in one update at most, so a flood of deltas still yields
+/// to rendering between batches.
+const MAX_BATCH: usize = 512;
+/// A pane that has not reported its bounds for this long is gone (every
+/// visible pane reports in every frame).
+const PANE_STALE: Duration = Duration::from_millis(250);
+
+/// A pane's place in the window, as the dock skin last drew it.
+struct PaneRecord {
+    node: u64,
+    title: SharedString,
+    bounds: Bounds<Pixels>,
+    seen: Instant,
+}
+
+struct GlobalAgentStore(Entity<AgentStore>);
+
+impl Global for GlobalAgentStore {}
+
+#[derive(Clone, Debug)]
+pub enum AgentStoreEvent {
+    /// Flock's entry, the session list or its order, or the MCP servers
+    /// changed.
+    Changed,
+    /// A session did something worth surfacing (a tool started or ended, it
+    /// asked for approval, a turn ended). It is now first in its group.
+    Activity(EntityId),
+    /// The saved chat (Flock's session id) was deleted from the chat
+    /// history: a block showing it empties.
+    ChatDeleted(Arc<str>),
+}
+
+pub struct AgentStore {
+    /// Flock's entry; `None` until the first load finishes.
+    flock: Option<AgentInfo>,
+    /// True until the first load (Flock's entry and the MCP servers) finishes.
+    loading: bool,
+    sessions: Vec<Entity<AgentSession>>,
+    session_subscriptions: HashMap<EntityId, Subscription>,
+    mcp_servers: Vec<McpServer>,
+    /// The project MCP servers are read for, and the subscription that
+    /// rescans them when it opens another folder.
+    project: Option<(WeakEntity<Project>, Subscription)>,
+    mcp_task: Option<Task<()>>,
+    /// What Flock's `screenshot` host tool captures: dove's window and its
+    /// panes, kept current by the workspace and the dock skin.
+    capture: CaptureTarget,
+    /// The panes' bounds, by tab group, for [`Self::capture`].
+    panes: RefCell<Vec<PaneRecord>>,
+    _load: Task<()>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<AgentStoreEvent> for AgentStore {}
+
+impl AgentStore {
+    /// Install the global store and start loading Flock's entry.
+    pub fn init(cx: &mut App) {
+        let store = cx.new(Self::new);
+        cx.set_global(GlobalAgentStore(store));
+    }
+
+    pub fn global(cx: &App) -> Entity<AgentStore> {
+        cx.global::<GlobalAgentStore>().0.clone()
+    }
+
+    /// The global store, borrowed (no entity handle to hold).
+    pub fn read_global(cx: &App) -> &AgentStore {
+        cx.global::<GlobalAgentStore>().0.read(cx)
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        let load = cx.spawn(async move |this, cx| {
+            let flock = cx.background_executor().spawn(async { dove_agents::native::info() }).await;
+            let Ok(root) = this.update(cx, |this, cx| {
+                this.flock = Some(flock);
+                this.watch_project(cx);
+                this.project_root(cx)
+            }) else {
+                return;
+            };
+            let servers = match root {
+                Some(root) => cx.background_executor().spawn(async move { mcp::scan(&root) }).await,
+                None => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                // A rescan that started meanwhile (the project changed)
+                // has the newer answer.
+                if this.mcp_task.is_none() {
+                    this.mcp_servers = servers;
+                }
+                this.loading = false;
+                cx.emit(AgentStoreEvent::Changed);
+                cx.notify();
+            });
+        });
+        // The workspace installs `PaneDeps` (and replaces it per window), so
+        // follow it to know which project's MCP servers to read.
+        let subscriptions = vec![cx.observe_global::<PaneDeps>(|this, cx| {
+            if !this.loading {
+                this.watch_project(cx);
+                this.rescan_mcp(cx);
+            }
+        })];
+        Self {
+            flock: None,
+            loading: true,
+            sessions: Vec::new(),
+            session_subscriptions: HashMap::new(),
+            mcp_servers: Vec::new(),
+            project: None,
+            mcp_task: None,
+            capture: CaptureTarget::new(),
+            panes: RefCell::new(Vec::new()),
+            _load: load,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Flock's entry; `None` until the first load finishes
+    /// ([`Self::loading`]).
+    pub fn flock(&self) -> Option<&AgentInfo> {
+        self.flock.as_ref()
+    }
+
+    /// Flock's entry when it can start now.
+    pub fn startable(&self) -> Option<&AgentInfo> {
+        self.flock.as_ref().filter(|info| can_start(info))
+    }
+
+    /// True until the first load (Flock's entry and the MCP servers) finishes.
+    pub fn loading(&self) -> bool {
+        self.loading
+    }
+
+    /// Running sessions: "needs you" first, then by last activity, newest first.
+    pub fn sessions(&self) -> &[Entity<AgentSession>] {
+        &self.sessions
+    }
+
+    /// The running session of the saved session `id` (Flock's id in
+    /// `dove.db`), if one is open: a chat is never opened twice.
+    pub fn session_of_chat(&self, id: &str, cx: &App) -> Option<Entity<AgentSession>> {
+        self.sessions
+            .iter()
+            .find(|session| session.read(cx).session_id().is_some_and(|known| &**known == id))
+            .cloned()
+    }
+
+    /// MCP servers configured for the project in other tools' configs.
+    pub fn mcp_servers(&self) -> &[McpServer] {
+        &self.mcp_servers
+    }
+
+    /// Running cost of every session and its workers, in USD, where agents
+    /// report it.
+    pub fn total_cost(&self, cx: &App) -> f64 {
+        self.sessions
+            .iter()
+            .map(|session| {
+                let session = session.read(cx);
+                let workers: f64 = session.subagents().iter().filter_map(|agent| agent.usage.cost_usd).sum();
+                session.usage().cost_usd.unwrap_or(0.) + workers
+            })
+            .sum()
+    }
+
+    /// What the `screenshot` host tool of Flock sessions captures. The
+    /// workspace feeds it the window and its panes' bounds.
+    pub fn capture_target(&self) -> &CaptureTarget {
+        &self.capture
+    }
+
+    /// The dock skin, each frame: tab group `node` shows the pane `title`
+    /// at `bounds` (window coordinates). The capture target hears of it
+    /// only when something changed.
+    pub fn record_pane(&self, node: u64, title: &SharedString, bounds: Bounds<Pixels>) {
+        let now = Instant::now();
+        let mut panes = self.panes.borrow_mut();
+        let before = panes.len();
+        panes.retain(|pane| pane.node == node || now.duration_since(pane.seen) < PANE_STALE);
+        let mut changed = panes.len() != before;
+        match panes.iter_mut().find(|pane| pane.node == node) {
+            Some(pane) => {
+                pane.seen = now;
+                if pane.title != *title || pane.bounds != bounds {
+                    pane.title = title.clone();
+                    pane.bounds = bounds;
+                    changed = true;
+                }
+            }
+            None => {
+                panes.push(PaneRecord {
+                    node,
+                    title: title.clone(),
+                    bounds,
+                    seen: now,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.capture
+                .set_panes(panes.iter().map(|pane| (pane.title.to_string(), pane.bounds)).collect());
+        }
+    }
+
+    /// Start a Flock session in `cwd`. The session exists at once; one
+    /// that can't start shows as `Status::Failed` with a notice.
+    pub fn start(&mut self, agent: &AgentInfo, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<AgentSession> {
+        self.start_session(agent, cwd, None, None, cx)
+    }
+
+    /// [`Self::start`], reopening the saved session `resume` (Flock's, by
+    /// its id in `dove.db`): its transcript replays before it goes idle.
+    pub fn start_resumed(
+        &mut self,
+        agent: &AgentInfo,
+        cwd: PathBuf,
+        resume: Option<Arc<str>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        self.start_session(agent, cwd, resume, None, cx)
+    }
+
+    /// [`Self::start`] on the Flock flow `flow` rather than the one the
+    /// project resolves to (a trigger's flow, the editor's Test run).
+    pub fn start_with_flow(
+        &mut self,
+        agent: &AgentInfo,
+        cwd: PathBuf,
+        flow: FlowChoice,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        self.start_session(agent, cwd, None, Some(flow), cx)
+    }
+
+    fn start_session(
+        &mut self,
+        agent: &AgentInfo,
+        cwd: PathBuf,
+        resume: Option<Arc<str>>,
+        flow: Option<FlowChoice>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let capture = self.capture.clone();
+        let session = cx.new(|cx| AgentSession::new(agent.clone(), cwd, resume, flow, capture, cx));
+        let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
+            match event {
+                AgentSessionEvent::Activity => {
+                    this.sort_sessions(cx);
+                    cx.emit(AgentStoreEvent::Activity(session.entity_id()));
+                    cx.notify();
+                }
+                AgentSessionEvent::NeedsYouChanged => {
+                    this.sort_sessions(cx);
+                    cx.emit(AgentStoreEvent::Changed);
+                    cx.notify();
+                }
+                AgentSessionEvent::ItemsAdded(_)
+                | AgentSessionEvent::ItemsRemoved(_)
+                | AgentSessionEvent::ItemChanged(_)
+                | AgentSessionEvent::TextAppended(_)
+                | AgentSessionEvent::StatusChanged
+                | AgentSessionEvent::QueueChanged
+                | AgentSessionEvent::CompactionChanged
+                | AgentSessionEvent::FlockChanged
+                | AgentSessionEvent::FlowChanged
+                | AgentSessionEvent::Message(_) => {}
+                // Settings › Guards lists the open chats' latest firings.
+                AgentSessionEvent::GuardsChanged => cx.notify(),
+            }
+        });
+        self.session_subscriptions.insert(session.entity_id(), subscription);
+        self.sessions.push(session.clone());
+        self.sort_sessions(cx);
+        cx.emit(AgentStoreEvent::Changed);
+        cx.notify();
+        session
+    }
+
+    /// End `session` and drop it from the list. Its backend gets `Close`.
+    pub fn close(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
+        let id = session.entity_id();
+        let before = self.sessions.len();
+        self.sessions.retain(|candidate| candidate.entity_id() != id);
+        self.session_subscriptions.remove(&id);
+        session.update(cx, |session, cx| session.shut_down(cx));
+        if self.sessions.len() != before {
+            cx.emit(AgentStoreEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// The saved chat `id` was deleted: its running session (if one is
+    /// open) ends, and the blocks hear of it ([`AgentStoreEvent::ChatDeleted`]).
+    pub fn chat_deleted(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
+        if let Some(open) = self.session_of_chat(&id, cx) {
+            self.close(&open, cx);
+        }
+        cx.emit(AgentStoreEvent::ChatDeleted(id));
+    }
+
+    /// Read Flock's entry again after a sign-in, sign-out or key change:
+    /// whether it can start depends on the credentials.
+    pub fn refresh_flock(&mut self, cx: &mut Context<Self>) {
+        let info = cx.background_executor().spawn(async { dove_agents::native::info() });
+        cx.spawn(async move |this, cx| {
+            let info = info.await;
+            let _ = this.update(cx, |this, cx| {
+                this.flock = Some(info);
+                cx.emit(AgentStoreEvent::Changed);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sort_sessions(&mut self, cx: &App) {
+        self.sessions.sort_by_cached_key(|session| {
+            let session = session.read(cx);
+            (!session.needs_you(), Reverse(session.last_activity()))
+        });
+    }
+
+    fn project_root(&self, cx: &App) -> Option<PathBuf> {
+        let (project, _) = self.project.as_ref()?;
+        Some(project.upgrade()?.read(cx).root().to_path_buf())
+    }
+
+    /// Follow the workspace's project, rescanning MCP servers when it opens
+    /// another folder.
+    fn watch_project(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = cx.try_global::<PaneDeps>().map(|deps| deps.project.clone()) else {
+            return;
+        };
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|(current, _)| current.entity_id() == project.entity_id())
+        {
+            return;
+        }
+        let subscription = cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| {
+            if matches!(event, ProjectEvent::RootChanged) {
+                this.rescan_mcp(cx);
+            }
+        });
+        self.project = Some((project.downgrade(), subscription));
+    }
+
+    fn rescan_mcp(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root(cx) else {
+            return;
+        };
+        let scan = cx.background_executor().spawn(async move { mcp::scan(&root) });
+        self.mcp_task = Some(cx.spawn(async move |this, cx| {
+            let servers = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                this.mcp_task = None;
+                this.mcp_servers = servers;
+                cx.emit(AgentStoreEvent::Changed);
+                cx.notify();
+            });
+        }));
+    }
+}
+
+/// Whether Flock can start right away (signed in, or a local model).
+pub fn can_start(info: &AgentInfo) -> bool {
+    info.install == InstallState::Installed
+}
+
+/// The sessions for the automation harness's `state`: each one's title,
+/// folder, status, and the Flock flow it runs with its run (node states,
+/// copies, spend, budget, outcome).
+pub(crate) fn automation_state(cx: &App) -> serde_json::Value {
+    let sessions: Vec<serde_json::Value> = AgentStore::read_global(cx)
+        .sessions()
+        .iter()
+        .map(|entity| {
+            let session = entity.read(cx);
+            let flow = session.flow().map(|flow| {
+                let run = flow.run.as_ref().map(|run| {
+                    let nodes: serde_json::Map<String, serde_json::Value> = run
+                        .nodes
+                        .iter()
+                        .map(|(path, node)| {
+                            (
+                                path.to_string(),
+                                serde_json::json!({
+                                    "state": format!("{:?}", node.state),
+                                    "detail": node.detail,
+                                    "progress": node.progress,
+                                    "copies": node.copies.iter().map(|(agent, state)| serde_json::json!([agent.as_ref(), format!("{state:?}")])).collect::<Vec<_>>(),
+                                }),
+                            )
+                        })
+                        .collect();
+                    serde_json::json!({
+                        "id": run.id.as_ref(),
+                        "trigger": run.trigger.as_ref(),
+                        "running": run.live(),
+                        "outcome": run.finished.as_ref().map(|finished| format!("{:?}", finished.outcome)),
+                        "spent": run.spent_usd,
+                        "limit": run.limit_usd,
+                        "budget": format!("{:?}", run.budget),
+                        "agents": run.agents.len(),
+                        "pulses": run.pulses.len(),
+                        "nodes": nodes,
+                    })
+                });
+                serde_json::json!({
+                    "id": flow.id.as_ref(),
+                    "name": flow.name,
+                    "rev": flow.rev,
+                    "chosen_by": format!("{:?}", flow.chosen_by),
+                    "error": flow.error,
+                    "run": run,
+                })
+            });
+            serde_json::json!({
+                "title": session.title().as_ref(),
+                "cwd": session.cwd(),
+                "status": format!("{:?}", session.status()),
+                "busy": session.is_busy(),
+                "flow": flow,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(sessions)
+}
+
+/// What an [`AgentSession`] reports besides `cx.notify()`. Delivered after
+/// the update that applied the backend's events, in this order: changes to
+/// existing items, then the items appended. A rewind's removal comes first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentSessionEvent {
+    /// Items `range` were appended to [`AgentSession::items`].
+    ItemsAdded(Range<usize>),
+    /// Items `range` (a rewound user message and everything after it, to
+    /// the old end) were removed from [`AgentSession::items`]; items added in
+    /// the same batch follow as `ItemsAdded` from `range.start`.
+    ItemsRemoved(Range<usize>),
+    /// Item `ix` was replaced.
+    ItemChanged(usize),
+    /// Text was appended to item `ix` (an `Assistant` or `Thinking` item);
+    /// nothing else about it changed.
+    TextAppended(usize),
+    /// [`AgentSession::status`] changed.
+    StatusChanged,
+    /// A tool started or ended, an approval arrived or a turn ended.
+    Activity,
+    /// The session started or stopped needing the user.
+    NeedsYouChanged,
+    /// [`AgentSession::queue`] changed.
+    QueueChanged,
+    /// A compaction started, finished or failed ([`AgentSession::compacting`],
+    /// [`AgentSession::compactions`]).
+    CompactionChanged,
+    /// The subagents, the task board or the workers' edits changed.
+    FlockChanged,
+    /// The Flock flow it runs, or its run, changed ([`AgentSession::flow`]).
+    FlowChanged,
+    /// Flock agent message `ix` of [`AgentSession::messages`] arrived.
+    Message(usize),
+    /// A guard fired, or a firing changed (its pause answered, marked a
+    /// false alarm): [`AgentSession::guards`].
+    GuardsChanged,
+}
+
+/// A compaction that finished: the turns before item [`Compaction::at`] were
+/// summarized into [`Compaction::summary`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compaction {
+    /// Index in [`AgentSession::items`] of the first kept turn's prompt (or
+    /// the end of the items when none was kept): where the divider shows.
+    pub at: usize,
+    /// The turns summarized.
+    pub turns: usize,
+    pub before: u64,
+    pub after: u64,
+    pub kept_turns: usize,
+    /// The markdown the model kept.
+    pub summary: String,
+}
+
+/// A compaction in progress.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compacting {
+    /// Where the divider shows, as [`Compaction::at`].
+    pub at: usize,
+    /// The turns being summarized.
+    pub turns: usize,
+    pub started: Instant,
+}
+
+/// One Flock agent-to-agent message.
+#[derive(Clone, Debug)]
+pub struct FlockMessage {
+    pub id: Arc<str>,
+    pub from: Arc<str>,
+    /// A channel (`#flock`) or the recipients' names joined by `, `.
+    pub to: Arc<str>,
+    pub body: String,
+    pub kind: MessageKind,
+    /// The question an answer answers.
+    pub reply_to: Option<Arc<str>>,
+    /// When it was sent, Unix ms.
+    pub at: i64,
+}
+
+/// A worker's edit, delete or move, as the backend forwards it.
+#[derive(Clone, Debug)]
+pub struct WorkerEdit {
+    pub agent: Arc<str>,
+    pub call: ToolCall,
+    /// [`AgentSession::items`]'s length when it first arrived: the turn it
+    /// belongs to is the one running then. For a held edit the user merged,
+    /// the length when it was merged: it reached the tree then.
+    pub after_item: usize,
+    /// Made in an isolated worker's copy and not in the lead's tree: held
+    /// for the user's review, or its merge didn't happen. No part of the
+    /// session's change (its held change's view shows it) until merged.
+    pub held: bool,
+}
+
+/// A Flock worker's own transcript, kept as a session of its own (no
+/// backend) so the watch view draws it like the lead's: built from the
+/// lead's `Event::Worker`s, or from the saved session on first view.
+struct Worker {
+    name: Arc<str>,
+    session: Entity<AgentSession>,
+    /// The saved transcript was asked for (once, on first view).
+    asked: bool,
+    /// It arrived and replaced an empty transcript: its tool calls carry
+    /// no diffs and replay ids, so live `WorkerTool`s are not merged in.
+    replayed: bool,
+    /// Loading the saved transcript.
+    _load: Option<Task<()>>,
+}
+
+pub struct AgentSession {
+    info: AgentInfo,
+    cwd: PathBuf,
+    session: Option<dove_agents::Session>,
+    title: Option<SharedString>,
+    status: Status,
+    usage: Usage,
+    items: Vec<Item>,
+    index: HashMap<ItemId, usize>,
+    /// Questions the agent is blocked on, oldest first; the front one shows.
+    approvals: VecDeque<Approval>,
+    model: Option<Arc<str>>,
+    models: Vec<ModelInfo>,
+    /// How hard the agent thinks, once it said.
+    effort: Option<EffortInfo>,
+    subagents: Vec<Subagent>,
+    started_at: Instant,
+    last_activity: Instant,
+    /// When the running turn started.
+    turn_started: Option<Instant>,
+    /// When each tool call was first seen, for a live duration while it runs.
+    tool_started: HashMap<ItemId, Instant>,
+    /// Number of user items dove added, for their ids.
+    user_items: usize,
+    /// Prompts waiting for the running turn (or compaction) to end, oldest
+    /// first; the first is sent when the session goes idle.
+    queue: Vec<QueuedPrompt>,
+    /// A prompt was sent and the backend has not reported a status since:
+    /// the next queued prompt waits for that turn.
+    prompt_pending: bool,
+    compactions: Vec<Compaction>,
+    compacting: Option<Compacting>,
+    /// Flock agent messages, oldest first.
+    messages: Vec<FlockMessage>,
+    /// The run's shared task board.
+    board: Vec<BoardTask>,
+    /// Workers' file edits, by first arrival.
+    worker_edits: Vec<WorkerEdit>,
+    /// The id of the backend's saved session, once it has one (Native).
+    session_id: Option<Arc<str>>,
+    /// Workers' own transcripts, by first event.
+    workers: Vec<Worker>,
+    /// Workers' events of the batch being applied, for their transcripts.
+    worker_inbox: Vec<(Arc<str>, Event)>,
+    /// When each subagent first appeared, and when it last finished.
+    subagent_spans: HashMap<Arc<str>, (Instant, Option<Instant>)>,
+    /// Items changed by the batch being applied, in first-change order, and
+    /// whether each was replaced (rather than only appended to).
+    changed: Vec<(usize, bool)>,
+    /// Events of the batch just applied, waiting to be emitted.
+    outbox: Vec<AgentSessionEvent>,
+    /// When each item was added, parallel to `items`.
+    times: Vec<SystemTime>,
+    /// A rewound message's text, for the composer to take.
+    pending_composer_text: Option<String>,
+    /// What the tool calls did to files, and the activity feed, kept in
+    /// step with [`Self::items`].
+    work: SessionWork,
+    /// The Flock flow it runs and its run, once the backend names it.
+    flow: Option<FlowView>,
+    /// Guard firings, in the order they first fired; a firing sent again
+    /// (its pause answered) replaces itself.
+    guards: Vec<GuardFiring>,
+    /// Guards drafted from the user's corrections, oldest first (where they
+    /// stand now is the [`GuardLibrary`](crate::guards::GuardLibrary)'s).
+    suggestions: Vec<GuardSuggestion>,
+    events_task: Option<Task<()>>,
+}
+
+impl EventEmitter<AgentSessionEvent> for AgentSession {}
+
+/// What one applied event amounts to.
+#[derive(Default)]
+struct Applied {
+    activity: bool,
+    status: bool,
+    queue: bool,
+    compaction: bool,
+    flock: bool,
+    flow: bool,
+    guards: bool,
+}
+
+impl AgentSession {
+    fn new(
+        info: AgentInfo,
+        cwd: PathBuf,
+        resume: Option<Arc<str>>,
+        flow: Option<FlowChoice>,
+        capture: CaptureTarget,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::blank(info, cwd.clone());
+        // Known before the backend says so: the block's saved layout names it.
+        this.session_id = resume.clone();
+        // `None` runs the flow the project resolves to (flow-design.md §2.4);
+        // the chat's chip switches it later with `Command::SetFlow`.
+        let options = StartOptions { cwd, model: None, resume, flow };
+        // Flock can look at dove itself: its `screenshot` tool captures the
+        // window or a pane; `debug` drives the Debug panel's debugger, its
+        // services and builds show in terminal tabs and the Build pane, and
+        // its `lsp` tool asks the editor's language servers.
+        crate::lsp::serve_agents(cx);
+        let tools = vec![capture::screenshot_tool(capture), crate::panes::debug::agent::agent_tool(cx)];
+        let watch = crate::tool_watch::watch(cx);
+        let started = dove_agents::native::start_watched(options, tools, watch);
+        match started {
+            Ok(session) => {
+                let events = session.events();
+                this.session = Some(session);
+                this.events_task = Some(cx.spawn(async move |this, cx| {
+                    let mut batch = Vec::new();
+                    while let Ok(first) = events.recv().await {
+                        batch.push(first);
+                        while batch.len() < MAX_BATCH
+                            && let Ok(next) = events.try_recv()
+                        {
+                            batch.push(next);
+                        }
+                        if this.update(cx, |this, cx| this.apply_batch(&mut batch, cx)).is_err() {
+                            return;
+                        }
+                    }
+                    // The backend dropped its end without saying it exited.
+                    let _ = this.update(cx, |this, cx| {
+                        if !matches!(this.status, Status::Exited | Status::Failed(_)) {
+                            let mut batch = vec![Event::Exited { code: None, error: None }];
+                            this.apply_batch(&mut batch, cx);
+                        }
+                    });
+                }));
+            }
+            Err(err) => {
+                let message = format!("{err:#}");
+                log::error!("starting Flock failed: {message}");
+                this.push_item(Item::Notice {
+                    id: "start-error".into(),
+                    level: ItemNoticeLevel::Error,
+                    text: format!("{} could not be started: {message}", this.info.name),
+                });
+                this.status = Status::Failed(message.into());
+            }
+        }
+        this
+    }
+
+    /// A session in `Starting` with no backend attached.
+    fn blank(info: AgentInfo, cwd: PathBuf) -> Self {
+        let now = Instant::now();
+        Self {
+            info,
+            cwd,
+            session: None,
+            title: None,
+            status: Status::Starting,
+            usage: Usage::default(),
+            items: Vec::new(),
+            index: HashMap::new(),
+            approvals: VecDeque::new(),
+            model: None,
+            models: Vec::new(),
+            effort: None,
+            subagents: Vec::new(),
+            started_at: now,
+            last_activity: now,
+            turn_started: None,
+            tool_started: HashMap::new(),
+            user_items: 0,
+            queue: Vec::new(),
+            prompt_pending: false,
+            compactions: Vec::new(),
+            compacting: None,
+            messages: Vec::new(),
+            board: Vec::new(),
+            worker_edits: Vec::new(),
+            session_id: None,
+            workers: Vec::new(),
+            worker_inbox: Vec::new(),
+            subagent_spans: HashMap::new(),
+            changed: Vec::new(),
+            outbox: Vec::new(),
+            times: Vec::new(),
+            pending_composer_text: None,
+            work: SessionWork::default(),
+            flow: None,
+            guards: Vec::new(),
+            suggestions: Vec::new(),
+            events_task: None,
+        }
+    }
+
+    pub fn info(&self) -> &AgentInfo {
+        &self.info
+    }
+
+    /// The folder the agent works in.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The agent's title for the session, or the agent's name.
+    pub fn title(&self) -> SharedString {
+        self.title
+            .clone()
+            .unwrap_or_else(|| SharedString::from(self.info.name.clone()))
+    }
+
+    /// The user renamed the chat (from the chat history; it is saved there).
+    pub fn rename(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        self.title = Some(title);
+        cx.notify();
+    }
+
+    /// Whether the agent has given the session a title of its own.
+    pub fn has_title(&self) -> bool {
+        self.title.is_some()
+    }
+
+    pub fn status(&self) -> &Status {
+        &self.status
+    }
+
+    pub fn usage(&self) -> &Usage {
+        &self.usage
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.items
+    }
+
+    /// Index of the item with `id`.
+    pub fn item_index(&self, id: &str) -> Option<usize> {
+        self.index.get(id).copied()
+    }
+
+    /// The question the agent is blocked on, oldest first.
+    pub fn approval(&self) -> Option<&Approval> {
+        self.approvals.front()
+    }
+
+    /// Every question the agent is blocked on, oldest first.
+    pub fn approvals(&self) -> impl Iterator<Item = &Approval> {
+        self.approvals.iter()
+    }
+
+    /// Guard firings, oldest first.
+    pub fn guards(&self) -> &[GuardFiring] {
+        &self.guards
+    }
+
+    /// The guard firing whose pause is approval `approval`.
+    pub fn guard_pause(&self, approval: &str) -> Option<&GuardFiring> {
+        self.guards.iter().find(|firing| firing.pause.as_deref() == Some(approval))
+    }
+
+    /// Guards suggested from the user's corrections, oldest first.
+    pub fn suggestions(&self) -> &[GuardSuggestion] {
+        &self.suggestions
+    }
+
+    /// The selected model and the ones the agent offers.
+    pub fn models(&self) -> (&Option<Arc<str>>, &[ModelInfo]) {
+        (&self.model, &self.models)
+    }
+
+    /// How hard the agent thinks (an Auto session's level and escalation).
+    pub fn effort(&self) -> Option<&EffortInfo> {
+        self.effort.as_ref()
+    }
+
+    pub fn subagents(&self) -> &[Subagent] {
+        &self.subagents
+    }
+
+    /// Prompts waiting for the running turn to end, oldest first.
+    pub fn queue(&self) -> &[QueuedPrompt] {
+        &self.queue
+    }
+
+    /// Finished compactions, oldest first.
+    pub fn compactions(&self) -> &[Compaction] {
+        &self.compactions
+    }
+
+    /// The compaction in progress.
+    pub fn compacting(&self) -> Option<&Compacting> {
+        self.compacting.as_ref()
+    }
+
+    /// Flock agent messages, oldest first.
+    pub fn messages(&self) -> &[FlockMessage] {
+        &self.messages
+    }
+
+    /// The run's shared task board.
+    pub fn board(&self) -> &[BoardTask] {
+        &self.board
+    }
+
+    /// Workers' file edits, by first arrival (held ones the user merged
+    /// moved to the end).
+    pub fn worker_edits(&self) -> &[WorkerEdit] {
+        &self.worker_edits
+    }
+
+    /// The user merged `worker`'s held change into the tree: its edits join
+    /// the session's change now, after every edit before (an edit's place
+    /// among the session's is its number for good).
+    pub fn worker_merged(&mut self, worker: &str, cx: &mut Context<Self>) {
+        if self.merge_worker_edits(worker) {
+            cx.emit(AgentSessionEvent::FlockChanged);
+            cx.notify();
+        }
+    }
+
+    /// [`Self::worker_merged`]'s bookkeeping; whether any edit moved.
+    fn merge_worker_edits(&mut self, worker: &str) -> bool {
+        let (mut merged, rest): (Vec<WorkerEdit>, Vec<WorkerEdit>) =
+            std::mem::take(&mut self.worker_edits).into_iter().partition(|edit| edit.held && &*edit.agent == worker);
+        self.worker_edits = rest;
+        for edit in &mut merged {
+            edit.held = false;
+            edit.after_item = self.items.len();
+        }
+        let moved = !merged.is_empty();
+        self.worker_edits.extend(merged);
+        moved
+    }
+
+    /// The id of the backend's saved session, once it has one (Native).
+    pub fn session_id(&self) -> Option<&Arc<str>> {
+        self.session_id.as_ref()
+    }
+
+    /// When subagent `id` first appeared in `Event::Subagents`, and when it
+    /// last reported a finished status (cleared when it works again);
+    /// `None` for an unknown id.
+    pub fn subagent_span(&self, id: &str) -> Option<(Instant, Option<Instant>)> {
+        self.subagent_spans.get(id).copied()
+    }
+
+    /// Worker `name`'s transcript, when any of it arrived or was asked for.
+    pub fn worker_session(&self, name: &str) -> Option<&Entity<AgentSession>> {
+        self.workers.iter().find(|worker| &*worker.name == name).map(|worker| &worker.session)
+    }
+
+    /// Whether worker `name`'s saved transcript is still being loaded for
+    /// watching ([`Self::watch_worker`]): until it is, its items are not
+    /// where they will be.
+    pub fn worker_loading(&self, name: &str) -> bool {
+        self.workers.iter().any(|worker| &*worker.name == name && worker._load.is_some())
+    }
+
+    /// Worker `name`'s transcript for watching. The first time it is
+    /// watched with nothing received (it finished or was interrupted before
+    /// this session saw it, or the session was resumed), its saved
+    /// transcript is loaded in the background; live events that arrive
+    /// meanwhile follow it.
+    pub fn watch_worker(&mut self, name: &Arc<str>, cx: &mut Context<Self>) -> Entity<AgentSession> {
+        let ix = self.worker_index(name, cx);
+        let session_id = self.session_id.clone();
+        let worker = &mut self.workers[ix];
+        let session = worker.session.clone();
+        if !worker.asked
+            && let Some(session_id) = session_id
+            && session.read(cx).items().is_empty()
+        {
+            worker.asked = true;
+            let agent = name.clone();
+            let load = cx
+                .background_executor()
+                .spawn(async move { dove_agents::native::worker_transcript(&session_id, &agent) });
+            let target = session.downgrade();
+            let agent = name.clone();
+            worker._load = Some(cx.spawn(async move |this, cx| {
+                let result = load.await;
+                let _ = this.update(cx, |this, cx| {
+                    let replayed = target.update(cx, |worker, cx| worker.load_replay(result, cx)).unwrap_or(false);
+                    if let Some(worker) = this.workers.iter_mut().find(|worker| worker.name == agent) {
+                        worker.replayed = replayed;
+                        worker._load = None;
+                    }
+                });
+            }));
+        }
+        session
+    }
+
+    /// Index of worker `name` in [`Self::workers`], made (empty) if new.
+    fn worker_index(&mut self, name: &Arc<str>, cx: &mut Context<Self>) -> usize {
+        if let Some(ix) = self.workers.iter().position(|worker| worker.name == *name) {
+            return ix;
+        }
+        let (info, cwd) = (self.info.clone(), self.cwd.clone());
+        let title = SharedString::from(name.to_string());
+        let session = cx.new(|_| {
+            let mut worker = AgentSession::blank(info, cwd);
+            worker.title = Some(title);
+            worker
+        });
+        self.workers.push(Worker {
+            name: name.clone(),
+            session,
+            asked: false,
+            replayed: false,
+            _load: None,
+        });
+        self.workers.len() - 1
+    }
+
+    /// The workers' events of the batch just applied, grouped by worker in
+    /// the order each first appeared, each worker's in arrival order.
+    fn take_worker_events(&mut self) -> Vec<(Arc<str>, Vec<Event>)> {
+        let mut grouped: Vec<(Arc<str>, Vec<Event>)> = Vec::new();
+        for (agent, event) in self.worker_inbox.drain(..) {
+            match grouped.iter_mut().find(|(name, _)| *name == agent) {
+                Some((_, events)) => events.push(event),
+                None => grouped.push((agent, vec![event])),
+            }
+        }
+        grouped
+    }
+
+    /// Apply the workers' events of the batch to their transcripts.
+    fn deliver_to_workers(&mut self, cx: &mut Context<Self>) {
+        for (agent, mut events) in self.take_worker_events() {
+            let ix = self.worker_index(&agent, cx);
+            self.workers[ix]
+                .session
+                .update(cx, |worker, cx| worker.apply_batch(&mut events, cx));
+        }
+    }
+
+    /// A worker's saved transcript arrived: put it before whatever arrived
+    /// live meanwhile. True when it had items.
+    fn load_replay(&mut self, result: anyhow::Result<Vec<Item>>, cx: &mut Context<Self>) -> bool {
+        let (items, replayed) = match result {
+            Ok(items) if items.is_empty() => return false,
+            Ok(items) => (items, true),
+            Err(err) => {
+                log::warn!("loading {}'s transcript failed: {err:#}", self.title());
+                let notice = Item::Notice {
+                    id: "replay-error".into(),
+                    level: ItemNoticeLevel::Warning,
+                    text: format!("Couldn't load {}'s saved transcript: {err:#}", self.title()),
+                };
+                (vec![notice], false)
+            }
+        };
+        self.prepend_items(items);
+        self.flush(cx);
+        replayed
+    }
+
+    /// Put `items` before the transcript, reported as everything removed
+    /// and added again.
+    fn prepend_items(&mut self, items: Vec<Item>) {
+        let live = std::mem::take(&mut self.items);
+        let times = std::mem::take(&mut self.times);
+        let old_len = live.len();
+        self.index.clear();
+        self.work.clear();
+        let now = SystemTime::now();
+        for item in items {
+            self.push_item_at(item, now);
+        }
+        for (item, time) in live.into_iter().zip(times) {
+            self.push_item_at(item, time);
+        }
+        if old_len > 0 {
+            self.outbox.push(AgentSessionEvent::ItemsRemoved(0..old_len));
+        }
+        self.outbox.push(AgentSessionEvent::ItemsAdded(0..self.items.len()));
+    }
+
+    /// When each item was added, parallel to [`Self::items`].
+    pub fn times(&self) -> &[SystemTime] {
+        &self.times
+    }
+
+    /// The files the agent changed and read, where it is editing and what
+    /// it did, derived from its tool calls as they arrive.
+    pub fn work(&self) -> &SessionWork {
+        &self.work
+    }
+
+    /// The diff of `file` to show: from before the agent's first edit to
+    /// after its latest when the edits chain, else the latest edit's. The
+    /// old text is `None` for a file the agent created.
+    pub fn file_diff(&self, file: &ChangedFile) -> Option<(Option<&str>, &str)> {
+        let diff = |edit: &FileEdit| tool_diff(&self.items, edit.item);
+        if file.chained {
+            let first = diff(file.edits.first()?)?;
+            let last = diff(file.edits.last()?)?;
+            return Some((first.old_text.as_deref(), last.new_text.as_str()));
+        }
+        let latest = file.edits.iter().rev().find_map(diff)?;
+        Some((latest.old_text.as_deref(), latest.new_text.as_str()))
+    }
+
+    pub fn last_activity(&self) -> Instant {
+        self.last_activity
+    }
+
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    /// When the running turn started, while one runs.
+    pub fn turn_started(&self) -> Option<Instant> {
+        self.turn_started
+    }
+
+    /// How long the tool call `id` took, or has been running so far.
+    pub fn tool_elapsed(&self, id: &str) -> Option<Duration> {
+        let ix = self.item_index(id)?;
+        let Item::Tool(call) = &self.items[ix] else {
+            return None;
+        };
+        call.duration.or_else(|| {
+            matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
+                .then(|| self.tool_started.get(id).map(Instant::elapsed))
+                .flatten()
+        })
+    }
+
+    /// Waiting on the user: the backend says so or an approval is pending.
+    pub fn needs_you(&self) -> bool {
+        self.status == Status::NeedsYou || !self.approvals.is_empty()
+    }
+
+    /// True while a turn runs (or the user is being asked something in one).
+    pub fn is_working(&self) -> bool {
+        matches!(self.status, Status::Working | Status::NeedsYou)
+    }
+
+    /// A new prompt would wait: a turn runs, the context is being
+    /// compacted, or a prompt was just sent and its turn has not started.
+    pub fn is_busy(&self) -> bool {
+        self.is_working() || self.compacting.is_some() || self.prompt_pending
+    }
+
+    /// Whether the backend is still there to take commands.
+    pub fn is_live(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// Send `text` with `attachments` as a new prompt, or queue it while
+    /// the session is busy; the queue sends it when the session goes idle.
+    pub fn prompt(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        self.submit_core(text, attachments);
+        self.flush(cx);
+    }
+
+    /// Send `text` now: it steers the running turn (delivered at its next
+    /// step), or starts one when the session is idle.
+    pub fn steer(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        self.steer_core(text, attachments);
+        self.flush(cx);
+    }
+
+    /// Queued prompt `ix`, sent now as a steer ("Send now").
+    pub fn send_queued_now(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.queue.len() {
+            let queued = self.queue.remove(ix);
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+            self.steer_core(queued.text, queued.attachments);
+        }
+        self.flush(cx);
+    }
+
+    /// Take queued prompt `ix` out of the queue (to edit it, or drop it).
+    pub fn take_queued(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<QueuedPrompt> {
+        if ix >= self.queue.len() {
+            return None;
+        }
+        let queued = self.queue.remove(ix);
+        self.outbox.push(AgentSessionEvent::QueueChanged);
+        self.flush(cx);
+        Some(queued)
+    }
+
+    /// Compact the context now.
+    pub fn compact(&mut self, cx: &mut Context<Self>) {
+        self.send_core(Command::Compact);
+        self.flush(cx);
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.send_core(Command::Cancel);
+        self.flush(cx);
+    }
+
+    /// Send `command` as it is; false when the backend is gone (a notice
+    /// says so in the transcript).
+    pub fn command(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        let sent = self.send_core(command);
+        self.flush(cx);
+        sent
+    }
+
+    /// Answer the approval `approval` with `option`.
+    pub fn respond(&mut self, approval: Arc<str>, option: Arc<str>, cx: &mut Context<Self>) {
+        let sent = self.send_core(Command::Respond {
+            approval: approval.clone(),
+            option,
+        });
+        if !sent {
+            self.flush(cx);
+            return;
+        }
+        let mut batch = vec![Event::ApprovalResolved { id: approval.clone() }];
+        self.apply_batch(&mut batch, cx);
+        // A worker's request shows in its own transcript too.
+        for worker in &self.workers {
+            if worker.session.read(cx).approvals.iter().any(|pending| pending.id == approval) {
+                let mut batch = vec![Event::ApprovalResolved { id: approval.clone() }];
+                worker.session.update(cx, |worker, cx| worker.apply_batch(&mut batch, cx));
+            }
+        }
+    }
+
+    /// Answer a guard's pause (approval `approval`): go on, change approach
+    /// with the user's direction, or stop the turn.
+    pub fn answer_guard(&mut self, approval: Arc<str>, answer: GuardAnswer, cx: &mut Context<Self>) {
+        if !self.send_core(Command::GuardAnswer { approval: approval.clone(), answer }) {
+            self.flush(cx);
+            return;
+        }
+        let mut batch = vec![Event::ApprovalResolved { id: approval.clone() }];
+        self.apply_batch(&mut batch, cx);
+        for worker in &self.workers {
+            if worker.session.read(cx).approvals.iter().any(|pending| pending.id == approval) {
+                let mut batch = vec![Event::ApprovalResolved { id: approval.clone() }];
+                worker.session.update(cx, |worker, cx| worker.apply_batch(&mut batch, cx));
+            }
+        }
+    }
+
+    /// The Flock flow it runs and its current or last run; `None` until the
+    /// backend names it (or for an agent without flows).
+    pub fn flow(&self) -> Option<&FlowView> {
+        self.flow.as_ref()
+    }
+
+    /// Run the chat on `flow` from its next prompt, keeping the history
+    /// (the composer's flow chip). The backend answers with the new
+    /// snapshot, or a notice while a turn runs.
+    pub fn set_flow(&mut self, flow: FlowChoice, cx: &mut Context<Self>) {
+        self.send_core(Command::SetFlow { flow });
+        self.flush(cx);
+    }
+
+    /// A trigger other than the prompt fired: run the flow from `trigger`.
+    pub fn fire(&mut self, trigger: Arc<str>, payload: TriggerPayload, cx: &mut Context<Self>) {
+        self.send_core(Command::Fire { trigger, payload });
+        self.flush(cx);
+    }
+
+    /// Change a run's budget (`None`: no limit); a paused run goes on.
+    pub fn set_run_budget(&mut self, run: RunId, limit_usd: Option<f64>, cx: &mut Context<Self>) {
+        self.send_core(Command::SetRunBudget { run, limit_usd });
+        self.flush(cx);
+    }
+
+    pub fn set_model(&mut self, model: Arc<str>, cx: &mut Context<Self>) {
+        if self.model.as_ref() == Some(&model) {
+            return;
+        }
+        if self.send_core(Command::SetModel { model: model.clone() }) {
+            self.model = Some(model);
+        }
+        self.flush(cx);
+    }
+
+    /// Rewind to just before the `user_index`th user message (0-based among
+    /// the `Item::User`s in [`Self::items`]). When the agent confirms, that
+    /// message and everything after it go (`ItemsRemoved`) and its text waits
+    /// in [`Self::take_composer_text`]; otherwise a warning notice arrives.
+    pub fn rewind(&mut self, user_index: usize, cx: &mut Context<Self>) {
+        self.send_core(Command::Rewind { user_index });
+        self.flush(cx);
+    }
+
+    /// The text a rewind handed back for the composer, once.
+    pub fn take_composer_text(&mut self) -> Option<String> {
+        self.pending_composer_text.take()
+    }
+
+    /// Close the backend and stop listening to it.
+    fn shut_down(&mut self, cx: &mut Context<Self>) {
+        self.events_task = None;
+        if self.session.take().is_some() && !matches!(self.status, Status::Failed(_)) {
+            self.status = Status::Exited;
+            cx.emit(AgentSessionEvent::StatusChanged);
+            cx.notify();
+        }
+    }
+
+    /// Emit what the outbox holds and redraw.
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        for event in self.outbox.drain(..) {
+            cx.emit(event);
+        }
+        cx.notify();
+    }
+
+    /// Enter: queue while busy, else send.
+    fn submit_core(&mut self, text: String, attachments: Vec<Attachment>) {
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        if self.is_busy() && self.is_live() {
+            self.queue.push(QueuedPrompt { text, attachments });
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        } else {
+            self.dispatch(text, attachments, false);
+        }
+    }
+
+    /// Ctrl+Enter / Send now: steer a running turn, else start one. During
+    /// a compaction with no turn running it waits at the front of the queue.
+    fn steer_core(&mut self, text: String, attachments: Vec<Attachment>) {
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        if self.is_working() {
+            self.dispatch(text, attachments, true);
+        } else if self.is_busy() && self.is_live() {
+            self.queue.insert(0, QueuedPrompt { text, attachments });
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        } else {
+            self.dispatch(text, attachments, false);
+        }
+    }
+
+    /// Send the first queued prompt once the session is idle.
+    fn pump_queue(&mut self) {
+        if self.queue.is_empty() || self.is_busy() || !self.is_live() {
+            return;
+        }
+        let next = self.queue.remove(0);
+        self.outbox.push(AgentSessionEvent::QueueChanged);
+        self.dispatch(next.text, next.attachments, false);
+    }
+
+    /// Send a prompt (or a steer) and show it as a user item.
+    fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, steer: bool) -> bool {
+        let command = if steer {
+            Command::Steer {
+                text: text.clone(),
+                attachments: attachments.clone(),
+            }
+        } else {
+            Command::Prompt {
+                text: text.clone(),
+                attachments: attachments.clone(),
+            }
+        };
+        if !self.send_core(command) {
+            return false;
+        }
+        if !steer {
+            self.prompt_pending = true;
+        }
+        self.user_items += 1;
+        let id: ItemId = format!("user-{}", self.user_items).into();
+        let ix = self.push_item(Item::User { id, text, attachments });
+        self.outbox.push(AgentSessionEvent::ItemsAdded(ix..ix + 1));
+        true
+    }
+
+    /// Queue `command`; when the backend is gone, say so in the transcript
+    /// (reported through the outbox).
+    fn send_core(&mut self, command: Command) -> bool {
+        let result = match &self.session {
+            Some(session) => session.send(command),
+            None => Err(anyhow::anyhow!("agent session has ended")),
+        };
+        match result {
+            Ok(()) => true,
+            Err(err) => {
+                let ix = self.push_item(Item::Notice {
+                    id: format!("send-error-{}", self.items.len()).into(),
+                    level: ItemNoticeLevel::Error,
+                    text: format!("{err:#}"),
+                });
+                self.outbox.push(AgentSessionEvent::ItemsAdded(ix..ix + 1));
+                false
+            }
+        }
+    }
+
+    fn push_item(&mut self, item: Item) -> usize {
+        self.push_item_at(item, SystemTime::now())
+    }
+
+    fn push_item_at(&mut self, item: Item, time: SystemTime) -> usize {
+        let ix = self.items.len();
+        self.index.insert(item.id().clone(), ix);
+        self.items.push(item);
+        self.times.push(time);
+        self.observe_work(ix);
+        ix
+    }
+
+    /// Bring [`Self::work`] up to date with item `ix`, just added or replaced.
+    fn observe_work(&mut self, ix: usize) {
+        let Self {
+            work, items, times, cwd, ..
+        } = self;
+        work.observe(ix, items, times[ix], cwd);
+    }
+
+    /// Drop item `ix` and everything after it.
+    fn truncate_items(&mut self, ix: usize) {
+        self.items.truncate(ix);
+        self.times.truncate(ix);
+        // Echo aliases point into the dropped range too.
+        self.index.retain(|_, item| *item < ix);
+        let index = &self.index;
+        self.tool_started.retain(|id, _| index.contains_key(id));
+        // Compactions and workers' edits of the dropped turns go with them.
+        self.compactions.retain(|compaction| compaction.at < ix);
+        if let Some(compacting) = &mut self.compacting {
+            compacting.at = compacting.at.min(ix);
+        }
+        self.worker_edits.retain(|edit| edit.after_item <= ix);
+        // The work refers to items by index: derive it again from those left.
+        self.work.clear();
+        for ix in 0..self.items.len() {
+            self.observe_work(ix);
+        }
+    }
+
+    /// Index of the `turn`th user item (0-based), or the end of the items
+    /// when there are not that many.
+    fn turn_start(&self, turn: usize) -> usize {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| matches!(item, Item::User { .. }))
+            .nth(turn)
+            .map_or(self.items.len(), |(ix, _)| ix)
+    }
+
+    fn user_turns(&self) -> usize {
+        self.items.iter().filter(|item| matches!(item, Item::User { .. })).count()
+    }
+
+    /// Note that item `ix` changed in this batch: `replaced` when the item was
+    /// replaced, otherwise text was only appended to it.
+    fn mark_changed(&mut self, ix: usize, replaced: bool) {
+        // Deltas for one item arrive in runs, so the last entry catches
+        // nearly every repeat; the batch's list is short otherwise.
+        match self.changed.last_mut() {
+            Some(last) if last.0 == ix => last.1 |= replaced,
+            _ => match self.changed.iter_mut().find(|(changed, _)| *changed == ix) {
+                Some(entry) => entry.1 |= replaced,
+                None => self.changed.push((ix, replaced)),
+            },
+        }
+    }
+
+    fn apply_batch(&mut self, batch: &mut Vec<Event>, cx: &mut Context<Self>) {
+        self.apply_events(batch);
+        self.pump_queue();
+        self.deliver_to_workers(cx);
+        self.flush(cx);
+    }
+
+    /// Apply `batch` (draining it) and queue what it amounts to in
+    /// [`Self::outbox`]: changes to existing items, the items appended, a
+    /// status change, then an activity or a change of "needs you".
+    fn apply_events(&mut self, batch: &mut Vec<Event>) {
+        let start_len = self.items.len();
+        // Items from here on are reported as added; a rewind lowers it.
+        let mut added_from = start_len;
+        let needed_you = self.needs_you();
+        let mut total = Applied::default();
+        let first_message = self.messages.len();
+        for event in batch.drain(..) {
+            let applied = self.apply(event, added_from);
+            added_from = added_from.min(self.items.len());
+            total.activity |= applied.activity;
+            total.status |= applied.status;
+            total.queue |= applied.queue;
+            total.compaction |= applied.compaction;
+            total.flock |= applied.flock;
+            total.flow |= applied.flow;
+            total.guards |= applied.guards;
+        }
+        if added_from < start_len {
+            self.changed.retain(|&(ix, _)| ix < added_from);
+            self.outbox.push(AgentSessionEvent::ItemsRemoved(added_from..start_len));
+        }
+        for (ix, replaced) in self.changed.drain(..) {
+            self.outbox.push(if replaced {
+                AgentSessionEvent::ItemChanged(ix)
+            } else {
+                AgentSessionEvent::TextAppended(ix)
+            });
+        }
+        if self.items.len() > added_from {
+            self.outbox.push(AgentSessionEvent::ItemsAdded(added_from..self.items.len()));
+        }
+        if total.status {
+            self.outbox.push(AgentSessionEvent::StatusChanged);
+        }
+        if total.queue {
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        }
+        if total.compaction {
+            self.outbox.push(AgentSessionEvent::CompactionChanged);
+        }
+        if total.flock {
+            self.outbox.push(AgentSessionEvent::FlockChanged);
+        }
+        if total.flow {
+            self.outbox.push(AgentSessionEvent::FlowChanged);
+        }
+        if total.guards {
+            self.outbox.push(AgentSessionEvent::GuardsChanged);
+        }
+        for ix in first_message..self.messages.len() {
+            self.outbox.push(AgentSessionEvent::Message(ix));
+        }
+        if total.activity {
+            self.last_activity = Instant::now();
+            self.outbox.push(AgentSessionEvent::Activity);
+        } else if needed_you != self.needs_you() {
+            self.outbox.push(AgentSessionEvent::NeedsYouChanged);
+        }
+    }
+
+    /// Apply one event. Items at `added_from` and beyond were appended in
+    /// this batch and are reported as added, not changed.
+    fn apply(&mut self, event: Event, added_from: usize) -> Applied {
+        let mut applied = Applied::default();
+        match event {
+            Event::Status(status) => applied = self.set_status(status),
+            Event::ItemAdded(item) => {
+                if let Some(&ix) = self.index.get(item.id()) {
+                    applied.activity = self.replace_item(ix, item, added_from);
+                } else if let Item::User { text, id, .. } = &item
+                    && let Some(ix) = self.echoed_user_item(text)
+                {
+                    // The backend echoed a prompt dove already shows.
+                    self.index.insert(id.clone(), ix);
+                } else {
+                    if let Item::Tool(call) = &item {
+                        self.tool_started.insert(call.id.clone(), Instant::now());
+                        applied.activity = true;
+                    }
+                    self.push_item(item);
+                }
+            }
+            Event::TextDelta { id, delta } => match self.index.get(&id) {
+                Some(&ix) => match &mut self.items[ix] {
+                    Item::Assistant { text, .. } | Item::Thinking { text, .. } => {
+                        text.push_str(&delta);
+                        if ix < added_from {
+                            self.mark_changed(ix, false);
+                        }
+                    }
+                    other => log::warn!("text delta for non-text item {:?}", other.id()),
+                },
+                // A delta before its item: start an assistant message.
+                None => {
+                    self.push_item(Item::Assistant { id, text: delta });
+                }
+            },
+            Event::ItemUpdated(item) => match self.index.get(item.id()) {
+                Some(&ix) => applied.activity = self.replace_item(ix, item, added_from),
+                None => {
+                    if let Item::Tool(call) = &item {
+                        self.tool_started.insert(call.id.clone(), Instant::now());
+                        applied.activity = true;
+                    }
+                    self.push_item(item);
+                }
+            },
+            Event::ApprovalRequested(approval) => {
+                match self.approvals.iter_mut().find(|pending| pending.id == approval.id) {
+                    Some(pending) => *pending = approval,
+                    None => self.approvals.push_back(approval),
+                }
+                if self.status != Status::NeedsYou {
+                    self.status = Status::NeedsYou;
+                    applied.status = true;
+                }
+                applied.activity = true;
+            }
+            Event::ApprovalResolved { id } => {
+                self.approvals.retain(|pending| pending.id != id);
+                if self.approvals.is_empty() && self.status == Status::NeedsYou {
+                    // The agent carries on with the turn; its next status
+                    // event corrects this if not.
+                    self.status = Status::Working;
+                    applied.status = true;
+                }
+            }
+            Event::Usage(usage) => self.usage = usage,
+            Event::Models { current, available } => {
+                self.model = current;
+                self.models = available;
+            }
+            Event::Effort(effort) => self.effort = Some(effort),
+            Event::Subagents(subagents) => {
+                if self.subagents != subagents {
+                    let now = Instant::now();
+                    for agent in &subagents {
+                        let span = self.subagent_spans.entry(agent.id.clone()).or_insert((now, None));
+                        if is_running(&agent.status) {
+                            span.1 = None;
+                        } else if span.1.is_none() {
+                            span.1 = Some(now);
+                        }
+                    }
+                    self.subagents = subagents;
+                    applied.flock = true;
+                }
+            }
+            Event::AgentMessage {
+                id,
+                from,
+                to,
+                body,
+                at,
+                kind,
+                reply_to,
+            } => {
+                self.messages.push(FlockMessage {
+                    id,
+                    from,
+                    to,
+                    body,
+                    kind,
+                    reply_to,
+                    at,
+                });
+                applied.activity = true;
+            }
+            Event::TaskBoard { tasks } => {
+                self.board = tasks;
+                applied.flock = true;
+            }
+            // A worker's own transcript (its approvals also reach this
+            // session's approval desk, relayed): applied to the worker's
+            // session once the batch is through.
+            Event::Worker { agent, event } => self.worker_inbox.push((agent, *event)),
+            Event::WorkerTool { agent, call, held } => {
+                // The worker's transcript has the same call; this keeps its
+                // diff there even when the item arrives later. A replayed
+                // transcript has other ids, so the call would show twice.
+                if !self.workers.iter().any(|worker| worker.name == agent && worker.replayed) {
+                    self.worker_inbox
+                        .push((agent.clone(), Event::ItemUpdated(Item::Tool(call.clone()))));
+                }
+                // Item ids are each agent's own (`dove-tool-3` in every
+                // worker): the same call is the same agent's same id.
+                match self.worker_edits.iter_mut().find(|edit| edit.agent == agent && edit.call.id == call.id) {
+                    Some(edit) => edit.call = call,
+                    None => self.worker_edits.push(WorkerEdit {
+                        agent,
+                        call,
+                        after_item: self.items.len(),
+                        held,
+                    }),
+                }
+                applied.flock = true;
+            }
+            // Its change stayed out of the tree: so do its edits.
+            Event::WorkerUnmerged { agent } => {
+                for edit in self.worker_edits.iter_mut().filter(|edit| edit.agent == agent) {
+                    edit.held = true;
+                }
+                applied.flock = true;
+            }
+            Event::SessionId(id) => self.session_id = Some(id),
+            Event::ItemTimes(times) => {
+                for (id, at_ms) in times {
+                    if let Some(&ix) = self.index.get(&id)
+                        && let Some(time) = self.times.get_mut(ix)
+                    {
+                        *time = std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).unwrap_or_default());
+                    }
+                }
+            }
+            Event::Compaction(event) => {
+                applied.compaction = true;
+                match event {
+                    CompactionEvent::Started { turns } => {
+                        self.compacting = Some(Compacting {
+                            at: self.turn_start(turns),
+                            turns,
+                            started: Instant::now(),
+                        });
+                    }
+                    CompactionEvent::Done {
+                        before,
+                        after,
+                        kept_turns,
+                        summary,
+                    } => {
+                        self.compacting = None;
+                        let turns = self.user_turns().saturating_sub(kept_turns);
+                        self.compactions.push(Compaction {
+                            at: self.turn_start(turns),
+                            turns,
+                            before,
+                            after,
+                            kept_turns,
+                            summary,
+                        });
+                    }
+                    CompactionEvent::Failed { error } => {
+                        self.compacting = None;
+                        self.push_item(Item::Notice {
+                            id: format!("compaction-failed-{}", self.items.len()).into(),
+                            level: ItemNoticeLevel::Warning,
+                            text: format!("Compaction failed: {error}"),
+                        });
+                    }
+                }
+            }
+            Event::Title(title) => {
+                let title = title.trim();
+                self.title = (!title.is_empty()).then(|| SharedString::from(title.to_string()));
+            }
+            Event::Rewound { user_index, text } => {
+                let ix = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| matches!(item, Item::User { .. }))
+                    .nth(user_index)
+                    .map(|(ix, _)| ix);
+                if let Some(ix) = ix {
+                    self.truncate_items(ix);
+                }
+                self.pending_composer_text = Some(text);
+            }
+            // A Flock flow's snapshot and its run's live state (flow-design.md §3.11).
+            Event::Flow(event) => {
+                let needed_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
+                applied.flow = FlowView::apply(&mut self.flow, event, Instant::now());
+                let needs_you = self.flow.as_ref().and_then(|flow| flow.run.as_ref()).is_some_and(RunView::needs_you);
+                // A paused budget or an Ask me first is something to look at.
+                applied.activity |= needs_you != needed_you;
+            }
+            Event::Guard(firing) => {
+                match self.guards.iter_mut().find(|known| known.id == firing.id) {
+                    Some(known) => *known = firing,
+                    None => self.guards.push(firing),
+                }
+                applied.guards = true;
+            }
+            Event::GuardSuggestion(suggestion) => {
+                match self.suggestions.iter_mut().find(|known| known.id == suggestion.id) {
+                    Some(known) => *known = suggestion,
+                    None => self.suggestions.push(suggestion),
+                }
+                applied.guards = true;
+            }
+            // Settings › Guards lists the catalog's problems itself.
+            Event::GuardProblems(_) => {}
+            Event::Exited { code, error } => {
+                self.session = None;
+                self.approvals.clear();
+                // Workers end with the lead: their transcripts stop running.
+                for agent in self.subagents.iter().filter(|agent| is_running(&agent.status)) {
+                    self.worker_inbox
+                        .push((agent.name.as_str().into(), Event::Exited { code: None, error: None }));
+                }
+                self.turn_started = None;
+                self.compacting = None;
+                self.prompt_pending = false;
+                if !self.queue.is_empty() {
+                    self.queue.clear();
+                    applied.queue = true;
+                }
+                let failure = error.or_else(|| code.filter(|code| *code != 0).map(|code| format!("exited with code {code}")));
+                let status = match failure {
+                    Some(message) => {
+                        self.push_item(Item::Notice {
+                            id: "exited".into(),
+                            level: ItemNoticeLevel::Error,
+                            text: format!("{} stopped: {message}", self.info.name),
+                        });
+                        applied.activity = true;
+                        Status::Failed(message.into())
+                    }
+                    None => Status::Exited,
+                };
+                if self.status != status {
+                    self.status = status;
+                    applied.status = true;
+                }
+            }
+        }
+        applied
+    }
+
+    /// The latest user item, when it says `text` (a backend echoing a prompt).
+    fn echoed_user_item(&self, text: &str) -> Option<usize> {
+        self.items
+            .iter()
+            .rposition(|item| matches!(item, Item::User { .. }))
+            .filter(|&ix| matches!(&self.items[ix], Item::User { text: shown, .. } if shown.trim_end() == text.trim_end()))
+    }
+
+    /// Replace item `ix`; true when a tool started or ended.
+    fn replace_item(&mut self, ix: usize, item: Item, added_from: usize) -> bool {
+        let mut activity = false;
+        if let (Item::Tool(old), Item::Tool(new)) = (&self.items[ix], &item) {
+            let running = |status| matches!(status, ToolStatus::Pending | ToolStatus::Running);
+            activity = old.status != new.status && (new.status == ToolStatus::Running || !running(new.status));
+            if !running(new.status) {
+                self.tool_started.remove(&new.id);
+            }
+        }
+        // An item's id never changes, so the index stays valid.
+        self.items[ix] = item;
+        self.observe_work(ix);
+        if ix < added_from {
+            self.mark_changed(ix, true);
+        }
+        activity
+    }
+
+    fn set_status(&mut self, status: Status) -> Applied {
+        let mut applied = Applied::default();
+        // The backend answered the prompt sent last: its turn started (or
+        // ended or failed already).
+        self.prompt_pending = false;
+        if self.status == status {
+            return applied;
+        }
+        let was_working = self.is_working();
+        match &status {
+            Status::Working if self.turn_started.is_none() => self.turn_started = Some(Instant::now()),
+            Status::Working | Status::NeedsYou => {}
+            _ => self.turn_started = None,
+        }
+        // A turn ending (done, failed) or the agent asking is an activity.
+        applied.activity = (was_working && matches!(status, Status::Done | Status::Idle | Status::Failed(_)))
+            || status == Status::NeedsYou;
+        self.status = status;
+        applied.status = true;
+        applied
+    }
+}
+
+/// Whether an agent with `status` is still at it: starting, working or
+/// waiting on you.
+pub fn is_running(status: &Status) -> bool {
+    matches!(status, Status::Starting | Status::Working | Status::NeedsYou)
+}
+
+/// The colour `design/NOTES.md` gives a status: clay while working, amber
+/// when it needs you, green when done, red when failed.
+pub fn status_color(status: &Status, t: &Tokens) -> Hsla {
+    match status {
+        Status::Starting | Status::Working => t.accent,
+        Status::NeedsYou => t.warning,
+        Status::Done => t.status_done,
+        Status::Failed(_) => t.danger,
+        Status::Idle | Status::Exited => t.text_muted,
+    }
+}
+
+// What a session did: the files its tools changed and read, and its
+// activity, derived from the transcript as items arrive and change.
+
+/// How a changed file differs from before the agent touched it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileChange {
+    Modified,
+    /// The agent created it (its first edit had no old text).
+    Added,
+    /// The agent's latest change to it deleted it.
+    Deleted,
+}
+
+/// One edit or delete tool call on a file.
+#[derive(Debug)]
+struct FileEdit {
+    /// The tool call's index in [`AgentSession::items`].
+    item: usize,
+    /// A hash of the call's diff, so an update that leaves it alone (status,
+    /// output) costs no realignment.
+    fingerprint: Option<u64>,
+    added: usize,
+    removed: usize,
+    /// 1-based line of the diff's new text where the edit ended.
+    line: Option<u32>,
+    deleted: bool,
+}
+
+/// A file the session's tools changed.
+#[derive(Debug)]
+pub struct ChangedFile {
+    pub path: PathBuf,
+    pub change: FileChange,
+    /// Lines added and removed since the agent first touched the file when
+    /// its edits chain (each starts from the text the last one left), else
+    /// summed over the edits.
+    pub added: usize,
+    pub removed: usize,
+    /// Changes whenever the counts or [`AgentSession::file_diff`] do.
+    pub revision: u64,
+    chained: bool,
+    edits: Vec<FileEdit>,
+}
+
+impl ChangedFile {
+    /// 1-based line, in [`AgentSession::file_diff`]'s new text, where the
+    /// latest edit that has a diff ended.
+    pub fn line(&self) -> Option<u32> {
+        self.edits.iter().rev().find_map(|edit| edit.line)
+    }
+
+    /// Re-derive the change, the chaining and the counts from the edits.
+    fn aggregate(&mut self, items: &[Item]) {
+        let diffs: Vec<Option<&Diff>> = self.edits.iter().map(|edit| tool_diff(items, edit.item)).collect();
+        self.chained = !diffs.is_empty()
+            && diffs.iter().all(Option::is_some)
+            && diffs.windows(2).all(|pair| match (pair[0], pair[1]) {
+                (Some(before), Some(after)) => after.old_text.as_deref() == Some(before.new_text.as_str()),
+                _ => false,
+            });
+        let created = diffs.iter().flatten().next().is_some_and(|diff| diff.old_text.is_none());
+        self.change = if self.edits.last().is_some_and(|edit| edit.deleted) {
+            FileChange::Deleted
+        } else if created {
+            FileChange::Added
+        } else {
+            FileChange::Modified
+        };
+        (self.added, self.removed) = match (self.chained, diffs.first(), diffs.last()) {
+            (true, Some(Some(first)), Some(Some(last))) if self.edits.len() > 1 => {
+                edits::line_counts(first.old_text.as_deref(), &last.new_text)
+            }
+            _ => self
+                .edits
+                .iter()
+                .fold((0, 0), |(added, removed), edit| (added + edit.added, removed + edit.removed)),
+        };
+    }
+}
+
+/// A file the session's tools read.
+#[derive(Debug)]
+pub struct ReadFile {
+    pub path: PathBuf,
+}
+
+/// Where the agent is editing: the file and line of its most recent running
+/// or finished edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditLocation {
+    pub path: PathBuf,
+    /// 1-based line in the file's [`AgentSession::file_diff`] new text, once
+    /// the edit carries a diff.
+    pub line: Option<u32>,
+    /// The edit's index in [`AgentSession::items`].
+    pub item: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityKind {
+    Read,
+    Edit,
+    Delete,
+    Move,
+    Search,
+    Command,
+    Fetch,
+    Task,
+    Tool,
+    /// A message to the agent (a prompt or a steer).
+    Message,
+}
+
+/// One row of a session's activity feed.
+#[derive(Clone, Debug)]
+pub struct Activity {
+    pub kind: ActivityKind,
+    /// "Read src/main.rs", "Edit main.rs", the command; for a message, its text.
+    pub title: SharedString,
+    /// "412 lines", "+24 −5 · flush at kMaxBatch", the command's last line.
+    pub detail: SharedString,
+    /// The tool's status; `None` for a message.
+    pub status: Option<ToolStatus>,
+    /// When the item arrived.
+    pub time: SystemTime,
+    /// The file the tool acted on.
+    pub path: Option<PathBuf>,
+}
+
+/// What a session's tool calls did to files, where it is editing and its
+/// activity feed. Updated item by item as the transcript changes (see
+/// [`AgentSession::work`]), so reading it costs nothing per frame.
+#[derive(Debug, Default)]
+pub struct SessionWork {
+    /// Changed files in the order the agent first touched them.
+    files: Vec<ChangedFile>,
+    /// Read files in the order first read.
+    reads: Vec<ReadFile>,
+    activity: Vec<Activity>,
+    /// The activity row of each item index.
+    rows: HashMap<usize, usize>,
+    current: Option<EditLocation>,
+    totals: (usize, usize),
+    /// Bumped on every change; never goes back, even across a rewind.
+    revision: u64,
+}
+
+impl SessionWork {
+    pub fn files(&self) -> &[ChangedFile] {
+        &self.files
+    }
+
+    pub fn reads(&self) -> &[ReadFile] {
+        &self.reads
+    }
+
+    /// Oldest first.
+    pub fn activity(&self) -> &[Activity] {
+        &self.activity
+    }
+
+    pub fn current(&self) -> Option<&EditLocation> {
+        self.current.as_ref()
+    }
+
+    /// Lines added and removed over every changed file.
+    pub fn totals(&self) -> (usize, usize) {
+        self.totals
+    }
+
+    /// Changes whenever anything here does.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Forget everything but the revision, before deriving it again.
+    fn clear(&mut self) {
+        *self = Self {
+            revision: self.revision + 1,
+            ..Self::default()
+        };
+    }
+
+    /// Take item `ix` (just added or replaced) into account.
+    fn observe(&mut self, ix: usize, items: &[Item], time: SystemTime, cwd: &Path) {
+        let row = match &items[ix] {
+            Item::User { text, .. } => Activity {
+                kind: ActivityKind::Message,
+                title: clip(text, MESSAGE_CHARS),
+                detail: SharedString::default(),
+                status: None,
+                time,
+                path: None,
+            },
+            Item::Tool(call) => match self.observe_tool(ix, call, items, time, cwd) {
+                Some(row) => row,
+                None => return,
+            },
+            _ => return,
+        };
+        self.revision += 1;
+        match self.rows.get(&ix) {
+            Some(&row_ix) => self.activity[row_ix] = row,
+            None => {
+                self.rows.insert(ix, self.activity.len());
+                self.activity.push(row);
+            }
+        }
+    }
+
+    /// Record what tool call `ix` read or changed, and describe it.
+    fn observe_tool(&mut self, ix: usize, call: &ToolCall, items: &[Item], time: SystemTime, cwd: &Path) -> Option<Activity> {
+        let kind = match call.kind {
+            ToolKind::Read => ActivityKind::Read,
+            ToolKind::Edit => ActivityKind::Edit,
+            ToolKind::Delete => ActivityKind::Delete,
+            ToolKind::Move => ActivityKind::Move,
+            ToolKind::Search => ActivityKind::Search,
+            ToolKind::Execute => ActivityKind::Command,
+            ToolKind::Fetch => ActivityKind::Fetch,
+            ToolKind::Task => ActivityKind::Task,
+            ToolKind::Other => ActivityKind::Tool,
+            // Todo lists and thinking are no work on files.
+            ToolKind::Think => return None,
+        };
+        let path = call
+            .diff
+            .as_ref()
+            .map(|diff| diff.path.clone())
+            .or_else(|| call.locations.first().cloned());
+        let mut counts = None;
+        match kind {
+            ActivityKind::Read => {
+                for location in &call.locations {
+                    if !self.reads.iter().any(|read| read.path == *location) {
+                        self.reads.push(ReadFile {
+                            path: location.clone(),
+                        });
+                    }
+                }
+            }
+            ActivityKind::Edit | ActivityKind::Delete => {
+                if let Some(path) = &path {
+                    counts = self.observe_edit(ix, call, path, items);
+                }
+            }
+            _ => {}
+        }
+        let (title, detail) = describe(kind, call, path.as_deref(), counts, cwd);
+        Some(Activity {
+            kind,
+            title,
+            detail,
+            status: Some(call.status),
+            time,
+            path,
+        })
+    }
+
+    /// Record edit `ix` of `path`; returns its own counts when it has a diff.
+    fn observe_edit(&mut self, ix: usize, call: &ToolCall, path: &Path, items: &[Item]) -> Option<(usize, usize)> {
+        let fingerprint = call.diff.as_ref().map(|diff| {
+            let mut hasher = DefaultHasher::new();
+            diff.old_text.hash(&mut hasher);
+            diff.new_text.hash(&mut hasher);
+            hasher.finish()
+        });
+        let deleted = call.kind == ToolKind::Delete;
+        let file_ix = match self.files.iter().position(|file| file.path == path) {
+            Some(file_ix) => file_ix,
+            None => {
+                self.files.push(ChangedFile {
+                    path: path.to_path_buf(),
+                    change: FileChange::Modified,
+                    added: 0,
+                    removed: 0,
+                    revision: 0,
+                    chained: false,
+                    edits: Vec::new(),
+                });
+                self.files.len() - 1
+            }
+        };
+        let file = &mut self.files[file_ix];
+        let edit_ix = file.edits.iter().position(|edit| edit.item == ix);
+        let unchanged = edit_ix.is_some_and(|edit_ix| {
+            let edit = &file.edits[edit_ix];
+            edit.fingerprint == fingerprint && edit.deleted == deleted
+        });
+        if !unchanged {
+            let (added, removed, line) = match &call.diff {
+                Some(diff) => {
+                    let (added, removed, line) = edits::edit_counts(diff.old_text.as_deref(), &diff.new_text);
+                    (added, removed, line.map(|line| line as u32 + 1))
+                }
+                None => (0, 0, None),
+            };
+            let edit = FileEdit {
+                item: ix,
+                fingerprint,
+                added,
+                removed,
+                line,
+                deleted,
+            };
+            match edit_ix {
+                Some(edit_ix) => file.edits[edit_ix] = edit,
+                None => {
+                    // Items are observed in order, except when one is replaced.
+                    let at = file.edits.partition_point(|other| other.item < ix);
+                    file.edits.insert(at, edit);
+                }
+            }
+            file.aggregate(items);
+            self.revision += 1;
+            file.revision = self.revision;
+            self.totals = self
+                .files
+                .iter()
+                .fold((0, 0), |(added, removed), file| (added + file.added, removed + file.removed));
+        }
+        let file = &self.files[file_ix];
+        let own = file.edits.iter().find(|edit| edit.item == ix);
+        let counts = call.diff.as_ref().and(own).map(|edit| (edit.added, edit.removed));
+        let line = own.and_then(|edit| edit.line);
+
+        match call.status {
+            ToolStatus::Running | ToolStatus::Done => {
+                if self.current.as_ref().is_none_or(|current| current.item <= ix) {
+                    self.current = Some(EditLocation {
+                        path: path.to_path_buf(),
+                        line,
+                        item: ix,
+                    });
+                }
+            }
+            ToolStatus::Pending => {}
+            ToolStatus::Failed => {
+                if self.current.as_ref().is_some_and(|current| current.item == ix) {
+                    self.current = self.latest_location(items);
+                }
+            }
+        }
+        counts
+    }
+
+    /// The most recent running or finished edit, found by scanning.
+    fn latest_location(&self, items: &[Item]) -> Option<EditLocation> {
+        self.files
+            .iter()
+            .flat_map(|file| file.edits.iter().map(move |edit| (file, edit)))
+            .filter(|(_, edit)| {
+                matches!(
+                    items.get(edit.item),
+                    Some(Item::Tool(call)) if matches!(call.status, ToolStatus::Running | ToolStatus::Done)
+                )
+            })
+            .max_by_key(|(_, edit)| edit.item)
+            .map(|(file, edit)| EditLocation {
+                path: file.path.clone(),
+                line: edit.line,
+                item: edit.item,
+            })
+    }
+}
+
+/// A message's text kept for the feed, at most this many characters.
+const MESSAGE_CHARS: usize = 400;
+/// A tool's title or output line kept for the feed.
+const LINE_CHARS: usize = 120;
+
+/// The diff of the tool call at `ix`, if it is one and has one.
+fn tool_diff(items: &[Item], ix: usize) -> Option<&Diff> {
+    match items.get(ix)? {
+        Item::Tool(call) => call.diff.as_ref(),
+        _ => None,
+    }
+}
+
+/// `text` trimmed and cut to `max` characters.
+fn clip(text: &str, max: usize) -> SharedString {
+    let text = text.trim();
+    let text = text.char_indices().nth(max).map_or(text, |(end, _)| &text[..end]);
+    SharedString::from(text.to_string())
+}
+
+/// The last non-empty line of a tool's output, cut for the feed.
+fn last_line(output: &str) -> Option<SharedString> {
+    output
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| clip(line, LINE_CHARS))
+}
+
+/// `path` relative to `cwd`, with `/` separators.
+fn display_path(path: &Path, cwd: &Path) -> String {
+    path.strip_prefix(cwd)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// An activity row's title and detail line.
+fn describe(
+    kind: ActivityKind,
+    call: &ToolCall,
+    path: Option<&Path>,
+    counts: Option<(usize, usize)>,
+    cwd: &Path,
+) -> (SharedString, SharedString) {
+    let status = match call.status {
+        ToolStatus::Pending => "waiting",
+        ToolStatus::Running => "running",
+        ToolStatus::Done => "done",
+        ToolStatus::Failed => "failed",
+    };
+    let name = path
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned());
+    let title = clip(dove_agents::first_line(&call.title), LINE_CHARS);
+    match kind {
+        ActivityKind::Read => {
+            let title = match path {
+                Some(path) => format!("Read {}", display_path(path, cwd)).into(),
+                None => title,
+            };
+            let detail = match call.status {
+                ToolStatus::Done if !call.output.is_empty() => format!("{} lines", call.output.lines().count()).into(),
+                ToolStatus::Done => SharedString::default(),
+                _ => SharedString::new_static(status),
+            };
+            (title, detail)
+        }
+        ActivityKind::Edit | ActivityKind::Delete => {
+            let verb = if kind == ActivityKind::Edit { "Edit" } else { "Delete" };
+            let mut parts: Vec<String> = Vec::new();
+            if let Some((added, removed)) = counts {
+                parts.push(format!("+{added} \u{2212}{removed}"));
+            }
+            // The agent's own words for the edit, unless they only name the file.
+            if name.as_ref().is_none_or(|name| !title.contains(name.as_str())) && !title.is_empty() {
+                parts.push(title.to_string());
+            }
+            if call.status == ToolStatus::Failed {
+                parts.push(status.to_string());
+            }
+            let heading = match &name {
+                Some(name) => format!("{verb} {name}").into(),
+                None => title,
+            };
+            (heading, parts.join(" · ").into())
+        }
+        ActivityKind::Command => {
+            let command = title.strip_prefix("$ ").map_or_else(|| title.clone(), |command| command.to_string().into());
+            let detail = match (call.status, last_line(&call.output)) {
+                (ToolStatus::Done, Some(line)) => line,
+                (ToolStatus::Done, None) => SharedString::new_static(status),
+                (_, Some(line)) => format!("{status} · {line}").into(),
+                (_, None) => SharedString::new_static(status),
+            };
+            (command, detail)
+        }
+        _ => {
+            let detail = match (call.status, last_line(&call.output)) {
+                (ToolStatus::Failed, Some(line)) => format!("{status} · {line}").into(),
+                (ToolStatus::Done, Some(line)) => line,
+                _ => SharedString::new_static(status),
+            };
+            (title, detail)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use dove_agents::{ApprovalKind, ApprovalOption, InstallState, ToolCall, ToolKind};
+
+    use super::*;
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
+    // plain tests.
+    use std::prelude::rust_2024::test;
+
+    pub(crate) fn session() -> AgentSession {
+        AgentSession::blank(
+            AgentInfo {
+                name: "Test".into(),
+                description: "".into(),
+                version: None,
+                install: InstallState::Installed,
+                signed_in: None,
+            },
+            PathBuf::from("."),
+        )
+    }
+
+    /// Apply `events` as one batch and return what it would emit.
+    pub(crate) fn apply(session: &mut AgentSession, events: Vec<Event>) -> Vec<AgentSessionEvent> {
+        let mut batch = events;
+        session.apply_events(&mut batch);
+        std::mem::take(&mut session.outbox)
+    }
+
+    fn assistant(id: &str, text: &str) -> Item {
+        Item::Assistant {
+            id: id.into(),
+            text: text.into(),
+        }
+    }
+
+    fn tool(id: &str, status: ToolStatus) -> Item {
+        Item::Tool(ToolCall {
+            id: id.into(),
+            kind: ToolKind::Execute,
+            title: "cargo test".into(),
+            status,
+            output: String::new(),
+            locations: Vec::new(),
+            diff: None,
+            duration: None,
+            card: None,
+        })
+    }
+
+    fn text_of(item: &Item) -> &str {
+        match item {
+            Item::Assistant { text, .. } | Item::Thinking { text, .. } | Item::User { text, .. } => text,
+            _ => panic!("not a text item: {item:?}"),
+        }
+    }
+
+    #[test]
+    fn a_replayed_transcript_takes_the_times_its_items_happened() {
+        let mut session = session();
+        apply(&mut session, vec![Event::ItemAdded(user("u", "earlier")), Event::ItemAdded(assistant("a", "answer"))]);
+        apply(&mut session, vec![Event::ItemTimes(vec![("u".into(), 1_000), ("a".into(), 61_000), ("gone".into(), 5)])]);
+        let at = |ms| std::time::UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(session.times(), [at(1_000), at(61_000)]);
+    }
+
+    #[test]
+    fn deltas_append_in_place_and_report_appended_text() {
+        let mut session = session();
+        let events = apply(&mut session, vec![Event::ItemAdded(assistant("a", "Hel"))]);
+        assert_eq!(events, vec![AgentSessionEvent::ItemsAdded(0..1)]);
+
+        let events = apply(
+            &mut session,
+            vec![
+                Event::TextDelta { id: "a".into(), delta: "lo".into() },
+                Event::TextDelta { id: "a".into(), delta: ", world".into() },
+            ],
+        );
+        assert_eq!(text_of(&session.items()[0]), "Hello, world");
+        // Two deltas to one item are one change.
+        assert_eq!(events, vec![AgentSessionEvent::TextAppended(0)]);
+    }
+
+    #[test]
+    fn deltas_to_an_item_added_in_the_same_batch_only_report_the_add() {
+        let mut session = session();
+        let events = apply(
+            &mut session,
+            vec![
+                Event::ItemAdded(assistant("a", "a")),
+                Event::TextDelta { id: "a".into(), delta: "b".into() },
+            ],
+        );
+        assert_eq!(text_of(&session.items()[0]), "ab");
+        assert_eq!(events, vec![AgentSessionEvent::ItemsAdded(0..1)]);
+    }
+
+    #[test]
+    fn a_delta_before_its_item_starts_an_assistant_message() {
+        let mut session = session();
+        apply(&mut session, vec![Event::TextDelta { id: "x".into(), delta: "hi".into() }]);
+        assert_eq!(session.items(), &[assistant("x", "hi")]);
+        assert_eq!(session.item_index("x"), Some(0));
+    }
+
+    #[test]
+    fn updates_replace_items_by_id() {
+        let mut session = session();
+        apply(
+            &mut session,
+            vec![Event::ItemAdded(assistant("a", "one")), Event::ItemAdded(tool("t", ToolStatus::Running))],
+        );
+        let events = apply(&mut session, vec![Event::ItemUpdated(assistant("a", "final"))]);
+        assert_eq!(text_of(&session.items()[0]), "final");
+        assert_eq!(session.items().len(), 2);
+        assert_eq!(events, vec![AgentSessionEvent::ItemChanged(0)]);
+    }
+
+    #[test]
+    fn a_replacement_after_deltas_reports_the_item_replaced() {
+        let mut session = session();
+        apply(&mut session, vec![Event::ItemAdded(assistant("a", "x"))]);
+        let events = apply(
+            &mut session,
+            vec![
+                Event::TextDelta { id: "a".into(), delta: "y".into() },
+                Event::ItemUpdated(assistant("a", "z")),
+            ],
+        );
+        assert_eq!(events, vec![AgentSessionEvent::ItemChanged(0)]);
+    }
+
+    #[test]
+    fn tools_starting_and_ending_are_activity() {
+        let mut session = session();
+        let events = apply(&mut session, vec![Event::ItemAdded(tool("t", ToolStatus::Pending))]);
+        assert!(events.contains(&AgentSessionEvent::Activity));
+        assert!(session.tool_elapsed("t").is_some());
+
+        // Output arriving while it runs is no activity.
+        let events = apply(&mut session, vec![Event::ItemUpdated(tool("t", ToolStatus::Pending))]);
+        assert!(!events.contains(&AgentSessionEvent::Activity));
+
+        let events = apply(&mut session, vec![Event::ItemUpdated(tool("t", ToolStatus::Done))]);
+        assert!(events.contains(&AgentSessionEvent::Activity));
+        assert!(session.tool_started.is_empty());
+        assert_eq!(session.tool_elapsed("t"), None);
+    }
+
+    #[test]
+    fn a_turn_ending_is_activity_and_clears_the_turn_clock() {
+        let mut session = session();
+        let events = apply(&mut session, vec![Event::Status(Status::Working)]);
+        assert_eq!(events, vec![AgentSessionEvent::StatusChanged]);
+        assert!(session.turn_started().is_some());
+        assert!(session.is_working());
+
+        let events = apply(&mut session, vec![Event::Status(Status::Done)]);
+        assert_eq!(events, vec![AgentSessionEvent::StatusChanged, AgentSessionEvent::Activity]);
+        assert!(session.turn_started().is_none());
+    }
+
+    #[test]
+    fn approvals_need_you_until_resolved() {
+        let mut session = session();
+        apply(&mut session, vec![Event::Status(Status::Working)]);
+        let approval = Approval {
+            id: "q".into(),
+            title: "Run cargo test?".into(),
+            detail: None,
+            tool: Some("t".into()),
+            options: vec![ApprovalOption {
+                id: "allow".into(),
+                label: "Allow".into(),
+                kind: ApprovalKind::AllowOnce,
+            }],
+        };
+        let events = apply(&mut session, vec![Event::ApprovalRequested(approval)]);
+        assert!(events.contains(&AgentSessionEvent::Activity));
+        assert!(session.needs_you());
+        assert_eq!(session.status(), &Status::NeedsYou);
+        assert_eq!(session.approval().map(|approval| &*approval.id), Some("q"));
+
+        let events = apply(&mut session, vec![Event::ApprovalResolved { id: "q".into() }]);
+        assert!(!session.needs_you());
+        assert_eq!(session.status(), &Status::Working);
+        assert_eq!(events, vec![AgentSessionEvent::StatusChanged, AgentSessionEvent::NeedsYouChanged]);
+    }
+
+    #[test]
+    fn an_echoed_prompt_is_not_shown_twice() {
+        let mut session = session();
+        session.push_item(user("user-1", "fix the gutter"));
+        let events = apply(&mut session, vec![Event::ItemAdded(user("backend-7", "fix the gutter\n"))]);
+        assert!(events.is_empty());
+        assert_eq!(session.items().len(), 1);
+        assert_eq!(session.item_index("backend-7"), Some(0));
+    }
+
+    #[test]
+    fn exiting_with_an_error_fails_with_a_notice() {
+        let mut session = session();
+        apply(&mut session, vec![Event::Status(Status::Working)]);
+        let events = apply(
+            &mut session,
+            vec![Event::Exited {
+                code: Some(1),
+                error: None,
+            }],
+        );
+        assert_eq!(session.status(), &Status::Failed("exited with code 1".into()));
+        assert!(matches!(
+            session.items().last(),
+            Some(Item::Notice { level: ItemNoticeLevel::Error, .. })
+        ));
+        assert!(events.contains(&AgentSessionEvent::Activity));
+        assert!(!session.is_live());
+    }
+
+    #[test]
+    fn a_clean_exit_is_exited() {
+        let mut session = session();
+        apply(&mut session, vec![Event::Exited { code: Some(0), error: None }]);
+        assert_eq!(session.status(), &Status::Exited);
+        assert!(session.items().is_empty());
+    }
+
+    #[test]
+    fn titles_fall_back_to_the_agent_name() {
+        let mut session = session();
+        assert_eq!(session.title().as_ref(), "Test");
+        apply(&mut session, vec![Event::Title("  gutter debounce ".into())]);
+        assert_eq!(session.title().as_ref(), "gutter debounce");
+        assert!(session.has_title());
+        apply(&mut session, vec![Event::Title(" ".into())]);
+        assert!(!session.has_title());
+    }
+
+    fn user(id: &str, text: &str) -> Item {
+        Item::User {
+            id: id.into(),
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A session wired to a fake backend: the commands it sends come out
+    /// of the returned receiver.
+    fn live_session() -> (AgentSession, smol::channel::Receiver<Command>) {
+        let mut session = session();
+        let (commands, sent) = smol::channel::unbounded();
+        let (_, events) = smol::channel::unbounded();
+        session.session = Some(dove_agents::Session::new(commands, events));
+        (session, sent)
+    }
+
+    fn sent_texts(sent: &smol::channel::Receiver<Command>) -> Vec<String> {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .map(|command| match command {
+                Command::Prompt { text, .. } => format!("prompt {text}"),
+                Command::Steer { text, .. } => format!("steer {text}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// Apply `events` as the backend would deliver them, queue pump included.
+    fn deliver(session: &mut AgentSession, events: Vec<Event>) -> Vec<AgentSessionEvent> {
+        let mut batch = events;
+        session.apply_events(&mut batch);
+        session.pump_queue();
+        std::mem::take(&mut session.outbox)
+    }
+
+    #[test]
+    fn prompts_while_busy_queue_and_send_one_by_one_on_idle() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        session.submit_core("first".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["prompt first"]);
+        // Sent but its turn has not started: the next one waits.
+        session.submit_core("second".into(), Vec::new());
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.submit_core("third".into(), Vec::new());
+        let queued: Vec<&str> = session.queue().iter().map(|queued| queued.text.as_str()).collect();
+        assert_eq!(queued, ["second", "third"]);
+        assert!(sent_texts(&sent).is_empty());
+        assert!(std::mem::take(&mut session.outbox).contains(&AgentSessionEvent::QueueChanged));
+
+        // The turn ends: only the first queued prompt goes, as a prompt.
+        let events = deliver(&mut session, vec![Event::Status(Status::Done)]);
+        assert_eq!(sent_texts(&sent), ["prompt second"]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(session.queue().len(), 1);
+        // Unrelated events before the next turn starts send nothing more.
+        deliver(&mut session, vec![Event::Usage(Usage::default())]);
+        assert!(sent_texts(&sent).is_empty());
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        deliver(&mut session, vec![Event::Status(Status::Done)]);
+        assert_eq!(sent_texts(&sent), ["prompt third"]);
+        assert!(session.queue().is_empty());
+        let shown: Vec<&str> = session
+            .items()
+            .iter()
+            .filter_map(|item| match item {
+                Item::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn send_now_steers_a_running_turn_and_edits_take_prompts_back() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.submit_core("later".into(), vec![Attachment::from_path("mock.png")]);
+        session.submit_core("drop me".into(), Vec::new());
+        assert!(sent_texts(&sent).is_empty());
+
+        // Send now: out of the queue, delivered as a steer with its files.
+        let queued = session.queue.remove(0);
+        session.steer_core(queued.text, queued.attachments);
+        let commands: Vec<Command> = std::iter::from_fn(|| sent.try_recv().ok()).collect();
+        assert!(matches!(
+            commands.as_slice(),
+            [Command::Steer { text, attachments }] if text == "later" && attachments.len() == 1
+        ));
+        assert!(matches!(session.items().last(), Some(Item::User { attachments, .. }) if attachments.len() == 1));
+
+        // Ctrl+Enter while working steers at once.
+        session.steer_core("now".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["steer now"]);
+
+        // Removing the last queued prompt leaves nothing to send at the end.
+        session.queue.clear();
+        deliver(&mut session, vec![Event::Status(Status::Done)]);
+        assert!(sent_texts(&sent).is_empty());
+
+        // Idle Ctrl+Enter is a plain prompt.
+        session.steer_core("idle".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["prompt idle"]);
+    }
+
+    #[test]
+    fn prompts_wait_for_a_compaction_and_its_divider_sits_before_the_kept_turns() {
+        let (mut session, sent) = live_session();
+        deliver(
+            &mut session,
+            vec![
+                Event::Status(Status::Idle),
+                Event::ItemAdded(user("u1", "one")),
+                Event::ItemAdded(assistant("a1", "1")),
+                Event::ItemAdded(user("u2", "two")),
+                Event::ItemAdded(assistant("a2", "2")),
+                Event::ItemAdded(user("u3", "three")),
+            ],
+        );
+        let events = deliver(&mut session, vec![Event::Compaction(CompactionEvent::Started { turns: 2 })]);
+        assert!(events.contains(&AgentSessionEvent::CompactionChanged));
+        assert_eq!(session.compacting().map(|compacting| (compacting.at, compacting.turns)), Some((4, 2)));
+        session.submit_core("after".into(), Vec::new());
+        assert!(sent_texts(&sent).is_empty(), "queued while compacting");
+
+        deliver(
+            &mut session,
+            vec![Event::Compaction(CompactionEvent::Done {
+                before: 812_000,
+                after: 41_000,
+                kept_turns: 1,
+                summary: "## Goal\nx".into(),
+            })],
+        );
+        assert!(session.compacting().is_none());
+        let [compaction] = session.compactions() else { panic!("one compaction") };
+        assert_eq!((compaction.at, compaction.turns, compaction.kept_turns), (4, 2, 1));
+        assert_eq!(sent_texts(&sent), ["prompt after"]);
+
+        // A rewind into the summarized turns drops the compaction.
+        deliver(&mut session, vec![Event::Rewound { user_index: 1, text: "two".into() }]);
+        assert!(session.compactions().is_empty());
+    }
+
+    #[test]
+    fn flock_messages_board_and_worker_edits_are_kept() {
+        let mut session = session();
+        let events = apply(
+            &mut session,
+            vec![
+                Event::AgentMessage {
+                    id: "m1".into(),
+                    from: "Worker".into(),
+                    to: "Reviewer".into(),
+                    body: "ready".into(),
+                    at: 0,
+                    kind: MessageKind::Message,
+                    reply_to: None,
+                },
+                Event::WorkerTool {
+                    agent: "Worker".into(),
+                    call: match edit("w1", ToolStatus::Running, Some("a\n"), "b\n") {
+                        Item::Tool(call) => call,
+                        _ => unreachable!(),
+                    },
+                    held: false,
+                },
+            ],
+        );
+        assert!(session.items().is_empty(), "messages stay out of the transcript");
+        assert_eq!(session.messages().len(), 1);
+        assert!(events.contains(&AgentSessionEvent::Message(0)));
+        assert!(events.contains(&AgentSessionEvent::FlockChanged));
+        let Item::Tool(done) = edit("w1", ToolStatus::Done, Some("a\n"), "b\n") else { unreachable!() };
+        apply(&mut session, vec![Event::WorkerTool { agent: "Worker".into(), call: done, held: false }]);
+        assert_eq!(session.worker_edits().len(), 1);
+        assert_eq!(session.worker_edits()[0].call.status, ToolStatus::Done);
+    }
+
+    #[test]
+    fn a_held_workers_edits_join_the_change_at_the_end_once_merged() {
+        let mut session = session();
+        let tool = |id: &str| match edit(id, ToolStatus::Done, Some("a\n"), "b\n") {
+            Item::Tool(call) => call,
+            _ => unreachable!(),
+        };
+        apply(
+            &mut session,
+            vec![
+                Event::WorkerTool { agent: "Held".into(), call: tool("h1"), held: true },
+                Event::WorkerTool { agent: "Patch".into(), call: tool("p1"), held: false },
+                Event::WorkerTool { agent: "Patch".into(), call: tool("p2"), held: false },
+                Event::WorkerTool { agent: "Live".into(), call: tool("l1"), held: false },
+            ],
+        );
+        // A worker whose merge didn't happen: its edits are held too.
+        apply(&mut session, vec![Event::WorkerUnmerged { agent: "Patch".into() }]);
+        let held = |session: &AgentSession| -> Vec<(String, bool)> {
+            session.worker_edits().iter().map(|edit| (edit.call.id.to_string(), edit.held)).collect()
+        };
+        let pairs = |list: &[(&str, bool)]| -> Vec<(String, bool)> { list.iter().map(|(id, held)| (id.to_string(), *held)).collect() };
+        assert_eq!(held(&session), pairs(&[("h1", true), ("p1", true), ("p2", true), ("l1", false)]));
+        apply(&mut session, vec![Event::ItemAdded(assistant("a", "later"))]);
+        // Merged: after every edit before, in their order, at the
+        // transcript's length then.
+        assert!(session.merge_worker_edits("Patch"));
+        assert_eq!(held(&session), pairs(&[("h1", true), ("l1", false), ("p1", false), ("p2", false)]));
+        assert!(session.worker_edits()[2..].iter().all(|edit| edit.after_item == 1));
+        assert!(!session.merge_worker_edits("Patch"), "once");
+    }
+
+    fn worker_event(agent: &str, event: Event) -> Event {
+        Event::Worker { agent: agent.into(), event: Box::new(event) }
+    }
+
+    #[test]
+    fn worker_events_are_grouped_by_worker_in_arrival_order() {
+        let mut lead = session();
+        let Item::Tool(call) = edit("w1", ToolStatus::Running, Some("a\n"), "b\n") else { unreachable!() };
+        let events = apply(
+            &mut lead,
+            vec![
+                worker_event("Csv", Event::ItemAdded(assistant("a", "Hel"))),
+                worker_event("Json", Event::Status(Status::Working)),
+                worker_event("Csv", Event::TextDelta { id: "a".into(), delta: "lo".into() }),
+                Event::WorkerTool { agent: "Json".into(), call: call.clone(), held: false },
+                Event::SessionId("s-1".into()),
+            ],
+        );
+        assert!(lead.items().is_empty(), "workers' items stay out of the lead's transcript");
+        assert!(!events.iter().any(|event| matches!(event, AgentSessionEvent::ItemsAdded(_))));
+        assert_eq!(lead.session_id().map(|id| &**id), Some("s-1"));
+        let grouped = lead.take_worker_events();
+        let names: Vec<&str> = grouped.iter().map(|(name, _)| &**name).collect();
+        assert_eq!(names, ["Csv", "Json"]);
+        assert!(matches!(
+            grouped[0].1.as_slice(),
+            [Event::ItemAdded(_), Event::TextDelta { .. }]
+        ));
+        assert!(matches!(
+            grouped[1].1.as_slice(),
+            [Event::Status(Status::Working), Event::ItemUpdated(Item::Tool(tool))] if *tool == call
+        ));
+        assert!(lead.take_worker_events().is_empty(), "taken once");
+    }
+
+    #[test]
+    fn a_worker_transcript_takes_deltas_updates_and_approvals() {
+        // A worker's session runs the lead's reducer on its own events.
+        let mut worker = session();
+        apply(
+            &mut worker,
+            vec![
+                Event::Status(Status::Working),
+                Event::ItemAdded(user("task", "Write the csv parser")),
+                Event::ItemAdded(assistant("a", "Read")),
+            ],
+        );
+        let events = apply(
+            &mut worker,
+            vec![
+                Event::TextDelta { id: "a".into(), delta: "ing".into() },
+                Event::ItemAdded(edit("e", ToolStatus::Running, Some("a\n"), "b\n")),
+            ],
+        );
+        assert_eq!(text_of(&worker.items()[1]), "Reading");
+        assert_eq!(events[0], AgentSessionEvent::TextAppended(1));
+        assert!(events.contains(&AgentSessionEvent::ItemsAdded(2..3)));
+
+        let events = apply(
+            &mut worker,
+            vec![Event::ItemUpdated(edit("e", ToolStatus::Done, Some("a\n"), "c\n"))],
+        );
+        assert_eq!(events[0], AgentSessionEvent::ItemChanged(2));
+        assert_eq!(worker.work().files().len(), 1, "its edits feed its own diff column");
+        assert_eq!(worker.file_diff(&worker.work().files()[0]), Some((Some("a\n"), "c\n")));
+
+        let approval = Approval {
+            id: "Csv-approval-1".into(),
+            title: "Run cargo test?".into(),
+            detail: None,
+            tool: Some("e".into()),
+            options: vec![ApprovalOption {
+                id: "allow".into(),
+                label: "Approve".into(),
+                kind: ApprovalKind::AllowOnce,
+            }],
+        };
+        apply(&mut worker, vec![Event::ApprovalRequested(approval)]);
+        assert!(worker.needs_you());
+        assert_eq!(worker.status(), &Status::NeedsYou);
+        apply(&mut worker, vec![Event::ApprovalResolved { id: "Csv-approval-1".into() }]);
+        assert!(!worker.needs_you());
+        assert_eq!(worker.status(), &Status::Working);
+    }
+
+    #[test]
+    fn a_replayed_transcript_goes_before_what_arrived_live() {
+        let mut worker = session();
+        apply(&mut worker, vec![Event::ItemAdded(assistant("live", "now"))]);
+        worker.prepend_items(vec![user("dove-user-0", "task"), assistant("dove-assistant-1", "before")]);
+        let events = std::mem::take(&mut worker.outbox);
+        assert_eq!(
+            events,
+            vec![AgentSessionEvent::ItemsRemoved(0..1), AgentSessionEvent::ItemsAdded(0..3)]
+        );
+        assert_eq!(worker.item_index("live"), Some(2));
+        assert_eq!(text_of(&worker.items()[0]), "task");
+        // Deltas still find the live item.
+        apply(&mut worker, vec![Event::TextDelta { id: "live".into(), delta: "!".into() }]);
+        assert_eq!(text_of(&worker.items()[2]), "now!");
+    }
+
+    #[test]
+    fn subagent_spans_start_once_and_end_when_finished() {
+        let mut lead = session();
+        let agent = |status| Subagent {
+            id: "Csv".into(),
+            name: "Csv".into(),
+            task: "t".into(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: None,
+            node: None,
+        };
+        apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working)])]);
+        let (start, end) = lead.subagent_span("Csv").expect("known");
+        assert_eq!(end, None);
+        apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Done)])]);
+        let (again, end) = lead.subagent_span("Csv").expect("known");
+        assert_eq!(again, start);
+        assert!(end.is_some());
+        apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working)])]);
+        assert_eq!(lead.subagent_span("Csv").unwrap().1, None, "working again");
+        assert_eq!(lead.subagent_span("Nobody"), None);
+
+        // The lead exiting stops the workers still running.
+        apply(&mut lead, vec![Event::Exited { code: None, error: None }]);
+        let grouped = lead.take_worker_events();
+        assert!(matches!(grouped.as_slice(), [(name, events)] if &**name == "Csv" && matches!(events.as_slice(), [Event::Exited { .. }])));
+    }
+
+    #[test]
+    fn a_rewind_drops_the_user_message_and_everything_after_it() {
+        let mut session = session();
+        apply(
+            &mut session,
+            vec![
+                Event::ItemAdded(user("u1", "fix the gutter")),
+                Event::ItemAdded(assistant("a1", "done")),
+                Event::ItemAdded(user("u2", "now the tests")),
+                Event::ItemAdded(tool("t", ToolStatus::Running)),
+                Event::ItemAdded(assistant("a2", "running")),
+            ],
+        );
+        let first_time = session.times()[0];
+        // An echo alias into the range that goes.
+        session.index.insert("backend-u2".into(), 2);
+
+        let events = apply(
+            &mut session,
+            vec![Event::Rewound { user_index: 1, text: "now the tests".into() }],
+        );
+        assert_eq!(events, vec![AgentSessionEvent::ItemsRemoved(2..5)]);
+        assert_eq!(session.items(), &[user("u1", "fix the gutter"), assistant("a1", "done")]);
+        assert_eq!(session.item_index("u2"), None);
+        assert_eq!(session.item_index("backend-u2"), None);
+        assert_eq!(session.item_index("a1"), Some(1));
+        assert!(session.tool_started.is_empty());
+        assert_eq!(session.times()[0], first_time);
+        assert_eq!(session.times().len(), 2);
+        assert_eq!(session.take_composer_text().as_deref(), Some("now the tests"));
+        assert_eq!(session.take_composer_text(), None, "taken once");
+
+        // Later items are appended at the new end.
+        let events = apply(&mut session, vec![Event::ItemAdded(assistant("a3", "again"))]);
+        assert_eq!(events, vec![AgentSessionEvent::ItemsAdded(2..3)]);
+        assert_eq!(session.item_index("a3"), Some(2));
+    }
+
+    #[test]
+    fn a_rewind_and_new_items_in_one_batch() {
+        let mut session = session();
+        apply(
+            &mut session,
+            vec![Event::ItemAdded(user("u1", "one")), Event::ItemAdded(assistant("a1", "x"))],
+        );
+        let events = apply(
+            &mut session,
+            vec![
+                Event::TextDelta { id: "a1".into(), delta: "y".into() },
+                Event::Rewound { user_index: 0, text: "one".into() },
+                Event::ItemAdded(Item::Notice {
+                    id: "n".into(),
+                    level: ItemNoticeLevel::Info,
+                    text: "rewound".into(),
+                }),
+            ],
+        );
+        // The change to a removed item is not reported.
+        assert_eq!(
+            events,
+            vec![AgentSessionEvent::ItemsRemoved(0..2), AgentSessionEvent::ItemsAdded(0..1)]
+        );
+        assert_eq!(session.items().len(), 1);
+        assert_eq!(session.item_index("n"), Some(0));
+    }
+
+    #[test]
+    fn a_rewind_past_the_end_only_hands_back_the_text() {
+        let mut session = session();
+        apply(&mut session, vec![Event::ItemAdded(user("u1", "one"))]);
+        let events = apply(&mut session, vec![Event::Rewound { user_index: 3, text: "lost".into() }]);
+        assert!(events.is_empty());
+        assert_eq!(session.items().len(), 1);
+        assert_eq!(session.take_composer_text().as_deref(), Some("lost"));
+    }
+
+    fn edit(id: &str, status: ToolStatus, old: Option<&str>, new: &str) -> Item {
+        Item::Tool(ToolCall {
+            id: id.into(),
+            kind: ToolKind::Edit,
+            title: "Flush at the batch limit".into(),
+            status,
+            output: String::new(),
+            locations: vec![PathBuf::from("./src/queue.rs")],
+            diff: Some(Diff {
+                path: PathBuf::from("./src/queue.rs"),
+                old_text: old.map(str::to_owned),
+                new_text: new.into(),
+            }),
+            duration: None,
+            card: None,
+        })
+    }
+
+    #[test]
+    fn chained_edits_count_from_before_the_first() {
+        let mut session = session();
+        apply(
+            &mut session,
+            vec![
+                Event::ItemAdded(edit("e1", ToolStatus::Done, Some("a\nb\nc\n"), "a\nB\nc\n")),
+                Event::ItemAdded(edit("e2", ToolStatus::Running, Some("a\nB\nc\n"), "a\nB\nc\nd\n")),
+            ],
+        );
+        let work = session.work();
+        let [file] = work.files() else { panic!("one changed file") };
+        assert_eq!((file.added, file.removed), (2, 1));
+        assert_eq!(file.change, FileChange::Modified);
+        assert_eq!(file.line(), Some(4));
+        assert_eq!(session.file_diff(file), Some((Some("a\nb\nc\n"), "a\nB\nc\nd\n")));
+        let current = work.current().expect("editing");
+        assert_eq!((current.item, current.line), (1, Some(4)));
+        assert_eq!(work.activity()[0].title.as_ref(), "Edit queue.rs");
+        assert_eq!(work.activity()[0].detail.as_ref(), "+1 \u{2212}1 · Flush at the batch limit");
+
+        // A status change alone keeps the counts and the revision of the file.
+        let revision = work.files()[0].revision;
+        apply(
+            &mut session,
+            vec![Event::ItemUpdated(edit("e2", ToolStatus::Done, Some("a\nB\nc\n"), "a\nB\nc\nd\n"))],
+        );
+        assert_eq!(session.work().files()[0].revision, revision);
+
+        // A failed latest edit hands the caret back to the one before.
+        apply(
+            &mut session,
+            vec![Event::ItemUpdated(edit("e2", ToolStatus::Failed, Some("a\nB\nc\n"), "a\nB\nc\nd\n"))],
+        );
+        assert_eq!(session.work().current().map(|current| current.item), Some(0));
+    }
+
+    #[test]
+    fn unchained_edits_sum_and_reads_and_prompts_are_listed() {
+        let mut session = session();
+        let read = Item::Tool(ToolCall {
+            id: "r".into(),
+            kind: ToolKind::Read,
+            title: "read: src/lib.rs".into(),
+            status: ToolStatus::Done,
+            output: "one\ntwo\n".into(),
+            locations: vec![PathBuf::from("./src/lib.rs")],
+            diff: None,
+            duration: None,
+            card: None,
+        });
+        apply(
+            &mut session,
+            vec![
+                Event::ItemAdded(user("u", "flush per frame")),
+                Event::ItemAdded(read),
+                Event::ItemAdded(edit("e1", ToolStatus::Done, None, "x\n")),
+                Event::ItemAdded(edit("e2", ToolStatus::Done, Some("y\n"), "z\n")),
+            ],
+        );
+        let work = session.work();
+        assert_eq!(work.files()[0].change, FileChange::Added);
+        assert_eq!((work.files()[0].added, work.files()[0].removed), (2, 1));
+        assert_eq!(work.totals(), (2, 1));
+        assert_eq!(session.file_diff(&work.files()[0]), Some((Some("y\n"), "z\n")));
+        assert_eq!(work.reads().len(), 1);
+        let kinds: Vec<ActivityKind> = work.activity().iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            [ActivityKind::Message, ActivityKind::Read, ActivityKind::Edit, ActivityKind::Edit]
+        );
+        assert_eq!(work.activity()[1].title.as_ref(), "Read src/lib.rs");
+        assert_eq!(work.activity()[1].detail.as_ref(), "2 lines");
+
+        // A rewind derives the work again from what is left.
+        apply(&mut session, vec![Event::Rewound { user_index: 0, text: "flush per frame".into() }]);
+        assert!(session.work().files().is_empty());
+        assert!(session.work().activity().is_empty());
+    }
+}

@@ -1,0 +1,27 @@
+// Make a swarm of IDA Agent and Summarizer, enter it, Esc back out.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01"}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"sleep":500}
+{"click_node":"n5"}
+{"click_node":"n6","modifiers":"shift"}
+{"until":"workspace.flowEditor.selection.nodes","equals":["n5","n6"]}
+{"cmd":"key","keys":"ctrl-g"}
+{"until":"workspace.flowEditor.nodes.length","equals":6}
+{"expect":"workspace.flowEditor.selection.nodes","equals":["n10"]}
+{"expect":"workspace.flowEditor.nodes[5].kind","equals":"swarm"}
+{"cmd":"move","x":1580,"y":600}
+{"sleep":300}
+{"shot":"swarm-made"}
+{"click_node":"n10","count":2}
+{"until":"workspace.flowEditor.scope","equals":["n10"]}
+{"expect":"workspace.flowEditor.nodes.length","equals":4}
+{"sleep":400}
+{"shot":"swarm-inside"}
+{"cmd":"key","keys":"escape"}
+{"until":"workspace.flowEditor.scope","equals":[]}
+{"expect":"workspace.flowEditor.selection.nodes","equals":["n10"]}
+{"cmd":"key","keys":"ctrl-shift-g"}
+{"until":"workspace.flowEditor.nodes.length","equals":7}
+{"sleep":800}
+{"idle":1000}

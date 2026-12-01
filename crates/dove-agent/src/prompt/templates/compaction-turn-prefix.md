@@ -1,0 +1,3 @@
+Above, inside `<conversation>`, is the beginning of a turn too long to keep whole: the user's request and the agent's first steps on it. The rest of the turn stays in the agent's context as it is. Its paragraphs are labelled `User:`, `Assistant:`, `Assistant (reasoning):`, `Assistant called:` and `Tool result (tool):` (results cut to 3,000 characters).
+
+Write one paragraph that lets the rest of the turn make sense on its own: the user's request with every requirement in it, then where the agent had got to when the cut came, with the paths, names and results the later steps refer to. No headings or lists; reply with the paragraph only.

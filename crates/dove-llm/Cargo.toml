@@ -1,0 +1,46 @@
+[package]
+name = "dove-llm"
+description = "LLM providers, the model catalog and credentials for dove's own agent runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde = { workspace = true, features = ["rc"] }
+serde_json.workspace = true
+# Blocking HTTP + SSE for every provider (slice 1), catalog refresh and
+# OAuth token calls (slice 2).
+ureq.workspace = true
+# auth.db and models.db.
+rusqlite.workspace = true
+# The auth.db master key lives in the OS keyring; data is sealed with it.
+keyring.workspace = true
+chacha20poly1305.workspace = true
+# PKCE (S256), OAuth state and JWT claims.
+base64.workspace = true
+sha2.workspace = true
+rand.workspace = true
+# Google service-account JWTs (RS256) and AWS SigV4 (HMAC-SHA256).
+ring.workspace = true
+# models.yml.
+serde_yaml_ng.workspace = true
+# The home folder (`.env` files, other tools' credential files).
+dove-home.workspace = true
+# The Devin CLI's credentials.toml, adopted by the devin-cli login.
+toml = "0.8"
+# Windsurf's code exchange may answer gzip without saying so.
+flate2 = "1"
+# GitLab Duo Agent's workflow WebSocket (providers/gitlab_duo_agent); TLS
+# through rustls with ring, the provider ureq already brings.
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+# The Duo flow prompt sanitizer mirrors the service's Python patterns.
+regex = "1"
+
+# `zcode://` OAuth callbacks: dove registers itself under HKCU while a login
+# waits (auth/scheme.rs).
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell"] }

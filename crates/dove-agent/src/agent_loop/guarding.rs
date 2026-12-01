@@ -1,0 +1,517 @@
+//! Guards in the turn: where the agent asks its [`Guards`] and does what
+//! they say (`guards::engine`). A session where nothing fires sends and
+//! saves exactly what it would without guards.
+
+use std::{collections::HashMap, sync::Arc};
+
+use dove_agent_model::{
+    Approval, ApprovalKind, ApprovalOption, Event, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring,
+    GuardResponse, ItemId, NoticeLevel, Status,
+};
+use dove_llm::{AssistantMessage, Content, Json, Model, StopReason, StreamOptions, ToolResultMessage};
+
+use super::{Agent, Block, text_of, tool_calls};
+use crate::{
+    guards::{
+        behaviour::{Planned, Ran, Sighting},
+        engine::{Act, CORRECTION, FIRING_ENTRY, GuardBook, Guards, dropped, pause_question, user_direction},
+        judge,
+    },
+    session::{Entry, EntryBody},
+};
+
+/// A call that ran, as the behaviour detectors read it.
+pub(super) struct RanCall {
+    pub id: String,
+    pub name: String,
+    pub args: Json,
+    pub is_error: bool,
+    pub output: String,
+    pub diffs: Vec<dove_agent_model::Diff>,
+    pub plan: bool,
+    pub item: ItemId,
+}
+
+/// What the loop does with a step after the guards looked at it.
+pub(super) enum Guarded {
+    Go,
+    /// The step was dropped; request again (a correction was added).
+    Retry,
+    /// The user stopped the turn.
+    Stop,
+}
+
+/// What the loop does after a step's calls ran.
+pub(super) struct After {
+    /// The user stopped the turn.
+    pub stop: bool,
+    /// A correction to add after the results (the turn goes on).
+    pub correction: Option<String>,
+}
+
+impl Agent {
+    /// This agent's guards: the session's, its flow's and its node's.
+    pub(super) fn init_guards(&mut self) -> Vec<dove_agent_model::GuardProblem> {
+        let book: Arc<GuardBook> = self.shared.guards();
+        let compiled = self.shared.flow();
+        let node_agent = self.node.as_ref().and_then(|node| compiled.agent(node));
+        let mut roles = Vec::new();
+        match &self.agent_name {
+            None => roles.push("main".to_owned()),
+            Some(name) => {
+                roles.push(name.to_lowercase());
+                roles.push("sub".to_owned());
+            },
+        }
+        if let Some(agent) = node_agent {
+            roles.push(agent.def.name.to_lowercase());
+            roles.push(agent.role.to_lowercase());
+        }
+        let flow_refs = compiled.flow.guards.as_slice();
+        let node_refs = node_agent.map_or(&[][..], |agent| agent.guards.as_slice());
+        let node = self.node.as_ref().map(|node| node.to_string());
+        let (guards, problems) =
+            Guards::new(&book, &[flow_refs, node_refs], roles, node, self.agent_name.clone(), self.shared.agent_dir.clone());
+        let old = std::mem::replace(&mut self.guards, guards);
+        self.guards.carry(old);
+        problems
+    }
+
+    /// Report the guards that couldn't be used (the session's, at start).
+    pub(super) fn report_guard_problems(&mut self, mut problems: Vec<dove_agent_model::GuardProblem>) {
+        if self.agent_name.is_none() {
+            problems.splice(0..0, self.shared.guards().problems.iter().cloned());
+        }
+        if problems.is_empty() {
+            return;
+        }
+        let names: Vec<String> = problems
+            .iter()
+            .map(|problem| match (&problem.guard, &problem.path) {
+                (Some(guard), _) => format!("`{guard}`: {}", problem.error),
+                (None, Some(path)) => format!("{}: {}", path.display(), problem.error),
+                (None, None) => problem.error.clone(),
+            })
+            .collect();
+        self.notice(NoticeLevel::Warning, format!("Some guards were skipped:\n{}", names.join("\n")));
+        (self.emit)(Event::GuardProblems(problems));
+    }
+
+    /// A resumed conversation: its firings shown again (after the replayed
+    /// transcript) and counted (a `once` guard stays spent).
+    pub(super) fn restore_guards(&mut self, branch: &[Entry]) {
+        let mut firings: Vec<GuardFiring> = Vec::new();
+        let mut steps = 0;
+        for entry in branch {
+            match &entry.body {
+                EntryBody::Custom { custom_type, data } if custom_type == FIRING_ENTRY => {
+                    if let Ok(firing) = serde_json::from_value::<GuardFiring>(data.clone()) {
+                        match firings.iter_mut().find(|known| known.id == firing.id) {
+                            Some(known) => *known = firing,
+                            None => firings.push(firing),
+                        }
+                    }
+                },
+                EntryBody::Message { message: dove_llm::Message::Assistant(_) } => steps += 1,
+                _ => {},
+            }
+        }
+        self.guards.set_session(self.log.session().map(|id| id.to_string()));
+        self.guards.restore(&firings, steps);
+        for firing in firings {
+            (self.emit)(Event::Guard(firing));
+        }
+    }
+
+    /// Show a firing, save it with the conversation and in the stats.
+    fn guard_emit(&mut self, firing: &GuardFiring) {
+        if let Ok(data) = serde_json::to_value(firing) {
+            self.persist(EntryBody::Custom { custom_type: FIRING_ENTRY.into(), data });
+        }
+        self.guards.set_session(self.log.session().map(|id| id.to_string()));
+        self.guards.record(firing);
+        (self.emit)(Event::Guard(firing.clone()));
+        if let Some(auto) = &mut self.auto {
+            auto.guard(firing, self.requests);
+        }
+    }
+
+    /// A correction the model reads next (not a user message).
+    pub(super) fn add_correction(&mut self, text: String) {
+        self.persist(EntryBody::CustomMessage { custom_type: CORRECTION.into(), content: text });
+    }
+
+    /// A text or thinking delta: `true` when a guard cuts the stream.
+    pub(super) fn guard_text(&mut self, index: usize, delta: &str, thinking: bool) -> bool {
+        let Some(scan) = &mut self.scan else { return false };
+        match scan.text(index, delta, thinking) {
+            Some(hit) => self.guards.on_hit(scan, hit),
+            None => false,
+        }
+    }
+
+    pub(super) fn guard_tool_start(&mut self, index: usize, name: &str) {
+        if let Some(scan) = &mut self.scan {
+            scan.tool_start(index, name);
+        }
+    }
+
+    pub(super) fn guard_tool_delta(&mut self, index: usize, partial_json: &str) -> bool {
+        let Some(scan) = &mut self.scan else { return false };
+        match scan.tool_delta(index, partial_json) {
+            Some(hit) => self.guards.on_hit(scan, hit),
+            None => false,
+        }
+    }
+
+    /// The transcript items of the blocks a rewind drops.
+    pub(super) fn dropped_items(blocks: &std::collections::BTreeMap<usize, Block>) -> Vec<ItemId> {
+        blocks
+            .values()
+            .map(|block| match block {
+                Block::Text { item, .. } | Block::Thinking { item, .. } | Block::Tool { item, .. } => item.clone(),
+            })
+            .collect()
+    }
+
+    fn tool_item_of(&self) -> impl Fn(&str) -> Option<Arc<str>> + use<> {
+        let items: HashMap<String, ItemId> = self.tool_items.iter().map(|(id, call)| (id.clone(), call.id.clone())).collect();
+        move |id: &str| items.get(id).cloned()
+    }
+
+
+    /// A guard cut the stream: the request is stopped and what it showed
+    /// comes back to be dropped.
+    pub(super) fn cut_stream(
+        &mut self,
+        model: &Model,
+        blocks: &std::collections::BTreeMap<usize, Block>,
+        request_abort: &dove_llm::AbortSignal,
+    ) -> super::Streamed {
+        request_abort.abort();
+        let items = Self::dropped_items(blocks);
+        let message = self.partial(model, blocks);
+        super::Streamed::Guarded(message, items)
+    }
+    /// A response streamed to its end (`cut`: a guard cut it, `dropped`
+    /// its shown items): its end-of-stream matches, the behaviour seen
+    /// before its calls run and the judges; then the ladder. Rewinds and a
+    /// changed approach drop it (its cost is counted) and add the
+    /// correction; a pause asks the user first.
+    pub(super) fn guard_response(&mut self, model: &Model, message: &mut AssistantMessage, cut: bool, dropped_items: Vec<ItemId>) -> Guarded {
+        // DeepSeek markup the stream couldn't heal was removed from the
+        // reply (`stream_with`); the tool-call-as-text guard tells the model.
+        let dsml_leaked = std::mem::take(&mut self.dsml_leaked);
+        if !self.guards.is_on() {
+            self.scan = None;
+            return Guarded::Go;
+        }
+        if let Some(mut scan) = self.scan.take() {
+            if !cut {
+                for hit in scan.finish() {
+                    self.guards.on_hit(&scan, hit);
+                }
+            }
+            for error in std::mem::take(&mut scan.errors) {
+                log::warn!("guard: {error}");
+            }
+        }
+        // Gateway calls are judged as the tool they run; an on-demand tool
+        // called by its own name is a known tool.
+        let calls = self.resolved_calls(&tool_calls(message));
+        if !cut {
+            let tools = self.callable_names();
+            self.guards.set_tools(tools.clone());
+            let planned: Vec<Planned> =
+                calls.iter().map(|(id, name, args)| Planned { id, name, args }).collect();
+            let roots: Vec<std::path::PathBuf> =
+                self.run_ctx.paths.iter().flat_map(|paths| [paths.main.clone(), paths.copy.clone()]).collect();
+            let mut seen = self.guards.behaviour.before(&planned, &tools, &self.cwd, &roots, Some(&self.run_ctx.scratch));
+            if calls.is_empty() {
+                // Healed calls arrived as calls: only what is left as text counts.
+                let written = match dsml_leaked {
+                    Some(tool) => Some(crate::guards::behaviour::dsml_leak(tool)),
+                    None => self.guards.behaviour.text(&text_of(&message.content), &tools),
+                };
+                seen.extend(written);
+            } else {
+                // Calls made properly: the "in a row" count starts over.
+                self.guards.calm(dove_agent_model::Detector::ToolCallAsText);
+            }
+            self.guards.sightings(seen);
+            self.ask_judges(&calls);
+        }
+        let item_of = self.tool_item_of();
+        match self.guards.decide(true, &item_of) {
+            Act::Go => Guarded::Go,
+            Act::Rewind { mut firings, correction } => {
+                self.drop_step(model, message, &dropped_items, &mut firings);
+                for firing in &firings {
+                    self.guard_emit(firing);
+                }
+                self.add_correction(correction);
+                Guarded::Retry
+            },
+            Act::Pause { firing, sighting } => match self.guard_pause(firing, sighting) {
+                GuardAnswer::Continue => Guarded::Go,
+                GuardAnswer::ChangeApproach(text) => {
+                    self.drop_step(model, message, &dropped_items, &mut []);
+                    self.add_correction(text);
+                    Guarded::Retry
+                },
+                GuardAnswer::Stop => Guarded::Stop,
+            },
+        }
+    }
+
+    /// A dropped step: its cost counted, its shown calls marked as never
+    /// run, what it cost and saved on the firings.
+    fn drop_step(&mut self, model: &Model, message: &mut AssistantMessage, items: &[ItemId], firings: &mut [GuardFiring]) {
+        self.account_aside(model, message);
+        self.fail_streamed_tools("Dropped by a guard before it ran.");
+        let output = if message.usage.output > 0 {
+            message.usage.output
+        } else {
+            message.content.iter().map(|content| match content {
+                Content::Text { text, .. } => text.len() as u64,
+                Content::Thinking { thinking, .. } => thinking.len() as u64,
+                Content::ToolCall { arguments, .. } => arguments.to_string().len() as u64,
+                _ => 0,
+            }).sum::<u64>().div_ceil(4)
+        };
+        let call_tokens: u64 = message
+            .content
+            .iter()
+            .filter_map(|content| match content {
+                Content::ToolCall { arguments, .. } => Some(arguments.to_string().len() as u64 / 4),
+                _ => None,
+            })
+            .sum();
+        for firing in firings {
+            firing.dropped = Some(dropped(items.to_vec(), output));
+            firing.tokens_wasted += output;
+            // A call that never ran: it and the step undoing it are saved.
+            firing.tokens_saved = (call_tokens > 0).then_some(call_tokens * 2);
+        }
+    }
+
+    /// Judge guards whose filters passed: one light request per call,
+    /// counted into the session's spend.
+    fn ask_judges(&mut self, calls: &[(String, String, Json)]) {
+        let asks = self.guards.judge_asks(calls);
+        for ask in asks {
+            let selector = ask
+                .model
+                .clone()
+                .or_else(|| self.shared.guards().settings.judge_model.clone())
+                .unwrap_or_else(|| "@smol".to_owned());
+            let model = self.shared.resolve_model_for(&selector, self.model.as_ref()).map(|(model, _)| model);
+            let Some(model) = model.or_else(|| self.model.clone()) else { continue };
+            let auth = match self.auth(&model) {
+                Ok(auth) => auth,
+                Err(error) => {
+                    log::warn!("guard judge: {error}");
+                    continue;
+                },
+            };
+            let options = StreamOptions {
+                max_tokens: Some(judge::MAX_TOKENS),
+                abort: self.abort.clone(),
+                ..StreamOptions::default()
+            };
+            let request = judge::request(&ask.rule, &ask.tool, &ask.args);
+            let Some(replies) = self.complete_all(&model, vec![(request, options)], &auth) else { return };
+            let Some(reply) = replies.into_iter().next() else { continue };
+            if matches!(reply.stop_reason, StopReason::Error | StopReason::Aborted) {
+                continue;
+            }
+            if let Some(reason) = judge::verdict(&text_of(&reply.content)) {
+                self.guards.judged(&ask, reason, reply.usage.cost.total);
+            }
+            self.emit_usage(None);
+        }
+    }
+
+    /// What a response cost: spend velocity (against its budget, when it
+    /// has one), output spikes.
+    pub(super) fn guard_spent(&mut self, message: &AssistantMessage) {
+        if !self.guards.is_on() {
+            return;
+        }
+        let budget = self.spend_budget();
+        let seen = self.guards.behaviour.spent(std::time::Instant::now(), message.usage.cost.total, message.usage.output, budget);
+        self.guards.sightings(seen);
+    }
+
+    /// The budget this agent spends against: its own per task (a flow
+    /// copy's, as the user last raised it), else its flow run's.
+    fn spend_budget(&self) -> Option<f64> {
+        let run = self.flow_run.as_ref();
+        let task = match (self.task_budget, &self.node, run) {
+            (Some(own), Some(node), Some(run)) if self.child.is_some() => Some(run.budget().task_limit(node, own)),
+            _ => None,
+        };
+        task.or_else(|| run.and_then(|run| run.budget().limit()))
+    }
+
+    /// After a step: its calls' results (`results`, `None` when it made
+    /// none). Nudges ride on the results (or follow a reply as a
+    /// correction); a pause asks before the next request.
+    pub(super) fn guard_after(&mut self, results: Option<&mut Vec<ToolResultMessage>>) -> After {
+        let ran = std::mem::take(&mut self.ran_calls);
+        if !self.guards.is_on() {
+            return After { stop: false, correction: None };
+        }
+        if results.is_some() {
+            let records: Vec<Ran> = ran
+                .iter()
+                .map(|call| Ran {
+                    id: &call.id,
+                    name: &call.name,
+                    args: &call.args,
+                    is_error: call.is_error,
+                    output: &call.output,
+                    diffs: call.diffs.iter().collect(),
+                    plan: call.plan,
+                })
+                .collect();
+            let seen = self.guards.behaviour.after(&records);
+            self.guards.sightings(seen);
+        }
+        let items: HashMap<String, ItemId> = ran.iter().map(|call| (call.id.clone(), call.item.clone())).collect();
+        let item_of = move |id: &str| items.get(id).cloned();
+        let act = self.guards.decide(false, &item_of);
+        let nudges = self.guards.take_nudges();
+        let mut correction: Option<String> = None;
+        let mut stop = false;
+        match results {
+            Some(results) => {
+                for (call, firing, text) in nudges {
+                    let at = call
+                        .as_deref()
+                        .and_then(|id| results.iter().position(|result| result.tool_call_id == id))
+                        .or(results.len().checked_sub(1));
+                    if let Some(at) = at {
+                        results[at].content.push(Content::Text { text, text_signature: None });
+                    }
+                    self.guard_emit(&firing);
+                }
+            },
+            None => {
+                for (_, firing, text) in nudges {
+                    correction.get_or_insert_with(String::new).push_str(&text);
+                    self.guard_emit(&firing);
+                }
+            },
+        }
+        if let Act::Pause { firing, sighting } = act {
+            match self.guard_pause(firing, sighting) {
+                GuardAnswer::Continue => {},
+                GuardAnswer::ChangeApproach(text) => correction.get_or_insert_with(String::new).push_str(&text),
+                GuardAnswer::Stop => stop = true,
+            }
+        }
+        After { stop, correction }
+    }
+
+    /// Hold everything and ask the user: Continue / Change approach / Stop.
+    /// Returns the answer; for a change, the correction to add.
+    fn guard_pause(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>) -> GuardAnswer {
+        self.approvals_requested += 1;
+        let id: Arc<str> = match &self.agent_name {
+            Some(name) => format!("{name}-guard-{}", self.approvals_requested).into(),
+            None => format!("guard-{}", self.approvals_requested).into(),
+        };
+        firing.pause = Some(id.clone());
+        let (title, detail) = pause_question(&firing, self.agent_name.as_deref());
+        let option = |id: &str, label: &str, kind| ApprovalOption { id: id.into(), label: label.into(), kind };
+        let approval = Approval {
+            id: id.clone(),
+            title,
+            detail: Some(detail),
+            tool: firing.tool.clone(),
+            options: vec![
+                option(GUARD_CONTINUE, "Continue", ApprovalKind::AllowOnce),
+                option(GUARD_CHANGE, "Change approach", ApprovalKind::Choice),
+                option(GUARD_STOP, "Stop", ApprovalKind::RejectOnce),
+            ],
+        };
+        self.guard_emit(&firing);
+        let relayed = match (&self.desk, self.headless) {
+            (Some(desk), true) => {
+                (self.emit)(Event::ApprovalRequested(approval.clone()));
+                desk.request(approval, self.tx.clone());
+                true
+            },
+            (None, true) => {
+                // Nobody can answer: never spend on silently.
+                self.notice(NoticeLevel::Warning, format!("Stopped by guard “{}”: {} (no one to ask).", firing.name, firing.summary));
+                return self.guard_answered(firing, sighting, GuardAnswer::Stop);
+            },
+            _ => {
+                (self.emit)(Event::ApprovalRequested(approval));
+                false
+            },
+        };
+        self.set_status(Status::NeedsYou);
+        let answer = loop {
+            if self.abort.is_aborted() || self.closed {
+                break GuardAnswer::Stop;
+            }
+            if let Some(at) = self.guard_answers.iter().position(|(approval, _)| *approval == id) {
+                break self.guard_answers.remove(at).expect("found").1;
+            }
+            if let Some(at) = self.answers.iter().position(|(approval, _)| *approval == id) {
+                let (_, option) = self.answers.remove(at).expect("found");
+                break match &*option {
+                    GUARD_CONTINUE => GuardAnswer::Continue,
+                    GUARD_CHANGE => GuardAnswer::ChangeApproach(String::new()),
+                    _ => GuardAnswer::Stop,
+                };
+            }
+            // A steer is a change of approach; it is delivered as itself.
+            if !self.steering.is_empty() {
+                break GuardAnswer::ChangeApproach(String::new());
+            }
+            if let Some(message) = self.next(None) {
+                self.background(message);
+            }
+        };
+        // A relayed request still queued (the turn was stopped) is taken back.
+        if relayed && let Some(desk) = &self.desk {
+            desk.withdraw(&id);
+        }
+        (self.emit)(Event::ApprovalResolved { id });
+        if !self.abort.is_aborted() {
+            self.set_status(Status::Working);
+        }
+        self.guard_answered(firing, sighting, answer)
+    }
+
+    /// Record the answer on the firing (shown again, saved) and in the
+    /// guard's state; a change of approach becomes the correction text.
+    fn guard_answered(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>, answer: GuardAnswer) -> GuardAnswer {
+        self.guards.answered(&firing, sighting.as_ref(), &answer);
+        let answer = match answer {
+            GuardAnswer::ChangeApproach(text) => {
+                let direction = user_direction(&firing, &text);
+                firing.message = direction.clone();
+                firing.answer = Some(GuardAnswer::ChangeApproach(text));
+                GuardAnswer::ChangeApproach(direction)
+            },
+            other => {
+                firing.answer = Some(other.clone());
+                other
+            },
+        };
+        if firing.response == GuardResponse::Pause {
+            self.guard_emit(&firing);
+        }
+        answer
+    }
+}
+
+/// The guards of an agent before it is set up.
+pub(super) fn no_guards(agent_dir: std::path::PathBuf) -> Guards {
+    Guards::off(agent_dir)
+}

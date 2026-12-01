@@ -1,0 +1,24 @@
+[package]
+name = "dove-agents"
+description = "Flock, dove's own agent, as the app runs it: sessions, credentials, MCP servers, and the `flock` CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-agent-model.workspace = true
+dove-agent.workspace = true
+# Flock flows: resolving a session's flow from the user's flows (and `flock --flow`).
+dove-flow.workspace = true
+dove-llm.workspace = true
+anyhow.workspace = true
+dove-home.workspace = true
+log.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+# MCP servers in Codex's config.toml.
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

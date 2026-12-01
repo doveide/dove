@@ -1,0 +1,11 @@
+// Settings › Providers: the whole roster under its search field. Two rows
+// are configured with fake keys from the environment (no real login).
+{"setup": {"env": {"OPENAI_API_KEY": "sk-demo-not-a-real-key", "OPENROUTER_API_KEY": "sk-or-demo-not-a-real-key", "GEMINI_API_KEY": "demo-not-a-real-key"}}}
+{"sleep": 1500}
+{"action": "dove::OpenSettings"}
+{"until": "workspace.settingsSheet.visible", "matches": "true"}
+{"sleep": 800}
+{"click": [275, 333]}
+{"until": "workspace.settingsSheet.page", "matches": "Providers"}
+{"sleep": 1500}
+{"shot": "providers"}

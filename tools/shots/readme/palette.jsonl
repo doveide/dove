@@ -1,0 +1,11 @@
+// The flight sheet (Ctrl+K) asked for "test": the test commands, the test
+// files and the blocks it can open, over tally's code view.
+{"setup": {}}
+{"until": "language_servers.servers", "matches": "\"rust-analyzer\".*\"status\":\"running\"", "timeout": 30000}
+{"sleep": 1500}
+{"key": "ctrl-k"}
+{"until": "workspace.overlays.palette", "matches": "true"}
+{"sleep": 400}
+{"type": "test"}
+{"sleep": 1200}
+{"shot": "palette"}

@@ -1,0 +1,983 @@
+//! Per-worker isolation (`isolated: true`): the worker
+//! runs in its own copy of the project, with its own `CARGO_TARGET_DIR`, so
+//! a sibling's half-written file never breaks its build. When it is done,
+//! its changes merge back into the lead's tree.
+//!
+//! In a git repository the copy is a worktree of `HEAD` at
+//! `agent_dir/worktrees/<session>/<worker>`, with the lead's uncommitted
+//! changes (tracked and untracked) copied in and committed there as the
+//! base. The worker's diff against that base goes back as a patch
+//! (`git apply`; checked once written: applied to the base it must give the
+//! worker's tree, or nothing is merged and the copy is kept), falling back
+//! to a 3-way merge per file (`git merge-file`)
+//! when the lead's tree moved. A conflict leaves the lead's tree untouched
+//! and saves the patch beside the worktree (which is kept), unless the lead
+//! asked for conflict markers (`merge: "markers"`). With `merge: "review"`
+//! (or `isolation.merge: review` in `config.json`) nothing merges on its
+//! own: the change waits for the user ([`held_merges`], [`merge_held`],
+//! [`discard_held`]).
+//!
+//! Elsewhere the copy is a plain directory copy (honouring `.gitignore`),
+//! and the diff is by file hashes: a file both sides changed conflicts.
+//!
+//! A kept copy is described by `<worker>.json` beside it, so a later process
+//! can merge or discard it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
+
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh64::xxh64;
+
+use crate::tools::{edit::diff::line_runs, util::canonical_key};
+
+/// The worker's `CARGO_TARGET_DIR`, inside its copy (never merged back).
+pub(crate) const TARGET_DIR: &str = ".flock-target";
+
+/// Merges into a tree happen one at a time.
+static MERGE: Mutex<()> = Mutex::new(());
+
+/// `git worktree add`, `remove` and `prune` read and rewrite
+/// `.git/worktrees` without a lock of their own: run together, one finds
+/// another's half-made entry and gives up ("failed to read
+/// .git/worktrees/…"). A batch starts its agents at the same moment, so
+/// these run one at a time; checking the files out, the slow part, does
+/// not.
+static WORKTREES: Mutex<()> = Mutex::new(());
+
+fn worktrees() -> MutexGuard<'static, ()> {
+    WORKTREES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What to do with a finished agent's changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    /// Merge; on a conflict keep the lead's tree untouched and save the
+    /// patch.
+    #[default]
+    Patch,
+    /// Merge anyway, with conflict markers in the conflicting files.
+    Markers,
+    /// Don't merge: keep the copy and the patch for the user to merge or
+    /// discard.
+    Review,
+}
+
+impl MergeMode {
+    /// `patch`, `markers` or `review`.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "patch" => Some(Self::Patch),
+            "markers" => Some(Self::Markers),
+            "review" => Some(Self::Review),
+            _ => None,
+        }
+    }
+
+    /// `patch`, `markers` or `review`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Patch => "patch",
+            Self::Markers => "markers",
+            Self::Review => "review",
+        }
+    }
+}
+
+/// What isolated agents' changes do when their `task` item doesn't say:
+/// `config.json`'s `isolation.merge` (default [`MergeMode::Patch`]).
+pub fn default_merge(agent_dir: &Path) -> MergeMode {
+    crate::runtime::Settings::load(agent_dir).0.isolation_merge
+}
+
+/// Set `isolation.merge` in `config.json`, keeping everything else;
+/// running sessions take it for agents that finish afterwards.
+pub fn set_default_merge(agent_dir: &Path, mode: MergeMode) -> anyhow::Result<()> {
+    crate::roles::update_config(agent_dir, |object| {
+        let isolation = object.entry("isolation").or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if !isolation.is_object() {
+            *isolation = serde_json::Value::Object(Default::default());
+        }
+        isolation.as_object_mut().expect("isolation is an object").insert("merge".to_owned(), mode.name().into());
+    })
+}
+
+/// Where a worker's copy is, so paths can move between it and the lead's
+/// tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PathMap {
+    /// The lead's tree (the repository root, or the copied directory).
+    pub main: PathBuf,
+    /// The worker's copy of it.
+    pub copy: PathBuf,
+}
+
+impl PathMap {
+    /// `path` in the copy, as the same path in the lead's tree; anything
+    /// else unchanged.
+    pub fn to_main(&self, path: &Path) -> PathBuf {
+        match path.strip_prefix(&self.copy) {
+            Ok(rest) => self.main.join(rest),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+
+    /// Every mention of the lead's tree in the string values of `args`,
+    /// pointed at the copy: a worker that names a project path by its
+    /// absolute path still edits its own copy.
+    pub fn args_to_copy(&self, args: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match args {
+            Value::String(text) => Value::String(self.text_to_copy(&text)),
+            Value::Array(items) => Value::Array(items.into_iter().map(|item| self.args_to_copy(item)).collect()),
+            Value::Object(map) => Value::Object(map.into_iter().map(|(key, value)| (key, self.args_to_copy(value))).collect()),
+            other => other,
+        }
+    }
+
+    fn text_to_copy(&self, text: &str) -> String {
+        let main = self.main.to_string_lossy();
+        let copy = self.copy.to_string_lossy();
+        let mut out = text.to_owned();
+        // Both separators, and (Windows) any case of the drive and folders.
+        for (from, to) in [(main.replace('/', "\\"), copy.replace('/', "\\")), (main.replace('\\', "/"), copy.replace('\\', "/"))] {
+            out = replace_prefixes(&out, &from, &to);
+        }
+        out
+    }
+}
+
+/// `text` with every occurrence of `from` that ends at a path boundary
+/// replaced by `to` (case-insensitively on Windows).
+fn replace_prefixes(text: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        return text.to_owned();
+    }
+    let fold = |s: &str| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() };
+    let (haystack, needle) = (fold(text), fold(from));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(found) = haystack[at..].find(&needle) {
+        let start = at + found;
+        let end = start + needle.len();
+        let boundary = text[end..].chars().next().is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'' | ' ' | ':'));
+        out.push_str(&text[at..start]);
+        out.push_str(if boundary { to } else { &text[start..end] });
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// A worker's copy of the project.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Isolation {
+    map: PathMap,
+    /// The worker's working directory inside its copy.
+    cwd: PathBuf,
+    /// Where the patch goes when it can't merge.
+    patch_path: PathBuf,
+    kind: Kind,
+    /// The worker's name, for conflict marker labels.
+    name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Kind {
+    /// A git worktree; `base` is the commit holding the lead's tree as it
+    /// was when the worker started.
+    Git { base: String },
+    /// A directory copy; the hash of every file as copied.
+    Copy { base: BTreeMap<String, u64> },
+}
+
+/// One file the worker changed: its path relative to the tree root (with
+/// `/`), its content at the base (git) and its content now (`None`:
+/// deleted).
+struct Change {
+    rel: String,
+    base: Option<Vec<u8>>,
+    base_hash: Option<u64>,
+    theirs: Option<Vec<u8>>,
+}
+
+/// How a worker's changes went back.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Merged {
+    /// It changed nothing.
+    Nothing,
+    /// Applied: the files it changed, relative to `root`.
+    Clean { root: PathBuf, files: Vec<String> },
+    /// Both sides changed `files`. With `markers` they carry conflict
+    /// markers in the lead's tree; otherwise the tree is untouched and the
+    /// whole change is in `patch`. The worker's copy stays at `copy`.
+    Conflict { root: PathBuf, files: Vec<String>, patch: PathBuf, copy: PathBuf, markers: bool },
+    /// The worker didn't finish: nothing was merged; its changes, if any,
+    /// are in `patch`.
+    Unmerged { patch: Option<PathBuf> },
+    /// Kept for the user's review (`merge: "review"`): nothing merged yet.
+    Held { root: PathBuf, files: Vec<String>, patch: PathBuf },
+    /// The merge itself failed.
+    Failed(String),
+}
+
+impl Merged {
+    /// What the lead reads after the worker's result.
+    pub fn report(&self) -> String {
+        let list = |root: &Path, files: &[String]| {
+            let shown: Vec<&str> = files.iter().map(String::as_str).collect();
+            format!("{} (in {})", shown.join(", "), root.display())
+        };
+        match self {
+            Merged::Nothing => "Isolated: it changed no files.".to_owned(),
+            Merged::Clean { root, files } => format!("Isolated: merged its changes cleanly into {}.", list(root, files)),
+            Merged::Conflict { root, files, patch, copy, markers: true } => format!(
+                "Isolated: its changes conflicted with yours. Merged with conflict markers in {}; resolve them. Its \
+                 whole change is also saved as {}, and its copy of the project stays at {}.",
+                list(root, files),
+                patch.display(),
+                copy.display()
+            ),
+            Merged::Conflict { root, files, patch, copy, markers: false } => format!(
+                "Isolated: its changes conflict with yours in {}. Your tree is untouched. Its whole change is the patch \
+                 {} (apply it with `git apply --3way`, or merge by hand); its copy of the project stays at {}.",
+                list(root, files),
+                patch.display(),
+                copy.display()
+            ),
+            Merged::Unmerged { patch: Some(patch) } => {
+                format!("Isolated: it didn't finish, so nothing was merged. Its changes are saved as {}.", patch.display())
+            },
+            Merged::Unmerged { patch: None } => "Isolated: it didn't finish and changed no files.".to_owned(),
+            Merged::Held { root, files, patch } => format!(
+                "Isolated: its changes to {} wait for the user's review and are not in your tree yet (the patch is {}).",
+                list(root, files),
+                patch.display()
+            ),
+            Merged::Failed(error) => format!("Isolated: merging its changes failed: {error}"),
+        }
+    }
+}
+
+impl Isolation {
+    /// A copy of the project around `cwd` for `name`, under `dir`
+    /// (`agent_dir/worktrees/<session>`).
+    pub fn create(cwd: &Path, dir: &Path, name: &str) -> Result<Isolation, String> {
+        fs::create_dir_all(dir).map_err(|error| format!("can't create {}: {error}", dir.display()))?;
+        let cwd = canonical_key(cwd);
+        let dir = canonical_key(dir);
+        let copy = dir.join(name);
+        let patch_path = dir.join(format!("{name}.patch"));
+        let repo = git(&cwd, &["rev-parse", "--show-toplevel"]).ok().map(|top| canonical_key(Path::new(top.trim())));
+        let with_head = repo.filter(|root| git(root, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok());
+        let (main, kind) = match with_head {
+            Some(root) => {
+                let base = create_worktree(&root, &copy)?;
+                (root, Kind::Git { base })
+            },
+            None => {
+                let base = create_copy(&cwd, &copy)?;
+                (cwd.clone(), Kind::Copy { base })
+            },
+        };
+        let inside = cwd.strip_prefix(&main).map(Path::to_path_buf).unwrap_or_default();
+        Ok(Isolation {
+            cwd: copy.join(inside),
+            map: PathMap { main, copy },
+            patch_path,
+            kind,
+            name: name.to_owned(),
+        })
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn map(&self) -> Arc<PathMap> {
+        Arc::new(self.map.clone())
+    }
+
+    /// The environment the worker's commands run with: its own build
+    /// directory, and the lead's toolchain when the copy would run another.
+    pub fn env(&self) -> Vec<(String, String)> {
+        self.env_with(active_toolchain)
+    }
+
+    /// [`Self::env`], given the toolchain rustup has `active` in a
+    /// directory. A rustup directory override (or a `rust-toolchain` file
+    /// above the tree) doesn't reach the copy, so the lead's goes along as
+    /// `RUSTUP_TOOLCHAIN`. One the copy runs by itself isn't pinned, so
+    /// toolchain files inside the tree keep their say there.
+    fn env_with(&self, active: impl Fn(&Path) -> Option<String>) -> Vec<(String, String)> {
+        let mut env = vec![("CARGO_TARGET_DIR".to_owned(), self.map.copy.join(TARGET_DIR).to_string_lossy().into_owned())];
+        let lead = active(&self.map.to_main(&self.cwd));
+        if let Some(toolchain) = lead.filter(|lead| active(&self.cwd).as_ref() != Some(lead)) {
+            env.push(("RUSTUP_TOOLCHAIN".to_owned(), toolchain));
+        }
+        env
+    }
+
+    /// Merge the worker's changes back (`finished`), hold them for review,
+    /// or save them (it failed), then remove its copy unless a conflict or
+    /// a review needs it.
+    pub fn finish(self, mode: MergeMode, finished: bool) -> Merged {
+        let (changes, patch) = match self.changes() {
+            Ok(found) => found,
+            Err(error) => return Merged::Failed(error),
+        };
+        if changes.is_empty() {
+            self.remove();
+            return if finished { Merged::Nothing } else { Merged::Unmerged { patch: None } };
+        }
+        if let Err(error) = self.save_patch(&patch) {
+            // The copy is then the only whole record of the change: kept,
+            // for the user to merge or discard.
+            if let Err(keep) = self.keep() {
+                log::warn!("can't describe the kept copy of {}: {keep}", self.name);
+            }
+            return Merged::Failed(format!("{error}; its copy of the project stays at {}", self.map.copy.display()));
+        }
+        if !finished {
+            self.remove();
+            return Merged::Unmerged { patch: Some(self.patch_path.clone()) };
+        }
+        if mode == MergeMode::Review {
+            return match self.keep() {
+                Ok(()) => Merged::Held {
+                    root: self.map.main.clone(),
+                    files: changes.into_iter().map(|change| change.rel).collect(),
+                    patch: self.patch_path.clone(),
+                },
+                Err(error) => Merged::Failed(error),
+            };
+        }
+        let merged = {
+            let _merging = MERGE.lock().unwrap_or_else(PoisonError::into_inner);
+            self.merge(&changes, mode)
+        };
+        match merged {
+            Merged::Conflict { .. } => {
+                if let Err(error) = self.keep() {
+                    log::warn!("can't describe the kept copy of {}: {error}", self.name);
+                }
+            },
+            Merged::Failed(_) => {},
+            _ => {
+                let _ = fs::remove_file(&self.patch_path);
+                self.remove();
+            },
+        }
+        merged
+    }
+
+    /// `<worker>.json` beside the kept copy: what a later merge needs.
+    fn keep(&self) -> Result<(), String> {
+        let sidecar = self.patch_path.with_extension("json");
+        let json = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        fs::write(&sidecar, json).map_err(|error| format!("can't save {}: {error}", sidecar.display()))
+    }
+
+    /// Write `patch`, the whole change, to the patch file and make sure the
+    /// file is all of it: read back it is the same bytes, and in a git copy,
+    /// applied to the base it gives exactly the tree the worker left. A
+    /// patch that falls short never stands in for the change.
+    fn save_patch(&self, patch: &[u8]) -> Result<(), String> {
+        let path = &self.patch_path;
+        fs::write(path, patch).map_err(|error| format!("can't save {}: {error}", path.display()))?;
+        let written = fs::read(path).map_err(|error| format!("can't read back {}: {error}", path.display()))?;
+        if written != patch {
+            return Err(format!("{} holds {} bytes, not the change's {}", path.display(), written.len(), patch.len()));
+        }
+        if let Kind::Git { base } = &self.kind {
+            self.check_patch(base).map_err(|error| format!("{} is not the whole change: {error}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    /// The patch file, applied to `base` in a scratch index, gives the
+    /// tree staged in the copy (by [`Self::changes`]).
+    fn check_patch(&self, base: &str) -> Result<(), String> {
+        let copy = &self.map.copy;
+        let index = self.patch_path.with_extension("index");
+        let scratch = [("GIT_INDEX_FILE", index.as_os_str())];
+        let patch = self.patch_path.to_string_lossy();
+        let rebuilt = git_env(copy, &scratch, &["read-tree", base])
+            .and_then(|_| git_env(copy, &scratch, &["apply", "--cached", "--binary", "--whitespace=nowarn", &patch]))
+            .and_then(|_| git_env(copy, &scratch, &["write-tree"]));
+        let _ = fs::remove_file(&index);
+        let rebuilt = String::from_utf8_lossy(&rebuilt?).trim().to_owned();
+        let staged = git(copy, &["write-tree"])?.trim().to_owned();
+        if rebuilt == staged { Ok(()) } else { Err(format!("applied to the base it gives tree {rebuilt}, the copy has {staged}")) }
+    }
+
+    /// The files the worker changed, and the patch of the change.
+    fn changes(&self) -> Result<(Vec<Change>, Vec<u8>), String> {
+        let copy = &self.map.copy;
+        match &self.kind {
+            Kind::Git { base } => {
+                git(copy, &["add", "-A", "--", ".", &format!(":(exclude){TARGET_DIR}")])?;
+                let names = git_bytes(copy, &["diff", "--cached", "--name-only", "--no-renames", "-z", base])?;
+                let patch = git_bytes(copy, &["diff", "--cached", "--binary", "--no-renames", base])?;
+                let changes = split_z(&names)
+                    .into_iter()
+                    .map(|rel| Change {
+                        base: git_bytes(copy, &["cat-file", "--filters", &format!("{base}:{rel}")]).ok(),
+                        base_hash: None,
+                        theirs: fs::read(copy.join(&rel)).ok(),
+                        rel,
+                    })
+                    .collect();
+                Ok((changes, patch))
+            },
+            Kind::Copy { base } => {
+                let now = hash_tree(copy)?;
+                let paths: BTreeSet<&String> = base.keys().chain(now.keys()).collect();
+                let mut changes = Vec::new();
+                let mut patch = String::new();
+                for rel in paths {
+                    if base.get(rel) == now.get(rel) {
+                        continue;
+                    }
+                    let theirs = fs::read(copy.join(rel)).ok();
+                    let ours = fs::read(self.map.main.join(rel)).ok();
+                    patch.push_str(&unified_diff(rel, ours.as_deref(), theirs.as_deref()));
+                    changes.push(Change { rel: rel.clone(), base: None, base_hash: base.get(rel).copied(), theirs });
+                }
+                Ok((changes, patch.into_bytes()))
+            },
+        }
+    }
+
+    /// What merging `changes` would do: apply the patch as is, or write
+    /// these files (3-way merged), with these conflicting.
+    fn plan(&self, changes: &[Change]) -> Plan {
+        let root = &self.map.main;
+        // The plain patch first: the lead's tree hasn't moved under it.
+        if let Kind::Git { .. } = self.kind
+            && git(root, &["apply", "--check", "--binary", &self.patch_path.to_string_lossy()]).is_ok()
+        {
+            return Plan { apply_patch: true, writes: Vec::new(), conflicts: Vec::new() };
+        }
+        let mut writes = Vec::new();
+        let mut conflicts = Vec::new();
+        for change in changes {
+            let ours = fs::read(root.join(&change.rel)).ok();
+            match self.resolve(change, ours) {
+                Resolution::Keep => {},
+                Resolution::Take(content) => writes.push((change.rel.clone(), content)),
+                Resolution::Conflict(marked) => {
+                    conflicts.push(change.rel.clone());
+                    if let Some(marked) = marked {
+                        writes.push((change.rel.clone(), Some(marked)));
+                    }
+                },
+            }
+        }
+        Plan { apply_patch: false, writes, conflicts }
+    }
+
+    fn merge(&self, changes: &[Change], mode: MergeMode) -> Merged {
+        let root = self.map.main.clone();
+        let files: Vec<String> = changes.iter().map(|change| change.rel.clone()).collect();
+        let plan = self.plan(changes);
+        if plan.apply_patch {
+            return match git(&root, &["apply", "--binary", &self.patch_path.to_string_lossy()]) {
+                Ok(_) => Merged::Clean { root, files },
+                Err(error) => Merged::Failed(error),
+            };
+        }
+        if !plan.conflicts.is_empty() && mode != MergeMode::Markers {
+            return Merged::Conflict {
+                root,
+                files: plan.conflicts,
+                patch: self.patch_path.clone(),
+                copy: self.map.copy.clone(),
+                markers: false,
+            };
+        }
+        for (rel, content) in plan.writes {
+            let path = root.join(rel);
+            let written = match content {
+                Some(content) => path.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::write(&path, content)),
+                None => fs::remove_file(&path).or_else(|error| if path.exists() { Err(error) } else { Ok(()) }),
+            };
+            if let Err(error) = written {
+                return Merged::Failed(format!("can't write {}: {error}", path.display()));
+            }
+        }
+        if plan.conflicts.is_empty() {
+            Merged::Clean { root, files }
+        } else {
+            Merged::Conflict { root, files: plan.conflicts, patch: self.patch_path.clone(), copy: self.map.copy.clone(), markers: true }
+        }
+    }
+
+    /// One file: take the worker's version, keep the lead's, or conflict
+    /// (with the marked-up text when there is one).
+    fn resolve(&self, change: &Change, ours: Option<Vec<u8>>) -> Resolution {
+        let theirs = change.theirs.as_deref();
+        if ours.as_deref() == theirs {
+            return Resolution::Keep;
+        }
+        let ours_unchanged = match &self.kind {
+            Kind::Git { .. } => ours.as_deref() == change.base.as_deref(),
+            Kind::Copy { .. } => ours.as_deref().map(|ours| xxh64(ours, 0)) == change.base_hash,
+        };
+        if ours_unchanged {
+            return Resolution::Take(change.theirs.clone());
+        }
+        let (Some(ours), Some(theirs)) = (ours.as_deref(), theirs) else {
+            // Changed on one side, deleted on the other.
+            return Resolution::Conflict(None);
+        };
+        if is_binary(ours) || is_binary(theirs) {
+            return Resolution::Conflict(None);
+        }
+        match (&self.kind, change.base.as_deref()) {
+            (Kind::Git { .. }, base) => merge_file(ours, base.unwrap_or_default(), theirs, &self.name, &self.map.copy),
+            (Kind::Copy { .. }, _) => Resolution::Conflict(Some(two_way_markers(ours, theirs, &self.name))),
+        }
+    }
+
+    /// Remove the worker's copy, and its description.
+    fn remove(&self) {
+        if let Kind::Git { .. } = self.kind {
+            // The build output is most of the copy: gone before the turn at git.
+            let _ = fs::remove_dir_all(self.map.copy.join(TARGET_DIR));
+            let _one_at_a_time = worktrees();
+            let _ = git(&self.map.main, &["worktree", "remove", "--force", &self.map.copy.to_string_lossy()]);
+            let _ = git(&self.map.main, &["worktree", "prune"]);
+        }
+        if self.map.copy.exists()
+            && let Err(error) = fs::remove_dir_all(&self.map.copy)
+        {
+            log::warn!("can't remove the worker copy {}: {error}", self.map.copy.display());
+        }
+        let _ = fs::remove_file(self.patch_path.with_extension("json"));
+    }
+}
+
+/// What a merge would do (see [`Isolation::plan`]).
+struct Plan {
+    /// `git apply` takes the patch as it is.
+    apply_patch: bool,
+    /// Otherwise: each file's merged content (`None`: delete it).
+    writes: Vec<(String, Option<Vec<u8>>)>,
+    conflicts: Vec<String>,
+}
+
+/// An isolated agent's finished change, kept for the user: held for review
+/// (`merge: "review"`), or kept because it conflicted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldMerge {
+    /// The agent's name.
+    pub worker: String,
+    /// The tree it merges into.
+    pub root: PathBuf,
+    /// Its whole change (refreshed when listed).
+    pub patch: PathBuf,
+    /// Its copy of the project.
+    pub copy: PathBuf,
+    /// The files it changes, relative to `root`, with `/`.
+    pub files: Vec<String>,
+    /// Lines added and removed.
+    pub added: usize,
+    pub removed: usize,
+    /// It would merge into the tree as it is now without a conflict.
+    pub clean: bool,
+}
+
+/// Where `session`'s isolated copies are.
+fn session_dir(agent_dir: &Path, session: &str) -> PathBuf {
+    agent_dir.join("worktrees").join(session)
+}
+
+/// The kept copy of `worker` in `session`.
+fn load_held(agent_dir: &Path, session: &str, worker: &str) -> Result<Isolation, String> {
+    let sidecar = session_dir(agent_dir, session).join(format!("{worker}.json"));
+    let text = fs::read(&sidecar).map_err(|_| format!("No held change from {worker} in this session."))?;
+    serde_json::from_slice(&text).map_err(|error| format!("{} is unreadable: {error}", sidecar.display()))
+}
+
+/// Every change of `session` kept for the user, by agent name, with what
+/// it touches and whether it would merge cleanly now. Blocking (git).
+pub fn held_merges(agent_dir: &Path, session: &str) -> Vec<HeldMerge> {
+    let Ok(entries) = fs::read_dir(session_dir(agent_dir, session)) else { return Vec::new() };
+    let mut sidecars: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect();
+    sidecars.sort();
+    let mut held = Vec::new();
+    for sidecar in sidecars {
+        let Some(worker) = sidecar.file_stem().map(|stem| stem.to_string_lossy().into_owned()) else { continue };
+        let isolation = match load_held(agent_dir, session, &worker) {
+            Ok(isolation) if isolation.map.copy.is_dir() => isolation,
+            Ok(_) => continue,
+            Err(error) => {
+                log::warn!("{error}");
+                continue;
+            },
+        };
+        let (changes, patch) = match isolation.changes() {
+            Ok(found) => found,
+            Err(error) => {
+                log::warn!("reading {worker}'s held change: {error}");
+                continue;
+            },
+        };
+        if changes.is_empty() {
+            continue;
+        }
+        if let Err(error) = isolation.save_patch(&patch) {
+            log::warn!("can't refresh {worker}'s patch: {error}");
+        }
+        let text = String::from_utf8_lossy(&patch);
+        let count = |sign: char, header: &str| {
+            text.lines().filter(|line| line.starts_with(sign) && !line.starts_with(header)).count()
+        };
+        held.push(HeldMerge {
+            clean: isolation.plan(&changes).conflicts.is_empty(),
+            added: count('+', "+++"),
+            removed: count('-', "---"),
+            files: changes.into_iter().map(|change| change.rel).collect(),
+            worker,
+            root: isolation.map.main.clone(),
+            patch: isolation.patch_path.clone(),
+            copy: isolation.map.copy.clone(),
+        });
+    }
+    held
+}
+
+/// Merge `worker`'s kept change into the tree, then remove its copy and
+/// patch: the files it changed. A conflict leaves everything as it is and
+/// says where. Blocking (git).
+pub fn merge_held(agent_dir: &Path, session: &str, worker: &str) -> Result<Vec<String>, String> {
+    let isolation = load_held(agent_dir, session, worker)?;
+    let (changes, patch) = isolation.changes()?;
+    let merged = if changes.is_empty() {
+        Merged::Nothing
+    } else {
+        isolation.save_patch(&patch)?;
+        let _merging = MERGE.lock().unwrap_or_else(PoisonError::into_inner);
+        isolation.merge(&changes, MergeMode::Patch)
+    };
+    match merged {
+        Merged::Clean { files, .. } => {
+            let _ = fs::remove_file(&isolation.patch_path);
+            isolation.remove();
+            Ok(files)
+        },
+        Merged::Nothing => {
+            let _ = fs::remove_file(&isolation.patch_path);
+            isolation.remove();
+            Ok(Vec::new())
+        },
+        Merged::Conflict { files, patch, .. } => Err(format!(
+            "{worker}'s change conflicts with the tree in {}; nothing was merged (the patch is {}).",
+            files.join(", "),
+            patch.display()
+        )),
+        Merged::Failed(error) => Err(error),
+        other => Err(other.report()),
+    }
+}
+
+/// Drop `worker`'s kept change: remove its copy and patch. Blocking (git).
+pub fn discard_held(agent_dir: &Path, session: &str, worker: &str) -> Result<(), String> {
+    let isolation = load_held(agent_dir, session, worker)?;
+    isolation.remove();
+    let _ = fs::remove_file(&isolation.patch_path);
+    Ok(())
+}
+
+enum Resolution {
+    Keep,
+    /// The worker's version (`None`: delete the file).
+    Take(Option<Vec<u8>>),
+    Conflict(Option<Vec<u8>>),
+}
+
+/// A worktree of `root`'s `HEAD` at `copy`, with the lead's uncommitted
+/// changes committed on top; returns that commit.
+fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
+    {
+        let _one_at_a_time = worktrees();
+        if copy.exists() {
+            let _ = git(root, &["worktree", "remove", "--force", &copy.to_string_lossy()]);
+            let _ = fs::remove_dir_all(copy);
+            let _ = git(root, &["worktree", "prune"]);
+        }
+        git(root, &[NO_HOOKS[0], NO_HOOKS[1], "worktree", "add", "--detach", "--no-checkout", &copy.to_string_lossy(), "HEAD"])?;
+    }
+    git(copy, &[NO_HOOKS[0], NO_HOOKS[1], "reset", "--hard", "-q"])?;
+    let changed = git_bytes(root, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
+    let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    for rel in split_z(&changed).into_iter().chain(split_z(&untracked)) {
+        let (from, to) = (root.join(&rel), copy.join(&rel));
+        if from.is_file() {
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
+            }
+            fs::copy(&from, &to).map_err(|error| format!("can't copy {}: {error}", from.display()))?;
+        } else if !from.exists() {
+            let _ = fs::remove_file(&to);
+        }
+    }
+    git(copy, &["add", "-A", "--", ".", &format!(":(exclude){TARGET_DIR}")])?;
+    let identity = ["-c", "user.name=Flock", "-c", "user.email=flock@dove.invalid", "-c", "commit.gpgsign=false"];
+    let mut commit: Vec<&str> = NO_HOOKS.to_vec();
+    commit.extend(identity);
+    commit.extend(["commit", "-q", "--no-verify", "--allow-empty", "-m", "Flock: the lead's tree"]);
+    git(copy, &commit)?;
+    git(copy, &["rev-parse", "HEAD"]).map(|base| base.trim().to_owned())
+}
+
+/// No hooks run for the worktree's own bookkeeping.
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=.flock-no-hooks"];
+
+/// Copy `root` (what `.gitignore` keeps) to `copy`; returns the hashes.
+fn create_copy(root: &Path, copy: &Path) -> Result<BTreeMap<String, u64>, String> {
+    if copy.exists() {
+        fs::remove_dir_all(copy).map_err(|error| format!("can't clear {}: {error}", copy.display()))?;
+    }
+    fs::create_dir_all(copy).map_err(|error| format!("can't create {}: {error}", copy.display()))?;
+    let mut base = BTreeMap::new();
+    for (rel, path) in tree_files(root, Some(copy)) {
+        let bytes = fs::read(&path).map_err(|error| format!("can't read {}: {error}", path.display()))?;
+        let to = copy.join(&rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("can't create {}: {error}", parent.display()))?;
+        }
+        fs::write(&to, &bytes).map_err(|error| format!("can't copy {}: {error}", path.display()))?;
+        base.insert(rel, xxh64(&bytes, 0));
+    }
+    Ok(base)
+}
+
+/// The hash of every file under `root` (what `.gitignore` keeps).
+fn hash_tree(root: &Path) -> Result<BTreeMap<String, u64>, String> {
+    tree_files(root, None)
+        .into_iter()
+        .map(|(rel, path)| {
+            let bytes = fs::read(&path).map_err(|error| format!("can't read {}: {error}", path.display()))?;
+            Ok((rel, xxh64(&bytes, 0)))
+        })
+        .collect()
+}
+
+/// Files under `root` by `/`-separated relative path: `.gitignore`d
+/// files, `.git`, the build directory and `skip` left out.
+fn tree_files(root: &Path, skip: Option<&Path>) -> Vec<(String, PathBuf)> {
+    let skip = skip.map(Path::to_path_buf);
+    let walker = ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            let name = entry.file_name();
+            name != ".git" && name != TARGET_DIR && skip.as_deref().is_none_or(|skip| !entry.path().starts_with(skip))
+        })
+        .build();
+    walker
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .filter_map(|entry| {
+            let rel = entry.path().strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/");
+            Some((rel, entry.into_path()))
+        })
+        .collect()
+}
+
+/// `git merge-file` of the three versions: the merge, or a conflict with
+/// markers.
+fn merge_file(ours: &[u8], base: &[u8], theirs: &[u8], name: &str, scratch: &Path) -> Resolution {
+    let dir = scratch.with_extension("merge");
+    if fs::create_dir_all(&dir).is_err() {
+        return Resolution::Conflict(None);
+    }
+    let files = [("ours", ours), ("base", base), ("theirs", theirs)].map(|(file, bytes)| {
+        let path = dir.join(file);
+        fs::write(&path, bytes).map(|()| path)
+    });
+    let [Ok(ours_path), Ok(base_path), Ok(theirs_path)] = files else {
+        let _ = fs::remove_dir_all(&dir);
+        return Resolution::Conflict(None);
+    };
+    let output = command("git")
+        .args(["merge-file", "-p", "-L", "lead", "-L", "base", "-L", name])
+        .arg(&ours_path)
+        .arg(&base_path)
+        .arg(&theirs_path)
+        .stdin(Stdio::null())
+        .output();
+    let _ = fs::remove_dir_all(&dir);
+    match output {
+        Ok(output) => match output.status.code() {
+            Some(0) => Resolution::Take(Some(output.stdout)),
+            Some(code) if code > 0 && code < 128 => Resolution::Conflict(Some(output.stdout)),
+            _ => Resolution::Conflict(None),
+        },
+        Err(_) => Resolution::Conflict(None),
+    }
+}
+
+/// Without a base: the two versions between markers.
+fn two_way_markers(ours: &[u8], theirs: &[u8], name: &str) -> Vec<u8> {
+    let block = |out: &mut Vec<u8>, side: &[u8]| {
+        out.extend_from_slice(side);
+        if !side.is_empty() && !side.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    };
+    let mut out = b"<<<<<<< lead\n".to_vec();
+    block(&mut out, ours);
+    out.extend_from_slice(b"=======\n");
+    block(&mut out, theirs);
+    let _ = writeln!(out, ">>>>>>> {name}");
+    out
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|&byte| byte == 0) || std::str::from_utf8(bytes).is_err()
+}
+
+/// A unified diff of `rel` from `old` to `new` (`None`: absent), three lines
+/// of context.
+fn unified_diff(rel: &str, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
+    const CONTEXT: usize = 3;
+    let (from, to) = (
+        if old.is_some() { format!("a/{rel}") } else { "/dev/null".to_owned() },
+        if new.is_some() { format!("b/{rel}") } else { "/dev/null".to_owned() },
+    );
+    let mut out = format!("diff --flock a/{rel} b/{rel}\n");
+    let (old_bytes, new_bytes) = (old.unwrap_or_default(), new.unwrap_or_default());
+    if is_binary(old_bytes) || is_binary(new_bytes) {
+        out.push_str(&format!("Binary files {from} and {to} differ\n"));
+        return out;
+    }
+    let (old_text, new_text) = (String::from_utf8_lossy(old_bytes), String::from_utf8_lossy(new_bytes));
+    let lines = |text: &str| -> Vec<String> {
+        if text.is_empty() { Vec::new() } else { text.strip_suffix('\n').unwrap_or(text).split('\n').map(str::to_owned).collect() }
+    };
+    let (a, b) = (lines(&old_text), lines(&new_text));
+    out.push_str(&format!("--- {from}\n+++ {to}\n"));
+    // Every row: (kind, line); then hunks around the changes.
+    let mut rows: Vec<(char, &str)> = Vec::new();
+    if a.is_empty() || b.is_empty() {
+        rows.extend(a.iter().map(|line| ('-', line.as_str())));
+        rows.extend(b.iter().map(|line| ('+', line.as_str())));
+    } else {
+        let (mut i, mut j) = (0usize, 0usize);
+        for run in line_runs(&a.join("\n"), &b.join("\n")) {
+            for _ in 0..run.count {
+                if run.removed {
+                    rows.push(('-', a.get(i).map_or("", String::as_str)));
+                    i += 1;
+                } else if run.added {
+                    rows.push(('+', b.get(j).map_or("", String::as_str)));
+                    j += 1;
+                } else {
+                    rows.push((' ', a.get(i).map_or("", String::as_str)));
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+    }
+    let changed: Vec<usize> = rows.iter().enumerate().filter(|(_, (kind, _))| *kind != ' ').map(|(at, _)| at).collect();
+    let mut at = 0;
+    while at < changed.len() {
+        let start = changed[at].saturating_sub(CONTEXT);
+        let mut end = changed[at];
+        while at < changed.len() && changed[at] <= end + 2 * CONTEXT {
+            end = changed[at];
+            at += 1;
+        }
+        let end = (end + CONTEXT + 1).min(rows.len());
+        let before = |kind: char| rows[..start].iter().filter(|(k, _)| *k == ' ' || *k == kind).count();
+        let count = |kind: char| rows[start..end].iter().filter(|(k, _)| *k == ' ' || *k == kind).count();
+        let (old_count, new_count) = (count('-'), count('+'));
+        let old_start = if old_count == 0 { before('-') } else { before('-') + 1 };
+        let new_start = if new_count == 0 { before('+') } else { before('+') + 1 };
+        out.push_str(&format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"));
+        for (kind, line) in &rows[start..end] {
+            out.push(*kind);
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn split_z(bytes: &[u8]) -> Vec<String> {
+    bytes.split(|&byte| byte == 0).filter(|part| !part.is_empty()).map(|part| String::from_utf8_lossy(part).into_owned()).collect()
+}
+
+fn command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes from the IDE.
+        command.creation_flags(0x0800_0000);
+    }
+    command
+}
+
+/// `git -C dir <args>`'s output, without a console window.
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_bytes(dir, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_env(dir, &[], args)
+}
+
+/// [`git_bytes`] with `env` set for git.
+fn git_env(dir: &Path, env: &[(&str, &OsStr)], args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("can't run git: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&output.stderr).trim()))
+    }
+}
+
+/// The toolchain rustup has active in `dir` (`None` without rustup, or
+/// without an active toolchain).
+fn active_toolchain(dir: &Path) -> Option<String> {
+    let output = command("rustup").args(["show", "active-toolchain"]).current_dir(dir).stdin(Stdio::null()).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    toolchain_name(&String::from_utf8_lossy(&output.stdout)).map(str::to_owned)
+}
+
+/// The name in rustup's answer, `<name> (<why>)`; a toolchain given by its
+/// path can have spaces in it.
+fn toolchain_name(answer: &str) -> Option<&str> {
+    let line = answer.lines().next()?;
+    let name = line.split_once(" (").map_or(line, |(name, _)| name).trim();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(test)]
+mod tests;

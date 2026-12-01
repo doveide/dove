@@ -1,0 +1,1047 @@
+//! Terminal emulator view for dove.
+//!
+//! [`TerminalView`] owns a PTY (ConPTY on Windows, a Unix pty elsewhere) running
+//! the user's shell, or attaches to a byte stream whose PTY lives elsewhere
+//! (dove's persistence daemon), an [`alacritty_terminal::Term`] that parses its
+//! output into a grid, and renders that grid with GPUI: colors, cursor,
+//! selection, scrollback, keyboard input and resize propagation.
+
+mod colors;
+mod keys;
+mod shell;
+
+use std::{
+    borrow::Cow,
+    ops::Range,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use alacritty_terminal::{
+    Term,
+    event::{Event as AlacEvent, EventListener, WindowSize},
+    event_loop::{EventLoop, Msg, Notifier},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point as AlacPoint, Side},
+    selection::{Selection, SelectionType},
+    sync::FairMutex,
+    term::{Config, TermMode, cell::Flags},
+    tty,
+    vte::ansi::{CursorShape, Processor},
+};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
+    SharedString, StrikethroughStyle, Styled, Task, TextAlign, TextRun, UnderlineStyle, Window,
+    canvas, div, fill, font, outline, point, prelude::FluentBuilder as _, px, size, AppContext as _,
+    Entity,
+};
+
+pub use colors::TerminalPalette;
+pub use shell::default_shell;
+
+/// Horizontal space between the grid and the edges of the view (design: 16).
+const PADDING_X: Pixels = px(16.);
+/// Vertical space between the grid and the edges of the view (design: 6).
+const PADDING_Y: Pixels = px(6.);
+/// Corner radius of the block and hollow cursors.
+const CURSOR_RADIUS: Pixels = px(2.);
+/// Scrollback kept per terminal.
+const SCROLLBACK_LINES: usize = 10_000;
+
+/// Events a [`TerminalView`] emits for its host.
+#[derive(Clone, Debug)]
+pub enum TerminalEvent {
+    /// The shell set a new window title.
+    TitleChanged,
+    /// The shell process exited.
+    Exited,
+    /// The terminal rang its bell.
+    Bell,
+}
+
+/// Where an attached [`TerminalView`] (see [`TerminalView::attach_stream`])
+/// sends input and size changes: the PTY's owner.
+pub trait StreamLink: Send + Sync + 'static {
+    /// Bytes typed or pasted into the terminal.
+    fn write(&self, bytes: &[u8]);
+    /// The grid changed size.
+    fn resize(&self, columns: u16, lines: u16);
+}
+
+/// What arrives from the PTY of an attached [`TerminalView`].
+#[derive(Clone, Debug)]
+pub enum StreamEvent {
+    /// Output written before this view attached (scrollback being
+    /// replayed). Parsed like [`StreamEvent::Output`], but the terminal's
+    /// replies to queries in it (cursor position, device attributes,
+    /// colours) are dropped: they were answered when the output was new.
+    Replay(Vec<u8>),
+    /// Output, parsed into the grid in order.
+    Output(Vec<u8>),
+    /// The program exited with this code; or the stream ended (-1).
+    Exited(i32),
+}
+
+/// Where input and resizes go.
+enum PtyLink {
+    /// alacritty's event loop over a PTY this view spawned.
+    Local(Notifier),
+    /// A PTY owned elsewhere.
+    Stream(Arc<dyn StreamLink>),
+}
+
+/// Font and colors a terminal draws with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalStyle {
+    pub font_family: SharedString,
+    pub font_size: Pixels,
+    pub line_height: f32,
+    pub palette: TerminalPalette,
+}
+
+/// Forwards alacritty's events onto an async channel read on the GPUI thread.
+#[derive(Clone)]
+struct Listener {
+    tx: smol::channel::Sender<AlacEvent>,
+    /// Set while replayed output is parsed: replies to the program are dropped.
+    mute_replies: Arc<AtomicBool>,
+}
+
+impl Listener {
+    fn new(tx: smol::channel::Sender<AlacEvent>) -> Self {
+        Self { tx, mute_replies: Arc::default() }
+    }
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: AlacEvent) {
+        let reply = matches!(
+            event,
+            AlacEvent::PtyWrite(_)
+                | AlacEvent::ColorRequest(..)
+                | AlacEvent::TextAreaSizeRequest(_)
+                | AlacEvent::ClipboardLoad(..)
+        );
+        if reply && self.mute_replies.load(Ordering::Relaxed) {
+            return;
+        }
+        // The receiver lives as long as the view; a send after it is gone has
+        // nobody left to tell.
+        let _ = self.tx.try_send(event);
+    }
+}
+
+/// The terminal grid size in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GridSize {
+    columns: usize,
+    lines: usize,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.lines
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.lines
+    }
+
+    fn columns(&self) -> usize {
+        self.columns
+    }
+}
+
+/// Pixel geometry of the most recent layout, used to map mouse positions to cells.
+#[derive(Clone, Copy, Debug, Default)]
+struct Geometry {
+    origin: Point<Pixels>,
+    cell_width: Pixels,
+    line_height: Pixels,
+    /// Height of the block cursor: the font's ascent plus descent, centred in the line.
+    cursor_height: Pixels,
+}
+
+pub struct TerminalView {
+    term: Arc<FairMutex<Term<Listener>>>,
+    pty: PtyLink,
+    focus_handle: FocusHandle,
+    style: TerminalStyle,
+    title: SharedString,
+    shell_name: SharedString,
+    working_directory: Option<PathBuf>,
+    grid_size: GridSize,
+    geometry: Geometry,
+    exit_status: Option<i32>,
+    /// Whether the view fills itself with the palette background. Off by
+    /// default so the host's pane surface (glass) shows through; cell
+    /// backgrounds, the selection and the cursor are always drawn.
+    fill_background: bool,
+    selecting: bool,
+    /// Where a single-click drag started; becomes a selection once the mouse moves.
+    pending_selection_start: Option<(AlacPoint, Side)>,
+    /// Sub-line scroll remainder from precise (pixel) wheel deltas.
+    scroll_remainder: f32,
+    _events: Task<()>,
+}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
+impl TerminalView {
+    /// Spawn the default shell in `working_directory` and attach a view to it.
+    pub fn spawn(
+        working_directory: Option<PathBuf>,
+        style: TerminalStyle,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        let (program, args) = default_shell();
+        Self::spawn_program(program, args, working_directory, style, cx)
+    }
+
+    /// Spawn `program` with `args` and attach a view to it.
+    pub fn spawn_program(
+        program: String,
+        args: Vec<String>,
+        working_directory: Option<PathBuf>,
+        style: TerminalStyle,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        tty::setup_env();
+
+        let grid_size = GridSize {
+            columns: 80,
+            lines: 24,
+        };
+        let shell_name: SharedString = std::path::Path::new(&program)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.clone())
+            .into();
+
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(program, args)),
+            working_directory: working_directory.clone(),
+            drain_on_exit: true,
+            env: Default::default(),
+            #[cfg(windows)]
+            escape_args: true,
+        };
+        let window_size = WindowSize {
+            num_lines: grid_size.lines as u16,
+            num_cols: grid_size.columns as u16,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let pty = tty::new(&options, window_size, 0)?;
+
+        let (events_tx, events_rx) = smol::channel::unbounded();
+        let listener = Listener::new(events_tx);
+        let config = Config {
+            scrolling_history: SCROLLBACK_LINES,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &grid_size, listener.clone())));
+        let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
+        let notifier = Notifier(event_loop.channel());
+        event_loop.spawn();
+
+        Ok(Self::build(term, PtyLink::Local(notifier), events_rx, shell_name, working_directory, grid_size, style, cx))
+    }
+
+    /// Attach a view to a PTY owned elsewhere: `events` delivers its output
+    /// (read on a thread of its own until it ends) and `link` takes input
+    /// and resizes. `size` is the PTY's current `(columns, lines)`, so
+    /// replayed output lays out as it was written. `name` stands in for the
+    /// shell's name in the title.
+    pub fn attach_stream(
+        link: Arc<dyn StreamLink>,
+        events: impl Iterator<Item = StreamEvent> + Send + 'static,
+        size: (u16, u16),
+        name: SharedString,
+        working_directory: Option<PathBuf>,
+        style: TerminalStyle,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
+        let grid_size = GridSize {
+            columns: usize::from(size.0.max(2)),
+            lines: usize::from(size.1.max(1)),
+        };
+        let (events_tx, events_rx) = smol::channel::unbounded();
+        let listener = Listener::new(events_tx);
+        let config = Config {
+            scrolling_history: SCROLLBACK_LINES,
+            ..Config::default()
+        };
+        let term = Arc::new(FairMutex::new(Term::new(config, &grid_size, listener.clone())));
+        let reader_term = term.clone();
+        std::thread::Builder::new()
+            .name("dove-terminal-stream".into())
+            .spawn(move || {
+                // The same parse-then-wake cycle alacritty's event loop runs.
+                let mut parser: Processor = Processor::new();
+                for event in events {
+                    match event {
+                        StreamEvent::Replay(bytes) => {
+                            listener.mute_replies.store(true, Ordering::Relaxed);
+                            parser.advance(&mut *reader_term.lock(), &bytes);
+                            listener.mute_replies.store(false, Ordering::Relaxed);
+                            listener.send_event(AlacEvent::Wakeup);
+                        }
+                        StreamEvent::Output(bytes) => {
+                            parser.advance(&mut *reader_term.lock(), &bytes);
+                            listener.send_event(AlacEvent::Wakeup);
+                        }
+                        StreamEvent::Exited(code) => {
+                            listener.send_event(AlacEvent::ChildExit(exit_status(code)));
+                            return;
+                        }
+                    }
+                }
+                listener.send_event(AlacEvent::ChildExit(exit_status(-1)));
+            })?;
+        Ok(Self::build(term, PtyLink::Stream(link), events_rx, name, working_directory, grid_size, style, cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        term: Arc<FairMutex<Term<Listener>>>,
+        pty: PtyLink,
+        events_rx: smol::channel::Receiver<AlacEvent>,
+        shell_name: SharedString,
+        working_directory: Option<PathBuf>,
+        grid_size: GridSize,
+        style: TerminalStyle,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| {
+            let events = cx.spawn(async move |this, cx| {
+                while let Ok(event) = events_rx.recv().await {
+                    let mut batch = vec![event];
+                    while let Ok(event) = events_rx.try_recv() {
+                        batch.push(event);
+                    }
+                    let alive = this.update(cx, |this: &mut TerminalView, cx| {
+                        for event in batch {
+                            this.handle_event(event, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            Self {
+                term,
+                pty,
+                focus_handle: cx.focus_handle(),
+                style,
+                title: shell_name.clone(),
+                shell_name,
+                working_directory,
+                grid_size,
+                geometry: Geometry::default(),
+                exit_status: None,
+                fill_background: false,
+                selecting: false,
+                pending_selection_start: None,
+                scroll_remainder: 0.,
+                _events: events,
+            }
+        })
+    }
+
+    /// The title the shell set, or the shell's name.
+    pub fn title(&self) -> SharedString {
+        self.title.clone()
+    }
+
+    /// The name of the shell program, e.g. `pwsh`.
+    pub fn shell_name(&self) -> SharedString {
+        self.shell_name.clone()
+    }
+
+    pub fn working_directory(&self) -> Option<&PathBuf> {
+        self.working_directory.as_ref()
+    }
+
+    /// The exit code once the shell has exited.
+    pub fn exit_status(&self) -> Option<i32> {
+        self.exit_status
+    }
+
+    /// Grid size as `(columns, lines)`.
+    pub fn grid_size(&self) -> (usize, usize) {
+        (self.grid_size.columns, self.grid_size.lines)
+    }
+
+    pub fn set_style(&mut self, style: TerminalStyle, cx: &mut Context<Self>) {
+        if self.style != style {
+            self.style = style;
+            cx.notify();
+        }
+    }
+
+    /// Fill the view with the palette background instead of letting the host
+    /// surface show through (the default).
+    pub fn set_fill_background(&mut self, fill: bool, cx: &mut Context<Self>) {
+        if self.fill_background != fill {
+            self.fill_background = fill;
+            cx.notify();
+        }
+    }
+
+    /// Write raw bytes to the shell.
+    pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
+        match &self.pty {
+            PtyLink::Local(notifier) => {
+                let _ = notifier.0.send(Msg::Input(bytes.into()));
+            }
+            PtyLink::Stream(link) => link.write(&bytes.into()),
+        }
+    }
+
+    /// Paste text, bracketed when the application asked for it.
+    pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        let payload = if bracketed {
+            format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+        } else {
+            text
+        };
+        self.scroll_to_bottom(cx);
+        self.write(payload.into_bytes());
+    }
+
+    /// Copy the selection to the clipboard. Returns whether there was one.
+    pub fn copy(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = self.term.lock().selection_to_string();
+        match text {
+            Some(text) if !text.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_event(&mut self, event: AlacEvent, cx: &mut Context<Self>) {
+        match event {
+            AlacEvent::Wakeup | AlacEvent::MouseCursorDirty | AlacEvent::CursorBlinkingChange => {
+                cx.notify()
+            }
+            AlacEvent::Title(title) => {
+                self.title = title.into();
+                cx.emit(TerminalEvent::TitleChanged);
+                cx.notify();
+            }
+            AlacEvent::ResetTitle => {
+                self.title = self.shell_name.clone();
+                cx.emit(TerminalEvent::TitleChanged);
+                cx.notify();
+            }
+            AlacEvent::ClipboardStore(_, text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            AlacEvent::ClipboardLoad(_, format) => {
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .unwrap_or_default();
+                self.write(format(&text).into_bytes());
+            }
+            AlacEvent::ColorRequest(index, format) => {
+                let rgb = self.style.palette.rgb_for_index(index);
+                self.write(format(rgb).into_bytes());
+            }
+            AlacEvent::PtyWrite(text) => self.write(text.into_bytes()),
+            AlacEvent::TextAreaSizeRequest(format) => {
+                let size = self.window_size();
+                self.write(format(size).into_bytes());
+            }
+            AlacEvent::Bell => cx.emit(TerminalEvent::Bell),
+            AlacEvent::ChildExit(status) => {
+                self.exit_status = Some(status.code().unwrap_or(-1));
+                cx.emit(TerminalEvent::Exited);
+                cx.notify();
+            }
+            AlacEvent::Exit => {
+                if self.exit_status.is_none() {
+                    self.exit_status = Some(0);
+                    cx.emit(TerminalEvent::Exited);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    fn window_size(&self) -> WindowSize {
+        WindowSize {
+            num_lines: self.grid_size.lines as u16,
+            num_cols: self.grid_size.columns as u16,
+            cell_width: f32::from(self.geometry.cell_width).max(1.) as u16,
+            cell_height: f32::from(self.geometry.line_height).max(1.) as u16,
+        }
+    }
+
+    /// Apply a layout: resize the grid and the PTY when the cell count changed.
+    fn set_geometry(&mut self, geometry: Geometry, grid_size: GridSize) {
+        self.geometry = geometry;
+        if grid_size != self.grid_size {
+            self.grid_size = grid_size;
+            self.term.lock().resize(grid_size);
+            match &self.pty {
+                PtyLink::Local(notifier) => {
+                    let _ = notifier.0.send(Msg::Resize(self.window_size()));
+                }
+                PtyLink::Stream(link) => link.resize(grid_size.columns as u16, grid_size.lines as u16),
+            }
+        }
+    }
+
+    fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        let mut term = self.term.lock();
+        if term.grid().display_offset() != 0 {
+            term.scroll_display(Scroll::Bottom);
+            cx.notify();
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let mods = keystroke.modifiers;
+
+        // Clipboard chords, as in Windows Terminal.
+        if mods.control && mods.shift && !mods.alt {
+            match keystroke.key.as_str() {
+                "c" => {
+                    self.copy(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                "v" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.paste(&text, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if mods.shift && !mods.control && !mods.alt {
+            match keystroke.key.as_str() {
+                "insert" => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                        self.paste(&text, cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                "pageup" => {
+                    self.term.lock().scroll_display(Scroll::PageUp);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                "pagedown" => {
+                    self.term.lock().scroll_display(Scroll::PageDown);
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let mode = *self.term.lock().mode();
+        if let Some(bytes) = keys::to_esc_bytes(keystroke, mode) {
+            {
+                let mut term = self.term.lock();
+                term.selection = None;
+            }
+            self.scroll_to_bottom(cx);
+            self.write(bytes);
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    fn grid_point(&self, position: Point<Pixels>) -> (AlacPoint, Side) {
+        let geometry = self.geometry;
+        let cell_width = f32::from(geometry.cell_width).max(1.);
+        let line_height = f32::from(geometry.line_height).max(1.);
+        let x = f32::from(position.x - geometry.origin.x).max(0.);
+        let y = f32::from(position.y - geometry.origin.y).max(0.);
+        let column = ((x / cell_width) as usize).min(self.grid_size.columns.saturating_sub(1));
+        let row = ((y / line_height) as usize).min(self.grid_size.lines.saturating_sub(1));
+        let side = if x % cell_width > cell_width / 2. {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        let offset = self.term.lock().grid().display_offset() as i32;
+        (
+            AlacPoint::new(Line(row as i32 - offset), Column(column)),
+            side,
+        )
+    }
+
+    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        let (point, side) = self.grid_point(event.position);
+        let ty = match event.click_count {
+            2 => SelectionType::Semantic,
+            3 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        let mut term = self.term.lock();
+        term.selection = (event.click_count > 1).then(|| Selection::new(ty, point, side));
+        drop(term);
+        self.selecting = true;
+        if event.click_count == 1 {
+            self.pending_selection_start = Some((point, side));
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let (point, side) = self.grid_point(event.position);
+        let mut term = self.term.lock();
+        match term.selection.as_mut() {
+            Some(selection) => selection.update(point, side),
+            None => {
+                if let Some((start, start_side)) = self.pending_selection_start.take() {
+                    let mut selection = Selection::new(SelectionType::Simple, start, start_side);
+                    selection.update(point, side);
+                    term.selection = Some(selection);
+                }
+            }
+        }
+        drop(term);
+        cx.notify();
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.selecting = false;
+        self.pending_selection_start = None;
+        cx.notify();
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let line_height = self.geometry.line_height.max(px(1.));
+        let delta = f32::from(event.delta.pixel_delta(line_height).y) / f32::from(line_height)
+            + self.scroll_remainder;
+        let lines = delta.trunc() as i32;
+        self.scroll_remainder = delta - lines as f32;
+        if lines == 0 {
+            return;
+        }
+
+        let mode = *self.term.lock().mode();
+        if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            // Full-screen programs (less, vim) get arrow keys instead of scrollback.
+            let key: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            let mut bytes = Vec::with_capacity(key.len() * lines.unsigned_abs() as usize);
+            for _ in 0..lines.unsigned_abs() {
+                bytes.extend_from_slice(key);
+            }
+            self.write(bytes);
+        } else {
+            self.term.lock().scroll_display(Scroll::Delta(lines));
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+/// One run of same-styled cells, painted at a column offset.
+struct Segment {
+    column: usize,
+    text: String,
+    runs_font: Font,
+    color: Hsla,
+    underline: bool,
+    strikethrough: bool,
+}
+
+/// Everything paint needs, captured from the terminal under its lock.
+struct Frame {
+    geometry: Geometry,
+    /// `None` leaves the view transparent.
+    background: Option<Hsla>,
+    rects: Vec<(usize, Range<usize>, Hsla)>,
+    rows: Vec<Vec<Segment>>,
+    cursor: Option<CursorPaint>,
+}
+
+struct CursorPaint {
+    row: usize,
+    column: usize,
+    width_cells: usize,
+    shape: CursorShape,
+    color: Hsla,
+    text: Option<(String, Font, Hsla)>,
+}
+
+impl TerminalView {
+    fn build_frame(&self, geometry: Geometry, focused: bool) -> Frame {
+        let palette = &self.style.palette;
+        let base_font = font(self.style.font_family.clone());
+        let term = self.term.lock();
+        let content = term.renderable_content();
+        let offset = content.display_offset as i32;
+        let selection = content.selection;
+        let lines = self.grid_size.lines;
+
+        let mut rects: Vec<(usize, Range<usize>, Hsla)> = Vec::new();
+        let mut rows: Vec<Vec<Segment>> = (0..lines).map(|_| Vec::new()).collect();
+        let cursor_point = content.cursor.point;
+        let mut cursor_cell: Option<(String, Font, Hsla, bool)> = None;
+
+        for indexed in content.display_iter {
+            let row = indexed.point.line.0 + offset;
+            if row < 0 || row as usize >= lines {
+                continue;
+            }
+            let row = row as usize;
+            let column = indexed.point.column.0;
+            let cell = indexed.cell;
+            let flags = cell.flags;
+            if flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+
+            let mut fg = palette.resolve(cell.fg, content.colors);
+            let mut bg = palette.resolve(cell.bg, content.colors);
+            if flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if flags.contains(Flags::DIM) {
+                fg.a *= 0.7;
+            }
+            let selected = selection.is_some_and(|range| range.contains(indexed.point));
+            if selected {
+                bg = palette.selection;
+            }
+            let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+
+            if bg != palette.background {
+                match rects.last_mut() {
+                    Some((r, span, color)) if *r == row && span.end == column && *color == bg => {
+                        span.end = column + width;
+                    }
+                    _ => rects.push((row, column..column + width, bg)),
+                }
+            }
+
+            let mut text = String::new();
+            if !flags.contains(Flags::HIDDEN) {
+                text.push(cell.c);
+                if let Some(extra) = cell.zerowidth() {
+                    text.extend(extra);
+                }
+            }
+            let mut cell_font = base_font.clone();
+            if flags.contains(Flags::BOLD) {
+                cell_font.weight = FontWeight::BOLD;
+            }
+            if flags.contains(Flags::ITALIC) {
+                cell_font.style = FontStyle::Italic;
+            }
+
+            if indexed.point == cursor_point {
+                cursor_cell = Some((text.clone(), cell_font.clone(), bg, width == 2));
+            }
+
+            if text.is_empty() || text == " " {
+                continue;
+            }
+            let underline = flags.intersects(Flags::ALL_UNDERLINES);
+            let strikethrough = flags.contains(Flags::STRIKEOUT);
+
+            let segments = &mut rows[row];
+            let extend = width == 1
+                && segments.last().is_some_and(|last| {
+                    last.color == fg
+                        && last.runs_font == cell_font
+                        && last.underline == underline
+                        && last.strikethrough == strikethrough
+                        && last.column + last.text.chars().count() == column
+                        && !last.text.chars().any(|ch| ch.len_utf8() > 1 && is_wide(ch))
+                });
+            if extend {
+                segments.last_mut().unwrap().text.push_str(&text);
+            } else {
+                segments.push(Segment {
+                    column,
+                    text,
+                    runs_font: cell_font,
+                    color: fg,
+                    underline,
+                    strikethrough,
+                });
+            }
+        }
+
+        let cursor_row = cursor_point.line.0 + offset;
+        let cursor = (content.cursor.shape != CursorShape::Hidden
+            && cursor_row >= 0
+            && (cursor_row as usize) < lines)
+            .then(|| {
+                let (text, cell_font, _, wide) = cursor_cell
+                    .clone()
+                    .unwrap_or_else(|| (String::new(), base_font.clone(), palette.background, false));
+                let shape = if focused {
+                    content.cursor.shape
+                } else {
+                    CursorShape::HollowBlock
+                };
+                CursorPaint {
+                    row: cursor_row as usize,
+                    column: cursor_point.column.0,
+                    width_cells: if wide { 2 } else { 1 },
+                    shape,
+                    color: palette.cursor,
+                    text: (shape == CursorShape::Block && !text.trim().is_empty())
+                        .then(|| (text, cell_font, palette.background)),
+                }
+            });
+
+        Frame {
+            geometry,
+            background: self.fill_background.then_some(palette.background),
+            rects,
+            rows,
+            cursor,
+        }
+    }
+}
+
+/// An exit status carrying `code`, for programs whose PTY is elsewhere.
+fn exit_status(code: i32) -> std::process::ExitStatus {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw(code as u32)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        std::process::ExitStatus::from_raw((code & 0xff) << 8)
+    }
+}
+
+fn is_wide(ch: char) -> bool {
+    // Wide glyphs always start their own segment; see `build_frame`.
+    matches!(ch as u32, 0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD)
+}
+
+fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: &mut Window, cx: &mut App) {
+    let Geometry {
+        origin,
+        cell_width,
+        line_height,
+        cursor_height,
+    } = frame.geometry;
+    if let Some(background) = frame.background {
+        window.paint_quad(fill(bounds, background));
+    }
+
+    for (row, span, color) in &frame.rects {
+        let rect = Bounds::new(
+            point(origin.x + cell_width * span.start as f32, origin.y + line_height * *row as f32),
+            size(cell_width * span.len() as f32, line_height),
+        );
+        window.paint_quad(fill(rect, *color));
+    }
+
+    let shape_and_paint = |text: &str,
+                           run_font: &Font,
+                           color: Hsla,
+                           underline: bool,
+                           strikethrough: bool,
+                           at: Point<Pixels>,
+                           window: &mut Window,
+                           cx: &mut App| {
+        let run = TextRun {
+            len: text.len(),
+            font: run_font.clone(),
+            color,
+            background_color: None,
+            underline: underline.then(|| UnderlineStyle {
+                thickness: px(1.),
+                color: Some(color),
+                wavy: false,
+            }),
+            strikethrough: strikethrough.then(|| StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(color),
+            }),
+        };
+        let shaped = window.text_system().shape_line(
+            SharedString::from(text.to_string()),
+            font_size,
+            &[run],
+            Some(cell_width),
+        );
+        let _ = shaped.paint(at, line_height, TextAlign::Left, None, window, cx);
+    };
+
+    for (row, segments) in frame.rows.iter().enumerate() {
+        let y = origin.y + line_height * row as f32;
+        for segment in segments {
+            let x = origin.x + cell_width * segment.column as f32;
+            shape_and_paint(
+                &segment.text,
+                &segment.runs_font,
+                segment.color,
+                segment.underline,
+                segment.strikethrough,
+                point(x, y),
+                window,
+                cx,
+            );
+        }
+    }
+
+    if let Some(cursor) = frame.cursor {
+        let at = point(
+            origin.x + cell_width * cursor.column as f32,
+            origin.y + line_height * cursor.row as f32,
+        );
+        let full = Bounds::new(at, size(cell_width * cursor.width_cells as f32, line_height));
+        // Block and hollow cursors cover the glyph box, not the whole line.
+        let glyph_box = Bounds::new(
+            point(at.x, at.y + ((line_height - cursor_height) / 2.).round()),
+            size(full.size.width, cursor_height),
+        );
+        match cursor.shape {
+            CursorShape::Block => {
+                window.paint_quad(fill(glyph_box, cursor.color).corner_radii(CURSOR_RADIUS));
+                if let Some((text, cursor_font, color)) = &cursor.text {
+                    shape_and_paint(text, cursor_font, *color, false, false, at, window, cx);
+                }
+            }
+            CursorShape::Underline => {
+                let rect = Bounds::new(
+                    point(at.x, at.y + line_height - px(2.)),
+                    size(full.size.width, px(2.)),
+                );
+                window.paint_quad(fill(rect, cursor.color));
+            }
+            CursorShape::Beam => {
+                window.paint_quad(fill(Bounds::new(at, size(px(2.), line_height)), cursor.color));
+            }
+            CursorShape::HollowBlock => {
+                window.paint_quad(
+                    outline(glyph_box, cursor.color, gpui::BorderStyle::Solid)
+                        .corner_radii(CURSOR_RADIUS),
+                );
+            }
+            CursorShape::Hidden => {}
+        }
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let focused = self.focus_handle.is_focused(window);
+        let style = self.style.clone();
+        let exited = self.exit_status;
+        let fill_background = self.fill_background;
+
+        div()
+            .id("dove-terminal")
+            .key_context("Terminal")
+            .track_focus(&self.focus_handle)
+            .size_full()
+            .relative()
+            .when(fill_background, |this| this.bg(style.palette.background))
+            .cursor_text()
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(
+                canvas(
+                    {
+                        let style = style.clone();
+                        move |bounds, window, cx| {
+                            let base_font = font(style.font_family.clone());
+                            let font_id = window.text_system().resolve_font(&base_font);
+                            let cell_width = window
+                                .text_system()
+                                .advance(font_id, style.font_size, 'm')
+                                .map(|advance| advance.width)
+                                .unwrap_or(style.font_size * 0.6);
+                            let line_height = (style.font_size * style.line_height).round();
+                            let text_system = window.text_system();
+                            let cursor_height = (text_system.ascent(font_id, style.font_size)
+                                + text_system.descent(font_id, style.font_size).abs())
+                            .floor()
+                            .min(line_height);
+                            let inner_width = (bounds.size.width - PADDING_X * 2.).max(px(0.));
+                            let inner_height = (bounds.size.height - PADDING_Y * 2.).max(px(0.));
+                            let grid_size = GridSize {
+                                columns: ((inner_width / cell_width).floor() as usize).max(2),
+                                lines: ((inner_height / line_height).floor() as usize).max(1),
+                            };
+                            let geometry = Geometry {
+                                origin: point(bounds.origin.x + PADDING_X, bounds.origin.y + PADDING_Y),
+                                cell_width,
+                                line_height,
+                                cursor_height,
+                            };
+                            view.update(cx, |view, _| {
+                                view.set_geometry(geometry, grid_size);
+                                view.build_frame(geometry, focused)
+                            })
+                        }
+                    },
+                    move |bounds, frame, window, cx| {
+                        paint_frame(frame, bounds, style.font_size, window, cx)
+                    },
+                )
+                .size_full(),
+            )
+            .when_some(exited, |this, code| {
+                this.child(
+                    div()
+                        .absolute()
+                        .bottom(px(6.))
+                        .right(px(10.))
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .text_size(px(12.))
+                        .bg(self.style.palette.selection)
+                        .text_color(self.style.palette.foreground)
+                        .child(format!("process exited with code {code}")),
+                )
+            })
+    }
+}
+

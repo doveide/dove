@@ -1,0 +1,147 @@
+{
+  "rust-build-meta": {
+    "target-directory": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target",
+    "base-output-directories": [
+      "debug"
+    ],
+    "non-test-binaries": {},
+    "build-script-out-dirs": {},
+    "linked-paths": [],
+    "platforms": {
+      "host": {
+        "platform": {
+          "triple": "x86_64-pc-windows-msvc",
+          "target-features": "unknown"
+        },
+        "libdir": {
+          "status": "available",
+          "path": "C:\\Users\\dev\\.rustup\\toolchains\\stable-x86_64-pc-windows-msvc\\lib\\rustlib\\x86_64-pc-windows-msvc\\lib"
+        }
+      },
+      "targets": []
+    },
+    "target-platforms": [],
+    "target-platform": null
+  },
+  "test-count": 11,
+  "rust-suites": {
+    "falcon": {
+      "package-name": "falcon",
+      "binary-id": "falcon",
+      "binary-name": "falcon",
+      "package-id": "path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/crates/falcon#0.1.0",
+      "kind": "lib",
+      "binary-path": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\falcon-861e8f433e571f65.exe",
+      "build-platform": "target",
+      "cwd": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\crates\\falcon",
+      "status": "listed",
+      "testcases": {
+        "tests::doubles": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        }
+      }
+    },
+    "kestrel": {
+      "package-name": "kestrel",
+      "binary-id": "kestrel",
+      "binary-name": "kestrel",
+      "package-id": "path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0",
+      "kind": "lib",
+      "binary-path": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.exe",
+      "build-platform": "target",
+      "cwd": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel",
+      "status": "listed",
+      "testcases": {
+        "grid::tests::resize_grows": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "grid::tests::resize_huge": {
+          "ignored": true,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "grid::tests::resize_keeps_scrollback": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "parse::tests::explicit_panic": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "parse::tests::parses_numbers": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "parse::tests::rejects_words": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "top_level_works": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        }
+      }
+    },
+    "kestrel::api": {
+      "package-name": "kestrel",
+      "binary-id": "kestrel::api",
+      "binary-name": "api",
+      "package-id": "path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0",
+      "kind": "test",
+      "binary-path": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\api-0a1931bb78aab433.exe",
+      "build-platform": "target",
+      "cwd": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel",
+      "status": "listed",
+      "testcases": {
+        "adds_through_api": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        },
+        "api_fails": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        }
+      }
+    },
+    "kestrel::bin/tool": {
+      "package-name": "kestrel",
+      "binary-id": "kestrel::bin/tool",
+      "binary-name": "tool",
+      "package-id": "path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0",
+      "kind": "bin",
+      "binary-path": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\tool-3e1439074d530bf1.exe",
+      "build-platform": "target",
+      "cwd": "C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel",
+      "status": "listed",
+      "testcases": {
+        "tests::tool_works": {
+          "ignored": false,
+          "filter-match": {
+            "status": "matches"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,1014 @@
+//! The projects of a window as plain data: which are open and which one is
+//! shown, the recently opened ones, what settings keep of them, and how the
+//! Projects sheet groups and orders them. Nothing here touches GPUI, so it is
+//! tested without a window.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Recently opened projects kept, most recent first.
+pub const MAX_RECENT: usize = 24;
+/// Open projects that get an Alt+N slot in the Projects sheet.
+pub const SLOTS: usize = 9;
+
+/// How the All projects view lays its projects out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DashboardView {
+    /// Cards with each project's live agents, approvals and activity.
+    #[default]
+    Live,
+    /// Compact cards: name, branch, status.
+    Grid,
+    /// One row per project.
+    List,
+}
+
+impl DashboardView {
+    pub const ALL: [DashboardView; 3] = [DashboardView::Live, DashboardView::Grid, DashboardView::List];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DashboardView::Live => "Live",
+            DashboardView::Grid => "Grid",
+            DashboardView::List => "List",
+        }
+    }
+}
+
+/// A project opened before, and when.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    pub path: PathBuf,
+    /// When it was last opened or shown, in Unix seconds.
+    pub opened: i64,
+}
+
+/// What settings keep of the projects (`projects` in settings.json).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectsSettings {
+    /// The projects open in the main window, in pill order. Each keeps its
+    /// own dock layout under `layouts/`.
+    pub open: Vec<PathBuf>,
+    /// The one shown.
+    pub active: Option<PathBuf>,
+    /// Recently opened projects, most recent first.
+    pub recent: Vec<RecentProject>,
+    /// The All projects view's layout.
+    pub view: DashboardView,
+    /// Whether the recent projects were seeded from the layout files (once).
+    pub seeded: bool,
+    /// The main window was left with no project open: the next launch
+    /// opens none either (a folder given on the command line still opens).
+    pub none_open: bool,
+}
+
+/// Whether `a` and `b` name the same folder (case-insensitively on Windows,
+/// as layouts and run configurations key folders).
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Whether `path` is `root` or inside it.
+pub fn contains(root: &Path, path: &Path) -> bool {
+    if cfg!(windows) {
+        let root = root.to_string_lossy().to_lowercase();
+        let path = path.to_string_lossy().to_lowercase();
+        let root = root.trim_end_matches(['\\', '/']);
+        path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with(['\\', '/']))
+    } else {
+        path.starts_with(root)
+    }
+}
+
+/// The projects open in a window, in pill order, and the one shown. Empty
+/// when the window has no project open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenSet {
+    roots: Vec<PathBuf>,
+    active: usize,
+}
+
+impl OpenSet {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            roots: vec![root],
+            active: 0,
+        }
+    }
+
+    /// No project open.
+    pub fn empty() -> Self {
+        Self {
+            roots: Vec::new(),
+            active: 0,
+        }
+    }
+
+    /// The set a launch restores: the stored open projects that still exist
+    /// (`keep`), else none when the window was left without a project, else
+    /// the last folder of settings written before projects existed, else
+    /// `fallback`. A folder given on the command line is opened (or shown,
+    /// when already open); otherwise the stored active project is shown.
+    pub fn restore(
+        stored: &ProjectsSettings,
+        last_folder: Option<&Path>,
+        explicit: Option<PathBuf>,
+        fallback: PathBuf,
+        keep: impl Fn(&Path) -> bool,
+    ) -> Self {
+        let mut roots: Vec<PathBuf> = Vec::with_capacity(stored.open.len().max(1));
+        for root in &stored.open {
+            if keep(root) && !roots.iter().any(|open| same_path(open, root)) {
+                roots.push(root.clone());
+            }
+        }
+        if roots.is_empty() && stored.none_open && explicit.is_none() {
+            return Self::empty();
+        }
+        if roots.is_empty()
+            && !stored.none_open
+            && let Some(last) = last_folder.filter(|last| keep(last))
+        {
+            roots.push(last.to_path_buf());
+        }
+        if roots.is_empty() {
+            roots.push(explicit.clone().unwrap_or(fallback));
+        }
+        let mut set = Self { roots, active: 0 };
+        if let Some(root) = explicit {
+            set.open(root);
+        } else if let Some(ix) = stored.active.as_deref().and_then(|active| set.position(active)) {
+            set.active = ix;
+        }
+        set
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    pub fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    pub fn active(&self) -> usize {
+        self.active
+    }
+
+    /// The shown project's folder; `None` with no project open.
+    pub fn active_root(&self) -> Option<&Path> {
+        self.roots.get(self.active).map(PathBuf::as_path)
+    }
+
+    pub fn position(&self, root: &Path) -> Option<usize> {
+        self.roots.iter().position(|open| same_path(open, root))
+    }
+
+    /// Open `root` after the others and show it, or show it when it is
+    /// already open. Its index, and whether it was added.
+    pub fn open(&mut self, root: PathBuf) -> (usize, bool) {
+        if let Some(ix) = self.position(&root) {
+            self.active = ix;
+            return (ix, false);
+        }
+        self.roots.push(root);
+        self.active = self.roots.len() - 1;
+        (self.active, true)
+    }
+
+    /// Show project `ix`. False when there is no such project or it is
+    /// already shown.
+    pub fn activate(&mut self, ix: usize) -> bool {
+        if ix >= self.roots.len() || ix == self.active {
+            return false;
+        }
+        self.active = ix;
+        true
+    }
+
+    /// Close project `ix`, the last one too (the set is then empty). A
+    /// closed shown project hands over to its right-hand neighbour, else its
+    /// left. The closed root.
+    pub fn close(&mut self, ix: usize) -> Option<PathBuf> {
+        if ix >= self.roots.len() {
+            return None;
+        }
+        let root = self.roots.remove(ix);
+        if self.roots.is_empty() {
+            self.active = 0;
+        } else if ix < self.active || (ix == self.active && ix == self.roots.len()) {
+            self.active -= 1;
+        }
+        Some(root)
+    }
+
+    /// Project `ix` now lives in `root` (its host was switched).
+    pub fn set_root(&mut self, ix: usize, root: PathBuf) {
+        if let Some(slot) = self.roots.get_mut(ix) {
+            *slot = root;
+        }
+    }
+
+    /// Write the open projects and the shown one into `stored` (none open
+    /// is kept too, so the next launch opens none).
+    pub fn store(&self, stored: &mut ProjectsSettings) {
+        stored.open = self.roots.clone();
+        stored.active = self.active_root().map(Path::to_path_buf);
+        stored.none_open = self.roots.is_empty();
+    }
+}
+
+/// Put `path` first among the recent projects, opened at `now`.
+pub fn touch_recent(recent: &mut Vec<RecentProject>, path: &Path, now: i64) {
+    recent.retain(|project| !same_path(&project.path, path));
+    recent.insert(
+        0,
+        RecentProject {
+            path: path.to_path_buf(),
+            opened: now,
+        },
+    );
+    recent.truncate(MAX_RECENT);
+}
+
+/// Take `path` out of the recent projects. Whether it was there.
+pub fn forget_recent(recent: &mut Vec<RecentProject>, path: &Path) -> bool {
+    let before = recent.len();
+    recent.retain(|project| !same_path(&project.path, path));
+    recent.len() != before
+}
+
+/// Settings written before projects existed: the last folder is the one
+/// open project and the first recent one. Once, the recent projects are
+/// also seeded with every folder dove kept a layout for (`seed`, see
+/// [`seed_from_layouts`]), so existing users start with their history.
+pub fn migrate(
+    stored: &mut ProjectsSettings,
+    last_folder: Option<&Path>,
+    now: i64,
+    seed: impl FnOnce() -> Vec<RecentProject>,
+) {
+    if !stored.seeded {
+        stored.seeded = true;
+        let mut all: Vec<RecentProject> = stored.recent.drain(..).chain(seed()).collect();
+        all.sort_by(|a, b| b.opened.cmp(&a.opened));
+        for project in all {
+            if !stored.recent.iter().any(|kept| same_path(&kept.path, &project.path)) {
+                stored.recent.push(project);
+            }
+        }
+        stored.recent.truncate(MAX_RECENT);
+    }
+    let Some(last) = last_folder else { return };
+    if stored.open.is_empty() && !stored.none_open {
+        stored.open.push(last.to_path_buf());
+        stored.active = Some(last.to_path_buf());
+        touch_recent(&mut stored.recent, last, now);
+    }
+}
+
+/// Path strings looked at per layout file, at most.
+const SEED_PATHS: usize = 64;
+
+/// The folders dove kept a layout for in `dir`, most recently saved first:
+/// each layout file's folder is the ancestor of a path its panes saved (a
+/// file, a terminal's or an agent's folder) whose layout file it is
+/// (`file_for`, the name `settings::layout_path` gives it). Folders `keep`
+/// rejects (gone, an unreachable host) are left out; at most
+/// [`MAX_RECENT`].
+pub fn seed_from_layouts(
+    dir: &Path,
+    file_for: impl Fn(&Path) -> PathBuf,
+    keep: impl Fn(&Path) -> bool,
+) -> Vec<RecentProject> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<RecentProject> = Vec::new();
+    for entry in entries.flatten() {
+        let file = entry.path();
+        if file.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let opened = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |since| since.as_secs() as i64);
+        let Some(root) = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+            .and_then(|layout| layout_root(&layout, &file, &file_for))
+        else {
+            continue;
+        };
+        if keep(&root) && !found.iter().any(|project| same_path(&project.path, &root)) {
+            found.push(RecentProject { path: root, opened });
+        }
+    }
+    found.sort_by(|a, b| b.opened.cmp(&a.opened));
+    found.truncate(MAX_RECENT);
+    found
+}
+
+/// The folder whose layout `layout` (read from `file`) is.
+fn layout_root(layout: &serde_json::Value, file: &Path, file_for: &impl Fn(&Path) -> PathBuf) -> Option<PathBuf> {
+    let name = file.file_name()?;
+    let mut paths = Vec::new();
+    collect_paths(layout, &mut paths);
+    paths.into_iter().take(SEED_PATHS).find_map(|path| {
+        Path::new(&path)
+            .ancestors()
+            .find(|ancestor| file_for(ancestor).file_name() == Some(name))
+            .map(Path::to_path_buf)
+    })
+}
+
+/// Every string in `value` that looks like an absolute path.
+fn collect_paths(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) if looks_like_path(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| collect_paths(item, out)),
+        serde_json::Value::Object(fields) => fields.values().for_each(|field| collect_paths(field, out)),
+        _ => {}
+    }
+}
+
+/// Whether `text` reads as a folder path to open: absolute (`C:\…`, `/…`,
+/// `\\server\…` and `\\wsl$\…`), under home (`~`, `~/…`), or on an SSH
+/// host (`dove-ssh:alias/…`).
+pub fn looks_like_path(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || is_git_url(text) {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/');
+    drive
+        || text == "~"
+        || text.starts_with("~/")
+        || text.starts_with("~\\")
+        || text.starts_with('/')
+        || text.starts_with("\\\\")
+        || text.starts_with(dove_remote::host::SSH_PATH_SCHEME)
+}
+
+/// `text` as a path, `~` standing for `home`.
+pub fn expand_path(text: &str, home: Option<&Path>) -> PathBuf {
+    let text = text.trim();
+    match (text.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => PathBuf::from(text),
+    }
+}
+
+/// "Roblox Warfare 2" → "RW", "SAP - Non Profit" → "SN", "kestrel" → "K",
+/// "BL3.0" → "B": the first letters of the first two words that start with
+/// a letter (or the name's first character).
+pub fn initials(name: &str) -> String {
+    let mut initials: String = name
+        .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_' | '.'))
+        .filter_map(|word| word.chars().next().filter(|c| c.is_alphabetic()))
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect();
+    if initials.is_empty() {
+        initials.extend(name.chars().next().into_iter().flat_map(char::to_uppercase));
+    }
+    initials
+}
+
+/// Which of the theme's avatar hues a project's tile takes: stable for its
+/// name across launches.
+pub fn hue(name: &str, hues: usize) -> usize {
+    // FNV-1a: the same everywhere, unlike the std hasher.
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in name.to_lowercase().bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash as usize % hues.max(1)
+}
+
+/// "just now", "5 min ago", "2 h ago", "yesterday", "3 days ago", "2 weeks
+/// ago", "4 months ago": how long ago `then` was at `now` (Unix seconds).
+pub fn ago(then: i64, now: i64) -> String {
+    let secs = (now - then).max(0);
+    const MIN: i64 = 60;
+    const HOUR: i64 = 60 * MIN;
+    const DAY: i64 = 24 * HOUR;
+    match secs {
+        s if s < MIN => "just now".into(),
+        s if s < HOUR => format!("{} min ago", s / MIN),
+        s if s < DAY => format!("{} h ago", s / HOUR),
+        s if s < 2 * DAY => "yesterday".into(),
+        s if s < 14 * DAY => format!("{} days ago", s / DAY),
+        s if s < 60 * DAY => format!("{} weeks ago", s / (7 * DAY)),
+        s => format!("{} months ago", s / (30 * DAY)),
+    }
+}
+
+/// An event's age as the All projects cards print it: "now", "8s", "2m",
+/// "3h", "2d".
+pub fn short_ago(secs: u64) -> String {
+    match secs {
+        s if s < 5 => "now".into(),
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// The sheet's groups, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Group {
+    /// An agent waits on an answer.
+    NeedsYou,
+    /// Agents at work or with news to look at, and the shown project.
+    Active,
+    /// Everything else, open or recent.
+    Idle,
+}
+
+impl Group {
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::NeedsYou => "Needs you",
+            Group::Active => "Active",
+            Group::Idle => "Idle",
+        }
+    }
+}
+
+/// What the sheet knows of one project to place it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Facts {
+    pub name: String,
+    pub path: PathBuf,
+    /// Its pill index when open.
+    pub open: Option<usize>,
+    pub shown: bool,
+    pub needs_you: bool,
+    /// Agents at work, or news (finished agents) not looked at yet.
+    pub busy: bool,
+    /// When it was last opened, for ordering recents.
+    pub opened: i64,
+}
+
+impl Facts {
+    pub fn group(&self) -> Group {
+        if self.needs_you {
+            Group::NeedsYou
+        } else if self.busy || self.shown {
+            Group::Active
+        } else {
+            Group::Idle
+        }
+    }
+}
+
+/// The open projects, then the recent ones that are not open, as sheet
+/// facts (statuses come from `facts_of`).
+pub fn candidates(open: &[PathBuf], recent: &[RecentProject]) -> Vec<(PathBuf, Option<usize>, i64)> {
+    let mut out: Vec<(PathBuf, Option<usize>, i64)> = open
+        .iter()
+        .enumerate()
+        .map(|(ix, root)| {
+            let opened = recent
+                .iter()
+                .find(|project| same_path(&project.path, root))
+                .map_or(i64::MAX, |project| project.opened);
+            (root.clone(), Some(ix), opened)
+        })
+        .collect();
+    for project in recent {
+        if !open.iter().any(|root| same_path(root, &project.path)) {
+            out.push((project.path.clone(), None, project.opened));
+        }
+    }
+    out
+}
+
+/// The sheet's rows for `query`: indexes into `facts` with their group, in
+/// group order. Within a group, open projects come in pill order and recent
+/// ones most recent first; with a query, projects whose name (or path)
+/// doesn't match are left out and the best matches lead each group.
+pub fn sheet_order(facts: &[Facts], query: &str) -> Vec<(Group, usize)> {
+    let query = query.trim();
+    let mut rows: Vec<(Group, usize, u32)> = if query.is_empty() {
+        (0..facts.len()).map(|ix| (facts[ix].group(), ix, 0)).collect()
+    } else {
+        let keys: Vec<String> = facts
+            .iter()
+            .map(|fact| format!("{} {}", fact.name, fact.path.to_string_lossy()))
+            .collect();
+        crate::fuzzy::rank_labeled(
+            query,
+            facts.iter().zip(&keys).map(|(fact, key)| (fact.name.as_str(), key.as_str())),
+            usize::MAX,
+        )
+        .into_iter()
+        .map(|hit| (facts[hit.ix].group(), hit.ix, hit.score))
+        .collect()
+    };
+    rows.sort_by(|a, b| {
+        let (fa, fb) = (&facts[a.1], &facts[b.1]);
+        a.0.cmp(&b.0)
+            .then(b.2.cmp(&a.2))
+            .then(fb.open.is_some().cmp(&fa.open.is_some()))
+            .then(fa.open.cmp(&fb.open))
+            .then(fb.opened.cmp(&fa.opened))
+    });
+    rows.into_iter().map(|(group, ix, _)| (group, ix)).collect()
+}
+
+/// Whether `text` looks like something `git clone` takes: an http(s), ssh
+/// or git URL, `user@host:path`, or `host/owner/repo` on a known forge.
+pub fn is_git_url(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || text.contains(char::is_whitespace) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if ["https://", "http://", "ssh://", "git://", "git+ssh://"]
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        return lower.split_once("://").is_some_and(|(_, rest)| rest.contains('/'));
+    }
+    // scp-like: git@github.com:owner/repo.git
+    if let Some((user_host, path)) = text.split_once(':')
+        && user_host.contains('@')
+        && !user_host.contains('/')
+        && !path.is_empty()
+        && !path.starts_with('\\')
+    {
+        return true;
+    }
+    ["github.com/", "gitlab.com/", "bitbucket.org/", "codeberg.org/"]
+        .iter()
+        .any(|forge| lower.starts_with(forge) && lower[forge.len()..].contains('/'))
+}
+
+/// The URL to hand `git clone` for `text` (a bare `github.com/o/r` gets
+/// `https://`).
+pub fn clone_url(text: &str) -> String {
+    let text = text.trim();
+    let lower = text.to_ascii_lowercase();
+    if ["github.com/", "gitlab.com/", "bitbucket.org/", "codeberg.org/"]
+        .iter()
+        .any(|forge| lower.starts_with(forge))
+    {
+        format!("https://{text}")
+    } else {
+        text.to_string()
+    }
+}
+
+/// The folder name `git clone` gives `url`: its last path segment without
+/// `.git`.
+pub fn repo_name(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', ':', '\\']).next()?;
+    let name = last.strip_suffix(".git").unwrap_or(last);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// One line of `git clone --progress`: "Receiving objects:  45% (450/1000)"
+/// gives the phase and 0.45. Overall progress weights counting, receiving
+/// and resolving as the bulk of a clone: receiving is most of it.
+pub fn clone_progress(line: &str) -> Option<(String, f32)> {
+    let line = line.trim().trim_start_matches("remote:").trim();
+    let (phase, rest) = line.split_once(':')?;
+    let percent: f32 = rest.trim().split('%').next()?.trim().parse().ok()?;
+    let fraction = (percent / 100.).clamp(0., 1.);
+    let (start, span) = match phase.trim() {
+        "Enumerating objects" => (0., 0.02),
+        "Counting objects" => (0.02, 0.03),
+        "Compressing objects" => (0.05, 0.05),
+        "Receiving objects" => (0.1, 0.75),
+        "Resolving deltas" => (0.85, 0.1),
+        "Updating files" | "Checking out files" => (0.95, 0.05),
+        _ => return None,
+    };
+    Some((phase.trim().to_string(), start + span * fraction))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `super::*` brings no gpui here, but keep the built-in test macro
+    // explicit like the other modules do.
+    use core::prelude::v1::test;
+
+    fn p(path: &str) -> PathBuf {
+        PathBuf::from(path)
+    }
+
+    fn stored(open: &[&str], active: Option<&str>) -> ProjectsSettings {
+        ProjectsSettings {
+            open: open.iter().map(|path| p(path)).collect(),
+            active: active.map(p),
+            ..ProjectsSettings::default()
+        }
+    }
+
+    #[test]
+    fn restore_keeps_the_stored_projects_and_the_shown_one() {
+        let set = OpenSet::restore(
+            &stored(&["/code/kestrel", "/code/comity", "/code/sigma"], Some("/code/comity")),
+            Some(Path::new("/code/kestrel")),
+            None,
+            p("/cwd"),
+            |_| true,
+        );
+        assert_eq!(set.roots(), &[p("/code/kestrel"), p("/code/comity"), p("/code/sigma")]);
+        assert_eq!(set.active(), 1);
+    }
+
+    #[test]
+    fn restore_drops_missing_and_duplicate_folders() {
+        let set = OpenSet::restore(
+            &stored(&["/code/gone", "/code/kestrel", "/code/kestrel"], Some("/code/gone")),
+            None,
+            None,
+            p("/cwd"),
+            |root| root != Path::new("/code/gone"),
+        );
+        assert_eq!(set.roots(), &[p("/code/kestrel")]);
+        assert_eq!(set.active(), 0);
+    }
+
+    #[test]
+    fn restore_migrates_the_last_folder_then_falls_back() {
+        let set = OpenSet::restore(&ProjectsSettings::default(), Some(Path::new("/code/old")), None, p("/cwd"), |_| true);
+        assert_eq!(set.roots(), &[p("/code/old")]);
+        let set = OpenSet::restore(&ProjectsSettings::default(), None, None, p("/cwd"), |_| true);
+        assert_eq!(set.roots(), &[p("/cwd")]);
+    }
+
+    #[test]
+    fn a_folder_on_the_command_line_is_opened_and_shown() {
+        let base = stored(&["/code/kestrel", "/code/comity"], Some("/code/kestrel"));
+        let set = OpenSet::restore(&base, None, Some(p("/code/new")), p("/cwd"), |_| true);
+        assert_eq!(set.roots(), &[p("/code/kestrel"), p("/code/comity"), p("/code/new")]);
+        assert_eq!(set.active(), 2);
+        let set = OpenSet::restore(&base, None, Some(p("/code/comity")), p("/cwd"), |_| true);
+        assert_eq!(set.len(), 2);
+        assert_eq!(set.active(), 1);
+        let set = OpenSet::restore(&ProjectsSettings::default(), None, Some(p("/code/new")), p("/cwd"), |_| true);
+        assert_eq!(set.roots(), &[p("/code/new")]);
+    }
+
+    #[test]
+    fn opening_switches_to_an_open_project_instead_of_adding_it() {
+        let mut set = OpenSet::new(p("/code/kestrel"));
+        assert_eq!(set.open(p("/code/comity")), (1, true));
+        assert_eq!(set.active(), 1);
+        assert_eq!(set.open(p("/code/kestrel")), (0, false));
+        assert_eq!(set.active(), 0);
+        assert!(set.activate(1));
+        assert!(!set.activate(1), "already shown");
+        assert!(!set.activate(7), "no such project");
+    }
+
+    #[test]
+    fn closing_keeps_the_right_project_shown() {
+        let mut set = OpenSet::new(p("/a"));
+        set.open(p("/b"));
+        set.open(p("/c"));
+        set.open(p("/d"));
+        // Shown: d (3). Closing an earlier one keeps d shown.
+        assert_eq!(set.close(0), Some(p("/a")));
+        assert_eq!(set.active_root(), Some(Path::new("/d")));
+        // Closing the shown last one hands over to its left.
+        assert_eq!(set.close(2), Some(p("/d")));
+        assert_eq!(set.active_root(), Some(Path::new("/c")));
+        // Closing a shown middle one hands over to its right.
+        set.activate(0);
+        assert_eq!(set.close(0), Some(p("/b")));
+        assert_eq!(set.active_root(), Some(Path::new("/c")));
+        // The last one closes too: no project is left.
+        assert_eq!(set.close(0), Some(p("/c")));
+        assert!(set.is_empty());
+        assert_eq!(set.active_root(), None);
+        assert_eq!(set.close(0), None);
+    }
+
+    #[test]
+    fn closing_the_last_project_leaves_none_and_opening_from_none_works() {
+        let mut set = OpenSet::new(p("/code/kestrel"));
+        assert_eq!(set.close(0), Some(p("/code/kestrel")));
+        assert_eq!(set, OpenSet::empty());
+        assert!(!set.activate(0), "nothing to show");
+        assert_eq!(set.open(p("/code/comity")), (0, true));
+        assert_eq!(set.roots(), &[p("/code/comity")]);
+        assert_eq!(set.active_root(), Some(Path::new("/code/comity")));
+    }
+
+    #[test]
+    fn none_open_round_trips_and_restores_none() {
+        let mut stored = stored_with_recent(&["/code/kestrel"], 40);
+        OpenSet::empty().store(&mut stored);
+        assert!(stored.open.is_empty());
+        assert_eq!(stored.active, None);
+        assert!(stored.none_open);
+        let json = serde_json::to_string(&stored).unwrap();
+        let back: ProjectsSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, stored);
+        // Neither the last folder nor the current directory comes back,
+        // and the migration of the last folder leaves it alone.
+        let mut migrated = back.clone();
+        migrate(&mut migrated, Some(Path::new("/code/old")), 50, Vec::new);
+        assert!(migrated.open.is_empty());
+        let set = OpenSet::restore(&migrated, Some(Path::new("/code/old")), None, p("/cwd"), |_| true);
+        assert!(set.is_empty());
+        // The recent projects stay for the Projects sheet.
+        assert_eq!(back.recent[0].path, p("/code/kestrel"));
+        // A folder given on the command line opens.
+        let set = OpenSet::restore(&back, Some(Path::new("/code/old")), Some(p("/code/new")), p("/cwd"), |_| true);
+        assert_eq!(set.roots(), &[p("/code/new")]);
+        // Opening a folder afterwards stores it as before.
+        let mut set = OpenSet::empty();
+        set.open(p("/code/comity"));
+        let mut again = back.clone();
+        set.store(&mut again);
+        assert!(!again.none_open);
+        assert_eq!(OpenSet::restore(&again, None, None, p("/cwd"), |_| true), set);
+    }
+
+    #[test]
+    fn the_set_round_trips_through_settings_json() {
+        let mut set = OpenSet::new(p("/code/kestrel"));
+        set.open(p("/code/comity"));
+        set.activate(0);
+        let mut settings = ProjectsSettings::default();
+        set.store(&mut settings);
+        touch_recent(&mut settings.recent, Path::new("/code/comity"), 100);
+        settings.view = DashboardView::Grid;
+        let json = serde_json::to_string(&settings).unwrap();
+        let back: ProjectsSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, settings);
+        let restored = OpenSet::restore(&back, None, None, p("/cwd"), |_| true);
+        assert_eq!(restored, set);
+    }
+
+    #[test]
+    fn old_and_partial_settings_load() {
+        let back: ProjectsSettings = serde_json::from_str(r#"{"open": ["/x"]}"#).unwrap();
+        assert_eq!(back.open, vec![p("/x")]);
+        assert_eq!(back.view, DashboardView::Live);
+        let mut migrated = ProjectsSettings::default();
+        migrate(&mut migrated, Some(Path::new("/code/old")), 50, Vec::new);
+        assert_eq!(migrated.open, vec![p("/code/old")]);
+        assert_eq!(migrated.active, Some(p("/code/old")));
+        assert_eq!(migrated.recent, vec![RecentProject { path: p("/code/old"), opened: 50 }]);
+        // Never over projects already stored.
+        let mut kept = stored(&["/code/kestrel"], None);
+        migrate(&mut kept, Some(Path::new("/code/old")), 50, Vec::new);
+        assert_eq!(kept.open, vec![p("/code/kestrel")]);
+    }
+
+    #[test]
+    fn migration_seeds_recents_once_after_the_last_folder() {
+        let seed = || {
+            vec![
+                RecentProject { path: p("/code/b"), opened: 20 },
+                RecentProject { path: p("/code/old"), opened: 10 },
+            ]
+        };
+        let mut stored = ProjectsSettings::default();
+        migrate(&mut stored, Some(Path::new("/code/old")), 50, seed);
+        let order: Vec<_> = stored.recent.iter().map(|project| project.path.clone()).collect();
+        assert_eq!(order, vec![p("/code/old"), p("/code/b")]);
+        assert!(stored.seeded);
+        // Never again, also for settings migrated before seeding existed.
+        migrate(&mut stored, Some(Path::new("/code/old")), 60, || panic!("seeded twice"));
+        let mut early = stored_with_recent(&["/code/kestrel"], 40);
+        migrate(&mut early, None, 60, seed);
+        let order: Vec<_> = early.recent.iter().map(|project| project.path.clone()).collect();
+        assert_eq!(order, vec![p("/code/kestrel"), p("/code/b"), p("/code/old")]);
+    }
+
+    fn stored_with_recent(open: &[&str], opened: i64) -> ProjectsSettings {
+        let mut stored = stored(open, open.first().copied());
+        for path in open {
+            touch_recent(&mut stored.recent, Path::new(path), opened);
+        }
+        stored
+    }
+
+    #[test]
+    fn layouts_seed_recents_newest_first_without_missing_folders() {
+        let base = std::env::temp_dir().join(format!("dove-seed-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let layouts = base.join("layouts");
+        std::fs::create_dir_all(&layouts).unwrap();
+        let (alpha, beta, gone) = (base.join("alpha"), base.join("beta"), base.join("gone"));
+        std::fs::create_dir_all(alpha.join("src")).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        let file_for = |root: &Path| {
+            let name: String = root
+                .to_string_lossy()
+                .to_lowercase()
+                .chars()
+                .map(|c| if c.is_alphanumeric() { c } else { '_' })
+                .collect();
+            layouts.join(format!("{name}.json"))
+        };
+        let write = |root: &Path, saved: &Path, age_secs: u64| {
+            let file = file_for(root);
+            let layout = serde_json::json!({
+                "version": 1,
+                "center": { "children": [ { "info": { "panel": { "path": saved, "rendered": false } } } ] }
+            });
+            std::fs::write(&file, layout.to_string()).unwrap();
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        };
+        // A file pane deep inside alpha, saved an hour ago.
+        write(&alpha, &alpha.join("src").join("main.rs"), 3600);
+        // A terminal in beta, saved a minute ago.
+        write(&beta, &beta, 60);
+        // A folder that is gone.
+        write(&gone, &gone.join("x.rs"), 10);
+        // A layout whose paths belong to no folder of its name, and a stray file.
+        std::fs::write(layouts.join("orphan.json"), r#"{"panel": {"path": "C:\\elsewhere\\a.rs"}}"#).unwrap();
+        std::fs::write(layouts.join("notes.txt"), alpha.to_string_lossy().as_bytes()).unwrap();
+
+        let seeded = seed_from_layouts(&layouts, file_for, |root| root.is_dir());
+        let order: Vec<_> = seeded.iter().map(|project| project.path.clone()).collect();
+        assert_eq!(order, vec![beta.clone(), alpha.clone()]);
+        assert!(seeded[0].opened > seeded[1].opened);
+        assert!(seed_from_layouts(&base.join("none"), |root: &Path| root.to_path_buf(), |_| true).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn typed_paths_are_recognised_and_expanded() {
+        assert!(looks_like_path(r"C:\Users\dev\code\kestrel-demo"));
+        assert!(looks_like_path("c:/code"));
+        assert!(looks_like_path("~/code/x"));
+        assert!(looks_like_path("~"));
+        assert!(looks_like_path(r"\\wsl$\Ubuntu\home\me"));
+        assert!(looks_like_path("/home/me/code"));
+        assert!(looks_like_path("dove-ssh:build-box/home/can"));
+        assert!(!looks_like_path("kestrel"));
+        assert!(!looks_like_path("rob"));
+        assert!(!looks_like_path("https://github.com/o/r.git"));
+        assert!(!looks_like_path("C:"));
+        let home = Path::new("/home/me");
+        assert_eq!(expand_path("~/code/x", Some(home)), home.join("code/x"));
+        assert_eq!(expand_path("~", Some(home)), home.to_path_buf());
+        assert_eq!(expand_path("~other", Some(home)), p("~other"));
+        assert_eq!(expand_path(" /srv ", None), p("/srv"));
+    }
+
+    #[test]
+    fn recent_projects_are_most_recent_first_without_repeats() {
+        let mut recent = Vec::new();
+        touch_recent(&mut recent, Path::new("/a"), 1);
+        touch_recent(&mut recent, Path::new("/b"), 2);
+        touch_recent(&mut recent, Path::new("/c"), 3);
+        touch_recent(&mut recent, Path::new("/a"), 4);
+        let order: Vec<_> = recent.iter().map(|project| project.path.clone()).collect();
+        assert_eq!(order, vec![p("/a"), p("/c"), p("/b")]);
+        assert_eq!(recent[0].opened, 4);
+        assert!(forget_recent(&mut recent, Path::new("/c")));
+        assert!(!forget_recent(&mut recent, Path::new("/c")));
+        assert_eq!(recent.len(), 2);
+        for n in 0..(MAX_RECENT as i64 + 5) {
+            touch_recent(&mut recent, &p(&format!("/p{n}")), 10 + n);
+        }
+        assert_eq!(recent.len(), MAX_RECENT);
+        assert_eq!(recent[0].path, p(&format!("/p{}", MAX_RECENT + 4)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_paths_compare_without_case() {
+        let mut recent = Vec::new();
+        touch_recent(&mut recent, Path::new(r"C:\Code\Kestrel"), 1);
+        touch_recent(&mut recent, Path::new(r"c:\code\kestrel"), 2);
+        assert_eq!(recent.len(), 1);
+        assert!(contains(Path::new(r"C:\Code\Kestrel"), Path::new(r"c:\code\kestrel\src")));
+        assert!(!contains(Path::new(r"C:\Code\Kestrel"), Path::new(r"c:\code\kestrel2")));
+    }
+
+    #[test]
+    fn candidates_list_open_projects_then_other_recents() {
+        let open = vec![p("/k"), p("/c")];
+        let recent = vec![
+            RecentProject { path: p("/c"), opened: 9 },
+            RecentProject { path: p("/old"), opened: 5 },
+            RecentProject { path: p("/k"), opened: 3 },
+        ];
+        let list = candidates(&open, &recent);
+        assert_eq!(list, vec![(p("/k"), Some(0), 3), (p("/c"), Some(1), 9), (p("/old"), None, 5)]);
+    }
+
+    fn fact(name: &str, open: Option<usize>, shown: bool, needs_you: bool, busy: bool, opened: i64) -> Facts {
+        Facts {
+            name: name.into(),
+            path: p(&format!("/{name}")),
+            open,
+            shown,
+            needs_you,
+            busy,
+            opened,
+        }
+    }
+
+    #[test]
+    fn the_sheet_groups_needs_you_active_then_idle() {
+        let facts = vec![
+            fact("kestrel", Some(0), true, false, true, 0),
+            fact("roblox", Some(1), false, true, true, 0),
+            fact("comity", Some(2), false, false, true, 0),
+            fact("bl3", Some(3), false, false, false, 0),
+            fact("cs2", None, false, false, false, 10),
+            fact("sap", None, false, false, false, 20),
+        ];
+        let order = sheet_order(&facts, "");
+        let names: Vec<(Group, &str)> = order.iter().map(|(group, ix)| (*group, facts[*ix].name.as_str())).collect();
+        assert_eq!(
+            names,
+            vec![
+                (Group::NeedsYou, "roblox"),
+                (Group::Active, "kestrel"),
+                (Group::Active, "comity"),
+                (Group::Idle, "bl3"),
+                (Group::Idle, "sap"),
+                (Group::Idle, "cs2"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_query_filters_by_fuzzy_name() {
+        let facts = vec![
+            fact("kestrel", Some(0), true, false, false, 0),
+            fact("roblox-warfare", None, false, false, false, 1),
+        ];
+        let order = sheet_order(&facts, "rob");
+        assert_eq!(order, vec![(Group::Idle, 1)]);
+        assert!(sheet_order(&facts, "zzzz").is_empty());
+    }
+
+    #[test]
+    fn initials_and_hues() {
+        assert_eq!(initials("Roblox Warfare 2"), "RW");
+        assert_eq!(initials("SAP - Non Profit"), "SN");
+        assert_eq!(initials("kestrel"), "K");
+        assert_eq!(initials("BL3.0"), "B");
+        assert_eq!(initials("upper valley"), "UV");
+        assert_eq!(initials("_"), "_");
+        assert_eq!(hue("kestrel", 8), hue("Kestrel", 8));
+        assert!(hue("anything", 8) < 8);
+    }
+
+    #[test]
+    fn ages_read_like_the_frames() {
+        assert_eq!(ago(100, 110), "just now");
+        assert_eq!(ago(0, 7_200), "2 h ago");
+        assert_eq!(ago(0, 30 * 3600), "yesterday");
+        assert_eq!(ago(0, 3 * 86_400), "3 days ago");
+        assert_eq!(short_ago(2), "now");
+        assert_eq!(short_ago(41), "41s");
+        assert_eq!(short_ago(130), "2m");
+    }
+
+    #[test]
+    fn git_urls_and_clone_progress() {
+        assert!(is_git_url("https://github.com/zed-industries/zed.git"));
+        assert!(is_git_url("git@github.com:owner/repo.git"));
+        assert!(is_git_url("github.com/owner/repo"));
+        assert!(is_git_url("ssh://git@host/repo"));
+        assert!(!is_git_url("kestrel"));
+        assert!(!is_git_url(r"C:\code\kestrel"));
+        assert!(!is_git_url("https://"));
+        assert_eq!(clone_url("github.com/o/r"), "https://github.com/o/r");
+        assert_eq!(repo_name("https://github.com/o/repo.git").as_deref(), Some("repo"));
+        assert_eq!(repo_name("git@github.com:o/repo").as_deref(), Some("repo"));
+        assert_eq!(repo_name("https://github.com/o/repo/").as_deref(), Some("repo"));
+        let (phase, progress) = clone_progress("Receiving objects:  40% (400/1000), 1.2 MiB | 3 MiB/s").unwrap();
+        assert_eq!(phase, "Receiving objects");
+        assert!((progress - 0.4).abs() < 1e-6);
+        assert!(clone_progress("remote: Counting objects: 100% (5/5), done.").is_some());
+        assert!(clone_progress("Cloning into 'repo'...").is_none());
+    }
+}

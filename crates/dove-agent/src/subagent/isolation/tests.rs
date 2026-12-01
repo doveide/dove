@@ -1,0 +1,406 @@
+//! Isolation against real git repositories and plain directories in temp
+//! folders.
+
+use core::prelude::v1::test;
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use serde_json::json;
+
+use super::*;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A scratch folder with `project/` and `worktrees/`, removed on drop.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("dove-isolation-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("project")).unwrap();
+        Self { dir: canonical_key(&dir) }
+    }
+
+    fn project(&self) -> PathBuf {
+        self.dir.join("project")
+    }
+
+    fn worktrees(&self) -> PathBuf {
+        self.dir.join("worktrees").join("session-1")
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.project().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.project().join(rel)).unwrap()
+    }
+
+    /// A repository with `a.txt`, `b.txt` and `c.txt` committed.
+    fn repo() -> Self {
+        let scratch = Self::new();
+        let project = scratch.project();
+        run_git(&project, &["init", "-q"]);
+        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("core.autocrlf", "false")] {
+            run_git(&project, &["config", key, value]);
+        }
+        scratch.write("a.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+        scratch.write("b.txt", "bee\n");
+        scratch.write("c.txt", "sea\n");
+        run_git(&project, &["add", "-A"]);
+        run_git(&project, &["commit", "-q", "-m", "init"]);
+        scratch
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    git(dir, args).unwrap_or_else(|error| panic!("{error}"))
+}
+
+fn edit(isolation: &Isolation, rel: &str, text: &str) {
+    let path = isolation.map.copy.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+#[test]
+fn isolated_workers_on_different_files_both_merge_clean_and_clean_up() {
+    let s = Scratch::repo();
+    // The lead's uncommitted work travels with the workers.
+    s.write("c.txt", "sea, edited by the lead\n");
+    s.write("notes.md", "untracked\n");
+    let first = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    let second = Isolation::create(&s.project(), &s.worktrees(), "Worker2").unwrap();
+    assert_eq!(first.cwd(), s.worktrees().join("Worker1"));
+    assert_eq!(fs::read_to_string(first.cwd().join("c.txt")).unwrap(), "sea, edited by the lead\n");
+    assert_eq!(fs::read_to_string(second.cwd().join("notes.md")).unwrap(), "untracked\n");
+    assert_eq!(first.env()[0].1, s.worktrees().join("Worker1").join(TARGET_DIR).to_string_lossy());
+
+    edit(&first, "a.txt", "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    edit(&first, ".flock-target/debug/junk", "build output");
+    edit(&second, "b.txt", "BEE\n");
+    edit(&second, "src/new.rs", "fn main() {}\n");
+
+    let merged = first.finish(MergeMode::Patch, true);
+    assert_eq!(merged, Merged::Clean { root: s.project(), files: vec!["a.txt".into()] });
+    let merged = second.finish(MergeMode::Patch, true);
+    assert_eq!(merged, Merged::Clean { root: s.project(), files: vec!["b.txt".into(), "src/new.rs".into()] });
+
+    assert!(s.read("a.txt").starts_with("ONE\n"));
+    assert_eq!(s.read("b.txt"), "BEE\n");
+    assert_eq!(s.read("src/new.rs"), "fn main() {}\n");
+    assert_eq!(s.read("c.txt"), "sea, edited by the lead\n", "the lead's own change stays");
+    assert!(!s.project().join(".flock-target").exists(), "the build directory never merges");
+    // Cleanup: the worktrees and their registrations are gone, no patches.
+    assert!(!s.worktrees().join("Worker1").exists() && !s.worktrees().join("Worker2").exists());
+    assert!(!s.worktrees().join("Worker1.patch").exists());
+    assert_eq!(run_git(&s.project(), &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+    // Nothing was staged in the lead's index.
+    assert_eq!(run_git(&s.project(), &["diff", "--cached", "--name-only"]), "");
+}
+
+#[test]
+fn the_leads_toolchain_goes_with_a_worker_whose_copy_would_run_another() {
+    let s = Scratch::repo();
+    s.write("sub/a.txt", "alpha\n");
+    let lead = s.project().join("sub");
+    let worker = Isolation::create(&lead, &s.worktrees(), "Worker1").unwrap();
+    let toolchain = |env: Vec<(String, String)>| env.into_iter().find(|(name, _)| name == "RUSTUP_TOOLCHAIN").map(|(_, value)| value);
+    // `rustup override set` for the lead's directory: the copy lies outside it.
+    let overridden = |dir: &Path| Some(if dir == lead { "1.80-x86_64-pc-windows-msvc" } else { "stable-x86_64-pc-windows-msvc" }.to_owned());
+    assert_eq!(toolchain(worker.env_with(overridden)).as_deref(), Some("1.80-x86_64-pc-windows-msvc"));
+    // The copy runs the lead's by itself (a `rust-toolchain` file inside the
+    // tree, the default), or there is no rustup: nothing is pinned.
+    assert_eq!(toolchain(worker.env_with(|_| Some("stable-x86_64-pc-windows-msvc".to_owned()))), None);
+    assert_eq!(toolchain(worker.env_with(|_| None)), None);
+    // rustup's answer is the name, then why.
+    assert_eq!(toolchain_name("1.80-x86_64-pc-windows-msvc (directory override for 'C:\\code\\dove')\n"), Some("1.80-x86_64-pc-windows-msvc"));
+    assert_eq!(toolchain_name("/opt/my rust/stage1 (overridden by '/code/rust-toolchain.toml')\n"), Some("/opt/my rust/stage1"));
+    assert_eq!(toolchain_name(""), None);
+}
+
+#[test]
+fn workers_started_together_each_get_their_copy() {
+    let s = Scratch::repo();
+    s.write("c.txt", "sea, edited by the lead\n");
+    // A batch starts its agents at the same moment, in a repository that
+    // has never had a worktree.
+    let created: Vec<Result<Isolation, String>> = std::thread::scope(|scope| {
+        let starting: Vec<_> = (0..16)
+            .map(|n| {
+                let s = &s;
+                scope.spawn(move || Isolation::create(&s.project(), &s.worktrees(), &format!("Worker{n}")))
+            })
+            .collect();
+        starting.into_iter().map(|worker| worker.join().unwrap()).collect()
+    });
+    for (n, isolation) in created.into_iter().enumerate() {
+        let isolation = isolation.unwrap_or_else(|error| panic!("Worker{n}: {error}"));
+        assert_eq!(fs::read_to_string(isolation.cwd().join("c.txt")).unwrap(), "sea, edited by the lead\n");
+        assert_eq!(fs::read_to_string(isolation.cwd().join("b.txt")).unwrap(), "bee\n");
+        assert_eq!(isolation.finish(MergeMode::Patch, true), Merged::Nothing);
+    }
+}
+
+#[test]
+fn the_same_lines_conflict_and_the_patch_is_saved() {
+    let s = Scratch::repo();
+    let first = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    let second = Isolation::create(&s.project(), &s.worktrees(), "Worker2").unwrap();
+    let third = Isolation::create(&s.project(), &s.worktrees(), "Worker3").unwrap();
+    edit(&first, "a.txt", "one\nTWO (first)\nthree\nfour\nfive\nsix\nseven\n");
+    edit(&second, "a.txt", "one\nTWO (second)\nthree\nfour\nfive\nsix\nseven\n");
+    edit(&third, "a.txt", "one\nTWO (third)\nthree\nfour\nfive\nsix\nseven\n");
+
+    assert!(matches!(first.finish(MergeMode::Patch, true), Merged::Clean { .. }));
+    let after_first = s.read("a.txt");
+
+    let merged = second.finish(MergeMode::Patch, true);
+    let Merged::Conflict { files, patch, copy, markers: false, .. } = &merged else { panic!("{merged:?}") };
+    assert_eq!(files, &["a.txt"]);
+    assert_eq!(patch, &s.worktrees().join("Worker2.patch"));
+    assert!(fs::read_to_string(patch).unwrap().contains("+TWO (second)"));
+    assert!(copy.join("a.txt").is_file(), "the conflicting worktree is kept");
+    assert_eq!(s.read("a.txt"), after_first, "the lead's tree is untouched");
+    let report = merged.report();
+    assert!(report.contains("a.txt") && report.contains("Worker2.patch"), "{report}");
+
+    // Asked for markers: they land in the file.
+    let merged = third.finish(MergeMode::Markers, true);
+    assert!(matches!(&merged, Merged::Conflict { markers: true, .. }), "{merged:?}");
+    let text = s.read("a.txt");
+    assert!(text.contains("<<<<<<< lead\nTWO (first)\n") && text.contains("TWO (third)\n>>>>>>> Worker3"), "{text}");
+}
+
+#[test]
+fn a_tree_that_moved_merges_three_way() {
+    let s = Scratch::repo();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&worker, "a.txt", "one\ntwo\nthree\nfour\nfive\nsix\nSEVEN\n");
+    // The lead edits inside the patch's context, so it no longer applies.
+    s.write("a.txt", "one\ntwo\nthree\nfour\nFIVE\nsix\nseven\n");
+    let merged = worker.finish(MergeMode::Patch, true);
+    assert!(matches!(merged, Merged::Clean { .. }), "{merged:?}");
+    assert_eq!(s.read("a.txt"), "one\ntwo\nthree\nfour\nFIVE\nsix\nSEVEN\n");
+}
+
+#[test]
+fn a_worker_that_failed_is_saved_not_merged() {
+    let s = Scratch::repo();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&worker, "b.txt", "half done\n");
+    let merged = worker.finish(MergeMode::Patch, false);
+    assert_eq!(merged, Merged::Unmerged { patch: Some(s.worktrees().join("Worker1.patch")) });
+    assert_eq!(s.read("b.txt"), "bee\n");
+    assert!(!s.worktrees().join("Worker1").exists());
+}
+
+#[test]
+fn a_patch_of_thousands_of_lines_is_saved_whole() {
+    let s = Scratch::repo();
+    let big: String = (0..3000).map(|n| format!("line {n}\n")).collect();
+    // A worker that crashed: its patch is all that is left of its change.
+    let crashed = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&crashed, "big.txt", &big);
+    edit(&crashed, "z.txt", "last file\n");
+    let merged = crashed.finish(MergeMode::Patch, false);
+    let patch_path = s.worktrees().join("Worker1.patch");
+    assert_eq!(merged, Merged::Unmerged { patch: Some(patch_path.clone()) });
+    assert!(!s.worktrees().join("Worker1").exists());
+    let patch = fs::read_to_string(&patch_path).unwrap();
+    assert!(patch.lines().count() > 3000, "{} lines", patch.lines().count());
+    assert!(patch.contains("+line 2999\n") && patch.ends_with("+last file\n"));
+    run_git(&s.project(), &["apply", "--check", &patch_path.to_string_lossy()]);
+    run_git(&s.project(), &["apply", &patch_path.to_string_lossy()]);
+    assert_eq!(s.read("big.txt"), big);
+    assert_eq!(s.read("z.txt"), "last file\n");
+
+    // A finished one merges through its patch, all of it.
+    let finished = Isolation::create(&s.project(), &s.worktrees(), "Worker2").unwrap();
+    let rewritten: String = (0..3000).map(|n| format!("LINE {n}\n")).collect();
+    edit(&finished, "big.txt", &rewritten);
+    assert_eq!(finished.finish(MergeMode::Patch, true), Merged::Clean { root: s.project(), files: vec!["big.txt".into()] });
+    assert_eq!(s.read("big.txt"), rewritten);
+}
+
+#[test]
+fn a_patch_short_of_the_change_is_never_saved_as_it() {
+    let s = Scratch::repo();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    edit(&worker, "a.txt", "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    edit(&worker, "b.txt", "BEE\n");
+    let (_, patch) = worker.changes().unwrap();
+    worker.save_patch(&patch).unwrap();
+    // Cut after the first file: still a patch git applies, but not the change.
+    let text = String::from_utf8(patch).unwrap();
+    let cut = text.find("diff --git a/b.txt").unwrap();
+    let error = worker.save_patch(&text.as_bytes()[..cut]).unwrap_err();
+    assert!(error.contains("Worker1.patch is not the whole change"), "{error}");
+    assert!(!s.worktrees().join("Worker1.index").exists(), "the scratch index is gone");
+    // Cut inside a hunk: git refuses it.
+    let error = worker.save_patch(&text.as_bytes()[..text.len() - 4]).unwrap_err();
+    assert!(error.contains("not the whole change"), "{error}");
+}
+
+#[test]
+fn without_git_a_copy_is_diffed_by_hashes() {
+    let s = Scratch::new();
+    s.write(".gitignore", "build/\n");
+    s.write("a.txt", "alpha\n");
+    s.write("sub/b.txt", "beta\n");
+    s.write("build/out.bin", "big");
+    let first = Isolation::create(&s.project().join("sub"), &s.worktrees(), "Worker1").unwrap();
+    let second = Isolation::create(&s.project(), &s.worktrees(), "Worker2").unwrap();
+    // The worker's cwd keeps its place inside the copied tree.
+    assert_eq!(first.cwd(), s.worktrees().join("Worker1"));
+    assert!(!s.worktrees().join("Worker2").join("build").exists(), ".gitignore'd files aren't copied");
+
+    edit(&second, "a.txt", "ALPHA\n");
+    edit(&second, "c.txt", "new\n");
+    fs::remove_file(second.map.copy.join("sub/b.txt")).unwrap();
+    let merged = second.finish(MergeMode::Patch, true);
+    assert_eq!(merged, Merged::Clean { root: s.project(), files: vec!["a.txt".into(), "c.txt".into(), "sub/b.txt".into()] });
+    assert_eq!(s.read("a.txt"), "ALPHA\n");
+    assert_eq!(s.read("c.txt"), "new\n");
+    assert!(!s.project().join("sub/b.txt").exists());
+    assert!(!s.worktrees().join("Worker2").exists());
+
+    // Both sides changed it: a conflict, the tree untouched, the patch saved.
+    let third = Isolation::create(&s.project(), &s.worktrees(), "Worker3").unwrap();
+    edit(&third, "a.txt", "from the worker\n");
+    s.write("a.txt", "from the lead\n");
+    let merged = third.finish(MergeMode::Patch, true);
+    let Merged::Conflict { files, patch, .. } = &merged else { panic!("{merged:?}") };
+    assert_eq!(files, &["a.txt"]);
+    assert_eq!(s.read("a.txt"), "from the lead\n");
+    let patch = fs::read_to_string(patch).unwrap();
+    assert!(patch.contains("--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-from the lead\n+from the worker\n"), "{patch}");
+    drop(first);
+}
+
+#[test]
+fn paths_map_between_the_copy_and_the_tree() {
+    let map = PathMap { main: PathBuf::from("C:/code/dove"), copy: PathBuf::from("C:/agent/worktrees/s/W1") };
+    assert_eq!(map.to_main(Path::new("C:/agent/worktrees/s/W1/src/a.rs")), PathBuf::from("C:/code/dove/src/a.rs"));
+    assert_eq!(map.to_main(Path::new("D:/other/a.rs")), PathBuf::from("D:/other/a.rs"));
+    let args = map.args_to_copy(json!({
+        "path": "C:/code/dove/src/a.rs",
+        "command": "cargo test --manifest-path C:\\code\\dove\\Cargo.toml",
+        "list": ["C:/code/doves/x"],
+    }));
+    assert_eq!(args["path"], "C:/agent/worktrees/s/W1/src/a.rs");
+    assert_eq!(args["command"], "cargo test --manifest-path C:\\agent\\worktrees\\s\\W1\\Cargo.toml");
+    assert_eq!(args["list"][0], "C:/code/doves/x", "only whole path segments");
+}
+
+#[test]
+fn a_review_holds_the_change_until_the_user_merges_or_discards_it() {
+    let s = Scratch::repo();
+    let agent_dir = s.dir.join("agent");
+    let worktrees = agent_dir.join("worktrees").join("session-1");
+    let first = Isolation::create(&s.project(), &worktrees, "Worker1").unwrap();
+    let second = Isolation::create(&s.project(), &worktrees, "Worker2").unwrap();
+    let third = Isolation::create(&s.project(), &worktrees, "Worker3").unwrap();
+    edit(&first, "a.txt", "ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    edit(&second, "b.txt", "BEE\n");
+    edit(&third, "a.txt", "one (third)\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+
+    let merged = first.finish(MergeMode::Review, true);
+    assert!(matches!(&merged, Merged::Held { files, .. } if files == &["a.txt"]), "{merged:?}");
+    assert!(merged.report().contains("wait for the user's review"), "{}", merged.report());
+    assert!(matches!(second.finish(MergeMode::Review, true), Merged::Held { .. }));
+    assert!(matches!(third.finish(MergeMode::Review, true), Merged::Held { .. }));
+    assert_eq!(s.read("a.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", "nothing merged on its own");
+
+    let held = held_merges(&agent_dir, "session-1");
+    let workers: Vec<&str> = held.iter().map(|held| held.worker.as_str()).collect();
+    assert_eq!(workers, ["Worker1", "Worker2", "Worker3"]);
+    assert_eq!((held[0].files.as_slice(), held[0].added, held[0].removed, held[0].clean), (&["a.txt".to_owned()][..], 1, 1, true));
+    assert_eq!(held[0].root, s.project());
+    assert!(held[0].patch.is_file() && held[0].copy.is_dir());
+
+    // The user merges the first: the tree changes, its copy goes.
+    assert_eq!(merge_held(&agent_dir, "session-1", "Worker1").unwrap(), ["a.txt"]);
+    assert!(s.read("a.txt").starts_with("ONE\n"));
+    assert!(!worktrees.join("Worker1").exists() && !worktrees.join("Worker1.patch").exists() && !worktrees.join("Worker1.json").exists());
+    // The third now conflicts with what merged: listed as not clean, and
+    // merging it leaves everything as it is.
+    let held = held_merges(&agent_dir, "session-1");
+    let third = held.iter().find(|held| held.worker == "Worker3").unwrap();
+    assert!(!third.clean);
+    let error = merge_held(&agent_dir, "session-1", "Worker3").unwrap_err();
+    assert!(error.contains("a.txt"), "{error}");
+    assert!(s.read("a.txt").starts_with("ONE\n") && worktrees.join("Worker3").is_dir());
+    // Discarded: gone, the tree untouched.
+    discard_held(&agent_dir, "session-1", "Worker2").unwrap();
+    discard_held(&agent_dir, "session-1", "Worker3").unwrap();
+    assert_eq!(s.read("b.txt"), "bee\n");
+    assert!(held_merges(&agent_dir, "session-1").is_empty());
+    assert!(discard_held(&agent_dir, "session-1", "Worker2").is_err());
+    assert_eq!(run_git(&s.project(), &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
+}
+
+#[test]
+fn a_conflict_kept_in_patch_mode_is_listed_too() {
+    let s = Scratch::repo();
+    let agent_dir = s.dir.join("agent");
+    let worktrees = agent_dir.join("worktrees").join("session-2");
+    let worker = Isolation::create(&s.project(), &worktrees, "Worker1").unwrap();
+    edit(&worker, "c.txt", "worker's sea\n");
+    s.write("c.txt", "lead's sea\n");
+    assert!(matches!(worker.finish(MergeMode::Patch, true), Merged::Conflict { .. }));
+    let held = held_merges(&agent_dir, "session-2");
+    assert_eq!((held.len(), held[0].clean), (1, false));
+    // Once the lead's edit is gone it merges.
+    s.write("c.txt", "sea\n");
+    assert_eq!(merge_held(&agent_dir, "session-2", "Worker1").unwrap(), ["c.txt"]);
+    assert_eq!(s.read("c.txt"), "worker's sea\n");
+}
+
+#[test]
+fn a_held_copy_outside_git_merges_later() {
+    let s = Scratch::new();
+    s.write("a.txt", "alpha\n");
+    let agent_dir = s.dir.join("agent");
+    let worker = Isolation::create(&s.project(), &agent_dir.join("worktrees").join("s"), "Worker1").unwrap();
+    edit(&worker, "a.txt", "ALPHA\n");
+    assert!(matches!(worker.finish(MergeMode::Review, true), Merged::Held { .. }));
+    let held = held_merges(&agent_dir, "s");
+    assert_eq!((held[0].files.as_slice(), held[0].clean), (&["a.txt".to_owned()][..], true));
+    assert_eq!(merge_held(&agent_dir, "s", "Worker1").unwrap(), ["a.txt"]);
+    assert_eq!(s.read("a.txt"), "ALPHA\n");
+}
+
+#[test]
+fn merge_modes_parse() {
+    assert_eq!(MergeMode::parse("review"), Some(MergeMode::Review));
+    assert_eq!(MergeMode::parse(" markers "), Some(MergeMode::Markers));
+    assert_eq!(MergeMode::parse("squash"), None);
+}
+
+#[test]
+fn the_default_merge_lives_in_config_json() {
+    let s = Scratch::new();
+    let agent_dir = s.dir.join("agent");
+    assert_eq!(default_merge(&agent_dir), MergeMode::Patch);
+    fs::create_dir_all(&agent_dir).unwrap();
+    fs::write(agent_dir.join("config.json"), r#"{"thinking": "low", "isolation": {"other": 1}}"#).unwrap();
+    set_default_merge(&agent_dir, MergeMode::Review).unwrap();
+    assert_eq!(default_merge(&agent_dir), MergeMode::Review);
+    let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(agent_dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config, json!({ "thinking": "low", "isolation": { "other": 1, "merge": "review" } }));
+}

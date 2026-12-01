@@ -1,0 +1,549 @@
+//! The multi-agent orchestration view (`design/dove-orchestration-dusk.png`,
+//! frame 16520) of a Flock run: three blocks over one
+//! [`Orchestration`], which follows the lead's [`AgentSession`].
+//!
+//! - [`lead::LeadPanel`], left: the lead's block. The prompt that started
+//!   the run and the lead's answer, the plan as numbered rows (the Flock
+//!   board, else the lead's todo list, else the workers' tasks) with a
+//!   status icon each, a compact worker list (progress, cost, time) and a
+//!   steer input that reaches every agent, or one with `@worker`.
+//! - [`workers::WorkersPanel`], right top: the workers as a List (the
+//!   default), a Graph (Plan → workers → Judge → Merge) or a Timeline (a
+//!   Gantt of their spans). Cards show the task, the worktree of isolated
+//!   workers, progress, files read and edited, and cost.
+//! - [`needs::NeedsPanel`], right bottom: what waits on the user. Approvals
+//!   (relayed from the workers by the lead's desk), isolated workers'
+//!   changes held for review (Review diff opens the stored patch, Merge
+//!   applies it) and questions workers asked the lead with `ask_agent`
+//!   (Answer replies as the lead).
+//!
+//! Held changes come from `dove_agent::isolation`: an isolated worker whose
+//! task says `merge: "review"` (or every one, with the "Hold isolated
+//! changes for review" setting the Needs you menu toggles) keeps its
+//! worktree and patch until merged or discarded here. The view opens from
+//! the Flock card's Watch and from the "Orchestration view" command.
+
+pub mod lead;
+pub(crate) mod model;
+pub mod needs;
+pub mod workers;
+
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use dove_agent::isolation::{self, HeldMerge, MergeMode};
+use dove_agents::{Attachment, Command, Status, Subagent};
+use gpui_kit::component::{
+    Icon, h_flex,
+    dock::{PanelState, panel_handle, register_panel},
+};
+use gpui_kit::assets::IconName;
+use gpui_kit::*;
+
+use crate::{
+    agents::{AgentSession, AgentSessionEvent, AgentStore, is_running},
+    chrome::agent_stack::flock_logo,
+    panes::PaneDeps,
+    project::NoticeLevel,
+    theme::Tokens,
+    workspace::notify,
+};
+
+use model::{Held, Phase};
+
+pub const LEAD_PANEL: &str = "dove.orchestration.lead";
+pub const WORKERS_PANEL: &str = "dove.orchestration.workers";
+pub const NEEDS_PANEL: &str = "dove.orchestration.needs";
+/// The live run of the session's Flock flow (`flow_editor::run_view`).
+pub const FLOW_PANEL: &str = "dove.orchestration.flow";
+
+/// Clocks and live bars redraw this often while anything runs.
+const TICK: Duration = Duration::from_secs(1);
+/// Held changes and worktrees are looked at again this soon after the run
+/// changed, and at least this often while the view is open.
+const REFRESH_SOON: Duration = Duration::from_secs(2);
+const REFRESH_EVERY: Duration = Duration::from_secs(20);
+
+/// Which way the Workers block shows the workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkerView {
+    /// Cards in a column (the default: the user prefers simple).
+    #[default]
+    List,
+    /// Plan → workers → Judge → Merge.
+    Graph,
+    /// A Gantt of the workers' spans.
+    Timeline,
+}
+
+/// What the three blocks share: the lead's session, the chosen worker view,
+/// and what is read from disk in the background (held changes, which
+/// workers have worktrees, the branch merges land on, the judge's model).
+pub struct Orchestration {
+    session: Entity<AgentSession>,
+    view: WorkerView,
+    held: Vec<HeldMerge>,
+    /// Workers whose held change is being merged or discarded.
+    busy: HashSet<String>,
+    /// Workers with a copy of the project (isolated).
+    isolated: HashSet<String>,
+    branch: Option<SharedString>,
+    /// The reviewer role's model, for the Judge node.
+    judge: Option<SharedString>,
+    /// Whether isolated changes wait for review by default; `None` until
+    /// read.
+    hold_review: Option<bool>,
+    /// Held changes and worktrees are due a fresh look: a worker started
+    /// or finished, or the lead's turn ended.
+    dirty: bool,
+    /// How many workers there were, and how many had finished, at the
+    /// last look: the run's edits stream in, but only these move held
+    /// changes.
+    seen: (usize, usize),
+    last_refresh: Option<Instant>,
+    refreshing: Option<Task<()>>,
+    _ticker: Task<()>,
+    _subscription: Subscription,
+}
+
+impl Orchestration {
+    pub fn new(session: Entity<AgentSession>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| match event {
+            AgentSessionEvent::FlockChanged | AgentSessionEvent::StatusChanged => {
+                let subagents = session.read(cx).subagents();
+                let seen = (subagents.len(), subagents.iter().filter(|agent| finished(&agent.status)).count());
+                if seen != this.seen || matches!(event, AgentSessionEvent::StatusChanged) {
+                    this.seen = seen;
+                    this.dirty = true;
+                }
+                cx.notify();
+            }
+            AgentSessionEvent::Activity | AgentSessionEvent::NeedsYouChanged | AgentSessionEvent::Message(_) => {
+                cx.notify()
+            }
+            _ => {}
+        });
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let alive = this.update(cx, |this, cx| {
+                    let due = this.last_refresh.is_none_or(|last| {
+                        let since = last.elapsed();
+                        (this.dirty && since >= REFRESH_SOON) || since >= REFRESH_EVERY
+                    });
+                    if due && this.refreshing.is_none() {
+                        this.refresh(cx);
+                    }
+                    if this.any_running(cx) {
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut this = Self {
+            session,
+            view: WorkerView::default(),
+            held: Vec::new(),
+            busy: HashSet::new(),
+            isolated: HashSet::new(),
+            branch: None,
+            judge: None,
+            hold_review: None,
+            dirty: true,
+            seen: (0, 0),
+            last_refresh: None,
+            refreshing: None,
+            _ticker: ticker,
+            _subscription: subscription,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    pub fn session(&self) -> &Entity<AgentSession> {
+        &self.session
+    }
+
+    pub fn view(&self) -> WorkerView {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: WorkerView, cx: &mut Context<Self>) {
+        if self.view != view {
+            self.view = view;
+            cx.notify();
+        }
+    }
+
+    /// Held changes, by worker.
+    pub fn held(&self) -> &[HeldMerge] {
+        &self.held
+    }
+
+    pub fn held_of(&self, worker: &str) -> Option<&HeldMerge> {
+        self.held.iter().find(|held| held.worker == worker)
+    }
+
+    /// The held changes as the queue counts them.
+    pub(crate) fn held_summary(&self) -> Vec<Held> {
+        self.held
+            .iter()
+            .map(|held| Held {
+                worker: held.worker.as_str().into(),
+                clean: held.clean,
+            })
+            .collect()
+    }
+
+    pub fn is_busy(&self, worker: &str) -> bool {
+        self.busy.contains(worker)
+    }
+
+    pub fn is_isolated(&self, worker: &str) -> bool {
+        self.isolated.contains(worker)
+    }
+
+    pub fn branch(&self) -> Option<&SharedString> {
+        self.branch.as_ref()
+    }
+
+    pub fn judge(&self) -> Option<&SharedString> {
+        self.judge.as_ref()
+    }
+
+    pub fn hold_review(&self) -> Option<bool> {
+        self.hold_review
+    }
+
+    /// Whether the lead or any worker still runs.
+    fn any_running(&self, cx: &App) -> bool {
+        let session = self.session.read(cx);
+        session.is_working() || session.subagents().iter().any(|agent| is_running(&agent.status))
+    }
+
+    /// Read the held changes, the workers' copies, the branch and the
+    /// judge's model again, in the background.
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.dirty = false;
+        self.last_refresh = Some(Instant::now());
+        let session = self.session.read(cx);
+        let cwd = session.cwd().to_path_buf();
+        let session_id = session.session_id().cloned();
+        let want_judge = self.judge.is_none();
+        let job = cx.background_executor().spawn(async move { read_disk(cwd, session_id, want_judge) });
+        self.refreshing = Some(cx.spawn(async move |this, cx| {
+            let read = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.refreshing = None;
+                this.held = read.held;
+                this.isolated = read.isolated;
+                this.branch = read.branch.map(SharedString::from);
+                this.hold_review = read.hold_review;
+                if read.judge.is_some() {
+                    this.judge = read.judge.map(SharedString::from);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Apply `worker`'s held patch to the lead's tree.
+    pub fn merge(&mut self, worker: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle(worker, true, window, cx);
+    }
+
+    /// Throw `worker`'s held change away, with its copy.
+    pub fn discard(&mut self, worker: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle(worker, false, window, cx);
+    }
+
+    fn settle(&mut self, worker: &str, merge: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session_id) = self.session.read(cx).session_id().cloned() else {
+            return;
+        };
+        let Some(agent_dir) = dove_agents::native::agent_dir() else {
+            notify(window, cx, NoticeLevel::Error, "No configuration folder for Flock's held changes");
+            return;
+        };
+        if !self.busy.insert(worker.to_string()) {
+            return;
+        }
+        cx.notify();
+        let name = worker.to_string();
+        let job = cx.background_executor().spawn({
+            let name = name.clone();
+            async move {
+                if merge {
+                    isolation::merge_held(&agent_dir, &session_id, &name)
+                } else {
+                    isolation::discard_held(&agent_dir, &session_id, &name).map(|()| Vec::new())
+                }
+            }
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy.remove(&name);
+                let (level, text) = match (&result, merge) {
+                    (Ok(files), true) => (NoticeLevel::Success, format!("Merged {name}'s change: {}", files_label(files.len()))),
+                    (Ok(_), false) => (NoticeLevel::Info, format!("Discarded {name}'s change")),
+                    (Err(error), true) => (NoticeLevel::Error, format!("Couldn't merge {name}'s change: {error}")),
+                    (Err(error), false) => (NoticeLevel::Error, format!("Couldn't discard {name}'s change: {error}")),
+                };
+                if result.is_ok() {
+                    this.held.retain(|held| held.worker != name);
+                    // Merged: the worker's edits are the session's change now.
+                    if merge {
+                        this.session.update(cx, |session, cx| session.worker_merged(&name, cx));
+                    }
+                }
+                this.refresh(cx);
+                let _ = window_handle.update(cx, |_, window, cx| notify(window, cx, level, text));
+            });
+        })
+        .detach();
+    }
+
+    /// Turn holding isolated workers' changes for review on or off (Flock's
+    /// `isolation.merge` setting).
+    pub fn set_hold_review(&mut self, hold: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent_dir) = dove_agents::native::agent_dir() else {
+            return;
+        };
+        self.hold_review = Some(hold);
+        cx.notify();
+        let mode = if hold { MergeMode::Review } else { MergeMode::Patch };
+        let job = cx.background_executor().spawn(async move { isolation::set_default_merge(&agent_dir, mode) });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.refresh(cx);
+                    let text = format!("Couldn't save the review setting: {error:#}");
+                    let _ = window_handle.update(cx, |_, window, cx| notify(window, cx, NoticeLevel::Error, text));
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Send `text` and `attachments` to every agent of the run, or to
+    /// `worker` alone, posted on the bus as the lead (a worker sees it at its
+    /// next step, the attachments as paths it reads). With no worker
+    /// running, a message to everyone steers the lead.
+    pub fn steer(&mut self, worker: Option<Arc<str>>, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        let workers_running = self.session.read(cx).subagents().iter().any(|agent| is_running(&agent.status));
+        self.session.update(cx, |session, cx| match worker {
+            Some(worker) => {
+                session.command(Command::Message { to: worker, text, attachments }, cx);
+            }
+            None if workers_running => {
+                session.command(Command::Message { to: "#flock".into(), text, attachments }, cx);
+            }
+            None => session.steer(text, attachments, cx),
+        });
+    }
+
+    /// Answer question `id` (a worker's `ask_agent`) as the lead.
+    pub fn answer(&mut self, id: Arc<str>, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        if text.trim().is_empty() && attachments.is_empty() {
+            return;
+        }
+        self.session.update(cx, |session, cx| {
+            session.command(Command::Answer { question: id, text, attachments }, cx);
+        });
+    }
+}
+
+/// What a refresh reads from disk.
+struct DiskState {
+    held: Vec<HeldMerge>,
+    isolated: HashSet<String>,
+    branch: Option<String>,
+    hold_review: Option<bool>,
+    judge: Option<String>,
+}
+
+/// Blocking: git and the file system.
+fn read_disk(cwd: PathBuf, session_id: Option<Arc<str>>, want_judge: bool) -> DiskState {
+    let branch = dove_git::discover_root(&cwd)
+        .and_then(|root| dove_git::read_state(&root).ok())
+        .map(|state| state.branch.name)
+        .filter(|name| !name.is_empty());
+    let agent_dir = dove_agents::native::agent_dir();
+    let (held, isolated, hold_review) = match (&agent_dir, &session_id) {
+        (Some(agent_dir), Some(session_id)) => {
+            let held = isolation::held_merges(agent_dir, session_id);
+            let isolated = std::fs::read_dir(agent_dir.join("worktrees").join(&**session_id))
+                .map(|entries| {
+                    entries
+                        .filter_map(Result::ok)
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (held, isolated, Some(isolation::default_merge(agent_dir) == MergeMode::Review))
+        }
+        (Some(agent_dir), None) => (Vec::new(), HashSet::new(), Some(isolation::default_merge(agent_dir) == MergeMode::Review)),
+        _ => (Vec::new(), HashSet::new(), None),
+    };
+    let judge = want_judge
+        .then(|| dove_agents::native::roles().ok())
+        .flatten()
+        .and_then(|roles| roles.into_iter().find(|role| role.role == "reviewer"))
+        .and_then(|role| role.model)
+        .map(|model| crate::panes::agent::flock::short_model(&model.id));
+    DiskState { held, isolated, branch, hold_review, judge }
+}
+
+/// `1 file`, `3 files`.
+pub(crate) fn files_label(count: usize) -> String {
+    if count == 1 { "1 file".into() } else { format!("{count} files") }
+}
+
+/// The session the "Orchestration view" command opens: the latest active
+/// run with workers, else the latest session.
+pub fn run_session(cx: &App) -> Option<Entity<AgentSession>> {
+    let sessions = AgentStore::read_global(cx).sessions();
+    sessions
+        .iter()
+        .find(|session| !session.read(cx).subagents().is_empty())
+        .or_else(|| sessions.first())
+        .cloned()
+}
+
+/// Register the blocks' builders: sessions don't outlive dove, so a block
+/// restored from a saved layout removes itself.
+pub fn register(cx: &mut App) {
+    register_panel(cx, LEAD_PANEL, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| lead::LeadPanel::new(deps, None, window, cx)))
+    });
+    register_panel(cx, WORKERS_PANEL, |_, _, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| workers::WorkersPanel::new(deps, None, cx)))
+    });
+    register_panel(cx, NEEDS_PANEL, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| needs::NeedsPanel::new(deps, None, window, cx)))
+    });
+    register_panel(cx, FLOW_PANEL, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| crate::flow_editor::run_view::FlowRunPanel::new(deps, None, window, cx)))
+    });
+}
+
+/// A block's saved state: only its kind (it removes itself when restored).
+pub(crate) fn dump(name: &'static str) -> PanelState {
+    PanelState::new(name)
+}
+
+/// Remove `panel` from the dock once the current update is through.
+pub(crate) fn remove_later<P: gpui_kit::component::dock::Panel>(
+    deps: &PaneDeps,
+    panel: Entity<P>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let workspace = deps.workspace.clone();
+    window.defer(cx, move |window, cx| {
+        let _ = workspace.update(cx, |workspace, cx| workspace.remove_panel(panel, window, cx));
+    });
+}
+
+/// The colour a worker's phase is drawn in: clay at work, amber when it
+/// needs you or runs tests, muted while waiting, green done, red failed.
+pub(crate) fn phase_color(phase: Phase, t: &Tokens) -> Hsla {
+    match phase {
+        Phase::Working | Phase::Starting => t.accent,
+        Phase::NeedsYou | Phase::Tests => t.warning,
+        Phase::Waiting => t.text_muted,
+        Phase::Done => t.status_done,
+        Phase::Failed => t.danger,
+    }
+}
+
+/// The avatar of the worker named `name` in `subagents` (Flock's logo, as
+/// every Flock worker's), or nothing when there is no such worker.
+pub(crate) fn avatar_of(subagents: &[Subagent], name: &str, size: f32, t: &Tokens) -> Option<AnyElement> {
+    subagents.iter().any(|agent| agent.name == name).then(|| flock_logo(px(size), t))
+}
+
+/// A block header's icon tile (`tile-workflow`): a 22px raised square.
+pub(crate) fn header_tile(icon: IconName, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(t.raised_bg)
+        .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
+}
+
+/// A block header's title: the tile, the name and its muted meta line.
+pub(crate) fn header_title(icon: IconName, name: &'static str, meta: Option<SharedString>, t: &Tokens) -> Div {
+    h_flex()
+        .gap(px(8.))
+        .min_w_0()
+        .overflow_hidden()
+        .child(header_tile(icon, t))
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.text)
+                .child(name),
+        )
+        .children(meta.map(|meta| {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(meta)
+        }))
+}
+
+/// The queue's and cards' buttons: raised (`b-deny`), or filled clay for
+/// the one that settles it (`b-allow-once`, `b-merge`).
+pub(crate) fn action_button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool, t: &Tokens) -> Stateful<Div> {
+    let (bg, fg) = if primary { (t.primary, t.on_primary) } else { (t.raised_bg, t.text) };
+    let hover = if primary { t.primary.opacity(0.88) } else { t.hover_bg };
+    h_flex()
+        .id(id)
+        .flex_none()
+        .px(px(11.))
+        .py(px(5.))
+        .rounded(px(8.))
+        .bg(bg)
+        .text_size(px(12.))
+        .font_weight(if primary { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+        .whitespace_nowrap()
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(label.into())
+}
+
+/// Whether `status` is a finished one (done, idle, exited).
+pub(crate) fn finished(status: &Status) -> bool {
+    matches!(status, Status::Done | Status::Idle | Status::Exited)
+}

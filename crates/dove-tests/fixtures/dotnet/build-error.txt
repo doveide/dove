@@ -1,0 +1,6 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Calc -> C:\src\calc\Calc\bin\Debug\net8.0\Calc.dll
+C:\src\calc\Calc.Tests\CalculatorTests.cs(17,13): warning CS0168: The variable 'unused' is declared but never used [C:\src\calc\Calc.Tests\Calc.Tests.csproj]
+C:\src\calc\Calc.Tests\CalculatorTests.cs(23,35): error CS1002: ; expected [C:\src\calc\Calc.Tests\Calc.Tests.csproj]
+C:\src\calc\Calc.Tests\CalculatorTests.cs(23,35): error CS1002: ; expected [C:\src\calc\Calc.Tests\Calc.Tests.csproj]

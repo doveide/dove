@@ -1,0 +1,483 @@
+//! A flow → what each agent node runs with (flow-design.md §3.2). Owned by
+//! the agents-on-flows slice.
+//!
+//! Every Agent and Team lead node, swarms' included, becomes a synthesized
+//! [`AgentDef`]: its role's slug names it in `task`, its purpose describes
+//! it, its grants become the engine tools it may use. Hands-work-to wires
+//! become each agent's children (the entries of its `task` tool), can-talk
+//! wires the bus's [`TalkPolicy`]. A node based on a definition whose grants
+//! are that definition's own runs the definition unchanged: that is how the
+//! built-in flow stays today's Flock, byte for byte.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
+
+use dove_flow::{
+    AgentNode, Builtin, Definition, Flow, FlowLimits, Graph, McpGrant, McpGrants, NodeKind, Problem, Severity, TalkMode, ToolGrants,
+    WireKind,
+};
+
+use super::{NodePath, TalkPolicy};
+use crate::{
+    roles::Routing,
+    subagent::{AgentDef, MergeMode},
+};
+
+/// How a session's prompts reach the graph (flow-design.md §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunMode {
+    /// On prompt leads to an agent first: that agent is the session's own
+    /// (the chat's lead), its turns are the runs.
+    Entry,
+    /// On prompt leads to flow control first: the session's agent runs no
+    /// model; each prompt is a run of the graph, a follow-up after a run starts
+    /// a new one with the last report as context.
+    Conductor,
+}
+
+/// A flow ready to run: one per session (and again after `SetFlow`).
+pub(crate) struct Compiled {
+    pub flow: Arc<Flow>,
+    pub mode: RunMode,
+    /// The entry agent ([`RunMode::Entry`]).
+    pub entry: Option<NodePath>,
+    /// Every agent node, swarms' included (`swarm-node/inner-node`).
+    pub agents: HashMap<NodePath, CompiledAgent>,
+    pub limits: FlowLimits,
+    /// `None`: messaging is open (the built-in flow), as Flock's bus always was.
+    pub talk: Option<Arc<TalkPolicy>>,
+}
+
+/// One agent node as the spawner runs its copies.
+pub(crate) struct CompiledAgent {
+    pub path: NodePath,
+    /// Synthesized: `name` = the role's slug (the `task` agent id),
+    /// `description` = its purpose, `tools` = the grants' engine tools,
+    /// `model` = `[selector]`, `thinking` = effort, `output`, `mcp`,
+    /// `isolated` = own worktree, `system_prompt` = its instructions (a
+    /// definition's when it is based on one and they are blank).
+    pub def: AgentDef,
+    pub mcp: McpAllow,
+    /// Host tools it gets (`debug` for Debugger).
+    pub host_tools: Vec<&'static str>,
+    /// Its hands-work-to targets (a Swarm: its inner entry agent).
+    pub children: Vec<NodePath>,
+    /// A Team lead: the lead's orchestration guidance and `flockThinking`.
+    pub leads: bool,
+    pub copies: u16,
+    pub budget_per_task: Option<f64>,
+    pub merge: Option<MergeMode>,
+    pub parent_picks_model: bool,
+    /// Its tools come from grants without Edit files: `lsp`'s renames and
+    /// code actions, which write, are refused.
+    pub read_only_lsp: bool,
+    /// The node's own instructions (blank: none), for the entry agent's
+    /// system prompt.
+    pub instructions: String,
+    /// The node's role as the user named it (`Summarizer`).
+    pub role: String,
+    /// The guards its node turns on (on top of the flow's).
+    pub guards: Vec<dove_flow::GuardRef>,
+}
+
+/// The MCP surface an agent gets: a view of the session's frozen snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum McpAllow {
+    None,
+    All,
+    Servers(BTreeMap<String, McpGrant>),
+}
+
+impl McpAllow {
+    /// Whether `tool` (the server's own name) of `server` is granted.
+    pub fn allows(&self, server: &str, tool: &str) -> bool {
+        match self {
+            McpAllow::None => false,
+            McpAllow::All => true,
+            McpAllow::Servers(servers) => match servers.get(server) {
+                Some(McpGrant::All) => true,
+                Some(McpGrant::Only(tools)) => tools.contains(tool),
+                None => false,
+            },
+        }
+    }
+
+    /// Whether any of `server`'s tools is granted.
+    pub fn allows_server(&self, server: &str) -> bool {
+        match self {
+            McpAllow::None => false,
+            McpAllow::All => true,
+            McpAllow::Servers(servers) => servers.contains_key(server),
+        }
+    }
+
+    fn of(grants: &McpGrants) -> Self {
+        match grants {
+            McpGrants::All => McpAllow::All,
+            McpGrants::Some(servers) if servers.is_empty() => McpAllow::None,
+            McpGrants::Some(servers) => McpAllow::Servers(servers.clone()),
+        }
+    }
+}
+
+impl Compiled {
+    /// The built-in "Flock (default)".
+    pub fn is_builtin(&self) -> bool {
+        self.flow.id.as_str() == dove_flow::BUILTIN_ID
+    }
+
+    pub fn agent(&self, path: &str) -> Option<&CompiledAgent> {
+        self.agents.get(path)
+    }
+
+    /// The agents `parent` may hand work to, in wire order (`None`: the
+    /// conductor, which hands work only through the graph).
+    pub fn children_of(&self, parent: Option<&NodePath>) -> Vec<&CompiledAgent> {
+        let Some(parent) = parent.and_then(|parent| self.agents.get(parent)) else { return Vec::new() };
+        parent.children.iter().filter_map(|child| self.agents.get(child)).collect()
+    }
+
+    /// The child of `parent` that `task` names `name`.
+    pub fn child_named(&self, parent: Option<&NodePath>, name: &str) -> Option<&CompiledAgent> {
+        self.children_of(parent).into_iter().find(|child| child.def.name == name)
+    }
+
+    /// How deep hands-work-to nests (the session's agent is depth 0).
+    pub fn max_depth(&self) -> usize {
+        usize::from(self.limits.max_depth)
+    }
+}
+
+/// What the default-flow generator needs of a discovered definition.
+pub(crate) fn definition(def: &AgentDef) -> Definition {
+    Definition {
+        name: def.name.clone(),
+        description: def.description.clone(),
+        role: def.role.clone(),
+        tools: def.tools.clone(),
+        mcp: def.mcp,
+    }
+}
+
+/// Compile `flow` against the discovered agent definitions (nodes based on
+/// one take its prompt, tools, schema and MCP flag when they leave them
+/// blank) and the routing; the structural errors when it can't run.
+pub(crate) fn compile(flow: &Flow, definitions: &[AgentDef], routing: Routing) -> Result<Compiled, Vec<Problem>> {
+    let errors: Vec<Problem> =
+        dove_flow::validate(flow).into_iter().filter(|problem| problem.severity == Severity::Error).collect();
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(build(flow, definitions, routing, false))
+}
+
+/// The built-in flow for this session's definitions, compiled: today's Flock.
+pub(crate) fn builtin(definitions: &[AgentDef], routing: Routing) -> Compiled {
+    let defs: Vec<Definition> = definitions.iter().map(definition).collect();
+    let flow = dove_flow::default_flow(&defs, routing == Routing::Mixed);
+    build(&flow, definitions, routing, true)
+}
+
+/// `verbatim`: every node based on a definition runs it unchanged (the
+/// built-in flow, generated from them).
+fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: bool) -> Compiled {
+    let mut scopes = Vec::new();
+    collect_scopes(flow, &flow.graph, "", &mut scopes, 0);
+    let (mode, entry) = entry_of(flow);
+
+    // Agent nodes first: their names are deduplicated in path order.
+    let mut agents: HashMap<NodePath, CompiledAgent> = HashMap::new();
+    let mut names: HashSet<String> = HashSet::new();
+    for (prefix, graph) in &scopes {
+        for node in &graph.nodes {
+            let (agent, leads) = match &node.kind {
+                NodeKind::Agent(agent) => (agent, false),
+                NodeKind::TeamLead(agent) => (agent, true),
+                _ => continue,
+            };
+            let path: NodePath = format!("{prefix}{}", node.id).into();
+            let is_entry = entry.as_ref() == Some(&path);
+            let compiled = compile_agent(path.clone(), agent, leads, is_entry, definitions, verbatim, &mut names);
+            agents.insert(path, compiled);
+        }
+    }
+    // Hands-work-to and can-talk wires, per scope.
+    let mut talk = TalkPolicy::default();
+    for (prefix, graph) in &scopes {
+        let resolve = |node: &dove_flow::NodeId| -> Option<NodePath> {
+            let target = graph.node(node)?;
+            match &target.kind {
+                NodeKind::Agent(_) | NodeKind::TeamLead(_) => Some(format!("{prefix}{node}").into()),
+                NodeKind::Swarm { swarm } => {
+                    let inner = flow.swarms.get(swarm)?;
+                    let entry = swarm_entry(&inner.graph)?;
+                    Some(format!("{prefix}{node}/{entry}").into())
+                },
+                _ => None,
+            }
+        };
+        for wire in &graph.wires {
+            match wire.kind {
+                WireKind::HandsWorkTo if wire.from.port.as_str() == "hands" => {
+                    let (Some(from), Some(to)) = (resolve(&wire.from.node), resolve(&wire.to.node)) else { continue };
+                    if let Some(parent) = agents.get_mut(&from)
+                        && !parent.children.contains(&to)
+                    {
+                        parent.children.push(to);
+                    }
+                },
+                WireKind::CanTalk => {
+                    let (Some(from), Some(to)) = (resolve(&wire.from.node), resolve(&wire.to.node)) else { continue };
+                    let id: Arc<str> = format!("{prefix}{}", wire.id).into();
+                    talk.wires.insert((from.clone(), to.clone()), id.clone());
+                    talk.wires.insert((to.clone(), from.clone()), id);
+                    talk.pairs.insert((from, to));
+                },
+                _ => {},
+            }
+        }
+    }
+    let talk = (flow.talk == TalkMode::Wired).then(|| Arc::new(talk));
+    Compiled { flow: Arc::new(flow.clone()), mode, entry, agents, limits: flow.limits.clone(), talk }
+}
+
+/// Every graph of the flow with its path prefix (`""`, `"s1/"`, …): the top
+/// level and each placed swarm, recursively.
+fn collect_scopes<'a>(flow: &'a Flow, graph: &'a Graph, prefix: &str, out: &mut Vec<(String, &'a Graph)>, depth: usize) {
+    out.push((prefix.to_owned(), graph));
+    // A swarm placed inside itself can't be expanded forever.
+    if depth > 8 {
+        return;
+    }
+    for node in &graph.nodes {
+        if let NodeKind::Swarm { swarm } = &node.kind
+            && let Some(inner) = flow.swarms.get(swarm)
+        {
+            collect_scopes(flow, &inner.graph, &format!("{prefix}{}/", node.id), out, depth + 1);
+        }
+    }
+}
+
+/// A swarm's inner entry agent: the first agent its Swarm input reaches.
+fn swarm_entry(graph: &Graph) -> Option<String> {
+    let input = graph.nodes.iter().find(|node| matches!(node.kind, NodeKind::SwarmInput))?;
+    first_agents(graph, &input.id).0.into_iter().next()
+}
+
+/// The agents `start` reaches first through runs-next wires (and its own
+/// work outputs), and whether a Parallel or a swarm came before any agent.
+fn first_agents(graph: &Graph, start: &dove_flow::NodeId) -> (Vec<String>, bool) {
+    let mut found: Vec<String> = Vec::new();
+    let mut fans_out = false;
+    let mut seen: HashSet<&str> = HashSet::from([start.as_str()]);
+    let mut queue: VecDeque<&dove_flow::NodeId> = VecDeque::from([start]);
+    while let Some(at) = queue.pop_front() {
+        for wire in graph.wires.iter().filter(|wire| &wire.from.node == at) {
+            let from_start = at == start;
+            let follows = match wire.kind {
+                WireKind::RunsNext => true,
+                // The trigger's own `task` (it hands the prompt on).
+                WireKind::HandsWorkTo => from_start && wire.from.port.as_str() != "hands",
+                _ => false,
+            };
+            if !follows || wire.retry.is_some() {
+                continue;
+            }
+            let Some(target) = graph.node(&wire.to.node) else { continue };
+            match &target.kind {
+                NodeKind::Agent(_) | NodeKind::TeamLead(_) => {
+                    if !found.iter().any(|id| id == target.id.as_str()) {
+                        found.push(target.id.to_string());
+                    }
+                },
+                NodeKind::Parallel { .. } | NodeKind::Swarm { .. } => fans_out = true,
+                _ => {
+                    if seen.insert(target.id.as_str()) {
+                        queue.push_back(&target.id);
+                    }
+                },
+            }
+        }
+    }
+    (found, fans_out)
+}
+
+/// Entry-agent mode when On prompt reaches exactly one agent first, not
+/// through a fan-out (the rule validation uses too); else the conductor runs
+/// the graph.
+fn entry_of(flow: &Flow) -> (RunMode, Option<NodePath>) {
+    match dove_flow::validate::entry_agent(flow) {
+        Some(agent) => (RunMode::Entry, Some(agent.as_str().into())),
+        None => (RunMode::Conductor, None),
+    }
+}
+
+/// The engine tools every agent has.
+const ALWAYS: [&str; 6] = ["read", "search", "files", "plan", "show_image", "lsp"];
+
+/// A grant's engine tools.
+fn engine_tools(grant: Builtin) -> &'static [&'static str] {
+    match grant {
+        Builtin::Terminal => &["bash", "service", "build"],
+        Builtin::EditFiles => &["write", "edit"],
+        // A host tool (`host_tools`).
+        Builtin::Debugger => &[],
+        Builtin::Browser => &["browser"],
+        Builtin::Computer => &["computer"],
+        Builtin::Web => &["web"],
+    }
+}
+
+/// How a definition's tools and MCP flag read as grants (what the built-in
+/// flow's nodes carry): every built-in but Debugger when it lists none.
+fn definition_grants(def: &AgentDef) -> ToolGrants {
+    let builtin: BTreeSet<Builtin> = match &def.tools {
+        None => [Builtin::Terminal, Builtin::EditFiles, Builtin::Browser, Builtin::Computer, Builtin::Web].into(),
+        Some(tools) => tools
+            .iter()
+            .filter_map(|tool| dove_flow::default::builtin_of(tool))
+            .filter(|grant| *grant != Builtin::Debugger)
+            .collect(),
+    };
+    ToolGrants { builtin, mcp: if def.mcp { McpGrants::All } else { McpGrants::default() } }
+}
+
+/// `IDA Agent` → `ida_agent`, `C++ Agent` → `cpp_agent`.
+pub(crate) fn slug(role: &str) -> String {
+    let mut out = String::new();
+    for c in role.trim().chars() {
+        let c = if c == '+' { 'p' } else { c };
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_owned();
+    if out.is_empty() { "agent".to_owned() } else { out }
+}
+
+fn effort(effort: dove_flow::Effort) -> dove_llm::Effort {
+    match effort {
+        dove_flow::Effort::Low => dove_llm::Effort::Low,
+        dove_flow::Effort::Medium => dove_llm::Effort::Medium,
+        dove_flow::Effort::High => dove_llm::Effort::High,
+        dove_flow::Effort::XHigh => dove_llm::Effort::XHigh,
+        dove_flow::Effort::Max => dove_llm::Effort::Max,
+    }
+}
+
+fn merge_mode(mode: dove_flow::MergeMode) -> MergeMode {
+    match mode {
+        dove_flow::MergeMode::Patch => MergeMode::Patch,
+        dove_flow::MergeMode::Markers => MergeMode::Markers,
+        dove_flow::MergeMode::Review => MergeMode::Review,
+    }
+}
+
+fn compile_agent(
+    path: NodePath,
+    node: &AgentNode,
+    leads: bool,
+    is_entry: bool,
+    definitions: &[AgentDef],
+    verbatim: bool,
+    names: &mut HashSet<String>,
+) -> CompiledAgent {
+    let based = node.definition.as_deref().and_then(|name| definitions.iter().find(|def| def.name == name));
+    // The definition's own name when the node keeps it (so `task` still
+    // names it as before), else the role's slug.
+    let base = match based {
+        Some(def) if node.role == def.name => def.name.clone(),
+        _ => slug(&node.role),
+    };
+    let mut name = base.clone();
+    let mut n = 2;
+    while !names.insert(name.clone()) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    let unchanged = based.is_some_and(|def| verbatim || node.tools == definition_grants(def));
+    let mut def = match based {
+        Some(def) => AgentDef { name, ..def.clone() },
+        None => AgentDef {
+            name,
+            description: String::new(),
+            tools: None,
+            role: None,
+            model: Vec::new(),
+            thinking: None,
+            output: None,
+            mcp: false,
+            isolated: false,
+            system_prompt: String::new(),
+        },
+    };
+    let mut read_only_lsp = false;
+    let mcp = if unchanged {
+        if def.mcp { McpAllow::All } else { McpAllow::None }
+    } else {
+        let grants = &node.tools.builtin;
+        let everything = [Builtin::Terminal, Builtin::EditFiles, Builtin::Browser, Builtin::Computer, Builtin::Web]
+            .iter()
+            .all(|grant| grants.contains(grant));
+        def.tools = (!everything).then(|| {
+            let mut tools: Vec<String> = ALWAYS.iter().map(|tool| (*tool).to_owned()).collect();
+            if is_entry {
+                tools.push("ask".to_owned());
+            }
+            for grant in grants {
+                tools.extend(engine_tools(*grant).iter().map(|tool| (*tool).to_owned()));
+            }
+            tools
+        });
+        read_only_lsp = !grants.contains(&Builtin::EditFiles);
+        McpAllow::of(&node.tools.mcp)
+    };
+    def.mcp = mcp != McpAllow::None;
+    if !node.purpose.trim().is_empty() {
+        def.description = node.purpose.trim().to_owned();
+    }
+    let selector = node.model.trim();
+    let keeps_role = based.is_some_and(|def| def.role.as_deref().is_some_and(|role| selector == format!("@{role}")));
+    if !selector.is_empty() && !keeps_role {
+        def.model.insert(0, selector.to_owned());
+        if based.is_none() {
+            def.role = selector.strip_prefix('@').map(|role| role.split(':').next().unwrap_or(role).to_owned());
+        }
+    }
+    if let Some(level) = node.effort {
+        def.thinking = Some(effort(level));
+    }
+    if node.output.is_some() {
+        def.output.clone_from(&node.output);
+    }
+    def.isolated |= node.limits.own_worktree;
+    if !node.instructions.trim().is_empty() {
+        def.system_prompt = node.instructions.trim().to_owned();
+    } else if based.is_none() {
+        def.system_prompt = def.description.clone();
+    }
+    let host_tools = if node.tools.builtin.contains(&Builtin::Debugger) { vec!["debug"] } else { Vec::new() };
+    CompiledAgent {
+        path,
+        def,
+        mcp,
+        host_tools,
+        children: Vec::new(),
+        leads,
+        copies: node.limits.copies.max(1),
+        budget_per_task: node.limits.budget_per_task.filter(|budget| *budget > 0.0),
+        merge: node.limits.merge.map(merge_mode),
+        parent_picks_model: node.parent_picks_model,
+        read_only_lsp,
+        instructions: node.instructions.trim().to_owned(),
+        role: node.role.trim().to_owned(),
+        guards: node.guards.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests;

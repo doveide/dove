@@ -1,0 +1,45 @@
+// The editor's gestures in the real app: type-checked connect, marquee, copy/paste, quick add with Space, saving, Done.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01"}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"sleep":500}
+// results → runs next is refused: no wire, a notice says why.
+{"drag_ports":["n3.result","n7.report"]}
+{"expect":"workspace.flowEditor.wires.length","equals":12}
+{"until":"workspace.flowEditor.notice","matches":"connect|takes"}
+{"shot":"refused-connect"}
+// The retry loop is a dotted runs-next back into C++ Agent's start.
+{"expect":"workspace.flowEditor.wires[6].retry","equals":3}
+// A marquee over the On prompt and Orchestrator cards.
+{"cmd":"drag","from":[270,380],"to":[640,535],"steps":12}
+{"until":"workspace.flowEditor.selection.nodes.length","equals":2}
+// Copy, paste: two more cards with fresh ids, selected.
+{"cmd":"key","keys":"ctrl-c"}
+{"cmd":"move","x":700,"y":850}
+{"cmd":"key","keys":"ctrl-v"}
+{"until":"workspace.flowEditor.nodes.length","equals":9}
+{"expect":"workspace.flowEditor.selection.nodes","equals":["n8","n9"]}
+{"expect":"workspace.flowEditor.wires.length","equals":14}
+// Delete what was pasted.
+{"cmd":"key","keys":"delete"}
+{"until":"workspace.flowEditor.nodes.length","equals":7}
+// Space: quick add at the pointer; type and Enter adds a Branch.
+{"cmd":"move","x":760,"y":860}
+{"cmd":"key","keys":"space"}
+{"until":"workspace.flowEditor.quick_add","equals":true}
+{"shot":"quick-add"}
+{"cmd":"type","text":"branch"}
+{"cmd":"key","keys":"enter"}
+{"until":"workspace.flowEditor.nodes.length","equals":8}
+{"expect":"workspace.flowEditor.nodes[7].kind","equals":"branch"}
+// Saved to disk (the rev the store wrote shows in state).
+{"until":"workspace.flowEditor.saved","equals":"saved","timeout":5000}
+{"expect":"workspace.flowEditor.rev","matches":"^(9|1\\d)$"}
+{"sleep":800}
+{"idle":1000}
+// Done closes the editor.
+{"cmd":"key","keys":"ctrl-z"}
+{"until":"workspace.flowEditor.nodes.length","equals":7}
+{"until":"workspace.flowEditor.saved","equals":"saved","timeout":5000}
+{"cmd":"click","x":1400,"y":24}
+{"until":"workspace.overlays.flow_editor","equals":false}

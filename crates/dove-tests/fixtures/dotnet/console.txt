@@ -1,0 +1,36 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+  Calc -> C:\src\calc\Calc\bin\Debug\net8.0\Calc.dll
+  Calc.Tests -> C:\src\calc\Calc.Tests\bin\Debug\net8.0\Calc.Tests.dll
+Test run for C:\src\calc\Calc.Tests\bin\Debug\net8.0\Calc.Tests.dll (.NETCoreApp,Version=v8.0)
+VSTest version 17.11.1 (x64)
+
+Starting test execution, please wait...
+A total of 1 test files matched the specified pattern.
+  Passed Calc.Tests.CalculatorTests.Add_ReturnsSum [3 ms]
+  Failed Calc.Tests.CalculatorTests.Multiply_Large [12 ms]
+  Error Message:
+   Assert.Equal() Failure: Values differ
+Expected: 10000
+Actual:   9976
+  Stack Trace:
+     at Calc.Tests.CalculatorTests.Multiply_Large() in C:\src\calc\Calc.Tests\CalculatorTests.cs:line 42
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Standard Output Messages:
+ multiplying 100 by 100
+ done
+
+  Passed Calc.Tests.CalculatorTests.Divide(a: 10, b: 2, expected: 5) [< 1 ms]
+  Passed Calc.Tests.CalculatorTests.Divide(a: 9, b: 3, expected: 3) [< 1 ms]
+  Skipped Calc.Tests.CalculatorTests.Subtract_Negative [1 ms]
+  Passed Calc.Tests.CalculatorTests.Slow [1 s]
+Results File: C:\Users\me\AppData\Local\Temp\dove-trx-4242-1.trx
+
+Test Run Failed.
+Total tests: 6
+     Passed: 4
+     Failed: 1
+    Skipped: 1
+ Total time: 1.8473 Seconds
+Failed!  - Failed:     1, Passed:     4, Skipped:     1, Total:     6, Duration: 1 s - Calc.Tests.dll (net8.0)

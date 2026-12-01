@@ -1,0 +1,180 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/dove",
+    "crates/dove-terminal",
+    "crates/dove-git",
+    "crates/dove-agents",
+    "crates/dove-build",
+    "crates/dove-agent-model",
+    "crates/dove-llm",
+    "crates/dove-agent",
+    "crates/dove-lsp",
+    "crates/dove-voice",
+    "crates/dove-tests",
+    "crates/dove-dap",
+    "crates/dove-ctl",
+    "crates/dove-remote",
+    "crates/dove-profile",
+    "crates/dove-disasm",
+    "crates/dove-diff",
+    "crates/dove-review",
+    "crates/dove-home",
+    "crates/dove-flow",
+]
+default-members = ["crates/dove"]
+# The vendored crates are patches of dependencies, not workspace members.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+dove-terminal = { path = "crates/dove-terminal" }
+dove-git = { path = "crates/dove-git" }
+dove-agents = { path = "crates/dove-agents" }
+dove-build = { path = "crates/dove-build" }
+# The test explorer's runners: discovery, runs and result parsing.
+dove-tests = { path = "crates/dove-tests" }
+# Test reports: JUnit XML, .NET TRX (dove-tests), and custom result regexes.
+roxmltree = "0.21"
+regex = "1"
+# The editor's language-server client. lsp-types is the version (and
+# feature set) the vendored editor's provider traits are written against.
+dove-lsp = { path = "crates/dove-lsp" }
+lsp-types = { version = "0.97.0", features = ["proposed"] }
+# Voice input: microphone capture and local whisper.cpp speech-to-text.
+dove-voice = { path = "crates/dove-voice" }
+# The debugger's Debug Adapter Protocol client, adapter registry and installs.
+dove-dap = { path = "crates/dove-dap" }
+# The profiler: samply/pprof/py-spy/dotnet-trace recording and one profile model.
+dove-profile = { path = "crates/dove-profile" }
+# Disassembly: binaries, debug lines, loops and their analysis (llvm-objdump, llvm-mca).
+dove-disasm = { path = "crates/dove-disasm" }
+# Remote hosts: ssh_config/WSL discovery, SFTP, and the PTY persistence daemon.
+dove-remote = { path = "crates/dove-remote" }
+# Diffs that keep every line: alignment, pairing, word emphasis, folds, line mapping.
+dove-diff = { path = "crates/dove-diff" }
+# Histogram line diffs with git's indent heuristic (dove-diff).
+imara-diff = "0.2"
+# Inline review threads as a pure model: states, anchors, the message to the agent.
+dove-review = { path = "crates/dove-review" }
+# The user's home folder, with the DOVE_HOME override test instances use.
+dove-home = { path = "crates/dove-home" }
+# dove's own agent runtime (Flock): the session model, LLM
+# providers/catalog/auth, and the loop/tools/sessions/MCP.
+dove-agent-model = { path = "crates/dove-agent-model" }
+dove-llm = { path = "crates/dove-llm" }
+dove-agent = { path = "crates/dove-agent" }
+# Flock flows: the node graph a user designs for Flock (model, ports, rules, store).
+dove-flow = { path = "crates/dove-flow" }
+
+# GPUI is published as the `gpui-pre-*` snapshot crates. This is the exact
+# snapshot gpui-component (gpui-kit) v0.9.1 is built against; bump both together.
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+# gpui-component v0.9.1 (the repository now publishes it as `gpui-kit`, which
+# re-exports gpui-component, gpui-base, the platform layer and the icon assets).
+gpui-kit = { git = "https://github.com/longbridge/gpui-component", rev = "39ab849a93b5f15507b969164d49891db8d5b470", default-features = false, features = [
+    "component",
+    "assets",
+    "tree-sitter-rust",
+    "tree-sitter-javascript",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-python",
+    "tree-sitter-toml",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-bash",
+    "tree-sitter-yaml",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-go",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-cmake",
+] }
+
+alacritty_terminal = "0.26"
+git2 = { version = "0.21", default-features = false }
+anyhow = "1"
+# Local wall-clock times (an agent message's "02:01 PM").
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+dirs = "6"
+log = "0.4"
+nucleo-matcher = "0.3"
+ignore = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smol = "2"
+ureq = "3"
+sha2 = "0.10"
+# dove's agent runtime (dove-llm, dove-agent).
+rusqlite = { version = "0.41", features = ["bundled"] }
+uuid = { version = "1", features = ["v7"] }
+globset = "0.4"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
+chacha20poly1305 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+# models.yml is YAML.
+serde_yaml_ng = "0.10"
+# MCP client; Tokio runs only on dove-agent's MCP thread. TLS uses rustls
+# with ring, the provider ureq already brings, instead of reqwest's default
+# aws-lc-rs (a second crypto stack that needs cmake to build).
+rmcp = { version = "3.9", default-features = false, features = [
+    "client",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest-tls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+# dove-llm: RS256 for Google service-account ADC and HMAC-SHA256 for AWS
+# SigV4, from the ring rustls already brings.
+ring = "0.17"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+# HeaderName/HeaderValue for rmcp's streamable-HTTP custom headers.
+http = "1"
+# Tests only: serves rmcp's StreamableHttpService on localhost.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+
+# gpui-base and gpui-component at the same revision, patched for the code
+# editor's gutter (see vendor/README.md). Same names and versions, so every
+# git dependency on them (gpui-kit's) resolves to these copies.
+[patch."https://github.com/longbridge/gpui-component"]
+gpui-base = { path = "vendor/gpui-component/gpui-base" }
+gpui-component = { path = "vendor/gpui-component/gpui-component" }
+
+# gpui-pre and gpui-pre-windows 0.3.12 patched with backdrop blur (see
+# vendor/README.md). Everything depending on gpui-pre, gpui-kit and
+# gpui-component included, builds against these copies.
+[patch.crates-io]
+gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+[profile.release]
+# Line tables only: they go to dove.pdb beside dove.exe (MSVC keeps debug
+# info out of the exe), so a crash log's backtrace and a crash dump name
+# dove's functions and lines; the exe stays the same size.
+debug = "line-tables-only"
+strip = "symbols"
+
+[profile.dev]
+debug = "limited"
+
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+taffy = { opt-level = 3 }
+resvg = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+tree-sitter = { opt-level = 3 }
+ropey = { opt-level = 3 }
+alacritty_terminal = { opt-level = 3 }
+# pdb2 debug-asserts line records are ordered, which rustc's PDBs break
+# (the release code just clamps); the disassembly reads them in dev builds too.
+pdb2 = { opt-level = 2, debug-assertions = false }

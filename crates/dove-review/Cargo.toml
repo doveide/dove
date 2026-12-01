@@ -1,0 +1,12 @@
+[package]
+name = "dove-review"
+description = "Inline review threads for dove as a pure model: comments anchored to code, their states, the message sent to an agent, and anchors that follow edits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-diff.workspace = true
+serde.workspace = true
+serde_json.workspace = true

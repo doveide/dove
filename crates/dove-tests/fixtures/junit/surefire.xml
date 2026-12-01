@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.xsd" version="3.0" name="com.example.CartTest" time="0.045" tests="4" errors="0" skipped="1" failures="2">
+  <properties>
+    <property name="java.version" value="21.0.2"/>
+    <property name="os.name" value="Windows 11"/>
+  </properties>
+  <testcase name="addsItems" classname="com.example.CartTest" time="0.004"/>
+  <testcase name="totals" classname="com.example.CartTest" time="0.012">
+    <failure message="expected: &lt;10000&gt; but was: &lt;9976&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <10000> but was: <9976>
+	at org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at org.junit.jupiter.api.AssertEquals.assertEquals(AssertEquals.java:150)
+	at com.example.CartTest.totals(CartTest.java:21)
+]]></failure>
+    <system-out><![CDATA[computing total
+]]></system-out>
+  </testcase>
+  <testcase name="legacyTotals" classname="com.example.CartTest" time="0.002">
+    <failure message="expected:&lt;10000&gt; but was:&lt;9976&gt;" type="java.lang.AssertionError">java.lang.AssertionError: expected:&lt;10000&gt; but was:&lt;9976&gt;
+	at org.junit.Assert.fail(Assert.java:89)
+	at com.example.CartTest.legacyTotals(CartTest.java:27)
+</failure>
+  </testcase>
+  <testcase name="stacksDiscounts" classname="com.example.CartTest" time="0">
+    <skipped message="not implemented"/>
+  </testcase>
+</testsuite>

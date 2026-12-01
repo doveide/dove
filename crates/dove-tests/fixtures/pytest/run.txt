@@ -1,0 +1,46 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.4, pytest-8.3.3, pluggy-1.5.0 -- C:\work\shop\.venv\Scripts\python.exe
+rootdir: C:\work\shop
+configfile: pyproject.toml
+collecting ... collected 7 items
+
+tests/test_cart.py::test_adds PASSED                                     [ 14%]
+tests/test_cart.py::test_total FAILED                                    [ 28%]
+tests/test_cart.py::TestDiscounts::test_percent[10-90] PASSED            [ 42%]
+tests/test_cart.py::TestDiscounts::test_percent[50-50] PASSED            [ 57%]
+tests/test_cart.py::test_later SKIPPED (not ready)                       [ 71%]
+tests/test_cart.py::test_known_bug XFAIL (rounding bug)                  [ 85%]
+tests/test_cart.py::test_db ERROR                                        [100%]
+
+=================================== ERRORS ====================================
+__________________________ ERROR at setup of test_db __________________________
+
+    @pytest.fixture
+    def db():
+>       raise ConnectionError("no database")
+E       ConnectionError: no database
+
+tests\conftest.py:6: ConnectionError
+================================== FAILURES ===================================
+_________________________________ test_total __________________________________
+
+    def test_total():
+        print("computing total")
+>       assert total() == 10000
+E       assert 9976 == 10000
+E        +  where 9976 = total()
+
+tests\test_cart.py:12: AssertionError
+---------------------------- Captured stdout call -----------------------------
+computing total
+==================================== PASSES ====================================
+- generated xml file: C:\Users\dev\AppData\Local\Temp\dove-pytest-4242-0.xml -
+=========================== short test summary info ===========================
+PASSED tests/test_cart.py::test_adds
+PASSED tests/test_cart.py::TestDiscounts::test_percent[10-90]
+PASSED tests/test_cart.py::TestDiscounts::test_percent[50-50]
+SKIPPED [1] tests\test_cart.py:24: not ready
+XFAIL tests/test_cart.py::test_known_bug - rounding bug
+ERROR tests/test_cart.py::test_db - ConnectionError: no database
+FAILED tests/test_cart.py::test_total - assert 9976 == 10000
+============= 1 failed, 3 passed, 1 skipped, 1 xfailed, 1 error in 0.09s ==============

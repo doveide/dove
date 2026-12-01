@@ -1,0 +1,437 @@
+//! Flock, dove's own agent runtime (`dove-agent`).
+//!
+//! The catalog, credentials and session store are opened once per process
+//! and shared by every Flock session, the settings UI and the `flock` CLI.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
+
+use anyhow::Context as _;
+use dove_agent::{
+    McpAuth, McpStatus, Overrides, RoleInfo, RuntimeDeps, SessionStore, load_mcp_configs,
+    mcp::{McpHub, allow_project_server, command_line},
+    tools::HostTool,
+};
+use dove_llm::{AuthStore, Catalog, LoginUi, Providers};
+
+use crate::model::{AgentInfo, InstallState, Session, StartOptions};
+
+/// Flock's display name.
+pub const NAME: &str = "Flock";
+
+/// dove's agent directory (`%APPDATA%\dove\agent` on Windows, under
+/// `DOVE_HOME` in a test instance): sessions, credentials, the model cache
+/// and user config. Handed to `dove-agent` and `dove-llm`, which never pick
+/// it themselves.
+pub fn agent_dir() -> Option<PathBuf> {
+    dove_home::config_dir().map(|config| config.join("dove").join("agent"))
+}
+
+/// What every Flock session shares.
+struct Runtime {
+    agent_dir: PathBuf,
+    providers: Arc<Providers>,
+    catalog: Arc<Catalog>,
+    auth: Arc<AuthStore>,
+    sessions: Arc<SessionStore>,
+    mcp_auth: Arc<StoreMcpAuth>,
+    /// Every session's MCP hub, to reconnect a server after a sign-in.
+    hubs: Mutex<Vec<Weak<McpHub>>>,
+}
+
+/// Opened on first use; a failure is retried next time.
+fn runtime() -> anyhow::Result<Arc<Runtime>> {
+    static RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
+    let mut slot = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(runtime) = &*slot {
+        return Ok(runtime.clone());
+    }
+    let agent_dir = agent_dir().context("no configuration directory")?;
+    std::fs::create_dir_all(&agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
+    let catalog = Arc::new(Catalog::load(&agent_dir).context("can't load the model catalog")?);
+    // A test instance (`DOVE_AUTOMATION=1`, its own profile) keeps its master
+    // key beside its store: it never touches the user's keyring.
+    let auth = if std::env::var_os("DOVE_AUTOMATION").is_some_and(|value| value == "1") {
+        AuthStore::open_isolated(&agent_dir)
+    } else {
+        AuthStore::open(&agent_dir)
+    };
+    let auth = Arc::new(auth.context("can't open the credential store")?);
+    catalog.set_credentials(auth.clone());
+    catalog.refresh_in_background();
+    let runtime = Arc::new(Runtime {
+        providers: Arc::new(Providers::builtin()),
+        catalog,
+        mcp_auth: Arc::new(StoreMcpAuth { auth: auth.clone() }),
+        hubs: Mutex::default(),
+        auth,
+        sessions: Arc::new(SessionStore::open(&agent_dir).context("can't open the session store")?),
+        agent_dir,
+    });
+    *slot = Some(runtime.clone());
+    Ok(runtime)
+}
+
+/// The shared credential store (the settings UI's sign-in page uses it).
+pub fn auth() -> anyhow::Result<Arc<AuthStore>> {
+    Ok(runtime()?.auth.clone())
+}
+
+/// The shared model catalog.
+pub fn catalog() -> anyhow::Result<Arc<Catalog>> {
+    Ok(runtime()?.catalog.clone())
+}
+
+/// The shared session store.
+pub fn sessions() -> anyhow::Result<Arc<SessionStore>> {
+    Ok(runtime()?.sessions.clone())
+}
+
+/// The saved transcript of the Flock worker `agent` of the session
+/// `session_id` (from `Event::SessionId`), as items: for watching a worker
+/// that finished, was interrupted, or ran in a resumed session. Empty when
+/// no such worker ran. Blocking (SQLite): call it off the UI thread.
+pub fn worker_transcript(session_id: &str, agent: &str) -> anyhow::Result<Vec<crate::model::Item>> {
+    dove_agent::worker_transcript(&runtime()?.sessions, session_id, agent)
+}
+
+/// Every Flock role with the model it runs on now.
+pub fn roles() -> anyhow::Result<Vec<RoleInfo>> {
+    let runtime = runtime()?;
+    Ok(dove_agent::resolve_roles(&runtime.catalog, &*runtime.auth, &runtime.agent_dir))
+}
+
+/// What the UI shows of Flock: startable once a credential or a local
+/// model exists.
+pub fn info() -> AgentInfo {
+    let ready = runtime().map(|runtime| !runtime.catalog.available(&*runtime.auth).is_empty());
+    let (install, signed_in) = install_state(ready);
+    AgentInfo {
+        name: NAME.into(),
+        description: "dove's own agent: a lead that plans and starts a flock of agents working in parallel".into(),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        install,
+        signed_in,
+    }
+}
+
+fn install_state(ready: anyhow::Result<bool>) -> (InstallState, Option<bool>) {
+    match ready {
+        Ok(true) => (InstallState::Installed, Some(true)),
+        Ok(false) => (InstallState::Unavailable("Sign in or add an API key".into()), Some(false)),
+        Err(error) => (InstallState::Unavailable(format!("{error:#}").into()), None),
+    }
+}
+
+/// Start a Flock session with the settings in `config.json`.
+pub fn start(options: StartOptions) -> anyhow::Result<Session> {
+    start_overridden(options, Overrides::default())
+}
+
+/// [`start`], with the app's own tools (dove's `screenshot`) for the lead.
+pub fn start_with(options: StartOptions, host_tools: Vec<Arc<dyn HostTool>>) -> anyhow::Result<Session> {
+    start_watched(options, host_tools, dove_agent::tools::Watch::default())
+}
+
+/// [`start_with`], with what the app watches of services and builds.
+pub fn start_watched(
+    options: StartOptions,
+    host_tools: Vec<Arc<dyn HostTool>>,
+    watch: dove_agent::tools::Watch,
+) -> anyhow::Result<Session> {
+    start_overridden(options, Overrides { host_tools, watch, ..Overrides::default() })
+}
+
+/// [`start`], with per-session `overrides` (the `flock` CLI's flags).
+pub fn start_overridden(options: StartOptions, overrides: Overrides) -> anyhow::Result<Session> {
+    let runtime = runtime()?;
+    let (deps, mcp) = session_deps(&runtime, &options, overrides);
+    dove_agent::start(deps, options).inspect_err(|_| {
+        // The session owns the hub; without one, nobody else will close it.
+        if let Some(mcp) = mcp {
+            mcp.shutdown(MCP_SHUTDOWN);
+        }
+    })
+}
+
+/// The lead's first request for `options`, built exactly as
+/// [`start_overridden`] would (MCP servers connect first), without sending it.
+pub fn preview(options: StartOptions, overrides: Overrides) -> anyhow::Result<dove_agent::RequestPreview> {
+    let runtime = runtime()?;
+    let (deps, mcp) = session_deps(&runtime, &options, overrides);
+    let preview = dove_agent::preview_request(deps, options);
+    if let Some(mcp) = mcp {
+        mcp.shutdown(MCP_SHUTDOWN);
+    }
+    preview
+}
+
+/// What a session runs on, with its MCP hub (started when servers are
+/// configured, and registered for sign-in reconnects).
+fn session_deps(runtime: &Arc<Runtime>, options: &StartOptions, overrides: Overrides) -> (RuntimeDeps, Option<Arc<McpHub>>) {
+    let configs = load_mcp_configs(&options.cwd, &runtime.agent_dir);
+    let mcp = (!configs.is_empty()).then(|| {
+        let hub = McpHub::start(configs, vec![options.cwd.clone()], Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>));
+        let mut hubs = runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner);
+        hubs.retain(|hub| hub.strong_count() > 0);
+        hubs.push(Arc::downgrade(&hub));
+        hub
+    });
+    let deps = RuntimeDeps {
+        providers: runtime.providers.clone(),
+        catalog: runtime.catalog.clone(),
+        creds: runtime.auth.clone(),
+        sessions: runtime.sessions.clone(),
+        mcp: mcp.clone(),
+        agent_dir: runtime.agent_dir.clone(),
+        overrides,
+    };
+    (deps, mcp)
+}
+
+/// How long MCP teardown may take.
+const MCP_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// MCP logins from the shared credential store.
+struct StoreMcpAuth {
+    auth: Arc<AuthStore>,
+}
+
+impl McpAuth for StoreMcpAuth {
+    fn token(&self, server_url: &str) -> Option<String> {
+        self.auth.mcp_token(server_url).unwrap_or_else(|error| {
+            log::warn!("MCP login for {server_url}: {error:#}");
+            None
+        })
+    }
+
+    fn rejected(&self, server_url: &str) {
+        if let Err(error) = self.auth.mcp_token_rejected(server_url) {
+            log::warn!("MCP login for {server_url}: {error:#}");
+        }
+    }
+}
+
+/// A configured MCP server as Settings → MCP shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpServerAuth {
+    pub name: String,
+    /// The URL of a remote server; `None` for a local (stdio) one, which
+    /// never signs in.
+    pub url: Option<String>,
+    /// A dove login for it is stored.
+    pub signed_in: bool,
+    /// Its status in the newest running session, when one runs it.
+    pub status: Option<McpStatus>,
+    /// The command line of a project's local server the user hasn't allowed
+    /// yet ([`mcp_allow`]); `None` otherwise.
+    pub needs_approval: Option<String>,
+}
+
+/// The MCP servers configured for `cwd` with their sign-in state. Settings
+/// › MCP calls it when it opens, so running sessions also reconnect lost
+/// servers and restart those whose config changed ([`McpHub::refresh`]).
+pub fn mcp_servers(cwd: &Path) -> anyhow::Result<Vec<McpServerAuth>> {
+    let runtime = runtime()?;
+    let hubs: Vec<Arc<McpHub>> =
+        runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).collect();
+    let configs = load_mcp_configs(cwd, &runtime.agent_dir);
+    for hub in hubs.iter().filter(|hub| hub.runs_in(cwd)) {
+        hub.refresh(&configs);
+    }
+    Ok(configs
+        .into_iter()
+        .map(|config| {
+            let url = config.url().map(str::to_owned);
+            let status = hubs.iter().rev().find_map(|hub| {
+                hub.statuses().into_iter().find(|(name, _)| *name == config.name).map(|(_, status)| status)
+            });
+            McpServerAuth {
+                signed_in: url.as_deref().is_some_and(|url| runtime.auth.mcp_signed_in(url)),
+                needs_approval: config.needs_approval.then(|| command_line(&config.transport)).flatten(),
+                name: config.name,
+                url,
+                status,
+            }
+        })
+        .collect())
+}
+
+/// Retry `server` in running sessions, a failing one included.
+pub fn mcp_retry(server: &str) -> anyhow::Result<()> {
+    reconnect_everywhere(&*runtime()?, server);
+    Ok(())
+}
+
+/// Allow the project's local server `server` (configured for `cwd`) to run
+/// from now on, and start it in running sessions.
+pub fn mcp_allow(cwd: &Path, server: &str) -> anyhow::Result<()> {
+    let runtime = runtime()?;
+    let config = load_mcp_configs(cwd, &runtime.agent_dir)
+        .into_iter()
+        .find(|config| config.name == server)
+        .with_context(|| format!("no MCP server named {server}"))?;
+    allow_project_server(cwd, &runtime.agent_dir, &config)?;
+    for hub in runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade) {
+        hub.allow(server);
+    }
+    Ok(())
+}
+
+/// One configured MCP server's tools ([`mcp_tools`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpServerTools {
+    pub server: String,
+    pub tools: Vec<McpToolInfo>,
+    /// Why it has no tools (needs sign-in, failed, turned off).
+    pub error: Option<String>,
+}
+
+/// One tool of an MCP server.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+    /// Its input schema (a report destination's arguments come from it).
+    pub schema: Option<serde_json::Value>,
+}
+
+/// How long [`mcp_tools`] waits for servers it connects itself.
+const MCP_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Every MCP server configured for `cwd` with its tools, for the Flock flow
+/// editor's tool picker: from a running session's hub that runs exactly these
+/// servers, else from a short-lived one. Blocking (it may connect servers):
+/// call it off the UI thread.
+pub fn mcp_tools(cwd: &Path) -> anyhow::Result<Vec<McpServerTools>> {
+    let runtime = runtime()?;
+    let Some((hub, own)) = project_hub(&runtime, cwd) else { return Ok(Vec::new()) };
+    hub.wait_ready(MCP_LIST_WAIT);
+    let tools = hub.tool_list();
+    let servers = hub
+        .statuses()
+        .into_iter()
+        .map(|(server, status)| McpServerTools {
+            tools: tools
+                .iter()
+                .filter(|tool| tool.server == server)
+                .map(|tool| McpToolInfo {
+                    name: tool.name.clone(),
+                    description: tool.description.clone(),
+                    schema: Some(tool.schema.clone()),
+                })
+                .collect(),
+            error: match status {
+                McpStatus::Connected => None,
+                McpStatus::Connecting => Some("Still connecting".to_owned()),
+                McpStatus::NeedsSignIn => Some(format!("{server} needs sign-in (Settings › MCP)")),
+                McpStatus::Failed(error) => Some(error),
+                McpStatus::Disconnected(why) => Some(format!("Disconnected ({why}); dove reconnects it when it's used")),
+                McpStatus::NeedsApproval => Some(format!("{server} waits for your approval (Settings › MCP)")),
+                McpStatus::Disabled => Some("Turned off".to_owned()),
+            },
+            server,
+        })
+        .collect();
+    if own {
+        hub.shutdown(MCP_SHUTDOWN);
+    }
+    Ok(servers)
+}
+
+/// The MCP hub for `cwd`'s servers: a running session's that runs exactly
+/// them (`false`), else a new short-lived one (`true`: shut it down after).
+/// `None` when the project has no MCP servers.
+fn project_hub(runtime: &Runtime, cwd: &Path) -> Option<(Arc<McpHub>, bool)> {
+    let configs = load_mcp_configs(cwd, &runtime.agent_dir);
+    if configs.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = configs.iter().map(|config| config.name.clone()).collect();
+    let running = runtime
+        .hubs
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .rev()
+        .filter_map(Weak::upgrade)
+        .find(|hub| hub.statuses().into_iter().map(|(name, _)| name).collect::<Vec<_>>() == names);
+    Some(match running {
+        Some(hub) => (hub, false),
+        None => {
+            let auth = Some(runtime.mcp_auth.clone() as Arc<dyn McpAuth>);
+            (McpHub::start(configs, vec![cwd.to_path_buf()], auth), true)
+        },
+    })
+}
+
+/// The environment's problems with `flow` for a session in `cwd` (C01–C06:
+/// models in the list and signed in, effort they support, MCP servers set up,
+/// signed in and still offering the granted tools), for the Flock flow
+/// editor's validity pill. Blocking like [`mcp_tools`]: call it off the UI thread.
+pub fn check_flow(flow: &dove_flow::Flow, cwd: &Path) -> anyhow::Result<Vec<dove_flow::Problem>> {
+    let runtime = runtime()?;
+    let hub = project_hub(&runtime, cwd);
+    if let Some((hub, _)) = &hub {
+        hub.wait_ready(MCP_LIST_WAIT);
+    }
+    let problems = dove_agent::check_flow(flow, &runtime.catalog, &*runtime.auth, hub.as_ref().map(|(hub, _)| &**hub));
+    if let Some((hub, true)) = hub {
+        hub.shutdown(MCP_SHUTDOWN);
+    }
+    Ok(problems)
+}
+
+fn remote_server(cwd: &Path, server: &str) -> anyhow::Result<(Arc<Runtime>, String)> {
+    let runtime = runtime()?;
+    let config = load_mcp_configs(cwd, &runtime.agent_dir)
+        .into_iter()
+        .find(|config| config.name == server)
+        .with_context(|| format!("no MCP server named {server}"))?;
+    let url = config.url().with_context(|| format!("{server} is a local server; it has no sign-in"))?.to_owned();
+    Ok((runtime, url))
+}
+
+/// Sign in to the remote MCP server `server` (configured for `cwd`): the
+/// browser OAuth flow through `ui`, blocking until it finishes. Running
+/// sessions reconnect the server afterwards.
+pub fn mcp_login(cwd: &Path, server: &str, ui: &dyn LoginUi) -> anyhow::Result<()> {
+    let (runtime, url) = remote_server(cwd, server)?;
+    runtime.auth.mcp_login(&url, None, ui)?;
+    reconnect_everywhere(&runtime, server);
+    Ok(())
+}
+
+/// Forget the login for `server`; running sessions reconnect it (and then
+/// wait for a new sign-in).
+pub fn mcp_logout(cwd: &Path, server: &str) -> anyhow::Result<()> {
+    let (runtime, url) = remote_server(cwd, server)?;
+    runtime.auth.mcp_logout(&url)?;
+    reconnect_everywhere(&runtime, server);
+    Ok(())
+}
+
+fn reconnect_everywhere(runtime: &Runtime, server: &str) {
+    for hub in runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade) {
+        hub.reconnect(server);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installed_only_with_a_credential_or_local_model() {
+        assert_eq!(install_state(Ok(true)), (InstallState::Installed, Some(true)));
+        assert_eq!(
+            install_state(Ok(false)),
+            (InstallState::Unavailable("Sign in or add an API key".into()), Some(false))
+        );
+        let (state, signed_in) = install_state(Err(anyhow::anyhow!("no configuration directory")));
+        assert_eq!((state, signed_in), (InstallState::Unavailable("no configuration directory".into()), None));
+        assert!(agent_dir().is_some_and(|dir| dir.ends_with("dove/agent")));
+    }
+}

@@ -1,0 +1,34 @@
+[
+  {
+    "name": "cart > adds items",
+    "file": "C:/Users/dev/AppData/Local/Temp/dove-script-fixtures/vit/src/cart.test.js",
+    "location": {
+      "line": 4,
+      "column": 3
+    }
+  },
+  {
+    "name": "cart > totals",
+    "file": "C:/Users/dev/AppData/Local/Temp/dove-script-fixtures/vit/src/cart.test.js",
+    "location": {
+      "line": 8,
+      "column": 3
+    }
+  },
+  {
+    "name": "cart > discounts > applies percent",
+    "file": "C:/Users/dev/AppData/Local/Temp/dove-script-fixtures/vit/src/cart.test.js",
+    "location": {
+      "line": 14,
+      "column": 5
+    }
+  },
+  {
+    "name": "top level",
+    "file": "C:/Users/dev/AppData/Local/Temp/dove-script-fixtures/vit/src/cart.test.js",
+    "location": {
+      "line": 21,
+      "column": 1
+    }
+  }
+]

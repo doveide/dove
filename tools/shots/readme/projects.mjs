@@ -1,0 +1,310 @@
+// The README shots' demo projects under C:\dev: `tally`, a small Rust CLI
+// with two months of history (feature branches merged back, an experiment
+// left open, a stack of two branches checked out) and a few changes in the
+// working tree; and four lighter projects for the Projects sheet. Every
+// commit is by `Dove Demo <demo@example.com>`, dated in Oct/Nov 2026.
+//
+//   node tools/shots/readme/projects.mjs [--variant failing-test]
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DEMO = path.join(HERE, 'demo', 'tally');
+export const DEV = process.env.README_SHOTS_DEV ?? 'C:\\dev';
+
+const AUTHOR = ['Dove Demo', 'demo@example.com'];
+
+function gitIn(folder, args, date) {
+  const env = { ...process.env, GIT_AUTHOR_NAME: AUTHOR[0], GIT_AUTHOR_EMAIL: AUTHOR[1], GIT_COMMITTER_NAME: AUTHOR[0], GIT_COMMITTER_EMAIL: AUTHOR[1] };
+  if (date) Object.assign(env, { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date });
+  const result = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'init.defaultBranch=main', ...args], { cwd: folder, env, encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')} in ${folder}: ${result.stderr}`);
+  return result.stdout;
+}
+
+/** A repository driven commit by commit: files from a map, dated commits. */
+class Repo {
+  constructor(folder) {
+    this.folder = folder;
+    // The previous script's dove and language server may hold it a moment longer.
+    fs.rmSync(folder, { recursive: true, force: true, maxRetries: 40, retryDelay: 250 });
+    fs.mkdirSync(folder, { recursive: true });
+    gitIn(folder, ['init', '-q', '-b', 'main']);
+    gitIn(folder, ['config', 'user.name', AUTHOR[0]]);
+    gitIn(folder, ['config', 'user.email', AUTHOR[1]]);
+    gitIn(folder, ['config', 'core.autocrlf', 'false']);
+  }
+  put(files) {
+    for (const [file, text] of Object.entries(files)) {
+      const full = path.join(this.folder, ...file.split('/'));
+      if (text === null) {
+        fs.rmSync(full, { force: true });
+        continue;
+      }
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, text);
+    }
+    return this;
+  }
+  commit(date, message, files = {}) {
+    this.put(files);
+    gitIn(this.folder, ['add', '-A']);
+    gitIn(this.folder, ['commit', '-q', '-m', message], `${date}T${clock(message)} +0100`);
+    return this;
+  }
+  branch(name, from) {
+    gitIn(this.folder, ['checkout', '-q', '-b', name, ...(from ? [from] : [])]);
+    return this;
+  }
+  checkout(name) {
+    gitIn(this.folder, ['checkout', '-q', name]);
+    return this;
+  }
+  merge(date, name) {
+    gitIn(this.folder, ['merge', '-q', '--no-ff', '-m', `Merge branch '${name}'`, name], `${date}T${clock(name)} +0100`);
+    return this;
+  }
+  stage(...files) {
+    gitIn(this.folder, ['add', '--', ...files]);
+    return this;
+  }
+}
+
+/** A believable time of day for a commit, steady for its message. */
+function clock(seed) {
+  let hash = 0;
+  for (const c of seed) hash = (hash * 31 + c.charCodeAt(0)) >>> 0;
+  const minutes = 9 * 60 + (hash % (9 * 60));
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}:${String(hash % 60).padStart(2, '0')}`;
+}
+
+const demo = (file) => fs.readFileSync(path.join(DEMO, ...file.split('/')), 'utf8');
+
+/** `text` with each [pattern, replacement] applied; throws when a pattern doesn't match. */
+function edit(text, ...changes) {
+  for (const [pattern, replacement] of changes) {
+    const next = text.replace(pattern, replacement);
+    if (next === text) throw new Error(`no match for ${pattern}`);
+    text = next;
+  }
+  return text;
+}
+
+/** An item (fn, test, impl, arm) of the final source, cut out: from `start` to the next line starting with `end`. */
+const cut = (start, end = '    }\n\n') => [new RegExp(`${escape(start)}[\\s\\S]*?\\n${escape(end)}`), ''];
+const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const RECURRING = `//! Recurring entries: rent, subscriptions, the salary, written once.
+
+use crate::{date::Date, entry::Entry};
+
+/// How often an entry comes back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Every {
+    Week,
+    Month,
+}
+
+pub struct Recurring {
+    pub template: Entry,
+    pub every: Every,
+}
+
+impl Recurring {
+    /// The dates it falls on from \`start\` up to and including \`end\`.
+    pub fn dates(&self, start: Date, end: Date) -> Vec<Date> {
+        let mut dates = Vec::new();
+        let mut date = start;
+        while date <= end {
+            dates.push(date);
+            date = match self.every {
+                Every::Week => date.plus_days(7),
+                Every::Month => date.plus_months(1),
+            };
+        }
+        dates
+    }
+}
+`;
+
+const lock = (version) =>
+  `# This file is automatically @generated by Cargo.\n# It is not intended for manual editing.\nversion = 4\n\n[[package]]\nname = "tally"\nversion = "${version}"\n`;
+
+/** tally: the Rust project most shots show. `variant: 'failing-test'` breaks Money::percent's rounding in the working tree. */
+export function tally({ variant } = {}) {
+  const folder = path.join(DEV, 'tally');
+  const repo = new Repo(folder);
+  const money = demo('src/money.rs');
+  const date = demo('src/date.rs');
+  const report = demo('src/report.rs');
+  const main = demo('src/main.rs');
+  const parse = demo('src/parse.rs');
+  const entry = demo('src/entry.rs');
+  const lib = demo('src/lib.rs');
+  const exportRs = demo('src/export.rs');
+  const cargo = demo('Cargo.toml');
+  const readme = demo('README.md');
+
+  const moneyEarly = edit(
+    money,
+    cut('\n    /// `percent` of this amount', '    }\n'),
+    cut('\n    #[test]\n    fn percent_rounds', '    }\n'),
+    cut('\n    #[test]\n    fn split_negative', '    }\n'),
+    [/let \(each, rest\)[\s\S]*?\.collect\(\)/, 'vec![Money(self.0 / n); parts]'],
+  );
+  const moneySplit = edit(money, cut('\n    /// `percent` of this amount', '    }\n'), cut('\n    #[test]\n    fn percent_rounds', '    }\n'), cut('\n    #[test]\n    fn split_negative', '    }\n'));
+  const moneySplitTested = edit(money, cut('\n    /// `percent` of this amount', '    }\n'), cut('\n    #[test]\n    fn percent_rounds', '    }\n'));
+  const dateEarly = edit(date, cut('impl Month {', '}\n\n'), cut('impl FromStr for Month {', '}\n\n'), cut('const MONTH_NAMES', '];\n\n'), cut('\n    #[test]\n    fn months_roll_over', '    }\n'));
+  const dateMonthArg = edit(date, cut('impl Month {', '}\n\n'), cut('const MONTH_NAMES', '];\n\n'), cut('\n    #[test]\n    fn months_roll_over', '    }\n'));
+  const parseEarly = edit(parse, cut('    /// The month of the latest entry'));
+  const reportEarly = edit(report, [/&self\.month\.name\(\)/, '&self.month.to_string()']);
+  const mainEarly = edit(
+    main,
+    [/ \| csv YYYY-MM \| check\]/, ']'],
+    [/\[\] \| \["report"\] => \{[\s\S]*?\n        \}\n/, ''],
+    [/        \["csv", month\].*\n/, ''],
+    [/        \["check"\].*\n/, ''],
+    [/use tally::\{Month, Report, export, parse\};/, 'use tally::{Report, export, parse};'],
+  );
+  const mainMonthArg = edit(main, [/ \| check\]/, ']'], [/\[\] \| \["report"\] => \{[\s\S]*?\n        \}\n/, ''], [/        \["check"\].*\n/, '']);
+  const mainLatest = edit(main, [/ \| check\]/, ']'], [/        \["check"\].*\n/, '']);
+
+  repo
+    .commit('2026-10-05', 'Start tally: amounts of money in cents', {
+      'Cargo.toml': edit(cargo, [/0\.4\.0/, '0.1.0']),
+      '.gitignore': demo('.gitignore'),
+      'Cargo.lock': lock('0.1.0'),
+      'README.md': '# tally\n\nPlain-text budgets.\n',
+      'src/lib.rs': '//! tally: plain-text budgets.\n\npub mod money;\n\npub use money::Money;\n',
+      'src/money.rs': moneyEarly,
+    })
+    .commit('2026-10-07', 'Parse ledger lines into entries', {
+      'src/date.rs': dateEarly,
+      'src/entry.rs': edit(entry, cut('\n    pub fn has_tag', '    }\n')),
+      'src/parse.rs': parseEarly,
+      'src/lib.rs': edit(lib, [/pub mod budget;\n/, ''], [/pub mod export;\n/, ''], [/pub mod report;\n/, ''], [/pub use budget.*\n/, ''], [/pub use report.*\n/, '']),
+    })
+    .commit('2026-10-09', 'Add the report command', {
+      'src/report.rs': reportEarly,
+      'src/main.rs': mainEarly,
+      'src/lib.rs': edit(lib, [/pub mod budget;\n/, ''], [/pub mod export;\n/, ''], [/pub use budget.*\n/, '']),
+    })
+    .branch('feature/budgets')
+    .commit('2026-10-12', 'Budgets: monthly limits per category', {
+      'src/budget.rs': demo('src/budget.rs'),
+      'src/lib.rs': edit(lib, [/pub mod export;\n/, '']),
+    })
+    .commit('2026-10-14', 'Show budget bars in the report', { 'src/report.rs': edit(reportEarly, [/BAR_WIDTH: i64 = 20/, 'BAR_WIDTH: i64 = 24']) })
+    .checkout('main')
+    .commit('2026-10-13', 'README: describe the ledger format', { 'README.md': edit(readme, [/\n## Building[\s\S]*/, '']) })
+    .merge('2026-10-15', 'feature/budgets')
+    .branch('fix/split-remainder')
+    .commit('2026-10-19', 'Money::split hands the remainder to the first parts', { 'src/money.rs': moneySplit })
+    .commit('2026-10-20', 'Test split with negative amounts', { 'src/money.rs': moneySplitTested })
+    .checkout('main')
+    .commit('2026-10-21', 'Tags after the amount', { 'src/entry.rs': entry })
+    .merge('2026-10-22', 'fix/split-remainder')
+    .branch('feature/csv')
+    .commit('2026-10-27', 'Export a month as CSV', {
+      'src/export.rs': edit(exportRs, [/quoted\(&entry\.payee\)/, 'entry.payee'], cut('/// A field as CSV writes it', '}\n\n'), cut('\n#[cfg(test)]', '}\n')),
+      'src/lib.rs': lib,
+    })
+    .commit('2026-10-29', 'Quote payees that hold a comma', { 'src/export.rs': exportRs })
+    .checkout('main')
+    .commit('2026-10-30', 'Example ledger for November', { 'examples/november.ledger': demo('examples/november.ledger') })
+    .commit('2026-11-03', 'Integration tests for the monthly report', { 'tests/report.rs': demo('tests/report.rs'), 'src/report.rs': reportEarly })
+    .merge('2026-11-05', 'feature/csv')
+    .commit('2026-11-06', 'Test the CSV export against the example ledger', { 'tests/export.rs': demo('tests/export.rs') })
+    .commit('2026-11-10', 'Money::percent rounds half away from zero', { 'src/money.rs': money, 'README.md': readme })
+    .branch('experiment/recurring')
+    .commit('2026-11-12', 'Recurring entries: a first sketch', { 'src/recurring.rs': edit(RECURRING, [/ +Every::Week => date\.plus_days\(7\),\n/, ''], [/    Week,\n/, '']) })
+    .commit('2026-11-14', 'Recurring: weekly as well as monthly', { 'src/recurring.rs': RECURRING })
+    .checkout('main')
+    .branch('report/month-arg')
+    .commit('2026-11-17', 'report takes a month: tally <ledger> report 2026-10', { 'src/main.rs': mainMonthArg, 'src/date.rs': dateMonthArg })
+    .commit('2026-11-19', 'Month names in the report header', { 'src/date.rs': date, 'src/report.rs': report })
+    .branch('report/latest-month')
+    .commit('2026-11-24', 'Report the latest month by default', { 'src/main.rs': mainLatest, 'src/parse.rs': parse })
+    .commit('2026-11-26', 'Add tally check', { 'src/main.rs': main, 'Cargo.toml': cargo, 'Cargo.lock': lock('0.4.0') });
+
+  // Uncommitted work: the report sorted by spending with each category's share,
+  // and a `budgets` command (staged), its README line half staged.
+  const mainNext = edit(
+    main,
+    [/csv YYYY-MM \| check\]/, 'csv YYYY-MM | budgets | check]'],
+    [
+      /        \["check"\]/,
+      '        ["budgets"] => Ok(ledger\n            .budgets\n            .iter()\n            .map(|budget| format!("{:<14}{:>10}\\n", budget.category, budget.limit))\n            .collect()),\n        ["check"]',
+    ],
+  );
+  repo.put({ 'src/main.rs': mainNext }).stage('src/main.rs');
+  const readmeStaged = edit(readme, [/tally november\.ledger check\n/, 'tally november.ledger budgets\ntally november.ledger check\n']);
+  repo.put({ 'README.md': readmeStaged }).stage('README.md');
+  repo.put({
+    'README.md': edit(readmeStaged, [/\n\n## The ledger/, '\n\nThe report lists categories by what they cost, largest first.\n\n## The ledger']),
+    'src/report.rs': edit(
+      report,
+      [/        let rows = spent\n/, '        let mut rows: Vec<Row> = spent\n'],
+      [/            \.collect\(\);\n        Report \{/, '            .collect();\n        rows.sort_by(|a, b| b.spent.cmp(&a.spent));\n        Report {'],
+      [/    pub fn net\(&self\) -> Money \{\n        self\.income - self\.total_spent\(\)\n    \}\n/, '    pub fn net(&self) -> Money {\n        self.income - self.total_spent()\n    }\n\n    /// `row`\'s share of everything spent, in whole percent.\n    pub fn share(&self, row: &Row) -> i64 {\n        row.spent.cents() * 100 / self.total_spent().cents().max(1)\n    }\n'],
+    ),
+  });
+  if (variant === 'failing-test') {
+    repo.put({ 'src/money.rs': edit(money, [/        Money\(\(scaled \+ scaled\.signum\(\) \* 50\) \/ 100\)/, '        Money(scaled / 100)']) });
+  }
+  return folder;
+}
+
+/** The lighter projects the Projects sheet lists next to tally. */
+export function others() {
+  const shop = new Repo(path.join(DEV, 'corner-shop'));
+  shop
+    .commit('2026-11-02', 'Corner shop: catalogue and cart', {
+      'package.json': JSON.stringify({ name: 'corner-shop', version: '0.3.0', private: true, type: 'module', scripts: { dev: 'node --watch src/server.ts', test: 'node --test' } }, null, 2) + '\n',
+      'src/server.ts': "import { createServer } from 'node:http';\nimport { catalogue } from './catalogue.ts';\n\ncreateServer((req, res) => {\n  res.setHeader('content-type', 'application/json');\n  res.end(JSON.stringify(catalogue));\n}).listen(5173);\n",
+      'src/catalogue.ts': "export const catalogue = [\n  { id: 'tea', name: 'Breakfast tea', price: 450 },\n  { id: 'jam', name: 'Plum jam', price: 380 },\n];\n",
+      'src/cart.ts': "export type Line = { id: string; quantity: number; price: number };\n\nexport const total = (lines: Line[]) => lines.reduce((sum, line) => sum + line.quantity * line.price, 0);\n",
+      'README.md': '# corner-shop\n\nA small web shop: catalogue, cart, checkout.\n',
+    })
+    .commit('2026-11-21', 'Checkout page', { 'web/checkout.html': '<!doctype html>\n<title>Checkout</title>\n<main id="cart"></main>\n' })
+    .branch('feat/discount-codes')
+    .commit('2026-11-28', 'Discount codes in the cart', { 'src/discount.ts': "export const discounts: Record<string, number> = { AUTUMN20: 20 };\n" })
+    .put({ 'src/cart.ts': "import { discounts } from './discount.ts';\n\nexport type Line = { id: string; quantity: number; price: number };\n\nexport const total = (lines: Line[], code?: string) => {\n  const sum = lines.reduce((sum, line) => sum + line.quantity * line.price, 0);\n  return code && discounts[code] ? Math.round(sum * (100 - discounts[code]) / 100) : sum;\n};\n" });
+
+  const atlas = new Repo(path.join(DEV, 'atlas'));
+  atlas
+    .commit('2026-10-18', 'Tile server skeleton', {
+      'go.mod': 'module example.com/atlas\n\ngo 1.23\n',
+      'main.go': 'package main\n\nimport (\n\t"log"\n\t"net/http"\n\n\t"example.com/atlas/internal/tiles"\n)\n\nfunc main() {\n\thttp.Handle("/tiles/", tiles.Handler())\n\tlog.Fatal(http.ListenAndServe(":8080", nil))\n}\n',
+      'internal/tiles/tiles.go': 'package tiles\n\nimport "net/http"\n\n// Handler serves map tiles by z/x/y.\nfunc Handler() http.Handler {\n\treturn http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tw.Header().Set("Cache-Control", "max-age=86400")\n\t})\n}\n',
+      'README.md': '# atlas\n\nA map tile server.\n',
+    })
+    .commit('2026-11-25', 'Cache tiles on disk', { 'internal/tiles/cache.go': 'package tiles\n\n// Cache keeps rendered tiles on disk.\ntype Cache struct {\n\tDir string\n}\n' });
+
+  const pipe = new Repo(path.join(DEV, 'pixel-pipe'));
+  pipe
+    .commit('2026-11-08', 'Resize and convert images in a pipeline', {
+      'pyproject.toml': '[project]\nname = "pixel-pipe"\nversion = "0.2.0"\nrequires-python = ">=3.11"\n',
+      'pixel_pipe/__init__.py': '"""Image pipelines: resize, convert, watermark."""\n',
+      'pixel_pipe/steps.py': 'def resize(image, width):\n    """Scale `image` to `width`, keeping its aspect ratio."""\n    height = round(image.height * width / image.width)\n    return image.resize((width, height))\n',
+      'README.md': '# pixel-pipe\n\nImage pipelines from the command line.\n',
+    })
+    .branch('watermark')
+    .commit('2026-11-30', 'Watermark step', { 'pixel_pipe/watermark.py': 'def watermark(image, text):\n    """Stamp `text` in the bottom right corner."""\n    return image\n' });
+
+  const notes = new Repo(path.join(DEV, 'field-notes'));
+  notes.commit('2026-11-15', 'Notes from the field', {
+    'README.md': '# field-notes\n\nA small static site of trail notes.\n',
+    'posts/2026-11-hills.md': '# Hills in November\n\nFog until noon, then clear.\n',
+  });
+  return ['corner-shop', 'atlas', 'pixel-pipe', 'field-notes'].map((name) => path.join(DEV, name));
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const variant = args.includes('--variant') ? args[args.indexOf('--variant') + 1] : undefined;
+  console.log(tally({ variant }));
+  for (const folder of others()) console.log(folder);
+}

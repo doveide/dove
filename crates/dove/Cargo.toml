@@ -1,0 +1,89 @@
+[package]
+name = "dove"
+description = "A native Rust IDE"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dove"
+path = "src/main.rs"
+
+[dependencies]
+dove-terminal.workspace = true
+dove-git.workspace = true
+# Change sets (src/changes): file facts, rename pairing and per-file line counts.
+dove-diff.workspace = true
+# Review threads on the Changes surface (src/panes/review): the model, its anchors and its saved form.
+dove-review.workspace = true
+dove-agents.workspace = true
+# Flock's credentials, catalog and roles for the sign-in and models sheets.
+dove-agent.workspace = true
+# Flock flows: the editor, the live view and the Advanced card read and write them.
+dove-flow.workspace = true
+dove-llm.workspace = true
+dove-build.workspace = true
+# The debugger: DAP sessions, adapters (and their installs), launch configurations.
+dove-dap.workspace = true
+# The test explorer's runners (cargo, go, CTest, pytest, node, dotnet, custom).
+dove-tests.workspace = true
+# The profiler: recording (samply, Go pprof, py-spy, dotnet-trace) and one profile model.
+dove-profile.workspace = true
+# Disassembly and loop analysis: llvm-objdump, DWARF/PDB lines, loops, llvm-mca.
+dove-disasm.workspace = true
+dove-lsp.workspace = true
+# Push-to-talk in the agent composer: microphone and local whisper.cpp.
+dove-voice.workspace = true
+# Remote hosts and the persistence daemon (`dove --daemon`) that owns terminal PTYs.
+dove-remote.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+dove-home.workspace = true
+# Flock flows' On file save globs (src/flow_triggers.rs).
+globset.workspace = true
+ignore.workspace = true
+# Window screenshots for the agent's `screenshot` tool (src/capture.rs),
+# pasted clipboard images (often BMP on Windows) re-encoded as PNG for the
+# composer, and the browser live view's screencast frames (JPEG).
+# gpui already builds image 0.25 with these formats, so this adds nothing new.
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "ico", "pnm", "jpeg"] }
+log.workspace = true
+nucleo-matcher.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smol.workspace = true
+
+[features]
+# Test builds only (the automation harness): under DOVE_AUTOMATION=1,
+# DOVE_DEV_LOGINS=1 runs scripted provider sign-ins
+# (src/settings_sheet/providers/flows.rs). Never in a release build.
+dev-logins = []
+
+# Window and taskbar icon that follows dove's theme (src/win_icon.rs). Same versions
+# and only features gpui-pre-windows already enables, so nothing extra builds.
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+# The frame tap (a dove patch) the automation `record` reads frames from
+# (src/automation/record.rs); already built for gpui.
+gpui-pre-windows = "=0.3.12"
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_SystemInformation",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+# GPUI's test app (TestAppContext) for tests that drive entities and windows.
+# The same gpui-pre (patched to vendor/gpui-pre) under another name, so it does
+# not clash with the `gpui` that `gpui_kit::*` brings in.
+[dev-dependencies]
+gpui-test = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }

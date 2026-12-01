@@ -1,0 +1,18 @@
+// A tiny script: the format in README.md. Paths are relative to the repository root.
+{"setup": {"flows": ["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"], "env": {}, "settings": {}}}
+
+// The test window is 1600x1000 logical px.
+{"until": "view", "matches": "^(code|flow)$", "timeout": 20000}
+{"expect": "window.width", "equals": 1600}
+{"save_state": "start"}
+
+// Drive it like a user: any automation command goes as is.
+{"cmd": "key", "keys": "escape"}
+{"sleep": 200}
+{"expect_state": "start", "path": "window"}
+
+// The window now, next to the editor design (regions in the design's logical px).
+{"shot": "example", "design": "editor", "regions": {"top bar": [0, 0, 1600, 48], "palette": [0, 48, 240, 952]}}
+
+// Nothing animates while nobody touches it.
+{"idle": 1000}

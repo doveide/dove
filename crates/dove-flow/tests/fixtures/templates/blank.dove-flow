@@ -1,0 +1,119 @@
+{
+  "format": "dove-flow",
+  "version": 1,
+  "id": "",
+  "name": "Blank",
+  "summary": "",
+  "rev": 0,
+  "limits": {
+    "budget": null,
+    "maxAgents": 32,
+    "maxDepth": 2
+  },
+  "talk": "wired",
+  "graph": {
+    "nodes": [
+      {
+        "id": "n1",
+        "at": [
+          0.0,
+          30.0
+        ],
+        "kind": "onPrompt"
+      },
+      {
+        "id": "n2",
+        "at": [
+          216.0,
+          0.0
+        ],
+        "kind": "teamLead",
+        "role": "Orchestrator",
+        "model": "@lead",
+        "effort": null,
+        "purpose": "Plans the work and hands it to the agents you add.",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles",
+            "web"
+          ],
+          "mcp": "all"
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n3",
+        "at": [
+          496.0,
+          30.0
+        ],
+        "kind": "reportToYou",
+        "chat": true,
+        "destinations": [],
+        "when": "always"
+      }
+    ],
+    "wires": [
+      {
+        "id": "w1",
+        "kind": "runsNext",
+        "from": {
+          "node": "n1",
+          "port": "then"
+        },
+        "to": {
+          "node": "n2",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w2",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n1",
+          "port": "task"
+        },
+        "to": {
+          "node": "n2",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w3",
+        "kind": "runsNext",
+        "from": {
+          "node": "n2",
+          "port": "then"
+        },
+        "to": {
+          "node": "n3",
+          "port": "report"
+        }
+      },
+      {
+        "id": "w4",
+        "kind": "results",
+        "from": {
+          "node": "n2",
+          "port": "result"
+        },
+        "to": {
+          "node": "n3",
+          "port": "results"
+        }
+      }
+    ]
+  },
+  "swarms": {},
+  "template": "blank"
+}

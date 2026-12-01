@@ -1,0 +1,616 @@
+{
+  "format": "dove-flow",
+  "version": 1,
+  "id": "",
+  "name": "Research + build",
+  "summary": "Two swarms: researchers feed a build team; a synthesizer merges both.",
+  "rev": 0,
+  "limits": {
+    "budget": 10.0,
+    "maxAgents": 16,
+    "maxDepth": 2
+  },
+  "talk": "wired",
+  "graph": {
+    "nodes": [
+      {
+        "id": "n1",
+        "at": [
+          0.0,
+          400.0
+        ],
+        "kind": "onPrompt"
+      },
+      {
+        "id": "n2",
+        "at": [
+          216.0,
+          400.0
+        ],
+        "kind": "parallel",
+        "lanes": 2
+      },
+      {
+        "id": "n3",
+        "at": [
+          432.0,
+          160.0
+        ],
+        "kind": "swarm",
+        "swarm": "research"
+      },
+      {
+        "id": "n4",
+        "at": [
+          432.0,
+          600.0
+        ],
+        "kind": "swarm",
+        "swarm": "build"
+      },
+      {
+        "id": "n5",
+        "at": [
+          776.0,
+          400.0
+        ],
+        "kind": "waitForAll",
+        "inputs": 2
+      },
+      {
+        "id": "n6",
+        "at": [
+          1000.0,
+          400.0
+        ],
+        "kind": "agent",
+        "role": "Synthesizer",
+        "model": "anthropic/claude-opus-5-5",
+        "effort": "high",
+        "purpose": "Merges the research findings and the build team's result into one answer.",
+        "instructions": "Say what was built, what the research changed, and what is left.",
+        "tools": {
+          "builtin": [],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "n7",
+        "at": [
+          1272.0,
+          410.0
+        ],
+        "kind": "reportToYou",
+        "chat": true,
+        "destinations": [
+          {
+            "server": "slack",
+            "tool": "post_message",
+            "args": {
+              "channel": "#eng",
+              "text": "{summary}"
+            },
+            "content": "summary",
+            "enabled": true,
+            "when": null
+          },
+          {
+            "server": "linear",
+            "tool": "create_issue",
+            "args": {
+              "description": "{report}",
+              "team": "ENG",
+              "title": "{flow} failed"
+            },
+            "content": "full",
+            "enabled": false,
+            "when": "onFailure"
+          }
+        ],
+        "when": "always"
+      }
+    ],
+    "wires": [
+      {
+        "id": "w1",
+        "kind": "runsNext",
+        "from": {
+          "node": "n1",
+          "port": "then"
+        },
+        "to": {
+          "node": "n2",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w2",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n1",
+          "port": "task"
+        },
+        "to": {
+          "node": "n2",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w3",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n2",
+          "port": "a"
+        },
+        "to": {
+          "node": "n3",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w4",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "n2",
+          "port": "b"
+        },
+        "to": {
+          "node": "n4",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w5",
+        "kind": "results",
+        "from": {
+          "node": "n3",
+          "port": "findings"
+        },
+        "to": {
+          "node": "n5",
+          "port": "a"
+        }
+      },
+      {
+        "id": "w6",
+        "kind": "results",
+        "from": {
+          "node": "n4",
+          "port": "result"
+        },
+        "to": {
+          "node": "n5",
+          "port": "b"
+        }
+      },
+      {
+        "id": "w7",
+        "kind": "runsNext",
+        "from": {
+          "node": "n5",
+          "port": "then"
+        },
+        "to": {
+          "node": "n6",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w8",
+        "kind": "results",
+        "from": {
+          "node": "n5",
+          "port": "all"
+        },
+        "to": {
+          "node": "n6",
+          "port": "inputs"
+        }
+      },
+      {
+        "id": "w9",
+        "kind": "runsNext",
+        "from": {
+          "node": "n6",
+          "port": "then"
+        },
+        "to": {
+          "node": "n7",
+          "port": "report"
+        }
+      },
+      {
+        "id": "w10",
+        "kind": "results",
+        "from": {
+          "node": "n6",
+          "port": "result"
+        },
+        "to": {
+          "node": "n7",
+          "port": "results"
+        }
+      },
+      {
+        "id": "w11",
+        "kind": "canTalk",
+        "from": {
+          "node": "n3",
+          "port": "talk"
+        },
+        "to": {
+          "node": "n4",
+          "port": "talk"
+        }
+      }
+    ]
+  },
+  "swarms": {
+    "build": {
+      "name": "Build swarm",
+      "graph": {
+        "nodes": [
+          {
+            "id": "b1",
+            "at": [
+              0.0,
+              80.0
+            ],
+            "kind": "swarmInput"
+          },
+          {
+            "id": "b2",
+            "at": [
+              216.0,
+              80.0
+            ],
+            "kind": "teamLead",
+            "role": "Build lead",
+            "model": "openai/gpt-6-astra",
+            "effort": "high",
+            "purpose": "Leads the build: plans the change, hands it to C++ coders and the tests agent, checks the result.",
+            "instructions": "",
+            "tools": {
+              "builtin": [
+                "terminal"
+              ],
+              "mcp": {}
+            },
+            "limits": {
+              "copies": 1,
+              "budgetPerTask": null,
+              "ownWorktree": false,
+              "merge": null
+            },
+            "output": null,
+            "definition": null,
+            "parentPicksModel": false
+          },
+          {
+            "id": "b3",
+            "at": [
+              472.0,
+              0.0
+            ],
+            "kind": "agent",
+            "role": "C++ coder",
+            "model": "openai/gpt-6-astra",
+            "effort": "medium",
+            "purpose": "Implements one slice of the C++ change it is handed.",
+            "instructions": "",
+            "tools": {
+              "builtin": [
+                "terminal",
+                "editFiles"
+              ],
+              "mcp": {}
+            },
+            "limits": {
+              "copies": 3,
+              "budgetPerTask": 1.0,
+              "ownWorktree": true,
+              "merge": null
+            },
+            "output": null,
+            "definition": null,
+            "parentPicksModel": false
+          },
+          {
+            "id": "b4",
+            "at": [
+              472.0,
+              160.0
+            ],
+            "kind": "agent",
+            "role": "Tests agent",
+            "model": "openai/gpt-6-astra",
+            "effort": "medium",
+            "purpose": "Writes and runs the tests for the change and reports what fails.",
+            "instructions": "",
+            "tools": {
+              "builtin": [
+                "terminal",
+                "editFiles"
+              ],
+              "mcp": {}
+            },
+            "limits": {
+              "copies": 1,
+              "budgetPerTask": 1.0,
+              "ownWorktree": false,
+              "merge": null
+            },
+            "output": null,
+            "definition": null,
+            "parentPicksModel": false
+          },
+          {
+            "id": "b5",
+            "at": [
+              712.0,
+              80.0
+            ],
+            "kind": "swarmOutput",
+            "outputs": [
+              "result"
+            ]
+          }
+        ],
+        "wires": [
+          {
+            "id": "v1",
+            "kind": "handsWorkTo",
+            "from": {
+              "node": "b1",
+              "port": "task"
+            },
+            "to": {
+              "node": "b2",
+              "port": "task"
+            }
+          },
+          {
+            "id": "v2",
+            "kind": "handsWorkTo",
+            "from": {
+              "node": "b2",
+              "port": "hands"
+            },
+            "to": {
+              "node": "b3",
+              "port": "task"
+            }
+          },
+          {
+            "id": "v3",
+            "kind": "handsWorkTo",
+            "from": {
+              "node": "b2",
+              "port": "hands"
+            },
+            "to": {
+              "node": "b4",
+              "port": "task"
+            }
+          },
+          {
+            "id": "v4",
+            "kind": "results",
+            "from": {
+              "node": "b2",
+              "port": "result"
+            },
+            "to": {
+              "node": "b5",
+              "port": "result"
+            }
+          },
+          {
+            "id": "v5",
+            "kind": "runsNext",
+            "from": {
+              "node": "b2",
+              "port": "then"
+            },
+            "to": {
+              "node": "b5",
+              "port": "done"
+            }
+          }
+        ]
+      }
+    },
+    "research": {
+      "name": "Research swarm",
+      "graph": {
+        "nodes": [
+          {
+            "id": "s1",
+            "at": [
+              0.0,
+              80.0
+            ],
+            "kind": "swarmInput"
+          },
+          {
+            "id": "s2",
+            "at": [
+              216.0,
+              80.0
+            ],
+            "kind": "teamLead",
+            "role": "Research lead",
+            "model": "anthropic/claude-opus-5-5",
+            "effort": "xhigh",
+            "purpose": "Leads the research: splits the question, hands it to researchers and docs readers, merges what they find.",
+            "instructions": "",
+            "tools": {
+              "builtin": [
+                "web"
+              ],
+              "mcp": {}
+            },
+            "limits": {
+              "copies": 1,
+              "budgetPerTask": null,
+              "ownWorktree": false,
+              "merge": null
+            },
+            "output": null,
+            "definition": null,
+            "parentPicksModel": false
+          },
+          {
+            "id": "s3",
+            "at": [
+              472.0,
+              0.0
+            ],
+            "kind": "agent",
+            "role": "Researcher",
+            "model": "deepseek/deepseek-v4.1-flash",
+            "effort": null,
+            "purpose": "Answers one narrow question about the codebase with paths and line ranges.",
+            "instructions": "",
+            "tools": {
+              "builtin": [],
+              "mcp": {}
+            },
+            "limits": {
+              "copies": 8,
+              "budgetPerTask": 0.1,
+              "ownWorktree": false,
+              "merge": null
+            },
+            "output": null,
+            "definition": null,
+            "parentPicksModel": false
+          },
+          {
+            "id": "s4",
+            "at": [
+              472.0,
+              160.0
+            ],
+            "kind": "agent",
+            "role": "Docs reader",
+            "model": "openai/gpt-6-mini",
+            "effort": null,
+            "purpose": "Reads external docs and changelogs on the web and reports what matters for the task.",
+            "instructions": "",
+            "tools": {
+              "builtin": [
+                "web"
+              ],
+              "mcp": {}
+            },
+            "limits": {
+              "copies": 4,
+              "budgetPerTask": 0.1,
+              "ownWorktree": false,
+              "merge": null
+            },
+            "output": null,
+            "definition": null,
+            "parentPicksModel": false
+          },
+          {
+            "id": "s5",
+            "at": [
+              712.0,
+              80.0
+            ],
+            "kind": "swarmOutput",
+            "outputs": [
+              "findings"
+            ]
+          }
+        ],
+        "wires": [
+          {
+            "id": "v1",
+            "kind": "handsWorkTo",
+            "from": {
+              "node": "s1",
+              "port": "task"
+            },
+            "to": {
+              "node": "s2",
+              "port": "task"
+            }
+          },
+          {
+            "id": "v2",
+            "kind": "handsWorkTo",
+            "from": {
+              "node": "s2",
+              "port": "hands"
+            },
+            "to": {
+              "node": "s3",
+              "port": "task"
+            }
+          },
+          {
+            "id": "v3",
+            "kind": "handsWorkTo",
+            "from": {
+              "node": "s2",
+              "port": "hands"
+            },
+            "to": {
+              "node": "s4",
+              "port": "task"
+            }
+          },
+          {
+            "id": "v4",
+            "kind": "results",
+            "from": {
+              "node": "s3",
+              "port": "result"
+            },
+            "to": {
+              "node": "s5",
+              "port": "findings"
+            }
+          },
+          {
+            "id": "v5",
+            "kind": "results",
+            "from": {
+              "node": "s4",
+              "port": "result"
+            },
+            "to": {
+              "node": "s5",
+              "port": "findings"
+            }
+          },
+          {
+            "id": "v6",
+            "kind": "runsNext",
+            "from": {
+              "node": "s2",
+              "port": "then"
+            },
+            "to": {
+              "node": "s5",
+              "port": "done"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "template": "research-build"
+}

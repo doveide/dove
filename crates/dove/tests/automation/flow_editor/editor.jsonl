@@ -1,0 +1,12 @@
+// The editor on the Reverse engineering flow with IDA Agent selected, beside flock-flow-editor.png; then 0 frames at rest.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/reverse-engineering.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c01"}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"expect":"workspace.flowEditor.name","equals":"Reverse engineering"}
+{"sleep":500}
+{"click_node":"n5"}
+{"until":"workspace.flowEditor.selection.nodes","equals":["n5"]}
+{"cmd":"move","x":1580,"y":600}
+{"sleep":400}
+{"shot":"editor","design":"editor"}
+{"idle":1000}

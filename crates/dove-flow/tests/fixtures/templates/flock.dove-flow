@@ -1,0 +1,230 @@
+{
+  "format": "dove-flow",
+  "version": 1,
+  "id": "",
+  "name": "Flock",
+  "summary": "Lead + workers, a runner and a reviewer.",
+  "rev": 0,
+  "limits": {
+    "budget": null,
+    "maxAgents": 32,
+    "maxDepth": 2
+  },
+  "talk": "open",
+  "graph": {
+    "nodes": [
+      {
+        "id": "prompt",
+        "at": [
+          0.0,
+          120.0
+        ],
+        "kind": "onPrompt"
+      },
+      {
+        "id": "lead",
+        "at": [
+          240.0,
+          96.0
+        ],
+        "kind": "teamLead",
+        "role": "Flock",
+        "model": "@lead",
+        "effort": null,
+        "purpose": "Orchestrates, plans and makes the hard calls; the session's own agent",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles",
+            "debugger",
+            "browser",
+            "computer",
+            "web"
+          ],
+          "mcp": "all"
+        },
+        "limits": {
+          "copies": 1,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": null,
+        "parentPicksModel": false
+      },
+      {
+        "id": "worker",
+        "at": [
+          560.0,
+          0.0
+        ],
+        "kind": "agent",
+        "role": "worker",
+        "model": "@worker",
+        "effort": null,
+        "purpose": "Makes changes in the project: implements features, fixes bugs, refactors, writes tests. Reads, edits, builds and tests; the default agent.",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal",
+            "editFiles",
+            "web"
+          ],
+          "mcp": "all"
+        },
+        "limits": {
+          "copies": 32,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": "worker",
+        "parentPicksModel": false
+      },
+      {
+        "id": "runner",
+        "at": [
+          560.0,
+          160.0
+        ],
+        "kind": "agent",
+        "role": "runner",
+        "model": "@runner",
+        "effort": null,
+        "purpose": "Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick.",
+        "instructions": "",
+        "tools": {
+          "builtin": [],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 32,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": "runner",
+        "parentPicksModel": false
+      },
+      {
+        "id": "reviewer",
+        "at": [
+          560.0,
+          320.0
+        ],
+        "kind": "agent",
+        "role": "reviewer",
+        "model": "@reviewer",
+        "effort": null,
+        "purpose": "Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix.",
+        "instructions": "",
+        "tools": {
+          "builtin": [
+            "terminal"
+          ],
+          "mcp": {}
+        },
+        "limits": {
+          "copies": 32,
+          "budgetPerTask": null,
+          "ownWorktree": false,
+          "merge": null
+        },
+        "output": null,
+        "definition": "reviewer",
+        "parentPicksModel": false
+      },
+      {
+        "id": "report",
+        "at": [
+          880.0,
+          120.0
+        ],
+        "kind": "reportToYou",
+        "chat": true,
+        "destinations": [],
+        "when": "always"
+      }
+    ],
+    "wires": [
+      {
+        "id": "w1",
+        "kind": "runsNext",
+        "from": {
+          "node": "prompt",
+          "port": "then"
+        },
+        "to": {
+          "node": "lead",
+          "port": "start"
+        }
+      },
+      {
+        "id": "w2",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "prompt",
+          "port": "task"
+        },
+        "to": {
+          "node": "lead",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w3",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "lead",
+          "port": "hands"
+        },
+        "to": {
+          "node": "worker",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w4",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "lead",
+          "port": "hands"
+        },
+        "to": {
+          "node": "runner",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w5",
+        "kind": "handsWorkTo",
+        "from": {
+          "node": "lead",
+          "port": "hands"
+        },
+        "to": {
+          "node": "reviewer",
+          "port": "task"
+        }
+      },
+      {
+        "id": "w6",
+        "kind": "runsNext",
+        "from": {
+          "node": "lead",
+          "port": "then"
+        },
+        "to": {
+          "node": "report",
+          "port": "report"
+        }
+      }
+    ]
+  },
+  "swarms": {},
+  "template": "flock"
+}

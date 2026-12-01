@@ -1,0 +1,227 @@
+use core::prelude::v1::test;
+use std::time::Instant;
+
+use super::*;
+
+struct Fixture {
+    events: Arc<Mutex<Vec<Event>>>,
+    desk: Arc<Desk>,
+}
+
+fn fixture() -> Fixture {
+    let events: Arc<Mutex<Vec<Event>>> = Arc::default();
+    let sink = events.clone();
+    let emit: Emit = Arc::new(move |event| sink.lock().unwrap().push(event));
+    Fixture { desk: Desk::new(emit), events }
+}
+
+impl Fixture {
+    fn budget(&self, limit: Option<f64>) -> Budget {
+        let sink = self.events.clone();
+        let emit: Emit = Arc::new(move |event| sink.lock().unwrap().push(event));
+        Budget::new("run-1".into(), "Research + build".into(), limit, emit, Some(self.desk.clone()))
+    }
+
+    fn states(&self) -> Vec<BudgetState> {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Flow(FlowEvent::Budget { state, .. }) => Some(*state),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The question on screen, waiting up to 5 s for it.
+    fn question(&self) -> Approval {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let shown = self.events.lock().unwrap().iter().rev().find_map(|event| match event {
+                Event::ApprovalRequested(approval) => Some(approval.clone()),
+                _ => None,
+            });
+            if let Some(approval) = shown {
+                return approval;
+            }
+            assert!(Instant::now() < deadline, "no question was asked");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn eighty_percent_warns_once_and_the_limit_pauses_until_the_user_continues() {
+    let fx = fixture();
+    let budget = fx.budget(Some(10.0));
+    assert_eq!(budget.charge(Some(&"n1".into()), 5.0), BudgetState::Ok);
+    assert_eq!(budget.charge(Some(&"n1".into()), 3.5), BudgetState::Warning);
+    assert_eq!(budget.charge(None, 0.5), BudgetState::Warning);
+    assert_eq!(fx.states(), [BudgetState::Warning], "one warning");
+    let (warnings, reminder) = budget.warning();
+    assert_eq!(warnings, 1);
+    assert_eq!(reminder.unwrap(), "<system-reminder>\nThe run has used 90 % of its $10 budget; finish what you're doing and report.\n</system-reminder>");
+    assert!(budget.wait(&AbortSignal::default()).is_ok(), "a warning doesn't hold anyone");
+
+    assert_eq!(budget.charge(Some(&"n2".into()), 1.25), BudgetState::Paused);
+    let question = fx.question();
+    assert_eq!(question.title, "‘Research + build’ has spent its $10.00 budget. Continue?");
+    let labels: Vec<&str> = question.options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(labels, ["Continue up to $15", "Continue up to $20", "Stop the run"]);
+
+    // Two agents wait before their next request.
+    let budget = Arc::new(budget);
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let budget = budget.clone();
+            thread::spawn(move || budget.wait(&AbortSignal::default()))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(150));
+    assert!(waiting.iter().all(|agent| !agent.is_finished()), "paused agents wait");
+    assert!(fx.desk.answer(&question.id, &question.options[0].id));
+    for agent in waiting {
+        assert_eq!(agent.join().unwrap(), Ok(()));
+    }
+    until("the new limit", || budget.limit() == Some(15.0));
+    assert!(!budget.paused());
+    assert_eq!(fx.states().last(), Some(&BudgetState::Ok), "11.25 of 15 is under 80 %");
+}
+
+#[test]
+fn stop_ends_every_waiting_agent_and_set_run_budget_releases_them() {
+    let fx = fixture();
+    let budget = Arc::new(fx.budget(Some(1.0)));
+    assert_eq!(budget.charge(None, 1.0), BudgetState::Paused);
+    let question = fx.question();
+    let waiter = {
+        let budget = budget.clone();
+        thread::spawn(move || budget.wait(&AbortSignal::default()))
+    };
+    assert!(fx.desk.answer(&question.id, STOP_RUN));
+    assert_eq!(waiter.join().unwrap().unwrap_err(), "Stopped: the run spent its $1 budget and you chose to stop it.");
+    assert!(budget.stopped());
+
+    let fx = fixture();
+    let budget = Arc::new(fx.budget(Some(2.0)));
+    budget.charge(None, 2.5);
+    let question = fx.question();
+    let waiter = {
+        let budget = budget.clone();
+        thread::spawn(move || budget.wait(&AbortSignal::default()))
+    };
+    // Command::SetRunBudget: the question goes away and the agents go on.
+    budget.set_limit(Some(5.0));
+    assert_eq!(waiter.join().unwrap(), Ok(()));
+    assert!(fx.events.lock().unwrap().iter().any(|event| matches!(event, Event::ApprovalResolved { id } if *id == question.id)));
+    // Lowered below what was spent: paused again; no limit: free.
+    budget.set_limit(Some(1.0));
+    assert!(budget.paused());
+    budget.set_limit(None);
+    assert!(!budget.paused() && budget.wait(&AbortSignal::default()).is_ok());
+    // A stopped session doesn't wait forever.
+    budget.set_limit(Some(0.5));
+    let abort = AbortSignal::default();
+    abort.abort();
+    assert_eq!(budget.wait(&abort).unwrap_err(), "Aborted.");
+}
+
+#[test]
+fn a_copy_over_its_task_budget_asks_alone_and_a_raise_covers_its_siblings() {
+    let fx = fixture();
+    let budget = Arc::new(fx.budget(None));
+    let node: NodePath = "n6".into();
+    let asking = {
+        let (budget, node) = (budget.clone(), node.clone());
+        thread::spawn(move || budget.ask_task(&node, "Summarizer3", "Summarizer", 0.05, &AbortSignal::default()))
+    };
+    let question = fx.question();
+    assert_eq!(question.title, "Summarizer3 reached its $0.05 task budget. Continue?");
+    let labels: Vec<&str> = question.options.iter().map(|option| option.label.as_str()).collect();
+    assert_eq!(labels, ["Continue up to $0.10", "Raise it for every Summarizer copy in this run", "Stop this copy"]);
+    assert!(budget.wait(&AbortSignal::default()).is_ok(), "the rest of the run isn't paused");
+    assert_eq!(budget.task_limit(&node, 0.05), 0.05);
+    assert!(fx.desk.answer(&question.id, TASK_RAISE));
+    assert_eq!(asking.join().unwrap(), TaskBudget::Continue(0.1));
+    assert!((budget.task_limit(&node, 0.05) - 0.1).abs() < 1e-12, "every copy of the node");
+    assert_eq!(budget.task_limit(&"n3".into(), 3.0), 3.0);
+
+    let abort = AbortSignal::default();
+    abort.abort();
+    assert_eq!(budget.ask_task(&node, "Summarizer4", "Summarizer", 0.1, &abort), TaskBudget::Stop);
+}
+
+#[test]
+fn gates_hold_copies_per_node_and_agents_per_run() {
+    let defs = crate::subagent::discover_agents(&std::env::temp_dir().join("dove-gates-none"), &std::env::temp_dir().join("dove-gates-none"));
+    let mut compiled = super::super::compile::builtin(&defs, crate::roles::Routing::Inherit);
+    compiled.agents.get_mut("worker").unwrap().copies = 2;
+    compiled.limits.max_agents = 3;
+    let gates = Gates::new(&compiled);
+    let (worker, runner): (NodePath, NodePath) = ("worker".into(), "runner".into());
+    let abort = AbortSignal::default();
+    let first = gates.admit(&worker, &abort).unwrap();
+    let _second = gates.admit(&worker, &abort).unwrap();
+    let stopped = AbortSignal::default();
+    stopped.abort();
+    assert!(gates.admit(&worker, &stopped).is_none(), "two copies at once");
+    let _runner = gates.admit(&runner, &abort).unwrap();
+    assert!(gates.admit(&runner, &stopped).is_none(), "three agents at once");
+    assert_eq!(gates.running(&worker), (2, 3));
+    drop(first);
+    assert!(gates.admit(&worker, &stopped).is_some(), "a freed seat is taken again");
+}
+
+#[test]
+fn amounts_read_as_people_write_them() {
+    assert_eq!(usd(15.0), "$15");
+    assert_eq!(usd(0.1), "$0.10");
+    assert_eq!(usd(12.5), "$12.50");
+    assert_eq!(usd_exact(10.0), "$10.00");
+}
+
+#[test]
+fn requests_are_admitted_against_what_is_spent_and_reserved() {
+    let fx = fixture();
+    let budget = fx.budget(Some(3.0));
+    let go = |admit: Admit| match admit {
+        Admit::Go(reservation) => reservation,
+        Admit::Wait => panic!("held back"),
+        Admit::Stop(error) => panic!("{error}"),
+    };
+    let first = go(budget.try_reserve(1.0));
+    let second = go(budget.try_reserve(1.0));
+    assert_eq!(fx.states(), Vec::<BudgetState>::new(), "2 of 3 reserved: under 80 %");
+    let third = go(budget.try_reserve(1.0));
+    assert_eq!(fx.states(), [BudgetState::Warning], "80 % of spent and reserved warns");
+    assert!(matches!(budget.try_reserve(0.5), Admit::Wait), "no room while three are in flight");
+    // Settled: the first cost a little more than reserved.
+    budget.charge(None, 1.2);
+    drop(first);
+    assert!((budget.reserved() - 2.0).abs() < 1e-9);
+    assert!(matches!(budget.try_reserve(0.5), Admit::Wait), "1.2 + 2 + 0.5 is over 3");
+    budget.charge(None, 1.0);
+    drop(second);
+    budget.charge(None, 1.0);
+    drop(third);
+    // Spent 3.2: paused; nothing goes out until the user answers.
+    assert!(budget.paused());
+    assert!(matches!(budget.try_reserve(0.1), Admit::Wait));
+    budget.set_limit(Some(3.5));
+    // A request bigger than what is left goes out alone (one request over at most)…
+    let last = go(budget.try_reserve(1.0));
+    // …and nothing else meanwhile.
+    assert!(matches!(budget.try_reserve(0.1), Admit::Wait));
+    drop(last);
+    budget.stop();
+    assert!(matches!(budget.try_reserve(0.1), Admit::Stop(_)));
+}

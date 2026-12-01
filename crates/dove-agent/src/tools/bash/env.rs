@@ -1,0 +1,85 @@
+//! The environment that keeps commands from waiting on a human: no pagers,
+//! no editors, no prompts, no progress animations, no colors.
+
+use std::process::Command;
+
+use super::Shell;
+use crate::tools::Scratch;
+
+/// Applied to every command bash and `service` run, before the call's own
+/// environment (`ToolCx::env`).
+const NON_INTERACTIVE: &[(&str, &str)] = &[
+    // Pagers print straight through.
+    ("PAGER", "cat"),
+    ("GIT_PAGER", "cat"),
+    ("MANPAGER", "cat"),
+    ("GH_PAGER", "cat"),
+    ("SYSTEMD_PAGER", ""),
+    ("AWS_PAGER", ""),
+    // Editors accept whatever is there.
+    ("EDITOR", "true"),
+    ("VISUAL", "true"),
+    ("GIT_EDITOR", "true"),
+    ("GIT_SEQUENCE_EDITOR", "true"),
+    ("KUBE_EDITOR", "true"),
+    // git fails instead of asking for credentials.
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GCM_INTERACTIVE", "never"),
+    // Tools that check for automation behave accordingly.
+    ("CI", "true"),
+    ("DOVE_AGENT", "1"),
+    ("TERM", "dumb"),
+    ("NO_COLOR", "1"),
+    ("CARGO_TERM_COLOR", "never"),
+    ("CARGO_TERM_PROGRESS_WHEN", "never"),
+    ("PYTHONUNBUFFERED", "1"),
+    // Package managers: no prompts, progress bars or chatter.
+    ("NPM_CONFIG_YES", "true"),
+    ("NPM_CONFIG_FUND", "false"),
+    ("NPM_CONFIG_AUDIT", "false"),
+    ("NPM_CONFIG_PROGRESS", "false"),
+    ("NPM_CONFIG_UPDATE_NOTIFIER", "false"),
+    ("NO_UPDATE_NOTIFIER", "1"),
+    ("YARN_ENABLE_PROGRESS_BARS", "false"),
+    ("YARN_ENABLE_TELEMETRY", "0"),
+    ("PIP_NO_INPUT", "1"),
+    ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
+    ("PIP_PROGRESS_BAR", "off"),
+    ("COMPOSER_NO_INTERACTION", "1"),
+    ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    // Cloud and infrastructure CLIs.
+    ("TF_INPUT", "0"),
+    ("TF_IN_AUTOMATION", "1"),
+    ("CLOUDSDK_CORE_DISABLE_PROMPTS", "1"),
+    ("GH_PROMPT_DISABLED", "1"),
+    ("GH_NO_UPDATE_NOTIFIER", "1"),
+];
+
+/// Python on Windows otherwise writes to pipes in the ANSI code page.
+#[cfg(windows)]
+const PLATFORM: &[(&str, &str)] = &[("PYTHONIOENCODING", "utf-8"), ("PYTHONUTF8", "1")];
+#[cfg(not(windows))]
+const PLATFORM: &[(&str, &str)] = &[];
+
+/// The non-interactive environment for this platform.
+pub fn non_interactive_env() -> impl Iterator<Item = (&'static str, &'static str)> {
+    NON_INTERACTIVE.iter().chain(PLATFORM).copied()
+}
+
+/// A command that runs `line` in `shell` with the non-interactive
+/// environment, and with the session's scratch folder (made here) as its
+/// temp folder: `TMPDIR`, `TMP`, `TEMP`, and `/tmp` in Git Bash. The caller
+/// adds the call's own environment, which wins.
+pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratch>) -> Command {
+    let scratch = scratch.filter(|scratch| scratch.ensure());
+    let mut command = match scratch {
+        Some(scratch) if shell.is_git_bash() => shell.command(&scratch.git_bash_line(line)),
+        _ => shell.command(line),
+    };
+    command.envs(non_interactive_env());
+    if let Some(scratch) = scratch {
+        command.envs(scratch.env());
+    }
+    command
+}

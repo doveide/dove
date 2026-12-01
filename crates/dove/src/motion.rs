@@ -1,0 +1,281 @@
+//! Motion: the user's pace setting, durations and springs scaled by it, row
+//! staggering, and a FLIP helper for animating list reorders.
+//!
+//! Everything here honours `cx.reduce_motion()`: durations collapse to zero
+//! and FLIP offsets are dropped, so elements jump straight to their end state.
+
+use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+
+use gpui_kit::*;
+use serde::{Deserialize, Serialize};
+
+/// How fast interface motion runs. Stored in settings and installed as a
+/// global at startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Pace {
+    /// Slower, softer motion (durations ×1.4).
+    Calm,
+    /// The designed timings.
+    #[default]
+    Balanced,
+    /// Near-instant motion (durations capped at 80 ms).
+    Fast,
+}
+
+impl Global for Pace {}
+
+/// The current pace, `Balanced` until [`set_pace`] runs.
+///
+/// ```ignore
+/// if motion::pace(cx) == Pace::Fast { /* skip the decorative fade */ }
+/// ```
+pub fn pace(cx: &App) -> Pace {
+    cx.try_global::<Pace>().copied().unwrap_or_default()
+}
+
+/// Install `pace` and redraw every window.
+///
+/// ```ignore
+/// motion::set_pace(settings.pace, cx);
+/// ```
+pub fn set_pace(pace: Pace, cx: &mut App) {
+    cx.set_global(pace);
+    cx.refresh_windows();
+}
+
+/// Upper bound of every duration at [`Pace::Fast`].
+const FAST_CAP: Duration = Duration::from_millis(80);
+/// Delay between consecutive rows of a staggered entrance at `Balanced`.
+const STAGGER_STEP: Duration = Duration::from_millis(20);
+/// Rows after this one enter together with it.
+const STAGGER_MAX_ROWS: usize = 8;
+
+/// `base` scaled by the pace; zero when the system asks for reduced motion.
+///
+/// ```ignore
+/// div().with_animation(
+///     "toast-in",
+///     Animation::new(motion::duration(Duration::from_millis(180), cx)).with_easing(ease_out_quint()),
+///     |this, t| this.opacity(t),
+/// )
+/// ```
+pub fn duration(base: Duration, cx: &App) -> Duration {
+    if cx.reduce_motion() {
+        return Duration::ZERO;
+    }
+    match pace(cx) {
+        Pace::Calm => base.mul_f32(1.4),
+        Pace::Balanced => base,
+        Pace::Fast => base.min(FAST_CAP),
+    }
+}
+
+/// Entrance delay for row `index` of a list (20 ms per row, scaled by pace,
+/// rows past the eighth enter with the eighth).
+///
+/// ```ignore
+/// let delay = motion::stagger(ix, cx);
+/// row.with_animation(("row-in", ix), Animation::new(delay + motion::duration(BASE, cx)), |row, t| {
+///     let t = motion::delayed(t, delay, delay + motion::duration(BASE, cx));
+///     row.opacity(t)
+/// })
+/// ```
+pub fn stagger(index: usize, cx: &App) -> Duration {
+    duration(STAGGER_STEP * index.min(STAGGER_MAX_ROWS) as u32, cx)
+}
+
+/// Map an animation's overall progress `t` (0..=1 over `total`) to the
+/// progress of a segment that starts after `delay`. For staggered rows.
+pub fn delayed(t: f32, delay: Duration, total: Duration) -> f32 {
+    let total = total.as_secs_f32();
+    if total <= 0. {
+        return 1.;
+    }
+    let start = delay.as_secs_f32() / total;
+    if start >= 1. {
+        return if t >= 1. { 1. } else { 0. };
+    }
+    ((t - start) / (1. - start)).clamp(0., 1.)
+}
+
+/// Spring for layout moves (rows reordering, panes sliding): critically
+/// damped, settles in about 220 ms, no overshoot.
+///
+/// ```ignore
+/// el.with_spring("pane-x", SpringAnimation::new(motion::spring_move()).to(target_x), |el, x| el.left(x))
+/// ```
+pub fn spring_move() -> SpringConfig {
+    // ω₀ = √380 ≈ 19.5 rad/s, ζ ≈ 1.0.
+    SpringConfig::new(380., 39., 1.)
+}
+
+/// Spring for sheets and popovers rising into place: a slight overshoot.
+///
+/// ```ignore
+/// sheet.with_spring(
+///     "sheet-rise",
+///     SpringAnimation::new(motion::spring_pop()).to(px(0.)).from(px(24.)),
+///     |sheet, y| sheet.top(y),
+/// )
+/// ```
+pub fn spring_pop() -> SpringConfig {
+    // ω₀ = √420 ≈ 20.5 rad/s, ζ ≈ 0.72.
+    SpringConfig::new(420., 29.5, 1.)
+}
+
+/// Below this movement (in pixels) a relayout is not animated.
+const FLIP_THRESHOLD: f32 = 0.5;
+
+#[derive(Default)]
+struct FlipItem {
+    /// Where layout last put the item, without any FLIP offset applied.
+    layout: Option<Point<Pixels>>,
+    /// The offset the current animation started from (old − new).
+    from: Point<Pixels>,
+    /// The offset drawn in the last frame.
+    current: Point<Pixels>,
+    /// Bumped on every new move so the spring restarts from `from`.
+    generation: u64,
+}
+
+#[derive(Default)]
+struct FlipState {
+    items: HashMap<ElementId, FlipItem>,
+}
+
+/// FLIP ("first, last, invert, play") for list reorders.
+///
+/// Keep one `Flip` per list (it is a cheap `Rc` handle, clone it into
+/// closures) and wrap each row with [`Flip::animate`] under a stable key.
+/// After each layout the row's position is recorded; when a row lands
+/// somewhere new it is drawn at its old position and sprung to the new one
+/// with [`spring_move`].
+///
+/// ```ignore
+/// struct AgentStack { flip: Flip, agents: Vec<Agent> }
+///
+/// impl Render for AgentStack {
+///     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+///         self.flip.retain(|key| self.agents.iter().any(|a| a.key == *key));
+///         v_flex().children(self.agents.iter().map(|agent| {
+///             self.flip.animate(agent.key.clone(), render_agent_row(agent, cx), cx)
+///         }))
+///     }
+/// }
+/// ```
+#[derive(Clone, Default)]
+pub struct Flip {
+    state: Rc<RefCell<FlipState>>,
+}
+
+impl Flip {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The offset (old − new) the item with `key` is currently drawn at;
+    /// zero when it is settled or unknown.
+    pub fn offset(&self, key: &ElementId) -> Point<Pixels> {
+        self.state
+            .borrow()
+            .items
+            .get(key)
+            .map(|item| item.current)
+            .unwrap_or_default()
+    }
+
+    /// Forget an item, e.g. when it leaves the list.
+    pub fn forget(&self, key: &ElementId) {
+        self.state.borrow_mut().items.remove(key);
+    }
+
+    /// Keep only the items for which `keep` returns true.
+    pub fn retain(&self, mut keep: impl FnMut(&ElementId) -> bool) {
+        self.state.borrow_mut().items.retain(|key, _| keep(key));
+    }
+
+    /// Record that layout put the item with `key` at `origin` (in window
+    /// coordinates, including the offset currently drawn). Returns true when
+    /// the item moved and a new animation starts; the caller should then
+    /// request a frame. [`Flip::animate`] calls this itself.
+    pub fn record(&self, key: &ElementId, origin: Point<Pixels>, reduce_motion: bool) -> bool {
+        let mut state = self.state.borrow_mut();
+        // Look up first so the steady state never clones the key.
+        if !state.items.contains_key(key) {
+            state.items.insert(key.clone(), FlipItem::default());
+        }
+        let Some(item) = state.items.get_mut(key) else {
+            return false;
+        };
+        let layout = origin - item.current;
+        let Some(previous) = item.layout.replace(layout) else {
+            return false;
+        };
+        let moved = previous - layout;
+        if f32::from(moved.x).abs() < FLIP_THRESHOLD && f32::from(moved.y).abs() < FLIP_THRESHOLD {
+            return false;
+        }
+        if reduce_motion {
+            item.from = Point::default();
+            item.current = Point::default();
+            return false;
+        }
+        // Start from where the item is drawn now, so an interrupted move
+        // continues without a jump.
+        item.from = moved + item.current;
+        item.current = item.from;
+        item.generation += 1;
+        true
+    }
+
+    /// Wrap `element` so it springs from its previous position to its new one
+    /// whenever a relayout moves it. `key` must be stable for the item and
+    /// unique within this `Flip`.
+    pub fn animate(&self, key: impl Into<ElementId>, element: impl IntoElement, cx: &App) -> AnyElement {
+        let key: ElementId = key.into();
+        let (from, generation) = self
+            .state
+            .borrow()
+            .items
+            .get(&key)
+            .map(|item| (item.from, item.generation))
+            .unwrap_or_default();
+        let reduce_motion = cx.reduce_motion();
+
+        let recorder = {
+            let flip = self.clone();
+            let key = key.clone();
+            canvas(
+                move |bounds, window, _| {
+                    if flip.record(&key, bounds.origin, reduce_motion) {
+                        window.request_animation_frame();
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full()
+        };
+
+        let body = div().relative().child(element).child(recorder);
+        if generation == 0 || from == Point::default() {
+            return div().id(key).child(body).into_any_element();
+        }
+
+        // One spring drives the remaining fraction of the offset (1 → 0); both
+        // axes scale with it. A new generation restarts it from `from`.
+        let fraction = SpringAnimation::new(spring_move()).to(0f32).from(1f32);
+        let flip = self.clone();
+        let item_key = key.clone();
+        div()
+            .id(key)
+            .child(body.with_spring(("flip", generation), fraction, move |body, fraction| {
+                let offset = point(from.x * fraction, from.y * fraction);
+                if let Some(item) = flip.state.borrow_mut().items.get_mut(&item_key) {
+                    item.current = offset;
+                }
+                body.left(offset.x).top(offset.y)
+            }))
+            .into_any_element()
+    }
+}

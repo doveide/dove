@@ -1,0 +1,787 @@
+//! The bus on its own: routing, delivery, briefings, waits, questions, the
+//! board, channels and persistence.
+
+use core::prelude::v1::test;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use dove_agent_model::{Event, MessageKind, TaskState};
+use dove_llm::AbortSignal;
+
+use super::*;
+
+/// Events a root's UI got.
+#[derive(Clone, Default)]
+struct Ui(Arc<Mutex<Vec<Event>>>);
+
+impl Ui {
+    fn emit(&self) -> Emit {
+        let events = self.0.clone();
+        Arc::new(move |event| events.lock().unwrap().push(event))
+    }
+
+    fn messages(&self) -> Vec<(String, String, String, MessageKind)> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::AgentMessage { from, to, body, kind, .. } => Some((from.to_string(), to.to_string(), body.clone(), *kind)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn boards(&self) -> Vec<Vec<BoardTask>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::TaskBoard { tasks } => Some(tasks.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Counts pings.
+fn pinged(member: &Member) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    member.connect(Arc::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    count
+}
+
+struct Team {
+    ui: Ui,
+    lead: Arc<Member>,
+    workers: Vec<Arc<Member>>,
+    reviewer: Arc<Member>,
+}
+
+/// A lead with Worker1..3 (`worker`) and Reviewer1 (`reviewer`), all working.
+fn team() -> Team {
+    let hub = Hub::new();
+    let ui = Ui::default();
+    let lead = hub.join_root(None, None, ui.emit());
+    lead.set_presence(Presence::Working, Some("fake/opus"));
+    let workers: Vec<_> = (1..=3).map(|n| lead.join_child(&format!("Worker{n}"), "worker", "fake/sonnet", None)).collect();
+    let reviewer = lead.join_child("Reviewer1", "reviewer", "fake/haiku", None);
+    for member in workers.iter().chain([&reviewer]) {
+        member.set_presence(Presence::Working, None);
+    }
+    Team { ui, lead, workers, reviewer }
+}
+
+/// `member`'s messages as the database has them, without reading them.
+fn stored(member: &Member) -> Vec<Stored> {
+    let st = member.hub.lock();
+    let (_, run) = st.run_of(member.key).unwrap();
+    run.store.inbox(&run.session, &member.name, false, 100).unwrap()
+}
+
+fn names(sent: &Sent) -> Vec<String> {
+    sent.receipts.iter().map(|(name, _)| name.to_string()).collect()
+}
+
+#[test]
+fn addresses_route_to_parent_children_everyone_roles_and_names() {
+    let t = team();
+    let w1 = &t.workers[0];
+    assert_eq!(names(&w1.send(Some("@parent"), "hi", None, false, &[]).unwrap()), ["Flock"]);
+    assert_eq!(names(&t.lead.send(Some("@children"), "go", None, false, &[]).unwrap()), ["Worker1", "Worker2", "Worker3", "Reviewer1"]);
+    let everyone = w1.send(Some("#flock"), "news", None, false, &[]).unwrap();
+    assert_eq!(everyone.channel.as_deref(), Some("#flock"));
+    assert_eq!(names(&everyone), ["Flock", "Worker2", "Worker3", "Reviewer1"]);
+    assert_eq!(names(&w1.send(Some("@all"), "same", None, false, &[]).unwrap()).len(), 4);
+    assert_eq!(names(&t.reviewer.send(Some("@worker"), "review ready", None, false, &[]).unwrap()), ["Worker1", "Worker2", "Worker3"]);
+    assert_eq!(names(&w1.send(Some("@lead"), "to the lead", None, false, &[]).unwrap()), ["Flock"]);
+    assert_eq!(names(&w1.send(Some("worker2, @Worker3"), "pair", None, false, &[]).unwrap()), ["Worker2", "Worker3"]);
+
+    let errors = [
+        w1.send(Some("Worker1"), "me", None, false, &[]).unwrap_err(),
+        w1.send(Some("Nobody"), "?", None, false, &[]).unwrap_err(),
+        t.lead.send(Some("@parent"), "?", None, false, &[]).unwrap_err(),
+        w1.send(Some("@children"), "?", None, false, &[]).unwrap_err(),
+        w1.send(Some("Worker2"), "  ", None, false, &[]).unwrap_err(),
+    ];
+    assert!(errors[0].contains("That's you"), "{}", errors[0]);
+    assert!(errors[1].contains("No agent `Nobody`") && errors[1].contains("@Worker2"), "{}", errors[1]);
+    assert!(errors[2].contains("no parent"), "{}", errors[2]);
+    assert!(errors[3].contains("no live workers"), "{}", errors[3]);
+    assert!(errors[4].contains("empty"), "{}", errors[4]);
+
+    // The UI sees every message, with its recipients.
+    let seen = t.ui.messages();
+    assert_eq!(seen[0], ("Worker1".into(), "Flock".into(), "hi".into(), MessageKind::Message));
+    assert_eq!(seen[2].1, "#flock");
+}
+
+#[test]
+fn busy_recipients_get_a_briefing_idle_ones_are_woken_unless_wake_is_off() {
+    let t = team();
+    let (w1, w2) = (&t.workers[0], &t.workers[1]);
+    let pings = pinged(&t.lead);
+
+    let busy = w1.send(Some("@parent"), "working on it", None, false, &[]).unwrap();
+    assert_eq!(busy.receipts[0].1, Receipt::NextStep);
+    assert_eq!(pings.load(Ordering::SeqCst), 1);
+
+    t.lead.set_presence(Presence::Idle, None);
+    assert_eq!(w1.send(Some("@parent"), "done", None, false, &[]).unwrap().receipts[0].1, Receipt::Woken);
+    t.lead.set_wake(false);
+    assert!(!t.lead.wakes());
+    assert_eq!(w2.send(Some("@parent"), "also done", None, false, &[]).unwrap().receipts[0].1, Receipt::Queued);
+    assert_eq!(pings.load(Ordering::SeqCst), 3, "every message pings; the loop decides whether to wake");
+
+    assert!(t.lead.has_pending());
+    let briefing = t.lead.briefing().unwrap();
+    assert!(briefing.starts_with("<flock-briefing>\nNew messages for @Flock."), "{briefing}");
+    assert!(briefing.contains(&format!("- Message #{} from @Worker1: working on it\n", busy.id)), "{briefing}");
+    assert!(briefing.contains("from @Worker2: also done"), "{briefing}");
+    assert!(briefing.ends_with("</flock-briefing>"));
+    // Delivered once; still unread for `inbox`.
+    assert_eq!(t.lead.briefing(), None);
+    assert!(!t.lead.has_pending());
+    let before = stored(&t.lead);
+    assert!(before.iter().all(|row| row.delivered_at.is_some() && row.read_at.is_none()));
+    let unread = t.lead.inbox(true, 20, Duration::ZERO, &AbortSignal::default()).unwrap();
+    assert_eq!(unread.len(), 3);
+    assert!(unread.iter().all(|row| row.read_at.is_some()));
+    assert!(stored(&t.lead).iter().all(|row| row.read_at.is_some()));
+    assert!(t.lead.inbox(true, 20, Duration::ZERO, &AbortSignal::default()).unwrap().is_empty());
+}
+
+#[test]
+fn briefings_put_what_blocks_someone_first_and_stay_within_budget() {
+    let t = team();
+    let (w1, w2) = (&t.workers[0], &t.workers[1]);
+    w1.send(Some("Worker2"), &"x".repeat(5000), None, false, &[]).unwrap();
+    for n in 0..20 {
+        w1.send(Some("Worker2"), &format!("note {n} {}", "y".repeat(600)), None, false, &[]).unwrap();
+    }
+    let ack = w1.send(Some("Worker2"), "read this", None, true, &[]).unwrap();
+    let briefing = w2.briefing().unwrap();
+    assert!(briefing.len() <= BRIEFING_CHARS + 200, "{}", briefing.len());
+    let first = briefing.lines().nth(2).unwrap();
+    assert_eq!(first, format!("- Message #{} from @Worker1 [ack requested: `ack` {}]: read this", ack.id, ack.id));
+    assert!(briefing.contains("… (cut; `inbox` has the rest)"));
+    assert!(briefing.contains("more unread: call `inbox`."), "{briefing}");
+    // What didn't fit is unread and undelivered, for `inbox`.
+    assert!(stored(w2).iter().any(|row| row.delivered_at.is_none()));
+    let unread = w2.inbox(true, 100, Duration::ZERO, &AbortSignal::default()).unwrap();
+    assert_eq!(unread.len(), 22);
+    let acked = w2.ack(ack.id).unwrap();
+    assert_eq!(acked.from, "Worker1");
+    assert!(w1.ack(ack.id).unwrap_err().contains("wasn't sent to you"));
+}
+
+#[test]
+fn a_mailbox_keeps_the_newest_hundred() {
+    let t = team();
+    let (w1, w2) = (&t.workers[0], &t.workers[1]);
+    let ids: Vec<i64> = (0..150).map(|n| w1.send(Some("Worker2"), &format!("m{n}"), None, false, &[]).unwrap().id).collect();
+    let st = w2.hub.lock();
+    let pending: Vec<i64> = st.seats[&w2.key].pending.iter().copied().collect();
+    drop(st);
+    assert_eq!(pending.len(), MAILBOX_CAP);
+    assert_eq!(pending, ids[50..]);
+    // The dropped ones are still unread in the database.
+    assert_eq!(w2.inbox(true, 100, Duration::ZERO, &AbortSignal::default()).unwrap().len(), 100);
+    assert_eq!(w2.inbox(true, 100, Duration::ZERO, &AbortSignal::default()).unwrap().len(), 50);
+}
+
+#[test]
+fn inbox_long_polls_until_a_message_the_timeout_or_abort() {
+    let t = team();
+    let w1 = t.workers[0].clone();
+    let w2 = t.workers[1].clone();
+    let started = Instant::now();
+    assert!(w2.inbox(true, 20, Duration::from_millis(150), &AbortSignal::default()).unwrap().is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(150));
+
+    let sender = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        w1.send(Some("Worker2"), "here you go", None, false, &[]).unwrap()
+    });
+    let started = Instant::now();
+    let got = w2.inbox(true, 20, Duration::from_secs(10), &AbortSignal::default()).unwrap();
+    let sent = sender.join().unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].body, "here you go");
+    assert!(got[0].read_at.is_some());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // The wait took it: no briefing repeats it.
+    assert_eq!(sent.receipts[0].1, Receipt::Waiting);
+    assert_eq!(w2.briefing(), None);
+
+    let abort = AbortSignal::default();
+    let trigger = abort.clone();
+    let aborter = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        trigger.abort();
+    });
+    let started = Instant::now();
+    assert_eq!(w2.inbox(true, 20, Duration::from_secs(30), &abort).unwrap_err(), "Aborted.");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    aborter.join().unwrap();
+}
+
+#[test]
+fn ask_blocks_until_the_answer_and_times_out_or_fails_cleanly() {
+    let t = team();
+    let w1 = t.workers[0].clone();
+    let w2 = t.workers[1].clone();
+    let answerer = thread::spawn(move || {
+        let got = w2.inbox(true, 20, Duration::from_secs(10), &AbortSignal::default()).unwrap();
+        let question = got.iter().find(|row| row.kind == MessageKind::Question).unwrap();
+        assert_eq!(question.body, "which port?");
+        assert!(w2.answer(question.id, "8080").is_ok());
+        assert!(w2.answer(question.id, "again").unwrap_err().contains("answered already"));
+        question.id
+    });
+    let asked = w1.ask("Worker2", "which port?", Duration::from_secs(10), &AbortSignal::default()).unwrap();
+    let question = answerer.join().unwrap();
+    let Asked::Answered { question: id, answer } = asked else { panic!("{asked:?}") };
+    assert_eq!((id, answer.body.as_str(), answer.from.as_str(), answer.reply_to), (question, "8080", "Worker2", Some(question)));
+    assert_eq!(w1.briefing(), None, "the answer came back through the wait");
+
+    // Nobody answers: control comes back.
+    let started = Instant::now();
+    let timed = w1.ask("Worker3", "still there?", Duration::from_millis(150), &AbortSignal::default()).unwrap();
+    assert!(matches!(timed, Asked::TimedOut { ref to, .. } if &**to == "Worker3"));
+    assert!(started.elapsed() >= Duration::from_millis(150));
+    // A late answer arrives as mail.
+    let late = t.workers[2].inbox(true, 20, Duration::ZERO, &AbortSignal::default()).unwrap();
+    t.workers[2].answer(late[0].id, "yes").unwrap();
+    assert!(w1.briefing().unwrap().contains(&format!("Answer #{} from @Worker3 (reply to #{}): yes", late[0].id + 1, late[0].id)));
+
+    // Only the asked agent answers; questions only to one agent.
+    assert!(t.reviewer.answer(question, "me too").unwrap_err().contains("asked of someone else"));
+    assert!(w1.ask("@worker", "all?", Duration::from_millis(10), &AbortSignal::default()).unwrap_err().contains("Ask one agent"));
+
+    // The target finishes without answering.
+    let reviewer = t.reviewer.clone();
+    let leaver = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        reviewer.leave();
+    });
+    let error = w1.ask("Reviewer1", "review?", Duration::from_secs(10), &AbortSignal::default()).unwrap_err();
+    assert!(error.contains("@Reviewer1 finished without answering"), "{error}");
+    leaver.join().unwrap();
+}
+
+#[test]
+fn agents_that_yielded_are_gone() {
+    let t = team();
+    t.workers[1].leave();
+    let error = t.workers[0].send(Some("Worker2"), "hello?", None, false, &[]).unwrap_err();
+    assert!(error.contains("@Worker2 has finished (it yielded)"), "{error}");
+    assert_eq!(names(&t.workers[0].send(Some("#flock"), "all", None, false, &[]).unwrap()), ["Flock", "Worker3", "Reviewer1"]);
+    let roster = t.lead.roster().unwrap();
+    assert!(roster.contains("- @Worker2 (your worker) — worker, done"), "{roster}");
+    assert!(roster.contains("- @Flock (you) — lead, working, fake/opus"), "{roster}");
+    assert!(roster.contains("- @Worker1 (your worker) — worker, working, fake/sonnet"), "{roster}");
+    let sibling = t.workers[0].roster().unwrap();
+    assert!(sibling.contains("- @Flock (your parent)") && sibling.contains("- @Worker3 (sibling)"), "{sibling}");
+}
+
+#[test]
+fn the_board_hands_out_each_task_once() {
+    let t = team();
+    let (w1, w2) = (&t.workers[0], &t.workers[1]);
+    let added = t.lead.task_add(&[("parser".into(), Some("src/parse.rs".into())), ("lexer".into(), None)]).unwrap();
+    assert_eq!(added.iter().map(|task| &*task.id).collect::<Vec<_>>(), ["T-1", "T-2"]);
+    assert!(t.lead.task_add(&[(" ".into(), None)]).is_err());
+
+    assert_eq!(w1.task_claim("T-1").unwrap().claimed_by.as_deref(), Some("Worker1"));
+    assert!(w1.task_claim("t-1").is_ok(), "claiming your own task again is fine");
+    assert_eq!(w2.task_claim("1").unwrap_err(), "T-1 is already claimed by @Worker1; pick another open task.");
+    assert!(w1.task_claim("T-2").unwrap_err().contains("You already hold T-1 \"parser\""));
+    assert!(w2.task_claim("T-9").unwrap_err().contains("There is no T-9"));
+    assert!(w2.task_claim("nine").unwrap_err().contains("isn't a task id"));
+    assert!(w2.task_done("T-1", None).unwrap_err().contains("claimed by @Worker1, not you"));
+
+    let done = w1.task_done("T-1", Some("parse.rs rewritten")).unwrap();
+    assert_eq!((done.status, done.claimed_by.as_deref(), done.note.as_deref()), (TaskState::Done, Some("Worker1"), Some("parse.rs rewritten")));
+    assert!(w2.task_claim("T-1").unwrap_err().contains("T-1 is done"));
+    w2.task_claim("T-2").unwrap();
+    let released = w2.task_release("T-2", Some("tried regexes; too slow"), false).unwrap();
+    assert_eq!((released.status, released.claimed_by), (TaskState::Open, None));
+    let reclaimed = t.workers[2].task_claim("T-2").unwrap();
+    assert_eq!(reclaimed.note.as_deref(), Some("tried regexes; too slow"), "the next claimer sees the note");
+    // A worker that leaves gives its task back.
+    t.workers[2].leave();
+    let board = t.lead.tasks().unwrap();
+    assert_eq!((board[1].status, board[1].claimed_by.clone()), (TaskState::Open, None));
+    assert_eq!(board[1].note.as_deref(), Some("interrupted: @Worker3 stopped before finishing"));
+    // The lead closes anything.
+    assert_eq!(t.lead.task_release("T-2", None, true).unwrap().status, TaskState::Dropped);
+
+    let boards = t.ui.boards();
+    assert!(boards.len() >= 6, "every change reaches the UI");
+    assert_eq!(boards.last().unwrap()[1].status, TaskState::Dropped);
+}
+
+#[test]
+fn concurrent_claims_have_one_winner() {
+    let t = team();
+    t.lead.task_add(&[("only".into(), None)]).unwrap();
+    let handles: Vec<_> = t.workers.iter().cloned().map(|worker| thread::spawn(move || worker.task_claim("T-1").is_ok())).collect();
+    let wins = handles.into_iter().filter_map(|handle| handle.join().ok()).filter(|won| *won).count();
+    assert_eq!(wins, 1);
+}
+
+#[test]
+fn handoff_moves_the_claim_and_sends_the_summary() {
+    let t = team();
+    let (w1, w2) = (&t.workers[0], &t.workers[1]);
+    t.lead.task_add(&[("parser".into(), Some("src/parse.rs".into())), ("lexer".into(), None)]).unwrap();
+    w1.task_claim("T-1").unwrap();
+    let (sent, task) = w1.handoff("Worker2", "Grammar done; precedence left. Regex approach failed.").unwrap();
+    assert_eq!(task.unwrap().id.as_ref(), "T-1");
+    assert_eq!(sent.receipts[0].0.as_ref(), "Worker2");
+    let board = t.lead.tasks().unwrap();
+    assert_eq!(board[0].claimed_by.as_deref(), Some("Worker2"));
+    assert_eq!(board[0].note.as_deref(), Some("Handed from @Worker1 to @Worker2."));
+    let briefing = w2.briefing().unwrap();
+    assert!(briefing.contains("- Handoff #1 from @Worker1: Handoff: T-1 \"parser\" is now yours. Task: src/parse.rs"), "{briefing}");
+    assert!(briefing.contains("Regex approach failed."));
+    // Someone already holding a task can't take another.
+    w1.task_claim("T-2").unwrap();
+    assert!(w1.handoff("Worker2", "take T-2").unwrap_err().contains("@Worker2 already holds T-1"));
+    // Without a claim, it is just the summary.
+    let (_, none) = t.workers[2].handoff("Worker1", "FYI: nothing claimed").unwrap();
+    assert!(none.is_none());
+}
+
+#[test]
+fn leads_make_team_channels_and_replies_keep_their_conversation() {
+    let t = team();
+    let (w1, w2, w3) = (&t.workers[0], &t.workers[1], &t.workers[2]);
+    assert!(w1.send(Some("#api"), "x", None, false, &["Worker2".into()]).unwrap_err().contains("Only the orchestrator or a lead"));
+    assert!(w1.send(Some("#api"), "x", None, false, &[]).unwrap_err().contains("No channel #api"));
+    let opened = t.lead.send(Some("#api"), "you two own the API", None, false, &["Worker1".into(), "@Worker2".into()]).unwrap();
+    assert_eq!(names(&opened), ["Worker1", "Worker2"]);
+    assert!(w3.send(Some("#api"), "me too", None, false, &[]).unwrap_err().contains("You aren't in #api"));
+    let post = w1.send(Some("#API"), "schema is in api.rs", None, false, &[]).unwrap();
+    assert_eq!(names(&post), ["Flock", "Worker2"]);
+
+    // A reply without `to` stays in the channel...
+    let reply = w2.send(None, "thanks", Some(post.id), false, &[]).unwrap();
+    assert_eq!((reply.channel.as_deref(), names(&reply)), (Some("#api"), vec!["Flock".to_owned(), "Worker1".to_owned()]));
+    // ...and in a direct conversation goes back to the others in it.
+    let direct = w3.send(Some("Worker1, Worker2"), "sync at noon?", None, false, &[]).unwrap();
+    let back = w1.send(None, "ok", Some(direct.id), false, &[]).unwrap();
+    assert_eq!(names(&back), ["Worker2", "Worker3"]);
+    assert!(w1.send(None, "?", Some(9999), false, &[]).unwrap_err().contains("no message #9999"));
+    let roster = t.lead.roster().unwrap();
+    assert!(roster.contains("Channels: #flock (everyone), #api (@Flock @Worker1 @Worker2)"), "{roster}");
+    let briefing = w2.briefing().unwrap();
+    assert!(briefing.contains(&format!("from @Worker1 in #api: schema is in api.rs")), "{briefing}");
+}
+
+#[test]
+fn roots_of_other_runs_are_reachable_by_name() {
+    let hub = Hub::new();
+    let (ui_a, ui_b) = (Ui::default(), Ui::default());
+    let a = hub.join_root(None, None, ui_a.emit());
+    let b = hub.join_root(None, None, ui_b.emit());
+    assert_eq!((&*a.name, &*b.name), ("Flock", "Flock-2"));
+    let worker = a.join_child("Worker1", "worker", "m", None);
+    b.set_presence(Presence::Idle, None);
+    let sent = worker.send(Some("Flock-2"), "can you rebase?", None, false, &[]).unwrap();
+    assert_eq!(sent.receipts[0], ("Flock-2".into(), Receipt::Woken));
+    assert_eq!(ui_a.messages().len(), 1);
+    assert_eq!(ui_b.messages().len(), 1, "both runs see it");
+    assert!(b.briefing().unwrap().contains("from @Worker1: can you rebase?"));
+    // Workers of another run are not addressable.
+    let other = b.join_child("Worker1", "worker", "m", None);
+    let reached = other.send(Some("Worker1"), "self?", None, false, &[]);
+    assert!(reached.unwrap_err().contains("That's you"));
+    assert!(a.roster().unwrap().contains("Other Flock sessions (message their root by name): @Flock-2."));
+    // A root leaving ends its run.
+    a.leave();
+    assert!(worker.send(Some("@parent"), "?", None, false, &[]).is_err());
+    assert!(b.send(Some("Flock"), "?", None, false, &[]).unwrap_err().contains("No agent `Flock`"));
+}
+
+#[test]
+fn messages_and_the_board_survive_in_the_database() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-bus-{}", uuid::Uuid::now_v7()));
+    let hub = Hub::new();
+    let ui = Ui::default();
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let lead = hub.join_root(Some(sessions.clone()), None, ui.emit());
+    let worker = lead.join_child("Worker1", "worker", "m", None);
+    let early = lead.send(Some("Worker1"), "before the session existed", None, true, &[]).unwrap();
+    lead.set_session("session-1");
+    lead.task_add(&[("persist me".into(), Some("detail".into()))]).unwrap();
+    worker.task_claim("T-1").unwrap();
+    let reply = worker.send(None, "ok, on it", Some(early.id), false, &[]).unwrap();
+    assert!(worker.briefing().unwrap().contains("before the session existed"));
+    worker.ack(early.id).unwrap();
+    drop(worker);
+    drop(lead);
+    drop(sessions);
+
+    // A fresh process: the file opened again.
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let store = Store::sessions(sessions.clone()).unwrap();
+    let rows = store.inbox("session-1", "Worker1", false, 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!((row.session.as_str(), row.body.as_str(), row.requires_ack), ("session-1", "before the session existed", true));
+    assert!(row.delivered_at.is_some() && row.read_at.is_some() && row.acked_at.is_some());
+    let answer = store.message(reply.id).unwrap().unwrap();
+    assert_eq!((answer.reply_to, answer.to.as_str(), answer.conversation.as_str()), (Some(early.id), "Flock", "dm:Flock,Worker1"));
+    let found = store.search(Some("session-1"), "on it", 10).unwrap();
+    assert_eq!(found.iter().map(|row| row.id).collect::<Vec<_>>(), [reply.id]);
+    assert!(store.search(None, "100%", 10).unwrap().is_empty(), "LIKE wildcards are literal");
+    let tasks = store.tasks("session-1").unwrap();
+    // The worker left: its claim went back to open.
+    assert_eq!((tasks[0].title.as_str(), tasks[0].status), ("persist me", TaskState::Open));
+    drop(store);
+
+    // Resuming the session carries its board on.
+    let resumed = hub.join_root(Some(sessions), Some("session-1"), ui.emit());
+    assert_eq!(resumed.tasks().unwrap()[0].title, "persist me");
+    let unread = resumed.inbox(true, 10, Duration::ZERO, &AbortSignal::default()).unwrap();
+    assert_eq!(unread.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(), ["ok, on it"]);
+    drop(resumed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_resumed_run_frees_stale_claims_and_lists_interrupted_agents() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-crash-{}", uuid::Uuid::now_v7()));
+    {
+        // The run that gets killed: nothing is cleaned up.
+        let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+        let hub = Hub::new();
+        let lead = hub.join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+        lead.task_add(&[("parser".into(), None), ("lexer".into(), None)]).unwrap();
+        let worker = lead.join_child("Worker1", "worker", "m", None);
+        worker.record_start("worker", Some("worker"), "write the parser");
+        worker.task_claim("T-1").unwrap();
+        worker.record_activity("edit: src/parse.rs", &["src/parse.rs".into()]);
+        worker.record_activity("$ cargo test", &[]);
+        let entry = Entry {
+            id: "e1".into(),
+            parent_id: None,
+            seq: 0,
+            created_at: 1,
+            body: crate::session::EntryBody::ModelChange { model: "fake/m1".into() },
+        };
+        worker.save_entry(&entry);
+        let done = lead.join_child("Worker2", "worker", "m", None);
+        done.record_start("worker", None, "write the lexer");
+        done.finish("<agent-report from=\"Worker2\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+        std::mem::forget(worker);
+        std::mem::forget(lead);
+        std::mem::forget(hub);
+    }
+
+    // dove starts again and resumes the session.
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let ui = Ui::default();
+    let lead = Hub::new().join_root(Some(sessions), Some("s1"), ui.emit());
+    let board = lead.tasks().unwrap();
+    assert_eq!((board[0].status, board[0].claimed_by.as_deref()), (TaskState::Open, None));
+    assert_eq!(board[0].note.as_deref(), Some("interrupted: @Worker1 stopped before finishing"));
+    assert!(ui.boards().last().is_some_and(|tasks| tasks[0].status == TaskState::Open), "the UI sees the board");
+    let briefing = lead.briefing().unwrap();
+    assert!(briefing.contains("1 task was interrupted when dove stopped and is open again: T-1 \"parser\" (was @Worker1)."), "{briefing}");
+    assert!(
+        briefing.contains("- @Worker1 (worker): write the parser; last: $ cargo test; changed: src/parse.rs"),
+        "{briefing}"
+    );
+    assert!(!briefing.contains("@Worker2 ("), "finished agents aren't listed");
+    assert_eq!(lead.briefing(), None, "told once");
+    // Its transcript is there to revive it.
+    let (saved, entries) = lead.saved("worker1").unwrap();
+    assert_eq!((saved.name.as_str(), saved.status.as_str()), ("Worker1", "interrupted"));
+    assert_eq!(entries, [Entry {
+        id: "e1".into(),
+        parent_id: None,
+        seq: 0,
+        created_at: 1,
+        body: crate::session::EntryBody::ModelChange { model: "fake/m1".into() },
+    }]);
+    assert!(lead.saved("Nobody").unwrap_err().contains("No agent `Nobody`"));
+    assert!(lead.saved_names().contains(&"Worker2".to_owned()));
+    drop(lead);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_database_from_before_preambles_were_saved_is_upgraded_in_place() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-upgrade-{}", uuid::Uuid::now_v7()));
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    // The agents table as dove made it before, with an agent that had finished.
+    sessions
+        .connection()
+        .execute_batch(
+            "CREATE TABLE flock_agents (
+                session_id TEXT NOT NULL, name TEXT NOT NULL, agent TEXT NOT NULL, role TEXT, task TEXT NOT NULL,
+                status TEXT NOT NULL, activity TEXT, files TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, name)
+            );
+            INSERT INTO flock_agents (session_id, name, agent, task, status, updated_at)
+            VALUES ('s1', 'Old', 'worker', 'write the parser', 'done', 1);",
+        )
+        .unwrap();
+
+    let lead = Hub::new().join_root(Some(sessions), Some("s1"), Arc::new(|_| {}));
+    let (old, _) = lead.saved("Old").unwrap();
+    assert_eq!((old.task.as_str(), old.status.as_str()), ("write the parser", "done"), "its row is still read");
+    assert_eq!((old.preamble, old.peers), (None, None), "nothing was saved for it: a revival builds them");
+    // From now on an agent's preamble and peers are kept with its row.
+    let worker = lead.join_child("New", "worker", "m", None);
+    worker.record_start("worker", None, "write the lexer");
+    worker.record_preamble("# Your role\nWrite the lexer.");
+    assert!(worker.prompt_block().contains("Peers when you joined: nobody yet."));
+    worker.finish("<agent-report from=\"New\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+    let (new, _) = lead.saved("New").unwrap();
+    assert_eq!((new.preamble.as_deref(), new.peers.as_deref()), (Some("# Your role\nWrite the lexer."), Some("nobody yet")));
+    drop(lead);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_revived_agent_gets_the_prompt_block_it_ran_with() {
+    let lead = Hub::new().join_root(None, None, Arc::new(|_| {}));
+    let (fixer, other) = (lead.join_child("Fixer", "worker", "m", None), lead.join_child("Other", "worker", "m", None));
+    fixer.record_start("worker", None, "fix the parser");
+    fixer.record_preamble("# Your role\nFix the parser.");
+    let block = fixer.prompt_block();
+    assert!(block.contains("Peers when you joined: @Other."), "{block}");
+    fixer.finish("<agent-report from=\"Fixer\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+    other.leave();
+
+    // Sent a failed check, it comes back alone: the peers it names are the
+    // ones it started with, so its prompt is the one the provider cached.
+    let (saved, _) = lead.saved("fixer").unwrap();
+    assert_eq!(saved.status, "done");
+    let revived = lead.join_child("Fixer", "worker", "m", None);
+    revived.revive_prompt_block(saved.peers.as_deref().unwrap());
+    revived.record_start("worker", None, "fix the test");
+    assert_eq!(revived.prompt_block(), block);
+    revived.finish("<agent-report from=\"Fixer\" status=\"done\">\n<output>\nfixed\n</output>\n</agent-report>", true, End::Done);
+    let (again, _) = lead.saved("Fixer").unwrap();
+    assert_eq!(again.preamble.as_deref(), Some("# Your role\nFix the parser."), "starting again keeps what it first ran with");
+    assert_eq!((again.task.as_str(), again.peers), ("fix the test", saved.peers));
+}
+
+#[test]
+fn the_prompt_block_never_changes_during_a_session() {
+    let t = team();
+    let first = t.workers[0].prompt_block();
+    assert!(first.contains("Peers when you joined: @Worker2, @Worker3, @Reviewer1."), "{first}");
+    t.workers[1].leave();
+    t.lead.join_child("Late", "worker", "m", None);
+    t.workers[0].set_presence(Presence::Idle, Some("other/model"));
+    assert_eq!(t.workers[0].prompt_block(), first, "byte-identical for prompt caching");
+    assert_eq!(t.lead.prompt_block(), t.lead.prompt_block());
+}
+
+#[test]
+fn wait_agents_returns_early_on_mail_and_collects_results() {
+    let t = team();
+    let lead = t.lead.clone();
+    let pings = pinged(&lead);
+    let (w1, w2) = (t.workers[0].clone(), t.workers[1].clone());
+    let abort = AbortSignal::default();
+
+    // A note mid-wait ends it early, a moment later; the workers still run.
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        w1.send(Some("@parent"), "which branch?", None, false, &[]).unwrap();
+        w1
+    });
+    let started = Instant::now();
+    let waited = lead.wait_agents(&[], Duration::from_secs(10), &abort).unwrap();
+    let w1 = writer.join().unwrap();
+    assert!(started.elapsed() >= LINGER && started.elapsed() < Duration::from_secs(5));
+    assert!(!waited.timed_out && waited.results.is_empty());
+    assert_eq!(waited.mail.iter().map(|row| row.body.as_str()).collect::<Vec<_>>(), ["which branch?"]);
+    assert_eq!(waited.running.len(), 4);
+    assert_eq!(lead.briefing(), None, "what the wait returned isn't briefed again");
+
+    // Results: one in full, never cut; the wait ends when the named ones finish.
+    let report = format!("<agent-report from=\"Worker1\" agent=\"worker\" status=\"done\" took=\"1.0s\">\n<output>\n{}\n</output>\n</agent-report>", "z".repeat(20_000));
+    let finisher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        w1.finish(&report, false, End::Done);
+        w2.finish("<agent-report from=\"Worker2\" status=\"failed\">\n<output>\nno\n</output>\n</agent-report>", false, End::Failed);
+    });
+    let waited = lead.wait_agents(&["Worker1".into(), "worker2".into()], Duration::from_secs(10), &abort).unwrap();
+    finisher.join().unwrap();
+    let froms: Vec<&str> = waited.results.iter().map(|row| row.from.as_str()).collect();
+    assert!(froms.contains(&"Worker1"), "{froms:?}");
+    assert!(waited.results.iter().find(|row| row.from == "Worker1").unwrap().body.len() > 20_000);
+    assert!(waited.results.iter().all(|row| row.kind == MessageKind::Result));
+    // Worker2 may finish just after the wait looked; then its result comes next.
+    let rest = lead.wait_agents(&["Worker2".into()], Duration::from_secs(10), &abort).unwrap();
+    let all: Vec<String> = waited.results.iter().chain(&rest.results).map(|row| row.from.clone()).collect();
+    assert!(all.contains(&"Worker2".to_owned()) && rest.running.is_empty(), "{all:?}");
+    assert!(pings.load(Ordering::SeqCst) >= 3, "results and departures ping the lead");
+    assert_eq!(lead.running_descendants(), 2);
+
+    // A briefing summarizes a result instead of pasting it.
+    t.workers[2].finish(&format!("<agent-report from=\"Worker3\" status=\"done\">\n<output>\n{}\n</output>\n</agent-report>", "y".repeat(5000)), false, End::Done);
+    let briefing = lead.briefing().unwrap();
+    assert!(briefing.contains("from @Worker3: done: yyy") && briefing.contains("Its full report: `wait_agents` or `inbox`."));
+    assert!(briefing.len() < 1000, "{}", briefing.len());
+
+    // Nothing left to wait for, or a timeout, or a stranger's name.
+    let quiet = lead.wait_agents(&["Worker3".into()], Duration::from_secs(10), &abort).unwrap();
+    assert!(quiet.running.is_empty() && quiet.results.len() == 1, "the briefed result is still unread");
+    let started = Instant::now();
+    let timed = lead.wait_agents(&[], Duration::from_millis(150), &abort).unwrap();
+    assert!(timed.timed_out && timed.running == [Arc::from("Reviewer1")] && started.elapsed() >= Duration::from_millis(150));
+    assert!(lead.wait_agents(&["Nobody".into()], Duration::ZERO, &abort).unwrap_err().contains("isn't one of your workers"));
+    abort.abort();
+    assert_eq!(lead.wait_agents(&[], Duration::from_secs(10), &abort).unwrap_err(), "Aborted.");
+}
+
+#[test]
+fn wait_agents_reads_messages_that_arrive_together_in_one_go() {
+    let t = team();
+    let lead = t.lead.clone();
+    let abort = AbortSignal::default();
+    let bodies = |waited: &AgentsWaited| waited.mail.iter().map(|row| row.body.clone()).collect::<Vec<_>>();
+
+    // Workers report one after the other: the first note (here it waits
+    // already) holds the wait for the next, and a question ends it at once.
+    t.workers[0].send(Some("@parent"), "alpha done", None, false, &[]).unwrap();
+    let (w2, w3, asking) = (t.workers[1].clone(), t.workers[2].clone(), abort.clone());
+    let rest = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        w2.send(Some("@parent"), "beta done", None, false, &[]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        w3.ask("@parent", "which branch?", Duration::from_secs(10), &asking)
+    });
+    let started = Instant::now();
+    let waited = lead.wait_agents(&[], Duration::from_secs(10), &abort).unwrap();
+    assert!(started.elapsed() < LINGER, "{:?}", started.elapsed());
+    assert_eq!(bodies(&waited), ["alpha done", "beta done", "which branch?"]);
+    lead.answer(waited.mail[2].id, "main").unwrap();
+    assert!(matches!(rest.join().unwrap(), Ok(Asked::Answered { .. })));
+
+    // A handoff isn't kept waiting either.
+    t.workers[0].send(Some("@parent"), "alpha merged", None, false, &[]).unwrap();
+    t.workers[1].handoff("@parent", "beta's tests are yours").unwrap();
+    let started = Instant::now();
+    let waited = lead.wait_agents(&[], Duration::from_secs(10), &abort).unwrap();
+    assert!(started.elapsed() < LINGER, "{:?}", started.elapsed());
+    assert_eq!(waited.mail.iter().map(|row| row.kind).collect::<Vec<_>>(), [MessageKind::Message, MessageKind::Handoff]);
+
+    // Nor is the last awaited worker's result.
+    let (w1, w2) = (t.workers[0].clone(), t.workers[1].clone());
+    let finisher = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(100));
+        w2.send(Some("@parent"), "beta pushed", None, false, &[]).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        w1.finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", false, End::Done);
+    });
+    let started = Instant::now();
+    let waited = lead.wait_agents(&["Worker1".into()], Duration::from_secs(10), &abort).unwrap();
+    finisher.join().unwrap();
+    assert!(started.elapsed() < LINGER, "{:?}", started.elapsed());
+    assert_eq!((bodies(&waited), waited.results.len(), waited.running.len()), (vec!["beta pushed".to_owned()], 1, 0));
+
+    // A note that has had its moment already isn't held back again.
+    t.workers[1].send(Some("@parent"), "beta merged", None, false, &[]).unwrap();
+    thread::sleep(LINGER);
+    let started = Instant::now();
+    let waited = lead.wait_agents(&[], Duration::from_secs(10), &abort).unwrap();
+    assert!(started.elapsed() < LINGER, "{:?}", started.elapsed());
+    assert_eq!(bodies(&waited), ["beta merged"]);
+}
+
+#[test]
+fn a_quiet_result_is_stored_read_and_wakes_nobody() {
+    let t = team();
+    let pings = pinged(&t.lead);
+    t.workers[0].finish("<agent-report from=\"Worker1\" status=\"done\">\n<output>\nok\n</output>\n</agent-report>", true, End::Done);
+    assert_eq!(t.lead.briefing(), None);
+    let rows = stored(&t.lead);
+    assert!(rows.len() == 1 && rows[0].kind == MessageKind::Result && rows[0].read_at.is_some());
+    assert_eq!(pings.load(Ordering::SeqCst), 1, "only the departure pings");
+    assert!(t.ui.messages().iter().any(|(from, _, _, kind)| from == "Worker1" && *kind == MessageKind::Result));
+}
+
+#[test]
+fn refs_parse() {
+    assert_eq!(parse_task_ref("T-3"), Some(3));
+    assert_eq!(parse_task_ref(" t-12 "), Some(12));
+    assert_eq!(parse_task_ref("4"), Some(4));
+    assert_eq!(parse_task_ref("T-0"), None);
+    assert_eq!(parse_message_ref("#9"), Some(9));
+    assert_eq!(parse_message_ref("x"), None);
+    assert_eq!(excerpt("héllo", 2), "h… (cut; `inbox` has the rest)");
+}
+
+#[test]
+fn a_flow_lets_agents_reach_only_kin_and_wired_peers_and_the_user_anyone() {
+    let ui = Ui::default();
+    let hub = Hub::new();
+    let lead = hub.join_root(None, None, ui.emit());
+    let (a, b, c): (NodePath, NodePath, NodePath) = ("a".into(), "b".into(), "c".into());
+    let mut talk = TalkPolicy::default();
+    talk.pairs.insert((a.clone(), b.clone()));
+    talk.wires.insert((a.clone(), b.clone()), "w7".into());
+    talk.wires.insert((b.clone(), a.clone()), "w7".into());
+    lead.set_flow(Some("lead".into()), Some(Arc::new(talk)));
+    lead.set_flow_run(Some("run-1".into()));
+    let alice = lead.join_child("Alice", "a", "m", Some(a));
+    let _bob = lead.join_child("Bob", "b", "m", Some(b));
+    let carol = lead.join_child("Carol", "c", "m", Some(c.clone()));
+    let grandchild = carol.join_child("Gus", "c", "m", Some(c));
+
+    // Wired peers and kin talk; everyone else is refused with whom they can reach.
+    assert!(alice.send(Some("Bob"), "hi", None, false, &[]).is_ok());
+    assert!(carol.send(Some("@parent"), "up", None, false, &[]).is_ok() && carol.send(Some("Gus"), "down", None, false, &[]).is_ok());
+    assert_eq!(
+        alice.send(Some("Carol"), "hi", None, false, &[]).unwrap_err(),
+        "@Carol isn't someone you can talk to in this flow. You can reach: @parent, @Bob."
+    );
+    assert!(grandchild.send(Some("Bob"), "x", None, false, &[]).is_err(), "no wire between their nodes");
+    let parent_only = grandchild.send(Some("#flock"), "x", None, false, &[]).unwrap();
+    assert_eq!(parent_only.receipts.iter().map(|(name, _)| &**name).collect::<Vec<_>>(), ["Carol"], "#flock: only its parent");
+    let cousin = carol.join_child("Gwen", "c", "m", Some("c".into()));
+    assert!(grandchild.send(Some("Gwen"), "x", None, false, &[]).is_err(), "copies of one node talk only over a loop on it");
+    drop(cousin);
+    // #flock reaches only the reachable.
+    let sent = alice.send(Some("#flock"), "all", None, false, &[]).unwrap();
+    let names: Vec<&str> = sent.receipts.iter().map(|(name, _)| &**name).collect();
+    assert_eq!(names, ["Flock", "Bob"]);
+    // The lead may not reach a grandchild itself; the user, writing as the lead, may.
+    assert!(lead.send(Some("Gus"), "x", None, false, &[]).is_err());
+    assert!(lead.send_as_user("Gus", "from the user").is_ok());
+    // Rosters list only whom an agent can reach.
+    let roster = alice.roster().unwrap();
+    assert!(roster.contains("@Bob") && roster.contains("@Flock") && !roster.contains("@Carol"), "{roster}");
+    // A message over the can-talk wire pulses it.
+    let pulses: Vec<String> = ui
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Flow(dove_agent_model::FlowEvent::Wire { wire, label, .. }) => Some(format!("{wire}: {label}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pulses, ["w7: hi", "w7: all"]);
+}

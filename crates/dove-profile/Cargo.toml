@@ -1,0 +1,31 @@
+[package]
+name = "dove-profile"
+description = "Profiles for dove: recording with samply (any native language), Go pprof, py-spy and dotnet-trace, read into one model, and the call-tree, flame-graph and hot-line math"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# `which`, `read_lines` and `kill_tree` for the recorders and installers.
+dove-build.workspace = true
+dove-home.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+ureq.workspace = true
+# Gzipped profiles (samply's .json.gz, Go's .pb.gz).
+flate2 = "1"
+# A binary's image base, so llvm-symbolizer is asked for the address samply
+# recorded relative to it (PE, ELF and Mach-O alike).
+object = { version = "0.37", default-features = false, features = ["read", "std"] }
+
+[target.'cfg(windows)'.dependencies]
+# Whether dove runs elevated, and Ctrl+C to an attached samply.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+] }

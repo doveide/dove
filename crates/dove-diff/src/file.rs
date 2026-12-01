@@ -1,0 +1,154 @@
+//! Facts about a file that decide whether and how to diff it at all.
+
+/// Whether `bytes` are not text: a NUL in the first 8000 bytes, or bytes
+/// that are not UTF-8. This is the rule dove's agent isolation uses, so a
+/// file is binary for the diff exactly when it is binary for a merge.
+pub fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8000).any(|&byte| byte == 0) || std::str::from_utf8(bytes).is_err()
+}
+
+/// `bytes` as text, or `None` when they are binary by [`is_binary`].
+pub fn as_text(bytes: &[u8]) -> Option<&str> {
+    if bytes.iter().take(8000).any(|&byte| byte == 0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok()
+}
+
+/// Why a file looks like something a tool wrote, which a review can fold by
+/// default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Generated {
+    /// A package manager's lockfile, by its name (`Cargo.lock`,
+    /// `package-lock.json`, `go.sum`, ...).
+    Lockfile,
+    /// A file whose name says it is generated (`.pb.go`, `_pb2.py`,
+    /// `.g.dart`, `.generated.`, a source map).
+    Name,
+    /// The text says so near its top: `@generated`, or "DO NOT EDIT" beside
+    /// "generated".
+    Marker,
+    /// Minified: named `.min.js` or `.min.css`, or text whose lines average
+    /// 500 bytes or more.
+    Minified,
+}
+
+/// File names that are lockfiles.
+const LOCKFILES: &[&str] = &[
+    "Cargo.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "bun.lockb",
+    "deno.lock",
+    "Gemfile.lock",
+    "poetry.lock",
+    "uv.lock",
+    "Pipfile.lock",
+    "pdm.lock",
+    "composer.lock",
+    "go.sum",
+    "flake.lock",
+    "packages.lock.json",
+    "Podfile.lock",
+    "Package.resolved",
+    "mix.lock",
+    "pubspec.lock",
+    "gradle.lockfile",
+];
+
+/// How much of a text is searched for a marker: generated-file headers are
+/// at the top.
+const MARKER_BYTES: usize = 2048;
+
+/// A hint that the file at `path` holding `text` is generated, and why. The
+/// path is checked first, so a lockfile is a lockfile whatever it says
+/// inside. This is a hint for presentation; it is never a reason to skip a
+/// diff.
+pub fn generated(path: &str, text: &str) -> Option<Generated> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if LOCKFILES.contains(&name) {
+        return Some(Generated::Lockfile);
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".min.mjs") {
+        return Some(Generated::Minified);
+    }
+    let by_name = [".pb.go", "_pb2.py", "_pb2_grpc.py", ".pb.h", ".pb.cc", ".g.dart", ".freezed.dart", ".designer.cs", ".js.map", ".css.map"];
+    if by_name.iter().any(|suffix| lower.ends_with(suffix)) || lower.contains(".generated.") {
+        return Some(Generated::Name);
+    }
+
+    let mut head_end = text.len().min(MARKER_BYTES);
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = &text[..head_end];
+    if head.contains("@generated") || (head.contains("DO NOT EDIT") && head.to_ascii_lowercase().contains("generated")) {
+        return Some(Generated::Marker);
+    }
+
+    let lines = text.bytes().filter(|&byte| byte == b'\n').count() + usize::from(!text.ends_with('\n'));
+    if text.len() >= 1000 && text.len() / lines.max(1) >= 500 {
+        return Some(Generated::Minified);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn nul_bytes_and_invalid_utf8_are_binary() {
+        assert!(!is_binary(b"plain text\n"));
+        assert!(!is_binary("h\u{e9}llo \u{1F642}".as_bytes()));
+        assert!(is_binary(b"PNG\0\x01"));
+        assert!(is_binary(&[0xFF, 0xFE, b'a']));
+        // A NUL past the first 8000 bytes is not looked for.
+        let mut late = vec![b'a'; 8000];
+        late.push(0);
+        assert!(!is_binary(&late));
+        assert_eq!(as_text(b"abc"), Some("abc"));
+        assert_eq!(as_text(b"a\0c"), None);
+        assert_eq!(as_text(&[0xC3]), None);
+        assert_eq!(as_text(b""), Some(""));
+    }
+
+    #[test]
+    fn lockfiles_and_generated_names_are_recognised_by_path() {
+        assert_eq!(generated("Cargo.lock", ""), Some(Generated::Lockfile));
+        assert_eq!(generated("web/app/package-lock.json", "{}"), Some(Generated::Lockfile));
+        assert_eq!(generated("sub\\dir\\yarn.lock", ""), Some(Generated::Lockfile));
+        assert_eq!(generated("api/v1/service.pb.go", "package v1"), Some(Generated::Name));
+        assert_eq!(generated("lib/model.g.dart", ""), Some(Generated::Name));
+        assert_eq!(generated("src/schema.generated.ts", ""), Some(Generated::Name));
+        assert_eq!(generated("dist/app.min.js", "var a=1;"), Some(Generated::Minified));
+        assert_eq!(generated("src/lock.rs", "fn lock() {}\n"), None);
+    }
+
+    #[test]
+    fn markers_near_the_top_are_recognised() {
+        assert_eq!(generated("src/bindings.rs", "// @generated by bindgen\npub fn f() {}\n"), Some(Generated::Marker));
+        assert_eq!(generated("x.go", "// Code generated by protoc-gen-go. DO NOT EDIT.\npackage x\n"), Some(Generated::Marker));
+        assert_eq!(generated("x.rs", "// DO NOT EDIT this constant by hand\n"), None);
+        // A marker far below the header does not count.
+        let late = "fn real() {}\n".repeat(400) + "// @generated\n";
+        assert_eq!(generated("src/late.rs", &late), None);
+        // The search window ends inside a multi-byte character without trouble.
+        let wide = "a".to_owned() + &"é".repeat(MARKER_BYTES);
+        assert_eq!(generated("src/wide.txt", &wide), Some(Generated::Minified));
+    }
+
+    #[test]
+    fn long_lines_look_minified_and_ordinary_code_does_not() {
+        let minified = "function a(){return 1};".repeat(200);
+        assert_eq!(generated("dist/bundle.js", &minified), Some(Generated::Minified));
+        let ordinary = "let value = compute(input);\n".repeat(200);
+        assert_eq!(generated("src/main.rs", &ordinary), None);
+        assert_eq!(generated("src/short.rs", "x"), None);
+    }
+}

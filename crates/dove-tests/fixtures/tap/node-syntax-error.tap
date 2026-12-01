@@ -1,0 +1,35 @@
+TAP version 13
+# C:\\Users\\dev\\AppData\\Local\\Temp\\dove-script-fixtures\\nodet\\bad\\broken.test.js:1
+# const x = ;
+#           ^
+# SyntaxError: Unexpected token ';'
+#     at wrapSafe (node:internal/modules/cjs/loader:1787:18)
+#     at Module._compile (node:internal/modules/cjs/loader:1828:20)
+#     at Object..js (node:internal/modules/cjs/loader:1985:10)
+#     at Module.load (node:internal/modules/cjs/loader:1577:32)
+#     at Module._load (node:internal/modules/cjs/loader:1379:12)
+#     at wrapModuleLoad (node:internal/modules/cjs/loader:255:19)
+#     at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+#     at node:internal/main/run_main_module:33:47
+# Node.js v24.17.0
+# Subtest: bad\\broken.test.js
+not ok 1 - bad\\broken.test.js
+  ---
+  duration_ms: 93.2555
+  type: 'test'
+  location: 'C:\\Users\\dev\\AppData\\Local\\Temp\\dove-script-fixtures\\nodet\\bad\\broken.test.js:1:1'
+  failureType: 'testCodeFailure'
+  exitCode: 1
+  signal: ~
+  error: 'test failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 0
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 102.6677

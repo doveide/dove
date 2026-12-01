@@ -1,0 +1,105 @@
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"kestrel","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\src\\lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\libkestrel-d1465ebc4898ecd6.rlib","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\libkestrel-d1465ebc4898ecd6.rmeta"],"executable":null,"fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/crates/falcon#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\crates\\falcon\\Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"falcon","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\crates\\falcon\\src\\lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\libfalcon-188dac8c63f92d46.rlib","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\libfalcon-188dac8c63f92d46.rmeta"],"executable":null,"fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\Cargo.toml","target":{"kind":["test"],"crate_types":["bin"],"name":"api","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\tests\\api.rs","edition":"2021","doc":false,"doctest":false,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\api-0a1931bb78aab433.exe","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\api-0a1931bb78aab433.pdb"],"executable":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\api-0a1931bb78aab433.exe","fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\Cargo.toml","target":{"kind":["bin"],"crate_types":["bin"],"name":"tool","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\src\\bin\\tool.rs","edition":"2021","doc":true,"doctest":false,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":false},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\tool.exe","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\tool.pdb"],"executable":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\tool.exe","fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\Cargo.toml","target":{"kind":["bin"],"crate_types":["bin"],"name":"tool","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\src\\bin\\tool.rs","edition":"2021","doc":true,"doctest":false,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\tool-3e1439074d530bf1.exe","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\tool-3e1439074d530bf1.pdb"],"executable":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\tool-3e1439074d530bf1.exe","fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/kestrel#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"kestrel","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\kestrel\\src\\lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.exe","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.pdb"],"executable":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\kestrel-41cdf8625795d085.exe","fresh":true}
+{"reason":"compiler-artifact","package_id":"path+file:///C:/Users/dev/AppData/Local/Temp/dt-native/cargo/ws/crates/falcon#0.1.0","manifest_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\crates\\falcon\\Cargo.toml","target":{"kind":["lib"],"crate_types":["lib"],"name":"falcon","src_path":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\crates\\falcon\\src\\lib.rs","edition":"2021","doc":true,"doctest":true,"test":true},"profile":{"opt_level":"0","debuginfo":2,"debug_assertions":true,"overflow_checks":true,"test":true},"features":[],"filenames":["C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\falcon-861e8f433e571f65.exe","C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\falcon-861e8f433e571f65.pdb"],"executable":"C:\\Users\\dev\\AppData\\Local\\Temp\\dt-native\\cargo\\ws\\target\\debug\\deps\\falcon-861e8f433e571f65.exe","fresh":true}
+{"reason":"build-finished","success":true}
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+     Running unittests src\lib.rs (target\debug\deps\falcon-861e8f433e571f65.exe)
+
+running 1 test
+test tests::doubles ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (target\debug\deps\kestrel-41cdf8625795d085.exe)
+
+running 7 tests
+test grid::tests::resize_huge ... ignored, slow
+test grid::tests::resize_grows ... ok
+test top_level_works ... ok
+test parse::tests::parses_numbers ... ok
+test grid::tests::resize_keeps_scrollback ... FAILED
+test parse::tests::rejects_words ... FAILED
+test parse::tests::explicit_panic ... FAILED
+
+failures:
+
+---- grid::tests::resize_keeps_scrollback stdout ----
+resizing to 80x24
+
+thread 'grid::tests::resize_keeps_scrollback' (36028) panicked at kestrel\src\grid\mod.rs:12:9:
+assertion `left == right` failed: scrollback lost lines on shrink
+  left: 9976
+ right: 10000
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- parse::tests::rejects_words stdout ----
+parsing a word
+
+thread 'parse::tests::rejects_words' (20596) panicked at kestrel\src\parse.rs:2:18:
+not a number: ParseIntError { kind: InvalidDigit }
+
+---- parse::tests::explicit_panic stdout ----
+
+thread 'parse::tests::explicit_panic' (72340) panicked at kestrel\src\parse.rs:20:9:
+unexpected token at 3
+
+
+failures:
+    grid::tests::resize_keeps_scrollback
+    parse::tests::explicit_panic
+    parse::tests::rejects_words
+
+test result: FAILED. 3 passed; 3 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p kestrel --lib`
+     Running unittests src\bin\tool.rs (target\debug\deps\tool-3e1439074d530bf1.exe)
+
+running 1 test
+test tests::tool_works ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\api.rs (target\debug\deps\api-0a1931bb78aab433.exe)
+
+running 2 tests
+test adds_through_api ... ok
+test api_fails ... FAILED
+
+failures:
+
+---- api_fails stdout ----
+
+thread 'api_fails' (9096) panicked at kestrel\tests\api.rs:8:5:
+assertion `left != right` failed
+  left: 2
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    api_fails
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p kestrel --test api`
+   Doc-tests falcon
+
+running 1 test
+test crates\falcon\src\lib.rs - double (line 3) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+   Doc-tests kestrel
+
+running 1 test
+test kestrel\src\lib.rs - add (line 8) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.28s
+
+error: 2 targets failed:
+    `-p kestrel --lib`
+    `-p kestrel --test api`

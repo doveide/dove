@@ -1,0 +1,89 @@
+Test project C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/build
+      Start  1: Calc.Adds
+ 1/10 Test  #1: Calc.Adds ........................   Passed    0.12 sec
+      Start  2: Calc.Divides
+ 2/10 Test  #2: Calc.Divides .....................***Failed    0.06 sec
+Running main() from gmock_main.cc
+Note: Google Test filter = Calc.Divides
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from Calc
+[ RUN      ] Calc.Divides
+C:\src\calc\tests\calc_test.cpp(42): error: Expected equality of these values:
+  Divide(7, 2)
+    Which is: 3
+  4
+[  FAILED  ] Calc.Divides (0 ms)
+[----------] 1 test from Calc (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (0 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] Calc.X
+
+ 1 FAILED TEST
+
+      Start  3: Calc.Rounds
+ 3/10 Test  #3: Calc.Rounds ......................***Failed    0.03 sec
+Running main() from gmock_main.cc
+Note: Google Test filter = Calc.Rounds
+[==========] Running 1 test from 1 test suite.
+[----------] Global test environment set-up.
+[----------] 1 test from Calc
+[ RUN      ] Calc.Rounds
+tests/calc_test.cpp:57: Failure
+Value of: Round(2.5)
+  Actual: 2
+Expected: 3
+dividing by zero is fine
+[  FAILED  ] Calc.Rounds (1 ms)
+[----------] 1 test from Calc (0 ms total)
+
+[----------] Global test environment tear-down
+[==========] 1 test from 1 test suite ran. (0 ms total)
+[  PASSED  ] 0 tests.
+[  FAILED  ] 1 test, listed below:
+[  FAILED  ] Calc.X
+
+ 1 FAILED TEST
+
+      Start  4: adds
+ 4/10 Test  #4: adds .............................   Passed    0.05 sec
+      Start  5: divides
+ 5/10 Test  #5: divides ..........................***Failed    0.02 sec
+C:/Users/dev/AppData/Local/Temp/dt-native/ctest/calc/tests/calc_tests.c:17: error: expected 3, got 4
+dividing 7 by 2
+
+      Start  6: crashes
+ 6/10 Test  #6: crashes ..........................***Exception: SegFault  4.81 sec
+
+      Start  7: skips
+ 7/10 Test  #7: skips ............................***Skipped   0.03 sec
+      Start  8: sleeps
+ 8/10 Test  #8: sleeps ...........................***Timeout   1.06 sec
+
+      Start  9: disabled_one
+ 9/10 Test  #9: disabled_one .....................***Not Run (Disabled)   0.00 sec
+      Start 10: math.pow works
+10/10 Test #10: math.pow works ...................   Passed    0.01 sec
+
+44% tests passed, 5 tests failed out of 9
+
+Label Time Summary:
+io      =   0.00 sec*proc (1 test)
+slow    =   0.00 sec*proc (1 test)
+
+Total Test time (real) =   6.23 sec
+
+The following tests did not run:
+	  7 - skips (Skipped)
+	  9 - disabled_one (Disabled)
+
+The following tests FAILED:
+	  2 - Calc.Divides (Failed)
+	  3 - Calc.Rounds (Failed)
+	  5 - divides (Failed)
+	  6 - crashes (SEGFAULT)
+	  8 - sleeps (Timeout)
+Errors while running CTest

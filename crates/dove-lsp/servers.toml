@@ -1,0 +1,576 @@
+# The language servers dove knows: which files each language covers, the
+# servers that can serve it (in order of preference), how to find, start and
+# install each one. Parsed by `src/registry.rs` when dove starts; the unit
+# tests there check that every reference resolves and every download is
+# pinned to a checksum.
+#
+# A language:
+#   id           dove's name for it; the problems store calls its share
+#                `lsp:<id>`, the settings key it by this.
+#   name         what the editor and Settings call it.
+#   files        file-name globs (`*` matches any run of characters, case is
+#                ignored) the language covers.
+#   document_ids the `languageId` a server hears for files matching a glob;
+#                the first glob that matches wins, else the language's id.
+#   servers      server ids, preferred first.
+#
+# A server:
+#   id           how dove calls it: the status pill, the problems pane.
+#   command      the program looked up on PATH and in the usual install
+#                folders.
+#   args         what it is started with.
+#   version_args how it prints its version (left out: it can't).
+#   root_markers files that mark a project root, for a file outside the
+#                open project.
+#   compile_commands  pass `--compile-commands-dir` (clangd).
+#   initialization_options, settings
+#                sent with `initialize`, and as the workspace configuration
+#                (`workspace/didChangeConfiguration`, and the answers to
+#                `workspace/configuration` by section).
+#   install      how dove installs it into its own folder; `kind` is one of
+#                npm (runs on Node.js), download (a release file pinned by
+#                its SHA-256), go (`go install`), pip (a virtual environment).
+
+[runtime.node]
+name = "Node.js"
+command = "node"
+version = "24.22.3"
+# A Node.js on PATH older than this is passed over for dove's own.
+min_version = "22.22"
+
+[runtime.node.download.windows-x86_64]
+url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip"
+sha256 = "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f"
+bin = "node-v24.22.3-win-x64/node.exe"
+
+[runtime.node.download.windows-aarch64]
+url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-arm64.zip"
+sha256 = "b3cc74a295b39d4f273271e96f58c06dd2b35757ca12abec64c7d0598b434f14"
+bin = "node-v24.22.3-win-arm64/node.exe"
+
+[runtime.node.download.linux-x86_64]
+url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-x64.tar.gz"
+sha256 = "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
+bin = "node-v24.22.3-linux-x64/bin/node"
+
+[runtime.node.download.linux-aarch64]
+url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.gz"
+sha256 = "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8"
+bin = "node-v24.22.3-linux-arm64/bin/node"
+
+[runtime.node.download.macos-x86_64]
+url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-x64.tar.gz"
+sha256 = "977614af0504c81045e7fd85596dbca0e5f951b96681516dadafedcca8c447f7"
+bin = "node-v24.22.3-darwin-x64/bin/node"
+
+[runtime.node.download.macos-aarch64]
+url = "https://nodejs.org/dist/v24.22.3/node-v24.22.3-darwin-arm64.tar.gz"
+sha256 = "ff6e17d4874b76d272212b908cc020d6e815fba5a6c7eaaa06add725840307fd"
+bin = "node-v24.22.3-darwin-arm64/bin/node"
+
+# Languages ------------------------------------------------------------------
+
+[[language]]
+id = "c"
+name = "C / C++"
+files = ["*.c", "*.h", "*.cc", "*.cpp", "*.cxx", "*.hpp", "*.hh", "*.hxx"]
+document_ids = [["*.c", "c"], ["*.h", "c"], ["*", "cpp"]]
+servers = ["clangd"]
+
+[[language]]
+id = "rust"
+name = "Rust"
+files = ["*.rs"]
+servers = ["rust-analyzer"]
+
+[[language]]
+id = "go"
+name = "Go"
+files = ["*.go"]
+servers = ["gopls"]
+
+[[language]]
+id = "typescript"
+name = "TypeScript / JavaScript"
+files = ["*.ts", "*.mts", "*.cts", "*.tsx", "*.js", "*.mjs", "*.cjs", "*.jsx"]
+document_ids = [["*.tsx", "typescriptreact"], ["*.jsx", "javascriptreact"], ["*.js", "javascript"], ["*.mjs", "javascript"], ["*.cjs", "javascript"]]
+servers = ["tsserver"]
+
+[[language]]
+id = "python"
+name = "Python"
+files = ["*.py", "*.pyi"]
+servers = ["pyright", "pylsp"]
+
+[[language]]
+id = "json"
+name = "JSON"
+files = ["*.json", "*.jsonc", "*.dove-flow", ".babelrc", ".eslintrc", ".prettierrc"]
+document_ids = [["*.jsonc", "jsonc"], ["tsconfig*.json", "jsonc"], ["jsconfig*.json", "jsonc"], [".eslintrc", "jsonc"], [".babelrc", "jsonc"]]
+servers = ["vscode-json-language-server"]
+
+[[language]]
+id = "css"
+name = "CSS"
+files = ["*.css", "*.scss", "*.less"]
+document_ids = [["*.scss", "scss"], ["*.less", "less"]]
+servers = ["vscode-css-language-server"]
+
+[[language]]
+id = "html"
+name = "HTML"
+files = ["*.html", "*.htm"]
+servers = ["vscode-html-language-server"]
+
+[[language]]
+id = "yaml"
+name = "YAML"
+files = ["*.yaml", "*.yml"]
+servers = ["yaml-language-server"]
+
+[[language]]
+id = "toml"
+name = "TOML"
+files = ["*.toml", "Cargo.lock"]
+servers = ["taplo"]
+
+[[language]]
+id = "markdown"
+name = "Markdown"
+files = ["*.md", "*.markdown"]
+servers = ["marksman"]
+
+[[language]]
+id = "shell"
+name = "Shell"
+files = ["*.sh", "*.bash", ".bashrc", ".bash_profile", ".profile"]
+document_ids = [["*", "shellscript"]]
+servers = ["bash-language-server"]
+
+[[language]]
+id = "dockerfile"
+name = "Dockerfile"
+files = ["Dockerfile", "Dockerfile.*", "*.dockerfile", "Containerfile"]
+servers = ["docker-langserver"]
+
+[[language]]
+id = "cmake"
+name = "CMake"
+files = ["CMakeLists.txt", "*.cmake"]
+servers = ["neocmakelsp"]
+
+[[language]]
+id = "lua"
+name = "Lua"
+files = ["*.lua"]
+servers = ["lua-language-server"]
+
+# Servers ---------------------------------------------------------------------
+
+[[server]]
+id = "clangd"
+command = "clangd"
+args = ["--background-index", "--clang-tidy", "--header-insertion=never", "--log=error"]
+version_args = ["--version"]
+root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd", ".git"]
+compile_commands = true
+
+[server.install]
+kind = "download"
+version = "23.1.0"
+
+[server.install.download.windows-x86_64]
+url = "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-windows-23.1.0.zip"
+sha256 = "23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810"
+bin = "clangd_23.1.0/bin/clangd.exe"
+
+[server.install.download.linux-x86_64]
+url = "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip"
+sha256 = "e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd"
+bin = "clangd_23.1.0/bin/clangd"
+
+[server.install.download.macos-x86_64]
+url = "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-mac-23.1.0.zip"
+sha256 = "1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253"
+bin = "clangd_23.1.0/bin/clangd"
+
+[[server]]
+id = "rust-analyzer"
+command = "rust-analyzer"
+version_args = ["--version"]
+root_markers = ["Cargo.toml", ".git"]
+
+[server.install]
+kind = "download"
+version = "2026-11-09"
+
+[server.install.download.windows-x86_64]
+url = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-09/rust-analyzer-x86_64-pc-windows-msvc.zip"
+sha256 = "973ab11e84955a7f8e3cf01ccd98a33f3ecbd6d4a14bf59bb164aa9e831c6fef"
+bin = "rust-analyzer.exe"
+
+[server.install.download.windows-aarch64]
+url = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-09/rust-analyzer-aarch64-pc-windows-msvc.zip"
+sha256 = "ca0770b76d3881642221d0437f7535e324f22a9499bcd00bbebeb0228617249e"
+bin = "rust-analyzer.exe"
+
+[server.install.download.linux-x86_64]
+url = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-09/rust-analyzer-x86_64-unknown-linux-gnu.gz"
+sha256 = "8c039b25cb338b3970c731646677a4c9d4e9dd7a92c9ab9ae459c71467fbf4a9"
+bin = "rust-analyzer"
+
+[server.install.download.linux-aarch64]
+url = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-09/rust-analyzer-aarch64-unknown-linux-gnu.gz"
+sha256 = "813ca3cec78ac6dab99c7bc9d51e63578f6d401b994ecf29cc0dcad86f9b2cd4"
+bin = "rust-analyzer"
+
+[server.install.download.macos-x86_64]
+url = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-09/rust-analyzer-x86_64-apple-darwin.gz"
+sha256 = "abf410a54e33e9f8b2d37f76dde8884db86a030d6a9cc70c0e3f87a77c084c5c"
+bin = "rust-analyzer"
+
+[server.install.download.macos-aarch64]
+url = "https://github.com/rust-lang/rust-analyzer/releases/download/2026-11-09/rust-analyzer-aarch64-apple-darwin.gz"
+sha256 = "e43a65008f8f4291320f33c0545dd577ad7623a7407b584a27155833d3722dfb"
+bin = "rust-analyzer"
+
+[[server]]
+id = "gopls"
+command = "gopls"
+version_args = ["version"]
+root_markers = ["go.work", "go.mod", ".git"]
+
+[server.install]
+kind = "go"
+package = "golang.org/x/tools/gopls"
+version = "v0.24.0"
+
+[[server]]
+id = "tsserver"
+command = "typescript-language-server"
+args = ["--stdio"]
+version_args = ["--version"]
+root_markers = ["tsconfig.json", "jsconfig.json", "package.json", ".git"]
+
+[server.install]
+kind = "npm"
+package = "typescript-language-server"
+version = "6.1.0"
+integrity = "sha512-/O/dr2CbvDS1W9jKJcBQxk4WagUQ97oBb8k/eq9cOslsbtAuC2BDPpkcULxE2SEZiPIJvVNLeNjLZe9hQl1zCQ=="
+bin = "lib/cli.mjs"
+# The compiler it drives, for projects that don't bring their own.
+with = ["typescript@5.9.3"]
+
+[[server]]
+id = "pyright"
+command = "pyright-langserver"
+args = ["--stdio"]
+root_markers = ["pyproject.toml", "pyrightconfig.json", "setup.py", "setup.cfg", "requirements.txt", ".git"]
+
+[server.install]
+kind = "npm"
+package = "pyright"
+version = "1.1.414"
+integrity = "sha512-FPZZb51jepDX4eP7TEYDeNFtmE3WgwkkEcJpvH3/QmUSsj0EAy3LXu+xB4T/FWDejtsXlCfFr/rbWFjwuwuXww=="
+bin = "langserver.index.js"
+
+[[server]]
+id = "pylsp"
+command = "pylsp"
+version_args = ["--version"]
+root_markers = ["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", ".git"]
+
+[server.install]
+kind = "pip"
+package = "python-lsp-server"
+version = "1.15.0"
+# Run as `python -m pylsp` with the environment's Python: a virtual
+# environment's script launchers break when its folder moves.
+module = "pylsp"
+
+[[server]]
+id = "vscode-json-language-server"
+command = "vscode-json-language-server"
+args = ["--stdio"]
+root_markers = ["package.json", ".git"]
+initialization_options = { provideFormatter = true }
+
+[server.settings.json]
+validate = { enable = true }
+format = { enable = true }
+# Schemas for well-known files. A `dove:<name>` URL is one of dove's own
+# (`schemas/<name>.json`), written to the servers folder when the server
+# starts.
+schemas = [
+    { fileMatch = [".dove/launch.json"], url = "dove:launch" },
+    { fileMatch = ["package.json"], url = "https://json.schemastore.org/package.json" },
+    { fileMatch = ["tsconfig.json", "tsconfig.*.json"], url = "https://json.schemastore.org/tsconfig.json" },
+    { fileMatch = ["jsconfig.json", "jsconfig.*.json"], url = "https://json.schemastore.org/jsconfig.json" },
+    { fileMatch = [".eslintrc", ".eslintrc.json"], url = "https://json.schemastore.org/eslintrc.json" },
+    { fileMatch = [".prettierrc", ".prettierrc.json"], url = "https://json.schemastore.org/prettierrc.json" },
+    { fileMatch = [".babelrc", ".babelrc.json", "babel.config.json"], url = "https://json.schemastore.org/babelrc.json" },
+    { fileMatch = ["composer.json"], url = "https://getcomposer.org/schema.json" },
+]
+
+[server.install]
+kind = "npm"
+# One package serves JSON, CSS and HTML: installed once for all three.
+package = "vscode-langservers-extracted"
+version = "4.10.0"
+integrity = "sha512-EFf9uQI4dAKbzMQFjDvVm1xJq1DXAQvBEuEfPGrK/xzfsL5xWTfIuRr90NgfmqwO+IEt6vLZm9EOj6R66xIifg=="
+bin = "bin/vscode-json-language-server"
+
+[[server]]
+id = "vscode-css-language-server"
+command = "vscode-css-language-server"
+args = ["--stdio"]
+root_markers = ["package.json", ".git"]
+initialization_options = { provideFormatter = true }
+
+[server.settings]
+css = { validate = true }
+scss = { validate = true }
+less = { validate = true }
+
+[server.install]
+kind = "npm"
+package = "vscode-langservers-extracted"
+version = "4.10.0"
+integrity = "sha512-EFf9uQI4dAKbzMQFjDvVm1xJq1DXAQvBEuEfPGrK/xzfsL5xWTfIuRr90NgfmqwO+IEt6vLZm9EOj6R66xIifg=="
+bin = "bin/vscode-css-language-server"
+
+[[server]]
+id = "vscode-html-language-server"
+command = "vscode-html-language-server"
+args = ["--stdio"]
+root_markers = ["package.json", "index.html", ".git"]
+initialization_options = { provideFormatter = true, embeddedLanguages = { css = true, javascript = true } }
+
+[server.settings]
+html = { validate = { scripts = true, styles = true }, hover = { documentation = true, references = true } }
+# The embedded style and script checks read these sections and fail on an
+# empty answer: they get defaults.
+css = { lint = {} }
+javascript = {}
+
+[server.install]
+kind = "npm"
+package = "vscode-langservers-extracted"
+version = "4.10.0"
+integrity = "sha512-EFf9uQI4dAKbzMQFjDvVm1xJq1DXAQvBEuEfPGrK/xzfsL5xWTfIuRr90NgfmqwO+IEt6vLZm9EOj6R66xIifg=="
+bin = "bin/vscode-html-language-server"
+
+[[server]]
+id = "yaml-language-server"
+command = "yaml-language-server"
+args = ["--stdio"]
+version_args = ["--version"]
+root_markers = [".git"]
+
+[server.settings.yaml]
+validate = true
+hover = true
+completion = true
+format = { enable = true }
+# Picks schemas for well-known files (GitHub workflows, compose files, …)
+# from the SchemaStore catalog.
+schemaStore = { enable = true, url = "https://www.schemastore.org/api/json/catalog.json" }
+
+[server.install]
+kind = "npm"
+package = "yaml-language-server"
+version = "2.0.0"
+integrity = "sha512-vT6ZEMTkXJA9Ixo07ByLgPkkt/L22fJdVDGAoB3EpPq3DCfKkMYeEeZdK5ECU6alwFUofhETo94/OV8GUxGuBg=="
+bin = "bin/yaml-language-server"
+
+[[server]]
+id = "taplo"
+command = "taplo"
+args = ["lsp", "stdio"]
+version_args = ["--version"]
+root_markers = ["taplo.toml", ".taplo.toml", "Cargo.toml", "pyproject.toml", ".git"]
+
+# Schemas for well-known files: hover docs, completion and checks. Given by
+# name (taplo's own catalog of them is out of date).
+[server.settings.evenBetterToml.schema]
+enabled = true
+catalogs = []
+
+[server.settings.evenBetterToml.schema.associations]
+'(^|/)Cargo\.toml$' = "https://www.schemastore.org/cargo.json"
+'(^|/)pyproject\.toml$' = "https://www.schemastore.org/pyproject.json"
+'(^|/)\.?rustfmt\.toml$' = "https://www.schemastore.org/rustfmt.json"
+'(^|/)\.?taplo\.toml$' = "https://www.schemastore.org/taplo.json"
+
+[server.install]
+kind = "download"
+version = "0.10.0"
+
+[server.install.download.windows-x86_64]
+url = "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-x86_64.zip"
+sha256 = "1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9"
+bin = "taplo.exe"
+
+[server.install.download.windows-aarch64]
+url = "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-aarch64.zip"
+sha256 = "65a50c5d3b78f6014e6bc6d64eb6dc1d4992bc236589c9bb29e5609fc3454674"
+bin = "taplo.exe"
+
+[server.install.download.linux-x86_64]
+url = "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-x86_64.gz"
+sha256 = "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156"
+bin = "taplo"
+
+[server.install.download.linux-aarch64]
+url = "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-aarch64.gz"
+sha256 = "033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3"
+bin = "taplo"
+
+[server.install.download.macos-x86_64]
+url = "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-x86_64.gz"
+sha256 = "898122cde3a0b1cd1cbc2d52d3624f23338218c91b5ddb71518236a4c2c10ef2"
+bin = "taplo"
+
+[server.install.download.macos-aarch64]
+url = "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-aarch64.gz"
+sha256 = "713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d"
+bin = "taplo"
+
+[[server]]
+id = "marksman"
+command = "marksman"
+args = ["server"]
+version_args = ["--version"]
+root_markers = [".marksman.toml", ".git"]
+
+[server.install]
+kind = "download"
+version = "2026-02-08"
+
+[server.install.download.windows-x86_64]
+url = "https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman.exe"
+sha256 = "a6d05beb08ebe41b0a9f09c98a438540421436fa5531424c22e0bb1d22529705"
+bin = "marksman.exe"
+
+[server.install.download.linux-x86_64]
+url = "https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-x64"
+sha256 = "be5098e8213219269c47fc0d916a66fa31ce0602ec967475c722260aabf26087"
+bin = "marksman"
+
+[server.install.download.linux-aarch64]
+url = "https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-linux-arm64"
+sha256 = "db8e124527f7f8048e3e6c91821b9c52ef173d92c01e47d221bf1337afd962fb"
+bin = "marksman"
+
+[server.install.download.macos-x86_64]
+url = "https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-macos"
+sha256 = "6a801c17b5ac0dba69787c5282b3b3bd416e66c96253fae098d311c6bbd1833b"
+bin = "marksman"
+
+[server.install.download.macos-aarch64]
+url = "https://github.com/artempyanykh/marksman/releases/download/2026-02-08/marksman-macos"
+sha256 = "6a801c17b5ac0dba69787c5282b3b3bd416e66c96253fae098d311c6bbd1833b"
+bin = "marksman"
+
+[[server]]
+id = "bash-language-server"
+command = "bash-language-server"
+args = ["start"]
+version_args = ["--version"]
+root_markers = [".git"]
+
+[server.install]
+kind = "npm"
+package = "bash-language-server"
+version = "5.8.1"
+integrity = "sha512-F3g0hKZhCiKbLUf9wkrST6+ZypsHvJqaJxw/+J7WK2ywhFyc8+7jSHSTU1UDYncZkyWgbKV6+eZy5qWTZtoXww=="
+bin = "out/cli.js"
+
+[[server]]
+id = "docker-langserver"
+command = "docker-langserver"
+args = ["--stdio"]
+root_markers = [".git"]
+
+[server.install]
+kind = "npm"
+package = "dockerfile-language-server-nodejs"
+version = "0.15.0"
+integrity = "sha512-iS3GUUAn1bC3sDdLyg6CUnIaVQfViJBh+FhWBPftK6kJkhUMxFG2sr25OqMVaZgRsVuJEoNpflgJN3FCbkA01A=="
+bin = "bin/docker-langserver"
+
+[[server]]
+id = "neocmakelsp"
+command = "neocmakelsp"
+args = ["stdio"]
+version_args = ["--version"]
+root_markers = ["CMakePresets.json", "CMakeLists.txt", ".git"]
+
+[server.install]
+kind = "download"
+version = "0.12.0"
+
+[server.install.download.windows-x86_64]
+url = "https://github.com/neocmakelsp/neocmakelsp/releases/download/v0.12.0/neocmakelsp-x86_64-pc-windows-msvc.zip"
+sha256 = "8abc3cdfa641478e689b70ae474b0eb784b2d4211026398a2fd4fd2a452be8ae"
+bin = "neocmakelsp.exe"
+
+[server.install.download.windows-aarch64]
+url = "https://github.com/neocmakelsp/neocmakelsp/releases/download/v0.12.0/neocmakelsp-aarch64-pc-windows-msvc.zip"
+sha256 = "13eaedccb4706129658be33ecd83bfc2f76d3b3fa5c30f7c3e0b567c58bb5b49"
+bin = "neocmakelsp.exe"
+
+[server.install.download.linux-x86_64]
+url = "https://github.com/neocmakelsp/neocmakelsp/releases/download/v0.12.0/neocmakelsp-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "fae7bf87e114b0748fef5aa8c464b8413a2022925a2a61821bae5e2a9a7fdda2"
+bin = "neocmakelsp"
+
+[server.install.download.linux-aarch64]
+url = "https://github.com/neocmakelsp/neocmakelsp/releases/download/v0.12.0/neocmakelsp-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "4a2e989b0c2de01452955ac4f7a5de8a82eda5ca2501d3d40272886f3a3726c8"
+bin = "neocmakelsp"
+
+[server.install.download.macos-x86_64]
+url = "https://github.com/neocmakelsp/neocmakelsp/releases/download/v0.12.0/neocmakelsp-universal-apple-darwin.tar.gz"
+sha256 = "39d0887ccc4cec0b8c8cf9c42aa5481aad27fa7198cebaabd3e581403f702ff8"
+bin = "neocmakelsp"
+
+[server.install.download.macos-aarch64]
+url = "https://github.com/neocmakelsp/neocmakelsp/releases/download/v0.12.0/neocmakelsp-universal-apple-darwin.tar.gz"
+sha256 = "39d0887ccc4cec0b8c8cf9c42aa5481aad27fa7198cebaabd3e581403f702ff8"
+bin = "neocmakelsp"
+
+[[server]]
+id = "lua-language-server"
+command = "lua-language-server"
+version_args = ["--version"]
+root_markers = [".luarc.json", ".luarc.jsonc", ".git"]
+
+[server.install]
+kind = "download"
+version = "3.19.2"
+
+[server.install.download.windows-x86_64]
+url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-win32-x64.zip"
+sha256 = "4a3dc851b3b31e7b75a23f645d1ba4a2137579a55f5fa4edbb17a3e2a6254044"
+bin = "bin/lua-language-server.exe"
+
+[server.install.download.linux-x86_64]
+url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-x64.tar.gz"
+sha256 = "93ad326b10f6c00911dd8c450fa098332dbd8f9f45d1052f5636a2d54479b947"
+bin = "bin/lua-language-server"
+
+[server.install.download.linux-aarch64]
+url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-linux-arm64.tar.gz"
+sha256 = "17b8e401a874440adeb649e5024c364f2bb9d15156c74a40e56d1ae9a1b2e4f2"
+bin = "bin/lua-language-server"
+
+[server.install.download.macos-x86_64]
+url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-darwin-x64.tar.gz"
+sha256 = "6f2174ece5ec63bcd9d5b22b2c902445c1cd9045fafe48c62602448ebf4c09cc"
+bin = "bin/lua-language-server"
+
+[server.install.download.macos-aarch64]
+url = "https://github.com/LuaLS/lua-language-server/releases/download/3.19.2/lua-language-server-3.19.2-darwin-arm64.tar.gz"
+sha256 = "79149584320a23bd5fcd5bc31f47a1975acd8a4560a0e89036bb1016fa61687f"
+bin = "bin/lua-language-server"

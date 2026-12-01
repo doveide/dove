@@ -1,0 +1,349 @@
+//! The desktop dock: a small glass dock on the Windows desktop with the
+//! running agents, their progress, and anything that needs you, for when
+//! Dove's window is minimized (frames 18773, 18863, 19034, 19841; settings
+//! in frame 19138).
+//!
+//! [`DesktopDock`] is a global entity that decides when the dock shows:
+//! never, always, or while Dove's main window is minimized and agents are
+//! running (and a few seconds after the last one finishes, for its toast).
+//! It owns the dock's window ([`view::DockView`]), opened on first show and
+//! then hidden and shown, keeps the settings, and does what the dock asks
+//! of the main window: restore it, maximize it, open the agents manager or
+//! an agent.
+//!
+//! - [`snap`]: where the dock sits on a monitor, and where a drag lands.
+//! - [`model`]: the rows, counts and toast events, from the agent store.
+//! - [`view`]: the bar, its panel, cards and toasts, and dragging.
+//! - [`overlay`]: the snap guides shown while dragging.
+//! - [`platform`]: the Win32 side (placement, region, focus, notifications).
+//! - [`page`]: `Settings · Desktop dock`.
+
+mod model;
+mod overlay;
+mod page;
+pub(crate) mod platform;
+pub(crate) mod ring;
+pub mod settings;
+pub(crate) mod snap;
+mod view;
+
+use std::{sync::Arc, time::Instant};
+
+use gpui_kit::*;
+
+pub use page::DesktopDockPage;
+pub use settings::DockSettings;
+
+use self::{
+    settings::ShowDock,
+    view::{DockView, LINGER},
+};
+use crate::{
+    actions::OpenAgentsManager,
+    agents::{AgentSession, AgentStore, is_running},
+    panes::PaneDeps,
+    settings::Settings,
+};
+
+/// How the dock brings Dove's window back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Restore {
+    /// At the size it had.
+    LastSize,
+    Maximized,
+    /// With the agents manager open.
+    AgentsManager,
+}
+
+struct GlobalDock(Entity<DesktopDock>);
+
+impl Global for GlobalDock {}
+
+pub struct DesktopDock {
+    settings: DockSettings,
+    /// Dove's main window, and whether it is minimized.
+    main: Option<AnyWindowHandle>,
+    main_hidden: bool,
+    dock: Option<(AnyWindowHandle, Entity<DockView>)>,
+    /// When an agent was last seen running.
+    last_running: Option<Instant>,
+    /// Hides the dock once the linger after the last agent is over.
+    linger: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DesktopDock {
+    /// Install the dock. Call after [`AgentStore::init`].
+    pub fn init(cx: &mut App) {
+        let settings = Settings::load().desktop_dock;
+        let dock = cx.new(|cx| {
+            let store = AgentStore::global(cx);
+            Self {
+                settings,
+                main: None,
+                main_hidden: false,
+                dock: None,
+                last_running: None,
+                linger: None,
+                _subscriptions: vec![cx.observe(&store, |this: &mut Self, _, cx: &mut Context<Self>| this.sync_now(cx))],
+            }
+        });
+        cx.set_global(GlobalDock(dock));
+        cx.on_window_closed(|cx, closed| Self::window_closed(closed, cx)).detach();
+    }
+
+    fn global(cx: &App) -> Option<Entity<DesktopDock>> {
+        cx.try_global::<GlobalDock>().map(|dock| dock.0.clone())
+    }
+
+    /// Follow `window` as Dove's main window: the dock shows while it is
+    /// minimized.
+    pub fn attach_main(window: &mut Window, cx: &mut App) {
+        let Some(dock) = Self::global(cx) else {
+            return;
+        };
+        let handle = window.window_handle();
+        dock.update(cx, |dock, _| {
+            dock.main = Some(handle);
+            dock.main_hidden = !window.is_visible();
+        });
+        // After the window is built: the dock may open a window of its own.
+        cx.defer(Self::sync);
+        window
+            .observe_window_visibility(move |visibility, _, cx| {
+                if let Some(dock) = Self::global(cx) {
+                    dock.update(cx, |dock, cx| {
+                        dock.main_hidden = !visibility.is_visible();
+                        dock.sync_now(cx);
+                    });
+                }
+            })
+            .detach();
+    }
+
+    /// The settings as the dock uses them.
+    pub fn settings(cx: &App) -> DockSettings {
+        Self::global(cx).map_or_else(|| Settings::load().desktop_dock, |dock| dock.read(cx).settings.clone())
+    }
+
+    /// The dock's window while it is open (automation drives it).
+    pub fn window(cx: &App) -> Option<AnyWindowHandle> {
+        Self::global(cx)?.read(cx).dock.as_ref().map(|(handle, _)| *handle)
+    }
+
+    /// Change the settings: saved, applied to the dock and its visibility.
+    pub fn update_settings(change: impl FnOnce(&mut DockSettings), cx: &mut App) {
+        let Some(dock) = Self::global(cx) else {
+            return;
+        };
+        dock.update(cx, |dock, cx| {
+            change(&mut dock.settings);
+            persist(&dock.settings);
+            if let Some((_, view)) = &dock.dock {
+                let settings = dock.settings.clone();
+                view.update(cx, |view, cx| view.set_settings(settings, cx));
+            }
+            dock.sync_now(cx);
+        });
+    }
+
+    /// Remember where the dock was dropped. The view has already moved.
+    pub(super) fn save_position(monitor: String, placement: snap::Placement, cx: &mut App) {
+        let Some(dock) = Self::global(cx) else {
+            return;
+        };
+        dock.update(cx, |dock, _| {
+            dock.settings.monitor = Some(monitor.clone());
+            dock.settings.positions.insert(monitor, placement);
+            persist(&dock.settings);
+        });
+    }
+
+    /// The monitor the dock is on (or goes to): where it was last, if still
+    /// connected, else the primary one.
+    pub fn monitor_id(cx: &App) -> Option<String> {
+        let monitors = platform::monitors();
+        let last = Self::settings(cx).monitor;
+        last.filter(|id| monitors.iter().any(|monitor| monitor.id == *id))
+            .or_else(|| monitors.first().map(|monitor| monitor.id.clone()))
+    }
+
+    /// Re-check whether the dock should show.
+    pub(super) fn sync(cx: &mut App) {
+        if let Some(dock) = Self::global(cx) {
+            dock.update(cx, |dock, cx| dock.sync_now(cx));
+        }
+    }
+
+    fn sync_now(&mut self, cx: &mut Context<Self>) {
+        let running = any_running(cx);
+        if running {
+            self.last_running = Some(Instant::now());
+        }
+        let shown = self.dock.as_ref().is_some_and(|(_, view)| view.read(cx).is_visible());
+        let toasts = self.dock.as_ref().is_some_and(|(_, view)| view.read(cx).has_toasts());
+        let lingering = self.last_running.is_some_and(|at| at.elapsed() < LINGER);
+        let want = platform::supported()
+            && match self.settings.show {
+                ShowDock::Off => false,
+                ShowDock::Always => true,
+                ShowDock::WhileAgentsRun => self.main_hidden && (running || (shown && (lingering || toasts))),
+            };
+        if want && !running && self.settings.show == ShowDock::WhileAgentsRun {
+            // Check again when the linger is over.
+            let wait = self.last_running.map_or(LINGER, |at| LINGER.saturating_sub(at.elapsed()));
+            self.linger = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait + std::time::Duration::from_millis(50)).await;
+                let _ = this.update(cx, |this, cx| this.sync_now(cx));
+            }));
+        }
+        if want {
+            if self.dock.is_none() {
+                self.open(cx);
+            }
+            if let Some((_, view)) = &self.dock {
+                view.update(cx, |view, cx| view.set_visible(true, cx));
+            }
+        } else if let Some((_, view)) = &self.dock {
+            view.update(cx, |view, cx| view.set_visible(false, cx));
+        }
+    }
+
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(400.), px(120.)),
+            ))),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            // Transparent: the cards draw their own glass, capsule corners and
+            // soft shadows. (The system's acrylic backdrop covers the whole
+            // window rectangle on a DirectComposition window: a frosted slab
+            // around the cards, whatever the window region says.)
+            window_background: WindowBackgroundAppearance::Transparent,
+            app_id: Some("dove".into()),
+            // The dock is never the active window; keep its motion smooth.
+            inactive_frame_interval: None,
+            ..WindowOptions::default()
+        };
+        let settings = self.settings.clone();
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            window.set_window_title("Dove dock");
+            cx.new(|cx| DockView::new(settings, window, cx))
+        }) {
+            Ok((handle, view)) => self.dock = Some((handle, view)),
+            Err(err) => log::warn!("desktop dock: could not open its window: {err:#}"),
+        }
+    }
+
+    fn window_closed(closed: WindowId, cx: &mut App) {
+        let Some(dock) = Self::global(cx) else {
+            return;
+        };
+        let (main, own) = {
+            let dock = dock.read(cx);
+            (dock.main, dock.dock.as_ref().map(|(handle, view)| (*handle, view.clone())))
+        };
+        if let Some((handle, _)) = &own
+            && handle.window_id() == closed
+        {
+            dock.update(cx, |dock, _| dock.dock = None);
+            return;
+        }
+        if main.is_some_and(|main| main.window_id() == closed) {
+            // Dove is closing: so does the dock.
+            dock.update(cx, |dock, _| {
+                dock.main = None;
+                dock.dock = None;
+            });
+            if let Some((handle, view)) = own {
+                view.update(cx, |view, cx| view.close_overlay(cx));
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+    }
+
+    /// Bring Dove's window back, as `how` says.
+    pub fn restore_main(how: Restore, cx: &mut App) {
+        let Some(main) = Self::global(cx).and_then(|dock| dock.read(cx).main) else {
+            return;
+        };
+        let _ = main.update(cx, |_, window, cx| {
+            window.activate_window();
+            match how {
+                Restore::LastSize => {}
+                Restore::Maximized => {
+                    if !window.is_maximized() {
+                        window.zoom_window();
+                    }
+                }
+                Restore::AgentsManager => {
+                    window.defer(cx, |window, cx| window.dispatch_action(Box::new(OpenAgentsManager), cx));
+                }
+            }
+        });
+    }
+
+    /// Bring Dove's window back on `session`'s agent block, or on worker
+    /// `worker`'s tab of its watch view.
+    pub fn open_agent(session: Entity<AgentSession>, worker: Option<Arc<str>>, cx: &mut App) {
+        Self::restore_main(Restore::LastSize, cx);
+        let Some(main) = Self::global(cx).and_then(|dock| dock.read(cx).main) else {
+            return;
+        };
+        let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else {
+            return;
+        };
+        let _ = main.update(cx, |_, window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| match worker {
+                Some(worker) => workspace.open_watch_on(session, Some(worker), window, cx),
+                None => workspace.open_session(session, window, cx),
+            });
+        });
+    }
+}
+
+/// Whether any session, or any of its workers, is starting, working or
+/// waiting on you.
+fn any_running(cx: &App) -> bool {
+    AgentStore::read_global(cx).sessions().iter().any(|session| {
+        let session = session.read(cx);
+        session.needs_you()
+            || is_running(session.status())
+            || session.subagents().iter().any(|agent| is_running(&agent.status))
+    })
+}
+
+/// Keep the theme's window colour off the root of `window` (the component
+/// layer paints it under every window's content): the dock's windows and
+/// the driving windows (`crate::driving`) are transparent but for their
+/// cards. Called as they render, or once as they open.
+pub(crate) fn transparent_root(window: &mut Window, cx: &mut App) {
+    let Some(Some(root)) = window.root::<gpui_kit::base::Root>() else {
+        return;
+    };
+    let clear: Fill = transparent_black().into();
+    root.update(cx, |root, cx| {
+        let style = root.style();
+        if style.background.as_ref() != Some(&clear) {
+            style.background = Some(clear);
+            // The root's last frame is reused until it is told it changed.
+            cx.notify();
+        }
+    });
+}
+
+/// Save the dock's settings into `settings.json` (load, modify, save).
+fn persist(settings: &DockSettings) {
+    let mut stored = Settings::load();
+    stored.desktop_dock = settings.clone();
+    if let Err(err) = stored.save() {
+        log::warn!("could not save settings: {err:#}");
+    }
+}

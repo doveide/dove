@@ -1,0 +1,22 @@
+// The editor covers the app's top strip: its title bar must drag the window (2 = caption) and end in the caption
+// buttons (20 close, 9 maximize, 8 minimize); buttons and the canvas are the window's own (GPUI answers 0, as for any client point).
+// Also a large flow (Research + build) fitted: cards keep their content at about 50 %.
+{"setup":{"flows":["crates/dove-flow/tests/fixtures/research-build.dove-flow"],"default":"0193c2e4-7a10-7c3e-9d51-2f6b8a4e1c02"}}
+{"cmd":"action","name":"dove::EditFlockFlow"}
+{"until":"workspace.flowEditor.open","equals":true}
+{"sleep":800}
+{"nchittest":[300,24],"equals":2}
+{"nchittest":[985,24],"equals":2}
+{"nchittest":[800,24],"equals":2}
+{"nchittest":[1415,24],"equals":0}
+{"nchittest":[1194,24],"equals":0}
+{"nchittest":[1083,24],"equals":0}
+{"nchittest":[1577,12],"equals":20}
+{"nchittest":[1531,12],"equals":9}
+{"nchittest":[1485,12],"equals":8}
+{"nchittest":[800,500],"equals":0}
+{"cmd":"move","x":1580,"y":600}
+{"sleep":400}
+{"shot":"titlebar-fit"}
+{"sleep":800}
+{"idle":1000}
