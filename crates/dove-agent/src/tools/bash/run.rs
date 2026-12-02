@@ -92,8 +92,16 @@ pub(crate) fn execute(mut command: Command, limit: Option<Duration>, cx: &ToolCx
 
     let mut stopped = None;
     if matches!(end, End::Exited(_)) {
+        let settle = Instant::now() + EXIT_GRACE;
         output.drain(EXIT_GRACE, cx, sink);
-        stopped = match tree.live_count() {
+        // A process on its way out (Git Bash ends a subshell just after the
+        // shell) isn't left behind: the tree gets the same grace to empty.
+        let mut count = tree.live_count();
+        while count != Some(0) && Instant::now() < settle {
+            thread::sleep(POLL);
+            count = tree.live_count();
+        }
+        stopped = match count {
             Some(0) => None,
             count => Some(count),
         };

@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -834,13 +834,18 @@ impl Drop for Cleanup {
 
 #[test]
 fn abort_mid_stream_saves_an_aborted_message_and_placeholders() {
-    let mut h = Harness::start(Setup::new(|ctx, opts, sink| {
+    // Set once the arguments are sent: the cancel goes after them, through
+    // the same inbox, so they are in the message it saves.
+    let streamed = Arc::new(AtomicBool::new(false));
+    let sent = streamed.clone();
+    let mut h = Harness::start(Setup::new(move |ctx, opts, sink| {
         if title_reply(ctx, sink) {
             return;
         }
         let _ = sink(StreamEvent::TextDelta { index: 0, delta: "Reading".into() });
         let _ = sink(StreamEvent::ToolCallStart { index: 1, id: "c1".into(), name: "read".into() });
         let _ = sink(StreamEvent::ToolCallDelta { index: 1, partial_json: "{\"path\":\"a.txt\"}".into() });
+        sent.store(true, Ordering::SeqCst);
         while !opts.abort.is_aborted() {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -849,6 +854,10 @@ fn abort_mid_stream_saves_an_aborted_message_and_placeholders() {
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "read it".into(), attachments: Vec::new() });
     h.until("the tool call", |event| matches!(event, Event::ItemAdded(Item::Tool(_))));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !streamed.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     h.send(Command::Cancel);
     h.until_status(Status::Idle);
 
