@@ -184,8 +184,12 @@ impl Budget {
     /// 80 % with it warns; nothing left pauses the run.
     pub fn try_reserve(&self, estimate_usd: f64) -> Admit {
         let meter = &self.0;
-        let spent = self.spent();
         let state = meter.lock();
+        // Read under the lock: a request charges before it releases its
+        // reservation (which takes the lock), so every released one is in
+        // this. Read before it, a request that finished meanwhile would be
+        // in neither and let more through.
+        let spent = self.spent();
         if state.stopped {
             let limit = state.limit_usd.map(usd).unwrap_or_default();
             return Admit::Stop(format!("Stopped: the run spent its {limit} budget and you chose to stop it."));
