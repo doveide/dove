@@ -4,10 +4,12 @@ use serde_json::json;
 
 use super::*;
 
-const CWD: &str = "C:/work/p";
+/// The project and the system's temp folder, absolute on this platform.
+const CWD: &str = if cfg!(windows) { "C:/work/p" } else { "/work/p" };
+const TEMP: &str = if cfg!(windows) { "C:/temp" } else { "/temp" };
 
 fn scratch() -> Scratch {
-    Scratch::new(Path::new("C:/temp"), "s1")
+    Scratch::new(Path::new(TEMP), "s1")
 }
 
 fn result(name: &str, text: &str, is_error: bool) -> ToolResultMessage {
@@ -86,7 +88,7 @@ fn looking_counts_once_some_of_it_was_scratch_work() {
     // One scratch file among them, or a poll: the streak is due.
     for scratch_work in [
         ("write", json!({ "path": "/tmp/x.py", "content": "x" })),
-        ("edit", json!({ "path": "C:/temp/dove/s1/x.py", "edits": [] })),
+        ("edit", json!({ "path": format!("{TEMP}/dove/s1/x.py"), "edits": [] })),
         ("service", json!({ "op": "logs", "name": "baseline" })),
         ("service", json!({ "op": "wait", "name": "baseline" })),
         ("bash", json!({ "command": "sleep 60" })),
@@ -193,18 +195,22 @@ fn a_turn_starts_counting_again_and_another_reminder_defers_it() {
 #[test]
 fn project_paths_are_under_cwd_and_outside_scratch() {
     let (cwd, scratch) = (Path::new(CWD), scratch());
-    for (path, inside) in [
-        ("src/a.py", true),
-        ("./README.md", true),
-        ("C:/work/p/src/a.py", true),
-        ("c:\\WORK\\p\\b.py", cfg!(windows)),
-        ("/c/work/p/b.py", cfg!(windows)),
-        ("C:/work/p2/a.py", false),
-        ("../other/a.py", false),
-        ("$TMPDIR/bench.py", false),
-        ("C:/temp/dove/s1/bench.py", false),
-    ] {
-        assert_eq!(in_project(cwd, &scratch, path), inside, "{path}");
+    let mut paths = vec![
+        ("src/a.py".to_owned(), true),
+        ("./README.md".to_owned(), true),
+        (format!("{CWD}/src/a.py"), true),
+        ("/c/work/p/b.py".to_owned(), cfg!(windows)),
+        (format!("{CWD}2/a.py"), false),
+        ("../other/a.py".to_owned(), false),
+        ("$TMPDIR/bench.py".to_owned(), false),
+        (format!("{TEMP}/dove/s1/bench.py"), false),
+    ];
+    // Windows folds case and reads `\` as a separator.
+    if cfg!(windows) {
+        paths.push(("c:\\WORK\\p\\b.py".to_owned(), true));
+    }
+    for (path, inside) in paths {
+        assert_eq!(in_project(cwd, &scratch, &path), inside, "{path}");
     }
 }
 

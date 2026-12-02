@@ -25,6 +25,14 @@ use super::ring::{SCROLLBACK_CAP, Scrollback};
 /// open indefinitely).
 const READER_GRACE: Duration = Duration::from_secs(2);
 
+/// Windows' inbox ConPTY, created with `PSEUDOCONSOLE_INHERIT_CURSOR` (which
+/// portable-pty always sets), opens with this cursor position query and holds
+/// the child until it is answered. A session must run without a client, and
+/// its fresh screen has the cursor at the home position, so the daemon
+/// answers it and keeps it out of the scrollback.
+const STARTUP_CURSOR_QUERY: &[u8] = b"\x1b[6n";
+const HOME_CURSOR_REPORT: &[u8] = b"\x1b[1;1R";
+
 /// The attached client's side of a session: the attach connection's socket.
 pub(crate) struct Slot {
     pub(crate) id: u64,
@@ -156,15 +164,36 @@ impl Session {
 
     fn read_output(&self, mut reader: Box<dyn Read + Send>) {
         let mut buf = vec![0u8; 64 << 10];
+        // Bytes of the session's first output held back while they could
+        // still be the start of the startup query.
+        let mut held = 0;
+        let mut startup = cfg!(windows);
         loop {
-            let n = match reader.read(&mut buf) {
+            let n = match reader.read(&mut buf[held..]) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 // ConPTY reports a closed pseudoconsole as a broken pipe.
                 Err(_) => break,
             };
-            let chunk = &buf[..n];
+            let mut chunk = &buf[..held + n];
+            if startup {
+                if chunk.len() < STARTUP_CURSOR_QUERY.len() && STARTUP_CURSOR_QUERY.starts_with(chunk) {
+                    held = chunk.len();
+                    continue;
+                }
+                startup = false;
+                held = 0;
+                if let Some(rest) = chunk.strip_prefix(STARTUP_CURSOR_QUERY) {
+                    if let Err(err) = self.write_input(HOME_CURSOR_REPORT) {
+                        log::debug!("daemon session {}: answering the console's cursor query failed: {err}", self.id);
+                    }
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    chunk = rest;
+                }
+            }
             let slot = {
                 let mut st = lock(&self.state);
                 st.scrollback.push(chunk);

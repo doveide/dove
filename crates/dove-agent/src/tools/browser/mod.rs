@@ -1466,32 +1466,36 @@ mod tests {
     }
 
     /// A one-page HTTP server on localhost: `/` is `page`, `/api` answers
-    /// 500, anything else 404. Its port.
+    /// 500, anything else 404. Its port. Each connection is served on its
+    /// own thread: the browser opens connections it sends nothing on for a
+    /// while (preconnects), which must not hold up the others.
     fn serve(page: &'static str) -> u16 {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let mut line = String::new();
-                let mut reader = BufReader::new(&stream);
-                let _ = reader.read_line(&mut line);
-                while let Ok(n) = reader.read_line(&mut String::new()) {
-                    if n <= 2 {
-                        break;
+                thread::spawn(move || {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&stream);
+                    let _ = reader.read_line(&mut line);
+                    while let Ok(n) = reader.read_line(&mut String::new()) {
+                        if n <= 2 {
+                            break;
+                        }
                     }
-                }
-                let path = line.split_whitespace().nth(1).unwrap_or("/");
-                let (status, body) = match path {
-                    "/" => ("200 OK", page),
-                    "/api" => ("500 Internal Server Error", "{}"),
-                    _ => ("404 Not Found", "missing"),
-                };
-                let _ = write!(
-                    &stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                    let path = line.split_whitespace().nth(1).unwrap_or("/");
+                    let (status, body) = match path {
+                        "/" => ("200 OK", page),
+                        "/api" => ("500 Internal Server Error", "{}"),
+                        _ => ("404 Not Found", "missing"),
+                    };
+                    let _ = write!(
+                        &stream,
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
             }
         });
         port
@@ -1825,18 +1829,24 @@ document.getElementById('go').addEventListener('click', () => {
 
         // Take over: headed on the same profile and page; the agent waits
         // until Hand back, then goes on headless with the page's storage.
-        run(json!({ "op": "eval", "js": "localStorage.setItem('kept', 'yes'); 1" }));
-        feed.control.take_over();
-        let seen = events_until(&feed, |seen| seen.contains(&live::LiveEvent::TakenOver(true)));
-        assert!(seen.contains(&live::LiveEvent::TakenOver(true)), "{seen:?}");
-        assert!(feed.control.hold().taken);
-        thread::scope(|scope| {
-            let held = scope.spawn(|| run(json!({ "op": "eval", "js": "localStorage.getItem('kept') + ' ' + location.port" })));
-            thread::sleep(Duration::from_millis(500));
-            assert!(!held.is_finished(), "taken over: the agent waits");
-            feed.control.hand_back();
-            assert_eq!(held.join().unwrap(), format!("yes {port}"));
-        });
+        // A headed browser needs a display: Linux without X or Wayland (a
+        // CI runner) has none to open its window on.
+        let has_display = !cfg!(all(unix, not(target_os = "macos")))
+            || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        if has_display {
+            run(json!({ "op": "eval", "js": "localStorage.setItem('kept', 'yes'); 1" }));
+            feed.control.take_over();
+            let seen = events_until(&feed, |seen| seen.contains(&live::LiveEvent::TakenOver(true)));
+            assert!(seen.contains(&live::LiveEvent::TakenOver(true)), "{seen:?}");
+            assert!(feed.control.hold().taken);
+            thread::scope(|scope| {
+                let held = scope.spawn(|| run(json!({ "op": "eval", "js": "localStorage.getItem('kept') + ' ' + location.port" })));
+                thread::sleep(Duration::from_millis(500));
+                assert!(!held.is_finished(), "taken over: the agent waits");
+                feed.control.hand_back();
+                assert_eq!(held.join().unwrap(), format!("yes {port}"));
+            });
+        }
         let tabs = run(json!({ "op": "tabs" }));
         assert!(tabs.contains("headless") && tabs.contains("t1"), "{tabs}");
 

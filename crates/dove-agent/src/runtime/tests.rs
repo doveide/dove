@@ -4025,13 +4025,23 @@ fn a_pattern_guard_rewinds_an_edit_before_it_runs() {
             // The path first (as models write it), then a long new text.
             let body = format!("let n = parse(s).unwrap();\n{}", "let m = n + 1;\n".repeat(40));
             let json = format!("{{\"path\":\"src/lib.rs\",\"new_string\":{}}}", serde_json::to_string(&body).unwrap());
-            let pieces: Vec<String> = json.as_bytes().chunks(8).map(|chunk| String::from_utf8_lossy(chunk).into_owned()).collect();
-            for piece in pieces {
+            let mut pieces = json.as_bytes().chunks(8).map(|chunk| String::from_utf8_lossy(chunk).into_owned());
+            // Once every piece is out, the response stays open (as a real
+            // one streams on) until the guard, which reads the pieces on
+            // another thread, cuts it, or 10 s pass.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
                 if opts.abort.is_aborted() {
                     after_cut.fetch_add(1, Ordering::SeqCst);
                     return;
                 }
-                let _ = sink(StreamEvent::ToolCallDelta { index: 0, partial_json: piece });
+                match pieces.next() {
+                    Some(piece) => {
+                        let _ = sink(StreamEvent::ToolCallDelta { index: 0, partial_json: piece });
+                    },
+                    None if Instant::now() >= deadline => break,
+                    None => {},
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             let args: Json = serde_json::from_str(&json).unwrap();
@@ -4503,7 +4513,8 @@ fn a_sessions_scratch_folder_goes_when_it_closes() {
     h.until_status(Status::Done);
     let (_, shown, failed) = results(h.requests().last().unwrap()).remove(0);
     assert!(!failed, "{shown}");
-    let dir = PathBuf::from(shown.trim());
+    // The folder the command printed; a notice (`Ran for 1.8 s.`) may follow.
+    let dir = PathBuf::from(shown.lines().next().unwrap_or_default().trim());
     assert!(dir.join("note.txt").is_file(), "{shown}");
     let temp = crate::tools::util::canonical_key(&std::env::temp_dir().join("dove"));
     assert!(crate::tools::util::canonical_key(&dir).starts_with(&temp), "{shown} is under {}", temp.display());

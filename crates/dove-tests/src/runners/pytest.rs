@@ -598,9 +598,12 @@ mod tests {
         let diagnostics = collect_errors(text, Path::new("C:/work/shop"));
         assert_eq!(diagnostics.len(), 2);
         assert_eq!(diagnostics[0].message, "SyntaxError: invalid syntax");
+        // pytest prints Windows paths, `C:\…` and `tests\…`, here.
+        #[cfg(windows)]
         assert_eq!(diagnostics[0].path, Some(PathBuf::from(r"C:\work\shop\tests\test_broken.py")));
         assert_eq!(diagnostics[0].line, 4);
         assert_eq!(diagnostics[1].message, "ModuleNotFoundError: No module named 'requests'");
+        #[cfg(windows)]
         assert_eq!(diagnostics[1].path, Some(PathBuf::from("C:/work/shop/tests/test_deps.py")));
         assert_eq!(diagnostics[1].line, 2);
     }

@@ -274,7 +274,30 @@ mod imp {
         Some(count)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// The live (not zombie) members of process group `pgid`, from libproc;
+    /// `None` when it lists none (the call failed) or fills the buffer.
+    #[cfg(target_os = "macos")]
+    fn count_group(pgid: libc::pid_t) -> Option<usize> {
+        let mut pids: Vec<libc::pid_t> = vec![0; 1024];
+        let size = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).ok()?;
+        // SAFETY: the buffer holds `size` bytes.
+        let listed = unsafe { libc::proc_listpgrppids(pgid, pids.as_mut_ptr().cast(), size) };
+        let listed = usize::try_from(listed).ok().filter(|&listed| listed > 0 && listed < pids.len())?;
+        Some(pids[..listed].iter().filter(|&&pid| pid > 0 && is_live(pid)).count())
+    }
+
+    /// Whether `pid` runs and is no zombie.
+    #[cfg(target_os = "macos")]
+    fn is_live(pid: libc::pid_t) -> bool {
+        // SAFETY: plain data, filled in by `proc_pidinfo`.
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        let Ok(size) = libc::c_int::try_from(std::mem::size_of_val(&info)) else { return false };
+        // SAFETY: `info` holds `size` bytes.
+        let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+        filled == size && info.pbsi_status != libc::SZOMB
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn count_group(_pgid: libc::pid_t) -> Option<usize> {
         None
     }

@@ -107,9 +107,9 @@
             "server": "linear",
             "tool": "create_issue",
             "args": {
-              "description": "{report}",
               "team": "ENG",
-              "title": "{flow} failed"
+              "title": "{flow} failed",
+              "description": "{report}"
             },
             "content": "full",
             "enabled": false,

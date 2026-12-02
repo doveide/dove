@@ -654,7 +654,11 @@ mod tests {
         let divides = result(&events, "divides");
         let failure = divides.failure.as_ref().expect("failure");
         assert_eq!(failure.message, "expected 3, got 4");
-        assert_eq!(failure.location, Some(Location::new(format!("{SOURCE}/tests/calc_tests.c"), 17, 0)));
+        let location = failure.location.as_ref().expect("location");
+        assert_eq!((location.line, location.col), (17, 0));
+        // The fixtures name files by absolute Windows paths, `C:/…` or `C:\…`.
+        #[cfg(windows)]
+        assert_eq!(location.path, PathBuf::from(format!("{SOURCE}/tests/calc_tests.c")));
         assert_eq!(divides.output.len(), 2);
         assert_eq!(divides.output[1], "dividing 7 by 2");
 
@@ -668,6 +672,7 @@ mod tests {
         let failure = gtest.failure.as_ref().expect("failure");
         assert!(failure.message.starts_with("Expected equality of these values:\n  Divide(7, 2)"), "{}", failure.message);
         assert_eq!((failure.actual.as_deref(), failure.expected.as_deref()), (Some("3"), Some("4")));
+        #[cfg(windows)]
         assert_eq!(failure.location, Some(Location::new(r"C:\src\calc\tests\calc_test.cpp", 42, 0)));
         assert!(gtest.output.contains(&"[  FAILED  ] Calc.Divides (0 ms)".to_owned()));
 
@@ -765,7 +770,11 @@ mod tests {
         assert_eq!(failed.outcome, Outcome::Failed);
         let failure = failed.failure.as_ref().expect("failure");
         assert_eq!(failure.message, "Assertion failed: add(2, 2) == 5\n(Exception: Exit code 0xc0000409)");
-        assert_eq!(failure.location, Some(Location::new("C:/src/test.c", 8, 0)));
+        let location = failure.location.as_ref().expect("location");
+        assert_eq!((location.line, location.col), (8, 0));
+        // The C runtime names the file as compiled: `C:/…` is only absolute on Windows.
+        #[cfg(windows)]
+        assert_eq!(location.path, PathBuf::from("C:/src/test.c"));
         let glibc = run(
             "1/1 Test #1: t ....***Exception: SubprocessAborted  0.01 sec\nt: /src/t.c:7: main: Assertion `x == 5' failed.\n",
             None,

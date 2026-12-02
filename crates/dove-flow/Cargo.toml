@@ -8,7 +8,10 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+# Flow files hold user-written JSON (MCP args, output schemas) whose key order
+# matters and must round-trip byte for byte in every build, not only when
+# another crate (GPUI) happens to turn this on.
+serde_json = { workspace = true, features = ["preserve_order"] }
 uuid.workspace = true
 
 [lints]

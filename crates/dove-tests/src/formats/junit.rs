@@ -332,7 +332,11 @@ mod tests {
         assert_eq!(cases[0].output, ["adding numbers"]);
         let failure = cases[1].failure.as_ref().expect("failure");
         assert_eq!(failure.message, "Failed");
-        assert_eq!(failure.location, Some(Location::new("C:/src/cart.cpp", 12, 0)));
+        let location = failure.location.as_ref().expect("location");
+        assert_eq!((location.line, location.col), (12, 0));
+        // GoogleTest names the file as compiled: `C:/…` is only absolute on Windows.
+        #[cfg(windows)]
+        assert_eq!(location.path, Path::new("C:/src/cart.cpp"));
         assert_eq!(cases[3].output, ["SKIP_RETURN_CODE=4", "skipping: no database"]);
     }
 

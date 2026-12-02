@@ -494,25 +494,32 @@ mod tests {
 
     #[test]
     fn node_failure_details() {
+        /// The line and column of a location in `math.test.js`, which node
+        /// names by its absolute path: `C:\…`, only a path on Windows.
+        fn place(location: Option<&Location>) -> Option<(u32, u32)> {
+            let location = location?;
+            #[cfg(windows)]
+            assert_eq!(location.path, Path::new(r"C:\Users\dev\AppData\Local\Temp\dove-script-fixtures\nodet\test\math.test.js"));
+            Some((location.line, location.col))
+        }
         let (results, _) = parse(include_str!("../../fixtures/tap/node-math.tap"));
         let total = named(&results, "totals the cart");
         assert!(total.duration.is_some_and(|d| d > Duration::from_millis(1) && d < Duration::from_millis(10)));
-        let file = r"C:\Users\dev\AppData\Local\Temp\dove-script-fixtures\nodet\test\math.test.js";
-        assert_eq!(total.location, Some(Location::new(file, 8, 1)));
+        assert_eq!(place(total.location.as_ref()), Some((8, 1)));
         let failure = total.failure.as_ref().expect("failure");
         assert_eq!(failure.message, "Expected values to be strictly equal:\n\n9976 !== 10000");
         assert_eq!(failure.expected.as_deref(), Some("10000"));
         assert_eq!(failure.actual.as_deref(), Some("9976"));
-        assert_eq!(failure.location, Some(Location::new(file, 10, 10)));
+        assert_eq!(place(failure.location.as_ref()), Some((10, 10)));
 
         let refund = named(&results, "orders › refunds › refunds in full").failure.clone().expect("failure");
         assert_eq!(refund.expected.as_deref(), Some("a: 2"));
         assert_eq!(refund.actual.as_deref(), Some("a: 1"));
-        assert_eq!(refund.location, Some(Location::new(file, 23, 14)));
+        assert_eq!(place(refund.location.as_ref()), Some((23, 14)));
 
         let child = named(&results, "parent with subtests › second child").failure.clone().expect("failure");
         assert_eq!(child.message, "boom");
-        assert_eq!(child.location, Some(Location::new(file, 31, 11)));
+        assert_eq!(place(child.location.as_ref()), Some((31, 11)));
     }
 
     #[test]
