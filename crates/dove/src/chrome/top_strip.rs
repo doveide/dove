@@ -42,6 +42,12 @@ use crate::{
 const GAP: Pixels = px(8.);
 /// Left inset of the mark tile.
 const LEFT_PAD: Pixels = px(16.);
+/// Where macOS puts the close button of a dove window: on the strip's left
+/// inset, centred in its 40px height (the buttons are 14px tall).
+pub(crate) const TRAFFIC_LIGHTS: Point<Pixels> = point(LEFT_PAD, px(13.));
+/// The mark tile's inset beside macOS's window buttons: past the three 14px
+/// buttons, 6px apart, from `TRAFFIC_LIGHTS`, and a 14px gap.
+const TRAFFIC_LIGHTS_PAD: Pixels = px(16. + 3. * 14. + 2. * 6. + 14.);
 /// The brand tile and the bird inside it.
 const MARK_TILE: Pixels = px(20.);
 const MARK_RADIUS: Pixels = px(6.);
@@ -447,6 +453,16 @@ pub(crate) fn window_moves(bar: Stateful<Div>, key: &'static str, window: &mut W
         })
 }
 
+/// The left inset of a title bar's content: clear of the window buttons on
+/// macOS (which hides them in full screen), else `LEFT_PAD`.
+pub(crate) fn leading_inset(window: &Window) -> Pixels {
+    if cfg!(target_os = "macos") && !window.is_fullscreen() {
+        TRAFFIC_LIGHTS_PAD
+    } else {
+        LEFT_PAD
+    }
+}
+
 fn render_crumb(
     ix: usize,
     crumb: Crumb,
@@ -588,7 +604,7 @@ impl RenderOnce for TopStrip {
             .h_full()
             .min_w_0()
             .flex_1()
-            .pl(LEFT_PAD)
+            .pl(leading_inset(window))
             .gap(GAP)
             .when(!cfg!(target_family = "wasm"), |this| {
                 this.window_control_area(WindowControlArea::Drag)
