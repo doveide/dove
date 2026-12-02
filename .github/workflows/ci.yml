@@ -69,7 +69,7 @@ jobs:
 
       - name: Tests
         if: runner.os != 'Linux'
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # The keyring tests need a Secret Service: a session bus with an unlocked gnome-keyring (#58).
       - name: Tests
@@ -77,5 +77,5 @@ jobs:
         run: |
           dbus-run-session -- bash -c '
             echo -n "ci" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test --workspace --locked
+            cargo test --workspace --locked --no-fail-fast
           '
