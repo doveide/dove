@@ -46,8 +46,9 @@ const LEFT_PAD: Pixels = px(16.);
 /// inset, centred in its 40px height (the buttons are 14px tall).
 pub(crate) const TRAFFIC_LIGHTS: Point<Pixels> = point(LEFT_PAD, px(13.));
 /// The mark tile's inset beside macOS's window buttons: past the three 14px
-/// buttons, 6px apart, from `TRAFFIC_LIGHTS`, and a 14px gap.
-const TRAFFIC_LIGHTS_PAD: Pixels = px(16. + 3. * 14. + 2. * 6. + 14.);
+/// buttons, 9px apart (macOS 26 and later; 6px before), from
+/// `TRAFFIC_LIGHTS`, and a 14px gap.
+const TRAFFIC_LIGHTS_PAD: Pixels = px(16. + 3. * 14. + 2. * 9. + 14.);
 /// The brand tile and the bird inside it.
 const MARK_TILE: Pixels = px(20.);
 const MARK_RADIUS: Pixels = px(6.);
