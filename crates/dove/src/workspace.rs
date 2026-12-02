@@ -3801,8 +3801,7 @@ impl Workspace {
     }
 }
 
-/// How dove opens a window of `size`, centred: its own title bar (with
-/// macOS's window buttons centred in the top strip), and the
+/// How dove opens a window of `size`, centred: its own title bar, and the
 /// blurred desktop behind the translucent `window_bg` the window paints when
 /// the material is Glass or Clear (opaque for Solid, and for any `material`
 /// on Windows 10 or under the lean look, `crate::lean::material`).
@@ -3817,10 +3816,6 @@ pub fn window_options(size: Size<Pixels>, material: Material, cx: &App) -> Windo
         } else {
             WindowBackgroundAppearance::Opaque
         },
-        titlebar: Some(TitlebarOptions {
-            traffic_light_position: Some(top_strip::TRAFFIC_LIGHTS),
-            ..TitleBar::title_bar_options()
-        }),
         ..TitleBar::window_options()
     }
 }

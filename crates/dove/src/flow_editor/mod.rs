@@ -617,7 +617,7 @@ impl FlowEditor {
             .h_full()
             .min_w_0()
             .flex_1()
-            .pl(top_strip::leading_inset(window))
+            .pl(px(16.))
             .pr(px(if captions.is_some() { 12. } else { 16. }))
             .when(!cfg!(target_family = "wasm"), |bar| bar.window_control_area(WindowControlArea::Drag))
             .child(

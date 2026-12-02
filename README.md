@@ -36,29 +36,6 @@ provider. Free and open source.
 > dove runs on Windows 10 and 11. **dove v2**, a rebuild on our own GPU renderer with a new design,
 > is in the works and will land in this repository when it's ready.
 
-## Contents
-
-- [Build and run](#build-and-run)
-- [What it does](#what-it-does)
-  - [01 · A team, not a chat box](#01--a-team-not-a-chat-box)
-  - [02 · Design your own team as a graph](#02--design-your-own-team-as-a-graph)
-  - [03 · Watch any agent work](#03--watch-any-agent-work)
-  - [04 · It checks its work in a real browser](#04--it-checks-its-work-in-a-real-browser)
-  - [05 · Review it like a pull request](#05--review-it-like-a-pull-request)
-  - [06 · It drives a real debugger](#06--it-drives-a-real-debugger)
-  - [07 · It can use your computer, in plain sight](#07--it-can-use-your-computer-in-plain-sight)
-  - [08 · An editor first](#08--an-editor-first)
-  - [09 · Git, all of it](#09--git-all-of-it)
-  - [10 · Every test, one explorer](#10--every-test-one-explorer)
-  - [11 · The models you already pay for](#11--the-models-you-already-pay-for)
-  - [12 · Every project, live](#12--every-project-live)
-  - [13 · Everything at Ctrl+K](#13--everything-at-ctrlk)
-  - [Dusk and Ivory](#dusk-and-ivory)
-- [Also in the box](#also-in-the-box)
-- [Repository](#repository)
-- [Community and contributing](#community-and-contributing)
-- [License](#license)
-
 ## Build and run
 
 You need Rust 1.85 or newer with the MSVC toolchain, and the Windows SDK (for `fxc.exe` and

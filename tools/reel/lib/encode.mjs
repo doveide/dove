@@ -64,17 +64,18 @@ function sequence(dir, index, { from, length, fps }) {
  *   clip: { from, length } ms of the recording; fade: ms crossfaded into the first frame
  *   poster: ms into the clip for the poster frame
  *   crops: { name: { x, y, width, height } } in logical px; scale: physical px per logical px
- *   width: the full clip's width in px (1440); a crop is 2 px per logical px, at most `width`
- *   maxBytes: the size the encoder aims under (raises CRF until it fits)
+ *   density: px per logical px in the clips (2: sharp on a 2x screen, still crisp scaled down)
+ * Encodes are quality-based (VP9 CRF 28, H.264 CRF 18): text stays sharp, size follows content.
  */
-export function encode({ dir, out, name, clip, scale, fade = 600, poster = 0, crops = {}, width = 1440, maxBytes = 3 << 20 }) {
+export function encode({ dir, out, name, clip, scale, fade = 600, poster = 0, crops = {}, density = 2 }) {
   const index = JSON.parse(fs.readFileSync(path.join(dir, 'frames.json'), 'utf8'));
   const fps = Math.round(index.fps);
   const { list, count, picks, distinct } = sequence(dir, index, { ...clip, fps });
   fs.mkdirSync(out, { recursive: true });
-  const variants = [{ suffix: '', crop: null, width }];
+  const even = (px) => Math.round(px / 2) * 2;
+  const variants = [{ suffix: '', crop: null, width: even(Math.min(index.width, (index.width / scale) * density)) }];
   for (const [crop, rect] of Object.entries(crops)) {
-    variants.push({ suffix: `-${crop}`, crop: rect, width: Math.min(width, Math.round(rect.width * 2)) });
+    variants.push({ suffix: `-${crop}`, crop: rect, width: even(Math.min(rect.width * scale, rect.width * density)) });
   }
   const results = [];
   for (const variant of variants) {
@@ -99,22 +100,12 @@ export function encode({ dir, out, name, clip, scale, fade = 600, poster = 0, cr
     // A lossless master once, then the two web encodes from it.
     const master = `${base}.master.mkv`;
     ffmpeg([...input, '-filter_complex', filter, '-map', '[v]', '-c:v', 'ffv1', '-level', '3', '-r', String(fps), master]);
-    const fit = (file, encodeAt, crfs) => {
-      for (const crf of crfs) {
-        encodeAt(crf);
-        const bytes = fs.statSync(file).size;
-        if (bytes <= maxBytes) return { crf, bytes };
-      }
-      return { crf: crfs.at(-1), bytes: fs.statSync(file).size, over: true };
-    };
-    const webm = fit(`${base}.webm`, (crf) =>
-      ffmpeg(['-i', master, '-an', '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(crf), '-row-mt', '1', '-deadline', 'good', '-cpu-used', '2', '-g', String(fps * 4), '-pix_fmt', 'yuv420p', `${base}.webm`]),
-      [32, 36, 40, 44, 48],
-    );
-    const mp4 = fit(`${base}.mp4`, (crf) =>
-      ffmpeg(['-i', master, '-an', '-c:v', 'libx264', '-preset', 'slow', '-crf', String(crf), '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-g', String(fps * 4), `${base}.mp4`]),
-      [22, 25, 28, 31, 34],
-    );
+    const webm = { crf: 28 };
+    ffmpeg(['-i', master, '-an', '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(webm.crf), '-row-mt', '1', '-tile-columns', '2', '-deadline', 'good', '-cpu-used', '2', '-g', String(fps * 4), '-pix_fmt', 'yuv420p', `${base}.webm`]);
+    webm.bytes = fs.statSync(`${base}.webm`).size;
+    const mp4 = { crf: 18 };
+    ffmpeg(['-i', master, '-an', '-c:v', 'libx264', '-preset', 'slow', '-crf', String(mp4.crf), '-tune', 'animation', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-g', String(fps * 4), `${base}.mp4`]);
+    mp4.bytes = fs.statSync(`${base}.mp4`).size;
     // The poster: that frame at the clip's size, from the frames (not the encode).
     const posterAt = Math.min(count - 1, Math.round((poster / 1000) * fps));
     ffmpeg(['-i', path.join(dir, picks[posterAt]), '-vf', shape, '-frames:v', '1', '-update', '1', `${base}.png`]);
