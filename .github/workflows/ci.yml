@@ -41,6 +41,17 @@ jobs:
         with:
           components: clippy
 
+      # ggml (whisper.cpp, for voice) refuses MSVC on ARM: build it with clang-cl through Ninja. clang-cl
+      # finds Visual Studio and the SDK itself; -EHsc because it doesn't get MSVC's default exception flag.
+      - name: clang-cl for whisper.cpp
+        if: matrix.os == 'windows-11-arm'
+        shell: bash
+        run: |
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+          echo "CC=clang-cl" >> "$GITHUB_ENV"
+          echo "CXX=clang-cl" >> "$GITHUB_ENV"
+          echo "CXXFLAGS_aarch64_pc_windows_msvc=-EHsc" >> "$GITHUB_ENV"
+
       - name: Linux packages
         if: runner.os == 'Linux'
         run: |
