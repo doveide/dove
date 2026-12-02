@@ -14,3 +14,6 @@ roxmltree.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
+
+[lints]
+workspace = true

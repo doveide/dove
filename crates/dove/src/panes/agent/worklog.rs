@@ -452,16 +452,14 @@ impl AgentPanel {
                 Some(Item::Tool(call)) => Some((ix, call)),
                 _ => None,
             })
-            .last();
+            .next_back();
         if let Some((ix, call)) = last_run {
             line = line
                 .child(dot())
                 .child(mono(command_of(call), t))
                 .children(run_pill(call.status, self.row_tests(ix), t));
         }
-        if let Some((_, call)) = calls()
-            .filter(|(kind, _)| matches!(kind, StepKind::Other | StepKind::Fetch | StepKind::Task))
-            .last()
+        if let Some((_, call)) = calls().rfind(|(kind, _)| matches!(kind, StepKind::Other | StepKind::Fetch | StepKind::Task))
         {
             let (name, rest) = split_title(call);
             line = line
@@ -992,7 +990,7 @@ mod tests {
                 PreviewRow::Fold => None,
             })
             .collect();
-        assert_eq!(emphasis, vec![&[8..9][..], &[8..9][..]]);
+        assert_eq!(emphasis, [std::slice::from_ref(&(8..9)); 2]);
     }
 
     #[test]

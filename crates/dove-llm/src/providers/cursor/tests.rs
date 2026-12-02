@@ -393,7 +393,7 @@ fn request_context_blobs_prechecks_and_queries_are_answered() {
     assert!(set.has(3));
 
     let precheck = Msg::decode(&replies[3]).unwrap().msg(2).unwrap();
-    assert_eq!(precheck.msg(41).unwrap().bool(1), false, "nothing is allowlisted");
+    assert!(!precheck.msg(41).unwrap().bool(1), "nothing is allowlisted");
 
     let query = Msg::decode(&replies[4]).unwrap().msg(6).unwrap();
     assert_eq!(query.uint(1), 4);

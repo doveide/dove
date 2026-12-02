@@ -2750,7 +2750,7 @@ mod tests {
         // line 18b added after line 18 (now new line 16).
         assert_eq!(marks.added, [1..2, 17..18]);
         assert_eq!(marks.removed_at, [1, 4]);
-        assert_eq!(FileMarks::new(None, "a\nb\n"), FileMarks { added: vec![0..2], removed_at: vec![] });
+        assert_eq!(FileMarks::new(None, "a\nb\n"), FileMarks { added: std::iter::once(0..2).collect(), removed_at: vec![] });
     }
 
     #[test]

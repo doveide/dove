@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(provider.endpoints(&cca_model(ANTIGRAVITY, "m", ""), true), [ANTIGRAVITY_DAILY_ENDPOINT, ANTIGRAVITY_SANDBOX_ENDPOINT]);
         *provider.last_good.lock().unwrap() = Some(ANTIGRAVITY_SANDBOX_ENDPOINT.to_owned());
         assert_eq!(provider.endpoints(&cca_model(ANTIGRAVITY, "m", ""), true)[0], ANTIGRAVITY_SANDBOX_ENDPOINT);
-        assert_eq!(provider.endpoints(&cca_model(ANTIGRAVITY, "m", &up), true), [up.clone()]);
+        assert_eq!(provider.endpoints(&cca_model(ANTIGRAVITY, "m", &up), true), std::slice::from_ref(&up));
 
         let model = cca_model(ANTIGRAVITY, "gemini-3.1-pro-low", &up);
         let ctx = Context { system: vec!["sys".into()], messages: vec![user("go")], tools: vec![read_tool()] };

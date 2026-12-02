@@ -93,6 +93,7 @@ pub(crate) fn probe(name: impl Into<String>) -> AnyElement {
 }
 
 /// The guard controls' window-px centres, from their last paint.
+#[cfg(windows)]
 pub(crate) fn automation_targets() -> serde_json::Value {
     TARGETS.with(|targets| {
         targets

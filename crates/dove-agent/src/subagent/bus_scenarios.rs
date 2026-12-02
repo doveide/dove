@@ -371,7 +371,7 @@ fn worker(ctx: &Context) -> (Vec<Content>, StopReason) {
 /// The lead: seed the board, start three workers in the background, wait
 /// for them (staying reachable), check the board.
 fn lead(ctx: &Context) -> (Vec<Content>, StopReason) {
-    let waited = results(ctx).into_iter().filter(|(tool, _, _)| tool == "wait_agents").last();
+    let waited = results(ctx).into_iter().rfind(|(tool, _, _)| tool == "wait_agents");
     if !ran(ctx, "task_add") {
         let items = json!([{ "title": "alpha" }, { "title": "beta" }, { "title": "gamma" }]);
         tool("task_add", json!({ "items": items }))
@@ -923,8 +923,8 @@ fn a_stopped_worker_is_revived_after_a_restart_with_its_own_history() {
     let users = user_texts(&digger);
     assert_eq!(users[0], "Your assignment:\n\ndig", "its saved transcript came back");
     assert!(results(&digger).iter().any(|(tool, _, _)| tool == "inbox"), "its tool calls too");
-    let last = second.requests().into_iter().filter(|ctx| me(ctx).starts_with("Flock")).last().unwrap();
-    let result = results(&last).into_iter().filter(|(tool, _, _)| tool == "task").last().unwrap().1;
+    let last = second.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let result = results(&last).into_iter().rfind(|(tool, _, _)| tool == "task").unwrap().1;
     assert!(result.starts_with("<agent-report from=\"Digger\"") && result.contains("revived; remembers the assignment: true"), "{result}");
 }
 
@@ -1024,8 +1024,8 @@ fn a_finished_worker_sent_a_failed_check_continues_from_the_cached_prompt() {
         ]
     );
     assert!(ran(resumed, "yield"), "what it handed in is part of what it knows");
-    let last = h.requests().into_iter().filter(|ctx| me(ctx).starts_with("Flock")).last().unwrap();
-    let result = results(&last).into_iter().filter(|(tool, _, _)| tool == "task").last().unwrap().1;
+    let last = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let result = results(&last).into_iter().rfind(|(tool, _, _)| tool == "task").unwrap().1;
     assert!(result.starts_with("<agent-report from=\"Fixer\"") && result.contains("done after 2 messages"), "{result}");
     // What it used the first time stays in its total: each request reports 20 output tokens.
     let Some(Event::Subagents(agents)) = h.seen.iter().rev().find(|e| matches!(e, Event::Subagents(_))) else {
@@ -1092,7 +1092,7 @@ fn a_review_the_user_asked_for_starts() {
     h.send(Command::Prompt { text: "Fix the bug, then have it reviewed.".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
     assert_eq!(h.requests_of("Checker").len(), 1);
-    let lead = h.requests().into_iter().filter(|ctx| me(ctx).starts_with("Flock")).last().unwrap();
+    let lead = h.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
     let (_, text, failed) = results(&lead).pop().unwrap();
     assert!(!failed && text.contains("approve"), "{text}");
 }

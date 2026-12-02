@@ -2,14 +2,15 @@
 //! symbol of an object file) and parsing what it prints.
 //!
 //! The output looks like this (Intel syntax on x86, `-l` adding the source
-//! lines as `;` comments):
+//! lines as `;` comments; a tab before the mnemonic and before its operands,
+//! shown here as spaces):
 //!
 //! ```text
 //! 0000000140001aa0 <render::Queue::submit(render::Cmd)>:
 //! ; C:/src/render/queue.cpp:7
-//! 140001aa0:     	sub	rsp, 0x38
-//! 140001ad0:     	jb	0x140001add <render::Queue::submit(render::Cmd)+0x3d>
-//! 140001ab8:     	lea	rcx, [rip + 0x2b5c]     # 0x140004010 <.rdata+0x10>
+//! 140001aa0:      sub     rsp, 0x38
+//! 140001ad0:      jb      0x140001add <render::Queue::submit(render::Cmd)+0x3d>
+//! 140001ab8:      lea     rcx, [rip + 0x2b5c]     # 0x140004010 <.rdata+0x10>
 //! ```
 
 use std::{ops::Range, path::Path};

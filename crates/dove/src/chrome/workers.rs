@@ -358,7 +358,6 @@ mod tests {
             body: body.into(),
             kind: MessageKind::Result,
             reply_to: None,
-            at: 0,
         }
     }
 

@@ -114,15 +114,6 @@ impl FlowLibrary {
         &self.flows
     }
 
-    pub fn index(&self) -> &Index {
-        &self.index
-    }
-
-    /// Whether it has been read once.
-    pub fn loaded(&self) -> bool {
-        self.loaded
-    }
-
     pub fn flow(&self, id: &str) -> Option<&LibraryFlow> {
         self.flows.iter().find(|flow| flow.id.as_str() == id)
     }
@@ -443,7 +434,7 @@ impl Triggers {
                 let Ok(library) = this.read_with(cx, |this, _| this.library.clone()) else { return };
                 // A refresh that changes nothing doesn't notify: re-arm for
                 // projects opened or closed meanwhile.
-                let _ = library.update(cx, |library, cx| library.refresh(cx));
+                library.update(cx, |library, cx| library.refresh(cx));
                 if this.update(cx, |this, cx| this.rearm(cx)).is_err() {
                     return;
                 }

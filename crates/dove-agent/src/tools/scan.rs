@@ -94,7 +94,7 @@ pub fn names(cwd: &Path, roots: &[PathBuf], path: &Path) -> Names {
         roots
             .iter()
             .filter_map(|root| path.strip_prefix(root).ok())
-            .map(|rest| util::slash(rest))
+            .map(util::slash)
             .find(|rest| !rest.is_empty())
             .or_else(|| path.file_name().map(|name| name.to_string_lossy().into_owned()))
             .unwrap_or_else(|| shown.clone())

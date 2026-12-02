@@ -222,7 +222,7 @@ fn scalar(text: &str) -> Value {
     let text = strip_comment(text);
     if let Some(inner) = text.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
         return Value::Array(
-            inner.split(',').map(str::trim).filter(|item| !item.is_empty()).map(|item| scalar(item)).collect(),
+            inner.split(',').map(str::trim).filter(|item| !item.is_empty()).map(scalar).collect(),
         );
     }
     if text.starts_with('"') || text.starts_with('\'') {

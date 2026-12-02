@@ -203,7 +203,7 @@ pub(crate) fn run_validation(
         }
         Validation::ModelsEndpoint { label: own, url, base_url_env, base_url_path, headers_hook, .. } => {
             let label = own.as_deref().unwrap_or(label);
-            let url = match base_url_env.as_deref().and_then(|name| env(name)).map(|base| base.trim().to_owned()) {
+            let url = match base_url_env.as_deref().and_then(env).map(|base| base.trim().to_owned()) {
                 Some(base) if !base.is_empty() => {
                     format!("{}{}", base.trim_end_matches('/'), base_url_path.as_deref().unwrap_or("/models"))
                 }

@@ -54,8 +54,6 @@ pub enum Request {
     Run,
     /// The project's tests.
     Tests { dir: PathBuf },
-    /// A command (a test the test explorer picked).
-    Command(Target),
     Attach { pid: u32, name: String },
     Pprof { endpoint: String },
 }
@@ -238,12 +236,6 @@ pub fn profile_tests(root: PathBuf, dir: PathBuf, cx: &mut App) {
     store(cx).update(cx, |profiler, cx| profiler.request(root, Request::Tests { dir }, cx));
 }
 
-/// Profile `program args` run in `cwd` (a single test, a script).
-pub fn profile_command(root: PathBuf, program: PathBuf, args: Vec<String>, cwd: PathBuf, cx: &mut App) {
-    let target = Target::Launch { program, args, cwd };
-    store(cx).update(cx, |profiler, cx| profiler.request(root, Request::Command(target), cx));
-}
-
 /// Show the process picker in the profile pane.
 pub fn pick_process(root: PathBuf, cx: &mut App) {
     store(cx).update(cx, |profiler, cx| {
@@ -316,7 +308,6 @@ impl Profiler {
         Some(match self.last.as_ref()? {
             Request::Run => "the run configuration".into(),
             Request::Tests { .. } => "the tests".into(),
-            Request::Command(target) => target.label(),
             Request::Attach { name, pid } => format!("{name} · pid {pid}"),
             Request::Pprof { endpoint } => endpoint.clone(),
         })
@@ -373,7 +364,6 @@ impl Profiler {
                 Err(message) => self.fail_with("Nothing to profile", message, cx),
             },
             Request::Tests { dir } => self.profile_tests(root, dir, cx),
-            Request::Command(target) => self.begin(target, cx),
             Request::Attach { pid, name } => self.begin(Target::Attach { pid, name }, cx),
             Request::Pprof { endpoint } => self.begin(
                 Target::GoHttp {

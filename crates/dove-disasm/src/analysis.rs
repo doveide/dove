@@ -657,12 +657,10 @@ mod tests {
 
     #[test]
     fn counts_down_loops() {
-        let body = vec![
-            insn(0x0, "ldr", "s1, [x0], #4", None),
+        let body = [insn(0x0, "ldr", "s1, [x0], #4", None),
             insn(0x4, "fadd", "s0, s0, s1", None),
             insn(0x8, "subs", "x1, x1, #1", None),
-            insn(0xc, "b.ne", "", Some(0x0)),
-        ];
+            insn(0xc, "b.ne", "", Some(0x0))];
         let refs: Vec<&Insn> = body.iter().collect();
         let facts = facts(Arch::Aarch64, &refs, &[true, true, true, false]);
         assert_eq!(facts.inner_branch, None);

@@ -204,11 +204,8 @@ impl Palette {
         }
     }
 
-    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
-        self.search.update(cx, |search, cx| search.focus(window, cx));
-    }
-
     /// Each shown row's centre in window px, from the last paint (automation drags).
+    #[cfg(windows)]
     pub fn row_centers(&self) -> Vec<(&'static str, [f32; 2])> {
         self.rows
             .borrow()

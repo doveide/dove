@@ -111,7 +111,7 @@ impl Default for Hooks {
         Self {
             tools: None,
             retry_delay: Arc::new(dove_llm::http::retry_delay),
-            max_retries: dove_llm::http::MAX_RETRIES as u32,
+            max_retries: dove_llm::http::MAX_RETRIES,
             keep_warm_after: Duration::from_secs(270),
             refreshing: Arc::new(|_, _| {}),
         }
@@ -283,7 +283,7 @@ impl Shared {
                 if name == "task" {
                     return task.clone();
                 }
-                if allowed.is_some_and(|allowed| !allowed.iter().any(|allowed| *allowed == name)) {
+                if allowed.is_some_and(|allowed| !allowed.contains(&name)) {
                     return None;
                 }
                 if name == "lsp" && read_only_lsp {

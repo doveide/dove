@@ -355,7 +355,7 @@ fn install_copies_once_per_build_and_clears_dead_builds() {
     assert_eq!(std::fs::read(&installed.exe).unwrap(), b"pretend exe");
     assert!(!dead.exists());
     assert!(root.0.join("keep-me").exists());
-    assert_eq!(super::builds(&root.0), [installed.dir.clone()]);
+    assert_eq!(super::builds(&root.0), std::slice::from_ref(&installed.dir));
     // Again: same build, same copy.
     assert_eq!(super::install(&root.0, &exe).unwrap(), installed);
 

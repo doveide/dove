@@ -5,7 +5,7 @@
 //! paused. Breakpoints follow edits: when lines move, the store learns
 //! where its breakpoints went.
 
-use std::{cell::RefCell, path::Path, path::PathBuf, rc::Rc};
+use std::{cell::RefCell, path::Path, rc::Rc};
 
 use gpui_kit::component::input::{
     DebugLaneClick, DebugMark, DebugMarkCollection, DebugMarkKind, EditorState, InlineValue, InlineValueCollection,
@@ -185,12 +185,12 @@ impl EditorDebug {
     }
 }
 
-fn on_lane_click(path: &PathBuf, click: &DebugLaneClick, overlay: &Overlay, host: &AnyWeakEntity, window: &mut Window, cx: &mut App) {
+fn on_lane_click(path: &Path, click: &DebugLaneClick, overlay: &Overlay, host: &AnyWeakEntity, window: &mut Window, cx: &mut App) {
     let line = click.line as u32 + 1;
     let store = store::store(cx);
     match click.button {
         MouseButton::Right => {
-            let path = path.clone();
+            let path = path.to_path_buf();
             let editor = cx.new(|cx| ConditionEditor::new(path, line, BreakpointField::Condition, click.position, window, cx));
             let close_overlay = overlay.clone();
             let close_host = host.clone();

@@ -318,13 +318,10 @@ fn expand_line(line: &str, dir: &Path, home: &Path, depth: usize, visited: &mut 
                     continue;
                 };
                 let end = at + 1 + raw_len;
-                match import(&target, dir, home, depth, visited) {
-                    Some(text) => {
-                        out.push_str(&line[copied..at]);
-                        out.push_str(&text);
-                        copied = end;
-                    }
-                    None => {}
+                if let Some(text) = import(&target, dir, home, depth, visited) {
+                    out.push_str(&line[copied..at]);
+                    out.push_str(&text);
+                    copied = end;
                 }
                 at = end;
             }

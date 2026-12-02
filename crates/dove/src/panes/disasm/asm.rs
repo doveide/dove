@@ -138,7 +138,7 @@ impl AsmPanel {
         cx.spawn_in(window, async move |_, cx| {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
-            let _ = session.update(cx, |session, cx| {
+            session.update(cx, |session, cx| {
                 // Its entry point's function, or its first: a start.
                 session.show(
                     session::Request {
@@ -820,12 +820,11 @@ fn label_tooltip(session: &Disasm, block: usize) -> Option<SharedString> {
         lp.depth,
         lp.blocks.len()
     );
-    if let Some(analysis) = session.analyses.get(&index).and_then(Lazy::ready) {
-        if let Some(trip) = &analysis.facts.trip {
+    if let Some(analysis) = session.analyses.get(&index).and_then(Lazy::ready)
+        && let Some(trip) = &analysis.facts.trip {
             text.push_str(" · ");
             text.push_str(&trip.describe());
         }
-    }
     Some(text.into())
 }
 

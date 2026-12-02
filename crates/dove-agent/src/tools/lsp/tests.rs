@@ -121,11 +121,10 @@ impl Fake {
         let forward = capture.clone();
         thread::spawn(move || {
             while let Ok(event) = received.recv_blocking() {
-                if let Event::ApplyEdit(request) = event {
-                    if let Some(capture) = forward.lock().unwrap().as_ref() {
+                if let Event::ApplyEdit(request) = event
+                    && let Some(capture) = forward.lock().unwrap().as_ref() {
                         let _ = capture.try_send(request);
                     }
-                }
             }
         });
         Self { server: Server { id: 0, name: "fake".into(), client, info }, capture, saved: Mutex::new(0) }

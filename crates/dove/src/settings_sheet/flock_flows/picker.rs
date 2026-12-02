@@ -43,9 +43,8 @@ const FADE_IN: Duration = Duration::from_millis(160);
 const RISE: f32 = 10.;
 
 pub enum TemplatePickerEvent {
-    /// Use template `template` (`reverse-engineering`): `flow` is it, with no
-    /// id or rev yet.
-    Picked { template: &'static str, flow: Flow },
+    /// Use the picked template: `flow` is it, with no id or rev yet.
+    Picked { flow: Flow },
     /// Import this `.dove-flow` file.
     Imported { path: PathBuf },
     Cancelled,
@@ -93,11 +92,6 @@ impl TemplatePicker {
         Self { cards, selected, focus, generation: 0 }
     }
 
-    /// The selected template's id.
-    pub fn selected(&self) -> &'static str {
-        self.cards[self.selected].id
-    }
-
     fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.cards.len() && ix != self.selected {
             self.selected = ix;
@@ -109,7 +103,7 @@ impl TemplatePicker {
     pub fn confirm(&mut self, cx: &mut Context<Self>) {
         let card = &self.cards[self.selected];
         if let Some(flow) = template(card.id) {
-            cx.emit(TemplatePickerEvent::Picked { template: card.id, flow });
+            cx.emit(TemplatePickerEvent::Picked { flow });
         }
     }
 

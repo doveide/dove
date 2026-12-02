@@ -24,3 +24,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "net", "process", "io
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

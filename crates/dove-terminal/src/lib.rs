@@ -824,7 +824,7 @@ impl TerminalView {
                     shape,
                     color: palette.cursor,
                     text: (shape == CursorShape::Block && !text.trim().is_empty())
-                        .then(|| (text, cell_font, palette.background)),
+                        .then_some((text, cell_font, palette.background)),
                 }
             });
 

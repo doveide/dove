@@ -164,9 +164,9 @@ mod tests {
         let blank = ClipboardEntry::String(ClipboardString::new("  ".into()));
         let png = ClipboardEntry::Image(image(ImageFormat::Png));
         let files = ClipboardEntry::ExternalPaths(ExternalPaths(vec![PathBuf::from("a.rs")].into()));
-        assert_eq!(paste_kind(&[text.clone()]), Paste::Text);
+        assert_eq!(paste_kind(std::slice::from_ref(&text)), Paste::Text);
         assert_eq!(paste_kind(&[]), Paste::Text);
-        assert_eq!(paste_kind(&[png.clone()]), Paste::Images(vec![image(ImageFormat::Png)]));
+        assert_eq!(paste_kind(std::slice::from_ref(&png)), Paste::Images(vec![image(ImageFormat::Png)]));
         assert_eq!(paste_kind(&[blank, png.clone()]), Paste::Images(vec![image(ImageFormat::Png)]));
         // Rich text carries a picture of itself: paste the text.
         assert_eq!(paste_kind(&[text, png]), Paste::Text);

@@ -2237,7 +2237,7 @@ impl Agent {
     /// leave room: its prompt at the model's input price plus its output,
     /// estimated as this agent's average so far (else up to 4,096 tokens).
     /// `None`: no run, nothing to hold.
-    fn reserve_spend(&mut self, model: &Model, context: &Context) -> Result<Option<crate::flow::budget::Reservation>, Step> {
+    fn reserve_spend(&mut self, model: &Model, context: &Context) -> Result<Option<crate::flow::budget::Reservation>, Box<Step>> {
         let Some(run) = self.flow_run.clone() else { return Ok(None) };
         let replies = self.requests.max(1);
         let output = if self.usage.output > 0 { self.usage.output / replies } else { u64::from(model.max_tokens).min(4096) };
@@ -2251,14 +2251,14 @@ impl Agent {
                     }
                     return Ok(Some(reservation));
                 },
-                crate::flow::budget::Admit::Stop(error) => return Err(self.fail(error)),
+                crate::flow::budget::Admit::Stop(error) => return Err(Box::new(self.fail(error))),
                 crate::flow::budget::Admit::Wait => {
                     if !paused && run.budget().paused() {
                         paused = true;
                         self.set_status(Status::NeedsYou);
                     }
                     if !self.backoff(Duration::from_millis(50)) {
-                        return Err(Step::Aborted);
+                        return Err(Box::new(Step::Aborted));
                     }
                 },
             }
@@ -2297,9 +2297,7 @@ impl Agent {
         // A copy's own budget per task (the user may have raised it for
         // every copy of its node meanwhile).
         let (Some(own), Some(node)) = (self.task_budget, self.node.clone()) else { return None };
-        if self.child.is_none() {
-            return None;
-        }
+        self.child.as_ref()?;
         let limit = budget.task_limit(&node, own);
         if self.usage.cost.total < limit {
             return None;
@@ -2386,7 +2384,7 @@ impl Agent {
             // is held against it until its real cost is charged.
             let _reserved = match self.reserve_spend(&model, &context) {
                 Ok(reserved) => reserved,
-                Err(step) => return step,
+                Err(step) => return *step,
             };
             log::debug!(
                 "request {} prepared in {} ms: tools and prompt {tools_ms} ms, compaction check {compaction_ms} ms, auth, context and budget {} ms",

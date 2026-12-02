@@ -94,7 +94,7 @@ fn files(arguments: &Json) -> Vec<File> {
         return legacy(arguments);
     }
     match args::parse(arguments) {
-        Ok(entries) => entries.iter().flat_map(|entry| entry_files(entry)).collect(),
+        Ok(entries) => entries.iter().flat_map(entry_files).collect(),
         // A refused call still names its paths.
         Err(_) => {
             let list = match arguments.get("files").and_then(Json::as_array) {

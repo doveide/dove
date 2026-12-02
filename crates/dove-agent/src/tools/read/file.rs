@@ -294,7 +294,7 @@ pub(super) fn artifact(cx: &ToolCx, id: &str, request: &Request) -> ToolOutput {
 
 /// An id as the model may have copied it, cleaned.
 fn artifact_id(raw: &str) -> &str {
-    let mut id = raw.trim().trim_end_matches(|c: char| matches!(c, ';' | ',' | ')' | '`' | '\'' | '"' | '/' | '\\'));
+    let mut id = raw.trim().trim_end_matches([';', ',', ')', '`', '\'', '"', '/', '\\']);
     // A line range (`:10-20`, `:raw`) as other tools write them.
     if let Some((head, _)) = id.split_once(':') {
         id = head;
@@ -319,7 +319,7 @@ fn saved_ids(cx: &ToolCx) -> String {
     if saved.is_empty() {
         return String::new();
     }
-    saved.sort_by(|a, b| b.0.cmp(&a.0));
+    saved.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     let ids: Vec<String> = saved.iter().take(5).map(|(_, id)| format!("artifact://{id}")).collect();
     format!(" Saved here, newest first: {}.", ids.join(", "))
 }

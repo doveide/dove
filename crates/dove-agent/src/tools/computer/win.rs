@@ -260,14 +260,14 @@ fn icon_png(h: HWND) -> Option<Vec<u8>> {
         let pixels = if measured && w > 0 && ht > 0 && w <= ICON_MAX && ht <= ICON_MAX {
             bgra(screen, color, w, ht).map(|mut pixels| {
                 // Icons without alpha: opaque where the mask is black.
-                if pixels.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+                if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
                     let mask = bgra(screen, mask, w, ht);
-                    for (ix, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+                    for (ix, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let transparent = mask.as_ref().is_some_and(|mask| mask[ix * 4] != 0);
                         pixel[3] = if transparent { 0 } else { 255 };
                     }
                 }
-                for pixel in pixels.chunks_exact_mut(4) {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                 }
                 pixels
@@ -511,7 +511,7 @@ fn capture(window: Option<(HWND, Rect)>, area: Rect) -> Result<(u32, u32, Vec<u8
         if rows != height {
             return None;
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
@@ -541,7 +541,7 @@ fn capture(window: Option<(HWND, Rect)>, area: Rect) -> Result<(u32, u32, Vec<u8
                         cropped.extend_from_slice(&pixels[start..start + w * 4]);
                     }
                     // A composed surface PrintWindow couldn't render is black.
-                    if w > 0 && h > 0 && !cropped.chunks_exact(4).all(|p| p[..3] == [0, 0, 0]) {
+                    if w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]) {
                         return Ok((w as u32, h as u32, cropped));
                     }
                 }

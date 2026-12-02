@@ -80,9 +80,6 @@ pub fn record(
     draw: impl Fn() + Send + Sync + 'static,
     refresh_all: Option<impl Fn() + Send + Sync + 'static>,
 ) -> Result<Value, String> {
-    if cfg!(not(windows)) {
-        return Err("recording is only supported on Windows".into());
-    }
     if !(fps > 0. && fps <= 120.) || !(seconds > 0. && seconds <= 600.) {
         return Err("`fps` is 1–120 and `seconds` 0–600".into());
     }
@@ -100,13 +97,9 @@ fn frame_name(index: usize) -> String {
     format!("frame-{index:05}.png")
 }
 
-#[cfg(windows)]
 fn set_tap(tap: Option<gpui_windows::FrameTap>) {
     gpui_windows::set_frame_tap(tap);
 }
-
-#[cfg(not(windows))]
-fn set_tap(_tap: Option<Box<dyn FnMut(isize, Instant, u32, u32, Vec<u8>) + Send>>) {}
 
 /// A frame for the PNG writers: the file, and whether to keep its alpha.
 struct ToWrite {
@@ -220,7 +213,6 @@ impl Other {
 
 /// The window's title, read without a message to its thread (which may be
 /// the UI thread, waiting in a present for this recorder).
-#[cfg(windows)]
 fn window_title(hwnd: isize) -> String {
     use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::InternalGetWindowText};
     let mut text = [0u16; 256];
@@ -228,14 +220,8 @@ fn window_title(hwnd: isize) -> String {
     String::from_utf16_lossy(&text[..length.max(0) as usize])
 }
 
-#[cfg(not(windows))]
-fn window_title(_hwnd: isize) -> String {
-    String::new()
-}
-
 /// Where the window's client area (what it draws; the window rectangle
 /// adds invisible borders) is on screen, physical px: `[x, y, width, height]`.
-#[cfg(windows)]
 fn client_rect(hwnd: isize) -> Option<[i32; 4]> {
     use windows::Win32::{
         Foundation::{HWND, POINT, RECT},
@@ -250,13 +236,7 @@ fn client_rect(hwnd: isize) -> Option<[i32; 4]> {
     Some([origin.x, origin.y, client.right - client.left, client.bottom - client.top])
 }
 
-#[cfg(not(windows))]
-fn client_rect(_hwnd: isize) -> Option<[i32; 4]> {
-    None
-}
-
 /// Whether the window still exists and shows.
-#[cfg(windows)]
 fn window_shown(hwnd: isize) -> bool {
     use windows::Win32::{
         Foundation::HWND,
@@ -264,11 +244,6 @@ fn window_shown(hwnd: isize) -> bool {
     };
     let hwnd = HWND(hwnd as *mut _);
     unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
-}
-
-#[cfg(not(windows))]
-fn window_shown(_hwnd: isize) -> bool {
-    true
 }
 
 fn run(
@@ -440,7 +415,7 @@ fn straight_rgba(bgra: &[u8]) -> Vec<u8> {
         0 => 0,
         a => ((u32::from(value) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8,
     };
-    bgra.chunks_exact(4)
+    bgra.as_chunks::<4>().0.iter()
         .flat_map(|pixel| [straight(pixel[2], pixel[3]), straight(pixel[1], pixel[3]), straight(pixel[0], pixel[3]), pixel[3]])
         .collect()
 }
@@ -451,7 +426,7 @@ fn write_png(path: &Path, frame: &Frame, alpha: bool) -> Result<(), String> {
     let (pixels, color): (Vec<u8>, _) = if alpha {
         (straight_rgba(&frame.pixels), ExtendedColorType::Rgba8)
     } else {
-        (frame.pixels.chunks_exact(4).flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect(), ExtendedColorType::Rgb8)
+        (frame.pixels.as_chunks::<4>().0.iter().flat_map(|pixel| [pixel[2], pixel[1], pixel[0]]).collect(), ExtendedColorType::Rgb8)
     };
     let file = File::create(path).map_err(|error| format!("can't create {}: {error}", path.display()))?;
     PngEncoder::new_with_quality(BufWriter::new(file), CompressionType::Fast, FilterType::Adaptive)
@@ -472,7 +447,6 @@ mod tests {
 
     /// A window that is gone (no such HWND) gets one no-place sample after
     /// its last frame, and a frame still queued from before is dropped.
-    #[cfg(windows)]
     #[test]
     fn a_closed_window_gets_a_sample_with_no_place() {
         let dir = std::env::temp_dir().join(format!("dove-record-gone-{}", std::process::id()));

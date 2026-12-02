@@ -520,7 +520,7 @@ fn reverse_engineering_runs_its_retry_loop_and_reports_once() {
     assert!(revivals.iter().all(|text| text.contains("‘Tests pass?’ said no") && text.contains("header_size: expected 4, got 3")));
 
     // The Orchestrator read one result per agent: C++'s, after its continuation.
-    let lead = h.requests().into_iter().filter(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx)).last().unwrap();
+    let lead = h.requests().into_iter().rfind(|ctx| !has_tool(ctx, "yield") && !is_summary(ctx)).unwrap();
     let (_, task_result) = results(&lead).into_iter().find(|(tool, _)| tool == "task").unwrap();
     assert_eq!(task_result.matches("CPP fix").count(), 1, "{task_result}");
     assert!(task_result.contains("CPP fix, round 2"), "{task_result}");

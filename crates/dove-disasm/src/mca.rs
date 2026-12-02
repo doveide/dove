@@ -157,7 +157,7 @@ pub fn parse(text: &str) -> Report {
     let mut report = Report::default();
     let lines: Vec<&str> = text.lines().collect();
     let number = |line: &str| -> Option<f32> {
-        line.split(':').nth(1)?.trim().split_whitespace().next()?.parse().ok()
+        line.split(':').nth(1)?.split_whitespace().next()?.parse().ok()
     };
     let percent = |line: &str| -> Option<f32> {
         let open = line.find('[')?;

@@ -493,7 +493,7 @@ enum Device {
     /// Another Unix device node (`/dev/ttyS0`, `/dev/mem`...).
     UnixNode,
     /// Another Windows device-namespace path (a named pipe, a COM port).
-    WindowsDevice,
+    WindowsNamespace,
 }
 
 /// Unix device nodes a write cannot hurt: the bit bucket (`null`), the
@@ -527,7 +527,7 @@ fn device(path: &str) -> Option<Device> {
         } else if is_raw_disk(name.trim_end_matches('/')) {
             Device::Disk
         } else {
-            Device::WindowsDevice
+            Device::WindowsNamespace
         });
     }
     is_reserved_name(&text).then_some(Device::Harmless)
@@ -801,9 +801,8 @@ fn spelled_place(path: &str) -> Option<Place> {
 /// drive.
 fn absolute_rest(text: &str) -> Option<(&str, bool)> {
     let bytes = text.as_bytes();
-    if is_drive_path(text) {
-        Some((&text[2..], true))
-    } else if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes.get(2).is_none_or(|&b| b == b'/') && cfg!(windows) {
+    let msys_drive = bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes.get(2).is_none_or(|&b| b == b'/') && cfg!(windows);
+    if is_drive_path(text) || msys_drive {
         Some((&text[2..], true))
     } else if text.starts_with('/') {
         Some((text, false))

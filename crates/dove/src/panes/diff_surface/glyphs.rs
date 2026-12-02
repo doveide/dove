@@ -158,8 +158,8 @@ impl Glyphs {
                 }
             } else {
                 // A space is a glyph too: positions are read from glyphs.
-                for index in at..end {
-                    let id = self.single(bytes[index], window)?;
+                for (index, &byte) in bytes.iter().enumerate().take(end).skip(at) {
+                    let id = self.single(byte, window)?;
                     glyphs.push(ShapedGlyph { id, position: point(column(index), px(0.)), index, is_emoji: false });
                 }
             }

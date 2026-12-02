@@ -100,7 +100,7 @@ pub(super) fn join(typed: &str, said: &str) -> String {
 
 /// `34%` of the model downloaded, from the stream's `Downloading` event.
 pub(super) fn download_label(done: u64, total: u64) -> SharedString {
-    let percent = if total == 0 { 0 } else { (done.min(total) * 100 / total) as u32 };
+    let percent = (done.min(total) * 100).checked_div(total).unwrap_or(0) as u32;
     format!("Downloading the speech model · {percent}%").into()
 }
 

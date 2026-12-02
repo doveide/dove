@@ -116,3 +116,6 @@ libc = "0.2"
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 axum.workspace = true
 tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "io-std"] }
+
+[lints]
+workspace = true

@@ -1189,7 +1189,7 @@ mod tests {
         let (client, mut server, events) = initialized(json!({}));
         let uri = path_to_uri(Path::new("/a.rs"));
         // A publish after the notifications says they were read.
-        let mut flush = |server: &mut Peer| {
+        let flush = |server: &mut Peer| {
             server.notify("textDocument/publishDiagnostics", json!({ "uri": uri, "diagnostics": [] }));
             assert!(matches!(events.recv_blocking().unwrap(), Event::Diagnostics(_)));
         };

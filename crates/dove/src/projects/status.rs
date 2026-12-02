@@ -190,7 +190,7 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 .collect();
             let progress = (!known.is_empty()).then(|| known.iter().sum::<f32>() / known.len() as f32);
             let mut project_events = std::mem::take(&mut events[ix]);
-            project_events.sort_by(|a, b| b.time.cmp(&a.time));
+            project_events.sort_by_key(|event| std::cmp::Reverse(event.time));
             project_events.truncate(EVENTS);
             ProjectStatus {
                 initials: model::initials(&name).into(),

@@ -1312,7 +1312,7 @@ fn width_of(chars: usize) -> f32 {
 }
 
 fn closes_string(word: &str) -> bool {
-    let trimmed = word.trim_end_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '}' | '.'));
+    let trimmed = word.trim_end_matches([',', ';', ')', ']', '}', '.']);
     trimmed.ends_with('"') || trimmed.ends_with('\'') || trimmed.ends_with('`')
 }
 

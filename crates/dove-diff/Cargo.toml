@@ -8,3 +8,6 @@ publish.workspace = true
 
 [dependencies]
 imara-diff.workspace = true
+
+[lints]
+workspace = true

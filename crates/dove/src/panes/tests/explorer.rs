@@ -1014,7 +1014,7 @@ impl Panel for TestsPanel {
         let check = |label: &'static str, checked: bool, action: fn(&mut Self, &mut Context<Self>)| {
             let weak = weak.clone();
             PopupMenuItem::new(label).checked(checked).on_click(move |_, _, cx| {
-                let _ = weak.update(cx, |this, cx| action(this, cx));
+                let _ = weak.update(cx, action);
             })
         };
         let menu = menu

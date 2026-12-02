@@ -12,3 +12,6 @@ smol.workspace = true
 # `Serialize` on the event types (`flock --json`).
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
+
+[lints]
+workspace = true

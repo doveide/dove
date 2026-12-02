@@ -188,7 +188,7 @@ pub fn catalog_models() -> Vec<Model> {
                 max_tokens: entry.max_tokens.unwrap_or(32_000),
                 images: entry.images,
                 thinking: (entry.reasoning && !efforts.is_empty())
-                    .then(|| ThinkingSpec { mode: ThinkingMode::Effort, efforts, budgets: None }),
+                    .then_some(ThinkingSpec { mode: ThinkingMode::Effort, efforts, budgets: None }),
                 pricing: Pricing::default(),
                 compat: Compat::default(),
                 headers: Vec::new(),
@@ -420,7 +420,7 @@ impl Attempt {
                 }
                 _ => None,
             },
-            _ => (!efforts.is_empty()).then(|| ThinkingSpec { mode: ThinkingMode::Effort, efforts, budgets: None }),
+            _ => (!efforts.is_empty()).then_some(ThinkingSpec { mode: ThinkingMode::Effort, efforts, budgets: None }),
         };
         inner.compat.reasoning_effort = inner.thinking.is_some();
         inner

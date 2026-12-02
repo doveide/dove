@@ -115,7 +115,7 @@ pub(super) fn collect<'a>(messages: impl Iterator<Item = &'a Message>) -> Vec<(S
             }
         }
     }
-    found.sort_by(|a, b| b.2.cmp(&a.2));
+    found.sort_by_key(|(_, _, at)| std::cmp::Reverse(*at));
     found.into_iter().map(|(path, access, _)| (path, access)).collect()
 }
 

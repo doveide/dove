@@ -192,7 +192,6 @@ pub struct TestStore {
     pub selected: Option<Selected>,
     /// Watch mode: saving a file reruns its project's tests.
     pub watch: bool,
-    last_request: Option<Request>,
     /// A run asked for while discovery was still listing tests, started
     /// once it is done.
     pending: Option<Request>,
@@ -481,12 +480,6 @@ impl TestStore {
         cx.notify();
     }
 
-    /// Run the last request again (everything when nothing ran yet).
-    pub fn rerun(&mut self, cx: &mut Context<Self>) {
-        let request = self.last_request.clone().unwrap_or(Request::All);
-        self.run(request, cx);
-    }
-
     /// Start a run session for `request`, stopping the one in progress (or,
     /// while discovery still lists tests, once it is done).
     pub fn run(&mut self, request: Request, cx: &mut Context<Self>) {
@@ -512,7 +505,6 @@ impl TestStore {
                 }
             }
         }
-        self.last_request = Some(request);
         problems::store(cx).update(cx, |problems, cx| problems.clear(TESTS_ORIGIN, cx));
         self.started = Some(Instant::now());
         self.planned = 0;

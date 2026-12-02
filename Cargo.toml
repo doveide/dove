@@ -32,6 +32,14 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
+# CI runs clippy with -D warnings. These three flag structure (long signatures,
+# nested generic types, one big enum variant) where splitting things up would
+# add indirection without making anything clearer; every other lint is fixed.
+[workspace.lints.clippy]
+type_complexity = "allow"
+too_many_arguments = "allow"
+large_enum_variant = "allow"
+
 [workspace.dependencies]
 dove-terminal = { path = "crates/dove-terminal" }
 dove-git = { path = "crates/dove-git" }

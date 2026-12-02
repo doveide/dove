@@ -438,7 +438,7 @@ impl DiffSurface {
     /// How many lines `editor` shows: one more than its text has line ends.
     fn editor_lines(editor: &Entity<EditorState>, cx: &App) -> usize {
         let text = editor.read(cx).text();
-        text.offset_to_point(text.len()).row as usize + 1
+        text.offset_to_point(text.len()).row + 1
     }
 
     /// The text in the editor changed: the section follows its length, the

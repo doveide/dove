@@ -398,7 +398,7 @@ impl Hosts {
                 }),
             }
         }
-        groups.sort_by(|a, b| b.last_output_ms.cmp(&a.last_output_ms));
+        groups.sort_by_key(|group| std::cmp::Reverse(group.last_output_ms));
         groups
     }
 

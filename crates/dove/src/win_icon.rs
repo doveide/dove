@@ -245,7 +245,7 @@ mod imp {
 
         let mut dir = GroupIconDir([0; 6 + 14 * MAX_ICO_ENTRIES]);
         dir.0[..6].copy_from_slice(header);
-        for (i, entry) in entries.chunks_exact(16).enumerate() {
+        for (i, entry) in entries.as_chunks::<16>().0.iter().enumerate() {
             let out = &mut dir.0[6 + 14 * i..6 + 14 * (i + 1)];
             // Width, height, colours, reserved, planes, bit count, byte size.
             out[..12].copy_from_slice(&entry[..12]);

@@ -50,18 +50,21 @@ impl CaptureTarget {
     }
 
     /// The panes' titles and bounds, as last recorded.
+    #[cfg(windows)]
     pub fn panes(&self) -> Vec<(String, Bounds<Pixels>)> {
         self.state().panes.clone()
     }
 
     /// The whole client area as RGBA: (width, height, pixels). Call it off
     /// the UI thread: `PrintWindow` waits for the window to paint.
+    #[cfg(windows)]
     pub fn capture_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
         let hwnd = self.state().hwnd.ok_or("dove's window isn't available to capture.")?;
         capture_window(hwnd)
     }
 
     /// The window's `HWND` as an integer, once the UI recorded it.
+    #[cfg(windows)]
     pub fn hwnd(&self) -> Option<isize> {
         self.state().hwnd
     }
@@ -328,7 +331,7 @@ fn capture_window(hwnd: isize) -> Result<(u32, u32, Vec<u8>), String> {
         if rows != height {
             return None;
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
@@ -362,7 +365,7 @@ fn capture_window(hwnd: isize) -> Result<(u32, u32, Vec<u8>), String> {
             let pixels = if printed { read_bits(memory_dc, bitmap, width, height) } else { None };
             // A composed surface PrintWindow couldn't render comes back black:
             // copy what the screen shows there instead.
-            let blank = |pixels: &Vec<u8>| pixels.chunks_exact(4).all(|pixel| pixel[..3] == [0, 0, 0]);
+            let blank = |pixels: &Vec<u8>| pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]);
             match pixels {
                 Some(pixels) if !blank(&pixels) => Ok(pixels),
                 _ => {

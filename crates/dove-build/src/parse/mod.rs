@@ -86,18 +86,14 @@ impl Parser {
 
     /// Read one line of output (without its line ending).
     pub fn line(&mut self, line: &str, out: &mut Vec<BuildEvent>) {
-        match self.tool {
-            Tool::Cargo if line.starts_with('{') => {
-                if cargo::message(self, line, out) {
-                    return;
-                }
-            }
-            Tool::GoTest if line.starts_with('{') => {
-                if go::test_event(self, line, out) {
-                    return;
-                }
-            }
-            _ => {}
+        let structured = line.starts_with('{')
+            && match self.tool {
+                Tool::Cargo => cargo::message(self, line, out),
+                Tool::GoTest => go::test_event(self, line, out),
+                _ => false,
+            };
+        if structured {
+            return;
         }
         out.push(BuildEvent::Line(line.to_owned()));
         let plain = ansi::strip(line);

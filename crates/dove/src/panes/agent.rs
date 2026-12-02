@@ -35,9 +35,9 @@ pub(crate) mod code_context;
 mod changes;
 pub mod flock;
 mod guards;
-pub(crate) use guards::{
-    automation_targets as guard_targets, outcome as guard_outcome, probe as guard_probe, subject as guard_subject,
-};
+#[cfg(windows)]
+pub(crate) use guards::automation_targets as guard_targets;
+pub(crate) use guards::{outcome as guard_outcome, probe as guard_probe, subject as guard_subject};
 mod history;
 mod prose;
 mod prompt_card;
@@ -596,7 +596,7 @@ impl AgentPanel {
             let store = store.read(cx);
             (store.flock().cloned(), store.loading())
         };
-        let Some(info) = info.filter(|info| agents::can_start(info)) else {
+        let Some(info) = info.filter(agents::can_start) else {
             if !loading {
                 // Flock can't start yet (no sign-in): the first prompt says why.
                 self.pending_resume = None;
@@ -1681,7 +1681,7 @@ impl AgentPanel {
         window
             .spawn(cx, async move |cx| {
                 if let (Some(0), Some(session)) = (answer.await, session) {
-                    let _ = session.update(cx, |session, cx| session.rewind(user_index, cx));
+                    session.update(cx, |session, cx| session.rewind(user_index, cx));
                 }
             })
             .detach();

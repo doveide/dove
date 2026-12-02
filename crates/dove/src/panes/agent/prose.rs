@@ -188,13 +188,12 @@ pub(super) fn sync(segments: &mut Vec<Segment>, text: &str, fade: TextViewMotion
                     ..
                 },
                 SpanKind::Mermaid { closed: now_closed },
-            ) => {
-                if source.as_ref() != body || *closed != now_closed {
+            )
+                if (source.as_ref() != body || *closed != now_closed) => {
                     *source = SharedString::from(body.to_string());
                     *closed = now_closed;
                     *diagram = now_closed.then(|| Diagram::parse(body)).flatten();
                 }
-            }
             _ => {}
         }
     }

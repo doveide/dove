@@ -350,7 +350,7 @@ impl FlockFlows {
         let subscription = cx.subscribe(&picker, |this, _, event: &TemplatePickerEvent, cx| {
             this.picker = None;
             match event {
-                TemplatePickerEvent::Picked { flow, .. } => {
+                TemplatePickerEvent::Picked { flow } => {
                     let flow = flow.clone();
                     this.change(move |store| store.create(flow).map(|flow| Some(flow.id)).map_err(|err| err.to_string()), cx);
                 }

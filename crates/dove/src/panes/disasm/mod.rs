@@ -133,10 +133,10 @@ pub(crate) fn open_panes(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    workspace.show_pane_beside::<asm::AsmPanel>(beside, |deps, window, cx| asm::AsmPanel::new(deps, window, cx), window, cx);
+    workspace.show_pane_beside::<asm::AsmPanel>(beside, asm::AsmPanel::new, window, cx);
     workspace.show_pane::<loops::LoopPanel>(
         gpui_kit::component::dock::DockPlacement::Bottom,
-        |deps, window, cx| loops::LoopPanel::new(deps, window, cx),
+        loops::LoopPanel::new,
         window,
         cx,
     );

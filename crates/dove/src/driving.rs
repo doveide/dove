@@ -198,6 +198,7 @@ pub struct DrivingIndicator {
 }
 
 /// The driving windows automation can reach.
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrivingWindow {
     HeadsUp,
@@ -290,6 +291,7 @@ impl DrivingIndicator {
     }
 
     /// The driving window automation asks for, while it is open.
+    #[cfg(windows)]
     pub fn window(which: DrivingWindow, cx: &App) -> Option<AnyWindowHandle> {
         let indicator = cx.try_global::<GlobalIndicator>()?.0.read(cx);
         match which {

@@ -111,7 +111,7 @@ impl LineShape {
         let mut on_row = self.segments.iter().filter(|segment| segment.row == row);
         match on_row.next() {
             Some(first) if x < first.x => first.start,
-            Some(first) => on_row.last().unwrap_or(first).end,
+            Some(first) => on_row.next_back().unwrap_or(first).end,
             None => self.text.len(),
         }
     }

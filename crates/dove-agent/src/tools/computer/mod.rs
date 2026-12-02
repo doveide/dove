@@ -18,6 +18,7 @@
 pub mod driving;
 #[cfg(windows)]
 mod hotkey;
+#[cfg(any(windows, test))]
 mod keys;
 #[cfg(windows)]
 mod win;
@@ -142,11 +143,14 @@ impl Rect {
 }
 
 /// Most steps of a `plan` kept, and characters of each.
+#[cfg(any(windows, test))]
 const PLAN_STEPS: usize = 8;
+#[cfg(any(windows, test))]
 const STEP_CHARS: usize = 80;
 
 /// `plan`: the steps the model says it is about to take, this op's first;
 /// blank ones dropped, at most [`PLAN_STEPS`] of [`STEP_CHARS`] each.
+#[cfg(any(windows, test))]
 pub(crate) fn plan_arg(args: &Json) -> Vec<String> {
     let Some(steps) = args.get("plan").and_then(Json::as_array) else {
         return Vec::new();
@@ -162,6 +166,7 @@ pub(crate) fn plan_arg(args: &Json) -> Vec<String> {
 }
 
 /// `text` cut to `max` characters, with an ellipsis when cut.
+#[cfg(any(windows, test))]
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -172,6 +177,7 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// `keys` as people write them: `ctrl+s` → `Ctrl+S`, `tab*3` → `Tab ×3`.
+#[cfg(any(windows, test))]
 fn keys_label(keys: &str) -> String {
     let cap = |part: &str| {
         let mut chars = part.chars();
@@ -191,6 +197,7 @@ fn keys_label(keys: &str) -> String {
 }
 
 /// An `element` as a step names it: “Save”, or `element e12` for an id.
+#[cfg(any(windows, test))]
 fn element_label(spec: &str) -> String {
     let spec = spec.trim();
     let id = spec.strip_prefix(['e', 'E']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -200,6 +207,7 @@ fn element_label(spec: &str) -> String {
 /// What an acting op does, as a step the user reads: `Click “Save”`,
 /// `Type “Hello”`, `Press Ctrl+S`. The heads-up and the step list show it
 /// where the model gave no `plan`.
+#[cfg(any(windows, test))]
 pub(crate) fn step_of(op: &str, args: &Json) -> String {
     let element = util::str_arg(args, "element").filter(|spec| !spec.trim().is_empty()).map(element_label);
     let at = || match (util::num_arg(args, "x"), util::num_arg(args, "y")) {
@@ -263,6 +271,7 @@ pub(crate) fn step_of(op: &str, args: &Json) -> String {
 
 /// The scale a capture of `w`×`h` pixels is shown at: whole up to 1568 px on
 /// the long side and 1.15 megapixels, which models see without resizing.
+#[cfg(any(windows, test))]
 pub(crate) fn fit_scale(w: u32, h: u32) -> f64 {
     if w == 0 || h == 0 {
         return 1.0;
@@ -274,11 +283,12 @@ pub(crate) fn fit_scale(w: u32, h: u32) -> f64 {
 
 /// `rgba` (`w`×`h`) as RGB at `scale` (≤ 1), each pixel the mean of the
 /// source pixels it covers.
+#[cfg(any(windows, test))]
 pub(crate) fn downscale_rgb(w: u32, h: u32, rgba: &[u8], scale: f64) -> (u32, u32, Vec<u8>) {
     let (dw, dh) = (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1));
     let mut out = Vec::with_capacity(dw as usize * dh as usize * 3);
     if dw == w && dh == h {
-        for pixel in rgba.chunks_exact(4) {
+        for pixel in rgba.as_chunks::<4>().0 {
             out.extend_from_slice(&pixel[..3]);
         }
         return (w, h, out);
@@ -310,6 +320,7 @@ pub(crate) fn downscale_rgb(w: u32, h: u32, rgba: &[u8], scale: f64) -> (u32, u3
 }
 
 /// A top-level window.
+#[cfg(any(windows, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WindowInfo {
     pub id: isize,
@@ -326,6 +337,7 @@ pub(crate) struct WindowInfo {
 }
 
 /// A window id as `window` gives it: `65812`, `"65812"` or `"0x10114"`.
+#[cfg(any(windows, test))]
 pub(crate) fn window_id(value: &Json) -> Option<isize> {
     if let Some(id) = value.as_i64() {
         return isize::try_from(id).ok();
@@ -337,6 +349,7 @@ pub(crate) fn window_id(value: &Json) -> Option<isize> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn process_stem(process: &str) -> &str {
     process.strip_suffix(".exe").or_else(|| process.strip_suffix(".EXE")).unwrap_or(process)
 }
@@ -344,6 +357,7 @@ fn process_stem(process: &str) -> &str {
 /// The window `query` names among `windows`: by id (any window, dove's too),
 /// else the one visible window whose title (exactly, else in part) or
 /// process name matches; dove's windows never match by text.
+#[cfg(any(windows, test))]
 pub(crate) fn match_window<'a>(query: &Json, windows: &'a [WindowInfo]) -> Result<&'a WindowInfo, String> {
     if let Some(id) = window_id(query) {
         return windows
@@ -384,6 +398,7 @@ pub(crate) fn match_window<'a>(query: &Json, windows: &'a [WindowInfo]) -> Resul
 }
 
 /// The `windows` listing, front to back.
+#[cfg(windows)]
 pub(crate) fn format_windows(windows: &[WindowInfo], monitors: &[(Rect, bool)], all: bool) -> String {
     let mut out = String::from("Windows (front to back; id \"title\" process x,y w×h):\n");
     let mut shown = 0;
@@ -422,6 +437,7 @@ pub(crate) fn format_windows(windows: &[WindowInfo], monitors: &[(Rect, bool)], 
 }
 
 /// A UI Automation element read for `tree`, carrying `E` (the live element).
+#[cfg(any(windows, test))]
 #[derive(Debug)]
 pub(crate) struct Node<E> {
     pub role: &'static str,
@@ -438,6 +454,7 @@ pub(crate) struct Node<E> {
 }
 
 /// UI Automation control type ids (50000…) by name.
+#[cfg(any(windows, test))]
 pub(crate) fn role_name(control_type: i32) -> &'static str {
     const ROLES: [&str; 41] = [
         "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu", "MenuBar",
@@ -448,6 +465,7 @@ pub(crate) fn role_name(control_type: i32) -> &'static str {
     usize::try_from(control_type - 50000).ok().and_then(|ix| ROLES.get(ix)).copied().unwrap_or("Element")
 }
 
+#[cfg(any(windows, test))]
 impl<E> Node<E> {
     /// A container with nothing to say: its children show in its place.
     fn transparent(&self) -> bool {
@@ -460,12 +478,14 @@ impl<E> Node<E> {
 }
 
 /// How `tree` maps screen pixels to the window's screenshot.
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct View {
     pub origin: (i32, i32),
     pub scale: f64,
 }
 
+#[cfg(any(windows, test))]
 impl View {
     pub fn image_rect(&self, r: Rect) -> (i64, i64, i64, i64) {
         let s = self.scale;
@@ -484,6 +504,7 @@ impl View {
 }
 
 /// Limits of a rendered tree.
+#[cfg(any(windows, test))]
 pub(crate) struct TreeLimits {
     pub depth: usize,
     pub lines: usize,
@@ -492,6 +513,7 @@ pub(crate) struct TreeLimits {
 
 /// `root` as indented lines, `Role "name" eN = "value" @x,y w×h flags`, in
 /// the coordinates of the window's screenshot. `id` names each element shown.
+#[cfg(any(windows, test))]
 pub(crate) fn render_tree<E>(root: &Node<E>, view: View, limits: &TreeLimits, id: &mut dyn FnMut(&E) -> u32) -> String {
     let mut out = String::new();
     let mut lines = 0usize;
@@ -570,6 +592,7 @@ pub(crate) fn render_tree<E>(root: &Node<E>, view: View, limits: &TreeLimits, id
 
 /// The element named `name` (and `role`) under `root`: the one exact
 /// (case-insensitive) match, else the one partial match.
+#[cfg(any(windows, test))]
 pub(crate) fn find_by_name<'a, E>(root: &'a Node<E>, name: &str, role: Option<&str>) -> Result<&'a Node<E>, String> {
     fn collect<'a, E>(node: &'a Node<E>, into: &mut Vec<&'a Node<E>>) {
         into.push(node);

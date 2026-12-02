@@ -26,6 +26,7 @@ mod crash;
 mod desktop_dock;
 mod diagram;
 mod driving;
+#[cfg(any(windows, test))]
 mod elevate;
 mod first_run;
 mod flow_editor;
@@ -138,6 +139,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."));
     // dove runs as administrator (the profiler's recorder needs it): a
     // launch without the rights relaunches through UAC and exits here.
+    #[cfg(windows)]
     elevate::ensure(&args, &fallback, automation);
     let mut settings = Settings::load();
     // One dove per user: a launch while dove runs hands its folder over and

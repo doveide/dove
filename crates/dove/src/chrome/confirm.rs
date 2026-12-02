@@ -29,6 +29,7 @@ use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+#[cfg(windows)]
 use serde_json::{Value, json};
 
 use crate::{
@@ -246,14 +247,13 @@ impl ConfirmLayer {
         // A question still open gets its cancel; the new one keeps the
         // focus to go back to.
         let mut restore = window.focused(cx).filter(|focused| *focused != self.focus);
-        if let Some(open) = self.shown.take() {
-            if !open.closing {
+        if let Some(open) = self.shown.take()
+            && !open.closing {
                 if let Some(sender) = &open.answer {
                     let _ = sender.try_send(open.picker.cancel);
                 }
                 restore = open.restore;
             }
-        }
         let picker = Picker::new(&question);
         self.shown = Some(Shown { question, picker, answer: Some(answer), restore, closing: false });
         self.generation += 1;
@@ -286,11 +286,10 @@ impl ConfirmLayer {
         shown.closing = true;
         window.block_tooltips(false);
         let restore = shown.restore.take();
-        if self.focus.contains_focused(window, cx) || window.focused(cx).is_none() {
-            if let Some(restore) = restore {
+        if (self.focus.contains_focused(window, cx) || window.focused(cx).is_none())
+            && let Some(restore) = restore {
                 restore.focus(window, cx);
             }
-        }
         self.generation += 1;
         let fade = motion::duration(FADE_OUT, cx);
         if fade.is_zero() {
@@ -311,6 +310,7 @@ impl ConfirmLayer {
     }
 
     /// The open question and its buttons, for the automation's `state`.
+    #[cfg(windows)]
     fn automation_state(&self) -> Value {
         let Some(shown) = self.shown.as_ref().filter(|shown| !shown.closing) else {
             return Value::Null;
@@ -489,6 +489,7 @@ impl Render for ConfirmLayer {
 /// The confirmation open over `window`, for the automation's `state`: its
 /// title, detail and buttons (label, `default` for Enter's, `cancel` for
 /// Esc's, `danger`, and where it is drawn). `null` when none is open.
+#[cfg(windows)]
 pub fn automation_state(window: &Window, cx: &App) -> Value {
     window
         .root::<Root>()

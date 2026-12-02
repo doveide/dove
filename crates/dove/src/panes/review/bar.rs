@@ -165,7 +165,7 @@ impl ReviewThreads {
         window
             .spawn(cx, async move |cx| {
                 if let Some(0) = answer.await {
-                    let _ = this.update(cx, |this, cx| this.keep_now(cx));
+                    this.update(cx, |this, cx| this.keep_now(cx));
                 }
             })
             .detach();

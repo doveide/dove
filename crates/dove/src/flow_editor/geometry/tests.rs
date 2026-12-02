@@ -6,6 +6,34 @@ use core::prelude::v1::test;
 const REVERSE: &str = include_str!("../../../../dove-flow/tests/fixtures/reverse-engineering.dove-flow");
 const RESEARCH: &str = include_str!("../../../../dove-flow/tests/fixtures/research-build.dove-flow");
 
+/// Every node of a graph laid out, in drawing order, with which ports are wired.
+fn cards(flow: &Flow, graph: &dove_flow::model::Graph, reveal: &dyn Fn(&Node) -> bool) -> Vec<Card> {
+    graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let wired = |port: &PortId| {
+                graph.wires.iter().any(|wire| {
+                    (wire.from.node == node.id && &wire.from.port == port) || (wire.to.node == node.id && &wire.to.port == port)
+                })
+            };
+            card(&flow.swarms, node, &wired, reveal(node), &[])
+        })
+        .collect()
+}
+
+/// The bounding box of a path's control polygon (covers the curve).
+fn path_bounds(path: &WirePath) -> Rect {
+    let mut rect: Option<Rect> = None;
+    for segment in &path.segments {
+        for point in segment {
+            let one = Rect { x: point[0], y: point[1], w: 0., h: 0. };
+            rect = Some(rect.map_or(one, |rect| rect.union(&one)));
+        }
+    }
+    rect.unwrap_or_default()
+}
+
 fn laid_out(flow: &Flow) -> Vec<Card> {
     cards(flow, &flow.graph, &|_| false)
 }

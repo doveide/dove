@@ -212,7 +212,7 @@ impl FlowRunPanel {
             let doc = cx.new(|_| FlowDoc::new((*flow).clone(), None));
             let canvas = cx.new(|cx| FlowCanvas::run_view(doc.clone(), cx));
             self._canvas_subscription = Some(cx.subscribe(&canvas, |this, _, event: &CanvasEvent, cx| {
-                if let CanvasEvent::OpenCopy { agent, .. } = event {
+                if let CanvasEvent::OpenCopy { agent } = event {
                     this.watch(agent.clone(), cx);
                 }
             }));
@@ -301,7 +301,7 @@ impl FlowRunPanel {
         }));
     }
 
-    fn render_status(&self, run: &RunView, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_status(&self, run: &RunView, t: &Tokens, _cx: &mut Context<Self>) -> AnyElement {
         let status = status(run, Instant::now());
         let color = match status.tone {
             Tone::Running => t.accent,

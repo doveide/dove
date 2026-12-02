@@ -228,7 +228,7 @@ pub fn find_matches(diff: &Diff, old: &str, new: &str, needle: &str) -> Vec<Matc
     };
     search(new, Side::New);
     search(old, Side::Old);
-    matches.sort_by(|a, b| (a.row, a.range.start).cmp(&(b.row, b.range.start)));
+    matches.sort_by_key(|a| (a.row, a.range.start));
     matches
 }
 

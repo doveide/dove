@@ -424,6 +424,9 @@ fn example_path(glob: &str) -> String {
     if dir.is_empty() { file } else { format!("{dir}/{file}") }
 }
 
+/// The text a new guard starts from.
+pub const NEW_GUARD: &str = "---\ndescription: \"\"\nkind: pattern\ncondition:\n  - \"\"\nscope:\n  - tool\nladder: [rewind, pause]\n---\n";
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -449,6 +452,3 @@ mod tests {
         assert_eq!(defaults(&["text", "tool"]), (GuardStream::Tool, "edit".into(), "src/lib.rs".into()));
     }
 }
-
-/// The text a new guard starts from.
-pub const NEW_GUARD: &str = "---\ndescription: \"\"\nkind: pattern\ncondition:\n  - \"\"\nscope:\n  - tool\nladder: [rewind, pause]\n---\n";

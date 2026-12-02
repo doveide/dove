@@ -808,7 +808,7 @@ mod tests {
             Function { name: "a".into(), symbol: None, addr: 0x10, size: 0 },
             Function { name: "a_alias".into(), symbol: None, addr: 0x10, size: 0 },
         ];
-        finish_functions(&mut functions, &[0x0..0x40]);
+        finish_functions(&mut functions, std::slice::from_ref(&(0x0..0x40)));
         assert_eq!(functions.len(), 2);
         assert_eq!((functions[0].addr, functions[0].size), (0x10, 0x10));
         assert_eq!((functions[1].addr, functions[1].size), (0x20, 0x20));

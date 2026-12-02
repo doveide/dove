@@ -8,3 +8,6 @@ publish.workspace = true
 
 [dependencies]
 dirs.workspace = true
+
+[lints]
+workspace = true

@@ -14,27 +14,35 @@
 
 #[cfg(windows)]
 pub(crate) mod pipe;
+#[cfg(any(windows, test))]
 pub mod protocol;
+#[cfg(windows)]
 mod record;
 
 use std::{
     collections::VecDeque,
-    fs::File,
-    io::{BufRead, BufReader, Write},
-    path::{Path, PathBuf},
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
+};
+#[cfg(windows)]
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
     thread,
     time::Duration,
 };
 
 use gpui_kit::*;
+#[cfg(windows)]
 use serde_json::{Value, json};
 
+#[cfg(windows)]
 use self::protocol::{Command, Request, Target};
+#[cfg(windows)]
 use crate::{
     agents::AgentStore,
     capture::CaptureTarget,
@@ -52,6 +60,7 @@ const REDUCE_MOTION_VAR: &str = "DOVE_REDUCE_MOTION";
 /// Log lines `state` reports.
 const LOG_LINES: usize = 50;
 /// How long to wait for the window to draw after an input step.
+#[cfg(windows)]
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -69,6 +78,7 @@ pub fn log_line(line: &str) {
     log.push_back(line.to_owned());
 }
 
+#[cfg(windows)]
 fn log_lines() -> Vec<String> {
     LOG.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect()
 }
@@ -98,6 +108,7 @@ fn reduces_motion(automation: Option<&std::ffi::OsStr>, reduce: Option<&std::ffi
 }
 
 /// What the UI thread does for a client.
+#[cfg(windows)]
 enum Work {
     Run(Target, Command),
     /// Wait for the window to draw (before a screenshot); for the dock,
@@ -109,6 +120,7 @@ enum Work {
     RefreshAll,
 }
 
+#[cfg(windows)]
 struct Job {
     work: Work,
     reply: mpsc::Sender<Result<Value, String>>,
@@ -191,6 +203,7 @@ pub fn start(window: &Window, cx: &mut App) {
 
 /// What `screenshot` reads: the main window, the dock's once a request for
 /// it pointed it there, and likewise the driving window last asked for.
+#[cfg(windows)]
 #[derive(Clone)]
 struct Captures {
     main: CaptureTarget,
@@ -200,6 +213,7 @@ struct Captures {
 
 /// The window `target` names: the main one, or the dock's or a driving
 /// window while open.
+#[cfg(windows)]
 fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<AnyWindowHandle, String> {
     let driving = |which: DrivingWindow, cx: &mut AsyncApp, what: &str| {
         cx.update(|cx| DrivingIndicator::window(which, cx)).ok_or_else(|| format!("the {what} isn't showing"))
@@ -241,6 +255,7 @@ fn listen(name: &str, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
 }
 
 /// Answer one client's requests, a line each, until it disconnects or quits.
+#[cfg(windows)]
 fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
     let write = |line: String| -> bool {
         let mut writer = file;
@@ -321,6 +336,7 @@ fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
 }
 
 /// Run `work` on the UI thread and wait for its result.
+#[cfg(windows)]
 fn on_ui(jobs: &smol::channel::Sender<Job>, work: Work) -> Result<Value, String> {
     let gone = || "dove is shutting down".to_owned();
     let (reply, result) = mpsc::channel();
@@ -329,10 +345,11 @@ fn on_ui(jobs: &smol::channel::Sender<Job>, work: Work) -> Result<Value, String>
 }
 
 /// Save `target`'s window as a PNG at `path` once it has drawn.
+#[cfg(windows)]
 fn screenshot(path: &Path, target: Target, jobs: &smol::channel::Sender<Job>, capture: &CaptureTarget) -> Result<Value, String> {
     let settled = on_ui(jobs, Work::Settle(target))?;
     let (width, height, pixels) = capture.capture_rgba()?;
-    if pixels.chunks_exact(4).all(|pixel| pixel[..3] == [0, 0, 0]) {
+    if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]) {
         return Err("the capture came back black: Windows didn't render dove's window to PrintWindow or the screen \
                     (desktop locked, or the window minimized or off screen)"
             .into());
@@ -346,6 +363,7 @@ fn screenshot(path: &Path, target: Target, jobs: &smol::channel::Sender<Job>, ca
     Ok(json!({ "path": path, "width": width, "height": height, "settled": settled["settled"] }))
 }
 
+#[cfg(windows)]
 fn with_window<R>(
     handle: AnyWindowHandle,
     cx: &mut AsyncApp,
@@ -357,6 +375,7 @@ fn with_window<R>(
 
 /// Wait until the window has drawn a frame after everything dispatched so
 /// far: `false` when it didn't within [`SETTLE_TIMEOUT`].
+#[cfg(windows)]
 async fn settle(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     let (done, drawn) = smol::channel::bounded::<()>(1);
     let scheduled = with_window(handle, cx, move |window, _| {
@@ -380,6 +399,7 @@ async fn settle(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     .await
 }
 
+#[cfg(windows)]
 fn set_modifiers(window: &mut Window, modifiers: Modifiers, cx: &mut App) {
     if window.modifiers() != modifiers {
         let capslock = window.capslock();
@@ -389,6 +409,7 @@ fn set_modifiers(window: &mut Window, modifiers: Modifiers, cx: &mut App) {
 
 /// Press and release `keystroke` with its modifiers held: whether a key
 /// binding or the input handler took it.
+#[cfg(windows)]
 fn press(window: &mut Window, keystroke: Keystroke, cx: &mut App) -> bool {
     set_modifiers(window, keystroke.modifiers, cx);
     let handled = window.dispatch_keystroke(keystroke.clone(), cx);
@@ -397,6 +418,7 @@ fn press(window: &mut Window, keystroke: Keystroke, cx: &mut App) -> bool {
     handled
 }
 
+#[cfg(windows)]
 fn mouse_move(
     window: &mut Window,
     position: Point<Pixels>,
@@ -408,6 +430,7 @@ fn mouse_move(
     window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, modifiers }), cx);
 }
 
+#[cfg(windows)]
 fn mouse_down(window: &mut Window, position: Point<Pixels>, button: MouseButton, modifiers: Modifiers, click_count: usize, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }),
@@ -415,11 +438,13 @@ fn mouse_down(window: &mut Window, position: Point<Pixels>, button: MouseButton,
     );
 }
 
+#[cfg(windows)]
 fn mouse_up(window: &mut Window, position: Point<Pixels>, button: MouseButton, modifiers: Modifiers, click_count: usize, cx: &mut App) {
     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
 }
 
 /// `(x, y)` as a window position, checked against the window's size.
+#[cfg(windows)]
 fn position(handle: AnyWindowHandle, cx: &mut AsyncApp, x: f32, y: f32) -> Result<Point<Pixels>, String> {
     let size = with_window(handle, cx, |window, _| window.viewport_size())?;
     let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -431,6 +456,7 @@ fn position(handle: AnyWindowHandle, cx: &mut AsyncApp, x: f32, y: f32) -> Resul
 
 /// Run `command` (anything but `wait`, `screenshot` and `quit`'s answer) on
 /// the UI thread.
+#[cfg(windows)]
 async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Value, String> {
     match command {
         Command::Key { keys } => {
@@ -564,6 +590,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
     }
 }
 
+#[cfg(windows)]
 fn bounds_json(bounds: Bounds<Pixels>) -> Value {
     json!({
         "x": f32::from(bounds.origin.x),
@@ -579,6 +606,7 @@ fn bounds_json(bounds: Bounds<Pixels>) -> Value {
 /// `present_us` summarise how long the frames since the previous `stats`
 /// took on the UI thread, so two queries bracket an interaction, and
 /// `frame_sources` says what asked for those frames.
+#[cfg(windows)]
 fn stats(main: AnyWindowHandle, cx: &mut App) -> Value {
     let windows: Vec<Value> = cx
         .windows()
@@ -616,6 +644,7 @@ fn stats(main: AnyWindowHandle, cx: &mut App) -> Value {
 
 /// How many durations there are, and their median, 95th percentile and
 /// longest, in microseconds.
+#[cfg(windows)]
 fn percentiles(mut times: Vec<u32>) -> Value {
     times.sort_unstable();
     let at = |fraction: f64| match times.len() {
@@ -626,6 +655,7 @@ fn percentiles(mut times: Vec<u32>) -> Value {
 }
 
 /// The window, focus, panes, overlays and recent log, for `state`.
+#[cfg(windows)]
 fn state(window: &Window, cx: &App) -> Value {
     let viewport = window.viewport_size();
     let mouse = window.mouse_position();
@@ -674,6 +704,7 @@ fn state(window: &Window, cx: &App) -> Value {
 
 /// The workspace the window shows (the panes' current one; it changes with
 /// the shown project), once there is one.
+#[cfg(windows)]
 fn shown_workspace(cx: &App) -> Option<Entity<Workspace>> {
     cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade())
 }
