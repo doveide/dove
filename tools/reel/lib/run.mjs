@@ -15,6 +15,8 @@ export const WINDOW = { width: 1440, height: 900 };
  *   needs?(): string | null         why it can't record on this build (a missing feature), else null
  *   project(dir): folder            make the test project under `dir`; the folder dove opens
  *   reply?(request)                 the scripted model (lib/model.mjs), when the scenario runs an agent
+ *   plain?(request)                 its answer to a request without tools (a title, a run's summary); else "Scripted"
+ *   catalog?                        bundled models it answers as too: { provider: [model id…] } (lib/dove.mjs makeHome)
  *   settings?, env?                 settings.json fields and environment for the test dove
  *   agents?                         Flock agent definitions for its profile: { name: markdown }
  *   prepare?(dove, ctx)             layout and setup before recording starts
@@ -36,8 +38,12 @@ export async function run(scenario, { exe, out, keepFrames = false, log = consol
   const home = path.join(work, 'home');
   const frames = path.join(work, 'frames');
   const folder = await scenario.project(path.join(work, 'project'));
-  const model = scenario.reply ? await serve(scenario.reply, { log: path.join(work, 'model.log') }) : null;
-  makeHome(home, { settings: scenario.settings, agents: scenario.agents, model: model && { port: model.port, id: 'opus', name: 'Claude Opus' } });
+  const model = scenario.reply ? await serve(scenario.reply, { log: path.join(work, 'model.log'), plain: scenario.plain }) : null;
+  makeHome(home, {
+    settings: scenario.settings,
+    agents: scenario.agents,
+    model: model && { port: model.port, id: 'opus', name: 'Claude Opus', catalog: scenario.catalog },
+  });
   const marks = {};
   const ctx = {
     work,

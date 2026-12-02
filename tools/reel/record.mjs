@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { REEL, REPO } from './lib/dove.mjs';
 import { run } from './lib/run.mjs';
 
-const ALL = ['flow', 'browser', 'computer', 'flock', 'debugger', 'changes'];
+const ALL = ['flow', 'browser', 'computer', 'flock', 'flows', 'debugger', 'changes'];
 const args = process.argv.slice(2);
 const option = (name) => {
   const at = args.indexOf(name);

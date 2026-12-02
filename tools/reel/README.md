@@ -59,6 +59,16 @@ spans, frame counts and sizes; `model.log` what the scripted model answered.
   focus, and under `DOVE_AUTOMATION_SCREEN` Esc isn't a global hotkey.
 - `flock` — the Flock card alone: two workers with changing activity and a
   message between them, a reviewer, the done line. Crop `card`.
+- `flows` — a Flock flow of your own, two clips from one run: `flows-build`,
+  the flow editor on a half-built team (On prompt, Parallel, a research and
+  a build swarm that can talk) finished on camera: Wait for all, an agent
+  and Report to you dragged in from the palette and wired, the agent named
+  Synthesizer on Claude Opus 5.5 with its purpose, "Flow is valid"; then
+  `flows-run`, that flow running in the Orchestration view: the swarms'
+  leads hand out work, one messages the other over the can-talk wire, their
+  progress and the spend climb, Wait for all joins them, the Synthesizer
+  runs, Report to you, Done. The flow picks bundled models (`catalog`: the
+  scripted model answers as them, with their names and prices).
 - `debugger` — the agent runs a crashing C++ program under the Debug panel and
   explains the null `node`. Needs `clang++` and `lldb-dap` on PATH.
 - `changes` — an agent's change in Changes, a hunk kept, a comment sent and
@@ -82,6 +92,8 @@ position off them.
 ## Writing a scenario
 
 `lib/run.mjs` documents the module shape: `project(dir)`, `reply(request)`,
+`plain(request)` (titles and a flow run's summary), `catalog` (bundled models
+the scripted model answers as),
 `prepare(dove, ctx)` (before recording), `play(dove, ctx)` (recorded; `ctx.mark`
 notes moments, `ctx.probe` saves screenshots), `clip(marks)` (one span or
 several), `poster`, `fade`, `crops`, and for windows outside dove's main one

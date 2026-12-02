@@ -47,6 +47,9 @@ const SETTINGS = {
  * A fresh profile at `home`: settings (merged with `settings`), the
  * scripted model `fake/<model>` at `port` as every agent role, and Flock
  * agent definitions (`agents`: { name: markdown }) in its agent directory.
+ * `model.catalog` ({ provider: [model id…] }) has the scripted model answer
+ * as those bundled models too (their names and prices, a key for their
+ * provider), for flows that pick them.
  */
 export function makeHome(home, { settings = {}, model, agents = {} } = {}) {
   fs.rmSync(home, { recursive: true, force: true });
@@ -70,6 +73,12 @@ export function makeHome(home, { settings = {}, model, agents = {} } = {}) {
         `        name: ${model.name ?? 'Scripted'}`,
         '        contextWindow: 200000',
         '        maxTokens: 8192',
+        ...Object.entries(model.catalog ?? {}).flatMap(([provider, ids]) => [
+          `  ${provider}:`,
+          '    apiKey: fake-local-key',
+          '    models:',
+          ...ids.flatMap((bundled) => [`      - id: ${bundled}`, '        api: openai-completions', `        baseUrl: http://127.0.0.1:${model.port}/v1`]),
+        ]),
         '',
       ].join('\n'),
     );
