@@ -44,6 +44,8 @@ mod projects;
 mod remote;
 mod settings;
 mod settings_sheet;
+#[cfg(target_os = "macos")]
+mod shell_env;
 mod theme;
 mod tool_watch;
 mod toolchains;
@@ -100,6 +102,10 @@ fn main() {
     if remote::run_daemon_if_asked() {
         return;
     }
+    // Opened from Finder or the Dock: the login shell's PATH and the rest,
+    // before any thread starts (`shell_env`).
+    #[cfg(target_os = "macos")]
+    shell_env::adopt_if_launched_by_launchd();
     let mut args = projects::instance::parse_args(std::env::args_os().skip(1));
     if args.help {
         usage();
