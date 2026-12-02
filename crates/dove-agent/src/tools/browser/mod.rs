@@ -1575,9 +1575,14 @@ document.getElementById('f').addEventListener('submit', (event) => {
         let stale = harness.run(&tool, json!({ "op": "click", "ref": name_ref }));
         assert!(stale.is_error && harness.text(&stale).contains("take a new snapshot"), "{}", harness.text(&stale));
 
-        // Over HTTP: error statuses of a stylesheet and a fetch.
-        let port = serve(r#"<!doctype html><title>Served</title><link rel="stylesheet" href="/missing.css"><script>fetch('/api', { method: 'POST' })</script>"#);
+        // Over HTTP: error statuses of a stylesheet and a fetch. The page
+        // says when its fetch is done: network idle alone can come before
+        // the browser reports a request a script starts.
+        let port = serve(
+            r#"<!doctype html><title>Served</title><link rel="stylesheet" href="/missing.css"><script>fetch('/api', { method: 'POST' }).then((response) => response.text()).finally(() => document.body.append('Fetched'))</script>"#,
+        );
         run(json!({ "op": "navigate", "url": format!("127.0.0.1:{port}") }));
+        run(json!({ "op": "wait", "text": "Fetched" }));
         run(json!({ "op": "wait" }));
         let network = run(json!({ "op": "network" }));
         assert!(network.contains(&format!("GET 404 http://127.0.0.1:{port}/missing.css")), "{network}");
