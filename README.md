@@ -93,6 +93,10 @@ reports) anywhere. On first launch dove shows what it found on your machine; pic
 **Settings › Providers** (Ctrl+,) to give Flock a model. Environment variables such as
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
 
+On macOS, `cargo run -p dove -- path/to/project` starts dove from a dev app bundle
+(`target/<profile>/dove-dev.app`, named "dove dev"), because macOS only gives system notifications
+and the microphone to a bundled app. Allow "dove dev" to send notifications the first time it asks.
+
 ## What it does
 
 ### 01 · A team, not a chat box
