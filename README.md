@@ -38,6 +38,7 @@ provider. Free and open source.
 
 ## Contents
 
+- [Install on macOS](#install-on-macos)
 - [Build and run](#build-and-run)
 - [What it does](#what-it-does)
   - [01 · A team, not a chat box](#01--a-team-not-a-chat-box)
@@ -58,6 +59,18 @@ provider. Free and open source.
 - [Repository](#repository)
 - [Community and contributing](#community-and-contributing)
 - [License](#license)
+
+## Install on macOS
+
+Apple Silicon Macs, macOS 11 or newer:
+
+```sh
+brew install --cask doveide/tap/dove
+```
+
+Or download `dove-<version>-arm64.dmg` from [Releases](https://github.com/doveide/dove/releases)
+and drag dove to Applications. If macOS says dove can't be opened, allow it under **System
+Settings › Privacy & Security**, or run `xattr -dr com.apple.quarantine /Applications/dove.app`.
 
 ## Build and run
 
