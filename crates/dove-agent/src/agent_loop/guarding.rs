@@ -224,8 +224,12 @@ impl Agent {
             self.guards.set_tools(tools.clone());
             let planned: Vec<Planned> =
                 calls.iter().map(|(id, name, args)| Planned { id, name, args }).collect();
-            let roots: Vec<std::path::PathBuf> =
-                self.run_ctx.paths.iter().flat_map(|paths| [paths.main.clone(), paths.copy.clone()]).collect();
+            let roots: Vec<std::path::PathBuf> = self
+                .run_ctx
+                .paths
+                .iter()
+                .flat_map(|paths| [Some(&paths.main), paths.given.as_ref(), Some(&paths.copy)].into_iter().flatten().cloned())
+                .collect();
             let mut seen = self.guards.behaviour.before(&planned, &tools, &self.cwd, &roots, Some(&self.run_ctx.scratch));
             if calls.is_empty() {
                 // Healed calls arrived as calls: only what is left as text counts.

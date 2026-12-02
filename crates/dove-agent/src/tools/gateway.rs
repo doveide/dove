@@ -169,8 +169,11 @@ impl Gateway {
         if !self.on_demand.iter().any(|tool| tool.spec().name == spec.name) || !self.learn(&spec.name) {
             return None;
         }
-        let arguments: Vec<&str> =
+        // By name: a map's key order depends on serde_json's `preserve_order`,
+        // which any crate in the build can turn on.
+        let mut arguments: Vec<&str> =
             spec.parameters["properties"].as_object().into_iter().flat_map(|properties| properties.keys()).map(String::as_str).collect();
+        arguments.sort_unstable();
         let mut text = format!("\n\n[`{}`, shown once on its first use: {}", spec.name, spec.description.trim());
         if !arguments.is_empty() {
             text.push_str(&format!("\nArguments: {}.", arguments.join(", ")));

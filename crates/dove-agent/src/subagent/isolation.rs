@@ -36,7 +36,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh64::xxh64;
 
-use crate::tools::{edit::diff::line_runs, util::canonical_key};
+use crate::tools::{
+    edit::diff::line_runs,
+    util::{canonical_key, lexical_normalize},
+};
 
 /// The worker's `CARGO_TARGET_DIR`, inside its copy (never merged back).
 pub(crate) const TARGET_DIR: &str = ".flock-target";
@@ -115,6 +118,10 @@ pub fn set_default_merge(agent_dir: &Path, mode: MergeMode) -> anyhow::Result<()
 pub(crate) struct PathMap {
     /// The lead's tree (the repository root, or the copied directory).
     pub main: PathBuf,
+    /// The same tree as the session spells it, when that isn't `main`
+    /// (a Windows short name like `RUNNER~1`, a symlinked folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<PathBuf>,
     /// The worker's copy of it.
     pub copy: PathBuf,
 }
@@ -143,12 +150,17 @@ impl PathMap {
     }
 
     fn text_to_copy(&self, text: &str) -> String {
-        let main = self.main.to_string_lossy();
         let copy = self.copy.to_string_lossy();
+        let mut spellings: Vec<_> = std::iter::once(&self.main).chain(&self.given).map(|main| main.to_string_lossy()).collect();
+        // The longer first, so one that contains the other (`/private/var/…`
+        // and `/var/…`) is never half replaced.
+        spellings.sort_by_key(|main| std::cmp::Reverse(main.len()));
         let mut out = text.to_owned();
-        // Both separators, and (Windows) any case of the drive and folders.
-        for (from, to) in [(main.replace('/', "\\"), copy.replace('/', "\\")), (main.replace('\\', "/"), copy.replace('\\', "/"))] {
-            out = replace_prefixes(&out, &from, &to);
+        for main in spellings {
+            // Both separators, and (Windows) any case of the drive and folders.
+            for (from, to) in [(main.replace('/', "\\"), copy.replace('/', "\\")), (main.replace('\\', "/"), copy.replace('\\', "/"))] {
+                out = replace_prefixes(&out, &from, &to);
+            }
         }
         out
     }
@@ -271,6 +283,7 @@ impl Isolation {
     /// (`agent_dir/worktrees/<session>`).
     pub fn create(cwd: &Path, dir: &Path, name: &str) -> Result<Isolation, String> {
         fs::create_dir_all(dir).map_err(|error| format!("can't create {}: {error}", dir.display()))?;
+        let given = lexical_normalize(cwd);
         let cwd = canonical_key(cwd);
         let dir = canonical_key(dir);
         let copy = dir.join(name);
@@ -288,9 +301,13 @@ impl Isolation {
             },
         };
         let inside = cwd.strip_prefix(&main).map(Path::to_path_buf).unwrap_or_default();
+        let mut given_main = given;
+        for _ in inside.components() {
+            given_main.pop();
+        }
         Ok(Isolation {
             cwd: copy.join(inside),
-            map: PathMap { main, copy },
+            map: PathMap { given: (given_main != main).then_some(given_main), main, copy },
             patch_path,
             kind,
             name: name.to_owned(),

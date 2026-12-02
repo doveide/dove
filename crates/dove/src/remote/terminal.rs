@@ -273,6 +273,8 @@ mod tests {
     #[test]
     fn names_are_hosts_or_shells() {
         assert_eq!(terminal_name(&HostKey::Local, "/usr/bin/bash"), "bash");
+        // A Windows program path only names the local shell on Windows.
+        #[cfg(windows)]
         assert_eq!(terminal_name(&HostKey::Local, r"C:\Program Files\PowerShell\7\pwsh.exe"), "pwsh");
     }
 }

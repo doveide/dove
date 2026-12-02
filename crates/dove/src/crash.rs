@@ -251,19 +251,24 @@ mod tests {
                 .unwrap_err();
             return;
         }
+        // A home of its own (`DOVE_HOME` works on every OS), and the config
+        // folder `dove_home` puts under it.
         let root = temp_dir("hook");
-        let appdata = root.join("AppData").join("Roaming");
-        // Windows answers the config folder only when it exists.
-        fs::create_dir_all(&appdata).unwrap();
+        let config = if cfg!(windows) {
+            root.join("AppData").join("Roaming")
+        } else if cfg!(target_os = "macos") {
+            root.join("Library").join("Application Support")
+        } else {
+            root.join(".config")
+        };
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "crash::tests::the_hook_logs_a_panic", "--nocapture"])
             .env("DOVE_CRASH_TEST_CHILD", &root)
-            .env("USERPROFILE", &root)
-            .env("APPDATA", &appdata)
+            .env(dove_home::OVERRIDE, &root)
             .status()
             .unwrap();
         assert!(status.success());
-        let dir = appdata.join("dove").join("crashes");
+        let dir = config.join("dove").join("crashes");
         let log = take_last_in(&dir).expect("the panic is marked for the next start");
         let text = fs::read_to_string(&log).unwrap();
         assert!(text.contains("\nthread: main\n"), "{text}");

@@ -349,12 +349,12 @@ mod tests {
 
     #[test]
     fn open_files_follow_a_rename() {
-        let from = Path::new(r"C:\app\src");
-        let to = Path::new(r"C:\app\source");
-        assert_eq!(moved(Path::new(r"C:\app\src"), from, to), Some(to.to_path_buf()));
-        assert_eq!(moved(Path::new(r"C:\app\src\a\b.rs"), from, to), Some(to.join("a").join("b.rs")));
-        assert_eq!(moved(Path::new(r"C:\app\srcs\b.rs"), from, to), None, "a sibling with a longer name");
-        assert_eq!(moved(Path::new(r"C:\app\main.rs"), from, to), None);
+        let from = Path::new("/app/src");
+        let to = Path::new("/app/source");
+        assert_eq!(moved(Path::new("/app/src"), from, to), Some(to.to_path_buf()));
+        assert_eq!(moved(Path::new("/app/src/a/b.rs"), from, to), Some(to.join("a").join("b.rs")));
+        assert_eq!(moved(Path::new("/app/srcs/b.rs"), from, to), None, "a sibling with a longer name");
+        assert_eq!(moved(Path::new("/app/main.rs"), from, to), None);
     }
 
     #[test]

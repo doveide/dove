@@ -471,10 +471,16 @@ fn node(text: &str, dir: &Path, nested: bool) -> Vec<String> {
         let list: Vec<String> = workspaces.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect();
         parts.push(format!("workspaces {}", named(&list)));
     }
-    let scripts = json.get("scripts").and_then(|scripts| scripts.as_object());
+    // By name: a map's key order depends on serde_json's `preserve_order`,
+    // which any crate in the build can turn on.
+    let scripts = json.get("scripts").and_then(|scripts| scripts.as_object()).map(|scripts| {
+        let mut scripts: Vec<_> = scripts.iter().collect();
+        scripts.sort_by_key(|(name, _)| *name);
+        scripts
+    });
     if nested {
         if let Some(scripts) = scripts {
-            parts.push(format!("scripts {}", named(&scripts.keys().cloned().collect::<Vec<_>>())));
+            parts.push(format!("scripts {}", named(&scripts.iter().map(|(name, _)| (*name).clone()).collect::<Vec<_>>())));
         }
         return parts;
     }
@@ -491,7 +497,7 @@ fn node(text: &str, dir: &Path, nested: bool) -> Vec<String> {
             })
             .collect();
         parts.push(format!("scripts {}", named(&shown)));
-        if scripts.contains_key("test") {
+        if scripts.iter().any(|(name, _)| *name == "test") {
             let run = if manager == "bun" { "bun run test".to_owned() } else { format!("{manager} test") };
             parts.push(format!("test: {run}"));
         }
