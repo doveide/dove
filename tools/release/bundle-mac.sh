@@ -50,12 +50,12 @@ plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 iconset="$out/dove.iconset"
 mkdir -p "$iconset"
-icon_source="assets/brand/app-icon-dark-256.png"
-for size in 16 32 128 256; do
-    sips -z "$size" "$size" "$icon_source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
-done
-for size in 16 32 128; do
+# The website's graphite icon (doveide/dove-frontend public/brand/icon-1024.png),
+# shrunk to macOS's 824 px icon body and padded to 1024 with transparency.
+icon_source="assets/brand/app-icon-macos-1024.png"
+for size in 16 32 128 256 512; do
     double=$((size * 2))
+    sips -z "$size" "$size" "$icon_source" --out "$iconset/icon_${size}x${size}.png" >/dev/null
     sips -z "$double" "$double" "$icon_source" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/dove.icns"
