@@ -4059,6 +4059,12 @@ fn a_pattern_guard_rewinds_an_edit_before_it_runs() {
 
     let edits = edits.lock().unwrap().clone();
     assert_eq!(edits, [json!({ "path": "src/lib.rs", "new_string": "let n = parse(s)?;" })], "only the corrected edit ran");
+    // The cut request's thread notices the abort on its own time, which on a
+    // loaded machine can be after the turn is done.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sent_after_cut.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert_eq!(sent_after_cut.load(Ordering::SeqCst), 1, "the request was cut while it streamed");
     let requests = h.requests();
     assert_eq!(requests.len(), 3);
