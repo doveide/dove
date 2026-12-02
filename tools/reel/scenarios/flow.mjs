@@ -414,7 +414,7 @@ export const clip = (marks) => {
       poster: (marks[ends[n]] - marks[step]) * 0.7,
       crops: {},
     })),
-    { name: 'flow', from: marks.ask - 200, length: marks.end - marks.ask + 200, poster: marks.review - marks.ask, crops: {} },
+    { name: 'flow', from: marks.ask - 200, length: marks.end - marks.ask + 200, poster: marks.review - marks.ask, crops: {}, maxBytes: 12 << 20 },
   ];
 };
 export const fade = 400;

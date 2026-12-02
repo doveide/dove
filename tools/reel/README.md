@@ -18,15 +18,13 @@ encodes into `out/` (ignored by git; `--out` elsewhere):
 
 | file | what |
 |---|---|
-| `<name>.webm` | VP9, CRF 28 |
-| `<name>.mp4` | H.264 high, CRF 18, yuv420p, `+faststart` |
+| `<name>.webm` | VP9, CRF raised until it fits the budget (3 MB per clip) |
+| `<name>.mp4` | H.264 high, yuv420p, `+faststart` |
 | `<name>.png` | the poster frame, from the frames themselves |
-| `<name>-<crop>.*` | the same for each crop rect |
+| `<name>-<crop>.*` | the same for each crop rect (2 px per logical px, at most 1440 wide) |
 
-Clips are 2 px per logical px (2880 wide for the 1440×900 window; dove draws at
-the monitor's 2.5) at 60 fps, encoded for quality rather than a size cap: text
-stays sharp on a 2x screen. The frames, presented whenever dove drew, are
-laid on an exact 1/60 s grid (each held until the next), so the timing is the
+Clips are 1440 px wide at 30 fps: the frames, presented whenever dove drew, are
+laid on an exact 1/30 s grid (each held until the next), so the timing is the
 app's own. The last 0.4–0.6 s of every clip dissolves into its first frame, so
 it loops without a jump. `target/reel/<scenario>/summary.json` has the marks,
 spans, frame counts and sizes; `model.log` what the scripted model answered.

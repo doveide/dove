@@ -16,7 +16,7 @@ import { readPng, writePng } from './png.mjs';
  *   wallpaper: [top-left RGB, bottom-right RGB]
  * Returns the frame count and how many differ.
  */
-export function compose({ layers, screen, from, to, fps = 60, out, wallpaper = [[30, 41, 59], [71, 85, 105]] }) {
+export function compose({ layers, screen, from, to, fps = 30, out, wallpaper = [[30, 41, 59], [71, 85, 105]] }) {
   fs.rmSync(out, { recursive: true, force: true });
   fs.mkdirSync(out, { recursive: true });
   const { width, height } = screen;

@@ -72,7 +72,7 @@ export async function run(scenario, { exe, out, keepFrames = false, log = consol
     ctx.window = (await dove.state()).window;
     if (scenario.prepare) await scenario.prepare(dove, ctx);
     const recorder = await dove.another();
-    const recording = recorder.send({ cmd: 'record', dir: frames, fps: 60, seconds: scenario.maxSeconds ?? 40, others: !!scenario.others });
+    const recording = recorder.send({ cmd: 'record', dir: frames, fps: 30, seconds: scenario.maxSeconds ?? 40, others: !!scenario.others });
     // Give the first sample a moment before anything happens.
     await sleep(400);
     try {
@@ -120,11 +120,13 @@ export async function run(scenario, { exe, out, keepFrames = false, log = consol
       fade: span.fade,
       poster: span.poster,
       crops: span.crops,
+      maxBytes: span.maxBytes,
     });
     for (const result of encoded) {
       log(
         `  ${result.name}: ${result.width}px ${result.seconds.toFixed(2)} s from ${(span.from / 1000).toFixed(2)} s, ${result.distinct} distinct of ${result.frames} frames; ` +
-          `webm ${(result.webm.bytes / 1024).toFixed(0)} KB, mp4 ${(result.mp4.bytes / 1024).toFixed(0)} KB`,
+          `webm ${(result.webm.bytes / 1024).toFixed(0)} KB (crf ${result.webm.crf}), mp4 ${(result.mp4.bytes / 1024).toFixed(0)} KB (crf ${result.mp4.crf})` +
+          (result.webm.over || result.mp4.over ? ' OVER BUDGET' : ''),
       );
     }
     results.push(...encoded);
