@@ -247,6 +247,12 @@ impl Budget {
         let meter = &self.0;
         let spent = self.spent();
         let limit_usd = limit_usd.filter(|limit| *limit > 0.0);
+        // Shown before the agents it frees go on, so nothing they do lands
+        // ahead of it.
+        if let Some(limit) = limit_usd {
+            let state = if spent >= limit * WARN_AT { BudgetState::Warning } else { BudgetState::Ok };
+            meter.event(spent, limit, state);
+        }
         let mut state = meter.lock();
         state.limit_usd = limit_usd;
         state.warned = limit_usd.is_some_and(|limit| spent >= limit * WARN_AT);
@@ -257,10 +263,6 @@ impl Budget {
             desk.withdraw(&id);
         }
         meter.changed.notify_all();
-        if let Some(limit) = limit_usd {
-            let state = if spent >= limit * WARN_AT { BudgetState::Warning } else { BudgetState::Ok };
-            meter.event(spent, limit, state);
-        }
         // Lowered below what was spent: paused again at once.
         self.charge(None, 0.0);
     }
