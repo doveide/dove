@@ -161,7 +161,10 @@ mod imp {
         true.into()
     }
 
-    /// Every connected monitor, the primary one first.
+    /// Every connected monitor, the primary one first. Under automation with
+    /// `DOVE_AUTOMATION_SCREEN`, that rectangle is the only monitor (at the
+    /// primary's scale), so a test's dock stays off the real desktop as its
+    /// driving windows do.
     pub fn monitors() -> Vec<Monitor> {
         let mut monitors: Vec<Monitor> = Vec::new();
         unsafe {
@@ -173,6 +176,10 @@ mod imp {
             );
         }
         monitors.sort_by_key(|monitor| !monitor.primary);
+        if let Some(work) = crate::driving::place::automation_screen() {
+            let scale = monitors.first().map_or(1., |monitor| monitor.scale);
+            return vec![Monitor { id: "automation".to_owned(), bounds: work, work, scale, primary: true }];
+        }
         monitors
     }
 

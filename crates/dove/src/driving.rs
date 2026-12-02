@@ -26,7 +26,7 @@
 mod heads_up;
 mod native;
 mod overlay;
-mod place;
+pub(crate) mod place;
 mod steps;
 
 use std::{

@@ -59,6 +59,14 @@ spans, frame counts and sizes; `model.log` what the scripted model answered.
   in their real positions. The worker only presses controls through UI
   Automation (Toggle, Invoke): no real input is sent, nothing takes the
   focus, and under `DOVE_AUTOMATION_SCREEN` Esc isn't a global hotkey.
+- `dock` — the desktop dock while a Flock team works: a progress ring per
+  agent and "N working · $cost" on the bar, the pointer resting on it opens
+  every agent's step and cost and the Steer field, then the finished toasts
+  and All done. The dock shows always (`desktop_dock.show`) and, like the
+  driving windows, goes on a screen of its own off the monitors
+  (`DOVE_AUTOMATION_SCREEN`); the clip lays it over a wallpaper. Crop
+  `corner`. Roles are bundled Claude models (`catalog`, `config`) so it
+  shows real prices.
 - `flock` — the Flock card alone: two workers with changing activity and a
   message between them, a reviewer, the done line. Crop `card`.
 - `flows` — a Flock flow of your own, two clips from one run: `flows-build`,

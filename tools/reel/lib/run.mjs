@@ -17,6 +17,7 @@ export const WINDOW = { width: 1440, height: 900 };
  *   reply?(request)                 the scripted model (lib/model.mjs), when the scenario runs an agent
  *   plain?(request)                 its answer to a request without tools (a title, a run's summary); else "Scripted"
  *   catalog?                        bundled models it answers as too: { provider: [model id…] } (lib/dove.mjs makeHome)
+ *   config?                         agent config.json fields over the scripted defaults (e.g. `roles` on catalog models, for prices)
  *   settings?, env?                 settings.json fields and environment for the test dove
  *   agents?                         Flock agent definitions for its profile: { name: markdown }
  *   prepare?(dove, ctx)             layout and setup before recording starts
@@ -42,7 +43,7 @@ export async function run(scenario, { exe, out, keepFrames = false, log = consol
   makeHome(home, {
     settings: scenario.settings,
     agents: scenario.agents,
-    model: model && { port: model.port, id: 'opus', name: 'Claude Opus', catalog: scenario.catalog },
+    model: model && { port: model.port, id: 'opus', name: 'Claude Opus', catalog: scenario.catalog, config: scenario.config },
   });
   const marks = {};
   const ctx = {

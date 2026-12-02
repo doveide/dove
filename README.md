@@ -88,7 +88,16 @@ transcript and its messages. Follow it as it moves, or steer it with a message o
 
 <p align="center"><img src="assets/readme/watch.webp" alt="The watch view: an agent's diffs appearing as it writes them, beside its transcript."></p>
 
-### 04 · It checks its work in a real browser
+### 04 · Close it, and the dock keeps you posted
+
+Minimize dove while agents run and a small glass dock floats on your desktop: a progress ring
+for each agent, what needs you, and what the run has cost so far. Hover it to see every agent and
+what it's doing, steer one, or answer its question. When they finish, a toast says so. Drag it to any
+corner or edge; on the sides it turns vertical.
+
+<p align="center"><img src="assets/readme/dock.webp" alt="The desktop dock while Flock works: progress rings for four agents, the open panel with each agent's step and cost and a Steer field, then the finished toasts and All done."></p>
+
+### 05 · It checks its work in a real browser
 
 Agents drive a real Chromium: they load your page, type, click and read it back. A live view floats
 over your panes with the element each step acts on outlined, the pointer and every click, the
@@ -96,7 +105,7 @@ console and network. Pause it, take it over, hand it back.
 
 <p align="center"><img src="assets/readme/browser.webp" alt="Flock's live browser view: typing a discount code into a checkout page, clicking Apply, the new total."></p>
 
-### 05 · Review it like a pull request
+### 06 · Review it like a pull request
 
 Every change lands in **Changes**, the whole diff with word-level highlights. Keep or undo it by the
 file, the hunk or the line, and leave a comment on any line: the agent that wrote it answers with a
@@ -104,7 +113,7 @@ fix. When it's right, commit it from the Git block or open a pull request.
 
 <p align="center"><img src="assets/readme/review.webp" alt="Changes: the team's diff, a hunk kept, a review comment and the agent's fix."></p>
 
-### 06 · It drives a real debugger
+### 07 · It drives a real debugger
 
 A program crashes: Flock starts it under the debugger, stops where it fails and reads the frame
 and its variables, then tells you why. It's the Debug panel's own session, so you see its
@@ -113,7 +122,7 @@ netcoredbg.
 
 <p align="center"><img src="assets/readme/debugger.webp" alt="Flock runs a crashing C++ program under the debugger and explains the null pointer."></p>
 
-### 07 · It can use your computer, in plain sight
+### 08 · It can use your computer, in plain sight
 
 For apps with no API, agents can drive a window. First they ask, with a countdown and the steps
 they plan. Then the window is outlined in clay with Flock's cursor in it, a bar says what's being
@@ -121,7 +130,7 @@ driven, and Esc anywhere stops it. They act on that window only, and never take 
 
 <p align="center"><img src="assets/readme/computer.webp" alt="Flock asks to use a till app, then ticks two settings and saves, with its cursor, outline and step list on screen."></p>
 
-### 08 · An editor first
+### 09 · An editor first
 
 Tree-sitter highlighting, language servers for Rust, C and C++, Go, TypeScript, Python and more
 (missing ones install in a click), completion, hover, go to definition, quick fixes. Every tool is a block you
@@ -129,21 +138,21 @@ dock, tab, split and resize; each folder keeps its layout. Build, run and test w
 
 <p align="center"><img src="assets/readme/hero.webp" alt="The code view: files, a Rust file with a language-server hover, the Git block, a terminal with a report and the flight bar."></p>
 
-### 09 · Git, all of it
+### 10 · Git, all of it
 
 Gutter marks, staging down to single lines, a commit graph across every branch, stacked branches
 with restack and submit, pull requests and their review threads through `gh`.
 
 <p align="center"><img src="assets/readme/git.webp" alt="The Git view: the commit graph with four lanes and merges, a diff with four lines selected to stage, and a stack of two branches."></p>
 
-### 10 · Every test, one explorer
+### 11 · Every test, one explorer
 
 cargo, go, pytest, jest, vitest, node, CTest and dotnet in one tree. A failure shows expected and
 actual, where it panicked and where the test is, with **Fix with agent** one click away.
 
 <p align="center"><img src="assets/readme/tests.webp" alt="The test explorer after a run: 17 passed, one failed, with expected and actual values."></p>
 
-### 11 · The models you already pay for
+### 12 · The models you already pay for
 
 Sign in with a subscription or add a key: Claude, ChatGPT, GitHub Copilot, Gemini, Cursor,
 OpenRouter, xAI, Bedrock, Vertex, LM Studio, Ollama and 80 more. Pick a model per role, see what
@@ -151,7 +160,7 @@ each one cost this week. Logins are encrypted on your machine.
 
 <p align="center"><img src="assets/readme/providers.webp" alt="Settings, Providers: a searchable roster of 95 providers, three signed in."></p>
 
-### 12 · Every project, live
+### 13 · Every project, live
 
 Keep several projects open in one window. Each keeps its layout, terminals, builds and agents
 running while you look at another, and its pill in the top strip lights up when an agent needs you.
@@ -159,7 +168,7 @@ Projects can live on this PC, an SSH host or WSL.
 
 <p align="center"><img src="assets/readme/projects.webp" alt="The Projects sheet: five open projects with their branches and changes."></p>
 
-### 13 · Everything at Ctrl+K
+### 14 · Everything at Ctrl+K
 
 Commands, files and blocks in one fuzzy list. Type a question instead and it goes to Flock.
 

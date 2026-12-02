@@ -47,7 +47,9 @@ fn override_screen(automation: Option<&std::ffi::OsStr>, screen: Option<&str>) -
     automation.is_some_and(|value| value == "1").then(|| screen.and_then(parse_screen)).flatten()
 }
 
-fn automation_screen() -> Option<Rect> {
+/// `DOVE_AUTOMATION_SCREEN` while `DOVE_AUTOMATION=1`: the rectangle (physical
+/// pixels) a test puts dove's desktop windows on, off the real monitors.
+pub fn automation_screen() -> Option<Rect> {
     override_screen(std::env::var_os("DOVE_AUTOMATION").as_deref(), std::env::var(SCREEN_VAR).ok().as_deref())
 }
 
