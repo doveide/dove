@@ -39,7 +39,7 @@ pub use page::DesktopDockPage;
 pub use settings::DockSettings;
 
 use self::{
-    notices::Notices,
+    notices::SystemNotices,
     settings::ShowDock,
     view::{DockView, LINGER},
 };
@@ -72,7 +72,7 @@ pub struct DesktopDock {
     main_hidden: bool,
     main_active: bool,
     /// System notifications, where the dock is not offered.
-    notices: Option<Notices>,
+    notices: Option<SystemNotices>,
     dock: Option<(AnyWindowHandle, Entity<DockView>)>,
     /// When an agent was last seen running.
     last_running: Option<Instant>,
@@ -92,7 +92,7 @@ impl DesktopDock {
                 main: None,
                 main_hidden: false,
                 main_active: false,
-                notices: (!platform::supported()).then(|| Notices::new(&store, cx)),
+                notices: (!platform::supported()).then(|| SystemNotices::new(&store, cx)),
                 dock: None,
                 last_running: None,
                 linger: None,
