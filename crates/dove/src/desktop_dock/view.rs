@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agents::{ApprovalKind, Attachment, Item, MessageKind, PlanStatus, Status, TaskState};
+use dove_agents::{ApprovalKind, Attachment};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,21 +28,19 @@ use gpui_kit::*;
 
 use super::{
     DesktopDock, Restore,
-    model::{self, AgentKey, AgentSnap, AgentState, ApprovalSnap, DockEvent, DockModel, EditStamp, Tone},
+    model::{self, AgentKey, AgentSnap, AgentState, ApprovalSnap, DockEvent, DockModel, Tone},
     overlay::{OverlayState, SnapOverlay},
     platform::{self, Native, Shape},
     ring::{self, Sweep},
     settings::{DockSettings, DoubleClick},
     snap::{self, Align, Monitor, Orientation, Placement, Rect, Reach, Side, Target},
+    watch::{QUIET_START, Watch, plural},
 };
 use crate::{
-    agents::{AgentSession, AgentStore},
-    chrome::{
-        agent_stack::{activity_line, agent_logo, format_cost, format_elapsed},
-        workers,
-    },
+    agents::AgentStore,
+    chrome::agent_stack::{agent_logo, format_cost, format_elapsed},
     motion,
-    panes::{PaneDeps, agent::flock::plain_line},
+    panes::PaneDeps,
     settings::Material,
     theme::{self, Tokens, tokens},
 };
@@ -76,9 +74,6 @@ const EXPAND_DELAY: Duration = Duration::from_millis(140);
 const COLLAPSE_DELAY: Duration = Duration::from_millis(320);
 const FADE: Duration = Duration::from_millis(180);
 const SETTLE: Duration = Duration::from_millis(220);
-/// After the dock starts, what agents report is the state they were
-/// restored in, not news.
-const QUIET_START: Duration = Duration::from_secs(5);
 /// Room around the window's content for the cards' soft shadows.
 const SHADOW_ROOM: f32 = 48.;
 /// Drop shadows `(y, blur)`: the bar's, the toasts' and cards', the panel's.
@@ -214,9 +209,8 @@ pub struct DockView {
     model: DockModel,
     /// Every agent, unfiltered, for the toasts' events.
     all: Vec<AgentSnap>,
-    sessions: HashMap<u64, Entity<AgentSession>>,
-    /// Plan progress by session, with the transcript length it was read at.
-    plans: HashMap<u64, (usize, Option<f32>)>,
+    /// The sessions and plan progress behind the snapshots.
+    watch: Watch,
     /// When each question was first seen, for the toast's age.
     approvals_seen: HashMap<Arc<str>, Instant>,
     toasts: Vec<Toast>,
@@ -323,8 +317,7 @@ impl DockView {
             shown: Presence::hidden(),
             model: DockModel::default(),
             all: Vec::new(),
-            sessions: HashMap::new(),
-            plans: HashMap::new(),
+            watch: Watch::default(),
             approvals_seen: HashMap::new(),
             toasts: Vec::new(),
             next_toast: 0,
@@ -445,7 +438,7 @@ impl DockView {
 
     /// Rebuild the rows from the store and announce what changed.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let snaps = self.snapshot(cx);
+        let snaps = self.watch.snapshot(&self.store, cx);
         let events = model::events(&self.all, &snaps);
         self.all = snaps.clone();
         self.model = model::build(snaps, self.settings.agents);
@@ -509,212 +502,25 @@ impl DockView {
         }
     }
 
-    /// One snapshot of every agent: each session, then its workers.
-    fn snapshot(&mut self, cx: &App) -> Vec<AgentSnap> {
-        let store = self.store.read(cx);
-        let mut snaps = Vec::new();
-        self.sessions.clear();
-        for entity in store.sessions() {
-            let id = entity.entity_id().as_u64();
-            self.sessions.insert(id, entity.clone());
-            let session = entity.read(cx);
-            let name: SharedString = session.info().name.to_string().into();
-            let list = workers::workers(session.subagents(), session.messages(), false);
-            let state = session_state(session);
-            let progress = match state {
-                AgentState::Done => Some(1.),
-                _ => self.plan_progress(id, session).or_else(|| board_progress(session)),
-            };
-            let activity = match list.running {
-                0 => SharedString::from(plain_line(&activity_line(session))),
-                1 => "watching 1 worker".into(),
-                n => format!("watching {n} workers").into(),
-            };
-            let detail = if list.running > 0 {
-                let busy: Vec<String> = list
-                    .rows
-                    .iter()
-                    .filter(|row| row.phase != workers::Phase::Done)
-                    .map(|row| format!("{}: {}", session.subagents()[row.ix].name, row.line))
-                    .collect();
-                format!("Watching {} {}. {}", list.running, plural(list.running, "worker"), busy.join(", ")).into()
-            } else {
-                activity.clone()
-            };
-            let approval = session.approval().map(|approval| ApprovalSnap {
-                id: approval.id.clone(),
-                title: approval.title.clone().into(),
-                detail: approval
-                    .detail
-                    .clone()
-                    .or_else(|| {
-                        let tool = approval.tool.as_ref()?;
-                        let ix = session.item_index(tool)?;
-                        match &session.items()[ix] {
-                            Item::Tool(call) => Some(call.title.clone()),
-                            _ => None,
-                        }
-                    })
-                    .map(|detail| first_line(&detail).into()),
-                options: approval.options.clone(),
-            });
-            let work = session.work();
-            let (added, removed) = work.totals();
-            let edits = EditStamp {
-                count: work.current().map_or(0, |current| current.item + 1),
-                added,
-                removed,
-                file: work.current().map(|current| relative_path(&current.path, session.cwd())),
-            };
-            snaps.push(AgentSnap {
-                key: AgentKey { session: id, worker: None },
-                name: name.clone(),
-                label: if session.has_title() {
-                    format!("{name} · {}", session.title()).into()
-                } else {
-                    name.clone()
-                },
-                activity,
-                detail,
-                state,
-                progress,
-                cost: session.usage().cost_usd,
-                elapsed: session
-                    .turn_started()
-                    .map(|started| started.elapsed())
-                    .or_else(|| state.is_running().then(|| session.started_at().elapsed())),
-                approval,
-                edits,
-            });
-            for row in &list.rows {
-                let agent = &session.subagents()[row.ix];
-                let worker_name: Arc<str> = agent.name.as_str().into();
-                let state = match (&agent.status, row.chip) {
-                    (_, workers::WorkerChip::Review) | (Status::NeedsYou, _) => AgentState::NeedsYou,
-                    (status, _) => status_state(status),
-                };
-                let progress = match state {
-                    AgentState::Done => Some(1.),
-                    _ => session
-                        .worker_session(&agent.name)
-                        .and_then(|worker| plan_of(worker.read(cx).items())),
-                };
-                let edits_by = session
-                    .worker_edits()
-                    .iter()
-                    .filter(|edit| *edit.agent == *agent.name)
-                    .collect::<Vec<_>>();
-                let edits = EditStamp {
-                    count: edits_by.len(),
-                    added: 0,
-                    removed: 0,
-                    file: edits_by.last().map(|edit| {
-                        edit.call
-                            .locations
-                            .first()
-                            .map(|path| relative_path(path, session.cwd()))
-                            .unwrap_or_else(|| edit.call.title.clone().into())
-                    }),
-                };
-                // A finished worker's line is its result: read the message
-                // whole (the row's line is cut inside its report's opening tag).
-                let result = (row.phase == workers::Phase::Done)
-                    .then(|| {
-                        session
-                            .messages()
-                            .iter()
-                            .rev()
-                            .find(|message| message.kind == MessageKind::Result && *message.from == *agent.name)
-                            .map(|message| plain_line(&message.body))
-                    })
-                    .flatten()
-                    .filter(|line| !line.is_empty());
-                let line: SharedString = result.unwrap_or_else(|| plain_line(&row.line)).into();
-                snaps.push(AgentSnap {
-                    key: AgentKey {
-                        session: id,
-                        worker: Some(worker_name),
-                    },
-                    name: name.clone(),
-                    label: format!("{name} · {}", agent.name).into(),
-                    activity: line.clone(),
-                    detail: line,
-                    state,
-                    progress,
-                    cost: agent.usage.cost_usd,
-                    elapsed: session.subagent_span(&agent.id).map(|(start, end)| {
-                        end.unwrap_or_else(Instant::now).saturating_duration_since(start)
-                    }),
-                    approval: None,
-                    edits,
-                });
-            }
-        }
-        self.plans.retain(|id, _| self.sessions.contains_key(id));
-        snaps
-    }
-
-    /// The share of the session's latest plan that is done, cached by the
-    /// transcript's length.
-    fn plan_progress(&mut self, id: u64, session: &AgentSession) -> Option<f32> {
-        let len = session.items().len();
-        if let Some((seen, progress)) = self.plans.get(&id)
-            && *seen == len
-        {
-            return *progress;
-        }
-        let progress = plan_of(session.items());
-        self.plans.insert(id, (len, progress));
-        progress
-    }
-
     /// Turn an event into a toast (and a Windows notification when a
     /// full-screen app hides the dock).
     fn announce(&mut self, event: DockEvent, cx: &mut Context<Self>) {
         // Dove's window is up and says it itself.
-        if !self.visible {
+        if !self.visible || !self.settings.notify.wants(&event) {
             return;
         }
-        let notify = self.settings.notify;
-        let (kind, key) = match &event {
-            DockEvent::NeedsYou { key, .. } if notify.needs_you => (None, key.clone()),
-            DockEvent::Done(key) if notify.done => (Some(ToastKind::Done), key.clone()),
-            DockEvent::Failed(key) if notify.failed => (Some(ToastKind::Failed), key.clone()),
-            DockEvent::Edited { key, .. } if notify.every_edit => (Some(ToastKind::Edit), key.clone()),
-            _ => return,
+        let kind = match &event {
+            DockEvent::NeedsYou { .. } => None,
+            DockEvent::Done(_) => Some(ToastKind::Done),
+            DockEvent::Failed(_) => Some(ToastKind::Failed),
+            DockEvent::Edited { .. } => Some(ToastKind::Edit),
         };
+        let key = event.key().clone();
         let Some(snap) = self.all.iter().find(|snap| snap.key == key) else {
             return;
         };
-        let (title, detail): (SharedString, SharedString) = match &event {
-            DockEvent::NeedsYou { .. } => {
-                let question = snap.approval.as_ref();
-                (
-                    format!("{} needs you", snap.label).into(),
-                    question
-                        .map(|question| question.detail.clone().unwrap_or_else(|| question.title.clone()))
-                        .unwrap_or_default(),
-                )
-            }
-            DockEvent::Done(_) => {
-                let stats = (snap.edits.added + snap.edits.removed > 0)
-                    .then(|| format!("+{} −{} · ", snap.edits.added, snap.edits.removed))
-                    .unwrap_or_default();
-                (format!("{} finished", snap.label).into(), format!("{stats}{}", snap.activity).into())
-            }
-            DockEvent::Failed(_) => (format!("{} failed", snap.label).into(), snap.activity.clone()),
-            DockEvent::Edited { file, added, removed, .. } => {
-                let counts = (added + removed > 0)
-                    .then(|| format!("+{added} −{removed}"))
-                    .unwrap_or_else(|| snap.label.to_string());
-                (
-                    format!("edited {}", file.clone().unwrap_or_else(|| "a file".into())).into(),
-                    format!("{} · {counts}", snap.label).into(),
-                )
-            }
-        };
-        if self.visible
-            && self.settings.windows_notifications
+        let (title, detail) = model::describe(&event, snap);
+        if self.settings.windows_notifications
             && let Some(native) = self.native
             && platform::fullscreen_app()
         {
@@ -1197,19 +1003,19 @@ impl DockView {
     }
 
     fn open_agent(&mut self, key: &AgentKey, cx: &mut Context<Self>) {
-        if let Some(session) = self.sessions.get(&key.session).cloned() {
+        if let Some(session) = self.watch.session(key.session).cloned() {
             DesktopDock::open_agent(session, key.worker.clone(), cx);
         }
     }
 
     fn respond(&mut self, session: u64, approval: Arc<str>, option: Arc<str>, cx: &mut Context<Self>) {
-        if let Some(session) = self.sessions.get(&session) {
+        if let Some(session) = self.watch.session(session) {
             session.update(cx, |session, cx| session.respond(approval, option, cx));
         }
     }
 
     fn send_steer(&mut self, text: String, attachments: Vec<Attachment>, window: &mut Window, cx: &mut Context<Self>) {
-        let session = self.steer_target.and_then(|id| self.sessions.get(&id)).cloned();
+        let session = self.steer_target.and_then(|id| self.watch.session(id)).cloned();
         let Some(session) = session.filter(|session| session.read(cx).is_live()) else {
             // Nobody to take it: it stays in the field.
             self.steer.update(cx, |steer, cx| steer.restore(text, attachments, window, cx));
@@ -1256,7 +1062,7 @@ impl DockView {
     }
 
     fn logo(&self, key: &AgentKey, diameter: Pixels, t: &Tokens, cx: &App) -> AnyElement {
-        match self.sessions.get(&key.session) {
+        match self.watch.session(key.session) {
             Some(session) => agent_logo(session.read(cx).info(), diameter, t),
             None => div().size(diameter).rounded_full().bg(t.raised_bg).into_any_element(),
         }
@@ -1984,65 +1790,6 @@ fn drop_shadow(t: &Tokens, (y, blur): (f32, f32), strength: f32, k: f32) -> BoxS
         spread_radius: px(0.),
         inset: false,
     }
-}
-
-/// The session's state, amber whenever a question waits.
-fn session_state(session: &AgentSession) -> AgentState {
-    if session.needs_you() {
-        AgentState::NeedsYou
-    } else {
-        status_state(session.status())
-    }
-}
-
-fn status_state(status: &Status) -> AgentState {
-    match status {
-        Status::Starting => AgentState::Starting,
-        Status::Idle => AgentState::Idle,
-        Status::Working => AgentState::Working,
-        Status::NeedsYou => AgentState::NeedsYou,
-        Status::Done => AgentState::Done,
-        Status::Failed(_) => AgentState::Failed,
-        Status::Exited => AgentState::Exited,
-    }
-}
-
-/// The share done of the latest plan in `items`.
-fn plan_of(items: &[Item]) -> Option<f32> {
-    items.iter().rev().find_map(|item| match item {
-        Item::Plan { entries, .. } if !entries.is_empty() => {
-            let done = entries.iter().filter(|entry| entry.status == PlanStatus::Done).count();
-            Some(done as f32 / entries.len() as f32)
-        }
-        _ => None,
-    })
-}
-
-/// The share done of a Flock run's task board (dropped tasks don't count).
-fn board_progress(session: &AgentSession) -> Option<f32> {
-    let board = session.board();
-    let total = board.iter().filter(|task| task.status != TaskState::Dropped).count();
-    (total > 0).then(|| {
-        let done = board.iter().filter(|task| task.status == TaskState::Done).count();
-        done as f32 / total as f32
-    })
-}
-
-fn plural(count: usize, word: &str) -> String {
-    if count == 1 { word.to_string() } else { format!("{word}s") }
-}
-
-fn first_line(text: &str) -> String {
-    text.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim().to_string()
-}
-
-/// `path` relative to `cwd`, with `/` separators.
-fn relative_path(path: &std::path::Path, cwd: &std::path::Path) -> SharedString {
-    path.strip_prefix(cwd)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
-        .into()
 }
 
 impl Render for DockView {

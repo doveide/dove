@@ -281,6 +281,47 @@ pub enum DockEvent {
     },
 }
 
+impl DockEvent {
+    /// The agent it is about.
+    pub fn key(&self) -> &AgentKey {
+        match self {
+            DockEvent::NeedsYou { key, .. } | DockEvent::Done(key) | DockEvent::Failed(key) | DockEvent::Edited { key, .. } => key,
+        }
+    }
+}
+
+/// What a toast or a system notification says about `event`: a title and
+/// a detail line, from `snap`, the agent's latest snapshot.
+pub fn describe(event: &DockEvent, snap: &AgentSnap) -> (SharedString, SharedString) {
+    match event {
+        DockEvent::NeedsYou { .. } => {
+            let question = snap.approval.as_ref();
+            (
+                format!("{} needs you", snap.label).into(),
+                question
+                    .map(|question| question.detail.clone().unwrap_or_else(|| question.title.clone()))
+                    .unwrap_or_default(),
+            )
+        }
+        DockEvent::Done(_) => {
+            let stats = (snap.edits.added + snap.edits.removed > 0)
+                .then(|| format!("+{} −{} · ", snap.edits.added, snap.edits.removed))
+                .unwrap_or_default();
+            (format!("{} finished", snap.label).into(), format!("{stats}{}", snap.activity).into())
+        }
+        DockEvent::Failed(_) => (format!("{} failed", snap.label).into(), snap.activity.clone()),
+        DockEvent::Edited { file, added, removed, .. } => {
+            let counts = (added + removed > 0)
+                .then(|| format!("+{added} −{removed}"))
+                .unwrap_or_else(|| snap.label.to_string());
+            (
+                format!("edited {}", file.clone().unwrap_or_else(|| "a file".into())).into(),
+                format!("{} · {counts}", snap.label).into(),
+            )
+        }
+    }
+}
+
 /// What changed between two snapshots of every agent (unfiltered, so the
 /// filter never hides an event). Agents new in `next` announce only a
 /// question: an agent that appears already finished has nothing to report.

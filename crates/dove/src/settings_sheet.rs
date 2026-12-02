@@ -111,6 +111,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => "Appearance",
             SettingsPage::Navigation => "Navigation",
+            SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => "Notifications",
             SettingsPage::DesktopDock => "Desktop dock",
             SettingsPage::Toolchains => "Toolchains",
             SettingsPage::Providers => "Providers",
@@ -126,6 +127,9 @@ impl SettingsPage {
                 "How dove looks: its theme, what the window is made of and how it moves."
             }
             SettingsPage::Navigation => "How you move between blocks, files and workspaces.",
+            SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => {
+                "Notifications when an agent needs you, finishes or fails while Dove is in the background."
+            }
             SettingsPage::DesktopDock => {
                 "When Dove is minimized, a small dock stays on your desktop with live agents, progress and \
                  anything that needs you."
@@ -150,6 +154,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Appearance => IconName::Palette,
             SettingsPage::Navigation => IconName::Navigation,
+            SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => IconName::Bell,
             SettingsPage::DesktopDock => IconName::PictureInPicture2,
             SettingsPage::Toolchains => IconName::Wrench,
             SettingsPage::Providers => IconName::Lock,
