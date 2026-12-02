@@ -554,7 +554,13 @@ fn a_spent_run_budget_warns_pauses_every_agent_and_goes_on_when_the_user_raises_
     // $1 a request: lead 1, worker 2, 3 (warning at 80 % of 3.5), 4 (paused).
     let path = budget_flow(&dir, Some(3.5), None, 1, 32);
     let items = json!([{ "agent": "worker", "task": "work", "name": "Worker1" }]);
-    let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, workers(items, 3));
+    // After the worker, the lead looks once more and then answers, so a
+    // pause on that look holds a request back until the user raises it.
+    let work = workers(items, 3);
+    let script = move |ctx: &Context| {
+        if me(ctx) == "Flock" && results(ctx).len() == 1 { tool("files", json!({ "patterns": ["*.nothing"] })) } else { work(ctx) }
+    };
+    let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
     h.until_idle();
     h.prompt("go");
     let question = h.answer("Continue up to $5.25");
@@ -568,7 +574,7 @@ fn a_spent_run_budget_warns_pauses_every_agent_and_goes_on_when_the_user_raises_
     let worker = h.requests_of("Worker1");
     let last = worker.last().unwrap_or_else(|| panic!("no request of Worker1 among {names:?}"));
     assert!(user_texts(last).iter().any(|text| text.contains("The run has used 85 % of its $3.50 budget")), "{:?}", user_texts(last));
-    // The lead's own next request ($6) pauses the run again.
+    // The lead's look ($6) pauses the run again; its answer waits for the raise.
     h.answer("Continue up to $10.50");
     h.until_settled();
     let states = h.budget_states();
