@@ -4,7 +4,9 @@
 //! opacity. Two rows the frame has no room for are added where they belong:
 //! Position (the snap point on this monitor, also set by dragging) and
 //! Agents (which agents get an avatar). Every change is saved to
-//! `settings.json` and applied to the dock at once.
+//! `settings.json` and applied to the dock at once. Where there is no dock
+//! (macOS, Linux) the page is only `Notify me when`, for the system
+//! notifications ([`super::notices`]).
 
 use std::{rc::Rc, time::Duration};
 
@@ -14,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    DesktopDock,
+    DesktopDock, platform,
     settings::{DockAgents, DockSettings, DockSize, DoubleClick, NotifyOn, ShowDock},
     snap::{Placement, SnapPoint},
 };
@@ -384,6 +386,84 @@ impl DesktopDockPage {
         }
         screen.into_any_element()
     }
+
+    /// The cards of the dock's own settings.
+    fn dock_cards(&mut self, settings: &DockSettings, chips: AnyElement, window: &Window, t: &Tokens, cx: &mut Context<Self>) -> Vec<Div> {
+        let show = self.render_choice(Choice::Show, settings, window, t, cx);
+        let snap = self.render_switch(Switch::Snap, settings, t, cx);
+        let position = self.render_position(settings, t, cx);
+        let on_top = self.render_switch(Switch::OnTop, settings, t, cx);
+        let double = self.render_choice(Choice::Double, settings, window, t, cx);
+        let approvals = self.render_switch(Switch::Approvals, settings, t, cx);
+        let agents = self.render_choice(Choice::Agents, settings, window, t, cx);
+        let windows = self.render_switch(Switch::WindowsNotifications, settings, t, cx);
+        let size = self.render_choice(Choice::Size, settings, window, t, cx);
+        let opacity = self.render_opacity(settings, t, cx);
+        vec![
+            card(t)
+                .child(row(
+                    "Show the desktop dock",
+                    Some("Appears when you minimize Dove while agents are running."),
+                    show,
+                    false,
+                    t,
+                ))
+                .child(row(
+                    "Snap",
+                    Some("Magnet to screen corners and edge centres. Left and right edges turn it vertical."),
+                    snap,
+                    false,
+                    t,
+                ))
+                .child(row(
+                    "Position",
+                    Some("Where it sits on this monitor. Drag the dock to put it anywhere."),
+                    position,
+                    false,
+                    t,
+                ))
+                .child(row(
+                    "Stay on top",
+                    Some("Keep it above other windows, except full-screen apps and games."),
+                    on_top,
+                    false,
+                    t,
+                ))
+                .child(row("Double-click opens", None, double, true, t)),
+            card(t)
+                .child(row(
+                    "Approvals in the dock",
+                    Some("Answer Allow / Deny right from the dock without opening Dove."),
+                    approvals,
+                    false,
+                    t,
+                ))
+                .child(row(
+                    "Agents",
+                    Some("Which agents get an avatar and a row: Flock workers too, only those at work, or sessions only."),
+                    agents,
+                    false,
+                    t,
+                ))
+                .child(row("Notify me when", None, chips, false, t))
+                .child(row(
+                    "Also show Windows notifications",
+                    Some("Use the Windows notification centre when the dock is hidden behind a full-screen app."),
+                    windows,
+                    true,
+                    t,
+                )),
+            card(t)
+                .child(row("Size", None, size, false, t))
+                .child(row(
+                    "Opacity",
+                    Some("How much of the desktop shows through the glass."),
+                    opacity,
+                    true,
+                    t,
+                )),
+        ]
+    }
 }
 
 /// `(left, width)` of each option inside its track, measured from the
@@ -463,82 +543,18 @@ impl Render for DesktopDockPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let settings = DesktopDock::settings(cx);
-        let show = self.render_choice(Choice::Show, &settings, window, &t, cx);
-        let snap = self.render_switch(Switch::Snap, &settings, &t, cx);
-        let position = self.render_position(&settings, &t, cx);
-        let on_top = self.render_switch(Switch::OnTop, &settings, &t, cx);
-        let double = self.render_choice(Choice::Double, &settings, window, &t, cx);
-        let approvals = self.render_switch(Switch::Approvals, &settings, &t, cx);
-        let agents = self.render_choice(Choice::Agents, &settings, window, &t, cx);
         let chips = self.render_chips(&settings, &t, cx);
-        let windows = self.render_switch(Switch::WindowsNotifications, &settings, &t, cx);
-        let size = self.render_choice(Choice::Size, &settings, window, &t, cx);
-        let opacity = self.render_opacity(&settings, &t, cx);
-
-        let cards = [
-            card(&t)
-                .child(row(
-                    "Show the desktop dock",
-                    Some("Appears when you minimize Dove while agents are running."),
-                    show,
-                    false,
-                    &t,
-                ))
-                .child(row(
-                    "Snap",
-                    Some("Magnet to screen corners and edge centres. Left and right edges turn it vertical."),
-                    snap,
-                    false,
-                    &t,
-                ))
-                .child(row(
-                    "Position",
-                    Some("Where it sits on this monitor. Drag the dock to put it anywhere."),
-                    position,
-                    false,
-                    &t,
-                ))
-                .child(row(
-                    "Stay on top",
-                    Some("Keep it above other windows, except full-screen apps and games."),
-                    on_top,
-                    false,
-                    &t,
-                ))
-                .child(row("Double-click opens", None, double, true, &t)),
-            card(&t)
-                .child(row(
-                    "Approvals in the dock",
-                    Some("Answer Allow / Deny right from the dock without opening Dove."),
-                    approvals,
-                    false,
-                    &t,
-                ))
-                .child(row(
-                    "Agents",
-                    Some("Which agents get an avatar and a row: Flock workers too, only those at work, or sessions only."),
-                    agents,
-                    false,
-                    &t,
-                ))
-                .child(row("Notify me when", None, chips, false, &t))
-                .child(row(
-                    "Also show Windows notifications",
-                    Some("Use the Windows notification centre when the dock is hidden behind a full-screen app."),
-                    windows,
-                    true,
-                    &t,
-                )),
-            card(&t)
-                .child(row("Size", None, size, false, &t))
-                .child(row(
-                    "Opacity",
-                    Some("How much of the desktop shows through the glass."),
-                    opacity,
-                    true,
-                    &t,
-                )),
-        ];
+        let cards = if platform::supported() {
+            self.dock_cards(&settings, chips, window, &t, cx)
+        } else {
+            vec![card(&t).child(row(
+                "Notify me when",
+                Some("Sends a system notification while Dove is in the background. Click it to open the agent."),
+                chips,
+                true,
+                &t,
+            ))]
+        };
         let generation = self.generation;
         v_flex()
             .w_full()

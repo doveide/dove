@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
-use super::snap::Placement;
+use super::{model::DockEvent, snap::Placement};
 
 /// When the dock is on the desktop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +62,8 @@ pub enum DockAgents {
     Leads,
 }
 
-/// What the dock announces with a toast (and a Windows notification).
+/// What the dock announces with a toast (and a Windows notification), or,
+/// where there is no dock, with a system notification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotifyOn {
@@ -79,6 +80,18 @@ impl Default for NotifyOn {
             done: true,
             failed: true,
             every_edit: false,
+        }
+    }
+}
+
+impl NotifyOn {
+    /// Whether `event` is one to announce.
+    pub fn wants(&self, event: &DockEvent) -> bool {
+        match event {
+            DockEvent::NeedsYou { .. } => self.needs_you,
+            DockEvent::Done(_) => self.done,
+            DockEvent::Failed(_) => self.failed,
+            DockEvent::Edited { .. } => self.every_edit,
         }
     }
 }
