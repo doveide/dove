@@ -294,7 +294,7 @@ fn without_git_a_copy_is_diffed_by_hashes() {
 
 #[test]
 fn paths_map_between_the_copy_and_the_tree() {
-    let map = PathMap { main: PathBuf::from("C:/code/dove"), copy: PathBuf::from("C:/agent/worktrees/s/W1") };
+    let map = PathMap { main: PathBuf::from("C:/code/dove"), given: None, copy: PathBuf::from("C:/agent/worktrees/s/W1") };
     assert_eq!(map.to_main(Path::new("C:/agent/worktrees/s/W1/src/a.rs")), PathBuf::from("C:/code/dove/src/a.rs"));
     assert_eq!(map.to_main(Path::new("D:/other/a.rs")), PathBuf::from("D:/other/a.rs"));
     let args = map.args_to_copy(json!({
@@ -305,6 +305,20 @@ fn paths_map_between_the_copy_and_the_tree() {
     assert_eq!(args["path"], "C:/agent/worktrees/s/W1/src/a.rs");
     assert_eq!(args["command"], "cargo test --manifest-path C:\\agent\\worktrees\\s\\W1\\Cargo.toml");
     assert_eq!(args["list"][0], "C:/code/doves/x", "only whole path segments");
+
+    // The session's own spelling of the tree (a short name, a symlink) goes
+    // to the copy too, the longer spelling first.
+    let short = PathMap {
+        main: PathBuf::from("C:/Users/runneradmin/dove"),
+        given: Some(PathBuf::from("C:/Users/RUNNER~1/dove")),
+        copy: PathBuf::from("C:/agent/worktrees/s/W1"),
+    };
+    assert_eq!(
+        short.args_to_copy(json!("C:\\Users\\RUNNER~1\\dove\\a.rs and C:/Users/runneradmin/dove/b.rs")),
+        json!("C:\\agent\\worktrees\\s\\W1\\a.rs and C:/agent/worktrees/s/W1/b.rs")
+    );
+    let nested = PathMap { main: PathBuf::from("/private/var/t/dove"), given: Some(PathBuf::from("/var/t/dove")), copy: PathBuf::from("/a/W1") };
+    assert_eq!(nested.args_to_copy(json!("/private/var/t/dove/x /var/t/dove/y")), json!("/a/W1/x /a/W1/y"));
 }
 
 #[test]
