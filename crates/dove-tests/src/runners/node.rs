@@ -1410,8 +1410,11 @@ it("after")
         let failure = totals.failure.as_ref().expect("failure");
         assert!(failure.message.starts_with("AssertionError: expected 9976 to be 10000"));
         assert_eq!((failure.expected.as_deref(), failure.actual.as_deref()), (Some("10000"), Some("9976")));
-        let file = format!("{VITEST_ROOT}/src/cart.test.js");
-        assert_eq!(failure.location, Some(Location::new(&file, 10, 18)));
+        let location = failure.location.as_ref().expect("location");
+        assert_eq!((location.line, location.col), (10, 18));
+        // vitest names the file by its absolute path, `C:/…` here.
+        #[cfg(windows)]
+        assert_eq!(location.path, PathBuf::from(format!("{VITEST_ROOT}/src/cart.test.js")));
         let percent = results[8].failure.as_ref().expect("failure");
         assert_eq!((percent.expected.as_deref(), percent.actual.as_deref()), (Some("{ a: 2 }"), Some("{ a: 1 }")));
     }
@@ -1458,7 +1461,11 @@ it("after")
         assert_eq!(totals.id, "src/cart.test.js\u{1f}cart › totals");
         let failure = totals.failure.as_ref().expect("failure");
         assert_eq!((failure.expected.as_deref(), failure.actual.as_deref()), (Some("10000"), Some("9976")));
-        assert_eq!(failure.location, Some(Location::new(r"C:\work\shop\src\cart.test.js", 10, 18)));
+        let location = failure.location.as_ref().expect("location");
+        assert_eq!((location.line, location.col), (10, 18));
+        // jest names files by their absolute paths, `C:\…` here.
+        #[cfg(windows)]
+        assert_eq!(location.path, PathBuf::from(r"C:\work\shop\src\cart.test.js"));
         let discovered: Vec<&TestCase> = events
             .iter()
             .filter_map(|event| match event {
@@ -1474,6 +1481,7 @@ it("after")
                 _ => None,
             })
             .expect("the broken file");
+        #[cfg(windows)]
         assert_eq!(diagnostic.path, Some(PathBuf::from(r"C:\work\shop\test\broken.test.js")));
         assert_eq!((diagnostic.line, diagnostic.col), (1, 10));
         assert!(diagnostic.message.starts_with("SyntaxError:"));

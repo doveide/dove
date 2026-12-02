@@ -2,7 +2,8 @@
 //! sends the same first request, system prompt and tools, byte for byte, as
 //! Flock did before flows. `tests/fixtures/first-request-*.json` are that
 //! request as recorded at the contracts commit, with the temporary folders
-//! written as `<dir>`; `DOVE_BLESS=1` records them again after a deliberate
+//! written as `<dir>` and the machine's architecture as `<arch>`;
+//! `DOVE_BLESS=1` records them again after a deliberate
 //! prompt or tool change.
 //!
 //! Its own test binary: it points `DOVE_HOME` at an empty folder (the user's
@@ -88,7 +89,7 @@ static HOME: LazyLock<PathBuf> = LazyLock::new(|| {
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The lead's first request for `routing` and `flow`, as JSON with the
-/// temporary folder written as `<dir>`.
+/// temporary folder written as `<dir>` and the architecture as `<arch>`.
 fn first_request(routing: &str, flow: Option<FlowChoice>, case: &str) -> (Value, Option<Arc<str>>) {
     first_request_with(routing, flow, case, &[])
 }
@@ -105,6 +106,8 @@ fn first_request_with(routing: &str, flow: Option<FlowChoice>, case: &str, files
             normalized = normalized.replace(escaped.trim_matches('"'), name);
         }
     }
+    let machine = format!("Machine: {} ", std::env::consts::OS);
+    normalized = normalized.replace(&format!("{machine}{}", std::env::consts::ARCH), &format!("{machine}<arch>"));
     let _ = std::fs::remove_dir_all(&dir);
     (serde_json::from_str(&normalized).unwrap(), ran)
 }

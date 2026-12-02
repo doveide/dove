@@ -1048,7 +1048,7 @@ fn removing_the_project_folder_or_a_parent_by_absolute_path_is_critical() {
     assert!(asks(format!("rm -rf {parent}"), None), "its parent");
     assert!(asks(format!("rm -rf {root}/src/../.."), None), "a parent through ..");
     assert!(asks(format!("rm -rf {root}"), Some("sub")), "from a subfolder");
-    assert!(asks(format!("Remove-Item -Recurse -Force '{}'", root.replace('/', "\\")), None));
+    assert!(asks(format!("Remove-Item -Recurse -Force '{}'", root.replace('/', std::path::MAIN_SEPARATOR_STR)), None));
     if cfg!(windows) {
         assert!(asks(format!("rm -rf {}", root.to_uppercase()), None), "any case on Windows");
         assert!(asks("rd /s /q C:\\Users\\me\\code\\work".to_owned(), None));

@@ -79,14 +79,14 @@
         },
         "output": {
           "properties": {
-            "summary": {
-              "type": "string"
-            },
             "verdict": {
               "enum": [
                 "approve",
                 "changes"
               ]
+            },
+            "summary": {
+              "type": "string"
             }
           }
         },

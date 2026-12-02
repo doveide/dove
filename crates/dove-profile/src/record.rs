@@ -741,7 +741,7 @@ mod tests {
     fn picks_the_language_profiler_when_installed() {
         assert_eq!(backend_for(&launch("/usr/bin/python3"), |_| true), Backend::PySpy);
         assert_eq!(backend_for(&launch("/usr/bin/python3"), |_| false), Backend::Samply);
-        assert_eq!(backend_for(&launch(r"C:\dotnet\dotnet.exe"), |_| true), Backend::DotnetTrace);
+        assert_eq!(backend_for(&launch("/usr/share/dotnet/dotnet"), |_| true), Backend::DotnetTrace);
         assert_eq!(backend_for(&launch("/w/target/release/hot"), |_| true), Backend::Samply);
         assert_eq!(
             backend_for(

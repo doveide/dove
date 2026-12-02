@@ -647,12 +647,14 @@ fn weakened_tests_and_out_of_scope_edits_are_seen() {
 fn scratch_files_are_in_scope() {
     use crate::tools::Scratch;
     let mut behaviour = Behaviour::default();
-    let cwd = Path::new("C:/work/project");
-    let scratch = Scratch::new(Path::new("C:/Users/me/AppData/Local/Temp"), "s1");
+    // Absolute on this platform.
+    let (cwd, temp) = if cfg!(windows) { ("C:/work/project", "C:/Users/me/AppData/Local/Temp") } else { ("/work/project", "/tmp") };
+    let cwd = Path::new(cwd);
+    let scratch = Scratch::new(Path::new(temp), "s1");
     let tools = vec!["write".to_owned()];
     let mut writes = vec![
         json!({ "path": "$TMPDIR/crosscheck.sh" }),
-        json!({ "path": "C:/Users/me/AppData/Local/Temp/dove/s1/data.csv" }),
+        json!({ "path": format!("{temp}/dove/s1/data.csv") }),
         json!({ "files": [{ "path": "${TMPDIR}/a.py", "content": "" }, { "path": "$TEMP/b.py", "content": "" }] }),
     ];
     if cfg!(windows) {

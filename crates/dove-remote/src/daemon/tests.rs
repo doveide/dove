@@ -56,11 +56,11 @@ fn shell_spec() -> SpawnSpec {
     }
 }
 
-// The markers as printed, with the line ending: ConPTY also puts the running
-// command (marker included) in the window title, which mustn't count.
-const MARKER: &str = "dove-marker-1\r\n";
-const INPUT_ECHO: &str = "dove-input-2\r\n";
-const BYE: &str = "dove-bye\r\n";
+// The markers as printed. ConPTY also puts the running command (marker
+// included) in the window title, which mustn't count: see [`shown`].
+const MARKER: &str = "dove-marker-1";
+const INPUT_ECHO: &str = "dove-input-2";
+const BYE: &str = "dove-bye";
 
 /// Input whose effect shows up as [`INPUT_ECHO`].
 fn input_line() -> &'static [u8] {
@@ -80,8 +80,35 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// What a terminal shows of `out`: everything but OSC sequences (the window
+/// title). How ConPTY lays the text out (line breaks or cursor moves) varies
+/// by Windows version, so the markers are matched without their line ending.
+fn shown(out: &[u8]) -> Vec<u8> {
+    let mut text = Vec::with_capacity(out.len());
+    let mut rest = out;
+    while let Some(at) = find(rest, b"\x1b]") {
+        text.extend_from_slice(&rest[..at]);
+        // Ends at BEL or ST (`ESC \`), the only escape inside an OSC.
+        let osc = &rest[at + 2..];
+        rest = match osc.iter().position(|&b| b == 0x07 || b == 0x1b) {
+            Some(end) => {
+                let terminator = if osc[end] == 0x07 { 1 } else { 2 };
+                osc.get(end + terminator..).unwrap_or_default()
+            }
+            // Unterminated: the rest of the title is still to come.
+            None => &[],
+        };
+    }
+    text.extend_from_slice(rest);
+    text
+}
+
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     find(haystack, needle).is_some()
+}
+
+fn shows(out: &[u8], needle: &str) -> bool {
+    contains(&shown(out), needle.as_bytes())
 }
 
 /// Collects output until `done` holds for everything collected so far.
@@ -99,7 +126,7 @@ fn read_until(events: &Receiver<AttachEvent>, what: &str, done: impl Fn(&[u8]) -
 }
 
 fn read_until_text(events: &Receiver<AttachEvent>, needle: &str) -> Vec<u8> {
-    read_until(events, needle, |out| contains(out, needle.as_bytes()))
+    read_until(events, needle, |out| shows(out, needle))
 }
 
 /// Skips output until `want` arrives.
@@ -176,8 +203,8 @@ fn session_survives_detach_and_replays() {
     match second.events.recv_timeout(WAIT).unwrap() {
         AttachEvent::Output(replay) => {
             assert_eq!(replay.len(), second.replay_len);
-            assert!(contains(&replay, MARKER.as_bytes()));
-            assert!(contains(&replay, INPUT_ECHO.as_bytes()));
+            assert!(shows(&replay, MARKER));
+            assert!(shows(&replay, INPUT_ECHO));
         }
         other => panic!("expected the replay first, got {other:?}"),
     }
@@ -215,7 +242,7 @@ fn exit_code_is_reported_and_replayed() {
             AttachEvent::Closed => panic!("closed before the exit"),
         }
     }
-    assert!(contains(&out, BYE.as_bytes()), "output: {:?}", String::from_utf8_lossy(&out));
+    assert!(shows(&out, BYE), "output: {:?}", String::from_utf8_lossy(&out));
     drop(first);
 
     wait_for("the detach", || !client.list().unwrap()[0].attached);
@@ -225,7 +252,7 @@ fn exit_code_is_reported_and_replayed() {
     let again = client.attach(id, 80, 24).unwrap();
     assert_eq!(again.info.exit_code, Some(3));
     match again.events.recv_timeout(WAIT).unwrap() {
-        AttachEvent::Output(replay) => assert!(contains(&replay, BYE.as_bytes())),
+        AttachEvent::Output(replay) => assert!(shows(&replay, BYE)),
         other => panic!("expected the replay first, got {other:?}"),
     }
     assert_eq!(again.events.recv_timeout(WAIT).unwrap(), AttachEvent::Exited(3));

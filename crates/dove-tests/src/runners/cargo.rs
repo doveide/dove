@@ -1407,8 +1407,11 @@ mod tests {
             built.binaries.iter().map(|(target, _)| (target.package.as_str(), target.key.as_str())).collect();
         assert_eq!(targets, [("kestrel", "bin/tool"), ("kestrel", "lib"), ("falcon", "lib"), ("kestrel", "test/api")]);
         let (lib, exe) = &built.binaries[1];
+        // The package folder is the parent of cargo's `C:\…\Cargo.toml`,
+        // which only Windows reads as a path of folders.
+        #[cfg(windows)]
         assert_eq!(lib.dir, workspace().join("kestrel"));
-        assert_eq!(lib.src.as_deref(), Some(workspace().join(r"kestrel\src\lib.rs").as_path()));
+        assert_eq!(lib.src.as_deref(), Some(PathBuf::from(format!(r"{WORKSPACE}\kestrel\src\lib.rs")).as_path()));
         assert!(exe.to_string_lossy().ends_with(".exe"));
         assert!(built.artifacts.has_doctests);
         assert!(built.diagnostics.is_empty());
@@ -1437,6 +1440,9 @@ mod tests {
             })
             .collect();
         assert_eq!(doc.len(), 2);
+        // Doc tests belong to the package whose folder holds them: folders
+        // of `C:\…` paths only exist on Windows.
+        #[cfg(windows)]
         assert_eq!(doc[0].id, id("falcon", "doc", r"crates\falcon\src\lib.rs - double (line 3)"));
         assert_eq!((doc[0].module.as_str(), doc[0].name.as_str()), ("doc", "double (line 3)"));
         let location = doc[1].location.as_ref().expect("doc test location");
@@ -1474,9 +1480,11 @@ mod tests {
         let at = |path: &str, sources: &mut Sources| sources.locate(&src, path).map(|l| (l.path, l.line, l.col));
         assert_eq!(at("top", &mut sources), Some((src.clone(), 5, 1)));
         // The inline `mod tests` comes after a same-named function.
-        assert_eq!(at("grid::tests::resize", &mut sources), Some((dir.join(r"src\grid\mod.rs"), 6, 5)));
-        assert_eq!(at("parse::tests::words", &mut sources), Some((dir.join(r"src\parse.rs"), 3, 5)));
-        assert_eq!(at("parse::tests::gone", &mut sources), Some((dir.join(r"src\parse.rs"), 0, 0)));
+        let grid = dir.join("src").join("grid").join("mod.rs");
+        let parse = dir.join("src").join("parse.rs");
+        assert_eq!(at("grid::tests::resize", &mut sources), Some((grid, 6, 5)));
+        assert_eq!(at("parse::tests::words", &mut sources), Some((parse.clone(), 3, 5)));
+        assert_eq!(at("parse::tests::gone", &mut sources), Some((parse, 0, 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1497,8 +1505,14 @@ mod tests {
 
         assert_eq!(result(&events, &id("falcon", "lib", "tests::doubles")).outcome, Outcome::Passed);
         assert_eq!(result(&events, &id("kestrel", "lib", "grid::tests::resize_huge")).outcome, Outcome::Skipped);
-        assert_eq!(result(&events, &id("kestrel", "bin/tool", "tests::tool_works")).outcome, Outcome::Passed);
-        assert_eq!(result(&events, &id("kestrel", "test/api", "adds_through_api")).outcome, Outcome::Passed);
+        // Libtest's `Running … (target\debug\deps\tool-….exe)` lines name the
+        // binaries cargo reported at `C:\…`: their file names (and so their
+        // targets) only come out of those paths on Windows.
+        #[cfg(windows)]
+        {
+            assert_eq!(result(&events, &id("kestrel", "bin/tool", "tests::tool_works")).outcome, Outcome::Passed);
+            assert_eq!(result(&events, &id("kestrel", "test/api", "adds_through_api")).outcome, Outcome::Passed);
+        }
         let doc = result(&events, &id("kestrel", "doc", r"kestrel\src\lib.rs - add (line 8)"));
         assert_eq!(doc.outcome, Outcome::Passed);
         assert_eq!(doc.duration, None);
@@ -1520,11 +1534,14 @@ mod tests {
         assert_eq!(failure.expected, None);
         assert_eq!(words.output, ["parsing a word"]);
 
-        let api = result(&events, &id("kestrel", "test/api", "api_fails"));
-        let failure = api.failure.as_ref().expect("failure");
-        assert_eq!(failure.message, "assertion `left != right` failed");
-        assert_eq!(failure.location.as_ref().map(|l| l.line), Some(8));
-        assert!(api.output.is_empty());
+        #[cfg(windows)]
+        {
+            let api = result(&events, &id("kestrel", "test/api", "api_fails"));
+            let failure = api.failure.as_ref().expect("failure");
+            assert_eq!(failure.message, "assertion `left != right` failed");
+            assert_eq!(failure.location.as_ref().map(|l| l.line), Some(8));
+            assert!(api.output.is_empty());
+        }
 
         // Every test is announced (with its target's details) before its result.
         let discovered: Vec<&TestCase> = events
@@ -1535,8 +1552,11 @@ mod tests {
             })
             .collect();
         assert_eq!(discovered.len(), 13);
-        let tool = discovered.iter().find(|case| case.id == id("kestrel", "bin/tool", "tests::tool_works"));
-        assert_eq!(tool.map(|case| case.module.as_str()), Some("tool (bin)::tests"));
+        #[cfg(windows)]
+        {
+            let tool = discovered.iter().find(|case| case.id == id("kestrel", "bin/tool", "tests::tool_works"));
+            assert_eq!(tool.map(|case| case.module.as_str()), Some("tool (bin)::tests"));
+        }
         let lines = events.iter().filter(|event| matches!(event, TestEvent::Line(_))).count();
         let json = include_str!("../../fixtures/cargo/run_all.txt").lines().filter(|line| line.starts_with('{')).count();
         assert_eq!(lines, include_str!("../../fixtures/cargo/run_all.txt").lines().count() - json);
@@ -1600,7 +1620,10 @@ mod tests {
         let api = cases.iter().find(|case| case.id == id("kestrel", "test/api", "api_fails")).expect("api_fails");
         assert_eq!(api.module, "api");
         // The crate root comes from cargo's artifacts, so the test's file is known.
-        assert_eq!(api.location.as_ref().map(|l| l.path.clone()), Some(workspace().join(r"kestrel\tests\api.rs")));
+        assert_eq!(
+            api.location.as_ref().map(|l| l.path.clone()),
+            Some(PathBuf::from(format!(r"{WORKSPACE}\kestrel\tests\api.rs")))
+        );
     }
 
     #[test]
@@ -1753,6 +1776,7 @@ mod tests {
             .into_iter()
             .find(|(target, _)| target.key == "test/api")
             .expect("the api test binary");
+        let dir = target.dir.clone();
         let (crate_name, version) = built.artifacts.crates[&format!("kestrel{SEP}test/api")].clone();
         let binary = Binary {
             target,
@@ -1766,9 +1790,15 @@ mod tests {
         };
         assert_eq!(program, PathBuf::from(format!(r"{WORKSPACE}\target\debug\deps\api-0a1931bb78aab433.exe")));
         assert_eq!(args, ["api_fails", "--exact", "--nocapture"]);
-        assert_eq!(cwd, workspace().join("kestrel"));
+        assert_eq!(cwd, dir);
         let var = |name: &str| env.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str());
-        assert_eq!(var("CARGO_MANIFEST_DIR"), Some(format!(r"{WORKSPACE}\kestrel").as_str()));
+        // The package folder is the parent of cargo's `C:\…\Cargo.toml`,
+        // which only Windows reads as a path of folders.
+        #[cfg(windows)]
+        {
+            assert_eq!(dir, workspace().join("kestrel"));
+            assert_eq!(var("CARGO_MANIFEST_DIR"), Some(format!(r"{WORKSPACE}\kestrel").as_str()));
+        }
         assert_eq!(var("CARGO_PKG_NAME"), Some("kestrel"));
         assert_eq!(var("CARGO_CRATE_NAME"), Some("api"));
         assert_eq!(var("CARGO_PKG_VERSION"), Some("0.1.0"));

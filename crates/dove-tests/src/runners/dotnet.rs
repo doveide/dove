@@ -927,6 +927,11 @@ mod tests {
         PathBuf::from(ROOT)
     }
 
+    /// A test project at a path every OS reads as one (unlike the
+    /// fixtures' `C:\…`).
+    const PROJECT: &str = "/src/calc/Calc.Tests/Calc.Tests.csproj";
+    const PROJECT_DIR: &str = "/src/calc/Calc.Tests";
+
     fn run(text: &str, trx: Option<&str>) -> Vec<TestEvent> {
         let report = report_path();
         if let Some(trx) = trx {
@@ -1036,10 +1041,11 @@ mod tests {
         assert_eq!(failure.message, "Assert.Equal() Failure: Values differ\nExpected: 10000\nActual:   9976");
         assert_eq!(failure.expected.as_deref(), Some("10000"));
         assert_eq!(failure.actual.as_deref(), Some("9976"));
-        assert_eq!(
-            failure.location,
-            Some(Location::new(r"C:\src\calc\Calc.Tests\CalculatorTests.cs", 42, 0))
-        );
+        let location = failure.location.as_ref().expect("a location");
+        assert_eq!((location.line, location.col), (42, 0));
+        // The stack names the file by its absolute path, `C:\…` here.
+        #[cfg(windows)]
+        assert_eq!(location.path, Path::new(r"C:\src\calc\Calc.Tests\CalculatorTests.cs"));
         assert_eq!(failed.output[..2], ["multiplying 100 by 100", "done"]);
         assert_eq!(failed.output[2], "Stack trace:");
         assert!(failed.output[3].starts_with("at Calc.Tests.CalculatorTests.Multiply_Large()"));
@@ -1069,10 +1075,10 @@ mod tests {
         let failure = results[0].failure.as_ref().expect("a failure");
         assert_eq!(failure.expected.as_deref(), Some("10000"));
         assert_eq!(failure.actual.as_deref(), Some("9976"));
-        assert_eq!(
-            failure.location,
-            Some(Location::new(r"C:\src\shapes\Shapes.Tests\AreaTests.cs", 18, 0))
-        );
+        let location = failure.location.as_ref().expect("a location");
+        assert_eq!((location.line, location.col), (18, 0));
+        #[cfg(windows)]
+        assert_eq!(location.path, Path::new(r"C:\src\shapes\Shapes.Tests\AreaTests.cs"));
         assert_eq!(results[2].output, ["scaling 3"]);
         assert!(parse_trx("<TestRun", Path::new(ROOT)).is_err());
     }
@@ -1108,6 +1114,8 @@ mod tests {
         assert_eq!(error.code.as_deref(), Some("CS1002"));
         assert_eq!(error.message, "; expected");
         assert_eq!((error.line, error.col), (23, 35));
+        // MSBuild names the file by its absolute path, `C:\…` here.
+        #[cfg(windows)]
         assert!(error.path.as_deref().is_some_and(|path| path.ends_with("CalculatorTests.cs")));
         assert!(finished(&events).is_empty());
 
@@ -1143,13 +1151,13 @@ mod tests {
 
     #[test]
     fn plans_all_or_a_filter() {
-        let project = project(Path::new(r"C:\dotnet\dotnet.exe"), Path::new(r"C:\src\calc\Calc.Tests\Calc.Tests.csproj"));
+        let project = project(Path::new(r"C:\dotnet\dotnet.exe"), Path::new(PROJECT));
         assert_eq!(project.name, "Calc.Tests");
-        assert_eq!(project.root, root());
+        assert_eq!(project.root, Path::new(PROJECT_DIR));
 
         let plan = DotnetRunner.plan(&project, Selection::All).expect("a plan");
         let args = &plan.steps[0].args;
-        assert_eq!(args[..2], ["test", r"C:\src\calc\Calc.Tests\Calc.Tests.csproj"]);
+        assert_eq!(args[..2], ["test", PROJECT]);
         assert_eq!(args[2], "--logger");
         assert!(args[3].starts_with("trx;LogFileName=") && args[3].ends_with(".trx"));
         assert_eq!(args[4..], ["--logger", "console;verbosity=normal"]);
@@ -1184,19 +1192,19 @@ mod tests {
     #[test]
     fn debug_target_is_the_waiting_host_command() {
         let dotnet = std::env::current_exe().expect("the test binary");
-        let project = project(&dotnet, Path::new(r"C:\src\calc\Calc.Tests\Calc.Tests.csproj"));
+        let project = project(&dotnet, Path::new(PROJECT));
         let case = case("Calc.Tests.CalculatorTests.Divide(a: 10, b: 2, expected: 5)");
         let target = DotnetRunner.debug_target(&project, &case).expect("a target");
         let DebugTarget::DotnetHost { command } = target else {
             panic!("a dotnet host target: {target:?}");
         };
         assert_eq!(command.program, dotnet);
-        assert_eq!(command.cwd, root());
+        assert_eq!(command.cwd, Path::new(PROJECT_DIR));
         assert_eq!(
             command.args,
             [
                 "test",
-                r"C:\src\calc\Calc.Tests\Calc.Tests.csproj",
+                PROJECT,
                 "--filter",
                 r"FullyQualifiedName=Calc.Tests.CalculatorTests.Divide\(a: 10%2C b: 2%2C expected: 5\)|FullyQualifiedName=Calc.Tests.CalculatorTests.Divide",
             ]
