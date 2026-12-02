@@ -555,14 +555,18 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
         let done = |tool: &str| results(ctx).iter().any(|(called, _)| called == tool);
         if children.contains("`researcher`") {
             // The research lead: tells the build lead what it found (they can
-            // talk), hands the questions out, then reports.
+            // talk), hands the questions out, then reports. Its prompt names
+            // the peers there when it joined; a build lead that started later
+            // shows in `agents`.
             if !done("message") {
-                let roster = system(ctx);
+                let agents: Vec<String> = results(ctx).into_iter().filter(|(called, _)| called == "agents").map(|(_, text)| text).collect();
+                let roster = format!("{}\n{}", system(ctx), agents.join("\n"));
                 let build = roster.split('@').skip(1).map(|rest| rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>()).find(|peer| peer.to_lowercase().starts_with("build"));
                 seen.lock().unwrap().push(build.clone().unwrap_or_default());
-                if let Some(build) = build {
-                    return tool("message", json!({ "to": format!("@{build}"), "body": "zstd 1.5 has the streaming API we need" }));
-                }
+                return match build {
+                    Some(build) => tool("message", json!({ "to": format!("@{build}"), "body": "zstd 1.5 has the streaming API we need" })),
+                    None => tool("agents", json!({})),
+                };
             }
             return match done("task") {
                 false => tool("task", json!({ "context": "", "blocking": true, "tasks": [
@@ -574,12 +578,16 @@ fn research_build_runs_two_swarms_into_wait_for_all() {
             };
         }
         if children.contains("`tests_agent`") {
-            return match done("task") {
-                false => tool("task", json!({ "context": "", "blocking": true, "tasks": [
+            // The build lead stays until the research lead's message is in,
+            // so it is there to be found.
+            let heard = user_texts(ctx).into_iter().chain(results(ctx).into_iter().map(|(_, text)| text)).any(|text| text.contains("zstd 1.5 has the streaming API"));
+            return match (done("task"), heard) {
+                (false, _) => tool("task", json!({ "context": "", "blocking": true, "tasks": [
                     { "name": "Coder1", "agent": "cpp_coder", "task": "CODE: add zstd to the loader" },
                     { "name": "Tests1", "agent": "tests_agent", "task": "TEST: cover zstd assets" },
                 ]})),
-                true => tool("yield", json!({ "result": "Build: the loader decompresses zstd assets." })),
+                (true, false) => tool("inbox", json!({ "wait_seconds": 30 })),
+                (true, true) => tool("yield", json!({ "result": "Build: the loader decompresses zstd assets." })),
             };
         }
         if system(ctx).contains("Say what was built") {
