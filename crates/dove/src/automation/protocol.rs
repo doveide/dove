@@ -9,7 +9,9 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{Keystroke, Modifiers, MouseButton, NavigationDirection, OperatingSystem};
+#[cfg(windows)]
+use gpui_kit::{MouseButton, NavigationDirection};
+use gpui_kit::{Keystroke, Modifiers, OperatingSystem};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -155,6 +157,7 @@ pub enum Point {
     Pair(f32, f32),
 }
 
+#[cfg(windows)]
 impl Point {
     pub fn xy(self) -> (f32, f32) {
         match self {
@@ -174,6 +177,7 @@ pub enum Button {
     Forward,
 }
 
+#[cfg(windows)]
 impl Button {
     pub fn to_gpui(self) -> MouseButton {
         match self {

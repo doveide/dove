@@ -301,9 +301,8 @@ pub fn find_adapter(config: &mut LaunchConfig) -> Result<AdapterCommand, Adapter
         .iter()
         .copied()
         .find(|&other| install::installable(other))
-        .map(|other| {
+        .inspect(|&other| {
             config.adapter = other;
-            other
         })
         .unwrap_or(config.adapter))
 }

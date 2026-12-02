@@ -244,10 +244,7 @@ impl FlowPanel {
         {
             return false;
         }
-        if filter.agents && self.store.read(cx).agents(card, cx).is_empty() {
-            return false;
-        }
-        true
+        !(filter.agents && self.store.read(cx).agents(card, cx).is_empty())
     }
 
     /// Show `key` in the card pane, opening it beside the board.
@@ -949,7 +946,7 @@ impl FlowPanel {
         let t = tokens(cx);
         let selected = self.store.read(cx).selected().map(str::to_string);
         let mut cards: Vec<&Card> = board.cards.iter().filter(|card| self.visible(card, cx)).collect();
-        cards.sort_by(|a, b| b.updated.cmp(&a.updated));
+        cards.sort_by_key(|card| std::cmp::Reverse(card.updated));
         let today = Local::now().date_naive();
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_day: Option<Option<chrono::NaiveDate>> = None;

@@ -333,7 +333,7 @@ fn shown(value: &Json) -> String {
     match value {
         Json::String(text) if text.chars().count() > SHOWN_CHARS => {
             let cut: String = text.chars().take(SHOWN_CHARS).collect();
-            format!("{}…\"", &Json::String(cut).to_string().trim_end_matches('"'))
+            format!("{}…\"", Json::String(cut).to_string().trim_end_matches('"'))
         },
         Json::Object(_) => "an object".into(),
         Json::Array(_) => "an array".into(),

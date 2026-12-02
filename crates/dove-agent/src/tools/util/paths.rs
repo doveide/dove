@@ -120,11 +120,10 @@ pub fn display_path(cwd: &Path, path: &Path) -> String {
     if full.len() == base.len() && same(&full, base) {
         return ".".to_owned();
     }
-    if full.len() > base.len() && full.is_char_boundary(base.len()) && same(&full[..base.len()], base) {
-        if let Some(rest) = full[base.len()..].strip_prefix('/') {
+    if full.len() > base.len() && full.is_char_boundary(base.len()) && same(&full[..base.len()], base)
+        && let Some(rest) = full[base.len()..].strip_prefix('/') {
             return if rest.is_empty() { ".".to_owned() } else { rest.to_owned() };
         }
-    }
     full
 }
 

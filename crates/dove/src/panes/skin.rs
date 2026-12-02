@@ -1013,7 +1013,7 @@ impl DoveTabs {
                     let tool = &tools[ix];
                     let run = tools.clone();
                     Button::new(tool.id)
-                        .icon(tool.icon.clone())
+                        .icon(tool.icon)
                         .small()
                         .ghost()
                         .tab_stop(false)
@@ -1052,7 +1052,7 @@ impl DoveTabs {
                                 let run = tools.clone();
                                 menu = menu.item(
                                     PopupMenuItem::new(tool.label)
-                                        .icon(tool.icon.clone())
+                                        .icon(tool.icon)
                                         .on_click(move |_, window, cx| (run[ix].run)(window, cx)),
                                 );
                             }

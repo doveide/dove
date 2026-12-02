@@ -374,7 +374,7 @@ fn a_suggestion_is_drafted_once_kept_and_saved_or_dismissed_by_the_user() {
     assert_eq!(suggestion.summary, "rewind `rm -rf build` in bash");
     assert_eq!(suggestion.anchor.as_deref(), Some("t1"));
     assert!(suggestion.text.contains("rm\\\\s+-rf\\\\s+build") && suggestion.text.ends_with("run `cargo clean` instead.\n"), "{}", suggestion.text);
-    assert_eq!(learn::suggestions(&agent_dir, Some(&cwd)), [suggestion.clone()]);
+    assert_eq!(learn::suggestions(&agent_dir, Some(&cwd)), std::slice::from_ref(&suggestion));
     assert!(learn::suggestions(&agent_dir, Some(&dir.join("elsewhere"))).is_empty());
 
     // The same correction again: nothing new is drafted.

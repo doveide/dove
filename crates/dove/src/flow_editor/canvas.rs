@@ -112,7 +112,7 @@ pub enum CanvasEvent {
     /// Something the user tried was refused ("‘result’ can't connect to ‘start’").
     Notice(SharedString),
     /// The live view: an agent copy double-clicked (open its watch tab).
-    OpenCopy { node: Arc<str>, agent: Arc<str> },
+    OpenCopy { agent: Arc<str> },
 }
 
 /// The end of a connect drag that stays put.
@@ -327,10 +327,7 @@ impl FlowCanvas {
         }
     }
 
-    pub fn doc(&self) -> &Entity<FlowDoc> {
-        &self.doc
-    }
-
+    #[cfg(windows)]
     pub fn viewport(&self) -> Viewport {
         self.view
     }
@@ -663,7 +660,7 @@ impl FlowCanvas {
             if let Some((agent, _)) = run.nodes.get(&path).and_then(|state| {
                 state.copies.iter().find(|(_, state)| *state == NodeState::Running).or(state.copies.first())
             }) {
-                cx.emit(CanvasEvent::OpenCopy { node: path.clone(), agent: agent.clone() });
+                cx.emit(CanvasEvent::OpenCopy { agent: agent.clone() });
             }
         }
     }
@@ -1190,7 +1187,7 @@ impl Render for FlowCanvas {
                     }
                 }
                 for at in anchors {
-                    port_shapes.push(PortShape { at, ty: slot.port.ty, dir: slot.port.dir, lit, dimmed });
+                    port_shapes.push(PortShape { at, ty: slot.port.ty, lit, dimmed });
                 }
             }
         }

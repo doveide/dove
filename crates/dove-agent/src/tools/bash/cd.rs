@@ -55,13 +55,12 @@ pub(crate) fn leading_cd(command: &str, backslash_escapes: bool) -> Option<(Stri
     let tail = body[end..].trim_start_matches([' ', '\t']);
     let rest = if let Some(rest) = tail.strip_prefix("&&") {
         rest
-    } else if let Some(rest) = tail.strip_prefix(';') {
+    } else {
+        let rest = tail.strip_prefix(';')?;
         if rest.starts_with([';', '&']) {
             return None;
         }
         rest
-    } else {
-        return None;
     };
     let rest = rest.trim();
     (!rest.is_empty()).then_some((dir, rest))

@@ -261,7 +261,7 @@ pub fn migrate(
     if !stored.seeded {
         stored.seeded = true;
         let mut all: Vec<RecentProject> = stored.recent.drain(..).chain(seed()).collect();
-        all.sort_by(|a, b| b.opened.cmp(&a.opened));
+        all.sort_by_key(|project| std::cmp::Reverse(project.opened));
         for project in all {
             if !stored.recent.iter().any(|kept| same_path(&kept.path, &project.path)) {
                 stored.recent.push(project);
@@ -317,7 +317,7 @@ pub fn seed_from_layouts(
             found.push(RecentProject { path: root, opened });
         }
     }
-    found.sort_by(|a, b| b.opened.cmp(&a.opened));
+    found.sort_by_key(|project| std::cmp::Reverse(project.opened));
     found.truncate(MAX_RECENT);
     found
 }

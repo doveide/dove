@@ -1027,7 +1027,7 @@ fn key(root: &Path) -> String {
 /// may be newer): newest first, without repeats.
 fn merge_recent(stored: &[RecentProject], ours: &[RecentProject]) -> Vec<RecentProject> {
     let mut all: Vec<RecentProject> = ours.iter().chain(stored).cloned().collect();
-    all.sort_by(|a, b| b.opened.cmp(&a.opened));
+    all.sort_by_key(|project| std::cmp::Reverse(project.opened));
     let mut out: Vec<RecentProject> = Vec::with_capacity(all.len());
     for project in all {
         if !out.iter().any(|kept| model::same_path(&kept.path, &project.path)) {

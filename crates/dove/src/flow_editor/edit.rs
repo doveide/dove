@@ -230,17 +230,6 @@ impl Edit {
             }
         }
     }
-
-    /// Whether this edit changes the graph's shape (nodes, wires, swarms),
-    /// not only positions or fields: the canvas re-lays out wires either way,
-    /// but only these clear a selection of what's gone.
-    pub fn is_structural(&self) -> bool {
-        match self {
-            Edit::Insert { .. } | Edit::Remove { .. } | Edit::PutSwarm { .. } | Edit::Replace { .. } => true,
-            Edit::Batch(edits) => edits.iter().any(Edit::is_structural),
-            _ => false,
-        }
-    }
 }
 
 /// Fresh node, wire and swarm ids: `n<k>`, `w<k>` above every one in use

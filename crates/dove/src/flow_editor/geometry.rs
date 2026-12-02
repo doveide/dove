@@ -124,12 +124,12 @@ impl Default for Viewport {
 
 impl Viewport {
     /// A world point in canvas-local screen px.
-    pub fn to_screen(&self, p: Pos) -> Pos {
+    pub fn to_screen(self, p: Pos) -> Pos {
         [self.pan[0] + p[0] * self.zoom, self.pan[1] + p[1] * self.zoom]
     }
 
     /// A canvas-local screen point in world units.
-    pub fn to_world(&self, s: Pos) -> Pos {
+    pub fn to_world(self, s: Pos) -> Pos {
         [(s[0] - self.pan[0]) / self.zoom, (s[1] - self.pan[1]) / self.zoom]
     }
 
@@ -696,22 +696,6 @@ pub fn fit_title(card: &mut Card, chip: Option<f32>) {
     card.size[0] = width;
 }
 
-/// Every node of a graph laid out, in drawing order, with which ports are wired.
-pub fn cards(flow: &Flow, graph: &dove_flow::model::Graph, reveal: &dyn Fn(&Node) -> bool) -> Vec<Card> {
-    graph
-        .nodes
-        .iter()
-        .map(|node| {
-            let wired = |port: &PortId| {
-                graph.wires.iter().any(|wire| {
-                    (wire.from.node == node.id && &wire.from.port == port) || (wire.to.node == node.id && &wire.to.port == port)
-                })
-            };
-            card(&flow.swarms, node, &wired, reveal(node), &[])
-        })
-        .collect()
-}
-
 /// A node's card as it sits on the canvas, without wires (for sizes).
 pub fn card_size(flow: &Flow, node: &Node) -> [f32; 2] {
     let graph_has = |graph: &dove_flow::model::Graph| graph.node(&node.id).is_some_and(|found| found == node);
@@ -795,20 +779,21 @@ pub fn retry_path(from: Pos, to: Pos, top: f32) -> WirePath {
     let left = to[0].min(from[0]) - RETRY_OUT;
     let r_down = r.min((from[1] - y).abs() / 2.).max(1.);
     let r_up = r.min((to[1] - y).abs() / 2.).max(1.);
-    let mut segments = Vec::new();
-    // Out to the right…
-    segments.push(line(from, [right - r_down, from[1]]));
-    segments.push(corner([right - r_down, from[1]], [right, from[1] - r_down], [right, from[1]]));
-    // …up…
-    segments.push(line([right, from[1] - r_down], [right, y + r]));
-    segments.push(corner([right, y + r], [right - r, y], [right, y]));
-    // …across…
-    segments.push(line([right - r, y], [left + r, y]));
-    segments.push(corner([left + r, y], [left, y + r], [left, y]));
-    // …down, and into the input.
-    segments.push(line([left, y + r], [left, to[1] - r_up]));
-    segments.push(corner([left, to[1] - r_up], [left + r_up, to[1]], [left, to[1]]));
-    segments.push(line([left + r_up, to[1]], to));
+    let segments = vec![
+        // Out to the right…
+        line(from, [right - r_down, from[1]]),
+        corner([right - r_down, from[1]], [right, from[1] - r_down], [right, from[1]]),
+        // …up…
+        line([right, from[1] - r_down], [right, y + r]),
+        corner([right, y + r], [right - r, y], [right, y]),
+        // …across…
+        line([right - r, y], [left + r, y]),
+        corner([left + r, y], [left, y + r], [left, y]),
+        // …down, and into the input.
+        line([left, y + r], [left, to[1] - r_up]),
+        corner([left, to[1] - r_up], [left + r_up, to[1]], [left, to[1]]),
+        line([left + r_up, to[1]], to),
+    ];
     WirePath { segments, label_at: [(left + right) / 2., y] }
 }
 
@@ -850,18 +835,6 @@ fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
 pub fn distance(path: &WirePath, p: Pos) -> f32 {
     let points = sample(path);
     points.windows(2).map(|pair| distance_to_segment(p, pair[0], pair[1])).fold(f32::INFINITY, f32::min)
-}
-
-/// The bounding box of a path's control polygon (covers the curve).
-pub fn path_bounds(path: &WirePath) -> Rect {
-    let mut rect: Option<Rect> = None;
-    for segment in &path.segments {
-        for point in segment {
-            let one = Rect { x: point[0], y: point[1], w: 0., h: 0. };
-            rect = Some(rect.map_or(one, |rect| rect.union(&one)));
-        }
-    }
-    rect.unwrap_or_default()
 }
 
 /// The port type a wire of `kind` joins (for colour).

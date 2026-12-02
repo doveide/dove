@@ -217,7 +217,7 @@ fn stdio_child() {
         _ => false,
     };
     if mode == "grandchild" {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["mcp::tests::sleeper_child", "--exact", "--nocapture"])
             .env("DOVE_MCP_TEST_SLEEPER", "1")
             .env_remove("DOVE_MCP_TEST_SERVER")
@@ -227,6 +227,9 @@ fn stdio_child() {
             .spawn()
             .unwrap();
         std::fs::write(dir.join("grandchild.pid"), child.id().to_string()).unwrap();
+        // Reaped in the background: the server serves on while it runs, and
+        // the test checks it ends with the server.
+        std::thread::spawn(move || child.wait());
     }
     eprintln!("dove test server starting");
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -711,7 +714,7 @@ fn a_stale_token_is_reported_once_and_the_fresh_one_connects() {
     let hub = McpHub::start(vec![remote(&server.url)], vec![], Some(auth.clone() as Arc<dyn super::McpAuth>));
     hub.wait_ready(Duration::from_secs(20));
     assert_eq!(status(&hub, "remote"), McpStatus::Connected);
-    assert_eq!(*auth.rejected.lock().unwrap(), [server.url.clone()]);
+    assert_eq!(*auth.rejected.lock().unwrap(), std::slice::from_ref(&server.url));
     let harness = Harness::new();
     assert_eq!(harness.text(&harness.run(find(&hub, "mcp__remote_increment").as_ref(), json!({}))), "1");
     hub.shutdown(Duration::from_secs(2));

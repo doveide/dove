@@ -3136,7 +3136,7 @@ fn an_isolated_worker_edits_its_copy_and_merges_back() {
         })
         .collect();
     let done = edits.iter().rev().find(|call| call.status == ToolStatus::Done).expect("the write's final update");
-    assert_eq!(done.locations, [main_path.clone()]);
+    assert_eq!(done.locations, std::slice::from_ref(&main_path));
     assert_eq!(done.diff.as_ref().map(|diff| diff.path.clone()), Some(main_path));
     // The lead reads what merged; the copy is gone.
     let last = h.requests().pop().unwrap();
@@ -4755,8 +4755,8 @@ fn auto_helpers(config: Json) -> Vec<(String, Option<dove_llm::Effort>)> {
     h.until_status(Status::Idle);
     h.send(prompt("build the chat client and its docs"));
     h.until_status(Status::Done);
-    let efforts = efforts.lock().unwrap().clone();
-    efforts
+    
+    efforts.lock().unwrap().clone()
 }
 
 #[test]

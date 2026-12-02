@@ -170,6 +170,7 @@ impl GuardsPage {
     /// For scripted screenshots: whether the editor is open, the live
     /// test's verdict, and the window-px centres of the controls a script
     /// clicks, from the last paint.
+    #[cfg(windows)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
         let targets: serde_json::Map<String, serde_json::Value> = self
             .targets
@@ -1562,6 +1563,6 @@ mod tests {
         let stats = GuardStats { guard: "g".into(), fires: 7, rewinds: 2, pauses: 1, false_alarms: 1, ..Default::default() };
         assert_eq!(stats_text(Some(&stats)), "7 fires · 2 rewinds · 1 pause · 1 false alarm");
         assert_eq!(stats_text(None), "hasn't fired");
-        assert_eq!(ago(0).ends_with("d ago"), true);
+        assert!(ago(0).ends_with("d ago"));
     }
 }

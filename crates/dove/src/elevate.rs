@@ -19,13 +19,12 @@ use std::{
 use crate::projects::instance::Args;
 
 /// Make sure this process runs as administrator: relaunch elevated and
-/// exit when it doesn't. Returns when it does (or elevation doesn't apply).
+/// exit when it doesn't. Returns when it does (or under automation).
+#[cfg(windows)]
 pub fn ensure(args: &Args, cwd: &Path, automation: bool) {
-    if !cfg!(windows) || automation {
-        return;
+    if !automation {
+        win::ensure(&relaunch_args(args, cwd));
     }
-    #[cfg(windows)]
-    win::ensure(&relaunch_args(args, cwd));
 }
 
 /// The arguments for the elevated relaunch: the same flags and (resolved)

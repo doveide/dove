@@ -127,7 +127,7 @@ pub(super) fn salvage_files(raw: &str) -> Option<(Json, Option<String>)> {
                 let fault = at + offset(&raw[at..], &error);
                 // The next entry starts at the next `{"path"` past the break.
                 let next = next_entry(raw, fault.max(at + 1));
-                let end = next.map_or(raw.len(), |next| next);
+                let end = next.unwrap_or(raw.len());
                 // The entry on its own (its closers dropped), repaired.
                 let piece = raw[at..end].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ']' | '}'));
                 let fixed = repair(piece);

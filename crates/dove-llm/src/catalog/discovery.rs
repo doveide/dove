@@ -369,7 +369,7 @@ impl Found {
         let limit_out = positive(limits.and_then(|limits| limits.get("max_output_tokens")));
         let context_window = positive(entry.get("max_model_len"))
             .or_else(|| positive(entry.get("context_length")))
-            .or_else(|| Some(limit_in?.checked_add(limit_out?)?));
+            .or_else(|| limit_in?.checked_add(limit_out?));
         let max_tokens = limit_out
             .or_else(|| positive(entry.get("max_output_tokens")))
             .or_else(|| positive(entry.get("max_completion_tokens")))

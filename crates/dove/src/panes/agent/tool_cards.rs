@@ -241,7 +241,7 @@ impl AgentPanel {
             let label = |text: &'static str| div().text_size(px(12.)).text_color(t.text_muted).child(text);
             let frames = card.stack.iter().take(LIST_ROWS).enumerate().map(|(n, frame)| {
                 let place = frame.location.clone();
-                let shown = frame.location.as_ref().map_or_else(|| frame.place.clone(), |place| short_place(place));
+                let shown = frame.location.as_ref().map_or_else(|| frame.place.clone(), short_place);
                 h_flex()
                     .id(ElementId::NamedInteger("tool-card-frame".into(), ((ix as u64) << 8) | n as u64))
                     .w_full()

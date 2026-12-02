@@ -64,10 +64,9 @@ fn checkbox(line: &str) -> Option<(usize, bool, &str)> {
     let rest = rest.trim_start();
     let (done, text) = if let Some(text) = rest.strip_prefix("[ ]") {
         (false, text)
-    } else if let Some(text) = rest.strip_prefix("[x]").or_else(|| rest.strip_prefix("[X]")) {
-        (true, text)
     } else {
-        return None;
+        let text = rest.strip_prefix("[x]").or_else(|| rest.strip_prefix("[X]"))?;
+        (true, text)
     };
     Some((indent, done, text.trim()))
 }

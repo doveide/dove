@@ -609,11 +609,10 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
     }
     // Pull sources down next to their nearest successor.
     for &v in topo.iter().rev() {
-        if sources[v] {
-            if let Some(r) = succ[v].iter().map(|&(t, len)| rank[t] - len).min() {
+        if sources[v]
+            && let Some(r) = succ[v].iter().map(|&(t, len)| rank[t] - len).min() {
                 rank[v] = r;
             }
-        }
     }
     let low = rank.iter().copied().min().unwrap_or(0);
     rank.iter_mut().for_each(|r| *r -= low);
@@ -819,7 +818,7 @@ fn layered(sizes: &[(f32, f32)], loop_extra: &[f32], edges: &[LEdge], dir: Direc
                         let m = mpos[node.layer];
                         points.push(to_xy(m - node.thick / 2., coord[v]));
                         points.push(to_xy(m + node.thick / 2., coord[v]));
-                    } else if node.layer % 2 == 0 {
+                    } else if node.layer.is_multiple_of(2) {
                         points.push(at(v));
                     }
                 }

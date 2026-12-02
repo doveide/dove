@@ -40,6 +40,8 @@ pub struct FlowView {
 #[derive(Clone, Debug)]
 pub struct RunView {
     pub id: RunId,
+    /// Read only by the automation harness's `state`.
+    #[cfg(windows)]
     pub trigger: NodePath,
     /// When it started here (for the header's clock).
     pub started: Instant,
@@ -158,9 +160,11 @@ impl FlowView {
     }
 
     fn apply_run(&mut self, event: FlowEvent, now: Instant) -> bool {
-        let fresh = |id: RunId, trigger: NodePath, limit_usd: Option<f64>, replayed: bool| RunView {
+        let fresh = |id: RunId, limit_usd: Option<f64>, replayed: bool| RunView {
             id,
-            trigger,
+            // A replayed run's trigger isn't known; `RunStarted` sets it.
+            #[cfg(windows)]
+            trigger: NodePath::from(""),
             started: now,
             limit_usd,
             spent_usd: 0.,
@@ -172,8 +176,21 @@ impl FlowView {
             finished: None,
             replayed,
         };
-        if let FlowEvent::RunStarted { run, trigger, at: _, budget_usd } = event {
-            self.run = Some(fresh(run, trigger, budget_usd, false));
+        if let FlowEvent::RunStarted {
+            run,
+            #[cfg(windows)]
+            trigger,
+            #[cfg(not(windows))]
+            trigger: _,
+            at: _,
+            budget_usd,
+        } = event
+        {
+            self.run = Some(RunView {
+                #[cfg(windows)]
+                trigger,
+                ..fresh(run, budget_usd, false)
+            });
             return true;
         }
         // A resumed chat replays its last run's node states without a
@@ -181,7 +198,7 @@ impl FlowView {
         if let FlowEvent::Node { run, .. } = &event
             && self.run.as_ref().is_none_or(|current| current.id != *run && (current.finished.is_some() || current.replayed))
         {
-            self.run = Some(fresh(run.clone(), NodePath::from(""), None, true));
+            self.run = Some(fresh(run.clone(), None, true));
         }
         let Some(current) = self.run.as_mut() else { return false };
         // Another run's straggler (none should come after RunFinished).
@@ -252,28 +269,9 @@ impl RunView {
         }
     }
 
-    /// Some node is running (the canvas animates only then).
-    pub fn any_running(&self) -> bool {
-        self.live()
-            && self
-                .nodes
-                .values()
-                .any(|node| node.state == NodeState::Running || node.copies.iter().any(|(_, state)| *state == NodeState::Running))
-    }
-
     /// The pulses still showing at `now`.
     pub fn live_pulses(&self, now: Instant) -> impl Iterator<Item = &WirePulse> {
         self.pulses.iter().filter(move |pulse| now.saturating_duration_since(pulse.at) < PULSE_LIFE)
-    }
-
-    /// When the newest pulse fades (the view redraws once then).
-    pub fn next_fade(&self, now: Instant) -> Option<Duration> {
-        self.live_pulses(now).map(|pulse| PULSE_LIFE.saturating_sub(now.saturating_duration_since(pulse.at))).min()
-    }
-
-    /// The node whose copy `agent` is.
-    pub fn node_of(&self, agent: &str) -> Option<&NodePath> {
-        self.agents.iter().find(|(known, _)| &**known == agent).map(|(_, node)| node)
     }
 
     /// The node waiting on the user, if any (an Ask me first, a paused budget).
@@ -366,7 +364,6 @@ mod tests {
         let flow = view.as_ref().unwrap();
         let current = flow.run.as_ref().unwrap();
         assert!(flow.running());
-        assert!(current.any_running());
         assert_eq!(current.nodes["n3"].progress, Some((9, 12)));
         assert_eq!(current.nodes["n3"].spend_usd, 0.31);
         assert_eq!(current.nodes["n5"].detail.as_deref(), Some("1 of 2 arrived"));
@@ -374,12 +371,11 @@ mod tests {
             current.nodes["n3/n2"].copies,
             vec![(Arc::from("Researcher"), NodeState::Done), (Arc::from("Researcher2"), NodeState::Queued)]
         );
-        assert_eq!(current.node_of("Researcher2").map(|node| &**node), Some("n3/n2"));
+        assert!(current.agents.iter().any(|(agent, node)| &**agent == "Researcher2" && &**node == "n3/n2"));
         assert_eq!(current.agents.len(), 2);
         assert_eq!(current.spent_usd, 0.84);
         assert_eq!(current.live_pulses(now).count(), 1);
         assert_eq!(current.live_pulses(now + PULSE_LIFE).count(), 0, "pills fade after 4 s");
-        assert_eq!(current.next_fade(now + Duration::from_secs(1)), Some(Duration::from_secs(3)));
 
         // A paused budget needs the user; continuing clears it.
         let paused = FlowEvent::Budget { run: r.clone(), total_usd: 10.02, limit_usd: 10., state: BudgetState::Paused };
@@ -398,7 +394,6 @@ mod tests {
         let flow = view.as_ref().unwrap();
         let current = flow.run.as_ref().unwrap();
         assert!(!flow.running());
-        assert!(!current.any_running(), "0 frames once finished");
         assert_eq!(current.elapsed(now + Duration::from_secs(500)), Duration::from_secs(72));
         assert_eq!(current.spent_usd, 10.4);
         assert!(current.pulses.is_empty());
@@ -444,7 +439,6 @@ mod tests {
         assert!(last.replayed);
         assert_eq!(last.nodes.len(), 2);
         assert!(!flow.running(), "a replay isn't a run going on");
-        assert!(!last.any_running(), "0 frames: nothing animates");
         // A new run replaces it.
         FlowView::apply(&mut view, FlowEvent::RunStarted { run: run("next"), trigger: "n1".into(), at: 0, budget_usd: None }, now);
         assert!(view.as_ref().unwrap().running());

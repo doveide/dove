@@ -1271,6 +1271,7 @@ impl Inspector {
     /// null) and the window-px centres of the controls a script clicks, from
     /// the last paint: `tool-chip`, `tools-back`, `report-back`,
     /// `server:<name>`, `destination:<server>`, `add-destination`.
+    #[cfg(windows)]
     pub fn automation_state(&self, _: &App) -> Json {
         let sheet = if self.tools.is_some() {
             Json::from("tools")

@@ -200,7 +200,7 @@ impl ProfilePanel {
             if let Ok(Ok(Some(paths))) = picked.await
                 && let Some(path) = paths.into_iter().next()
             {
-                let _ = store.update(cx, |store, cx| {
+                store.update(cx, |store, cx| {
                     if compare {
                         store.compare_with(path, cx);
                     } else {
@@ -248,7 +248,7 @@ impl ProfilePanel {
 
     /// Open `func`'s source at its hottest line.
     fn open_source(&mut self, func: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, line)) = source_location(&self.store.read(cx), func) else {
+        let Some((path, line)) = source_location(self.store.read(cx), func) else {
             return;
         };
         let workspace = self.deps.workspace.clone();
@@ -259,7 +259,7 @@ impl ProfilePanel {
 
     /// Ask the default agent why `func` is hot, with the numbers.
     fn ask_agent(&mut self, func: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = agent_prompt(&self.store.read(cx), func) else {
+        let Some(prompt) = agent_prompt(self.store.read(cx), func) else {
             return;
         };
         let workspace = self.deps.workspace.clone();
@@ -1592,11 +1592,10 @@ impl ProfilePanel {
             .child(mono_cell(analysis::format_percent(n.self_weight / total), 56., t.text_muted, &t))
             .child(mono_cell(analysis::format_time(n.total), 72., t.text_muted, &t))
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.click_count() >= 2 || has_children {
-                    if !this.expanded.remove(&node) {
+                if (event.click_count() >= 2 || has_children)
+                    && !this.expanded.remove(&node) {
                         this.expanded.insert(node);
                     }
-                }
                 this.store.update(cx, |store, cx| store.select(Some(func), cx));
                 cx.notify();
             }))

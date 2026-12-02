@@ -20,3 +20,6 @@ whisper-rs = { version = "0.16", features = ["log_backend"] }
 [dev-dependencies]
 hound = "3"
 tempfile = "3"
+
+[lints]
+workspace = true

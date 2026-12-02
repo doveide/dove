@@ -858,6 +858,7 @@ impl SettingsSheet {
 
     /// For the automation harness's `state`: the page shown and, on
     /// Guards, its editor and click targets.
+    #[cfg(windows)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
         serde_json::json!({
             "visible": self.is_visible(),

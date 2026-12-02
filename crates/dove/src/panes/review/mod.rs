@@ -144,8 +144,8 @@ pub fn register(cx: &mut App) {
     ]);
     // Single keys are characters in a field: the review's anywhere in the
     // pane, the diff's inside a composer (it sits among the diff's rows).
-    cx.bind_keys(TYPED_KEYS.iter().map(|key| KeyBinding::new(*key, NoAction, Some("DoveReview > Input"))));
-    cx.bind_keys(crate::panes::diff_surface::TYPED_KEYS.iter().map(|key| KeyBinding::new(*key, NoAction, Some(COMPOSER_CONTEXT))));
+    cx.bind_keys(TYPED_KEYS.iter().map(|key| KeyBinding::new(key, NoAction, Some("DoveReview > Input"))));
+    cx.bind_keys(crate::panes::diff_surface::TYPED_KEYS.iter().map(|key| KeyBinding::new(key, NoAction, Some(COMPOSER_CONTEXT))));
     // The field handles Enter itself (the comment joins the review; Ctrl
     // Enter sends it now); what it hands on goes no further than the
     // composer: not to the diff, where Enter edits the file.

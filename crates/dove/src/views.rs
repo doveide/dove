@@ -40,6 +40,7 @@ pub enum ViewKind {
 
 impl ViewKind {
     /// The name the automation harness reports.
+    #[cfg(windows)]
     pub fn name(self) -> &'static str {
         match self {
             ViewKind::Code => "code",
@@ -165,6 +166,7 @@ impl<S> Views<S> {
     }
 
     /// The open views, Code first.
+    #[cfg(any(windows, test))]
     pub fn iter(&self) -> impl Iterator<Item = (ViewKind, &S)> {
         self.open.iter().map(|(kind, slot)| (*kind, slot))
     }

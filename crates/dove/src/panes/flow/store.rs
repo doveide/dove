@@ -10,7 +10,6 @@ use std::{
     time::Duration,
 };
 
-use chrono::{DateTime, Utc};
 use dove_build::{Job, System};
 use gpui_kit::*;
 
@@ -52,7 +51,6 @@ pub struct Board {
     /// The repository's most common kind of source file, for cards whose
     /// work touches no file yet.
     pub sample_file: Option<String>,
-    pub loaded_at: DateTime<Utc>,
 }
 
 impl Board {
@@ -129,7 +127,6 @@ fn load(root: &Path, dirty: &[String], files: &[String]) -> Board {
         ci,
         milestone,
         todo_file: todo_text.is_some(),
-        loaded_at: Utc::now(),
     }
 }
 
@@ -547,10 +544,6 @@ impl FlowStore {
     /// The git root, once the project has one.
     pub fn root(&self, cx: &App) -> Option<PathBuf> {
         self.project.read(cx).git_root().map(Path::to_path_buf)
-    }
-
-    pub fn project(&self) -> &Entity<Project> {
-        &self.project
     }
 
     pub fn busy(&self, key: &str) -> Option<&Busy> {
@@ -1112,7 +1105,6 @@ mod tests {
             milestone: None,
             todo_file: true,
             sample_file: None,
-            loaded_at: Utc::now(),
         }
     }
 

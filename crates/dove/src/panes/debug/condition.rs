@@ -3,7 +3,7 @@
 //! Opened from the gutter's right-click menu and the Debug pane's
 //! breakpoint rows; Enter saves, Escape cancels.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::component::{
     h_flex,
@@ -82,7 +82,7 @@ impl ConditionEditor {
         }
     }
 
-    fn current(path: &PathBuf, line: u32, field: BreakpointField, cx: &mut App) -> String {
+    fn current(path: &Path, line: u32, field: BreakpointField, cx: &mut App) -> String {
         let store = store(cx).read(cx);
         store
             .breakpoints()

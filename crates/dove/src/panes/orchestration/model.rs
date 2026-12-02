@@ -374,9 +374,9 @@ pub(crate) fn tick_label(duration: Duration) -> String {
     let secs = duration.as_secs();
     match secs {
         0..60 => format!("{secs}s"),
-        60..3600 if secs % 60 == 0 => format!("{}m", secs / 60),
+        60..3600 if secs.is_multiple_of(60) => format!("{}m", secs / 60),
         60..3600 => format!("{}m{:02}", secs / 60, secs % 60),
-        _ if secs % 3600 == 0 => format!("{}h", secs / 3600),
+        _ if secs.is_multiple_of(3600) => format!("{}h", secs / 3600),
         _ => format!("{}h{:02}", secs / 3600, secs % 3600 / 60),
     }
 }
@@ -519,7 +519,6 @@ mod tests {
             body: format!("body of {id}"),
             kind,
             reply_to: reply_to.map(Arc::from),
-            at: 0,
         }
     }
 

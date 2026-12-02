@@ -649,7 +649,7 @@ impl FlowParser {
             })
             .collect();
         for node in &mut nodes {
-            node.highlighted = self.styled.iter().any(|id| *id == node.id)
+            node.highlighted = self.styled.contains(&node.id)
                 || self
                     .node_classes
                     .iter()
@@ -715,12 +715,10 @@ impl Cursor<'_> {
     }
 
     fn starts_with(&self, text: &str) -> bool {
-        let mut k = self.i;
-        for c in text.chars() {
+        for (k, c) in (self.i..).zip(text.chars()) {
             if self.s.get(k) != Some(&c) {
                 return false;
             }
-            k += 1;
         }
         true
     }
@@ -1064,7 +1062,8 @@ impl SeqParser {
             NotePlacement::RightOf(self.participant(who)?)
         } else if let Some(who) = strip_prefix_ci(head, "left of ") {
             NotePlacement::LeftOf(self.participant(who)?)
-        } else if let Some(who) = strip_prefix_ci(head, "over ") {
+        } else {
+            let who = strip_prefix_ci(head, "over ")?;
             match who.split_once(',') {
                 Some((a, b)) => {
                     let (a, b) = (self.participant(a)?, self.participant(b)?);
@@ -1075,8 +1074,6 @@ impl SeqParser {
                     NotePlacement::Over(a, a)
                 }
             }
-        } else {
-            return None;
         };
         self.events.push(SeqEvent::Note { placement, text: label_lines(text).join("\n") });
         Some(())

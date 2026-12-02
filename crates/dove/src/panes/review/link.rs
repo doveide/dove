@@ -285,9 +285,6 @@ impl ReviewThreads {
                     }
                 }));
             }
-            // A worker's transcript may still be loading for watching: its
-            // items count from where it stands once it is in place.
-            let since = None;
             let messages = worker.as_ref().map_or(0, |(lead, _)| lead.read(cx).messages().len());
             self.flights.push(Flight {
                 agent: message.to.clone(),
@@ -296,8 +293,10 @@ impl ReviewThreads {
                 watch,
                 worker,
                 prompt,
-                since,
-                read: since.unwrap_or(0),
+                // A worker's transcript may still be loading for watching: its
+                // items count from where it stands once it is in place.
+                since: None,
+                read: 0,
                 messages,
                 sent: Instant::now(),
                 working: None,

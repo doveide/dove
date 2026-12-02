@@ -861,7 +861,7 @@ mod tests {
         );
         assert!(text.contains("✗ tests::quiet\n    one\n    Error: boom\n"), "{text}");
         assert!(!text.contains("output (last"), "parsed results need no raw tail: {text}");
-        assert_eq!(output.details.locations, [lib.clone()]);
+        assert_eq!(output.details.locations, std::slice::from_ref(&lib));
         let Some(ToolCard::Build(card)) = &output.details.card else { panic!("no build card: {:?}", output.details.card) };
         assert_eq!((card.job, card.state, card.command.as_str()), (BuildJob::Test, BuildState::Failed, "cargo test"));
         assert_eq!((card.passed, card.failed, card.skipped, card.errors, card.warnings), (1, 2, 0, 1, 1));

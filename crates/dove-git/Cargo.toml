@@ -13,3 +13,6 @@ serde.workspace = true
 serde_json.workspace = true
 # The one rule for "is this text" ([`compare::Content`]), shared with the diff.
 dove-diff.workspace = true
+
+[lints]
+workspace = true

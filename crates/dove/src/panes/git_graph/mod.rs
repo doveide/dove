@@ -278,10 +278,6 @@ impl GitGraph {
 
     // Reading.
 
-    pub fn project(&self) -> &Entity<Project> {
-        &self.project
-    }
-
     fn root(&self, cx: &App) -> Option<PathBuf> {
         self.project.read(cx).git_root().map(PathBuf::from)
     }
@@ -292,10 +288,6 @@ impl GitGraph {
 
     pub fn history_error(&self) -> Option<&SharedString> {
         self.history_error.as_ref()
-    }
-
-    pub fn is_loading(&self) -> bool {
-        self.loading
     }
 
     pub fn stack(&self) -> Option<&Arc<Stack>> {
@@ -780,7 +772,7 @@ fn load(root: &std::path::Path, scope: Scope, limit: usize, worktree: bool) -> a
                 .then(|| id.clone())
         })
     });
-    let trunk_chain = trunk_tip.as_deref().map(|tip| chain(tip)).unwrap_or_default();
+    let trunk_chain = trunk_tip.as_deref().map(&chain).unwrap_or_default();
     let trunk_set: HashSet<&str> = trunk_chain.iter().map(String::as_str).collect();
     let mut head_chain: Vec<String> = match head.as_deref() {
         Some(head) if head_loaded => chain(head)

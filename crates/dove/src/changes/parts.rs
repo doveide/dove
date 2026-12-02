@@ -820,7 +820,7 @@ mod tests {
         let (index, disk) = (text(&[]), text(&[1, 3, 9]));
         let discard = |part: Part| {
             let patch = part_patch(&index, &fs::read_to_string(&path).unwrap(), Some("a.txt"), Some("a.txt"), &part, Onto::Index);
-            let (snapshots, result) = snapshotted(&[path.clone()], || apply_part(&dir, Act::Discard, &patch));
+            let (snapshots, result) = snapshotted(std::slice::from_ref(&path), || apply_part(&dir, Act::Discard, &patch));
             result.unwrap();
             snapshots
         };

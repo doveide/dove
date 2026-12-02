@@ -6,7 +6,7 @@
 
 use gpui_kit::*;
 
-use dove_flow::ports::{PortDir, PortType};
+use dove_flow::ports::PortType;
 
 use super::geometry::{self, Pos, Viewport, WirePath};
 use crate::theme::FlowTokens;
@@ -32,7 +32,6 @@ pub struct WireShape {
 pub struct PortShape {
     pub at: Pos,
     pub ty: PortType,
-    pub dir: PortDir,
     /// Filled in (hovered, or a compatible target under the pointer).
     pub lit: bool,
     pub dimmed: bool,

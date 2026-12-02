@@ -439,11 +439,6 @@ impl Composer {
         self.has_content()
     }
 
-    /// The prompt or the dictation has the keys.
-    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
-        self.focus.is_focused(window) || self.input.focus_handle(cx).is_focused(window)
-    }
-
     /// A turn is running: send becomes Stop, Enter queues, Ctrl+Enter steers.
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         if self.busy != busy {

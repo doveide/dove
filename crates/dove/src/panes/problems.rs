@@ -424,9 +424,7 @@ impl Problems {
                 .or_else(|| located.clone().next())
                 .and_then(pick),
             (Some(at), false) => located
-                .clone()
-                .filter(|(key, ..)| *key < at)
-                .last()
+                .clone().rfind(|(key, ..)| *key < at)
                 .or_else(|| located.clone().last())
                 .and_then(pick),
             (None, true) => located.clone().next().and_then(pick),

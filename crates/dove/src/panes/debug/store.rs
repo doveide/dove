@@ -2084,7 +2084,7 @@ impl DebugStore {
 
     /// The Debug pane and the debug console, docked.
     fn show_panes(&self, cx: &mut Context<Self>) {
-        self.with_workspace(cx, |workspace, window, cx| super::show_panes(workspace, window, cx));
+        self.with_workspace(cx, super::show_panes);
     }
 }
 

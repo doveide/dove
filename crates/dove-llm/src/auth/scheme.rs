@@ -127,7 +127,7 @@ impl SchemeReceiver {
         (!url.is_empty()).then(|| url.to_owned())
     }
 
-    #[cfg(test)]
+    #[cfg(all(windows, test))]
     pub(crate) fn callback_file(&self) -> PathBuf {
         self.dir.join(CALLBACK_FILE)
     }
@@ -598,7 +598,7 @@ mod windows {
     pub(super) fn test_read_command(scheme: &str) -> Option<String> {
         let layout = Layout::new(scheme);
         let raw = read_value(&layout.values[2].0, "").ok()??;
-        let units: Vec<u16> = raw.bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        let units: Vec<u16> = raw.bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
         Some(String::from_utf16_lossy(&units).trim_end_matches('\0').to_owned())
     }
 

@@ -14,6 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+#[cfg(windows)]
 use serde_json::{Value, json};
 
 use crate::{
@@ -35,6 +36,7 @@ thread_local! {
 }
 
 struct Drawn {
+    #[cfg(windows)]
     text: String,
     buttons: Vec<(&'static str, Bounds<Pixels>)>,
 }
@@ -124,7 +126,16 @@ pub fn render(missing: &MissingServer, id: EntityId, cx: &mut App) -> Option<Any
 /// The bar's frame: an icon, the message and its muted detail; the caller
 /// adds the buttons.
 fn row(id: EntityId, icon: IconName, tint: Hsla, text: String, detail: Option<String>, t: &Tokens) -> Div {
-    DRAWN.with(|drawn| drawn.borrow_mut().insert(id.as_u64(), Drawn { text: text.clone(), buttons: Vec::new() }));
+    DRAWN.with(|drawn| {
+        drawn.borrow_mut().insert(
+            id.as_u64(),
+            Drawn {
+                #[cfg(windows)]
+                text: text.clone(),
+                buttons: Vec::new(),
+            },
+        )
+    });
     h_flex()
         .relative()
         .flex_none()
@@ -249,6 +260,7 @@ pub fn forget(id: EntityId) {
 
 /// The bars shown, each its message and buttons with their bounds, for
 /// the automation's `state`.
+#[cfg(windows)]
 pub fn automation_state() -> Value {
     DRAWN.with(|drawn| {
         drawn

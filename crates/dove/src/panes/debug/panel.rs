@@ -79,12 +79,11 @@ impl DebugPanel {
                     this.store.update(cx, |store, cx| store.add_watch(expression, cx));
                     cx.notify();
                 }
-                InputEvent::Blur => {
-                    if this.adding_watch && input.read(cx).value().is_empty() {
+                InputEvent::Blur
+                    if this.adding_watch && input.read(cx).value().is_empty() => {
                         this.adding_watch = false;
                         cx.notify();
                     }
-                }
                 _ => {}
             }),
             cx.observe(&deps.project, |this, project, cx| {

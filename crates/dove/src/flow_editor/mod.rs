@@ -156,10 +156,6 @@ impl FlowEditor {
         self.visibility == Visibility::Open
     }
 
-    pub fn doc(&self) -> Option<&Entity<FlowDoc>> {
-        self.session.as_ref().map(|session| &session.doc)
-    }
-
     /// Open on `flow` (saved through `store`; `None` edits a scratch copy).
     /// `cwd`: the project it was opened from, for its MCP servers.
     pub fn open(
@@ -377,7 +373,7 @@ impl FlowEditor {
         let subscription = cx.subscribe_in(&picker, window, |this, _, event: &TemplatePickerEvent, window, cx| {
             this.templates = None;
             match event {
-                TemplatePickerEvent::Picked { flow, .. } => {
+                TemplatePickerEvent::Picked { flow } => {
                     if let Some(session) = &this.session {
                         session.doc.update(cx, |doc, cx| doc.use_template(flow.clone(), cx));
                         session.canvas.update(cx, |canvas, cx| canvas.fit(cx));
@@ -811,6 +807,7 @@ impl FlowEditor {
 
     /// The `flowEditor` key of the automation `state`: what's open, the
     /// shown graph, the selection and the problems.
+    #[cfg(windows)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
         let Some(session) = self.session.as_ref().filter(|_| self.visibility == Visibility::Open) else {
             return serde_json::json!({ "open": false });
@@ -864,6 +861,7 @@ impl FlowEditor {
     }
 
     /// Port anchors in window px, for automation drags (`node.port` keys).
+    #[cfg(windows)]
     pub fn port_positions(&self, cx: &App) -> serde_json::Value {
         let Some(session) = &self.session else { return serde_json::Value::Null };
         let doc = session.doc.read(cx);

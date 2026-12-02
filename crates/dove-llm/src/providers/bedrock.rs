@@ -460,9 +460,8 @@ fn read_stream(turn: &mut Turn<'_>, body: impl std::io::Read, sentinel: bool) ->
                 if let (Some(index), Some(name)) = (index, tool["name"].as_str()) {
                     if sentinel && name == NO_TOOLS_SENTINEL {
                         skipped.push(index);
-                    } else if !blocks.contains_key(&index) {
-                        let at = turn.start_tool_call(tool_id(tool["toolUseId"].as_str().unwrap_or_default()), name.to_owned());
-                        blocks.insert(index, at);
+                    } else if let std::collections::hash_map::Entry::Vacant(slot) = blocks.entry(index) {
+                        slot.insert(turn.start_tool_call(tool_id(tool["toolUseId"].as_str().unwrap_or_default()), name.to_owned()));
                     }
                 }
             }

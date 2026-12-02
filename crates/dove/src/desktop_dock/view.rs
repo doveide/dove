@@ -697,16 +697,12 @@ impl DockView {
                 )
             }
             DockEvent::Done(_) => {
-                let stats = (snap.edits.added + snap.edits.removed > 0)
-                    .then(|| format!("+{} −{} · ", snap.edits.added, snap.edits.removed))
-                    .unwrap_or_default();
+                let stats = if snap.edits.added + snap.edits.removed > 0 { format!("+{} −{} · ", snap.edits.added, snap.edits.removed) } else { Default::default() };
                 (format!("{} finished", snap.label).into(), format!("{stats}{}", snap.activity).into())
             }
             DockEvent::Failed(_) => (format!("{} failed", snap.label).into(), snap.activity.clone()),
             DockEvent::Edited { file, added, removed, .. } => {
-                let counts = (added + removed > 0)
-                    .then(|| format!("+{added} −{removed}"))
-                    .unwrap_or_else(|| snap.label.to_string());
+                let counts = if added + removed > 0 { format!("+{added} −{removed}") } else { snap.label.to_string() };
                 (
                     format!("edited {}", file.clone().unwrap_or_else(|| "a file".into())).into(),
                     format!("{} · {counts}", snap.label).into(),

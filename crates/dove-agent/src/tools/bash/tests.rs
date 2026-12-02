@@ -384,7 +384,6 @@ fn commands_keep_scratch_files_in_the_sessions_own_folder() {
         }
     }
 
-    drop(cx);
     drop(scratch);
     assert!(!dir.exists(), "the folder goes with the session");
 }

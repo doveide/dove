@@ -739,7 +739,7 @@ impl PrReview {
             Some(seam) if side == Side::New => (seam, width - seam, SPLIT_CODE),
             Some(seam) => (0., seam - 1., SPLIT_CODE),
         };
-        let card_width = (cell_width - code - CARD_MARGIN).min(CARD_WIDTH).max(260.);
+        let card_width = (cell_width - code - CARD_MARGIN).clamp(260., CARD_WIDTH);
         let body = match key & KEY_KIND {
             KEY_THREAD => self.thread_card((key & !KEY_KIND) as usize, window, &t, cx),
             KEY_DRAFT => self.draft_card((key & !KEY_KIND) as usize, &t, cx),

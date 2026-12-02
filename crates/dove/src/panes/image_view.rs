@@ -258,10 +258,8 @@ pub(crate) fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u3
                 }
             }
             let at = (y * half_width as usize + x) * 4;
-            if alpha > 0 {
-                for channel in 0..3 {
-                    out[at + channel] = ((sum[channel] + alpha / 2) / alpha) as u8;
-                }
+            for channel in 0..3 {
+                out[at + channel] = (sum[channel] + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
             }
             out[at + 3] = ((alpha + 2) / 4) as u8;
         }
@@ -423,7 +421,7 @@ fn checker_image(cell: u32, light: Hsla, dark: Hsla) -> Arc<RenderImage> {
     let mut pixels = Vec::with_capacity(side as usize * side as usize * 4);
     for y in 0..side {
         for x in 0..side {
-            let on = ((x / cell) + (y / cell)) % 2 == 0;
+            let on = ((x / cell) + (y / cell)).is_multiple_of(2);
             pixels.extend_from_slice(if on { &light } else { &dark });
         }
     }

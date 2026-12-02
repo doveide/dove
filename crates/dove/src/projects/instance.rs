@@ -176,7 +176,7 @@ pub fn serve(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         while let Ok((request, mut stream)) = incoming.recv().await {
-            let _ = cx.update(|cx| take(request, cx));
+            cx.update(|cx| take(request, cx));
             let _ = stream.write_all(b"ok\n");
         }
     })

@@ -212,7 +212,7 @@ pub fn load(root: &Path, github_default: Option<&str>) -> Result<LocalRepo> {
             .and_then(|out| parse_left_right(&out))
             .unwrap_or_default();
         let merged = ahead == 0
-            && merged.iter().any(|name| *name == row.name)
+            && merged.contains(&row.name)
             && row.tip != default_tip
             && (row.gone
                 || git(root, &["reflog", "show", "--format=%gs", &format!("refs/heads/{}", row.name)])
@@ -342,7 +342,7 @@ mod tests {
 
     #[test]
     fn parses_refs() {
-        let out = "feat/142-batch\0a41c09e1\0origin/feat/142-batch\0[ahead 1]\02026-11-09T10:00:00+01:00\0Wren\0<wren@example.com>\0render: flush the queue\nold\0deadbeef\0origin/old\0[gone]\02026-01-01T00:00:00Z\0A\0<a@b>\0s\nlocal\0cafe\0\0\02026-11-10T00:00:00Z\0B\0<b@c>\0wip: thing\n";
+        let out = "feat/142-batch\0a41c09e1\0origin/feat/142-batch\0[ahead 1]\x002026-11-09T10:00:00+01:00\0Wren\0<wren@example.com>\0render: flush the queue\nold\0deadbeef\0origin/old\0[gone]\x002026-01-01T00:00:00Z\0A\0<a@b>\0s\nlocal\0cafe\0\0\x002026-11-10T00:00:00Z\0B\0<b@c>\0wip: thing\n";
         let rows = parse_refs(out);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].name, "feat/142-batch");
@@ -370,7 +370,7 @@ mod tests {
             ]
         );
 
-        let log = parse_log("a41c09e\0render: flush the queue at kMaxBatch\0Wren\02026-11-09T10:00:00+01:00\n77e2b10\0render: collect\0Wren\0bad-date\n");
+        let log = parse_log("a41c09e\0render: flush the queue at kMaxBatch\0Wren\x002026-11-09T10:00:00+01:00\n77e2b10\0render: collect\0Wren\0bad-date\n");
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].short, "a41c09e");
         assert!(log[0].date.is_some());

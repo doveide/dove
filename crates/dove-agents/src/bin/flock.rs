@@ -345,7 +345,7 @@ fn run_guards(cli: &GuardsCli, agent_dir: &Path) -> anyhow::Result<bool> {
         Some(dir) => std::path::absolute(dir)?,
         None => std::env::current_dir()?,
     };
-    let catalog = guards::catalog(&cwd, &agent_dir);
+    let catalog = guards::catalog(&cwd, agent_dir);
     if cli.command == "list" {
         if cli.json {
             let list: Vec<Value> = catalog
@@ -1190,6 +1190,14 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
+/// One event as a `--json` line: a flow's as `{"flow": …}`.
+fn json_line(event: &Event) -> Option<String> {
+    match event {
+        Event::Flow(flow) => serde_json::to_string(&serde_json::json!({ "flow": flow })).ok(),
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1701,13 +1709,5 @@ mod tests {
     fn live_round_trip() {
         let cli = Cli { prompt: "Reply with the single word OK and nothing else.".into(), max_turns: Some(2), ..Cli::default() };
         assert!(run(cli).unwrap());
-    }
-}
-
-/// One event as a `--json` line: a flow's as `{"flow": …}`.
-fn json_line(event: &Event) -> Option<String> {
-    match event {
-        Event::Flow(flow) => serde_json::to_string(&serde_json::json!({ "flow": flow })).ok(),
-        other => serde_json::to_string(other).ok(),
     }
 }

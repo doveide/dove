@@ -340,15 +340,7 @@ fn real_websocket_to_the_service_endpoint() {
     let ws_port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         let (stream, _) = listener.accept().unwrap();
-        let callback = |request: &tungstenite::handshake::server::Request, response| {
-            assert!(request.uri().path() == "/", "{}", request.uri());
-            assert!(request.uri().query().unwrap_or_default().contains("root_namespace_id=42"));
-            assert_eq!(request.headers()["authorization"], "Bearer service-token");
-            assert_eq!(request.headers()["x-gitlab-host-name"], "gitlab.example");
-            assert_eq!(request.headers()["x-gitlab-client-type"], "node-websocket");
-            Ok(response)
-        };
-        let mut socket = tungstenite::accept_hdr(stream, callback).unwrap();
+        let mut socket = tungstenite::accept_hdr(stream, ServiceHeaders).unwrap();
         let start: Json = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
         assert_eq!(start["startRequest"]["goal"], "ping");
         for frame in [
@@ -360,6 +352,24 @@ fn real_websocket_to_the_service_endpoint() {
         }
         let _ = socket.read();
     });
+
+    /// Checks the handshake carries what `direct_access` handed out.
+    struct ServiceHeaders;
+    impl tungstenite::handshake::server::Callback for ServiceHeaders {
+        fn on_request(
+            self,
+            request: &tungstenite::handshake::server::Request,
+            response: tungstenite::handshake::server::Response,
+        ) -> Result<tungstenite::handshake::server::Response, tungstenite::handshake::server::ErrorResponse> {
+            assert!(request.uri().path() == "/", "{}", request.uri());
+            assert!(request.uri().query().unwrap_or_default().contains("root_namespace_id=42"));
+            assert_eq!(request.headers()["authorization"], "Bearer service-token");
+            assert_eq!(request.headers()["x-gitlab-host-name"], "gitlab.example");
+            assert_eq!(request.headers()["x-gitlab-client-type"], "node-websocket");
+            Ok(response)
+        }
+    }
+
     let service = format!("http://127.0.0.1:{ws_port}");
     let next = AtomicUsize::new(500);
     let (base, _) = serve(move |request: &Request| {

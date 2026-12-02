@@ -86,8 +86,8 @@ fn search(name: &str) -> Option<PathBuf> {
 fn install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     // rustup's `llvm-tools` component.
-    if let Some(sysroot) = rust_sysroot() {
-        if let Ok(entries) = std::fs::read_dir(sysroot.join("lib").join("rustlib")) {
+    if let Some(sysroot) = rust_sysroot()
+        && let Ok(entries) = std::fs::read_dir(sysroot.join("lib").join("rustlib")) {
             for entry in entries.flatten() {
                 let bin = entry.path().join("bin");
                 if bin.join(exe("llvm-objdump")).is_file() {
@@ -95,7 +95,6 @@ fn install_dirs() -> Vec<PathBuf> {
                 }
             }
         }
-    }
     if cfg!(windows) {
         let arch = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
         for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {

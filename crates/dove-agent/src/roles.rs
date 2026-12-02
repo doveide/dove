@@ -104,11 +104,7 @@ impl Resolver<'_> {
 
     fn resolve_depth(&self, selector: &str, anchor: Option<&Model>, depth: usize) -> Option<Resolved> {
         for candidate in selector.split(',').map(str::trim).filter(|c| !c.is_empty()) {
-            let role = match candidate.strip_prefix('@') {
-                Some(role) => Some(role),
-                None => None,
-            };
-            if let Some(role) = role {
+            if let Some(role) = candidate.strip_prefix('@') {
                 let (role, suffix) = split_effort(role);
                 if let Some((model, effort)) = self.role(role, anchor, depth) {
                     return Some((model, suffix.or(effort)));

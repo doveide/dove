@@ -1220,7 +1220,6 @@ mod tests {
             milestone: None,
             todo_file: false,
             sample_file: None,
-            loaded_at: chrono::Utc::now(),
         }
     }
 

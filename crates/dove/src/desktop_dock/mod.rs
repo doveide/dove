@@ -127,6 +127,7 @@ impl DesktopDock {
     }
 
     /// The dock's window while it is open (automation drives it).
+    #[cfg(windows)]
     pub fn window(cx: &App) -> Option<AnyWindowHandle> {
         Self::global(cx)?.read(cx).dock.as_ref().map(|(handle, _)| *handle)
     }

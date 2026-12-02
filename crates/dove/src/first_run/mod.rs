@@ -267,11 +267,10 @@ impl FirstRun {
             }),
             cx.subscribe_in(&url_field, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => this.submit_clone(window, cx),
-                InputEvent::Change => {
-                    if this.start_error.take().is_some() {
+                InputEvent::Change
+                    if this.start_error.take().is_some() => {
                         cx.notify();
                     }
-                }
                 _ => {}
             }),
         ];

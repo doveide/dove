@@ -118,10 +118,10 @@ impl Tool for WriteTool {
 
 impl WriteTool {
     fn one(args: &Json, cx: &ToolCx) -> ToolOutput {
-        let Some(path) = util::str_arg(&args, "path").map(str::trim).filter(|path| !path.is_empty()) else {
+        let Some(path) = util::str_arg(args, "path").map(str::trim).filter(|path| !path.is_empty()) else {
             return util::err("`path` is required: the file to create or replace.");
         };
-        let Some(content) = util::str_arg(&args, "content") else {
+        let Some(content) = util::str_arg(args, "content") else {
             return util::err("`content` is required: the whole text of the file (\"\" for an empty file).");
         };
         if numbered::looks_numbered(content) {
@@ -138,14 +138,14 @@ impl WriteTool {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return util::err(util::io_message(&error, &display)),
         };
-        let cited = match util::str_arg(&args, "version").map(str::trim).filter(|version| !version.is_empty()) {
+        let cited = match util::str_arg(args, "version").map(str::trim).filter(|version| !version.is_empty()) {
             Some(raw) => match parse_version(raw) {
                 Some(version) => Some(version),
                 None => return util::err(format!("`version` \"{raw}\" is not a version; versions look like v3K7Q9A (a read's last line shows it).")),
             },
             None => None,
         };
-        let overwrite = util::bool_arg(&args, "overwrite").unwrap_or(false);
+        let overwrite = util::bool_arg(args, "overwrite").unwrap_or(false);
         let lf_content = util::normalize_to_lf(content);
 
         let (bytes, old_text) = match &existing {

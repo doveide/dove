@@ -427,6 +427,7 @@ pub fn can_start(info: &AgentInfo) -> bool {
 /// The sessions for the automation harness's `state`: each one's title,
 /// folder, status, and the Flock flow it runs with its run (node states,
 /// copies, spend, budget, outcome).
+#[cfg(windows)]
 pub(crate) fn automation_state(cx: &App) -> serde_json::Value {
     let sessions: Vec<serde_json::Value> = AgentStore::read_global(cx)
         .sessions()
@@ -559,8 +560,6 @@ pub struct FlockMessage {
     pub kind: MessageKind,
     /// The question an answer answers.
     pub reply_to: Option<Arc<str>>,
-    /// When it was sent, Unix ms.
-    pub at: i64,
 }
 
 /// A worker's edit, delete or move, as the backend forwards it.
@@ -1623,9 +1622,9 @@ impl AgentSession {
                 from,
                 to,
                 body,
-                at,
                 kind,
                 reply_to,
+                ..
             } => {
                 self.messages.push(FlockMessage {
                     id,
@@ -1634,7 +1633,6 @@ impl AgentSession {
                     body,
                     kind,
                     reply_to,
-                    at,
                 });
                 applied.activity = true;
             }

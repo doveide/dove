@@ -1478,7 +1478,7 @@ impl DiffSurface {
                 self.news_at = None;
             }
         }
-        if self.frame % 256 == 0 {
+        if self.frame.is_multiple_of(256) {
             self.forget_colors();
         }
         if !self.first_rows && self.files[first..end].iter().any(|state| state.body == BodyKind::Rows) {

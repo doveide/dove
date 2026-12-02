@@ -387,7 +387,7 @@ fn leads_make_team_channels_and_replies_keep_their_conversation() {
     let roster = t.lead.roster().unwrap();
     assert!(roster.contains("Channels: #flock (everyone), #api (@Flock @Worker1 @Worker2)"), "{roster}");
     let briefing = w2.briefing().unwrap();
-    assert!(briefing.contains(&format!("from @Worker1 in #api: schema is in api.rs")), "{briefing}");
+    assert!(briefing.contains("from @Worker1 in #api: schema is in api.rs"), "{briefing}");
 }
 
 #[test]

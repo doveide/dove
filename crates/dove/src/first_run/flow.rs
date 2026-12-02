@@ -139,11 +139,6 @@ impl Flow {
         fits
     }
 
-    /// Skip: end the run from anywhere, dropping a running clone.
-    pub fn skip(&mut self) -> bool {
-        self.finish(Outcome::Skipped)
-    }
-
     fn goto(&mut self, from: Start, to: Start) -> bool {
         if self.outcome.is_some() || self.start != from {
             return false;
@@ -179,7 +174,7 @@ mod tests {
         assert!(flow.finish(Outcome::OpenedFolder));
         assert_eq!(flow.outcome(), Some(Outcome::OpenedFolder));
         // The first ending wins; nothing moves afterwards.
-        assert!(!flow.skip());
+        assert!(!flow.finish(Outcome::Skipped));
         assert!(!flow.finish(Outcome::Connected));
         assert!(!flow.begin_clone());
         flow.confirm(Step::Pace);
@@ -235,7 +230,7 @@ mod tests {
         ] {
             let mut flow = Flow::new();
             setup(&mut flow);
-            assert!(flow.skip());
+            assert!(flow.finish(Outcome::Skipped));
             assert_eq!(flow.outcome(), Some(Outcome::Skipped));
             assert_eq!(flow.start(), Start::Choose);
             assert!(!flow.finish(Outcome::OpenedFolder));

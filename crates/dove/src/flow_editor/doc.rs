@@ -5,7 +5,6 @@
 
 use std::{
     collections::BTreeSet,
-    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -158,16 +157,14 @@ impl FlowDoc {
         &self.save
     }
 
+    #[cfg(windows)]
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }
 
+    #[cfg(windows)]
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
-    }
-
-    pub fn ids(&mut self) -> &mut Ids {
-        &mut self.ids
     }
 
     pub fn node(&self, id: &NodeId) -> Option<&Node> {
@@ -652,11 +649,6 @@ impl FlowDoc {
             self.save = SaveState::Saved;
         }
         Some(result)
-    }
-
-    /// The file this flow saves to.
-    pub fn path(&self) -> Option<PathBuf> {
-        self.store.as_ref().and_then(|store| store.path(&self.flow.id))
     }
 }
 

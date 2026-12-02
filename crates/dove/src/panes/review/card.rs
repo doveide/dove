@@ -348,7 +348,7 @@ impl ReviewThreads {
             Some(seam) => (0., seam - 1., SPLIT_CODE),
         };
         let card_x = cell_x + code;
-        let card_width = (cell_width - code - CARD_MARGIN).min(CARD_WIDTH).max(240.);
+        let card_width = (cell_width - code - CARD_MARGIN).clamp(240., CARD_WIDTH);
         let lane_x = cell_x + MARKER_CENTRE;
         let one_line = self.one_line(&thread);
         let (_, color) = super::lanes::marker_face(thread.marker(), &t);
