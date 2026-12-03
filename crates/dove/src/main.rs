@@ -157,14 +157,14 @@ fn main() {
             if projects::instance::hand_off(&request) {
                 return;
             }
-            let set = projects::launch_set(&mut settings, folder, fallback);
+            let set = projects::launch_set(&mut settings, folder, fallback.clone());
             if let Err(err) = settings.save() {
                 log::warn!("could not save settings: {err:#}");
             }
             (set, true)
         }
         projects::instance::Launch::Isolated { folder } => {
-            (projects::model::OpenSet::new(folder.unwrap_or(fallback)), false)
+            (projects::model::OpenSet::new(folder.unwrap_or_else(|| fallback.clone())), false)
         }
     };
     // Solid on Windows 10 whatever the setting says (`Material::on_this_system`).
@@ -173,8 +173,15 @@ fn main() {
     // The crash that ended dove last time, said once in the first window.
     let last_crash = crash::take_last();
 
-    gpui_kit::application()
-        .with_assets(assets::DoveAssets)
+    let app = gpui_kit::application().with_assets(assets::DoveAssets);
+    // macOS: a click on the Dock icon while no window is open opens one.
+    let reopen_fallback = fallback.clone();
+    app.on_reopen(move |cx| {
+        if main_instance && !has_project_window(cx) {
+            reopen(None, reopen_fallback.clone(), cx);
+        }
+    });
+    app
         .run(move |cx| {
             gpui_kit::init(cx);
             // Every window's confirmation card: before the first window.
@@ -205,25 +212,21 @@ fn main() {
             #[cfg(target_os = "macos")]
             app_menu::install(cx);
 
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
+            // A Mac app stays in the Dock with no window open (the main
+            // instance; `reopen` opens one again). Elsewhere dove quits.
+            cx.on_window_closed(move |cx, _| {
+                if cx.windows().is_empty() && !(cfg!(target_os = "macos") && main_instance) {
                     cx.quit();
                 }
             })
             .detach();
 
-            let mut window_size = size(px(1500.), px(940.));
-            if let Some(display) = cx.primary_display() {
-                let display_size = display.bounds().size;
-                window_size.width = window_size.width.min(display_size.width * 0.92);
-                window_size.height = window_size.height.min(display_size.height * 0.92);
-            }
             // The window and taskbar icon follow dove's theme; the window
             // shows the open projects (crate::projects).
             let opened = projects::open_window(
                 set,
                 main_instance,
-                window_size,
+                window_size(cx),
                 cx,
                 |window, cx| {
                     // Without a graphics card, the lean look: before the first frame.
@@ -241,9 +244,10 @@ fn main() {
                     }
                 },
             );
-            // Later launches hand their folders to this instance.
+            // Later launches hand their folders to this instance (a window
+            // opens for them when none is left).
             if main_instance && opened.is_ok() {
-                projects::instance::serve(cx);
+                projects::instance::serve(cx, move |folder, cx| reopen(folder, fallback.clone(), cx));
             }
             if let Err(err) = opened {
                 eprintln!("dove: could not open a window: {err:#}");
@@ -251,6 +255,46 @@ fn main() {
             }
             cx.activate(true);
         });
+}
+
+/// A new window's size: 1500×940, at most 92% of the primary display.
+fn window_size(cx: &App) -> Size<Pixels> {
+    let mut window_size = size(px(1500.), px(940.));
+    if let Some(display) = cx.primary_display() {
+        let display_size = display.bounds().size;
+        window_size.width = window_size.width.min(display_size.width * 0.92);
+        window_size.height = window_size.height.min(display_size.height * 0.92);
+    }
+    window_size
+}
+
+/// Whether a dove window (not the desktop dock or another helper window)
+/// is open.
+fn has_project_window(cx: &App) -> bool {
+    cx.windows().iter().any(|window| window.downcast::<projects::ProjectShell>().is_some())
+}
+
+/// Open the main instance's window again after the last one closed
+/// (macOS keeps dove running then): on the projects open last time, with
+/// `folder` among them, as a launch does.
+fn reopen(folder: Option<PathBuf>, fallback: PathBuf, cx: &mut App) {
+    let mut settings = Settings::load();
+    let set = projects::launch_set(&mut settings, folder, fallback);
+    if let Err(err) = settings.save() {
+        log::warn!("could not save settings: {err:#}");
+    }
+    let opened = projects::open_window(
+        set,
+        true,
+        window_size(cx),
+        cx,
+        lean::detect,
+        |window, _, cx| desktop_dock::DesktopDock::attach_main(window, cx),
+    );
+    if let Err(err) = opened {
+        log::warn!("could not open a window: {err:#}");
+    }
+    cx.activate(true);
 }
 
 /// Log to stderr at `RUST_LOG` level (default warn).
