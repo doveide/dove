@@ -31,7 +31,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   maximize a pane (Shift+Esc), per-folder layout persistence. Pane headers show the pane's
   details: cursor position, diff count, terminal size, branch and change count. **Every pane
   closes**, however alone (a dock's last pane, the centre's last): the tab's ✕, the header's
-  ✕ and ⋯ Close, the bottom bar's block menu, Ctrl+W (files) and the palette's Close file /
+  ✕ and ⋯ Close, the bottom bar's block menu, Ctrl+W and the palette's Close file /
   Close pane all close through one path, after the pane's own question (unsaved changes, a
   working agent). A dock left without panes goes; with nothing left the window is empty (one
   muted line: "Empty. Add a block from the dock or Ctrl+K."), nothing is put back, and an
@@ -981,7 +981,9 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+O | Open folder (as a new project of the window) |
 | Ctrl+Shift+Space | Projects sheet: open and recent projects, clone (Alt+1 … Alt+9 inside it jump to the Nth open project) |
 | Ctrl+Shift+J | Host switcher: this PC, SSH hosts, WSL, and their sessions |
-| Ctrl+S / Ctrl+W | Save / close file |
+| Ctrl+S | Save file |
+| Ctrl+W | Close the focused block (a file asks to save first). In a terminal on Windows and Linux it's Ctrl+Shift+W, since Ctrl+W belongs to the shell. On macOS, with no block left, Cmd+W closes the window |
+| Ctrl+Shift+W, Alt+F4 (Cmd+Shift+W on macOS) | Close the window |
 | Ctrl+Shift+V | Markdown preview (rendered view) |
 | Ctrl+= / Ctrl+- / Ctrl+0 (image) | Zoom the picture in / out / fit it to the pane |
 | Alt+Shift+C / Ctrl+Alt+Shift+C (editor) | Copy the file's path / relative path |

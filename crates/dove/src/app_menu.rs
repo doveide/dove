@@ -8,7 +8,9 @@
 use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
 use gpui_kit::*;
 
-use crate::actions::{CommandPalette, OpenSettings, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock};
+use crate::actions::{
+    CloseWindow, CommandPalette, OpenSettings, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock,
+};
 
 actions!(dove, [About, Hide, HideOthers, ShowAll, Quit, Minimize, Zoom]);
 
@@ -66,7 +68,12 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Terminal", ToggleTerminalDock),
         ]),
         // Named "Window", macOS lists the open windows under these items.
-        Menu::new("Window").items([MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", Zoom)]),
+        Menu::new("Window").items([
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
     ]);
 }
 

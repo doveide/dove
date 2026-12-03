@@ -204,8 +204,8 @@ mod tests {
         assert_eq!(winner(&vscode, secondary!("j"), None), Some("dove::ToggleTerminalDock"));
         assert_eq!(winner(&vscode, secondary!("k"), None), Some("dove::CommandPalette"));
         assert_eq!(winner(&vscode, "ctrl-w v", Some(FILE_CONTEXT)), Some("zed::NoAction"));
-        // Dove's own close in files was never taken.
-        assert_eq!(winner(&vscode, secondary!("w"), Some(FILE_CONTEXT)), Some("dove::CloseFile"));
+        // Dove's own close was never taken.
+        assert_eq!(winner(&vscode, secondary!("w"), None), Some("dock::ClosePanel"));
     }
 
     #[test]
