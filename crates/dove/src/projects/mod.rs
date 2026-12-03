@@ -144,6 +144,16 @@ fn shell_of(window: &Window, cx: &App) -> Option<Entity<ProjectShell>> {
         .and_then(|(_, shell)| shell.upgrade())
 }
 
+/// The open project windows (not the desktop dock or another helper window).
+/// Their roots are the UI kit's `Root`, so a downcast to [`ProjectShell`]
+/// doesn't find them; the shells registry does.
+pub fn project_windows(cx: &App) -> Vec<AnyWindowHandle> {
+    let Some(shells) = cx.try_global::<Shells>() else {
+        return Vec::new();
+    };
+    shells.0.iter().filter(|(_, shell)| shell.upgrade().is_some()).map(|(window, _)| *window).collect()
+}
+
 /// Whether `workspace` is the one its window shows (not a background
 /// project, and not under All projects). True for a workspace no shell
 /// knows of.

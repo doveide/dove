@@ -32,6 +32,9 @@ cask "dove" do
   depends_on :macos
 
   app "dove.app"
+  # The dove command: the app's own binary, which hands the folder to the
+  # running dove or starts it through LaunchServices.
+  binary "#{appdir}/dove.app/Contents/MacOS/dove"
 EOF
 
 if [[ "$signing" == "ad-hoc" ]]; then

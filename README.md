@@ -72,6 +72,10 @@ Or download `dove-<version>-arm64.dmg` from [Releases](https://github.com/doveid
 and drag dove to Applications. If macOS says dove can't be opened, allow it under **System
 Settings › Privacy & Security**, or run `xattr -dr com.apple.quarantine /Applications/dove.app`.
 
+Then open a folder from a terminal with `dove .` (`dove --help` for more). Homebrew puts the
+`dove` command on your PATH; with the `.dmg`, choose **dove › Install "dove" Command…** once. It
+hands the folder to the running dove, or starts dove and gives the terminal back.
+
 ## Build and run
 
 You need Rust 1.85 or newer with the MSVC toolchain, and the Windows SDK (for `fxc.exe` and

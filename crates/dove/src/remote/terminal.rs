@@ -118,8 +118,11 @@ pub(crate) fn open(
         args,
         cwd: local_cwd,
         // The daemon outlives this process; give the block this launch's
-        // environment, as a PTY of dove's own would have.
-        env: std::env::vars().collect(),
+        // environment, as a PTY of dove's own would have. Not its TERM or
+        // COLORTERM: the daemon sets the ones its PTYs speak, and dove's own
+        // came from wherever dove started (`dumb` from a Dock launch's login
+        // shell, or the terminal `dove .` ran in).
+        env: std::env::vars().filter(|(name, _)| name != "TERM" && name != "COLORTERM").collect(),
         cols,
         rows,
         host: key.id(),

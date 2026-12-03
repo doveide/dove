@@ -167,17 +167,18 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
     }
 }
 
-/// What only macOS has: the application menu (About, Settings, Services,
-/// Hide, Quit), the Window menu, and the shortcuts an app gets through them
-/// (Cmd+Q, Cmd+H, Cmd+M).
+/// What only macOS has: the application menu (About, Settings, Install
+/// "dove" Command, Services, Hide, Quit), the Window menu, and the
+/// shortcuts an app gets through them (Cmd+Q, Cmd+H, Cmd+M).
 #[cfg(target_os = "macos")]
 mod macos {
     use gpui_kit::*;
 
     use super::{About, Quit, with_active_window};
     use crate::actions::{CloseWindow, OpenSettings};
+    use crate::project::NoticeLevel;
 
-    actions!(dove, [Hide, HideOthers, ShowAll, Minimize, Zoom]);
+    actions!(dove, [InstallCommand, Hide, HideOthers, ShowAll, Minimize, Zoom]);
 
     pub fn bind(cx: &mut App) {
         cx.bind_keys([
@@ -191,6 +192,23 @@ mod macos {
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window, _| window.minimize_window()));
         cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window, _| window.zoom_window()));
+        cx.on_action(|_: &InstallCommand, cx| {
+            cx.spawn(async move |cx| {
+                // Off the main thread: it may wait on the password prompt.
+                let result = cx.background_executor().spawn(async { crate::cli::install_command() }).await;
+                let (level, text) = match result {
+                    // The password prompt was cancelled: nothing to say.
+                    Ok(false) => return,
+                    Ok(true) => (
+                        NoticeLevel::Success,
+                        format!("Installed the dove command ({}): run `dove .` in a terminal", crate::cli::COMMAND_LINK),
+                    ),
+                    Err(err) => (NoticeLevel::Error, format!("Couldn't install the dove command: {err:#}")),
+                };
+                cx.update(|cx| notify(cx, level, text));
+            })
+            .detach();
+        });
     }
 
     pub fn app_menu() -> Menu {
@@ -198,6 +216,7 @@ mod macos {
             MenuItem::action("About dove", About),
             MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Install \"dove\" Command…", InstallCommand),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
@@ -217,5 +236,16 @@ mod macos {
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ])
+    }
+
+    /// Toast `text` on the active project window, else on the first one: the
+    /// password prompt may have taken the focus. Never on the desktop dock's
+    /// or another helper window. (A native alert doesn't show in dove.)
+    fn notify(cx: &mut App, level: NoticeLevel, text: String) {
+        let projects = crate::projects::project_windows(cx);
+        let window = cx.active_window().filter(|window| projects.contains(window)).or_else(|| projects.first().copied());
+        if let Some(window) = window {
+            window.update(cx, |_, window, cx| crate::workspace::notify(window, cx, level, text)).ok();
+        }
     }
 }
