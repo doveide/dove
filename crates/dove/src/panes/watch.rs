@@ -2650,7 +2650,7 @@ impl Render for WatchWindow {
             on_crumb: self.on_crumb.clone(),
             right: Vec::new(),
             layout_buttons: false,
-            activity: false,
+            compact: None,
         };
         v_flex()
             .id("dove-watch-window")

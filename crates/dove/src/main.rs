@@ -13,7 +13,6 @@
 #![recursion_limit = "1024"]
 
 mod actions;
-#[cfg(target_os = "macos")]
 mod app_menu;
 mod agents;
 mod assets;
@@ -34,6 +33,7 @@ mod flow_triggers;
 mod fuzzy;
 mod github;
 mod guards;
+mod history;
 mod lean;
 mod lsp;
 pub mod motion;
@@ -203,7 +203,6 @@ fn main() {
             remote::init(cx);
             panes::debug::init(cx);
             // After every key binding: the menu items show their shortcuts.
-            #[cfg(target_os = "macos")]
             app_menu::install(cx);
 
             cx.on_window_closed(|cx, _| {

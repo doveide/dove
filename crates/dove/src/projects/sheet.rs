@@ -39,8 +39,6 @@ use crate::{
 pub const KEY_CONTEXT: &str = "DoveProjectsSheet";
 /// How far below its resting place the sheet starts rising from.
 const RISE: Pixels = px(16.);
-/// Gap between the sheet and the flight bar.
-const SHEET_GAP: Pixels = px(8.);
 const SPRING_EPSILON: f32 = 0.01;
 /// The rows' height and the sheet's 2px gap under each.
 const ROW: f32 = 44.;
@@ -1024,6 +1022,8 @@ impl Render for ProjectSheet {
                     }
                 }))
             });
+        // In the Compact layout it drops from the search box instead.
+        let rise = if t.compact { -RISE } else { RISE };
         div()
             .child(sheet.with_spring(
                 ("dove-projects-sheet-rise", self.generation),
@@ -1032,25 +1032,15 @@ impl Render for ProjectSheet {
                     .from(0f32)
                     .with_epsilon(SPRING_EPSILON)
                     .playback(playback),
-                |sheet, shown| sheet.top(RISE * (1. - shown)).opacity(shown.clamp(0., 1.)),
+                move |sheet, shown| sheet.top(rise * (1. - shown)).opacity(shown.clamp(0., 1.)),
             ))
             .into_any_element()
     }
 }
 
-/// The sheet placed over the flight bar, centred.
+/// The sheet placed where its input is (`chrome::sheet_layer`).
 pub fn placed(sheet: &Entity<ProjectSheet>, cx: &App) -> AnyElement {
-    let t = tokens(cx);
-    let bar_top = t.dock_bar_bottom + t.dock_bar_height;
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .bottom(bar_top + SHEET_GAP)
-        .flex()
-        .justify_center()
-        .child(sheet.clone())
-        .into_any_element()
+    crate::chrome::sheet_layer(&tokens(cx)).child(sheet.clone()).into_any_element()
 }
 
 /// The blurred dimming over the workspace while the sheet is up (frame

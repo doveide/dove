@@ -12,6 +12,8 @@
 //! In the Compact layout (`Tokens::compact`) the same islands lie flush:
 //! square, a hairline on their top and left edges for the dividers, boxed
 //! tabs, and a line over the focused one's header in place of the ring.
+//! The left dock is the side bar there, under a row of buttons for what
+//! it shows ([`activity_row`]).
 //!
 //! A tab group's frame clips its children, so the island sits inset by half
 //! the pane gap inside it and the group's content is laid out beneath the
@@ -30,7 +32,9 @@ use gpui_kit::base::motion::{Spring, spring};
 use gpui_kit::base::{HandleEdge, ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, resize_handle};
 use gpui_kit::component::{
     Icon, Placement, Sizable as _,
+    badge::Badge,
     button::{Button, ButtonVariants as _},
+    v_flex,
     dock::{
         AnyDrag, BasePanelView, ClosePanel, DockArea, DockAreaRenderer, DockContext, DockEvent,
         DockPlacement, DockSkin, DragPanel, DropIndicator, InsertTarget, NodeId, PanelControl, PanelHandle,
@@ -43,9 +47,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::CloseFile,
+    actions::{CloseFile, FileFinder, NestOverview, ToggleExplorer, ToggleGitPanel},
     motion,
     panes::{
+        PaneDeps, debug::ShowDebug,
         HOVER_EASE, SELECT_EASE, Tools, ease, ease_id, explorer::ExplorerPanel, file::FilePanel, git::GitPanel, mix,
         problems::ProblemsPanel, terminal::TerminalPanel, tests::explorer::TestsPanel, watch::WatchPanel,
     },
@@ -60,6 +65,8 @@ const HEADER_PAD_RIGHT: Pixels = px(8.);
 const HEADER_GAP: Pixels = px(8.);
 /// Space between neighbouring tabs.
 const TAB_GAP: Pixels = px(26.);
+/// A button of the row over the Compact layout's side bar.
+const ACTIVITY_BUTTON: Pixels = px(26.);
 /// Left and right padding of a boxed tab (the Compact layout's).
 const BOXED_TAB_PAD: Pixels = px(12.);
 /// The narrowest a tab shrinks to (its label ellipsized) before the strip
@@ -261,9 +268,18 @@ impl DockAreaRenderer for DoveDock {
         dock: &DockContext,
         content: AnyElement,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let placement = dock.placement();
+        let content = if placement == DockPlacement::Left && tokens(cx).compact {
+            v_flex()
+                .size_full()
+                .child(activity_row(cx))
+                .child(div().flex().flex_1().min_h_0().child(content))
+                .into_any_element()
+        } else {
+            content
+        };
         // One id per placement: the docks render under one stateful ancestor,
         // and a shared id would share the handles' element state.
         let id = match placement {
@@ -320,6 +336,44 @@ impl DockAreaRenderer for DoveDock {
             close: self.close.clone(),
         })
     }
+}
+
+/// The row over the Compact layout's side bar: the files, finding one, git
+/// (with the count of changed files), the debugger and every block.
+fn activity_row(cx: &App) -> Div {
+    let t = tokens(cx);
+    let changes = cx
+        .try_global::<PaneDeps>()
+        .and_then(|deps| deps.project.read(cx).git().map(|git| git.files.len()))
+        .unwrap_or(0);
+    let button = |id: &'static str, icon: IconName, label: &'static str, action: Box<dyn Action>| {
+        Button::new(id)
+            .ghost()
+            .size(ACTIVITY_BUTTON)
+            .p_0()
+            .tab_stop(false)
+            .child(Icon::new(icon).size(px(16.)).text_color(t.text_secondary))
+            .tooltip_with_action(label, action.as_ref(), None)
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    };
+    h_flex()
+        .flex_none()
+        .h(t.pane_header_height)
+        .pl(HEADER_PAD_LEFT - px(4.))
+        .gap(px(4.))
+        .border_t_1()
+        .border_color(t.border)
+        .bg(t.panel_bg)
+        .child(button("activity-files", IconName::Folder, "Files", Box::new(ToggleExplorer)))
+        .child(button("activity-find", IconName::Search, "Open file", Box::new(FileFinder)))
+        .child(
+            Badge::new()
+                .count(changes)
+                .max(99)
+                .child(button("activity-git", IconName::GitBranch, "Git changes", Box::new(ToggleGitPanel))),
+        )
+        .child(button("activity-debug", IconName::Bug, "Debugger", Box::new(ShowDebug)))
+        .child(button("activity-blocks", IconName::LayoutGrid, "All blocks", Box::new(NestOverview)))
 }
 
 /// A divider: invisible at rest (the pane gap is the divider), with a pill

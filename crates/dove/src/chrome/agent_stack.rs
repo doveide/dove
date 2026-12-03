@@ -496,7 +496,9 @@ impl Render for AgentStack {
         // The design's `dock-agents` pill, the same open or closed.
         let rest = t.agent_stack_bg;
         let lit = t.hover_bg;
-        chip.p(px(PILL_PAD))
+        // The status bar is lower than the pill at its design padding.
+        chip.px(px(PILL_PAD))
+            .py(px(if t.compact { 2. } else { PILL_PAD }))
             .rounded(px(PILL_RADIUS))
             .shadow(vec![t.agent_stack_shadow.clone()])
             .child(stack)
