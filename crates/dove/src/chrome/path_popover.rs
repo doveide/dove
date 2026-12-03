@@ -916,7 +916,7 @@ impl Render for PathPopover {
                     .text_color(t.text)
                     .child(self.pin_label.clone()),
             )
-            .child(kbd("Ctrl", &t))
+            .child(kbd(crate::actions::secondary_name!(), &t))
             .child(kbd("B", &t))
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.emit(PathPopoverEvent::PinAsFilesBlock(this.dir.clone()))
@@ -936,7 +936,7 @@ impl Render for PathPopover {
             .flex_none()
             .child(kbd("↵", &t))
             .child(hint("open"))
-            .child(kbd("Ctrl ↵", &t))
+            .child(kbd(concat!(crate::actions::secondary_name!(), " ↵"), &t))
             .child(hint("split"))
             .child(kbd("←", &t))
             .child(hint("up"));

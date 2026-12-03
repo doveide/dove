@@ -311,7 +311,7 @@ static ROWS: [RowSpec; 13] = [
         page: SettingsPage::Navigation,
         group: "Files",
         title: "Pin the files drawer at launch",
-        description: "Start with the tree docked on the left. Ctrl+B still hides it.",
+        description: concat!("Start with the tree docked on the left. ", crate::actions::secondary_name!(), "+B still hides it."),
         control: Control::Switch,
     },
     RowSpec {

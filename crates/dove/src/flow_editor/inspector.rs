@@ -2962,7 +2962,7 @@ impl Inspector {
         let tile = tile(IconName::Users, TILE, t.flow.head_agent, t.flow.delegate).into_any_element();
         Self::body(vec![
             self.header(tile, what.into(), "Selected".into(), true, t, cx).into_any_element(),
-            note("Ctrl+G makes a swarm of the selected nodes; Delete removes them.", t).into_any_element(),
+            note(concat!(crate::actions::secondary_name!(), "+G makes a swarm of the selected nodes; Delete removes them."), t).into_any_element(),
         ])
     }
 

@@ -57,7 +57,7 @@ use status::{AgentState, ProjectStatus};
 pub(crate) use status::git_dir;
 
 use crate::{
-    actions::{CommandList, CommandPalette, FileFinder, OpenSettings},
+    actions::{CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     chrome::confirm::Confirm,
     panes::{PaneDeps, build, tests as test_panes},
@@ -103,7 +103,7 @@ const TOAST_LIFE: Duration = Duration::from_secs(7);
 /// Bind the projects' keys. Call once at startup, after `actions::bind_keys`.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("ctrl-shift-space", ProjectSwitcher, None),
+        KeyBinding::new(secondary!("shift-space"), ProjectSwitcher, None),
         KeyBinding::new("alt-1", ProjectSlot1, Some(sheet::KEY_CONTEXT)),
         KeyBinding::new("alt-2", ProjectSlot2, Some(sheet::KEY_CONTEXT)),
         KeyBinding::new("alt-3", ProjectSlot3, Some(sheet::KEY_CONTEXT)),

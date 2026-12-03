@@ -966,6 +966,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 
 ## Keybindings
 
+On macOS, Cmd takes Ctrl's place in dove's own shortcuts (Cmd+K, Cmd+S, Cmd+Shift+B), except
+Ctrl+Tab, Ctrl+\`, Ctrl+Space, Ctrl+F5 and Ctrl+Alt+D, whose Cmd chords macOS keeps for itself,
+and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the menu bar show ⌘.
+
 | Keys | Command |
 | --- | --- |
 | Ctrl+K | Flight sheet: commands and files |

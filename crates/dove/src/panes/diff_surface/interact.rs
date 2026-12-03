@@ -568,7 +568,7 @@ impl DiffSurface {
             .children(acts)
             .children(comment)
             .child(
-                bar_button("diff-selection-copy", IconName::Copy, "Copy", Some("Ctrl C"), false, &t)
+                bar_button("diff-selection-copy", IconName::Copy, "Copy", Some(concat!(crate::actions::secondary_name!(), " C")), false, &t)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_selection(cx))),
             );
         let element = h_flex().size_full().justify_end().pr(px(10.)).child(bar).into_any_element();

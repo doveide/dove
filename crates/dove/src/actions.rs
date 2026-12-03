@@ -2,6 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::dock::{ClosePanel, ToggleZoom};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::*;
 use serde::Deserialize;
 
@@ -195,17 +196,53 @@ pub const IMAGE_CONTEXT: &str = "DoveImage";
 /// F, arrows) work there because nothing on it is typed into.
 pub const FLOW_CANVAS_CONTEXT: &str = "DoveFlowCanvas";
 
+/// `secondary!("shift-p")`: the keystroke with the platform's command
+/// modifier, Cmd on macOS (`"cmd-shift-p"`) and Ctrl elsewhere
+/// (`"ctrl-shift-p"`). [`KeyBinding::new`] takes no `secondary-`.
+#[cfg(target_os = "macos")]
+macro_rules! secondary {
+    ($keys:literal) => {
+        concat!("cmd-", $keys)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! secondary {
+    ($keys:literal) => {
+        concat!("ctrl-", $keys)
+    };
+}
+pub(crate) use secondary;
+
+/// The name of [`secondary!`]'s modifier in hints, "Cmd" on macOS and
+/// "Ctrl" elsewhere: `concat!(secondary_name!(), "+S saves it")`.
+#[cfg(target_os = "macos")]
+macro_rules! secondary_name {
+    () => {
+        "Cmd"
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! secondary_name {
+    () => {
+        "Ctrl"
+    };
+}
+pub(crate) use secondary_name;
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(default_bindings());
 }
 
-/// dove's own shortcuts, before any preset (see `first_run::keymap`).
+/// dove's own shortcuts, before any preset (see `first_run::keymap`). Cmd
+/// on macOS, Ctrl elsewhere ([`secondary!`]), except where macOS takes the
+/// Cmd chord for itself: Cmd+Tab and Cmd+` switch apps and windows,
+/// Cmd+Space is Spotlight, Cmd+F5 VoiceOver and Cmd+Option+D the Dock.
 pub fn default_bindings() -> Vec<KeyBinding> {
     vec![
-        KeyBinding::new("ctrl-k", CommandPalette, None),
-        KeyBinding::new("ctrl-shift-p", CommandList, None),
-        KeyBinding::new("ctrl-p", FileFinder, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new(secondary!("k"), CommandPalette, None),
+        KeyBinding::new(secondary!("shift-p"), CommandList, None),
+        KeyBinding::new(secondary!("p"), FileFinder, None),
+        KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new("ctrl-tab", NestOverview, None),
         KeyBinding::new("alt-1", FocusBlock1, None),
         KeyBinding::new("alt-2", FocusBlock2, None),
@@ -216,51 +253,51 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-7", FocusBlock7, None),
         KeyBinding::new("alt-8", FocusBlock8, None),
         KeyBinding::new("alt-9", FocusBlock9, None),
-        KeyBinding::new("ctrl-shift-a", NewAgent, None),
+        KeyBinding::new(secondary!("shift-a"), NewAgent, None),
         KeyBinding::new("alt-a", ShowAgents, None),
         KeyBinding::new("alt-shift-a", OpenAgentsManager, None),
         KeyBinding::new("ctrl-shift-`", NewTerminal, None),
         KeyBinding::new("ctrl-`", ToggleTerminalDock, None),
-        KeyBinding::new("ctrl-\\", SplitRight, None),
-        KeyBinding::new("ctrl-shift-\\", SplitDown, None),
-        KeyBinding::new("ctrl-b", ToggleExplorer, None),
-        KeyBinding::new("ctrl-shift-g", ToggleGitPanel, None),
-        KeyBinding::new("ctrl-alt-g", OpenGitGraph, None),
-        KeyBinding::new("ctrl-o", OpenFolder, None),
-        KeyBinding::new("ctrl-shift-j", crate::remote::SwitchHost, None),
+        KeyBinding::new(secondary!("\\"), SplitRight, None),
+        KeyBinding::new(secondary!("shift-\\"), SplitDown, None),
+        KeyBinding::new(secondary!("b"), ToggleExplorer, None),
+        KeyBinding::new(secondary!("shift-g"), ToggleGitPanel, None),
+        KeyBinding::new(secondary!("alt-g"), OpenGitGraph, None),
+        KeyBinding::new(secondary!("o"), OpenFolder, None),
+        KeyBinding::new(secondary!("shift-j"), crate::remote::SwitchHost, None),
         KeyBinding::new("shift-escape", ToggleZoom, None),
-        KeyBinding::new("ctrl-s", SaveFile, Some(FILE_CONTEXT)),
-        KeyBinding::new("ctrl-w", CloseFile, Some(FILE_CONTEXT)),
-        KeyBinding::new("ctrl-shift-v", OpenMarkdownPreview, Some(FILE_CONTEXT)),
+        KeyBinding::new(secondary!("s"), SaveFile, Some(FILE_CONTEXT)),
+        KeyBinding::new(secondary!("w"), CloseFile, Some(FILE_CONTEXT)),
+        KeyBinding::new(secondary!("shift-v"), OpenMarkdownPreview, Some(FILE_CONTEXT)),
         KeyBinding::new("alt-shift-c", CopyPath, Some(FILE_CONTEXT)),
-        KeyBinding::new("ctrl-alt-shift-c", CopyRelativePath, Some(FILE_CONTEXT)),
+        KeyBinding::new(secondary!("alt-shift-c"), CopyRelativePath, Some(FILE_CONTEXT)),
         KeyBinding::new("alt-shift-r", RevealInFiles, Some(FILE_CONTEXT)),
         KeyBinding::new("ctrl-alt-`", OpenTerminalHere, Some(FILE_CONTEXT)),
-        KeyBinding::new("ctrl-i", AskAgentAboutSelection, Some(FILE_CONTEXT)),
-        // Over the editor's own Ctrl+. (its code actions menu): the same
-        // depth, bound later, so this one wins.
-        KeyBinding::new("ctrl-.", QuickFix, Some("DoveFile > Input")),
+        KeyBinding::new(secondary!("i"), AskAgentAboutSelection, Some(FILE_CONTEXT)),
+        // Over the editor's own Cmd/Ctrl+. (its code actions menu): the
+        // same depth, bound later, so this one wins.
+        KeyBinding::new(secondary!("."), QuickFix, Some("DoveFile > Input")),
         // The editor's go to definition, and the references popover.
         KeyBinding::new("f12", gpui_kit::component::input::GoToDefinition, Some("DoveFile > Input")),
         // Suggestions at the caret (cmd-space is the system's on macOS).
         KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("DoveFile > Input")),
         KeyBinding::new("shift-f12", FindReferences, Some(FILE_CONTEXT)),
-        KeyBinding::new("ctrl-=", ZoomImageIn, Some(IMAGE_CONTEXT)),
-        KeyBinding::new("ctrl-+", ZoomImageIn, Some(IMAGE_CONTEXT)),
-        KeyBinding::new("ctrl--", ZoomImageOut, Some(IMAGE_CONTEXT)),
-        KeyBinding::new("ctrl-0", FitImage, Some(IMAGE_CONTEXT)),
-        KeyBinding::new("ctrl-z", FlowUndo, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-shift-z", FlowRedo, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-y", FlowRedo, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("="), ZoomImageIn, Some(IMAGE_CONTEXT)),
+        KeyBinding::new(secondary!("+"), ZoomImageIn, Some(IMAGE_CONTEXT)),
+        KeyBinding::new(secondary!("-"), ZoomImageOut, Some(IMAGE_CONTEXT)),
+        KeyBinding::new(secondary!("0"), FitImage, Some(IMAGE_CONTEXT)),
+        KeyBinding::new(secondary!("z"), FlowUndo, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("shift-z"), FlowRedo, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("y"), FlowRedo, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("delete", FlowDelete, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("backspace", FlowDelete, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-d", FlowDuplicate, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-c", FlowCopy, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-x", FlowCut, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-v", FlowPaste, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-a", FlowSelectAll, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-g", FlowMakeSwarm, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-shift-g", FlowUngroup, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("d"), FlowDuplicate, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("c"), FlowCopy, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("x"), FlowCut, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("v"), FlowPaste, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("a"), FlowSelectAll, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("g"), FlowMakeSwarm, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("shift-g"), FlowUngroup, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("enter", FlowEnterSwarm, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("space", FlowQuickAdd, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("left", FlowNudgeLeft, Some(FLOW_CANVAS_CONTEXT)),
@@ -271,65 +308,35 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-right", FlowNudgeRightFar, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("shift-up", FlowNudgeUpFar, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("shift-down", FlowNudgeDownFar, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-0", FlowFit, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-=", FlowZoomIn, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-+", FlowZoomIn, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl--", FlowZoomOut, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("0"), FlowFit, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("="), FlowZoomIn, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("+"), FlowZoomIn, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new(secondary!("-"), FlowZoomOut, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("f", FlowFrameSelection, Some(FLOW_CANVAS_CONTEXT)),
-        KeyBinding::new("ctrl-enter", CommitStaged, Some(COMMIT_CONTEXT)),
-        KeyBinding::new("ctrl-shift-b", BuildProject, None),
-        KeyBinding::new("ctrl-alt-b", CheckProject, None),
-        KeyBinding::new("ctrl-shift-t", TestProject, None),
-        KeyBinding::new("ctrl-alt-t", RerunFailedTests, None),
+        KeyBinding::new(secondary!("enter"), CommitStaged, Some(COMMIT_CONTEXT)),
+        KeyBinding::new(secondary!("shift-b"), BuildProject, None),
+        KeyBinding::new(secondary!("alt-b"), CheckProject, None),
+        KeyBinding::new(secondary!("shift-t"), TestProject, None),
+        KeyBinding::new(secondary!("alt-t"), RerunFailedTests, None),
         // F5 starts debugging (crate::panes::debug); Run without it is Ctrl+F5.
         KeyBinding::new("ctrl-f5", RunProject, None),
-        KeyBinding::new("ctrl-shift-m", ShowProblems, None),
+        KeyBinding::new(secondary!("shift-m"), ShowProblems, None),
         KeyBinding::new("f8", NextProblem, None),
         KeyBinding::new("shift-f8", PreviousProblem, None),
         KeyBinding::new("ctrl-alt-d", ShowDisassembly, None),
         // In the agent block; over its composer's own keys too.
-        KeyBinding::new("ctrl-y", KeepChanges, Some(crate::panes::agent::AGENT_CONTEXT)),
-        KeyBinding::new("ctrl-y", KeepChanges, Some("DoveAgent > Input")),
+        KeyBinding::new(secondary!("y"), KeepChanges, Some(crate::panes::agent::AGENT_CONTEXT)),
+        KeyBinding::new(secondary!("y"), KeepChanges, Some("DoveAgent > Input")),
     ]
 }
 
-/// The key chips for an action's most recent binding, e.g. `["Ctrl", "Shift", "P"]`.
+/// The key chips for an action's most recent binding, in the platform's
+/// names and order: `["Ctrl", "Shift", "P"]`, or `["⇧", "⌘", "P"]` on macOS.
 pub fn binding_chips(keymap: &Keymap, action: &dyn Action) -> Vec<SharedString> {
     let Some(binding) = keymap.bindings_for_action(action).next_back() else {
         return Vec::new();
     };
-    let mut chips = Vec::new();
-    for keystroke in binding.keystrokes() {
-        let modifiers = keystroke.modifiers();
-        if modifiers.control {
-            chips.push("Ctrl".into());
-        }
-        if modifiers.alt {
-            chips.push("Alt".into());
-        }
-        if modifiers.shift {
-            chips.push("Shift".into());
-        }
-        if modifiers.platform {
-            chips.push("Win".into());
-        }
-        let key = keystroke.key();
-        let label = match key {
-            "escape" => "Esc".to_string(),
-            "enter" => "Enter".to_string(),
-            "space" => "Space".to_string(),
-            key if key.chars().count() == 1 => key.to_uppercase(),
-            key => {
-                let mut chars = key.chars();
-                chars
-                    .next()
-                    .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
-                    .unwrap_or_default()
-            }
-        };
-        chips.push(label.into());
-    }
-    chips
+    binding.keystrokes().iter().flat_map(|keystroke| Kbd::parts(keystroke.as_keystroke())).collect()
 }
 
 /// Where a command is listed in the palette.

@@ -583,7 +583,7 @@ impl ProjectSheet {
             .child(key_icon(IconName::CornerDownLeft))
             .child(hint("switch"))
             .child(div().flex_none().w(px(6.)))
-            .child(key_chip("Ctrl ↵", t))
+            .child(key_chip(concat!(crate::actions::secondary_name!(), " ↵"), t))
             .child(hint("new window"))
             .child(div().flex_1())
             .child(key_chip("Esc", t))

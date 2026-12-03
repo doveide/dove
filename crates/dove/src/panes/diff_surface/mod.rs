@@ -53,6 +53,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 
 use crate::{
+    actions::secondary,
     changes::{Act, ChangeFile, ChangeSet, ChangeSetEvent, FileId, FileKind, FileTexts, LoadState, SideText},
     motion,
     panes::language_for,
@@ -1928,12 +1929,12 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("z", FoldAgain, context),
         KeyBinding::new("v", MarkViewed, context),
         KeyBinding::new("o", OpenInEditor, context),
-        KeyBinding::new("ctrl-f", Find, context),
+        KeyBinding::new(secondary!("f"), Find, context),
         KeyBinding::new("f3", FindNext, context),
         KeyBinding::new("shift-f3", FindPrevious, context),
         KeyBinding::new("escape", Cancel, context),
-        KeyBinding::new("ctrl-c", CopySelection, context),
-        KeyBinding::new("ctrl-a", SelectEverything, context),
+        KeyBinding::new(secondary!("c"), CopySelection, context),
+        KeyBinding::new(secondary!("a"), SelectEverything, context),
         KeyBinding::new("f12", GoToDefinition, context),
         KeyBinding::new("l", ToggleLayout, context),
         KeyBinding::new("/", FilterFiles, context),
@@ -1943,11 +1944,11 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("shift-u", PutBack, context),
         KeyBinding::new("s", StageHere, context),
         KeyBinding::new("space", StageHere, context),
-        KeyBinding::new("ctrl-y", KeepEverything, context),
+        KeyBinding::new(secondary!("y"), KeepEverything, context),
         KeyBinding::new("e", EditHere, context),
         KeyBinding::new("enter", EditHere, context),
         KeyBinding::new("escape", FinishEdit, Some(edit::EDIT_CONTEXT)),
-        KeyBinding::new("ctrl-s", SaveEdit, Some(edit::EDIT_CONTEXT)),
+        KeyBinding::new(secondary!("s"), SaveEdit, Some(edit::EDIT_CONTEXT)),
         // The editor's go to definition, as in a file pane.
         KeyBinding::new("f12", gpui_kit::component::input::GoToDefinition, Some("DoveChangesEdit > Input")),
     ]);

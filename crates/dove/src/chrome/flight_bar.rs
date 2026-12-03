@@ -458,7 +458,7 @@ impl RenderOnce for FlightBar {
                     .flex_none()
                     .pl(px(4.))
                     .gap(px(4.))
-                    .child(key_chip("Ctrl", &t))
+                    .child(key_chip(crate::actions::secondary_name!(), &t))
                     .child(key_chip("K", &t)),
             )
             .child(div().flex_none().w(px(2.)))

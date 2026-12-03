@@ -163,7 +163,7 @@ impl AgentPanel {
                             .font_family(t.mono_font.clone())
                             .text_size(px(10.5))
                             .text_color(t.on_primary.opacity(0.75))
-                            .child("Ctrl Y"),
+                            .child(concat!(crate::actions::secondary_name!(), " Y")),
                     )
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.settle_changes(turn, Outcome::Kept, cx))),
             );

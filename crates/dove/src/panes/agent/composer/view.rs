@@ -144,7 +144,7 @@ impl Composer {
                     .child("Send now")
                     .managed_tooltip(|window, cx| {
                         Tooltip::new("Steer it into the running turn")
-                            .key_binding(Keystroke::parse("ctrl-enter").ok().map(Kbd::new))
+                            .key_binding(Keystroke::parse(crate::actions::secondary!("enter")).ok().map(Kbd::new))
                             .build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.send_queued_now(ix, cx)));
@@ -1124,7 +1124,7 @@ impl Composer {
             Some(dictation) if dictation.push_to_talk => "Release Ctrl+Space to stop · Esc cancels",
             Some(_) => "Enter or the mic stops · Esc cancels",
             None if compacting => "You can keep typing; it sends when compaction ends",
-            None if self.busy => "Enter queues · Ctrl+Enter sends now",
+            None if self.busy => concat!("Enter queues · ", crate::actions::secondary_name!(), "+Enter sends now"),
             None => "Enter to send · Shift+Enter for a new line",
         };
         let quiet = t.pill_bg.opacity(0.8);
@@ -1448,7 +1448,7 @@ impl Composer {
                 .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("· Compact now"))
                 .managed_tooltip(|window, cx| {
                     Tooltip::new("Summarize older turns now")
-                        .key_binding(Keystroke::parse("ctrl-shift-k").ok().map(Kbd::new))
+                        .key_binding(Keystroke::parse(crate::actions::secondary!("shift-k")).ok().map(Kbd::new))
                         .build(window, cx)
                 })
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.compact(cx)))
@@ -1560,7 +1560,7 @@ impl Composer {
                             .font_family(t.mono_font.clone())
                             .text_size(px(10.5))
                             .text_color(t.line_number)
-                            .child("Ctrl Shift K"),
+                            .child(concat!(crate::actions::secondary_name!(), " Shift K")),
                     ),
             );
         let fade = motion::duration(TIP_FADE, cx);

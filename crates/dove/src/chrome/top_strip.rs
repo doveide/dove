@@ -314,7 +314,7 @@ pub fn run_controls(
     }
     if test {
         controls.push(
-            layout_button("test", IconName::FlaskConical, "Test (Ctrl+Shift+T)", TestProject, t).into_any_element(),
+            layout_button("test", IconName::FlaskConical, concat!("Test (", crate::actions::secondary_name!(), "+Shift+T)"), TestProject, t).into_any_element(),
         );
     }
     controls
@@ -655,14 +655,14 @@ impl RenderOnce for TopStrip {
                         this.child(layout_button(
                             "split-right",
                             IconName::Columns2,
-                            "Split right with a terminal (Ctrl+\\)",
+                            concat!("Split right with a terminal (", crate::actions::secondary_name!(), "+\\)"),
                             SplitRight,
                             &t,
                         ))
                         .child(layout_button(
                             "split-down",
                             IconName::Rows2,
-                            "Split down with a terminal (Ctrl+Shift+\\)",
+                            concat!("Split down with a terminal (", crate::actions::secondary_name!(), "+Shift+\\)"),
                             SplitDown,
                             &t,
                         ))

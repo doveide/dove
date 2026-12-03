@@ -113,7 +113,7 @@ const REOPEN_GUARD: Duration = Duration::from_millis(300);
 /// Gap between the flight sheet and the flight bar.
 const SHEET_GAP: Pixels = px(8.);
 /// The empty window's one line, while no project is open.
-const NO_PROJECT: &str = "No project open. Open a folder with + or Ctrl+O.";
+const NO_PROJECT: &str = concat!("No project open. Open a folder with + or ", crate::actions::secondary_name!(), "+O.");
 /// Where the path popover's card sits relative to the crumb pill: 14px further
 /// left (so the rows line up with the pill text) and 8px below, as in the design.
 const POPOVER_INSET: Pixels = px(14.);

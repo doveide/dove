@@ -292,8 +292,8 @@ impl DiffSurface {
         }
         let saving = edited.map(|(conflict, unsaved)| {
             let (text, color) = match (conflict, unsaved) {
-                (true, true) => ("Changed on disk: not saved. Ctrl+S saves your text over it", t.warning),
-                (true, false) => ("Changed on disk. Esc shows what it holds now; Ctrl+S saves the text here over it", t.warning),
+                (true, true) => (concat!("Changed on disk: not saved. ", crate::actions::secondary_name!(), "+S saves your text over it"), t.warning),
+                (true, false) => (concat!("Changed on disk. Esc shows what it holds now; ", crate::actions::secondary_name!(), "+S saves the text here over it"), t.warning),
                 (false, _) => ("Saved to the file as you type", t.text_muted),
             };
             div().min_w_0().truncate().text_size(px(12.)).text_color(color).child(text)

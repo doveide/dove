@@ -933,7 +933,7 @@ impl ImageView {
                 .text_color(t.text_muted)
                 .child(div().flex_1().min_w_0().truncate().child(details))
                 .child(
-                    button("image-fit", "Fit to pane (Ctrl+0)", fitted)
+                    button("image-fit", concat!("Fit to pane (", crate::actions::secondary_name!(), "+0)"), fitted)
                         .child(icon(IconName::Scan))
                         .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
                 )
@@ -943,13 +943,13 @@ impl ImageView {
                         .on_click(cx.listener(|this, _, _, cx| this.actual_size(cx))),
                 )
                 .child(
-                    button("image-zoom-out", "Zoom out (Ctrl+-)", false)
+                    button("image-zoom-out", concat!("Zoom out (", crate::actions::secondary_name!(), "+-)"), false)
                         .child(icon(IconName::ZoomOut))
                         .on_click(cx.listener(|this, _, _, cx| this.zoom_step(false, cx))),
                 )
                 .child(div().w(px(46.)).flex_none().text_center().text_color(t.text_secondary).child(label))
                 .child(
-                    button("image-zoom-in", "Zoom in (Ctrl+=)", false)
+                    button("image-zoom-in", concat!("Zoom in (", crate::actions::secondary_name!(), "+=)"), false)
                         .child(icon(IconName::ZoomIn))
                         .on_click(cx.listener(|this, _, _, cx| this.zoom_step(true, cx))),
                 ),
