@@ -45,6 +45,7 @@ use crate::{
         workers,
     },
     first_run::{FirstRun, FirstRunEvent},
+    history::History,
     motion,
     palette::{Palette, PaletteEvent, PaletteMode},
     panes::{
@@ -604,6 +605,8 @@ pub struct Workspace {
     /// No project open (crate::projects): the window's empty state. No
     /// dock, no layout saved, only what works without a folder.
     blank: bool,
+    /// The files that were in front, for Back and Forward.
+    history: History,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -850,6 +853,7 @@ impl Workspace {
             last_saved: None,
             save_task: None,
             blank,
+            history: History::default(),
             _subscriptions: subscriptions,
         };
         if !blank {
@@ -1630,6 +1634,7 @@ impl Workspace {
             return;
         }
         self.active_file = Some(file.downgrade());
+        self.history.visit(file.read(cx).path());
         self.push_recent(file.read(cx).path().to_path_buf(), cx);
         self.refresh_crumbs(cx);
     }
@@ -3045,6 +3050,28 @@ impl Workspace {
         }
     }
 
+    /// Show or hide the dock at `side`; with nothing in it, open what
+    /// belongs there (the explorer on the left, the git panel on the right).
+    fn toggle_side(&mut self, side: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        if !self.dock_area.read(cx).is_empty(side, cx) {
+            self.dock_area.update(cx, |dock, cx| dock.toggle_dock(side, window, cx));
+        } else if side == DockPlacement::Left {
+            self.toggle_explorer(window, cx);
+        } else if self.panels_of::<GitPanel>(cx).is_empty() {
+            let git = cx.new(|cx| GitPanel::new(self.deps(), window, cx));
+            self.add_panel(panel_handle(git), side, None, window, cx);
+        }
+    }
+
+    /// Bring the file before (or after) this one in the history to the front.
+    fn go(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let file = if back { self.history.back() } else { self.history.forward() };
+        if let Some(path) = file.map(Path::to_path_buf) {
+            self.open_file(path, window, cx);
+        }
+    }
+
     /// The Flow view (frame 9791): the board, and the card pane beside it.
     fn open_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.views.is_open(ViewKind::Flow) {
@@ -3635,6 +3662,7 @@ impl Workspace {
             log::warn!("could not save settings: {err:#}");
         }
         self.active_file = None;
+        self.history = History::default();
         self.active_terminal = None;
         self.focused_block = None;
         self.recent.clear();
@@ -4081,6 +4109,10 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleExplorer, window, cx| this.toggle_explorer(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleGitPanel, window, cx| this.toggle_git_panel(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| this.toggle_side(DockPlacement::Left, window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| this.toggle_side(DockPlacement::Right, window, cx)))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(true, window, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(false, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFlowBoard, window, cx| this.toggle_view(ViewKind::Flow, window, cx)))
             .on_action(cx.listener(|this, _: &OpenGitGraph, window, cx| this.toggle_view(ViewKind::Git, window, cx)))
             .on_action(cx.listener(|this, open: &OpenChanges, window, cx| this.open_changes(open.clone(), window, cx)))

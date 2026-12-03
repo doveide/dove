@@ -65,6 +65,9 @@ crates/
     remote/        remote hosts in the UI: the host pill and switcher, daemon-backed terminals on
                    any host, SFTP file access for the explorer and file panes, the reconnect toast
     actions.rs     actions, key bindings, palette command table
+    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, handed
+                   to gpui-component for a window to draw elsewhere
+    history.rs     Back and Forward through the files that were in front
   dove-terminal/   TerminalView: alacritty_terminal + PTY, rendered with GPUI
   dove-remote/     ssh_config and `wsl -l -v` parsing, host keys and latency probes, the SFTP
                    pool (russh / `ssh -s sftp`), and the persistence daemon (PTYs, scrollback,
