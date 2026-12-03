@@ -87,6 +87,8 @@ use crate::{
 pub const PANEL_NAME: &str = "dove.watch";
 
 /// The left and right columns (`pane-watch`, `pane-activity`).
+/// Space around and between the watch window's framed columns.
+const FRAME_GAP: Pixels = px(8.);
 const LEFT_WIDTH: Pixels = px(300.);
 const RIGHT_WIDTH: Pixels = px(332.);
 /// The right column showing a transcript, wider for its cards.
@@ -2501,7 +2503,7 @@ impl Render for WatchPanel {
         let right = self.render_right(framed, &session, window, cx);
         let columns = h_flex().w_full().flex_1().min_h_0().overflow_hidden();
         let columns = if framed {
-            columns.gap(t.pane_gap).child(left).child(centre).child(right)
+            columns.gap(FRAME_GAP).child(left).child(centre).child(right)
         } else {
             let divider = || div().flex_none().w(px(1.)).h_full().bg(t.border);
             columns
@@ -2511,7 +2513,7 @@ impl Render for WatchPanel {
                 .child(divider())
                 .child(right)
         };
-        root.when(framed, |root| root.gap(t.pane_gap)).children(strip).child(columns)
+        root.when(framed, |root| root.gap(FRAME_GAP)).children(strip).child(columns)
     }
 }
 
@@ -2648,6 +2650,7 @@ impl Render for WatchWindow {
             on_crumb: self.on_crumb.clone(),
             right: Vec::new(),
             layout_buttons: false,
+            compact: None,
         };
         v_flex()
             .id("dove-watch-window")
@@ -2661,8 +2664,8 @@ impl Render for WatchWindow {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .px(t.pane_gap)
-                    .pb(t.pane_gap)
+                    .px(FRAME_GAP)
+                    .pb(FRAME_GAP)
                     .child(self.panel.clone()),
             )
     }

@@ -157,6 +157,7 @@ impl Render for Dashboard {
                 on_crumb: Rc::new(|_, _, _, _| {}),
                 right: Vec::new(),
                 layout_buttons: false,
+                compact: None,
             })
         };
 

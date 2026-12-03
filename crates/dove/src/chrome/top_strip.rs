@@ -4,6 +4,12 @@
 //! dragging. It has no background of its own; it sits on the translucent
 //! window.
 //!
+//! In the Compact layout ([`CompactStrip`]) it is a title bar instead: the
+//! mark, the window's menu bar where the system has none, Back and Forward
+//! beside the search box in the middle, then the run controls, a button per
+//! dock and Settings. The path is the file pane's own there, and the bell
+//! is in the status bar.
+//!
 //! Folder crumbs are buttons: clicking one reports its index and on-screen
 //! bounds through [`TopStripInfo::on_crumb`], so the workspace can open a
 //! [`PathPopover`](super::path_popover::PathPopover) anchored under it.
@@ -18,7 +24,7 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Transition, transition};
 use gpui_kit::component::{
-    Icon, InteractiveElementExt as _, Sizable as _,
+    Disableable as _, Icon, InteractiveElementExt as _, Sizable as _,
     badge::Badge,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -30,7 +36,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{SplitDown, SplitRight, TestProject},
+    actions::{
+        GoBack, GoForward, OpenSettings, SplitDown, SplitRight, TestProject, ToggleLeftDock, ToggleRightDock,
+        ToggleTerminalDock,
+    },
     motion,
     panes::{build, file_icon},
     project::{Notice, NoticeLevel},
@@ -69,6 +78,9 @@ const CONTEXT_LEAD: Pixels = px(4.);
 const PILL_HEIGHT: Pixels = px(25.);
 const RUN_HEIGHT: Pixels = px(23.);
 const PILL_RADIUS: Pixels = px(9.);
+/// The Compact strip's search box: as wide as this while there is room.
+const SEARCH_WIDTH: Pixels = px(420.);
+const SEARCH_MIN_WIDTH: Pixels = px(120.);
 /// Caption buttons span the strip's height.
 const CAPTION_WIDTH: Pixels = px(46.);
 
@@ -152,6 +164,25 @@ pub struct TopStripInfo {
     pub right: Vec<AnyElement>,
     /// Show the split buttons (the workspace has a dock to split).
     pub layout_buttons: bool,
+    /// The Compact layout's title bar, in place of the path and the bell.
+    pub compact: Option<CompactStrip>,
+}
+
+/// What the Compact layout's title bar shows.
+pub struct CompactStrip {
+    /// The window's menu bar, where the system has none (`crate::app_menu`).
+    pub menu: Option<AnyElement>,
+    /// Whether Back and Forward have a file to go to.
+    pub back: bool,
+    pub forward: bool,
+    /// The search box's label (the project), `None` for no box.
+    pub search: Option<SharedString>,
+    /// The open sheet's live input, shown in the box in place of the label.
+    pub input: Option<AnyElement>,
+    /// A click on the box, while no sheet is open.
+    pub on_search: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Show the dock buttons (a project is open).
+    pub docks: bool,
 }
 
 #[derive(IntoElement)]
@@ -206,6 +237,95 @@ fn layout_button(
     let action: Box<dyn Action> = Box::new(action);
     strip_button(id, icon, tooltip, t)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+/// A strip button that runs `action` and names its shortcut in the tooltip.
+fn action_button(id: &'static str, icon: IconName, label: &'static str, action: impl Action, t: &Tokens) -> Button {
+    let run = action.boxed_clone();
+    strip_button(id, icon, label, t)
+        .tooltip_with_action(label, &action, None)
+        .on_click(move |_, window, cx| window.dispatch_action(run.boxed_clone(), cx))
+}
+
+/// The search box in the middle of the Compact strip: the project's name,
+/// or the open sheet's input. Its width gives way before the sides do.
+fn search_box(strip: &mut CompactStrip, t: &Tokens) -> Option<Stateful<Div>> {
+    let label = strip.search.take()?;
+    let input = strip.input.take();
+    let open = input.is_some();
+    let on_search = strip.on_search.clone();
+    Some(
+        h_flex()
+            .id("top-strip-search")
+            .w(SEARCH_WIDTH)
+            .min_w(SEARCH_MIN_WIDTH)
+            .flex_shrink(1.)
+            .h(BUTTON_SIZE)
+            .px(px(10.))
+            .gap(px(6.))
+            .rounded(BUTTON_RADIUS)
+            .border_1()
+            .border_color(if open { t.accent_border } else { t.border_strong })
+            .bg(t.well_bg)
+            .when(!open, |this| this.justify_center())
+            .child(Icon::new(IconName::Search).size(px(13.)).flex_none().text_color(t.text_muted))
+            .map(|this| match input {
+                Some(input) => this.child(div().flex_1().min_w_0().child(input)),
+                None => this
+                    .cursor_pointer()
+                    .text_size(t.row_size)
+                    .text_color(t.text_secondary)
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_click(move |_, window, cx| on_search(window, cx)),
+            }),
+    )
+}
+
+/// The bell with its menu of notices, opening from `anchor`.
+pub(crate) fn bell(
+    notices: Rc<Vec<Notice>>,
+    unread: usize,
+    on_bell: Rc<dyn Fn(&mut App)>,
+    on_clear: Rc<dyn Fn(&mut App)>,
+    anchor: Anchor,
+    t: &Tokens,
+) -> impl IntoElement + use<> {
+    Badge::new().count(unread).max(99).child(
+        strip_button("bell", IconName::Bell, "Notifications", t)
+            .dropdown_menu(move |menu, _, cx| {
+                on_bell(cx);
+                let t = tokens(cx);
+                let mut menu = menu.min_w(px(320.)).max_h(px(400.)).scrollable(true);
+                if notices.is_empty() {
+                    return menu.label("No notifications");
+                }
+                for notice in notices.iter().rev() {
+                    let (icon, color) = match notice.level {
+                        NoticeLevel::Info => (IconName::Info, t.text_secondary),
+                        NoticeLevel::Success => (IconName::CircleCheck, t.git_added),
+                        NoticeLevel::Error => (IconName::CircleAlert, t.danger),
+                    };
+                    let text = notice.text.clone();
+                    menu = menu.item(PopupMenuItem::element(move |_, _| {
+                        // Long notices wrap instead of being cut off.
+                        h_flex()
+                            .items_start()
+                            .py(px(5.))
+                            .gap(px(8.))
+                            .max_w(px(420.))
+                            .child(div().pt(px(2.)).child(Icon::new(icon).small().text_color(color)))
+                            .child(div().flex_1().min_w_0().whitespace_normal().child(text.clone()))
+                    }));
+                }
+                let on_clear = on_clear.clone();
+                menu.separator().item(
+                    PopupMenuItem::new("Clear notifications")
+                        .icon(IconName::Trash)
+                        .on_click(move |_, _, cx| on_clear(cx)),
+                )
+            })
+            .anchor(anchor),
+    )
 }
 
 /// The run controls: the run configuration pill (the build system's icon,
@@ -562,6 +682,7 @@ impl RenderOnce for TopStrip {
             on_crumb,
             right,
             layout_buttons,
+            compact,
         } = self.info;
         let leading = self.leading;
         let notices = Rc::new(notices);
@@ -600,6 +721,23 @@ impl RenderOnce for TopStrip {
             cx,
         );
 
+        let mark = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(MARK_TILE)
+            .rounded(MARK_RADIUS)
+            .bg(t.text)
+            .child(img(tile_mark(&t)).w(px(14.)).h(px(13.2)));
+        // Flush with the caption buttons' rhythm, else the mark's inset.
+        // Beside extra controls the frames put 4px (not 6) before the
+        // captions, and 4px before the bell.
+        let trailing_pad = if captions.is_some() {
+            GAP + if contextual { CONTEXT_LEAD } else { CAPTION_LEAD } + GAP
+        } else {
+            LEFT_PAD
+        };
         let bar = h_flex()
             .id("top-strip-bar")
             .h_full()
@@ -614,98 +752,113 @@ impl RenderOnce for TopStrip {
                 this.on_mouse_down(MouseButton::Right, |event, window, _| {
                     window.show_window_menu(event.position)
                 })
-            })
-            .child(
-                h_flex()
-                    .h_full()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(GAP)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(MARK_TILE)
-                            .rounded(MARK_RADIUS)
-                            .bg(t.text)
-                            .child(img(tile_mark(&t)).w(px(14.)).h(px(13.2))),
-                    )
-                    .children(leading)
-                    .child(path),
-            )
-            .child(
-                h_flex()
-                    .h_full()
-                    .flex_none()
-                    .gap(GAP)
-                    // Flush with the caption buttons' rhythm, else the
-                    // mark's inset. Beside extra controls the frames put 4px
-                    // (not 6) before the captions, and 4px before the bell.
-                    .pr(if captions.is_some() {
-                        GAP + if contextual { CONTEXT_LEAD } else { CAPTION_LEAD } + GAP
-                    } else {
-                        LEFT_PAD
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .children(right)
-                    .when(contextual, |this| this.child(div().flex_none().w(CONTEXT_LEAD)))
-                    .when(layout_buttons, |this| {
-                        this.child(layout_button(
-                            "split-right",
-                            IconName::Columns2,
-                            "Split right with a terminal (Ctrl+\\)",
-                            SplitRight,
-                            &t,
-                        ))
-                        .child(layout_button(
-                            "split-down",
-                            IconName::Rows2,
-                            "Split down with a terminal (Ctrl+Shift+\\)",
-                            SplitDown,
-                            &t,
-                        ))
-                    })
-                    .child(
-                        Badge::new().count(unread).max(99).child(
-                            strip_button("bell", IconName::Bell, "Notifications", &t)
-                                .dropdown_menu(move |menu, _, cx| {
-                                    on_bell(cx);
-                                    let t = tokens(cx);
-                                    let mut menu = menu.min_w(px(320.)).max_h(px(400.)).scrollable(true);
-                                    if notices.is_empty() {
-                                        return menu.label("No notifications");
-                                    }
-                                    for notice in notices.iter().rev() {
-                                        let (icon, color) = match notice.level {
-                                            NoticeLevel::Info => (IconName::Info, t.text_secondary),
-                                            NoticeLevel::Success => (IconName::CircleCheck, t.git_added),
-                                            NoticeLevel::Error => (IconName::CircleAlert, t.danger),
-                                        };
-                                        let text = notice.text.clone();
-                                        menu = menu.item(PopupMenuItem::element(move |_, _| {
-                                            // Long notices wrap instead of being cut off.
-                                            h_flex()
-                                                .items_start()
-                                                .py(px(5.))
-                                                .gap(px(8.))
-                                                .max_w(px(420.))
-                                                .child(div().pt(px(2.)).child(Icon::new(icon).small().text_color(color)))
-                                                .child(div().flex_1().min_w_0().whitespace_normal().child(text.clone()))
-                                        }));
-                                    }
-                                    let on_clear = on_clear.clone();
-                                    menu.separator().item(
-                                        PopupMenuItem::new("Clear notifications")
-                                            .icon(IconName::Trash)
-                                            .on_click(move |_, _, cx| on_clear(cx)),
-                                    )
-                                })
-                                .anchor(Anchor::TopRight),
-                        ),
-                    ),
-            );
+            });
+        // A press on a control is not the start of a window move.
+        let controls = || h_flex().h_full().gap(GAP).on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        let bar = match compact {
+            // Both sides take equal room, so the search box sits mid-window.
+            Some(mut compact) => {
+                let search = search_box(&mut compact, &t);
+                bar.child(
+                    h_flex()
+                        .h_full()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .gap(GAP)
+                        .child(mark)
+                        .children(compact.menu.map(|menu| controls().flex_none().child(menu)))
+                        .children(leading),
+                )
+                .child(
+                    controls()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(
+                            action_button("go-back", IconName::ArrowLeft, "Back", GoBack, &t)
+                                .disabled(!compact.back),
+                        )
+                        .child(
+                            action_button("go-forward", IconName::ArrowRight, "Forward", GoForward, &t)
+                                .disabled(!compact.forward),
+                        )
+                        .children(search),
+                )
+                .child(
+                    // Never narrower than its controls: the box gives way.
+                    controls()
+                        .flex_1()
+                        .flex_basis(px(0.))
+                        .justify_end()
+                        .pr(trailing_pad)
+                        .children(right)
+                        .when(compact.docks, |this| {
+                            this.child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap(px(2.))
+                                    .child(action_button(
+                                        "dock-left",
+                                        IconName::PanelLeft,
+                                        "Left side",
+                                        ToggleLeftDock,
+                                        &t,
+                                    ))
+                                    .child(action_button(
+                                        "dock-bottom",
+                                        IconName::PanelBottom,
+                                        "Bottom panel",
+                                        ToggleTerminalDock,
+                                        &t,
+                                    ))
+                                    .child(action_button(
+                                        "dock-right",
+                                        IconName::PanelRight,
+                                        "Right side",
+                                        ToggleRightDock,
+                                        &t,
+                                    )),
+                            )
+                        })
+                        .child(action_button("settings", IconName::Settings, "Settings", OpenSettings, &t)),
+                )
+            }
+            None => bar
+                .child(
+                    h_flex()
+                        .h_full()
+                        .min_w_0()
+                        .flex_1()
+                        .gap(GAP)
+                        .child(mark)
+                        .children(leading)
+                        .child(path),
+                )
+                .child(
+                    controls()
+                        .flex_none()
+                        .pr(trailing_pad)
+                        .children(right)
+                        .when(contextual, |this| this.child(div().flex_none().w(CONTEXT_LEAD)))
+                        .when(layout_buttons, |this| {
+                            this.child(layout_button(
+                                "split-right",
+                                IconName::Columns2,
+                                "Split right with a terminal (Ctrl+\\)",
+                                SplitRight,
+                                &t,
+                            ))
+                            .child(layout_button(
+                                "split-down",
+                                IconName::Rows2,
+                                "Split down with a terminal (Ctrl+Shift+\\)",
+                                SplitDown,
+                                &t,
+                            ))
+                        })
+                        .child(bell(notices, unread, on_bell, on_clear, Anchor::TopRight, &t)),
+                ),
+        };
 
         strip
             .child(bar)

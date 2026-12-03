@@ -13,7 +13,6 @@
 #![recursion_limit = "1024"]
 
 mod actions;
-#[cfg(target_os = "macos")]
 mod app_menu;
 mod agents;
 mod assets;
@@ -34,6 +33,7 @@ mod flow_triggers;
 mod fuzzy;
 mod github;
 mod guards;
+mod history;
 mod lean;
 mod lsp;
 pub mod motion;
@@ -188,7 +188,7 @@ fn main() {
             automation::force_reduced_motion(cx);
             // A stored "System" theme follows the system's light or dark.
             let theme_id = first_run::theme_choice::startup_theme(settings.theme.as_deref(), cx);
-            theme::init(theme_id, material, cx);
+            theme::init(theme_id, material, settings.layout, cx);
             // Before any settings sheet: it reads the store when built.
             agents::AgentStore::init(cx);
             // The saved Flock flows (the composer's chip) and their triggers.
@@ -203,7 +203,6 @@ fn main() {
             remote::init(cx);
             panes::debug::init(cx);
             // After every key binding: the menu items show their shortcuts.
-            #[cfg(target_os = "macos")]
             app_menu::install(cx);
 
             cx.on_window_closed(|cx, _| {

@@ -33,9 +33,6 @@ use crate::{
 
 /// Shown in the input area while the flight sheet is closed.
 const PLACEHOLDER: &str = "Ask, run or open anything…";
-/// Height of a block chip.
-const CHIP_HEIGHT: f32 = 36.;
-const CHIP_RADIUS: f32 = 11.;
 const ICON_SIZE: f32 = 17.;
 /// Longest label a chip shows before it ellipsizes.
 const LABEL_MAX_WIDTH: f32 = 160.;
@@ -312,7 +309,7 @@ impl RenderOnce for FlightBar {
                 .absolute()
                 .top(chip.origin.y - row.origin.y)
                 .h(chip.size.height)
-                .rounded(px(CHIP_RADIUS))
+                .rounded(t.dock_chip_radius)
                 .bg(t.panel_bg)
                 // Design: `0 2 6` at 13%; the theme's shadow ink is 20%.
                 .shadow(vec![
@@ -470,19 +467,27 @@ impl RenderOnce for FlightBar {
 
         // Open, the bar also catches light on its top edge: design
         // `inset 0 1 0` in white at 67%. It fades with the same spring.
-        let bar_shadow = t.bar_shadow.clone();
+        // Docked (the Compact layout), the bar is a strip of the window
+        // along its bottom edge: no glass, no drop.
+        let bar_shadow = (!t.compact).then(|| t.bar_shadow.clone());
         let highlight = t.glass_border.opacity(0.83);
         h_flex()
             .occlude()
-            .w(t.dock_bar_width)
             .h(t.dock_bar_height)
             .px(px(10.))
             .gap(px(4.))
-            .rounded(t.radius_bar)
-            .backdrop_blur(t.glass_blur)
-            .bg(t.glass_bg)
-            .border_1()
-            .border_color(t.glass_border)
+            .map(|bar| {
+                if t.compact {
+                    bar.w_full().border_t_1().border_color(t.border)
+                } else {
+                    bar.w(t.dock_bar_width)
+                        .rounded(t.radius_bar)
+                        .backdrop_blur(t.glass_blur)
+                        .bg(t.glass_bg)
+                        .border_1()
+                        .border_color(t.glass_border)
+                }
+            })
             .font_family(t.ui_font.clone())
             .child(chips)
             .children(self.agents)
@@ -496,14 +501,8 @@ impl RenderOnce for FlightBar {
                 SpringAnimation::new(motion::spring_move()).to(open_target),
                 move |bar, p| {
                     let p = p.clamp(0., 1.);
-                    bar.shadow(if p > 0.001 {
-                        vec![
-                            bar_shadow,
-                            BoxShadow::new(px(0.), px(1.), highlight.opacity(p)).inset(),
-                        ]
-                    } else {
-                        vec![bar_shadow]
-                    })
+                    let lit = (p > 0.001).then(|| BoxShadow::new(px(0.), px(1.), highlight.opacity(p)).inset());
+                    bar.shadow(bar_shadow.into_iter().chain(lit).collect())
                 },
             )
     }
@@ -635,9 +634,9 @@ fn render_chip(chip: &BlockChip, ctx: ChipContext, cx: &mut App) -> AnyElement {
         .id(("dove-flight-chip", id))
         .relative()
         .flex_none()
-        .h(px(CHIP_HEIGHT))
+        .h(t.dock_chip_height)
         .pl(px(8. - 1.))
-        .rounded(px(CHIP_RADIUS))
+        .rounded(t.dock_chip_radius)
         // A transparent stroke keeps the size fixed when the pressed stroke shows.
         .border_1()
         .border_color(transparent_black())
