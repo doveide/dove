@@ -2601,6 +2601,11 @@ impl Workspace {
         panels_in(self.dock_area.read(cx))
     }
 
+    /// Whether the shown view has any pane left to close.
+    pub(crate) fn has_panes(&self, cx: &App) -> bool {
+        !self.all_panels(cx).is_empty()
+    }
+
     fn panels_of<T: 'static>(&self, cx: &App) -> Vec<Entity<T>> {
         self.all_panels(cx)
             .into_iter()

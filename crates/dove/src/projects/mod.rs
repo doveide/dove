@@ -48,6 +48,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui_kit::component::dock::ClosePanel;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -57,7 +58,7 @@ use status::{AgentState, ProjectStatus};
 pub(crate) use status::git_dir;
 
 use crate::{
-    actions::{CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
+    actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     chrome::confirm::Confirm,
     panes::{PaneDeps, build, tests as test_panes},
@@ -1052,6 +1053,15 @@ impl Render for ProjectShell {
             .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_sheet(window, cx)))
             .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
+            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            // Close reaches the window only when no pane group took it: no
+            // pane has focus. With no pane left, Cmd+W closes the window on
+            // macOS, as in other Mac apps.
+            .on_action(cx.listener(|this, _: &ClosePanel, window, cx| {
+                if cfg!(target_os = "macos") && !this.shown_workspace().read(cx).has_panes(cx) {
+                    window.remove_window();
+                }
+            }))
             .on_action(cx.listener(|this, _: &CloseProject, window, cx| {
                 let ix = this.set.active();
                 this.close(ix, window, cx)

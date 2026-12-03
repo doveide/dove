@@ -38,6 +38,8 @@ actions!(
         ResetLayout,
         SaveFile,
         CloseFile,
+        /// Close the window, as its title bar's close button does.
+        CloseWindow,
         CommitStaged,
         ToggleMarkdownMode,
         /// The settings sheet, on Appearance.
@@ -195,6 +197,8 @@ pub const IMAGE_CONTEXT: &str = "DoveImage";
 /// Key context of the Flock flow editor's canvas: single keys (Del, Space,
 /// F, arrows) work there because nothing on it is typed into.
 pub const FLOW_CANVAS_CONTEXT: &str = "DoveFlowCanvas";
+/// Key context of a terminal (`dove_terminal::TerminalView`).
+const TERMINAL_CONTEXT: &str = "Terminal";
 
 /// `secondary!("shift-p")`: the keystroke with the platform's command
 /// modifier, Cmd on macOS (`"cmd-shift-p"`) and Ctrl elsewhere
@@ -238,7 +242,7 @@ pub fn bind_keys(cx: &mut App) {
 /// Cmd chord for itself: Cmd+Tab and Cmd+` switch apps and windows,
 /// Cmd+Space is Spotlight, Cmd+F5 VoiceOver and Cmd+Option+D the Dock.
 pub fn default_bindings() -> Vec<KeyBinding> {
-    vec![
+    let mut bindings = vec![
         KeyBinding::new(secondary!("k"), CommandPalette, None),
         KeyBinding::new(secondary!("shift-p"), CommandList, None),
         KeyBinding::new(secondary!("p"), FileFinder, None),
@@ -267,7 +271,6 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("shift-j"), crate::remote::SwitchHost, None),
         KeyBinding::new("shift-escape", ToggleZoom, None),
         KeyBinding::new(secondary!("s"), SaveFile, Some(FILE_CONTEXT)),
-        KeyBinding::new(secondary!("w"), CloseFile, Some(FILE_CONTEXT)),
         KeyBinding::new(secondary!("shift-v"), OpenMarkdownPreview, Some(FILE_CONTEXT)),
         KeyBinding::new("alt-shift-c", CopyPath, Some(FILE_CONTEXT)),
         KeyBinding::new(secondary!("alt-shift-c"), CopyRelativePath, Some(FILE_CONTEXT)),
@@ -327,7 +330,24 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         // In the agent block; over its composer's own keys too.
         KeyBinding::new(secondary!("y"), KeepChanges, Some(crate::panes::agent::AGENT_CONTEXT)),
         KeyBinding::new(secondary!("y"), KeepChanges, Some("DoveAgent > Input")),
-    ]
+        // The focused block, whatever it is: each pane group takes Close for
+        // its shown pane (a file asks to save first). With nothing left to
+        // close, the window closes on macOS (`ProjectShell`).
+        KeyBinding::new(secondary!("w"), ClosePanel, None),
+    ];
+    if cfg!(target_os = "macos") {
+        bindings.push(KeyBinding::new("cmd-shift-w", CloseWindow, None));
+    } else {
+        bindings.extend([
+            KeyBinding::new("ctrl-shift-w", CloseWindow, None),
+            KeyBinding::new("alt-f4", CloseWindow, None),
+            // Ctrl+W in a terminal is the shell's (delete the word before
+            // the cursor); Ctrl+Shift+W closes it there, as in VS Code.
+            KeyBinding::new("ctrl-w", NoAction, Some(TERMINAL_CONTEXT)),
+            KeyBinding::new("ctrl-shift-w", ClosePanel, Some(TERMINAL_CONTEXT)),
+        ]);
+    }
+    bindings
 }
 
 /// The key chips for an action's most recent binding, in the platform's
@@ -420,6 +440,7 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<OpenFolder>(),
         TypeId::of::<crate::projects::ProjectSwitcher>(),
         TypeId::of::<crate::projects::NewWindow>(),
+        TypeId::of::<CloseWindow>(),
         TypeId::of::<OpenSettings>(),
         TypeId::of::<OpenMcpSettings>(),
         TypeId::of::<OpenGuardsSettings>(),
@@ -625,6 +646,7 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(View, "Maximize pane", None, IconName::Maximize2, ToggleZoom),
         spec(View, "Close pane", Some("the focused block's shown pane"), IconName::X, ClosePanel),
+        spec(View, "Close window", None, IconName::X, CloseWindow),
         spec(
             View,
             "Reset layout",
@@ -780,5 +802,40 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         }
     }
     commands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
+    // plain tests.
+    use std::prelude::rust_2024::test;
+
+    /// The action `keys` runs with focus under `contexts` (outermost first).
+    fn action_for(keys: &'static str, contexts: &[&str]) -> Option<&'static str> {
+        let keymap = Keymap::new(default_bindings());
+        let stack: Vec<KeyContext> = contexts.iter().map(|context| KeyContext::parse(context).unwrap()).collect();
+        let (bindings, _) = keymap.bindings_for_input(&[Keystroke::parse(keys).unwrap()], &stack);
+        bindings.first().map(|binding| binding.action().name())
+    }
+
+    #[test]
+    fn close_takes_the_focused_block_and_leaves_the_shell_its_ctrl_w() {
+        let files = ["Root", "DoveWorkspace", "DoveExplorer"];
+        let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
+        let terminal = ["Root", "DoveWorkspace", TERMINAL_CONTEXT];
+        assert_eq!(action_for(secondary!("w"), &files), Some("dock::ClosePanel"));
+        assert_eq!(action_for(secondary!("w"), &file), Some("dock::ClosePanel"));
+        // Ctrl+W is the shell's delete-previous-word everywhere.
+        assert_eq!(action_for("ctrl-w", &terminal), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(action_for("cmd-w", &terminal), Some("dock::ClosePanel"));
+            assert_eq!(action_for("cmd-shift-w", &terminal), Some("dove::CloseWindow"));
+        } else {
+            assert_eq!(action_for("ctrl-shift-w", &terminal), Some("dock::ClosePanel"));
+            assert_eq!(action_for("ctrl-shift-w", &files), Some("dove::CloseWindow"));
+            assert_eq!(action_for("alt-f4", &terminal), Some("dove::CloseWindow"));
+        }
+    }
 }
 
