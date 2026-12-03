@@ -197,6 +197,7 @@ fn main() {
             driving::DrivingIndicator::init(cx);
             actions::bind_keys(cx);
             first_run::keymap::install(settings.keymap, cx);
+            dove_terminal::init(cx);
             projects::init(cx);
             panes::register(cx);
             remote::init(cx);

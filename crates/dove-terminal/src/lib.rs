@@ -34,15 +34,44 @@ use alacritty_terminal::{
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
-    SharedString, StrikethroughStyle, Styled, Task, TextAlign, TextRun, UnderlineStyle, Window,
-    canvas, div, fill, font, outline, point, prelude::FluentBuilder as _, px, size, AppContext as _,
-    Entity,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render,
+    ScrollEvent, SharedString, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
+    UnderlineStyle, Window, canvas, div, fill, font, outline, point, prelude::FluentBuilder as _,
+    px, size, AppContext as _, Entity,
 };
+use gpui_kit::component::input;
 
 pub use colors::TerminalPalette;
 pub use shell::default_shell;
+
+/// Key context of a [`TerminalView`].
+pub const KEY_CONTEXT: &str = "Terminal";
+
+/// Bind the terminal's clipboard shortcuts. Call once at startup, after the
+/// UI kit's own bindings.
+///
+/// Copy and Paste are the UI kit's actions, so the Edit menu reaches a
+/// focused terminal too. Every platform gets Ctrl+Shift+C / Ctrl+Shift+V and
+/// Shift+Insert; macOS adds Cmd+C / Cmd+V, bound last so its menu shows them.
+/// Elsewhere plain Ctrl+C belongs to the shell (SIGINT), so the kit's
+/// app-wide Ctrl+C copy is switched off here.
+pub fn init(cx: &mut App) {
+    let context = Some(KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-shift-c", input::Copy, context),
+        KeyBinding::new("ctrl-shift-v", input::Paste, context),
+        KeyBinding::new("shift-insert", input::Paste, context),
+    ]);
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([
+            KeyBinding::new("cmd-c", input::Copy, context),
+            KeyBinding::new("cmd-v", input::Paste, context),
+        ]);
+    } else {
+        cx.bind_keys([KeyBinding::new("ctrl-c", NoAction, context)]);
+    }
+}
 
 /// Horizontal space between the grid and the edges of the view (design: 16).
 const PADDING_X: Pixels = px(16.);
@@ -431,6 +460,18 @@ impl TerminalView {
         }
     }
 
+    /// Copy, by shortcut or the Edit menu. With nothing selected it does
+    /// nothing: the chord is not sent to the shell.
+    fn on_copy(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy(cx);
+    }
+
+    fn on_paste(&mut self, _: &input::Paste, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.paste(&text, cx);
+        }
+    }
+
     fn handle_event(&mut self, event: AlacEvent, cx: &mut Context<Self>) {
         match event {
             AlacEvent::Wakeup | AlacEvent::MouseCursorDirty | AlacEvent::CursorBlinkingChange => {
@@ -517,33 +558,8 @@ impl TerminalView {
         let keystroke = &event.keystroke;
         let mods = keystroke.modifiers;
 
-        // Clipboard chords, as in Windows Terminal.
-        if mods.control && mods.shift && !mods.alt {
-            match keystroke.key.as_str() {
-                "c" => {
-                    self.copy(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "v" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.paste(&text, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                _ => {}
-            }
-        }
         if mods.shift && !mods.control && !mods.alt {
             match keystroke.key.as_str() {
-                "insert" => {
-                    if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        self.paste(&text, cx);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
                 "pageup" => {
                     self.term.lock().scroll_display(Scroll::PageUp);
                     cx.notify();
@@ -974,13 +990,15 @@ impl Render for TerminalView {
 
         div()
             .id("dove-terminal")
-            .key_context("Terminal")
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .when(fill_background, |this| this.bg(style.palette.background))
             .cursor_text()
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1044,4 +1062,3 @@ impl Render for TerminalView {
             })
     }
 }
-
