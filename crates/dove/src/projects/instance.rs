@@ -11,7 +11,7 @@
 use std::{
     ffi::OsString,
     io::{BufRead as _, BufReader, Write as _},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -29,8 +29,12 @@ pub struct Args {
     /// The folder argument as given (resolved by the caller).
     pub folder: Option<PathBuf>,
     /// `--cwd=DIR`: the directory the launch came from. The elevated relaunch
-    /// passes it on, since an elevated process starts elsewhere.
+    /// and the `dove` command's background start pass it on, since those
+    /// processes start elsewhere.
     pub cwd: Option<PathBuf>,
+    /// `--foreground`: run in the terminal it was started from instead of
+    /// leaving it (see `crate::cli`).
+    pub foreground: bool,
 }
 
 /// Read the command line (without the program name).
@@ -41,12 +45,31 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Args {
             Some("-h" | "--help") => parsed.help = true,
             Some("-V" | "--version") => parsed.version = true,
             Some("--new-instance") => parsed.new_instance = true,
+            Some("--foreground") => parsed.foreground = true,
             Some(flag) if flag.starts_with("--cwd=") => parsed.cwd = Some(PathBuf::from(&flag["--cwd=".len()..])),
             _ if parsed.folder.is_none() => parsed.folder = Some(PathBuf::from(arg)),
             _ => {}
         }
     }
     parsed
+}
+
+/// The arguments that start dove again as this launch asked: the same flags
+/// and (resolved) folder, plus where the launch came from (`cwd`, unless it
+/// was itself relaunched). For the elevated relaunch on Windows and the
+/// `dove` command's background start (`crate::cli`).
+pub fn relaunch_args(args: &Args, cwd: &Path) -> Vec<OsString> {
+    let mut out = Vec::new();
+    if args.new_instance {
+        out.push(OsString::from("--new-instance"));
+    }
+    let mut cwd_flag = OsString::from("--cwd=");
+    cwd_flag.push(args.cwd.as_deref().unwrap_or(cwd));
+    out.push(cwd_flag);
+    if let Some(folder) = &args.folder {
+        out.push(folder.as_os_str().to_owned());
+    }
+    out
 }
 
 /// How this launch runs.
@@ -195,10 +218,7 @@ pub fn serve(cx: &mut App, reopen: impl Fn(Option<PathBuf>, &mut App) + 'static)
 /// Open the request's folder in the first dove window and bring it up.
 /// False when no dove window is open.
 fn take(request: Request, cx: &mut App) -> bool {
-    for window in cx.windows() {
-        if window.downcast::<super::ProjectShell>().is_none() {
-            continue;
-        }
+    for window in super::project_windows(cx) {
         let request = request.clone();
         let taken = window.update(cx, |_, window, cx| {
             if let Request::Open(path) = request {
@@ -207,6 +227,9 @@ fn take(request: Request, cx: &mut App) -> bool {
             window.activate_window();
         });
         if taken.is_ok() {
+            // Above the terminal the launch came from, not only above
+            // dove's other windows.
+            cx.activate(true);
             return true;
         }
     }
@@ -292,6 +315,10 @@ mod tests {
         assert_eq!(parsed.folder, Some(PathBuf::from("kestrel")));
         assert!(parsed.new_instance);
         assert!(args(&["-h"]).help);
+        let parsed = args(&["--foreground", "--cwd=/code", "kestrel"]);
+        assert!(parsed.foreground);
+        assert_eq!(parsed.cwd, Some(PathBuf::from("/code")));
+        assert_eq!(parsed.folder, Some(PathBuf::from("kestrel")));
         assert!(args(&["--version"]).version);
     }
 

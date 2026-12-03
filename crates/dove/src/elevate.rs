@@ -16,7 +16,7 @@ use std::{
     path::Path,
 };
 
-use crate::projects::instance::Args;
+use crate::projects::instance::{Args, relaunch_args};
 
 /// Make sure this process runs as administrator: relaunch elevated and
 /// exit when it doesn't. Returns when it does (or under automation).
@@ -25,22 +25,6 @@ pub fn ensure(args: &Args, cwd: &Path, automation: bool) {
     if !automation {
         win::ensure(&relaunch_args(args, cwd));
     }
-}
-
-/// The arguments for the elevated relaunch: the same flags and (resolved)
-/// folder, plus where the launch came from.
-pub fn relaunch_args(args: &Args, cwd: &Path) -> Vec<OsString> {
-    let mut out = Vec::new();
-    if args.new_instance {
-        out.push(OsString::from("--new-instance"));
-    }
-    let mut cwd_flag = OsString::from("--cwd=");
-    cwd_flag.push(args.cwd.as_deref().unwrap_or(cwd));
-    out.push(cwd_flag);
-    if let Some(folder) = &args.folder {
-        out.push(folder.as_os_str().to_owned());
-    }
-    out
 }
 
 /// One command line from `args`, quoted the way the C runtime (and Rust's

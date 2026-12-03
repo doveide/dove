@@ -14,6 +14,7 @@
 
 mod actions;
 mod app_menu;
+mod cli;
 mod agents;
 mod assets;
 mod automation;
@@ -67,7 +68,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
     println!(
-        "dove {}\n\nUsage: dove [--new-instance] [FOLDER]\n\n  --new-instance  run apart from the running dove: open only FOLDER, restore and save nothing",
+        "dove {}\n\nUsage: dove [--new-instance] [--foreground] [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, restore and save nothing\n  --foreground    start dove in this terminal and wait for it",
         VERSION
     );
     std::process::exit(0);
@@ -157,6 +158,10 @@ fn main() {
             if projects::instance::hand_off(&request) {
                 return;
             }
+            // Nothing to hand to: started in a terminal, dove leaves it.
+            if !automation && cli::detach(&args, &fallback) {
+                return;
+            }
             let set = projects::launch_set(&mut settings, folder, fallback.clone());
             if let Err(err) = settings.save() {
                 log::warn!("could not save settings: {err:#}");
@@ -164,6 +169,9 @@ fn main() {
             (set, true)
         }
         projects::instance::Launch::Isolated { folder } => {
+            if !automation && cli::detach(&args, &fallback) {
+                return;
+            }
             (projects::model::OpenSet::new(folder.unwrap_or_else(|| fallback.clone())), false)
         }
     };
@@ -271,7 +279,7 @@ fn window_size(cx: &App) -> Size<Pixels> {
 /// Whether a dove window (not the desktop dock or another helper window)
 /// is open.
 fn has_project_window(cx: &App) -> bool {
-    cx.windows().iter().any(|window| window.downcast::<projects::ProjectShell>().is_some())
+    !projects::project_windows(cx).is_empty()
 }
 
 /// Open the main instance's window again after the last one closed
