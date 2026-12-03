@@ -163,9 +163,10 @@ fn connect() -> Option<Stream> {
 }
 
 /// Serve the instance endpoint: each request opens its folder in (or shows)
-/// a dove window and brings it to the front. Call once, in the main
-/// instance, after its window opened.
-pub fn serve(cx: &mut App) {
+/// a dove window and brings it to the front; with no window open (macOS
+/// keeps dove running), `reopen` opens one on the request's folder. Call
+/// once, in the main instance, after its window opened.
+pub fn serve(cx: &mut App, reopen: impl Fn(Option<PathBuf>, &mut App) + 'static) {
     let (requests, incoming) = smol::channel::unbounded::<(Request, Stream)>();
     let spawned = std::thread::Builder::new()
         .name("dove-instance".into())
@@ -176,7 +177,15 @@ pub fn serve(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         while let Ok((request, mut stream)) = incoming.recv().await {
-            cx.update(|cx| take(request, cx));
+            cx.update(|cx| {
+                if !take(request.clone(), cx) {
+                    let folder = match request {
+                        Request::Open(path) => Some(path),
+                        Request::Show => None,
+                    };
+                    reopen(folder, cx);
+                }
+            });
             let _ = stream.write_all(b"ok\n");
         }
     })
@@ -184,8 +193,12 @@ pub fn serve(cx: &mut App) {
 }
 
 /// Open the request's folder in the first dove window and bring it up.
-fn take(request: Request, cx: &mut App) {
+/// False when no dove window is open.
+fn take(request: Request, cx: &mut App) -> bool {
     for window in cx.windows() {
+        if window.downcast::<super::ProjectShell>().is_none() {
+            continue;
+        }
         let request = request.clone();
         let taken = window.update(cx, |_, window, cx| {
             if let Request::Open(path) = request {
@@ -194,9 +207,10 @@ fn take(request: Request, cx: &mut App) {
             window.activate_window();
         });
         if taken.is_ok() {
-            return;
+            return true;
         }
     }
+    false
 }
 
 /// Read one request per connection; a fresh pipe instance is up before a
