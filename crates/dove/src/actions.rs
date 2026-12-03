@@ -33,6 +33,14 @@ actions!(
         /// Orchestration view.
         ShowCodeView,
         ToggleTerminalDock,
+        /// Show or hide the dock left of the centre (with nothing in it,
+        /// the explorer opens there), and the one to its right (the git
+        /// panel).
+        ToggleLeftDock,
+        ToggleRightDock,
+        /// The file that was in front before this one, and back again.
+        GoBack,
+        GoForward,
         OpenMarkdownPreview,
         OpenFolder,
         ResetLayout,
@@ -265,6 +273,8 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("\\"), SplitRight, None),
         KeyBinding::new(secondary!("shift-\\"), SplitDown, None),
         KeyBinding::new(secondary!("b"), ToggleExplorer, None),
+        KeyBinding::new("ctrl-alt--", GoBack, None),
+        KeyBinding::new("ctrl-shift--", GoForward, None),
         KeyBinding::new(secondary!("shift-g"), ToggleGitPanel, None),
         KeyBinding::new(secondary!("alt-g"), OpenGitGraph, None),
         KeyBinding::new(secondary!("o"), OpenFolder, None),

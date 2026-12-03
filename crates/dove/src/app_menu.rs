@@ -1,34 +1,37 @@
-//! The macOS menu bar: the dove menu (About, Settings, Services, Hide,
-//! Quit), Edit, View and Window, wired to dove's actions.
+//! dove's menus: File, Edit, Selection, View, Go, Run, Terminal, Flock and
+//! Help, one list for every platform, each item one of dove's actions (so
+//! it shows that action's shortcut and is greyed where the action has no
+//! handler).
 //!
-//! macOS gives an app its standard shortcuts (Cmd+Q, Cmd+H, Cmd+M) through
-//! its menu bar, so they are bound here too, for macOS only. A menu item
-//! shows the shortcut of its action's binding when the menus are installed.
+//! Who draws them is the platform's: macOS in its menu bar, under the
+//! application menu it expects ([`macos`]); everywhere else they are handed
+//! to gpui-component for a window to draw ([`in_window`], `AppMenuBar`).
 
-use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_kit::component::{
+    GlobalState,
+    dock::ToggleZoom,
+    input::{Copy, Cut, GoToDefinition, Paste, Redo, Replace, Search, SelectAll, Undo},
+};
+use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::*;
 
-use crate::actions::{
-    CloseWindow, CommandPalette, OpenSettings, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock,
+use crate::{
+    actions::*,
+    panes::debug::{RestartDebugging, ShowDebug, StartDebugging, StopDebugging, ToggleBreakpoint},
 };
 
-actions!(dove, [About, Hide, HideOthers, ShowAll, Quit, Minimize, Zoom]);
+actions!(dove, [About, Quit]);
 
-/// Bind the macOS shortcuts, handle the app-wide actions and install the
-/// menu bar. After the keymap: the items show their actions' shortcuts.
+/// Whether the window draws the menus itself: not where the system has a
+/// menu bar for them.
+pub fn in_window() -> bool {
+    !cfg!(target_os = "macos")
+}
+
+/// Handle the app-wide actions and install the menus. After the keymap: the
+/// items show their actions' shortcuts.
 pub fn install(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("cmd-alt-h", HideOthers, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-    ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &Hide, cx| cx.hide());
-    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
-    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window, _| window.minimize_window()));
-    cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window, _| window.zoom_window()));
     cx.on_action(|_: &About, cx| {
         with_active_window(cx, |window, cx| {
             let detail = format!("Version {}", crate::crash::VERSION);
@@ -36,8 +39,161 @@ pub fn install(cx: &mut App) {
             drop(window.prompt(PromptLevel::Info, "dove", Some(&detail), &["OK"], cx));
         })
     });
+    #[cfg(target_os = "macos")]
+    macos::bind(cx);
+    // The window's own menu bar reads them from gpui-component.
+    GlobalState::global_mut(cx).set_app_menus(menus().into_iter().map(Menu::owned).collect());
+    cx.set_menus(menus());
+}
 
-    cx.set_menus([
+fn menus() -> Vec<Menu> {
+    use MenuItem as Item;
+    let mut file = vec![
+        Item::action("Open File…", FileFinder),
+        Item::action("Open Folder…", OpenFolder),
+        Item::separator(),
+        Item::action("Save", SaveFile),
+        Item::action("Close File", CloseFile),
+    ];
+    let mut help = vec![Item::action("Welcome", ShowFirstRun)];
+    // macOS keeps these in the application menu.
+    if in_window() {
+        file.extend([
+            Item::action("Close Window", CloseWindow),
+            Item::separator(),
+            Item::action("Settings…", OpenSettings),
+            Item::separator(),
+            Item::action("Exit", Quit),
+        ]);
+        help.extend([Item::separator(), Item::action("About dove", About)]);
+    }
+    let mut menus = vec![
+        Menu::new("File").items(file),
+        Menu::new("Edit").items([
+            Item::os_action("Undo", Undo, OsAction::Undo),
+            Item::os_action("Redo", Redo, OsAction::Redo),
+            Item::separator(),
+            Item::os_action("Cut", Cut, OsAction::Cut),
+            Item::os_action("Copy", Copy, OsAction::Copy),
+            Item::os_action("Paste", Paste, OsAction::Paste),
+            Item::separator(),
+            Item::action("Find", Search),
+            Item::action("Replace", Replace),
+        ]),
+        Menu::new("Selection").items([
+            Item::os_action("Select All", SelectAll, OsAction::SelectAll),
+            Item::separator(),
+            Item::action("Add Cursor Above", AddCursorAbove),
+            Item::action("Add Cursor Below", AddCursorBelow),
+        ]),
+        Menu::new("View").items([
+            Item::action("Command Palette…", CommandPalette),
+            Item::action("Commands…", CommandList),
+            Item::separator(),
+            Item::action("Explorer", ToggleExplorer),
+            Item::action("Git Panel", ToggleGitPanel),
+            Item::action("Problems", ShowProblems),
+            Item::action("Tests", ShowTests),
+            Item::action("Debugger", ShowDebug),
+            Item::separator(),
+            Item::action("Code", ShowCodeView),
+            Item::action("Git Graph", OpenGitGraph),
+            Item::action("Flow Board", OpenFlowBoard),
+            Item::action("Pull Requests", OpenPullRequests),
+            Item::action("Profiler", ShowProfiler),
+            Item::separator(),
+            Item::action("Left Side", ToggleLeftDock),
+            Item::action("Bottom Panel", ToggleTerminalDock),
+            Item::action("Right Side", ToggleRightDock),
+            Item::action("All Blocks", NestOverview),
+            Item::action("Maximize Pane", ToggleZoom),
+            Item::action("Reset Layout", ResetLayout),
+        ]),
+        Menu::new("Go").items([
+            Item::action("Back", GoBack),
+            Item::action("Forward", GoForward),
+            Item::separator(),
+            Item::action("Go to File…", FileFinder),
+            Item::action("Go to Definition", GoToDefinition),
+            Item::action("Find References", FindReferences),
+            Item::separator(),
+            Item::action("Next Problem", NextProblem),
+            Item::action("Previous Problem", PreviousProblem),
+        ]),
+        Menu::new("Run").items([
+            Item::action("Start Debugging", StartDebugging),
+            Item::action("Run Without Debugging", RunProject),
+            Item::action("Stop Debugging", StopDebugging),
+            Item::action("Restart Debugging", RestartDebugging),
+            Item::action("Toggle Breakpoint", ToggleBreakpoint),
+            Item::separator(),
+            Item::action("Build", BuildProject),
+            Item::action("Check", CheckProject),
+            Item::action("Test", TestProject),
+            Item::action("Rerun Failed Tests", RerunFailedTests),
+            Item::action("Stop Build", StopBuild),
+            Item::separator(),
+            Item::action("Profile", ProfileProject),
+        ]),
+        Menu::new("Terminal").items([
+            Item::action("New Terminal", NewTerminal),
+            Item::action("Split Right", SplitRight),
+            Item::action("Split Down", SplitDown),
+            Item::action("Terminal Here", OpenTerminalHere),
+        ]),
+        Menu::new("Flock").items([
+            Item::action("New Agent", NewAgent),
+            Item::action("Running Agents", ShowAgents),
+            Item::action("Agents Manager", OpenAgentsManager),
+            Item::action("Chat History", ShowChatHistory),
+            Item::action("Orchestration", OrchestrationView),
+            Item::separator(),
+            Item::action("Edit Flock Flow…", EditFlockFlow),
+        ]),
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        menus.insert(0, macos::app_menu());
+        menus.push(macos::window_menu());
+    }
+    menus.push(Menu::new("Help").items(help));
+    menus
+}
+
+/// Run `f` on the focused dove window, if there is one.
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
+    if let Some(window) = cx.active_window() {
+        window.update(cx, |_, window, cx| f(window, cx)).ok();
+    }
+}
+
+/// What only macOS has: the application menu (About, Settings, Services,
+/// Hide, Quit), the Window menu, and the shortcuts an app gets through them
+/// (Cmd+Q, Cmd+H, Cmd+M).
+#[cfg(target_os = "macos")]
+mod macos {
+    use gpui_kit::*;
+
+    use super::{About, Quit, with_active_window};
+    use crate::actions::{CloseWindow, OpenSettings};
+
+    actions!(dove, [Hide, HideOthers, ShowAll, Minimize, Zoom]);
+
+    pub fn bind(cx: &mut App) {
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("cmd-alt-h", HideOthers, None),
+            KeyBinding::new("cmd-m", Minimize, None),
+        ]);
+        cx.on_action(|_: &Hide, cx| cx.hide());
+        cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+        cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window, _| window.minimize_window()));
+        cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window, _| window.zoom_window()));
+    }
+
+    pub fn app_menu() -> Menu {
         Menu::new("dove").items([
             MenuItem::action("About dove", About),
             MenuItem::separator(),
@@ -50,36 +206,16 @@ pub fn install(cx: &mut App) {
             MenuItem::action("Show All", ShowAll),
             MenuItem::separator(),
             MenuItem::action("Quit dove", Quit),
-        ]),
-        Menu::new("Edit").items([
-            MenuItem::os_action("Undo", Undo, OsAction::Undo),
-            MenuItem::os_action("Redo", Redo, OsAction::Redo),
-            MenuItem::separator(),
-            MenuItem::os_action("Cut", Cut, OsAction::Cut),
-            MenuItem::os_action("Copy", Copy, OsAction::Copy),
-            MenuItem::os_action("Paste", Paste, OsAction::Paste),
-            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
-        ]),
-        Menu::new("View").items([
-            MenuItem::action("Command Palette…", CommandPalette),
-            MenuItem::separator(),
-            MenuItem::action("Explorer", ToggleExplorer),
-            MenuItem::action("Git Panel", ToggleGitPanel),
-            MenuItem::action("Terminal", ToggleTerminalDock),
-        ]),
-        // Named "Window", macOS lists the open windows under these items.
+        ])
+    }
+
+    /// Named "Window", macOS lists the open windows under these items.
+    pub fn window_menu() -> Menu {
         Menu::new("Window").items([
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Zoom", Zoom),
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
-        ]),
-    ]);
-}
-
-/// Run `f` on the focused dove window, if there is one.
-fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
-    if let Some(window) = cx.active_window() {
-        window.update(cx, |_, window, cx| f(window, cx)).ok();
+        ])
     }
 }
