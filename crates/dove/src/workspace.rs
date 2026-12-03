@@ -41,6 +41,7 @@ use crate::{
         flight_bar::{BlockChip, ChipClick, ChipIcon, FlightBar},
         nest::{NestCard, NestEvent, NestKind, NestView},
         path_popover::{PathPopover, PathPopoverEvent},
+        status::{Status, status_items},
         top_strip::{self, Crumb, TopStrip, TopStripInfo, crumbs_for},
         workers,
     },
@@ -57,7 +58,7 @@ use crate::{
         flow::{FlowCardPanel, FlowPanel, FlowState},
         git::GitPanel,
         git_graph,
-        home_relative,
+        home_relative, language_for, language_label,
         problems::{self, ProblemsPanel},
         pull_requests::PullRequestsPanel,
         terminal::TerminalPanel,
@@ -69,7 +70,7 @@ use crate::{
     settings::{self, Material, NestMode, Settings},
     settings_sheet::{SettingsPage, SettingsSheet, SettingsSheetEvent},
     flow_editor::{FlowEditor, FlowEditorEvent},
-    theme::{self, ThemeId, tokens},
+    theme::{self, ThemeId, Tokens, tokens},
     views::{self, Emptied, ViewKind, Views},
     win_icon,
 };
@@ -3689,6 +3690,24 @@ impl Workspace {
         });
     }
 
+    /// The docked bar's status items: the branch, the problems and the
+    /// front file's language.
+    fn status_items(&self, t: &Tokens, cx: &App) -> AnyElement {
+        let (errors, warnings) = problems::counts(cx);
+        let status = Status {
+            branch: self.project.read(cx).git().map(|git| {
+                let branch = &git.branch;
+                (SharedString::from(&branch.name), branch.ahead, branch.behind)
+            }),
+            errors,
+            warnings,
+            language: self
+                .active_file()
+                .map(|file| language_label(language_for(file.read(cx).path()))),
+        };
+        status_items(status, t).into_any_element()
+    }
+
     fn top_strip_info(&self, cx: &App) -> TopStripInfo {
         let project = self.project.read(cx);
         // No project: no path, no run controls, no split buttons; the bell
@@ -3985,6 +4004,7 @@ impl Render for Workspace {
                 )
                 // Agents run in a project: none open, no stack.
                 .agents((!self.blank).then(|| self.agent_stack.clone().into_any_element()))
+                .status((t.compact && !self.blank).then(|| self.status_items(&t, cx)))
                 .on_chip(move |id, click, bounds, window, cx| {
                     let _ = on_chip.update(cx, |this, cx| this.chip_clicked(id, click, bounds, window, cx));
                 })

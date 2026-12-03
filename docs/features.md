@@ -915,8 +915,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Themes and motion** — Dusk (warm charcoal, default) and Ivory (warm light) with a clay
   accent; Glass, Clear or Solid window material (Solid only on Windows 10, where a blurred
   window lags behind the mouse while it is dragged); a Compact layout (the default: flat panes
-  edge to edge with boxed tabs, the bar docked along the bottom, and a button for each part of
-  dove in the top strip) or Islands (rounded panes and the bar floating); every state change animates with springs
+  edge to edge with boxed tabs, the bar docked along the bottom with the branch, problem counts
+  and the front file's language at its end, and a button for each part of dove in the top strip) or Islands (rounded panes and the bar floating); every state change animates with springs
   and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
   Windows light/dark theme.
 - **Desktop dock** (Windows) — when dove is minimized while agents run (or always, per
