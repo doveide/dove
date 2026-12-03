@@ -7,7 +7,10 @@
 
 use std::{path::Path, rc::Rc, time::Duration};
 
-use crate::{motion, settings::Material};
+use crate::{
+    motion,
+    settings::{Layout, Material},
+};
 
 use gpui_kit::assets::IconName;
 
@@ -229,6 +232,9 @@ impl Tokens {
 pub struct Tokens {
     pub id: ThemeId,
     pub dark: bool,
+    /// The Compact layout (`Layout::Compact`): panes are flat and the bar
+    /// is docked. The sizes below are already the layout's.
+    pub compact: bool,
 
     // Surfaces.
     /// The window behind every pane (translucent: the desktop shows through
@@ -342,6 +348,9 @@ pub struct Tokens {
     pub tab_underline: Pixels,
     pub top_strip_height: Pixels,
     pub dock_bar_height: Pixels,
+    /// A chip in the dock bar.
+    pub dock_chip_height: Pixels,
+    pub dock_chip_radius: Pixels,
     pub dock_bar_width: Pixels,
     /// Distance from the window's bottom edge to the dock bar.
     pub dock_bar_bottom: Pixels,
@@ -467,6 +476,7 @@ impl Tokens {
         Self {
             id: ThemeId::Dusk,
             dark: true,
+            compact: false,
             window_bg: hex_alpha(0x1a1816, 0.85),
             panel_bg: hex_alpha(0x221f1b, 0.88),
             raised_bg: hex(0x2b2823),
@@ -608,6 +618,8 @@ impl Tokens {
             tab_underline: px(2.),
             top_strip_height: px(40.),
             dock_bar_height: px(56.),
+            dock_chip_height: px(36.),
+            dock_chip_radius: px(11.),
             dock_bar_width: px(840.),
             dock_bar_bottom: px(18.),
             sheet_width: px(840.),
@@ -1040,11 +1052,36 @@ pub fn material(cx: &App) -> Material {
         .unwrap_or_default()
 }
 
-/// `id`'s tokens for `material`. A Solid window is opaque, with no blurred
-/// desktop behind it: panes become opaque, glass draws no backdrop blur (so
-/// it costs nothing) and keeps a near-opaque fill instead.
-fn tokens_for(id: ThemeId, material: Material) -> Tokens {
+/// The layout the tokens were built for.
+struct ActiveLayout(Layout);
+
+impl Global for ActiveLayout {}
+
+fn layout(cx: &App) -> Layout {
+    cx.try_global::<ActiveLayout>().map(|layout| layout.0).unwrap_or_default()
+}
+
+/// Lay every window out as `layout`, from the next frame.
+pub fn set_layout(layout: Layout, cx: &mut App) {
+    cx.set_global(ActiveLayout(layout));
+    apply(active_theme(cx), cx);
+}
+
+/// `id`'s tokens for `material` and `layout`. A Solid window is opaque, with
+/// no blurred desktop behind it: panes become opaque, glass draws no backdrop
+/// blur (so it costs nothing) and keeps a near-opaque fill instead. Compact
+/// closes the gaps between panes and docks a slimmer bar at the bottom edge.
+fn tokens_for(id: ThemeId, material: Material, layout: Layout) -> Tokens {
     let mut tokens = id.tokens();
+    if layout == Layout::Compact {
+        tokens.compact = true;
+        tokens.pane_gap = px(0.);
+        tokens.pane_header_height = px(34.);
+        tokens.dock_bar_height = px(36.);
+        tokens.dock_bar_bottom = px(0.);
+        tokens.dock_chip_height = px(26.);
+        tokens.dock_chip_radius = px(6.);
+    }
     if !material.is_translucent() {
         tokens.window_bg.a = 1.;
         tokens.panel_bg.a = 1.;
@@ -1063,8 +1100,9 @@ fn tokens_for(id: ThemeId, material: Material) -> Tokens {
 /// decides whether surfaces are translucent; it stays for the session
 /// because a window's background appearance is chosen when it opens (but see
 /// [`set_material`]).
-pub fn init(id: ThemeId, material: Material, cx: &mut App) {
+pub fn init(id: ThemeId, material: Material, layout: Layout, cx: &mut App) {
     cx.set_global(ActiveMaterial(material));
+    cx.set_global(ActiveLayout(layout));
     register(material, cx);
     // The first tooltip waits a moment; moving on to a neighbour within the
     // grace period switches to its tooltip at once.
@@ -1090,7 +1128,8 @@ pub fn set_material(material: Material, cx: &mut App) {
 /// Give gpui-component every theme's colours for `material`.
 fn register(material: Material, cx: &mut App) {
     for theme in ThemeId::ALL {
-        let json = tokens_for(theme, material).component_theme_json().to_string();
+        // The component theme takes colours and radii, which no layout changes.
+        let json = tokens_for(theme, material, Layout::default()).component_theme_json().to_string();
         if let Err(err) = ThemeRegistry::global_mut(cx).load_themes_from_str(&json) {
             log::error!("failed to register theme {}: {err:#}", theme.name());
         }
@@ -1099,7 +1138,7 @@ fn register(material: Material, cx: &mut App) {
 
 /// Switch to `id`, updating both dove's tokens and the component theme.
 pub fn apply(id: ThemeId, cx: &mut App) {
-    let tokens = Rc::new(tokens_for(id, material(cx)));
+    let tokens = Rc::new(tokens_for(id, material(cx), layout(cx)));
     cx.set_global(ActiveTokens(tokens.clone()));
     if let Some(config) = ThemeRegistry::global(cx).themes().get(id.name()).cloned() {
         Theme::update(cx, |theme| {

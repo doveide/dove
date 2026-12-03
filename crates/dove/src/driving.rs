@@ -955,7 +955,7 @@ mod tests {
     /// dove's theme (the bar draws with it) and the indicator.
     fn init(cx: &mut App) {
         gpui_kit::init(cx);
-        crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+        crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), Default::default(), cx);
         DrivingIndicator::init(cx);
     }
 

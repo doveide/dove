@@ -1,8 +1,9 @@
-//! The top strip: the dove mark (the button for dove's menu), the
-//! breadcrumb path of the focused file, optional extra controls (the run
-//! configuration, Run and Test), the layout buttons, the notification bell,
-//! the caption buttons, and window dragging. It has no background of its
-//! own; it sits on the translucent window.
+//! The top strip: the dove mark (the button for dove's menu), the Compact
+//! layout's activity buttons (one per part of dove), the breadcrumb path of
+//! the focused file, optional extra controls (the run configuration, Run and
+//! Test), the layout buttons, the notification bell, the caption buttons,
+//! and window dragging. It has no background of its own; it sits on the
+//! translucent window.
 //!
 //! Folder crumbs are buttons: clicking one reports its index and on-screen
 //! bounds through [`TopStripInfo::on_crumb`], so the workspace can open a
@@ -30,9 +31,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{SplitDown, SplitRight, TestProject},
+    actions::{
+        FileFinder, NewAgent, OpenFlowBoard, OpenGitGraph, OpenPullRequests, ShowProblems, ShowProfiler, ShowTests,
+        SplitDown, SplitRight, TestProject, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock,
+    },
     app_menu, motion,
-    panes::{build, file_icon},
+    panes::{build, debug::ShowDebug, file_icon},
     project::{Notice, NoticeLevel},
     theme::{Tokens, tokens},
 };
@@ -152,6 +156,8 @@ pub struct TopStripInfo {
     pub right: Vec<AnyElement>,
     /// Show the split buttons (the workspace has a dock to split).
     pub layout_buttons: bool,
+    /// Show the activity buttons (a project is open; Compact layout only).
+    pub activity: bool,
 }
 
 #[derive(IntoElement)]
@@ -255,6 +261,35 @@ fn layout_button(
     let action: Box<dyn Action> = Box::new(action);
     strip_button(id, icon, tooltip, t)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+/// The Compact layout's way around dove: a button per part, each running
+/// the action its key and the palette run.
+fn activity_buttons(t: &Tokens) -> Div {
+    let parts: [(&'static str, IconName, &'static str, Box<dyn Action>); 12] = [
+        ("activity-files", IconName::Folder, "Files", Box::new(ToggleExplorer)),
+        ("activity-find", IconName::Search, "Open file", Box::new(FileFinder)),
+        ("activity-git", IconName::GitBranch, "Git changes", Box::new(ToggleGitPanel)),
+        ("activity-graph", IconName::GitCommitHorizontal, "Git graph", Box::new(OpenGitGraph)),
+        ("activity-prs", IconName::GitPullRequest, "Pull requests", Box::new(OpenPullRequests)),
+        ("activity-flow", IconName::Workflow, "Flow board", Box::new(OpenFlowBoard)),
+        ("activity-flock", IconName::Sparkles, "New Flock agent", Box::new(NewAgent)),
+        ("activity-tests", IconName::FlaskConical, "Tests", Box::new(ShowTests)),
+        ("activity-problems", IconName::CircleAlert, "Problems", Box::new(ShowProblems)),
+        ("activity-debug", IconName::Bug, "Debugger", Box::new(ShowDebug)),
+        ("activity-profiler", IconName::Flame, "Profiler", Box::new(ShowProfiler)),
+        ("activity-terminal", IconName::SquareTerminal, "Terminal", Box::new(ToggleTerminalDock)),
+    ];
+    h_flex()
+        .flex_none()
+        .gap(px(2.))
+        // A press on a button is not the start of a window move.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .children(parts.map(|(id, icon, label, action)| {
+            strip_button(id, icon, label, t)
+                .tooltip_with_action(label, action.as_ref(), None)
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        }))
 }
 
 /// The run controls: the run configuration pill (the build system's icon,
@@ -611,6 +646,7 @@ impl RenderOnce for TopStrip {
             on_crumb,
             right,
             layout_buttons,
+            activity,
         } = self.info;
         let leading = self.leading;
         let notices = Rc::new(notices);
@@ -672,6 +708,7 @@ impl RenderOnce for TopStrip {
                     .gap(GAP)
                     .child(mark(&t, window, cx))
                     .children(leading)
+                    .when(activity && t.compact, |this| this.child(activity_buttons(&t)))
                     .child(path),
             )
             .child(
