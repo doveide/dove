@@ -70,8 +70,8 @@ crates/
                    work (work.rs: dove-git's work state as the wire's), the health check
                    (health.rs), the join overlay (join.rs) and the Team block (panel.rs)
     actions.rs     actions, key bindings, palette command table
-    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
-                   submenus of the dove mark's menu, after the places visited most
+    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS; elsewhere
+                   the Compact title bar's menu bar, or in Islands submenus of the dove mark's menu
     history.rs     Back and Forward through the files that were in front
   dove-terminal/   TerminalView: alacritty_terminal + PTY, rendered with GPUI
   dove-remote/     ssh_config and `wsl -l -v` parsing, host keys and latency probes, the SFTP

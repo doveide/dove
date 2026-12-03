@@ -1070,17 +1070,18 @@ pub fn set_layout(layout: Layout, cx: &mut App) {
 /// `id`'s tokens for `material` and `layout`. A Solid window is opaque, with
 /// no blurred desktop behind it: panes become opaque, glass draws no backdrop
 /// blur (so it costs nothing) and keeps a near-opaque fill instead. Compact
-/// closes the gaps between panes and docks a slimmer bar at the bottom edge.
+/// closes the gaps between panes and makes the bar a status bar along the
+/// bottom edge.
 fn tokens_for(id: ThemeId, material: Material, layout: Layout) -> Tokens {
     let mut tokens = id.tokens();
     if layout == Layout::Compact {
         tokens.compact = true;
         tokens.pane_gap = px(0.);
         tokens.pane_header_height = px(34.);
-        tokens.dock_bar_height = px(36.);
+        tokens.dock_bar_height = px(30.);
         tokens.dock_bar_bottom = px(0.);
-        tokens.dock_chip_height = px(26.);
-        tokens.dock_chip_radius = px(6.);
+        tokens.dock_chip_height = px(22.);
+        tokens.dock_chip_radius = px(5.);
     }
     if !material.is_translucent() {
         tokens.window_bg.a = 1.;

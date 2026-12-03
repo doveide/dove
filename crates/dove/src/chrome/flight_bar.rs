@@ -121,7 +121,6 @@ pub struct FlightBar {
     pressed: Option<EntityId>,
     input: Option<AnyElement>,
     agents: Option<AnyElement>,
-    status: Option<AnyElement>,
     on_chip: Option<ChipHandler>,
     on_chip_layout: Option<LayoutHandler>,
     on_input: Option<InputHandler>,
@@ -137,7 +136,6 @@ impl FlightBar {
             pressed: None,
             input: None,
             agents: None,
-            status: None,
             on_chip: None,
             on_chip_layout: None,
             on_input: None,
@@ -147,12 +145,6 @@ impl FlightBar {
     /// The dock's agent stack, drawn after the chips (before the divider).
     pub fn agents(mut self, agents: Option<AnyElement>) -> Self {
         self.agents = agents;
-        self
-    }
-
-    /// The docked bar's status items, drawn at its right end.
-    pub fn status(mut self, status: Option<AnyElement>) -> Self {
-        self.status = status;
         self
     }
 
@@ -504,7 +496,6 @@ impl RenderOnce for FlightBar {
                     .child(div().flex_none().w(px(6.)))
             })
             .child(input_area)
-            .children(self.status)
             .with_spring(
                 "dove-flight-open",
                 SpringAnimation::new(motion::spring_move()).to(open_target),
