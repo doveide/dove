@@ -1,5 +1,5 @@
 //! Navigation chrome around the dock: the top strip and its path popover,
-//! the floating flight bar with its dock menu, the nest overview, and the
+//! the floating flight bar with its dock menu and (docked) status items, the nest overview, and the
 //! agent chrome (the dock's agent stack, its popover, the agents manager,
 //! the composer's model picker and the models' provider logos), and the
 //! editor's quick-fix popover, hover card, references popover and the bar
@@ -24,5 +24,6 @@ pub mod provider_logo;
 pub mod quick_fix;
 pub mod references;
 pub mod server_bar;
+pub mod status;
 pub mod top_strip;
 pub mod workers;
