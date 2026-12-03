@@ -42,9 +42,7 @@ const LOGO: f32 = 24.;
 const LOGO_RING: f32 = 2.;
 /// Distance between neighbouring slots: the design's `gap: -7.2px`.
 const STEP: f32 = LOGO - 7.2;
-/// Same height and corner as the flight bar's block chips (the empty stack).
-const CHIP_HEIGHT: f32 = 36.;
-const CHIP_RADIUS: f32 = 11.;
+/// The empty stack is a chip like the flight bar's block chips.
 const CHIP_PAD: f32 = 7.;
 /// The pill around the logos (`dock-agents`): `padding: 4px 10px 4px 4px`,
 /// 20px corners.
@@ -475,9 +473,9 @@ impl Render for AgentStack {
         if count == 0 {
             // No agents: a block chip with the agent glyph.
             let chip = chip
-                .h(px(CHIP_HEIGHT))
+                .h(t.dock_chip_height)
                 .px(px(CHIP_PAD - 1.))
-                .rounded(px(CHIP_RADIUS))
+                .rounded(t.dock_chip_radius)
                 // A transparent stroke keeps the size fixed when the pressed stroke shows.
                 .border_1()
                 .border_color(if self.pressed { t.accent_border } else { transparent_black() })

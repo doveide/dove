@@ -62,7 +62,7 @@ use crate::{
     desktop_dock::DesktopDockPage,
     lean, lsp, motion,
     panes::{PaneDeps, file_icon, home_relative},
-    settings::{self, DockLabels, Material, NestMode, Pace, Settings},
+    settings::{self, DockLabels, Layout, Material, NestMode, Pace, Settings},
     theme::{Tokens, tokens},
     toolchains::{self, Toolchain},
     first_run::theme_choice::{ThemeChoice, apply_theme},
@@ -177,6 +177,7 @@ pub enum SettingsSheetEvent {
 enum Setting {
     Theme,
     Material,
+    Layout,
     DockLabels,
     NestEnabled,
     NestOpensAs,
@@ -213,6 +214,8 @@ const THEME_LABELS: &[&str] = &["Dusk", "Ivory", "Match Windows"];
 const THEME_LABELS: &[&str] = &["Dusk", "Ivory", "Match system"];
 const MATERIALS: [Material; 3] = [Material::Glass, Material::Clear, Material::Solid];
 const MATERIAL_LABELS: &[&str] = &["Glass", "Clear", "Solid"];
+const LAYOUTS: [Layout; 2] = [Layout::Compact, Layout::Islands];
+const LAYOUT_LABELS: &[&str] = &["Compact", "Islands"];
 const DOCK_LABELS: [DockLabels; 3] = [DockLabels::Active, DockLabels::All, DockLabels::None];
 const DOCK_LABEL_LABELS: &[&str] = &["Active", "All", "None"];
 const NEST_MODES: [NestMode; 2] = [NestMode::Hold, NestMode::Toggle];
@@ -221,7 +224,7 @@ const PACES: [Pace; 3] = [Pace::Calm, Pace::Balanced, Pace::Fast];
 const PACE_LABELS: &[&str] = &["Calm", "Balanced", "Fast"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 13] = [
+static ROWS: [RowSpec; 14] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
@@ -238,6 +241,15 @@ static ROWS: [RowSpec; 13] = [
         description: "Glass shows the blurred desktop through the window, Clear frosts it lighter, \
             Solid is opaque. Applies on next launch.",
         control: Control::Choice(MATERIAL_LABELS),
+    },
+    RowSpec {
+        setting: Setting::Layout,
+        page: SettingsPage::Appearance,
+        group: "Window",
+        title: "Layout",
+        description: "Compact fits more in: flat panes edge to edge and the bar docked along the bottom. \
+            Islands floats rounded panes and the bar over the window.",
+        control: Control::Choice(LAYOUT_LABELS),
     },
     RowSpec {
         setting: Setting::SmoothCaret,
@@ -1232,6 +1244,10 @@ impl SettingsSheet {
                 stored.theme = Some(choice.setting().to_string());
             }
             Setting::Material => stored.material = MATERIALS[index],
+            Setting::Layout => {
+                crate::theme::set_layout(LAYOUTS[index], cx);
+                stored.layout = LAYOUTS[index];
+            }
             Setting::DockLabels => stored.dock_labels = DOCK_LABELS[index],
             Setting::NestOpensAs => stored.nest_opens_as = NEST_MODES[index],
             Setting::Pace => {
@@ -1261,6 +1277,7 @@ impl SettingsSheet {
             Setting::OpenProblemsOnFailure => stored.open_problems_on_failure = !stored.open_problems_on_failure,
             Setting::Theme
             | Setting::Material
+            | Setting::Layout
             | Setting::DockLabels
             | Setting::NestOpensAs
             | Setting::Pace => {}
@@ -1275,6 +1292,7 @@ impl SettingsSheet {
                 .iter()
                 .position(|choice| *choice == ThemeChoice::from_setting(s.theme.as_deref())),
             Setting::Material => MATERIALS.iter().position(|m| *m == s.material.on_this_system()),
+            Setting::Layout => LAYOUTS.iter().position(|l| *l == s.layout),
             Setting::DockLabels => DOCK_LABELS.iter().position(|l| *l == s.dock_labels),
             Setting::NestOpensAs => NEST_MODES.iter().position(|m| *m == s.nest_opens_as),
             Setting::Pace => PACES.iter().position(|p| *p == motion::pace(cx)),
@@ -1303,6 +1321,7 @@ impl SettingsSheet {
             Setting::OpenProblemsOnFailure => s.open_problems_on_failure,
             Setting::Theme
             | Setting::Material
+            | Setting::Layout
             | Setting::DockLabels
             | Setting::NestOpensAs
             | Setting::Pace => false,

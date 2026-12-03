@@ -93,6 +93,17 @@ fn windows_build() -> Option<u32> {
     None
 }
 
+/// How the window is laid out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Layout {
+    /// Flat panes edge to edge with boxed tabs, and the bar docked along
+    /// the bottom.
+    #[default]
+    Compact,
+    /// Panes as rounded islands with the bar floating over them.
+    Islands,
+}
+
 /// How the nest (project overview) opens from its key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NestMode {
@@ -141,6 +152,8 @@ pub struct Settings {
     pub pace: Pace,
     #[serde(deserialize_with = "lenient")]
     pub material: Material,
+    #[serde(deserialize_with = "lenient")]
+    pub layout: Layout,
     /// Whether dove takes the lean look by itself where no graphics card
     /// draws it (`crate::lean`): an opaque window, no motion and a steady
     /// caret, whatever `material` and the motion settings say.
@@ -228,6 +241,7 @@ impl Default for Settings {
             last_folder: None,
             pace: Pace::default(),
             material: Material::default(),
+            layout: Layout::default(),
             lean_look: true,
             nest_enabled: true,
             nest_opens_as: NestMode::default(),

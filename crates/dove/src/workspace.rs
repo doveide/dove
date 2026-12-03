@@ -3703,6 +3703,7 @@ impl Workspace {
                 on_crumb: self.on_crumb.clone(),
                 layout_buttons: false,
                 right: Vec::new(),
+                activity: false,
             };
         }
         let (crumbs, mut right, mut layout_buttons) = match self.views.current() {
@@ -3757,6 +3758,7 @@ impl Workspace {
             on_crumb: self.on_crumb.clone(),
             layout_buttons,
             right,
+            activity: true,
         }
     }
 
@@ -4190,6 +4192,8 @@ impl Render for Workspace {
                             .flex_1()
                             .min_h_0()
                             .px(t.pane_gap / 2.)
+                            // Compact's leftmost divider falls off the window's edge.
+                            .when(t.compact, |el| el.ml(px(-1.)))
                             // Room for the floating bar, so it never covers a pane.
                             .pb(bar_top + t.pane_gap)
                             .child(canvas),
@@ -4216,7 +4220,8 @@ impl Render for Workspace {
                     .right_0()
                     .bottom(bar_top + SHEET_GAP)
                     .flex()
-                    .justify_center()
+                    // Over the docked bar's input, which starts at its left.
+                    .map(|el| if t.compact { el.pl(SHEET_GAP) } else { el.justify_center() })
                     .child(self.palette.clone()),
             )
             .children(self.dock_menu.as_ref().map(|menu| menu.entity.clone()))
