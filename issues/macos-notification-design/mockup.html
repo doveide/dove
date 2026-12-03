@@ -1,0 +1,309 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>dove · desktop dock on macOS · mockups</title>
+<style>
+@font-face { font-family: Inter; src: url(Inter-Regular.ttf); font-weight: 400; }
+@font-face { font-family: Inter; src: url(Inter-Medium.ttf); font-weight: 500; }
+@font-face { font-family: Inter; src: url(Inter-SemiBold.ttf); font-weight: 600; }
+@font-face { font-family: Mono; src: url(JetBrainsMono-Regular.ttf); }
+
+:root {
+  --bg: #1a1816; --raised: #2b2823; --hover: #332f29; --text: #f2ebdd; --text2: #bdb4a5;
+  --muted: #857c6f; --accent: #d98063; --warn: #ddb25f; --done: #93ba84; --danger: #e07a6a;
+  --border: rgba(255,255,255,.07); --border2: rgba(255,255,255,.13);
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: #1e1e1e; font-family: Inter, -apple-system, sans-serif; color: var(--text); padding: 56px 64px 80px; width: 1640px; }
+
+/* Figma canvas chrome */
+.canvas-title { font: 600 26px Inter; color: #fff; margin-bottom: 6px; }
+.canvas-sub { font: 400 15px Inter; color: #9a9a9a; margin-bottom: 44px; }
+.row { display: flex; gap: 64px; margin-bottom: 72px; align-items: flex-start; }
+.frame { position: relative; }
+.frame-label { font: 500 14px Inter; color: #a8a8a8; margin-bottom: 10px; display: flex; gap: 10px; align-items: center; }
+.frame-label b { color: #e8e8e8; font-weight: 600; }
+.tag { font: 600 11px Inter; padding: 2px 7px; border-radius: 4px; background: #0d99ff; color: #fff; letter-spacing: .02em; }
+.tag.proposal { background: #9747ff; }
+.tag.today { background: #14ae5c; }
+.note { position: absolute; background: #fff3a6; color: #2b2400; font: 500 15px/1.35 Inter; padding: 10px 13px; border-radius: 3px; width: 250px; box-shadow: 0 4px 12px rgba(0,0,0,.35); z-index: 20; }
+.note::before { content: ""; position: absolute; width: 10px; height: 10px; background: #fff3a6; transform: rotate(45deg); }
+.note.l::before { right: -5px; top: 18px; } .note.r::before { left: -5px; top: 18px; }
+.note.t::before { left: 30px; bottom: -5px; } .note.b::before { left: 30px; top: -5px; }
+
+/* macOS desktop, 1440x900 at 0.5 */
+.mac { width: 1440px; height: 900px; zoom: .5; position: relative; overflow: hidden; border-radius: 18px;
+  background: radial-gradient(1200px 700px at 20% 15%, #3b5375 0%, transparent 60%),
+              radial-gradient(900px 700px at 85% 80%, #6b4a3a 0%, transparent 60%),
+              linear-gradient(160deg, #23324a, #1c2230 55%, #2b2421); outline: 1px solid #3a3a3a; }
+.menubar { position: absolute; inset: 0 0 auto 0; height: 37px; background: rgba(20,22,28,.45); backdrop-filter: blur(20px);
+  display: flex; align-items: center; padding: 0 22px; gap: 26px; font: 500 15px Inter; color: #f4f4f4; z-index: 5; }
+.menubar .apple { font-size: 19px; }
+.menubar .right { margin-left: auto; display: flex; gap: 22px; color: #e9e9e9; }
+.notch { position: absolute; top: 0; left: 50%; transform: translateX(-50%); width: 200px; height: 37px; background: #000;
+  border-radius: 0 0 14px 14px; z-index: 6; }
+.app-window { position: absolute; left: 120px; top: 90px; width: 980px; height: 640px; border-radius: 14px; background: #f5f5f4;
+  box-shadow: 0 30px 80px rgba(0,0,0,.45); overflow: hidden; }
+.app-window .tb { height: 52px; background: #e9e8e6; display: flex; align-items: center; padding: 0 18px; gap: 9px; border-bottom: 1px solid #d6d4d0; }
+.dot3 { width: 13px; height: 13px; border-radius: 50%; } .r1{background:#ff5f57}.r2{background:#febc2e}.r3{background:#28c840}
+.app-window .tb span { margin-left: 18px; font: 500 15px Inter; color: #4a4a4a; }
+.app-window .body { padding: 34px 40px; }
+.skel { height: 14px; border-radius: 7px; background: #e1dfdb; margin-bottom: 16px; }
+.mac-dock { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); height: 78px; padding: 9px 12px; border-radius: 24px;
+  background: rgba(255,255,255,.18); backdrop-filter: blur(24px); border: 1px solid rgba(255,255,255,.22); display: flex; gap: 10px; z-index: 4; }
+.mac-dock i { width: 58px; height: 58px; border-radius: 14px; display: block; }
+.mac-dock .dove { background: #1a1816 url(dove-mark-cream.png) center/38px no-repeat; position: relative; }
+.mac-dock .dove::after { content: ""; position: absolute; bottom: -7px; left: 50%; width: 5px; height: 5px; margin-left: -2.5px; border-radius: 50%; background: #ddd; }
+
+/* dove's dock (Dusk theme) */
+.glass { background: rgba(26,24,22,.97); border: 1px solid var(--border2); box-shadow: 0 6px 14px rgba(0,0,0,.35), 0 16px 40px rgba(0,0,0,.35); }
+.dock-area { position: absolute; right: 26px; bottom: 26px; display: flex; flex-direction: column; align-items: flex-end; gap: 14px; z-index: 10; }
+.bar { height: 72px; border-radius: 36px; display: flex; align-items: center; padding: 0 22px 0 12px; gap: 14px; }
+.bar .home { width: 48px; height: 48px; border-radius: 13px; background: #2b2823 url(dove-mark-cream.png) center/28px no-repeat; }
+.bar .sep { width: 1px; height: 30px; background: var(--border2); }
+.avatars { display: flex; gap: 10px; align-items: center; }
+.av { width: 46px; height: 46px; border-radius: 50%; position: relative; display: grid; place-items: center;
+  background: conic-gradient(var(--ring, var(--accent)) calc(var(--p, .35) * 360deg), rgba(255,255,255,.08) 0); }
+.av::before { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: #1a1816; }
+.av .logo { position: relative; width: 36px; height: 36px; border-radius: 50%; background: var(--accent); }
+.av .logo::after { content: ""; position: absolute; inset: 4px; background: #f6ecdf; -webkit-mask: url(flock-mark-small.svg) center/contain no-repeat; }
+.av.done { --ring: var(--done); --p: 1; } .av.warn { --ring: var(--warn); --p: 1; } .av.fail { --ring: var(--danger); --p: 1; }
+.more { width: 38px; height: 38px; border-radius: 50%; background: #2b2823; color: var(--text2); font: 600 15px Inter; display: grid; place-items: center; }
+.status { display: flex; flex-direction: column; gap: 4px; margin-left: 4px; }
+.status .l1 { font: 600 18px Inter; display: flex; align-items: center; gap: 9px; }
+.status .l1::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--tone, var(--accent)); }
+.status .l2 { font: 400 15.5px Mono; color: var(--text2); }
+
+.panel { width: 560px; border-radius: 26px; padding: 22px 18px 18px; }
+.ph { display: flex; justify-content: space-between; align-items: flex-start; padding: 0 8px 14px; }
+.ph .t { font: 600 21px Inter; } .ph .s { font: 400 16px Inter; color: var(--muted); margin-top: 6px; }
+.btn { background: var(--raised); border-radius: 11px; padding: 10px 16px; font: 500 16px Inter; display: flex; gap: 9px; align-items: center; }
+.agent { display: flex; align-items: center; gap: 16px; padding: 12px 14px; border-radius: 16px; }
+.agent.sel { background: var(--raised); }
+.agent .meta { flex: 1; } .agent .n { font: 600 18px Inter; } .agent .a { font: 400 16px Inter; color: var(--text2); margin-top: 5px; }
+.agent .r { text-align: right; } .agent .c { font: 400 16px Mono; } .agent .e { font: 400 15px Mono; color: var(--muted); margin-top: 6px; }
+.steer { margin-top: 12px; border: 1px solid var(--border2); border-radius: 18px; padding: 10px 10px 10px 18px; display: flex; align-items: center; gap: 14px; color: var(--muted); font: 400 18px Inter; }
+.steer .sp { color: var(--accent); font-size: 20px; } .steer .grow { flex: 1; }
+.steer .send { width: 46px; height: 46px; border-radius: 12px; background: var(--accent); color: #1a1816; display: grid; place-items: center; font: 600 22px Inter; }
+
+.toast { width: 476px; border-radius: 20px; padding: 18px 20px; display: flex; gap: 16px; align-items: flex-start; }
+.toast .ic { width: 34px; height: 34px; border-radius: 50%; background: rgba(147,186,132,.18); color: var(--done); display: grid; place-items: center; font: 600 17px Inter; flex: none; margin-top: 2px; }
+.toast .ic.fail { background: rgba(224,122,106,.18); color: var(--danger); }
+.toast .ic.warn { background: rgba(221,178,95,.18); color: var(--warn); }
+.toast .tt { font: 600 18px Inter; } .toast .dd { font: 400 16px Inter; color: var(--text2); margin-top: 5px; }
+.toast.fade { opacity: .45; }
+.mono-box { margin-top: 12px; background: rgba(0,0,0,.25); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; font: 400 15px Mono; color: var(--text); }
+.answers { display: flex; gap: 10px; margin-top: 14px; justify-content: flex-end; }
+.answers .btn.primary { background: var(--accent); color: #1a1816; font-weight: 600; }
+.age { font: 400 14px Mono; color: var(--muted); margin-left: auto; }
+
+/* notch island (proposal) */
+.island { position: absolute; top: 0; left: 50%; transform: translateX(-50%); background: #000; z-index: 7; color: #f2ebdd; }
+.island.c { height: 37px; width: 470px; border-radius: 0 0 18px 18px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; }
+.island.c .wing { display: flex; gap: 6px; align-items: center; }
+.mini { width: 24px; height: 24px; border-radius: 50%; background: conic-gradient(var(--accent) calc(var(--p,.4)*360deg), #333 0); position: relative; }
+.mini::after { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--accent) ; -webkit-mask: none; }
+.mini i { position: absolute; inset: 3px; border-radius: 50%; background: var(--accent); z-index: 1; }
+.mini i::after { content: ""; position: absolute; inset: 3px; background: #f6ecdf; -webkit-mask: url(flock-mark-small.svg) center/contain no-repeat; }
+.island.c .txt { font: 600 14px Inter; display: flex; gap: 7px; align-items: center; }
+.island.c .txt::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+.island.x { width: 600px; border-radius: 0 0 32px 32px; padding: 50px 18px 18px; box-shadow: 0 20px 50px rgba(0,0,0,.5); }
+.island.x .agent.sel { background: #1c1a18; }
+.island.x .steer { border-color: #2a2826; }
+
+/* menu bar extra */
+.strip { width: 1440px; zoom: .5; border-radius: 18px; overflow: hidden; outline: 1px solid #3a3a3a; background: linear-gradient(90deg,#4b5d7e,#5b6f93 60%,#4e6286); }
+.strip .mb { height: 64px; display: flex; align-items: center; justify-content: flex-end; gap: 34px; padding: 0 30px; font: 500 26px Inter; color: #fff; }
+.strip .lab { font: 500 22px Inter; color: rgba(255,255,255,.75); margin-right: auto; }
+.strip .sys { font-size: 30px; opacity: .95; }
+.strip + .strip { margin-top: 18px; }
+.mbi { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 10px; position: relative; }
+.mbi.on { background: rgba(255,255,255,.22); }
+.mbi .m { width: 34px; height: 34px; background: #fff; -webkit-mask: url(dove-mark-cream.png) center/contain no-repeat; }
+.mbi .cnt { font: 600 24px Inter; }
+.mbi .bd { position: absolute; top: 6px; left: 36px; width: 13px; height: 13px; border-radius: 50%; border: 2px solid #56698d; }
+.mbi .ringw { width: 30px; height: 30px; border-radius: 50%; background: conic-gradient(#fff calc(var(--p)*360deg), rgba(255,255,255,.3) 0); -webkit-mask: radial-gradient(circle, transparent 10px, #000 11px); }
+.menubar .mbi { padding: 3px 8px; gap: 6px; } .menubar .mbi .m { width: 20px; height: 20px; } .menubar .mbi .cnt { font-size: 15px; }
+.menubar .mbi .bd { top: 2px; left: 22px; width: 9px; height: 9px; border-width: 1.5px; border-color: #20242c; }
+.menubar .mbi .ringw { width: 18px; height: 18px; -webkit-mask: radial-gradient(circle, transparent 5.5px, #000 6.5px); }
+.mpanel { position: absolute; top: 44px; right: 210px; width: 520px; border-radius: 22px; padding: 18px 14px 10px; z-index: 12; }
+.mpanel .sect { font: 600 13px Inter; color: var(--muted); letter-spacing: .06em; text-transform: uppercase; padding: 12px 14px 6px; }
+.mpanel .item { display: flex; justify-content: space-between; padding: 11px 14px; border-radius: 10px; font: 400 17px Inter; color: var(--text); }
+.mpanel .item .k { color: var(--muted); font: 400 15px Inter; }
+.mpanel .hr { height: 1px; background: var(--border2); margin: 8px 6px; }
+.mpanel .ask { margin: 2px 6px 6px 76px; }
+.mpanel .ask .mono-box { margin-top: 4px; } .mpanel .ask .answers { margin-top: 10px; }
+.sw { width: 40px; height: 24px; border-radius: 12px; background: var(--accent); position: relative; } .sw::after { content: ""; position: absolute; right: 3px; top: 3px; width: 18px; height: 18px; border-radius: 50%; background: #fff; }
+
+.frame { width: 720px; }
+.note { position: static !important; width: auto !important; margin-top: 12px; }
+.note::before { display: none; }
+</style>
+</head>
+<body>
+<div class="canvas-title">dove · Desktop dock on macOS</div>
+<div class="canvas-sub">Mockups, Dusk theme. The dock's design is today's Windows dock, unchanged; only the window around it is new on macOS. Notes in yellow are the macOS mechanics.</div>
+
+<!-- Row 1: the dock, as on Windows, on a Mac -->
+<div class="row">
+  <div class="frame">
+    <div class="frame-label"><span class="tag">macOS</span><b>1 · Bar</b> dove minimized, agents working</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span>⌕</span><span>Wed 4:12 PM</span></div></div>
+      <div class="notch"></div>
+      <div class="app-window"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div><div class="skel" style="width:78%"></div><div class="skel" style="width:62%"></div><div class="skel" style="width:70%;margin-top:40px"></div><div class="skel" style="width:55%"></div></div></div>
+      <div class="dock-area">
+        <div class="bar glass"><div class="home"></div><div class="sep"></div>
+          <div class="avatars"><div class="av" style="--p:.3"><div class="logo"></div></div><div class="av" style="--p:.55"><div class="logo"></div></div><div class="av" style="--p:.2"><div class="logo"></div></div><div class="more">+1</div></div>
+          <div class="status"><div class="l1">4 working</div><div class="l2">0 finished · $0.01</div></div></div>
+      </div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note r" style="left:740px;top:300px">Floating panel that never takes focus: on every Space and over full-screen apps (gpui's PopUp window on macOS).</div>
+    <div class="note r" style="left:740px;top:400px">Clicks outside the bar fall through to Safari.</div>
+  </div>
+
+  <div class="frame">
+    <div class="frame-label"><span class="tag">macOS</span><b>2 · Hover</b> the panel: every agent, steer one</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span>⌕</span><span>Wed 4:12 PM</span></div></div>
+      <div class="notch"></div>
+      <div class="app-window"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div><div class="skel" style="width:78%"></div><div class="skel" style="width:62%"></div></div></div>
+      <div class="dock-area">
+        <div class="panel glass">
+          <div class="ph"><div><div class="t">corner-shop</div><div class="s">main · 4 agents · $0.02</div></div><div class="btn">⤢ Open</div></div>
+          <div class="agent sel"><div class="av" style="--p:.3"><div class="logo"></div></div><div class="meta"><div class="n">Flock</div><div class="a">watching 3 workers</div></div><div class="r"><div class="c">$0.01</div><div class="e">3s</div></div></div>
+          <div class="agent"><div class="av" style="--p:.55"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Server</div><div class="a">reading server/routes.js</div></div><div class="r"><div class="c">$0.00</div><div class="e">3s</div></div></div>
+          <div class="agent"><div class="av" style="--p:.2"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Web</div><div class="a">writing web/code.js</div></div><div class="r"><div class="c">$0.01</div><div class="e">3s</div></div></div>
+          <div class="agent"><div class="av" style="--p:.4"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Tests</div><div class="a">reading tests/cart.test.js</div></div><div class="r"><div class="c">$0.00</div><div class="e">3s</div></div></div>
+          <div class="steer"><span class="sp">✦</span><span class="grow">Steer Flock…</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#857c6f" stroke-width="2" stroke-linecap="round"><path d="M21 11.5l-8.5 8.5a5.5 5.5 0 01-7.8-7.8l9-9a3.7 3.7 0 015.2 5.2l-9 9a1.8 1.8 0 01-2.6-2.6l8.3-8.3"/></svg><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#857c6f" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg><span class="send">↑</span></div>
+        </div>
+        <div class="bar glass"><div class="home"></div><div class="sep"></div>
+          <div class="avatars"><div class="av" style="--p:.3"><div class="logo"></div></div><div class="av" style="--p:.55"><div class="logo"></div></div><div class="av" style="--p:.2"><div class="logo"></div></div><div class="more">+1</div></div>
+          <div class="status"><div class="l1">4 working</div><div class="l2">0 finished · $0.02</div></div></div>
+      </div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note l" style="left:-262px;top:250px">Typing in "Steer Flock…" lets the panel take the keyboard only while you're in it; Safari keeps it otherwise.</div>
+  </div>
+</div>
+
+<!-- Row 2: events -->
+<div class="row">
+  <div class="frame">
+    <div class="frame-label"><span class="tag">macOS</span><b>3 · Finished</b> cards stack over the bar, then fade (6 s)</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span>⌕</span><span>Wed 4:14 PM</span></div></div>
+      <div class="notch"></div>
+      <div class="app-window"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div><div class="skel" style="width:78%"></div></div></div>
+      <div class="dock-area">
+        <div class="toast glass fade"><div class="ic">✓</div><div><div class="tt">Flock · Web finished</div><div class="dd">Checkout has a discount code field</div></div></div>
+        <div class="toast glass"><div class="ic">✓</div><div><div class="tt">Flock · Server finished</div><div class="dd">/api/discount checks the code</div></div></div>
+        <div class="toast glass"><div class="ic">✓</div><div><div class="tt">Flock finished</div><div class="dd">+84 −12 · checkout takes discount codes, checked by…</div></div></div>
+        <div class="bar glass"><div class="home"></div><div class="sep"></div>
+          <div class="avatars"><div class="av done"><div class="logo"></div></div><div class="av done"><div class="logo"></div></div><div class="av done"><div class="logo"></div></div><div class="more">+1</div></div>
+          <div class="status" style="--tone:var(--done)"><div class="l1">All done</div><div class="l2">4 finished · $0.07</div></div></div>
+      </div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note r" style="left:740px;top:220px">Same events as the system banner (Notify me when: needs you, done, failed, every edit). With the dock up, the cards replace the banner.</div>
+  </div>
+
+  <div class="frame">
+    <div class="frame-label"><span class="tag">macOS</span><b>4 · Needs you</b> answer from the dock</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span>⌕</span><span>Wed 4:15 PM</span></div></div>
+      <div class="notch"></div>
+      <div class="app-window"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div><div class="skel" style="width:78%"></div></div></div>
+      <div class="dock-area">
+        <div class="toast glass" style="flex-direction:column;gap:0">
+          <div style="display:flex;gap:16px;width:100%"><div class="ic warn">!</div><div style="flex:1"><div style="display:flex"><div class="tt">Flock · Tests needs you</div><span class="age">12s</span></div><div class="dd">Run a command</div></div></div>
+          <div class="mono-box" style="width:100%">npm test -- tests/cart.test.js</div>
+          <div class="answers" style="width:100%"><div class="btn">Deny</div><div class="btn">Always</div><div class="btn primary">Allow once</div></div>
+        </div>
+        <div class="bar glass"><div class="home"></div><div class="sep"></div>
+          <div class="avatars"><div class="av warn"><div class="logo"></div></div><div class="av" style="--p:.6"><div class="logo"></div></div><div class="av done"><div class="logo"></div></div><div class="more">+1</div></div>
+          <div class="status" style="--tone:var(--warn)"><div class="l1">1 needs you</div><div class="l2">2 working · $0.05</div></div></div>
+      </div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note l" style="left:-262px;top:300px">Allow / Deny right here, without opening dove. Already in today's dock (Settings › Approvals in the dock).</div>
+  </div>
+</div>
+
+<!-- Row 3: notch option -->
+<div class="row">
+  <div class="frame">
+    <div class="frame-label"><span class="tag proposal">Proposal</span><b>5 · Notch</b> collapsed: the bar hugs the notch</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span>⌕</span><span>Wed 4:12 PM</span></div></div>
+      <div class="island c"><div class="wing"><div class="mini" style="--p:.3"><i></i></div><div class="mini" style="--p:.6"><i></i></div><div class="mini" style="--p:.2"><i></i></div></div><div class="txt">4 working</div></div>
+      <div class="app-window"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div><div class="skel" style="width:78%"></div><div class="skel" style="width:62%"></div></div></div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note r" style="left:740px;top:60px">A "Notch" spot beside the 8 snap points: rings on the left wing, the status on the right. Macs without a notch get a pill at the top centre.</div>
+  </div>
+
+  <div class="frame">
+    <div class="frame-label"><span class="tag proposal">Proposal</span><b>6 · Notch</b> hover: the panel drops from the notch</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span>⌕</span><span>Wed 4:12 PM</span></div></div>
+      <div class="island x">
+        <div class="ph"><div><div class="t">corner-shop</div><div class="s">main · 4 agents · $0.02</div></div><div class="btn" style="background:#1c1a18">⤢ Open</div></div>
+        <div class="agent sel"><div class="av" style="--p:.3"><div class="logo"></div></div><div class="meta"><div class="n">Flock</div><div class="a">watching 3 workers</div></div><div class="r"><div class="c">$0.01</div><div class="e">3s</div></div></div>
+        <div class="agent"><div class="av warn"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Tests</div><div class="a" style="color:var(--warn)">needs you: npm test</div></div><div class="r"><div class="c">$0.00</div><div class="e">12s</div></div></div>
+        <div class="agent"><div class="av" style="--p:.2"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Web</div><div class="a">writing web/code.js</div></div><div class="r"><div class="c">$0.01</div><div class="e">3s</div></div></div>
+        <div class="steer"><span class="sp">✦</span><span class="grow">Steer Flock…</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#857c6f" stroke-width="2" stroke-linecap="round"><path d="M21 11.5l-8.5 8.5a5.5 5.5 0 01-7.8-7.8l9-9a3.7 3.7 0 015.2 5.2l-9 9a1.8 1.8 0 01-2.6-2.6l8.3-8.3"/></svg><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#857c6f" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg><span class="send">↑</span></div>
+      </div>
+      <div class="app-window" style="z-index:1"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div></div></div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note l" style="left:-262px;top:120px">Same rows, cards and steer field as the corner panel, drawn in black so they read as part of the notch.</div>
+  </div>
+</div>
+
+<!-- Row 4: menu bar extra -->
+<div class="row">
+  <div class="frame">
+    <div class="frame-label"><span class="tag proposal">Proposal</span><b>7 · Menu bar item</b> always there, says how the agents are doing</div>
+    <div class="strip"><div class="mb"><span class="lab">Idle</span><span class="mbi"><i class="m"></i></span><span class="sys">✳</span><span class="sys">⌘</span><span class="sys">ᯤ</span><span class="sys">⌕</span><span>Wed Dec 2&nbsp; 5:38 PM</span></div></div>
+    <div class="strip"><div class="mb"><span class="lab">3 working: overall progress ring and the count</span><span class="mbi"><i class="ringw" style="--p:.45"></i><span class="cnt">3</span></span><span class="sys">✳</span><span class="sys">⌘</span><span class="sys">ᯤ</span><span class="sys">⌕</span><span>Wed Dec 2&nbsp; 5:38 PM</span></div></div>
+    <div class="strip"><div class="mb"><span class="lab">Needs you: amber dot</span><span class="mbi"><i class="m"></i><i class="bd" style="background:#ddb25f"></i><span class="cnt">1</span></span><span class="sys">✳</span><span class="sys">⌘</span><span class="sys">ᯤ</span><span class="sys">⌕</span><span>Wed Dec 2&nbsp; 5:38 PM</span></div></div>
+    <div class="strip"><div class="mb"><span class="lab">All done: green dot until you look</span><span class="mbi"><i class="m"></i><i class="bd" style="background:#93ba84"></i></span><span class="sys">✳</span><span class="sys">⌘</span><span class="sys">ᯤ</span><span class="sys">⌕</span><span>Wed Dec 2&nbsp; 5:38 PM</span></div></div>
+    <div class="note b" style="left:20px;top:250px;width:680px">An NSStatusItem with dove's mark as a template image (white or black with the menu bar). Stays while dove runs, minimized or not, in every Space. Optional: Settings › Notifications › "Show in menu bar".</div>
+  </div>
+
+  <div class="frame">
+    <div class="frame-label"><span class="tag proposal">Proposal</span><b>8 · Menu bar panel</b> click the item</div>
+    <div class="mac">
+      <div class="menubar"><span class="apple"></span><b>Safari</b><span>File</span><span>Edit</span><span>View</span><span>History</span><div class="right"><span class="mbi on"><i class="m"></i><i class="bd" style="background:#ddb25f"></i><span class="cnt">1</span></span><span>✳</span><span>ᯤ</span><span>⌕</span><span>Wed 5:38 PM</span></div></div>
+      <div class="notch"></div>
+      <div class="app-window"><div class="tb"><i class="dot3 r1"></i><i class="dot3 r2"></i><i class="dot3 r3"></i><span>corner-shop · localhost:3000</span></div>
+        <div class="body"><div class="skel" style="width:40%;height:26px"></div><div class="skel" style="width:85%"></div><div class="skel" style="width:78%"></div></div></div>
+      <div class="mpanel glass">
+        <div class="ph"><div><div class="t">corner-shop</div><div class="s">main · 3 agents · $0.05</div></div><div class="btn">⤢ Open</div></div>
+        <div class="agent"><div class="av warn"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Tests</div><div class="a" style="color:var(--warn)">needs you · run a command</div></div><div class="r"><div class="c">$0.00</div><div class="e">12s</div></div></div>
+        <div class="ask"><div class="mono-box">npm test -- tests/cart.test.js</div><div class="answers"><div class="btn">Deny</div><div class="btn">Always</div><div class="btn primary">Allow once</div></div></div>
+        <div class="agent"><div class="av" style="--p:.6"><div class="logo"></div></div><div class="meta"><div class="n">Flock</div><div class="a">watching 2 workers</div></div><div class="r"><div class="c">$0.03</div><div class="e">2m</div></div></div>
+        <div class="agent"><div class="av done"><div class="logo"></div></div><div class="meta"><div class="n">Flock · Web</div><div class="a">Checkout has a discount code field</div></div><div class="r"><div class="c">$0.02</div><div class="e">done</div></div></div>
+        <div class="steer"><span class="sp">✦</span><span class="grow">Steer Flock…</span><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#857c6f" stroke-width="2" stroke-linecap="round"><path d="M21 11.5l-8.5 8.5a5.5 5.5 0 01-7.8-7.8l9-9a3.7 3.7 0 015.2 5.2l-9 9a1.8 1.8 0 01-2.6-2.6l8.3-8.3"/></svg><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#857c6f" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0014 0M12 18v3"/></svg><span class="send">↑</span></div>
+        <div class="hr"></div>
+        <div class="item"><span>Show desktop dock when minimized</span><i class="sw"></i></div>
+        <div class="item"><span>Notification settings…</span><span class="k">⌘,</span></div>
+        <div class="item"><span>Open dove</span><span class="k"></span></div>
+        <div class="item"><span>Quit dove</span><span class="k">⌘Q</span></div>
+      </div>
+      <div class="mac-dock"><i style="background:#3b82f6"></i><i style="background:#f97316"></i><i style="background:#22c55e"></i><i class="dove"></i><i style="background:#6b7280"></i></div>
+    </div>
+    <div class="note l" style="left:-262px;top:90px">The dock's own panel (same rows, Allow / Deny, steer field), opened under the item instead of over the bar. Grouped by project when several are open.</div>
+  </div>
+</div>
+</body>
+</html>
