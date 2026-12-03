@@ -186,7 +186,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
                 "dbg-restart",
                 IconName::RotateCcw,
                 t.text_secondary,
-                "Restart (Ctrl+Shift+F5)",
+                concat!("Restart (", crate::actions::secondary_name!(), "+Shift+F5)"),
                 live,
                 Box::new(RestartDebugging),
             ))

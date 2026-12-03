@@ -91,7 +91,7 @@ const DROP_PREVIEW_INSET: Pixels = px(6.);
 /// [`DropIndicator`]; a dragged tab always has a non-zero one.
 const ITEM_DRAG_SESSION_ID: u64 = 0;
 /// The empty canvas's one line, shown while the centre holds no pane.
-const EMPTY_CANVAS: &str = "Empty. Add a block from the dock or Ctrl+K.";
+const EMPTY_CANVAS: &str = concat!("Empty. Add a block from the dock or ", crate::actions::secondary_name!(), "+K.");
 
 /// Closes a pane by id, the one way every close affordance closes one
 /// ([`Workspace::close_panel`]: the pane's own pre-close step, then out of

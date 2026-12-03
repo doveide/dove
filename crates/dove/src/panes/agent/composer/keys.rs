@@ -3,8 +3,8 @@
 //! steers the running turn, Enter on an empty composer takes the docked
 //! approval's first allow and Esc its deny, and while dictating Enter
 //! finishes and Esc cancels. Hold Ctrl+Space to talk; Ctrl+Shift+K
-//! compacts. A steer box has no queue: Enter, like Ctrl+Enter, steers a
-//! running turn.
+//! (Cmd+Shift+K on macOS) compacts. A steer box has no queue: Enter, like
+//! Ctrl+Enter, steers a running turn.
 
 use dove_agents::{ApprovalKind, ApprovalOption};
 use gpui_kit::Keystroke;
@@ -91,10 +91,10 @@ pub(super) fn is_push_to_talk(keystroke: &Keystroke) -> bool {
     keystroke.key == "space" && m.control && !m.shift && !m.alt && !m.platform
 }
 
-/// Ctrl+Shift+K, compact now.
+/// Ctrl+Shift+K (Cmd+Shift+K on macOS), compact now.
 pub(super) fn is_compact(keystroke: &Keystroke) -> bool {
-    let m = &keystroke.modifiers;
-    keystroke.key.eq_ignore_ascii_case("k") && m.control && m.shift && !m.alt && !m.platform
+    let compact = Keystroke::parse(crate::actions::secondary!("shift-k")).expect("a valid keystroke");
+    keystroke.key.eq_ignore_ascii_case("k") && keystroke.modifiers == compact.modifiers
 }
 
 #[cfg(test)]
@@ -195,7 +195,8 @@ mod tests {
         assert!(is_push_to_talk(&key("ctrl-space")));
         assert!(!is_push_to_talk(&key("space")));
         assert!(!is_push_to_talk(&key("ctrl-shift-space")));
-        assert!(is_compact(&key("ctrl-shift-k")));
-        assert!(!is_compact(&key("ctrl-k")));
+        assert!(is_compact(&key(crate::actions::secondary!("shift-k"))));
+        assert!(!is_compact(&key(crate::actions::secondary!("k"))));
+        assert!(!is_compact(&key("alt-shift-k")));
     }
 }

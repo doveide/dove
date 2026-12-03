@@ -60,6 +60,7 @@ use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::*;
 
 use crate::{
+    actions::secondary,
     agents::{AgentSession, AgentStore},
     changes::{ChangeSet, ChangeSetEvent, FileId, FileStatus, SideText, Span, Who},
     chrome::confirm::Confirm,
@@ -133,11 +134,11 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("f7", NextThread, review),
         KeyBinding::new("shift-f7", PreviousThread, review),
         KeyBinding::new("alt-r", ToggleResolved, review),
-        KeyBinding::new("ctrl-alt-enter", ApplySuggestion, review),
+        KeyBinding::new(secondary!("alt-enter"), ApplySuggestion, review),
         KeyBinding::new("r", EditThread, review),
         KeyBinding::new("alt-s", Suggest, Some(COMPOSER_CONTEXT)),
         KeyBinding::new("escape", CloseComposer, composer_input),
-        KeyBinding::new("ctrl-alt-enter", ApplySuggestion, composer_input),
+        KeyBinding::new(secondary!("alt-enter"), ApplySuggestion, composer_input),
         KeyBinding::new("up", SelectPrevious, Some(LIST_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(LIST_CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(LIST_CONTEXT)),
@@ -146,11 +147,11 @@ pub fn register(cx: &mut App) {
     // pane, the diff's inside a composer (it sits among the diff's rows).
     cx.bind_keys(TYPED_KEYS.iter().map(|key| KeyBinding::new(key, NoAction, Some("DoveReview > Input"))));
     cx.bind_keys(crate::panes::diff_surface::TYPED_KEYS.iter().map(|key| KeyBinding::new(key, NoAction, Some(COMPOSER_CONTEXT))));
-    // The field handles Enter itself (the comment joins the review; Ctrl
+    // The field handles Enter itself (the comment joins the review; Cmd/Ctrl
     // Enter sends it now); what it hands on goes no further than the
     // composer: not to the diff, where Enter edits the file.
-    cx.bind_keys(["enter", "ctrl-enter"].map(|key| KeyBinding::new(key, NoAction, Some(COMPOSER_CONTEXT))));
-    cx.bind_keys([KeyBinding::new("ctrl-shift-enter", SendReview, review)]);
+    cx.bind_keys(["enter", secondary!("enter")].map(|key| KeyBinding::new(key, NoAction, Some(COMPOSER_CONTEXT))));
+    cx.bind_keys([KeyBinding::new(secondary!("shift-enter"), SendReview, review)]);
 }
 
 /// The review's keys that are also characters to type.

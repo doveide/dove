@@ -239,7 +239,7 @@ impl Render for Dashboard {
                     .gap(px(4.))
                     .cursor_pointer()
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(ProjectSwitcher), cx))
-                    .child(key_chip("Ctrl", &t))
+                    .child(key_chip(crate::actions::secondary_name!(), &t))
                     .child(key_chip("Shift", &t))
                     .child(key_chip("Space", &t)),
             );

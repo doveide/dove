@@ -23,7 +23,7 @@ use gpui_kit::component::dock::{DockPlacement, panel_handle, register_panel};
 use gpui_kit::*;
 
 use crate::{
-    actions::FILE_CONTEXT,
+    actions::{FILE_CONTEXT, secondary},
     panes::PaneDeps,
     workspace::Workspace,
 };
@@ -59,7 +59,7 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f5", StartDebugging, None),
         KeyBinding::new("shift-f5", StopDebugging, None),
-        KeyBinding::new("ctrl-shift-f5", RestartDebugging, None),
+        KeyBinding::new(secondary!("shift-f5"), RestartDebugging, None),
         KeyBinding::new("f6", PauseDebugging, None),
         KeyBinding::new("f10", StepOver, None),
         KeyBinding::new("f11", StepInto, None),

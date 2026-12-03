@@ -825,7 +825,7 @@ impl HoverCard {
             .map(|(ix, action)| {
                 let first = ix == 0;
                 pill(("hover-fix", ix), IconName::WandSparkles, action.title.clone().into(), first, t)
-                    .when(first, |this| this.child(quick_fix::kbd(t).child("Ctrl .")))
+                    .when(first, |this| this.child(quick_fix::kbd(t).child(concat!(crate::actions::secondary_name!(), " ."))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.apply_fix(ix, cx);
@@ -1162,7 +1162,7 @@ impl HoverCard {
         if file.is_none() {
             return;
         }
-        let open = footer_button("hover-open", IconName::ExternalLink, "Open file", Some("Ctrl+Click"), false, t)
+        let open = footer_button("hover-open", IconName::ExternalLink, "Open file", Some(concat!(crate::actions::secondary_name!(), "+Click")), false, t)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.open_include(false, window, cx);

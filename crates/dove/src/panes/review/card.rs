@@ -459,7 +459,7 @@ impl ReviewThreads {
                     )
                     .child(div().flex_1())
                     .child(
-                        action(("review-send-now", id.0), None, "Send now", Some("Ctrl Enter"), Tone::Neutral, !empty, &t)
+                        action(("review-send-now", id.0), None, "Send now", Some(concat!(crate::actions::secondary_name!(), " Enter")), Tone::Neutral, !empty, &t)
                             .when(!empty, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.send_now(id, window, cx)))),
                     )
                     .child(
@@ -561,7 +561,7 @@ impl ReviewThreads {
                     .child(div().flex_1())
                     .child(change_counts(removed, added, t))
                     .child(
-                        block_button(("review-apply", id.0), None, "Apply", Some("Ctrl Alt Enter"), ready, t)
+                        block_button(("review-apply", id.0), None, "Apply", Some(concat!(crate::actions::secondary_name!(), " Alt Enter")), ready, t)
                             .tooltip(move |window, cx| Tooltip::new(why.clone().unwrap_or_else(|| "Write it into the file yourself, as your own edit".into())).build(window, cx))
                             .when(ready, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.apply(id, window, cx)))),
                     )

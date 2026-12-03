@@ -69,7 +69,7 @@ impl GitPanel {
             Tool {
                 id: "git-graph",
                 icon: IconName::GitCommitHorizontal,
-                label: "Git graph & stacks (Ctrl+Alt+G)",
+                label: concat!("Git graph & stacks (", crate::actions::secondary_name!(), "+Alt+G)"),
                 run: Box::new(|window, cx| window.dispatch_action(Box::new(OpenGitGraph), cx)),
             },
             Tool {
@@ -677,7 +677,7 @@ impl Render for GitPanel {
                                                         .font_family(t.mono_font.clone())
                                                         .text_size(px(11.))
                                                         .text_color(t.on_primary.opacity(0.667))
-                                                        .child("Ctrl ↵"),
+                                                        .child(concat!(crate::actions::secondary_name!(), " ↵")),
                                                 ),
                                         )
                                         .accessibility_label(commit_label)

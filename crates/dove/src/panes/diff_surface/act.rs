@@ -54,7 +54,7 @@ fn act_face(act: Act) -> (&'static str, IconName, &'static str) {
 /// and its icon.
 pub(crate) fn file_act_face(act: Act) -> (&'static str, &'static str, IconName) {
     match act {
-        Act::Keep => ("Keep this file's changes", "Keep every change (Ctrl Y)", IconName::Check),
+        Act::Keep => ("Keep this file's changes", concat!("Keep every change (", crate::actions::secondary_name!(), " Y)"), IconName::Check),
         Act::Undo => ("Undo this file", "Undo every file", IconName::Undo2),
         Act::Stage => ("Stage this file", "Stage every file", IconName::Plus),
         Act::Unstage => ("Unstage this file", "Unstage every file", IconName::Minus),

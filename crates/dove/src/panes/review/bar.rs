@@ -101,7 +101,7 @@ impl ReviewThreads {
                 .rounded(px(8.))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.view_whole(cx)))
         } else if let (true, Some((agent, count, ..))) = (sending, &flight) {
-            action("review-send", Some(IconName::LoaderCircle), format!("Sending {count} to {}", agent.name), Some("Ctrl Shift Enter"), Tone::Primary, true, &t)
+            action("review-send", Some(IconName::LoaderCircle), format!("Sending {count} to {}", agent.name), Some(concat!(crate::actions::secondary_name!(), " Shift Enter")), Tone::Primary, true, &t)
                 .h(px(28.))
                 .rounded(px(8.))
                 .opacity(0.55)
@@ -113,7 +113,7 @@ impl ReviewThreads {
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.watch_agent(&watched, cx)))
         } else {
             let ready = !agents.is_empty();
-            action("review-send", Some(IconName::Send), send_label, Some("Ctrl Shift Enter"), Tone::Primary, ready, &t)
+            action("review-send", Some(IconName::Send), send_label, Some(concat!(crate::actions::secondary_name!(), " Shift Enter")), Tone::Primary, ready, &t)
                 .h(px(28.))
                 .rounded(px(8.))
                 .when(!ready, |this| this.tooltip(|window, cx| Tooltip::new("Add a comment to the review first (Enter in the composer)").build(window, cx)))
@@ -121,7 +121,7 @@ impl ReviewThreads {
         };
         let keep = keeps.then(|| {
             let primary = counts.pending == 0 && !following && !sending;
-            action("review-keep", None, "Keep", Some("Ctrl Y"), if primary { Tone::Primary } else { Tone::Ghost }, !sending, &t)
+            action("review-keep", None, "Keep", Some(concat!(crate::actions::secondary_name!(), " Y")), if primary { Tone::Primary } else { Tone::Ghost }, !sending, &t)
                 .h(px(28.))
                 .rounded(px(8.))
                 .when(!primary, |this| this.border_1().border_color(t.border_strong).when(!sending, |this| this.text_color(t.text)))

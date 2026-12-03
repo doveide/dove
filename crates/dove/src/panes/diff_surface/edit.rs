@@ -553,7 +553,7 @@ impl DiffSurface {
             if !untouched {
                 editing.conflict = true;
                 cx.emit(SurfaceEvent::Notice(
-                    format!("{} changed on disk while it was edited here, so your text was not saved. Ctrl+S saves it over what the file holds now.", editing.name).into(),
+                    format!(concat!("{} changed on disk while it was edited here, so your text was not saved. ", crate::actions::secondary_name!(), "+S saves it over what the file holds now."), editing.name).into(),
                 ));
                 cx.notify();
                 return false;
@@ -640,9 +640,9 @@ impl DiffSurface {
                 editing.saving = None;
                 let name = &editing.name;
                 let notice = if editing.dirty {
-                    format!("{name} changed on disk while it was edited here, so your text is not saved. Ctrl+S saves it over what the file holds now.")
+                    format!(concat!("{name} changed on disk while it was edited here, so your text is not saved. ", crate::actions::secondary_name!(), "+S saves it over what the file holds now."), name = name)
                 } else {
-                    format!("{name} changed on disk while it was open here. Esc shows what it holds now; Ctrl+S saves the text here over it.")
+                    format!(concat!("{name} changed on disk while it was open here. Esc shows what it holds now; ", crate::actions::secondary_name!(), "+S saves the text here over it."), name = name)
                 };
                 cx.emit(SurfaceEvent::Notice(notice.into()));
                 cx.notify();
@@ -682,7 +682,7 @@ impl DiffSurface {
             // the user has said which text stands.
             (WayOut::Stay, _) => {
                 cx.emit(SurfaceEvent::Notice(
-                    format!("{} changed on disk while it was edited here. Ctrl+S saves your text over it; closing now would lose your text.", editing.name).into(),
+                    format!(concat!("{} changed on disk while it was edited here. ", crate::actions::secondary_name!(), "+S saves your text over it; closing now would lose your text."), editing.name).into(),
                 ));
                 self.edit_next = None;
                 return false;

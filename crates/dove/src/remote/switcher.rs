@@ -641,7 +641,7 @@ impl Render for HostSwitcher {
                         .text_size(px(12.5)),
                 ),
             )
-            .child(kbd("Ctrl", &t))
+            .child(kbd(crate::actions::secondary_name!(), &t))
             .child(kbd("Shift", &t))
             .child(kbd("J", &t));
 

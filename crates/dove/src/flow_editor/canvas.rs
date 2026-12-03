@@ -1616,7 +1616,7 @@ impl FlowCanvas {
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
                     .cursor_pointer()
-                    .tooltip(|window, cx| Tooltip::new("Zoom to 100% · Ctrl+0 fits").build(window, cx))
+                    .tooltip(|window, cx| Tooltip::new(concat!("Zoom to 100% · ", crate::actions::secondary_name!(), "+0 fits")).build(window, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_to(1., cx)))
                     .child(format!("{}%", (zoom * 100.).round())),
             )

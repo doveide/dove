@@ -176,7 +176,7 @@ pub fn render(shell: &Entity<ProjectShell>, cx: &App) -> AnyElement {
             .border_color(t.border_strong)
             .cursor_pointer()
             .hover(|style| style.bg(t.hover_bg))
-            .tooltip(|window, cx| Tooltip::new("Open or clone a project (Ctrl+Shift+Space)").build(window, cx))
+            .tooltip(|window, cx| Tooltip::new(concat!("Open or clone a project (", crate::actions::secondary_name!(), "+Shift+Space)")).build(window, cx))
             .on_click(move |_, window, cx| {
                 let _ = plus.update(cx, |shell, cx| shell.toggle_sheet(window, cx));
             })
@@ -484,7 +484,7 @@ pub fn peek(shell: &Entity<ProjectShell>, cx: &App) -> Option<AnyElement> {
                 .pt(px(2.))
                 .text_size(px(11.5))
                 .text_color(t.text_muted)
-                .child("Click to switch · Ctrl+click opens a new window"),
+                .child(concat!("Click to switch · ", crate::actions::secondary_name!(), "+click opens a new window")),
         );
     Some(
         div()

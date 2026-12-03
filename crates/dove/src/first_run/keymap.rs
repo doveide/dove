@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::{
     self, BuildProject, CloseFile, CommandList, CommitStaged, FILE_CONTEXT, FileFinder, NewTerminal, NextProblem,
     OpenSettings, PreviousProblem, QuickFix, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild, TestProject,
-    ToggleExplorer, ToggleGitPanel, ToggleTerminalDock,
+    ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
 };
 
 /// Which shortcuts dove starts from.
@@ -46,7 +46,15 @@ impl Keymap {
     pub fn summary(self) -> &'static str {
         match self {
             Keymap::Dove => "dove's own shortcuts",
+            #[cfg(target_os = "macos")]
+            Keymap::VsCode => "F1 commands, Cmd+Shift+E files, Cmd+J terminal, on top of dove's",
+            #[cfg(not(target_os = "macos"))]
             Keymap::VsCode => "F1 commands, Ctrl+Shift+E files, Ctrl+J terminal, on top of dove's",
+            #[cfg(target_os = "macos")]
+            Keymap::JetBrains => {
+                "Cmd+Shift+A actions, Cmd+Shift+N files, Alt+1 project, Cmd+K commit, Cmd+F9 build, Shift+F10 run"
+            }
+            #[cfg(not(target_os = "macos"))]
             Keymap::JetBrains => {
                 "Ctrl+Shift+A actions, Ctrl+Shift+N files, Alt+1 project, Ctrl+K commit, Ctrl+F9 build, Shift+F10 run"
             }
@@ -68,32 +76,34 @@ fn bound<A: Action>(keys: &'static str, action: A, context: Option<&'static str>
     Bound { keys, context, binding: KeyBinding::new(keys, action, context) }
 }
 
+/// The presets' own shortcuts take Cmd on macOS, as their editors do there
+/// ([`secondary!`]); Vim's window keys stay on Ctrl.
 fn preset(keymap: Keymap) -> Vec<Bound> {
     let file = Some(FILE_CONTEXT);
     match keymap {
         Keymap::Dove => Vec::new(),
         Keymap::VsCode => vec![
             bound("f1", CommandList, None),
-            bound("ctrl-shift-e", ToggleExplorer, None),
-            bound("ctrl-j", ToggleTerminalDock, None),
+            bound(secondary!("shift-e"), ToggleExplorer, None),
+            bound(secondary!("j"), ToggleTerminalDock, None),
         ],
         Keymap::JetBrains => vec![
-            bound("ctrl-shift-a", CommandList, None),
-            bound("ctrl-shift-n", FileFinder, None),
-            bound("ctrl-e", FileFinder, None),
+            bound(secondary!("shift-a"), CommandList, None),
+            bound(secondary!("shift-n"), FileFinder, None),
+            bound(secondary!("e"), FileFinder, None),
             bound("alt-1", ToggleExplorer, None),
             bound("alt-9", ToggleGitPanel, None),
             bound("alt-6", ShowProblems, None),
             bound("alt-f12", ToggleTerminalDock, None),
-            bound("ctrl-k", CommitStaged, None),
-            bound("ctrl-alt-s", OpenSettings, None),
-            bound("ctrl-f9", BuildProject, None),
+            bound(secondary!("k"), CommitStaged, None),
+            bound(secondary!("alt-s"), OpenSettings, None),
+            bound(secondary!("f9"), BuildProject, None),
             bound("shift-f10", RunProject, None),
-            bound("ctrl-shift-f10", TestProject, None),
-            bound("ctrl-f2", StopBuild, None),
+            bound(secondary!("shift-f10"), TestProject, None),
+            bound(secondary!("f2"), StopBuild, None),
             bound("f2", NextProblem, None),
             bound("shift-f2", PreviousProblem, None),
-            bound("ctrl-f4", CloseFile, file),
+            bound(secondary!("f4"), CloseFile, file),
             bound("alt-enter", QuickFix, Some(FILE_INPUT)),
         ],
         Keymap::Vim => vec![
@@ -175,27 +185,27 @@ mod tests {
     #[test]
     fn presets_override_doves_keys() {
         let jetbrains = keymap_after(Keymap::JetBrains, &[]);
-        assert_eq!(winner(&jetbrains, "ctrl-k", None), Some("dove::CommitStaged"));
+        assert_eq!(winner(&jetbrains, secondary!("k"), None), Some("dove::CommitStaged"));
         assert_eq!(winner(&jetbrains, "alt-1", None), Some("dove::ToggleExplorer"));
         let dove = keymap_after(Keymap::Dove, &[]);
-        assert_eq!(winner(&dove, "ctrl-k", None), Some("dove::CommandPalette"));
+        assert_eq!(winner(&dove, secondary!("k"), None), Some("dove::CommandPalette"));
         assert_eq!(winner(&dove, "alt-1", None), Some("dove::FocusBlock1"));
     }
 
     #[test]
     fn switching_gives_keys_back_to_dove_or_to_nothing() {
         let back = keymap_after(Keymap::JetBrains, &[Keymap::Dove]);
-        assert_eq!(winner(&back, "ctrl-k", None), Some("dove::CommandPalette"));
+        assert_eq!(winner(&back, secondary!("k"), None), Some("dove::CommandPalette"));
         assert_eq!(winner(&back, "alt-1", None), Some("dove::FocusBlock1"));
-        // Dove has no Ctrl+F9: it does nothing again.
-        assert_eq!(winner(&back, "ctrl-f9", None), Some("zed::NoAction"));
+        // Dove has no Ctrl+F9 (Cmd+F9): it does nothing again.
+        assert_eq!(winner(&back, secondary!("f9"), None), Some("zed::NoAction"));
 
         let vscode = keymap_after(Keymap::Vim, &[Keymap::JetBrains, Keymap::VsCode]);
-        assert_eq!(winner(&vscode, "ctrl-j", None), Some("dove::ToggleTerminalDock"));
-        assert_eq!(winner(&vscode, "ctrl-k", None), Some("dove::CommandPalette"));
+        assert_eq!(winner(&vscode, secondary!("j"), None), Some("dove::ToggleTerminalDock"));
+        assert_eq!(winner(&vscode, secondary!("k"), None), Some("dove::CommandPalette"));
         assert_eq!(winner(&vscode, "ctrl-w v", Some(FILE_CONTEXT)), Some("zed::NoAction"));
-        // Dove's own Ctrl+W in files was never taken.
-        assert_eq!(winner(&vscode, "ctrl-w", Some(FILE_CONTEXT)), Some("dove::CloseFile"));
+        // Dove's own close in files was never taken.
+        assert_eq!(winner(&vscode, secondary!("w"), Some(FILE_CONTEXT)), Some("dove::CloseFile"));
     }
 
     #[test]
