@@ -807,7 +807,7 @@ impl FlowEditor {
 
     /// The `flowEditor` key of the automation `state`: what's open, the
     /// shown graph, the selection and the problems.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
         let Some(session) = self.session.as_ref().filter(|_| self.visibility == Visibility::Open) else {
             return serde_json::json!({ "open": false });
@@ -861,7 +861,7 @@ impl FlowEditor {
     }
 
     /// Port anchors in window px, for automation drags (`node.port` keys).
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn port_positions(&self, cx: &App) -> serde_json::Value {
         let Some(session) = &self.session else { return serde_json::Value::Null };
         let doc = session.doc.read(cx);

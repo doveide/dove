@@ -9,19 +9,29 @@
 //! ```
 
 use std::{
-    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
+    path::PathBuf,
     process::ExitCode,
-    thread,
-    time::Duration,
 };
 
 use serde_json::Value;
 
-const PIPE_DIR: &str = r"\\.\pipe\";
 const PIPE_PREFIX: &str = "dove-automation-";
 /// `ERROR_PIPE_BUSY`: every instance is taken; the server makes another.
+#[cfg(windows)]
 const ERROR_PIPE_BUSY: i32 = 231;
+
+/// A connection to dove: a named pipe on Windows, a socket elsewhere.
+#[cfg(windows)]
+type Pipe = std::fs::File;
+#[cfg(unix)]
+type Pipe = std::os::unix::net::UnixStream;
+
+/// Where the doves serving automation listen: the pipe namespace on
+/// Windows, the temporary folder (`<prefix><pid>.sock`) elsewhere.
+fn pipe_dir() -> PathBuf {
+    if cfg!(windows) { PathBuf::from(r"\\.\pipe\") } else { std::env::temp_dir() }
+}
 
 const USAGE: &str = "\
 Usage:
@@ -128,10 +138,17 @@ fn script_lines(path: &str) -> Result<Vec<String>, String> {
 
 /// The pids of the dove processes serving automation.
 fn servers() -> Result<Vec<u32>, String> {
-    let entries = std::fs::read_dir(PIPE_DIR).map_err(|error| format!("can't list {PIPE_DIR}: {error}"))?;
+    let dir = pipe_dir();
+    let entries = std::fs::read_dir(&dir).map_err(|error| format!("can't list {}: {error}", dir.display()))?;
     let mut pids: Vec<u32> = entries
         .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str()?.strip_prefix(PIPE_PREFIX)?.parse().ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let pid = name.to_str()?.strip_prefix(PIPE_PREFIX)?;
+            pid.strip_suffix(".sock").unwrap_or(pid).parse().ok()
+        })
+        // A socket outlives its dove: only the ones that answer.
+        .filter(|pid| cfg!(windows) || connect(*pid).is_ok())
         .collect();
     pids.sort_unstable();
     pids.dedup();
@@ -146,14 +163,23 @@ fn only_server() -> Result<u32, String> {
     }
 }
 
-fn connect(pid: u32) -> Result<File, String> {
-    let name = format!("{PIPE_DIR}{PIPE_PREFIX}{pid}");
+#[cfg(windows)]
+fn connect(pid: u32) -> Result<Pipe, String> {
+    let name = pipe_dir().join(format!("{PIPE_PREFIX}{pid}"));
     for _ in 0..50 {
-        match OpenOptions::new().read(true).write(true).open(&name) {
+        match std::fs::OpenOptions::new().read(true).write(true).open(&name) {
             Ok(pipe) => return Ok(pipe),
-            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => thread::sleep(Duration::from_millis(100)),
-            Err(error) => return Err(format!("can't connect to {name}: {error}")),
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            },
+            Err(error) => return Err(format!("can't connect to {}: {error}", name.display())),
         }
     }
-    Err(format!("{name} stayed busy"))
+    Err(format!("{} stayed busy", name.display()))
+}
+
+#[cfg(unix)]
+fn connect(pid: u32) -> Result<Pipe, String> {
+    let name = pipe_dir().join(format!("{PIPE_PREFIX}{pid}.sock"));
+    Pipe::connect(&name).map_err(|error| format!("can't connect to {}: {error}", name.display()))
 }

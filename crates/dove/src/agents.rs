@@ -427,7 +427,7 @@ pub fn can_start(info: &AgentInfo) -> bool {
 /// The sessions for the automation harness's `state`: each one's title,
 /// folder, status, and the Flock flow it runs with its run (node states,
 /// copies, spend, budget, outcome).
-#[cfg(windows)]
+#[cfg(automation)]
 pub(crate) fn automation_state(cx: &App) -> serde_json::Value {
     let sessions: Vec<serde_json::Value> = AgentStore::read_global(cx)
         .sessions()

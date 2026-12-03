@@ -16,8 +16,14 @@ fn main() {
     }
     let commit = rev_parse(&["--short", "HEAD"]).unwrap_or_else(|| "unknown commit".into());
     println!("cargo:rustc-env=DOVE_COMMIT={commit}");
+    // `cfg(automation)`: where the automation server runs (src/automation).
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    println!("cargo:rustc-check-cfg=cfg(automation)");
+    if matches!(target_os.as_str(), "windows" | "macos") {
+        println!("cargo:rustc-cfg=automation");
+    }
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+    if target_os == "windows" {
         let mut resource = winresource::WindowsResource::new();
         // GPUI loads icon resource 1 for its windows; winresource embeds the
         // first icon under that id. The dark variant is the default (Explorer,

@@ -34,7 +34,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-#[cfg(windows)]
+#[cfg(automation)]
 use serde_json::{Value, json};
 
 use crate::{
@@ -840,7 +840,7 @@ impl ExplorerPanel {
     }
 
     /// The rows, selection and name field, for the automation's `state`.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub(crate) fn automation_state(&self, cx: &App) -> Value {
         let rows: Vec<Value> = self
             .rows

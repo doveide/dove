@@ -205,7 +205,7 @@ impl Palette {
     }
 
     /// Each shown row's centre in window px, from the last paint (automation drags).
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn row_centers(&self) -> Vec<(&'static str, [f32; 2])> {
         self.rows
             .borrow()

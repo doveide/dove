@@ -276,7 +276,7 @@ fn document_id(language: &'static Language, path: &Path) -> &'static str {
 
 /// The language servers, their install bars and installs, for the
 /// automation's `state`.
-#[cfg(windows)]
+#[cfg(automation)]
 pub fn automation_state(cx: &App) -> serde_json::Value {
     let entries: Vec<serde_json::Value> = cx
         .try_global::<LspGlobal>()

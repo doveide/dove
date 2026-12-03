@@ -327,7 +327,7 @@ impl FlowCanvas {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn viewport(&self) -> Viewport {
         self.view
     }

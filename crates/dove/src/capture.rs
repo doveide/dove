@@ -5,7 +5,8 @@
 //! The UI keeps a [`CaptureTarget`] current (the window's handle and scale,
 //! the panes' titles and bounds); the tool runs on a tool thread and reads
 //! the pixels with `PrintWindow` (DirectComposition content included), or
-//! from the screen when that comes back empty.
+//! from the screen when that comes back empty; on macOS, from the window
+//! server.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -22,7 +23,7 @@ pub struct CaptureTarget {
 
 #[derive(Default)]
 struct TargetState {
-    /// The window's `HWND`, as an integer.
+    /// The window's `HWND` (Windows) or window number (macOS), as an integer.
     hwnd: Option<isize>,
     /// Physical pixels per logical pixel.
     scale: f32,
@@ -50,14 +51,14 @@ impl CaptureTarget {
     }
 
     /// The panes' titles and bounds, as last recorded.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn panes(&self) -> Vec<(String, Bounds<Pixels>)> {
         self.state().panes.clone()
     }
 
     /// The whole client area as RGBA: (width, height, pixels). Call it off
     /// the UI thread: `PrintWindow` waits for the window to paint.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn capture_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
         let hwnd = self.state().hwnd.ok_or("dove's window isn't available to capture.")?;
         capture_window(hwnd)
@@ -84,7 +85,27 @@ fn window_handle(window: &Window) -> Option<isize> {
     }
 }
 
-#[cfg(not(windows))]
+/// The window's number (`CGWindowID`), which the window server captures by.
+#[cfg(target_os = "macos")]
+fn window_handle(window: &Window) -> Option<isize> {
+    use objc2::{msg_send, runtime::AnyObject};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(appkit) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: a live `NSView` of this window, read on the UI thread.
+    unsafe {
+        let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if ns_window.is_null() {
+            return None;
+        }
+        let number: isize = msg_send![ns_window, windowNumber];
+        (number > 0).then_some(number)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn window_handle(_window: &Window) -> Option<isize> {
     None
 }
@@ -402,9 +423,45 @@ fn capture_window(hwnd: isize) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
-#[cfg(not(windows))]
+/// The window numbered `id` as RGBA, from the window server: a process may
+/// read its own windows without the Screen Recording permission. dove's
+/// window has no title bar of the system's, so this is the client area.
+#[cfg(target_os = "macos")]
+fn capture_window(id: isize) -> Result<(u32, u32, Vec<u8>), String> {
+    use core_graphics::{
+        geometry::{CGPoint, CGRect, CGSize},
+        window::{
+            create_image, kCGWindowImageBestResolution, kCGWindowImageBoundsIgnoreFraming,
+            kCGWindowListOptionIncludingWindow,
+        },
+    };
+    // `CGRectNull`: the window's own bounds.
+    let null = CGRect::new(&CGPoint::new(f64::INFINITY, f64::INFINITY), &CGSize::new(0., 0.));
+    let image = create_image(
+        null,
+        kCGWindowListOptionIncludingWindow,
+        id as u32,
+        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution,
+    )
+    .ok_or("macOS returned no image of dove's window (is it minimized?).")?;
+    let (width, height, stride) = (image.width(), image.height(), image.bytes_per_row());
+    if width == 0 || height == 0 || image.bits_per_pixel() != 32 {
+        return Err("macOS returned an image of dove's window in a format dove can't read.".into());
+    }
+    let data = image.data();
+    // Rows of premultiplied BGRA, each padded to `stride`: RGBA, opaque.
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for row in data.bytes().chunks(stride).take(height) {
+        for pixel in row[..width * 4].as_chunks::<4>().0 {
+            pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+    }
+    Ok((width as u32, height as u32, pixels))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn capture_window(_hwnd: isize) -> Result<(u32, u32, Vec<u8>), String> {
-    Err("Screenshots of dove are only supported on Windows.".into())
+    Err("Screenshots of dove are only supported on Windows and macOS.".into())
 }
 
 fn error_output(text: String) -> ToolOutput {

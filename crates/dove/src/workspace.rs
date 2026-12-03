@@ -942,7 +942,7 @@ impl Workspace {
     }
 
     /// The shown view, for the automation harness's `state`.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub(crate) fn view(&self) -> ViewKind {
         self.views.current()
     }
@@ -4232,7 +4232,7 @@ impl Render for Workspace {
     }
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 impl Workspace {
     /// The folder, dock blocks, active file and open overlays, for the
     /// automation harness's `state` (src/automation).

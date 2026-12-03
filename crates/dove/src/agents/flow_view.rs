@@ -41,7 +41,7 @@ pub struct FlowView {
 pub struct RunView {
     pub id: RunId,
     /// Read only by the automation harness's `state`.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub trigger: NodePath,
     /// When it started here (for the header's clock).
     pub started: Instant,
@@ -163,7 +163,7 @@ impl FlowView {
         let fresh = |id: RunId, limit_usd: Option<f64>, replayed: bool| RunView {
             id,
             // A replayed run's trigger isn't known; `RunStarted` sets it.
-            #[cfg(windows)]
+            #[cfg(automation)]
             trigger: NodePath::from(""),
             started: now,
             limit_usd,
@@ -178,16 +178,16 @@ impl FlowView {
         };
         if let FlowEvent::RunStarted {
             run,
-            #[cfg(windows)]
+            #[cfg(automation)]
             trigger,
-            #[cfg(not(windows))]
+            #[cfg(not(automation))]
             trigger: _,
             at: _,
             budget_usd,
         } = event
         {
             self.run = Some(RunView {
-                #[cfg(windows)]
+                #[cfg(automation)]
                 trigger,
                 ..fresh(run, budget_usd, false)
             });

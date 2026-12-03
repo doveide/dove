@@ -95,7 +95,7 @@ pub fn installs(cx: &mut App) -> Entity<Installs> {
 }
 
 /// The installs, if anything asked for them yet.
-#[cfg(windows)]
+#[cfg(automation)]
 pub fn try_installs(cx: &App) -> Option<&Entity<Installs>> {
     cx.try_global::<InstallsGlobal>().map(|global| &global.0)
 }
@@ -210,7 +210,7 @@ impl Installs {
     }
 
     /// The jobs, for the automation's `state`.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn automation_state(&self) -> Vec<serde_json::Value> {
         let mut jobs: Vec<serde_json::Value> = self
             .jobs

@@ -1,5 +1,7 @@
 //! Opt-in automation: with `DOVE_AUTOMATION=1`, dove serves the named pipe
-//! `\\.\pipe\dove-automation-<pid>` (its name goes to stderr), so a script can
+//! `\\.\pipe\dove-automation-<pid>` on Windows and the socket
+//! `$TMPDIR/dove-automation-<pid>.sock` on macOS (`cfg(automation)`, set in
+//! build.rs; the name goes to stderr), so a script can
 //! drive the real UI without OS input, e.g. while the desktop is locked.
 //!
 //! Each line on the pipe is a JSON request ([`protocol`]); the answer is one
@@ -14,7 +16,7 @@
 
 #[cfg(windows)]
 pub(crate) mod pipe;
-#[cfg(any(windows, test))]
+#[cfg(any(automation, test))]
 pub mod protocol;
 #[cfg(windows)]
 mod record;
@@ -27,8 +29,9 @@ use std::{
     },
 };
 #[cfg(windows)]
+use std::fs::File;
+#[cfg(automation)]
 use std::{
-    fs::File,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -37,12 +40,12 @@ use std::{
 };
 
 use gpui_kit::*;
-#[cfg(windows)]
+#[cfg(automation)]
 use serde_json::{Value, json};
 
-#[cfg(windows)]
+#[cfg(automation)]
 use self::protocol::{Command, Request, Target};
-#[cfg(windows)]
+#[cfg(automation)]
 use crate::{
     agents::AgentStore,
     capture::CaptureTarget,
@@ -60,7 +63,7 @@ const REDUCE_MOTION_VAR: &str = "DOVE_REDUCE_MOTION";
 /// Log lines `state` reports.
 const LOG_LINES: usize = 50;
 /// How long to wait for the window to draw after an input step.
-#[cfg(windows)]
+#[cfg(automation)]
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -78,7 +81,7 @@ pub fn log_line(line: &str) {
     log.push_back(line.to_owned());
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn log_lines() -> Vec<String> {
     LOG.lock().unwrap_or_else(PoisonError::into_inner).iter().cloned().collect()
 }
@@ -108,7 +111,7 @@ fn reduces_motion(automation: Option<&std::ffi::OsStr>, reduce: Option<&std::ffi
 }
 
 /// What the UI thread does for a client.
-#[cfg(windows)]
+#[cfg(automation)]
 enum Work {
     Run(Target, Command),
     /// Wait for the window to draw (before a screenshot); for the dock,
@@ -117,10 +120,11 @@ enum Work {
     /// Have every window draw a frame (no waiting): a recording of the
     /// other windows gets each one's latest frame (the tap hands a frame
     /// over at the next present).
+    #[cfg(windows)]
     RefreshAll,
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 struct Job {
     work: Work,
     reply: mpsc::Sender<Result<Value, String>>,
@@ -132,17 +136,17 @@ pub fn start(window: &Window, cx: &mut App) {
     if std::env::var_os(ENV_VAR).is_none_or(|value| value != "1") {
         return;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(automation))]
     {
         let _ = window;
-        eprintln!("dove: {ENV_VAR} is only supported on Windows");
+        eprintln!("dove: {ENV_VAR} is only supported on Windows and macOS");
         cx.quit();
     }
-    #[cfg(windows)]
+    #[cfg(automation)]
     {
         RECORDING.store(true, Ordering::Relaxed);
         record_frame_sources(true);
-        let name = format!(r"\\.\pipe\dove-automation-{}", std::process::id());
+        let name = endpoint(std::process::id());
         eprintln!("dove: automation pipe {name}");
         let (jobs, queue) = smol::channel::unbounded::<Job>();
         let capture = AgentStore::read_global(cx).capture_target().clone();
@@ -185,6 +189,7 @@ pub fn start(window: &Window, cx: &mut App) {
                         },
                         Err(error) => Err(error),
                     },
+                    #[cfg(windows)]
                     Work::RefreshAll => {
                         cx.update(|cx| {
                             for handle in cx.windows() {
@@ -203,7 +208,7 @@ pub fn start(window: &Window, cx: &mut App) {
 
 /// What `screenshot` reads: the main window, the dock's once a request for
 /// it pointed it there, and likewise the driving window last asked for.
-#[cfg(windows)]
+#[cfg(automation)]
 #[derive(Clone)]
 struct Captures {
     main: CaptureTarget,
@@ -213,7 +218,7 @@ struct Captures {
 
 /// The window `target` names: the main one, or the dock's or a driving
 /// window while open.
-#[cfg(windows)]
+#[cfg(automation)]
 fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<AnyWindowHandle, String> {
     let driving = |which: DrivingWindow, cx: &mut AsyncApp, what: &str| {
         cx.update(|cx| DrivingIndicator::window(which, cx)).ok_or_else(|| format!("the {what} isn't showing"))
@@ -227,6 +232,42 @@ fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Re
         Target::DriveBar => driving(DrivingWindow::Bar, cx, "driving bar"),
         Target::DriveOutline => driving(DrivingWindow::Outline, cx, "driven window's outline"),
         Target::DriveSteps => driving(DrivingWindow::Steps, cx, "driving step list"),
+    }
+}
+
+/// Where dove `pid` listens: a named pipe on Windows, a socket in the
+/// temporary folder on macOS.
+#[cfg(windows)]
+fn endpoint(pid: u32) -> String {
+    format!(r"\\.\pipe\dove-automation-{pid}")
+}
+
+#[cfg(target_os = "macos")]
+fn endpoint(pid: u32) -> String {
+    std::env::temp_dir().join(format!("dove-automation-{pid}.sock")).to_string_lossy().into_owned()
+}
+
+/// One connected client.
+#[cfg(windows)]
+type Client = File;
+#[cfg(target_os = "macos")]
+type Client = std::os::unix::net::UnixStream;
+
+/// Accept clients on the socket `name` until the process ends, each on a
+/// thread.
+#[cfg(target_os = "macos")]
+fn listen(name: &str, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
+    // A socket left by an earlier process with this pid.
+    let _ = std::fs::remove_file(name);
+    let listener = match std::os::unix::net::UnixListener::bind(name) {
+        Ok(listener) => listener,
+        Err(error) => return eprintln!("dove: automation socket {name}: {error}"),
+    };
+    for client in listener.incoming().flatten() {
+        let (jobs, captures) = (jobs.clone(), captures.clone());
+        let _ = thread::Builder::new()
+            .name("dove-automation-client".into())
+            .spawn(move || serve(&client, &jobs, &captures));
     }
 }
 
@@ -255,8 +296,8 @@ fn listen(name: &str, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
 }
 
 /// Answer one client's requests, a line each, until it disconnects or quits.
-#[cfg(windows)]
-fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
+#[cfg(automation)]
+fn serve(file: &Client, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
     let write = |line: String| -> bool {
         let mut writer = file;
         writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n")).is_ok()
@@ -279,6 +320,7 @@ fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
             Command::Quit => {
                 // Answer before dove exits, and make sure the client has it.
                 write(protocol::response(id.as_ref(), Ok(Value::Null)));
+                #[cfg(windows)]
                 let _ = file.sync_all();
                 let _ = on_ui(jobs, Work::Run(Target::Main, Command::Quit));
                 return;
@@ -298,6 +340,7 @@ fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
             },
             // Takes the frames off the UI thread, for as long as it runs:
             // this connection waits; others go on driving the window.
+            #[cfg(windows)]
             Command::Record { dir, fps, seconds, others } => match window {
                 Target::Main => {
                     let jobs = jobs.clone();
@@ -326,7 +369,10 @@ fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
                 },
                 _ => Err("`record` records the main window (and with `others` the rest)".into()),
             },
+            #[cfg(windows)]
             Command::RecordStop => Ok(record::stop()),
+            #[cfg(not(windows))]
+            Command::Record { .. } | Command::RecordStop => Err("`record` is only supported on Windows".into()),
             command => on_ui(jobs, Work::Run(window, command)),
         };
         if !write(protocol::response(id.as_ref(), result)) {
@@ -336,7 +382,7 @@ fn serve(file: &File, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
 }
 
 /// Run `work` on the UI thread and wait for its result.
-#[cfg(windows)]
+#[cfg(automation)]
 fn on_ui(jobs: &smol::channel::Sender<Job>, work: Work) -> Result<Value, String> {
     let gone = || "dove is shutting down".to_owned();
     let (reply, result) = mpsc::channel();
@@ -345,7 +391,7 @@ fn on_ui(jobs: &smol::channel::Sender<Job>, work: Work) -> Result<Value, String>
 }
 
 /// Save `target`'s window as a PNG at `path` once it has drawn.
-#[cfg(windows)]
+#[cfg(automation)]
 fn screenshot(path: &Path, target: Target, jobs: &smol::channel::Sender<Job>, capture: &CaptureTarget) -> Result<Value, String> {
     let settled = on_ui(jobs, Work::Settle(target))?;
     let (width, height, pixels) = capture.capture_rgba()?;
@@ -363,7 +409,7 @@ fn screenshot(path: &Path, target: Target, jobs: &smol::channel::Sender<Job>, ca
     Ok(json!({ "path": path, "width": width, "height": height, "settled": settled["settled"] }))
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn with_window<R>(
     handle: AnyWindowHandle,
     cx: &mut AsyncApp,
@@ -375,7 +421,7 @@ fn with_window<R>(
 
 /// Wait until the window has drawn a frame after everything dispatched so
 /// far: `false` when it didn't within [`SETTLE_TIMEOUT`].
-#[cfg(windows)]
+#[cfg(automation)]
 async fn settle(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     let (done, drawn) = smol::channel::bounded::<()>(1);
     let scheduled = with_window(handle, cx, move |window, _| {
@@ -399,7 +445,7 @@ async fn settle(handle: AnyWindowHandle, cx: &mut AsyncApp) -> bool {
     .await
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn set_modifiers(window: &mut Window, modifiers: Modifiers, cx: &mut App) {
     if window.modifiers() != modifiers {
         let capslock = window.capslock();
@@ -409,7 +455,7 @@ fn set_modifiers(window: &mut Window, modifiers: Modifiers, cx: &mut App) {
 
 /// Press and release `keystroke` with its modifiers held: whether a key
 /// binding or the input handler took it.
-#[cfg(windows)]
+#[cfg(automation)]
 fn press(window: &mut Window, keystroke: Keystroke, cx: &mut App) -> bool {
     set_modifiers(window, keystroke.modifiers, cx);
     let handled = window.dispatch_keystroke(keystroke.clone(), cx);
@@ -418,7 +464,7 @@ fn press(window: &mut Window, keystroke: Keystroke, cx: &mut App) -> bool {
     handled
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn mouse_move(
     window: &mut Window,
     position: Point<Pixels>,
@@ -430,7 +476,7 @@ fn mouse_move(
     window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, modifiers }), cx);
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn mouse_down(window: &mut Window, position: Point<Pixels>, button: MouseButton, modifiers: Modifiers, click_count: usize, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count, first_mouse: false }),
@@ -438,13 +484,13 @@ fn mouse_down(window: &mut Window, position: Point<Pixels>, button: MouseButton,
     );
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn mouse_up(window: &mut Window, position: Point<Pixels>, button: MouseButton, modifiers: Modifiers, click_count: usize, cx: &mut App) {
     window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
 }
 
 /// `(x, y)` as a window position, checked against the window's size.
-#[cfg(windows)]
+#[cfg(automation)]
 fn position(handle: AnyWindowHandle, cx: &mut AsyncApp, x: f32, y: f32) -> Result<Point<Pixels>, String> {
     let size = with_window(handle, cx, |window, _| window.viewport_size())?;
     let (width, height) = (f32::from(size.width), f32::from(size.height));
@@ -456,7 +502,7 @@ fn position(handle: AnyWindowHandle, cx: &mut AsyncApp, x: f32, y: f32) -> Resul
 
 /// Run `command` (anything but `wait`, `screenshot` and `quit`'s answer) on
 /// the UI thread.
-#[cfg(windows)]
+#[cfg(automation)]
 async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Result<Value, String> {
     match command {
         Command::Key { keys } => {
@@ -590,7 +636,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
     }
 }
 
-#[cfg(windows)]
+#[cfg(automation)]
 fn bounds_json(bounds: Bounds<Pixels>) -> Value {
     json!({
         "x": f32::from(bounds.origin.x),
@@ -606,7 +652,7 @@ fn bounds_json(bounds: Bounds<Pixels>) -> Value {
 /// `present_us` summarise how long the frames since the previous `stats`
 /// took on the UI thread, so two queries bracket an interaction, and
 /// `frame_sources` says what asked for those frames.
-#[cfg(windows)]
+#[cfg(automation)]
 fn stats(main: AnyWindowHandle, cx: &mut App) -> Value {
     let windows: Vec<Value> = cx
         .windows()
@@ -644,7 +690,7 @@ fn stats(main: AnyWindowHandle, cx: &mut App) -> Value {
 
 /// How many durations there are, and their median, 95th percentile and
 /// longest, in microseconds.
-#[cfg(windows)]
+#[cfg(automation)]
 fn percentiles(mut times: Vec<u32>) -> Value {
     times.sort_unstable();
     let at = |fraction: f64| match times.len() {
@@ -655,7 +701,7 @@ fn percentiles(mut times: Vec<u32>) -> Value {
 }
 
 /// The window, focus, panes, overlays and recent log, for `state`.
-#[cfg(windows)]
+#[cfg(automation)]
 fn state(window: &Window, cx: &App) -> Value {
     let viewport = window.viewport_size();
     let mouse = window.mouse_position();
@@ -704,7 +750,7 @@ fn state(window: &Window, cx: &App) -> Value {
 
 /// The workspace the window shows (the panes' current one; it changes with
 /// the shown project), once there is one.
-#[cfg(windows)]
+#[cfg(automation)]
 fn shown_workspace(cx: &App) -> Option<Entity<Workspace>> {
     cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade())
 }

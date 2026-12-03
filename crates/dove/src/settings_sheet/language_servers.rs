@@ -106,7 +106,7 @@ impl LanguageServersPage {
     }
 
     /// The rows, for the automation's `state`.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
         let rows: Vec<serde_json::Value> = self
             .rows
