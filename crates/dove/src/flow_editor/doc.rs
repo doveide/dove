@@ -157,12 +157,12 @@ impl FlowDoc {
         &self.save
     }
 
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn can_undo(&self) -> bool {
         self.history.can_undo()
     }
 
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn can_redo(&self) -> bool {
         self.history.can_redo()
     }

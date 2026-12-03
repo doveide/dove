@@ -29,7 +29,7 @@ use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-#[cfg(windows)]
+#[cfg(automation)]
 use serde_json::{Value, json};
 
 use crate::{
@@ -310,7 +310,7 @@ impl ConfirmLayer {
     }
 
     /// The open question and its buttons, for the automation's `state`.
-    #[cfg(windows)]
+    #[cfg(automation)]
     fn automation_state(&self) -> Value {
         let Some(shown) = self.shown.as_ref().filter(|shown| !shown.closing) else {
             return Value::Null;
@@ -489,7 +489,7 @@ impl Render for ConfirmLayer {
 /// The confirmation open over `window`, for the automation's `state`: its
 /// title, detail and buttons (label, `default` for Enter's, `cancel` for
 /// Esc's, `danger`, and where it is drawn). `null` when none is open.
-#[cfg(windows)]
+#[cfg(automation)]
 pub fn automation_state(window: &Window, cx: &App) -> Value {
     window
         .root::<Root>()

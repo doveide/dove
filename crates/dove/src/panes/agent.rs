@@ -35,7 +35,7 @@ pub(crate) mod code_context;
 mod changes;
 pub mod flock;
 mod guards;
-#[cfg(windows)]
+#[cfg(automation)]
 pub(crate) use guards::automation_targets as guard_targets;
 pub(crate) use guards::{outcome as guard_outcome, probe as guard_probe, subject as guard_subject};
 mod history;

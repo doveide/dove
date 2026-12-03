@@ -170,7 +170,7 @@ impl GuardsPage {
     /// For scripted screenshots: whether the editor is open, the live
     /// test's verdict, and the window-px centres of the controls a script
     /// clicks, from the last paint.
-    #[cfg(windows)]
+    #[cfg(automation)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
         let targets: serde_json::Map<String, serde_json::Value> = self
             .targets

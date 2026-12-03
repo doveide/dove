@@ -2110,6 +2110,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "core-graphics 0.24.0",
  "dove-agent",
  "dove-agents",
  "dove-build",
@@ -2135,6 +2136,7 @@ dependencies = [
  "image",
  "log",
  "nucleo-matcher",
+ "objc2 0.6.4",
  "raw-window-handle",
  "serde",
  "serde_json",

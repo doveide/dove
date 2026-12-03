@@ -14,7 +14,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-#[cfg(windows)]
+#[cfg(automation)]
 use serde_json::{Value, json};
 
 use crate::{
@@ -36,7 +36,7 @@ thread_local! {
 }
 
 struct Drawn {
-    #[cfg(windows)]
+    #[cfg(automation)]
     text: String,
     buttons: Vec<(&'static str, Bounds<Pixels>)>,
 }
@@ -130,7 +130,7 @@ fn row(id: EntityId, icon: IconName, tint: Hsla, text: String, detail: Option<St
         drawn.borrow_mut().insert(
             id.as_u64(),
             Drawn {
-                #[cfg(windows)]
+                #[cfg(automation)]
                 text: text.clone(),
                 buttons: Vec::new(),
             },
@@ -260,7 +260,7 @@ pub fn forget(id: EntityId) {
 
 /// The bars shown, each its message and buttons with their bounds, for
 /// the automation's `state`.
-#[cfg(windows)]
+#[cfg(automation)]
 pub fn automation_state() -> Value {
     DRAWN.with(|drawn| {
         drawn
