@@ -2,7 +2,8 @@
 //! each row's `data` sealed by ChaCha20-Poly1305 under a 32-byte master key.
 //! On Windows and macOS that key lives in the OS keyring (Credential Manager,
 //! the Keychain); on Linux it lives in a private `auth.key` beside `auth.db`,
-//! because the kernel keyutils store alone loses the key on reboot.
+//! to survive reboots without requiring a desktop service. Backups containing
+//! both files must be treated as credentials.
 //!
 //! Only the key lives in the keyring: Credential Manager caps a secret at
 //! 2 560 bytes, too small for ChatGPT's JWT bundles (checked by
@@ -72,6 +73,7 @@ pub struct AuthStore {
     config: RwLock<ModelsConfig>,
     agent_dir: PathBuf,
     dotenv: DotEnv,
+    recovery_notice: Option<&'static str>,
     /// Catalog entries a test adds (a provider whose login points at a mock
     /// server), looked up before the bundled catalog.
     #[cfg(test)]
@@ -116,8 +118,15 @@ struct RawRow {
 
 impl AuthStore {
     pub fn open(agent_dir: &Path) -> anyhow::Result<Self> {
-        let key = master_key(KEYRING_SERVICE, KEYRING_USER, agent_dir)?;
-        Self::open_with_key(agent_dir, &key)
+        #[cfg(target_os = "linux")]
+        {
+            Self::open_linux(agent_dir, || legacy_master_key(KEYRING_SERVICE, KEYRING_USER))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let key = master_key(KEYRING_SERVICE, KEYRING_USER)?;
+            Self::open_with_key(agent_dir, &key)
+        }
     }
 
     /// [`Self::open`] for a test instance (`DOVE_AUTOMATION=1`): the master
@@ -127,26 +136,49 @@ impl AuthStore {
         Self::open_with_key(agent_dir, &key)
     }
 
+    /// Notice for the current launch if unreadable saved sign-ins were archived.
+    pub fn recovery_notice(&self) -> Option<&'static str> {
+        self.recovery_notice
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_linux(
+        agent_dir: &Path,
+        legacy_key: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
+    ) -> anyhow::Result<Self> {
+        let mut db = open_database(agent_dir)?;
+        let (key, notice) = linux_master_key(agent_dir, &mut db, legacy_key)?;
+        Self::from_db(agent_dir, db, &key, notice)
+    }
+
     fn open_with_key(agent_dir: &Path, key: &[u8; 32]) -> anyhow::Result<Self> {
-        std::fs::create_dir_all(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
+        Self::from_db(agent_dir, open_database(agent_dir)?, key, None)
+    }
+
+    fn from_db(
+        agent_dir: &Path,
+        mut db: Connection,
+        key: &[u8; 32],
+        recovery_notice: Option<&'static str>,
+    ) -> anyhow::Result<Self> {
         let path = agent_dir.join("auth.db");
-        let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        db.execute_batch(SCHEMA).with_context(|| format!("creating the schema of {}", path.display()))?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA).with_context(|| format!("creating the schema of {}", path.display()))?;
         for column in ["source", "source_key"] {
-            let present = db
+            let present = tx
                 .prepare("SELECT 1 FROM pragma_table_info('auth_credentials') WHERE name = ?1")?
                 .exists([column])?;
             if !present {
-                db.execute_batch(&format!("ALTER TABLE auth_credentials ADD COLUMN {column} TEXT DEFAULT NULL"))
+                tx.execute_batch(&format!("ALTER TABLE auth_credentials ADD COLUMN {column} TEXT DEFAULT NULL"))
                     .with_context(|| format!("adding {column} to {}", path.display()))?;
             }
         }
         // Rows copied from another app's database (any `source` but dove's
         // own) hold that app's tokens, which dove must never refresh.
-        db.execute("DELETE FROM auth_credentials WHERE source IS NOT NULL AND source != 'dove'", [])
+        tx.execute("DELETE FROM auth_credentials WHERE source IS NOT NULL AND source != 'dove'", [])
             .with_context(|| format!("dropping copied logins from {}", path.display()))?;
+        tx.commit()?;
         let (config, config_error) = ModelsConfig::load(agent_dir);
         if let Some(err) = config_error {
             log::warn!("models.yml ignored for credentials: {err}");
@@ -157,6 +189,7 @@ impl AuthStore {
             config: RwLock::new(config),
             agent_dir: agent_dir.to_owned(),
             dotenv: DotEnv::load(agent_dir),
+            recovery_notice,
             #[cfg(test)]
             test_specs: Vec::new(),
             refresh_lock: Mutex::new(()),
@@ -822,26 +855,20 @@ fn random_key() -> [u8; 32] {
     key
 }
 
-/// The 32-byte master key of `agent_dir`'s `auth.db`, created on first use.
 #[cfg(target_os = "linux")]
-fn master_key(service: &str, user: &str, agent_dir: &Path) -> anyhow::Result<[u8; 32]> {
-    use keyring::keyutils::KeyutilsCredential;
-
-    // Entry::new uses Secret Service. Construct the old kernel entry
-    // explicitly so upgrading before the first reboot can rescue its key.
-    let legacy = std::iter::once_with(|| {
-        let entry = KeyutilsCredential::new_with_target(None, service, user)
-            .map(|credential| keyring::Entry::new_with_credential(Box::new(credential)));
-        keyring_get(entry).context("reading the legacy keyutils entry")
-    });
-    let persistent = std::iter::once_with(|| {
-        keyring_get(keyring::Entry::new(service, user)).context("reading the Secret Service entry")
-    });
-    linux_master_key(agent_dir, legacy.chain(persistent))
+fn legacy_master_key(service: &str, user: &str) -> anyhow::Result<Option<[u8; 32]>> {
+    let entry = keyring::Entry::new(service, user).context("opening the legacy keyutils entry")?;
+    match entry.get_secret() {
+        Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
+            .map(Some)
+            .map_err(|_| anyhow!("the legacy auth master key is not 32 bytes")),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(err).context("reading the legacy keyutils entry"),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn master_key(service: &str, user: &str, _agent_dir: &Path) -> anyhow::Result<[u8; 32]> {
+fn master_key(service: &str, user: &str) -> anyhow::Result<[u8; 32]> {
     let entry = keyring::Entry::new(service, user).context("opening the OS keyring")?;
     match entry.get_secret() {
         Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
@@ -855,52 +882,43 @@ fn master_key(service: &str, user: &str, _agent_dir: &Path) -> anyhow::Result<[u
     }
 }
 
-/// On Linux, only consult the keyring to recover an existing database.
-/// A fresh profile must work without a D-Bus session or a kernel keyring.
+/// Only consult keyutils when a legacy database contains saved credentials.
 #[cfg(target_os = "linux")]
 fn linux_master_key(
     agent_dir: &Path,
-    candidates: impl IntoIterator<Item = anyhow::Result<Option<[u8; 32]>>>,
-) -> anyhow::Result<[u8; 32]> {
+    db: &mut Connection,
+    legacy_key: impl FnOnce() -> anyhow::Result<Option<[u8; 32]>>,
+) -> anyhow::Result<([u8; 32], Option<&'static str>)> {
     if let Some(key) = read_key_file(agent_dir)? {
-        return Ok(key);
+        return Ok((key, None));
     }
-    let Some(db) = database_with_credentials(agent_dir)? else {
-        return write_key_file(agent_dir, &random_key());
-    };
 
-    let mut keyring_error = None;
-    for candidate in candidates {
-        match candidate {
-            Ok(Some(key)) if unlocks_database(&db, &key)? => return write_key_file(agent_dir, &key),
-            Err(err) => keyring_error = Some(err),
-            _ => {}
-        }
-    }
-    // Another instance may have migrated the database during these lookups.
+    // Serialize the legacy-key check and archival with other launches.
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(key) = read_key_file(agent_dir)? {
-        return Ok(key);
+        return Ok((key, None));
     }
-    let message = format!(
-        "Dove couldn't recover the master key for {}. Saved sign-ins were left unchanged. \
-         Restore the original key, or close Dove and move the credential database aside before signing in again.",
-        agent_dir.join("auth.db").display()
-    );
-    Err(match keyring_error {
-        Some(err) => err.context(message),
-        None => anyhow!(message),
-    })
-}
+    if !database_has_credentials(&tx)? {
+        return Ok((write_key_file(agent_dir, &random_key())?, None));
+    }
+    match legacy_key() {
+        Ok(Some(key)) if unlocks_database(&tx, &key)? => return Ok((write_key_file(agent_dir, &key)?, None)),
+        Err(err) => log::warn!("auth.db: {err:#}"),
+        _ => {}
+    }
 
-#[cfg(target_os = "linux")]
-fn keyring_get(entry: keyring::Result<keyring::Entry>) -> anyhow::Result<Option<[u8; 32]>> {
-    match entry?.get_secret() {
-        Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
-            .map(Some)
-            .map_err(|_| anyhow!("the keyring's auth master key is not 32 bytes")),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
+    // Archive in SQLite rather than renaming a live database and its WAL.
+    // Commit before publishing a new key so a crash cannot mask legacy rows.
+    let archive = format!("auth_credentials_unreadable_{:016x}", rand::random::<u64>());
+    tx.execute_batch(&format!(
+        "ALTER TABLE auth_credentials RENAME TO {archive};
+         DROP INDEX IF EXISTS idx_auth_credentials_provider;"
+    ))
+    .context("archiving unreadable saved sign-ins")?;
+    tx.commit()?;
+    let notice = "Dove couldn’t recover your old saved sign-ins. Sign in again or add a new API key in Settings › Providers.";
+    log::warn!("{notice} Encrypted rows were kept in auth.db ({archive}).");
+    Ok((write_key_file(agent_dir, &random_key())?, Some(notice)))
 }
 
 /// A legacy key is only worth persisting if it opens at least one row.
@@ -957,22 +975,20 @@ fn write_key_file(agent_dir: &Path, key: &[u8; 32]) -> anyhow::Result<[u8; 32]> 
     }
 }
 
-#[cfg(target_os = "linux")]
-fn database_with_credentials(agent_dir: &Path) -> anyhow::Result<Option<Connection>> {
+fn open_database(agent_dir: &Path) -> anyhow::Result<Connection> {
+    std::fs::create_dir_all(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
     let path = agent_dir.join("auth.db");
-    if !path.try_exists().with_context(|| format!("checking {}", path.display()))? {
-        return Ok(None);
-    }
-    let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
     db.busy_timeout(Duration::from_secs(5))?;
+    Ok(db)
+}
+
+#[cfg(target_os = "linux")]
+fn database_has_credentials(db: &Connection) -> anyhow::Result<bool> {
     let table = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'")?
         .exists([])?;
-    if !table || !db.prepare("SELECT 1 FROM auth_credentials LIMIT 1")?.exists([])? {
-        return Ok(None);
-    }
-    Ok(Some(db))
+    Ok(table && db.prepare("SELECT 1 FROM auth_credentials LIMIT 1")?.exists([])?)
 }
 
 /// The master key of a test instance's store: `auth.key` beside its
@@ -1417,7 +1433,8 @@ mod tests {
         assert!(other.resolve("dove-test-provider").unwrap().is_none());
     }
 
-    /// An older database whose key is in the real OS keyring can still open.
+    /// A master key stored in the native OS keyring can still open its database.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     #[cfg_attr(not(windows), ignore = "needs an unlocked OS keyring")]
     fn encrypted_round_trip_through_the_keyring() {
@@ -1430,7 +1447,7 @@ mod tests {
         store.set_api_key("dove-test-provider", "sk-keyring-round-trip").unwrap();
         drop(store);
 
-        let recovered = master_key(&service, KEYRING_USER, &dir.0);
+        let recovered = master_key(&service, KEYRING_USER);
         entry.delete_credential().unwrap();
         let store = AuthStore::open_with_key(&dir.0, &recovered.unwrap()).unwrap();
         assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-keyring-round-trip");
@@ -1441,21 +1458,18 @@ mod tests {
     #[test]
     #[ignore = "needs kernel keyutils access"]
     fn linux_recovers_the_real_keyutils_entry() {
-        use keyring::keyutils::KeyutilsCredential;
-
         let dir = TempDir::new("kernel-keyring");
         let service = format!("dove-test-{}-{}", std::process::id(), now_ms());
-        let entry = KeyutilsCredential::new_with_target(None, &service, KEYRING_USER).unwrap();
-        let entry = keyring::Entry::new_with_credential(Box::new(entry));
+        let entry = keyring::Entry::new(&service, KEYRING_USER).unwrap();
         let key = random_key();
         entry.set_secret(&key).unwrap();
         let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
         store.set_api_key("dove-test-provider", "sk-keyutils").unwrap();
         drop(store);
 
-        let recovered = master_key(&service, KEYRING_USER, &dir.0);
+        let recovered = AuthStore::open_linux(&dir.0, || legacy_master_key(&service, KEYRING_USER));
         entry.delete_credential().unwrap();
-        let store = AuthStore::open_with_key(&dir.0, &recovered.unwrap()).unwrap();
+        let store = recovered.unwrap();
         assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-keyutils");
 
         drop(store);
@@ -1465,40 +1479,61 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_migrates_legacy_credentials_before_the_keyring_is_cleared() {
-        let dir = TempDir::new("legacy-key");
+    fn linux_migrates_the_matching_key_in_a_mixed_key_database() {
+        let dir = TempDir::new("mixed-key");
+        let older = AuthStore::open_with_key(&dir.0, &random_key()).unwrap();
+        older.set_api_key("old-test-provider", "sk-old").unwrap();
+        drop(older);
+
         let key = random_key();
-        let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
-        store.set_api_key("dove-test-provider", "sk-legacy").unwrap();
-        drop(store);
+        let newer = AuthStore::open_with_key(&dir.0, &key).unwrap();
+        newer.set_api_key("new-test-provider", "sk-new").unwrap();
+        drop(newer);
 
-        // A key minted on a different boot must not win over the original.
-        linux_master_key(&dir.0, [Ok(Some(random_key())), Ok(Some(key))]).unwrap();
+        let migrated = AuthStore::open_linux(&dir.0, || Ok(Some(key))).unwrap();
+        assert!(migrated.recovery_notice().is_none());
+        drop(migrated);
 
-        // Reboot simulation: only the database and key file remain.
-        let reopened = linux_master_key(&dir.0, [Ok(None), Ok(None)]).unwrap();
-        let store = AuthStore::open_with_key(&dir.0, &reopened).unwrap();
-        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-legacy");
+        let reopened = AuthStore::open_linux(&dir.0, || panic!("migration should only run once")).unwrap();
+        assert_eq!(reopened.resolve("new-test-provider").unwrap().unwrap().token, "sk-new");
+        assert!(reopened.resolve("old-test-provider").unwrap().is_none());
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_lost_key_leaves_credentials_recoverable() {
-        let dir = TempDir::new("lost-key");
-        let key = random_key();
-        let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
-        store.set_api_key("dove-test-provider", "sk-lost").unwrap();
-        drop(store);
+    fn linux_archives_unreadable_credentials_and_keeps_sign_in_working() {
+        for candidate in [Ok(None), Ok(Some(random_key())), Err(anyhow!("keyring unavailable"))] {
+            let dir = TempDir::new("lost-key");
+            let legacy = AuthStore::open_with_key(&dir.0, &random_key()).unwrap();
+            legacy.set_api_key("dove-test-provider", "sk-lost").unwrap();
+            let sealed = |db: &Connection, table: &str| -> Vec<u8> {
+                db.query_row(&format!("SELECT data FROM {table}"), [], |row| row.get(0)).unwrap()
+            };
+            let original = sealed(&legacy.lock_db(), "auth_credentials");
+            std::fs::write(dir.0.join(".env"), "ANTHROPIC_API_KEY=sk-external\n").unwrap();
 
-        for candidates in [[Ok(None), Ok(None)], [Ok(None), Err(anyhow!("no session bus"))]] {
-            let err = linux_master_key(&dir.0, candidates).unwrap_err();
-            assert!(err.to_string().contains("Saved sign-ins were left unchanged"));
-            assert!(!key_file(&dir.0).exists(), "a replacement key would mask the original");
+            // Keep the legacy connection open so the archive also covers committed WAL data.
+            let store = AuthStore::open_linux(&dir.0, || candidate).unwrap();
+            assert!(store.recovery_notice().unwrap().contains("Sign in again"));
+            assert!(store.resolve("dove-test-provider").unwrap().is_none());
+            assert_eq!(store.resolve("anthropic-api").unwrap().unwrap().token, "sk-external");
+            {
+                let db = store.lock_db();
+                let table: String = db
+                    .query_row("SELECT name FROM sqlite_master WHERE name GLOB 'auth_credentials_unreadable_*'", [], |row| {
+                        row.get(0)
+                    })
+                    .unwrap();
+                assert_eq!(sealed(&db, &table), original);
+            }
+            store.set_api_key("dove-test-provider", "sk-new-login").unwrap();
+            drop(store);
+            drop(legacy);
+
+            let reopened = AuthStore::open_linux(&dir.0, || panic!("archival should only run once")).unwrap();
+            assert!(reopened.recovery_notice().is_none());
+            assert_eq!(reopened.resolve("dove-test-provider").unwrap().unwrap().token, "sk-new-login");
         }
-
-        let recovered = linux_master_key(&dir.0, [Ok(Some(key))]).unwrap();
-        let store = AuthStore::open_with_key(&dir.0, &recovered).unwrap();
-        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-lost");
     }
 
     #[cfg(target_os = "linux")]

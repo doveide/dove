@@ -1041,6 +1041,9 @@ impl Render for ProvidersPage {
         let (signed, rest): (Vec<usize>, Vec<usize>) = shown.iter().copied().partition(|ix| self.rows[*ix].connected());
         let providers_shown = shown.iter().filter(|ix| self.rows[**ix].standing != Standing::Endpoint).count();
         let mut page = page.child(self.render_search(providers_shown, &t));
+        if let Some(notice) = self.loaded.as_ref().and_then(|loaded| loaded.auth.recovery_notice()) {
+            page = page.child(div().text_size(t.ui_size).text_color(t.warning).child(notice));
+        }
         let mut index = 0;
         if !signed.is_empty() {
             let models: usize = self.loaded.as_ref().map_or(0, |loaded| {
@@ -1090,6 +1093,8 @@ fn key_note() -> &'static str {
     if cfg!(windows) {
         "Logins and keys are sealed in auth.db with a key held by Windows Credential Manager. Nothing leaves this \
          machine except calls to the provider."
+    } else if cfg!(target_os = "linux") {
+        "Logins and keys are sealed in auth.db with a private auth.key. Keep backups containing both files private."
     } else {
         "Logins and keys are sealed in auth.db with a key held by the system keyring. Nothing leaves this machine \
          except calls to the provider."

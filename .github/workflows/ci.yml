@@ -60,7 +60,7 @@ jobs:
             pkg-config cmake clang libclang-dev \
             libasound2-dev libfontconfig-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
-            libdbus-1-dev dbus gnome-keyring
+            keyutils
 
       - uses: Swatinem/rust-cache@v2
 
@@ -68,15 +68,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Tests
-        if: runner.os != 'Linux'
         run: cargo test --workspace --locked --no-fail-fast
 
-      # The keyring tests need a Secret Service: a session bus with an unlocked gnome-keyring (#58).
-      - name: Tests
-        if: runner.os == 'Linux'
-        run: |
-          dbus-run-session -- bash -c '
-            echo -n "ci" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
-            cargo test -p dove-llm --locked --lib encrypted_round_trip_through_the_keyring -- --ignored &&
-            cargo test --workspace --locked --no-fail-fast
-          '
+      - name: Linux legacy credential migration
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: keyctl session - cargo test -p dove-llm --locked --lib linux_recovers_the_real_keyutils_entry -- --ignored
