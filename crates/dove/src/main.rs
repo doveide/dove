@@ -204,7 +204,7 @@ fn main() {
             automation::force_reduced_motion(cx);
             // A stored "System" theme follows the system's light or dark.
             let theme_id = first_run::theme_choice::startup_theme(settings.theme.as_deref(), cx);
-            theme::init(theme_id, material, cx);
+            theme::init(theme_id, material, settings.layout, cx);
             // Before any settings sheet: it reads the store when built.
             agents::AgentStore::init(cx);
             // The saved Flock flows (the composer's chip) and their triggers.

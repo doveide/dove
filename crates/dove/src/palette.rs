@@ -830,8 +830,10 @@ impl Render for Palette {
                     }))
             });
 
-        // Rises out of the bar on open and sinks back into it on close; the
-        // same spring is retargeted, so an interrupted open reverses smoothly.
+        // Rises out of the bar on open and sinks back into it on close (in
+        // the Compact layout, drops from the search box); the same spring is
+        // retargeted, so an interrupted open reverses smoothly.
+        let rise = if t.compact { -RISE } else { RISE };
         div()
             .child(sheet.with_spring(
                 ("dove-flight-sheet-rise", self.generation),
@@ -840,7 +842,7 @@ impl Render for Palette {
                     .from(0f32)
                     .with_epsilon(SPRING_EPSILON)
                     .playback(playback),
-                |sheet, shown| sheet.top(RISE * (1. - shown)).opacity(shown.clamp(0., 1.)),
+                move |sheet, shown| sheet.top(rise * (1. - shown)).opacity(shown.clamp(0., 1.)),
             ))
             .into_any_element()
     }

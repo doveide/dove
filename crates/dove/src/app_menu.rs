@@ -4,8 +4,9 @@
 //! handler).
 //!
 //! Who draws them is the platform's: macOS in its menu bar, under the
-//! application menu it expects ([`macos`]); everywhere else the dove mark's
-//! menu has them as submenus ([`mark_menu`]), after the places visited most.
+//! application menu it expects ([`macos`]); everywhere else the window: the
+//! Compact title bar's menu bar (`chrome::top_strip`), or in Islands the dove
+//! mark's menu, as submenus after the places visited most ([`mark_menu`]).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -44,7 +45,8 @@ pub fn install(cx: &mut App) {
     });
     #[cfg(target_os = "macos")]
     macos::bind(cx);
-    // The dove mark's menu reads them from gpui-component.
+    // The window's menu bar and the dove mark's menu read them from
+    // gpui-component.
     GlobalState::global_mut(cx).set_app_menus(menus().into_iter().map(Menu::owned).collect());
     cx.set_menus(menus());
 }
@@ -170,7 +172,8 @@ fn menus() -> Vec<Menu> {
 }
 
 /// The dove mark's menu: the places visited most (settings, the palette,
-/// projects, Flock's views) and, where the window draws dove's menus, each of
+/// projects, Flock's views) and, where the window draws dove's menus but has
+/// no menu bar for them (`menu_bar`: the Compact title bar does), each of
 /// them as a submenu. Its items act on `focused`, what had focus before the
 /// press that opened it (the menu takes focus), and show their shortcuts
 /// there. Without it (opened from the keyboard, or nothing had focus) they
@@ -180,6 +183,7 @@ pub fn mark_menu(
     menu: PopupMenu,
     focused: Option<FocusHandle>,
     mark: &FocusHandle,
+    menu_bar: bool,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -195,7 +199,7 @@ pub fn mark_menu(
     menu = item(menu, &from, "Agents Manager", Some(IconName::LayoutDashboard), Box::new(OpenAgentsManager), window, cx);
     menu = item(menu, &from, "Chat History", Some(IconName::MessagesSquare), Box::new(ShowChatHistory), window, cx);
     menu = item(menu, &from, "Edit Flock Flow…", Some(IconName::Workflow), Box::new(EditFlockFlow), window, cx);
-    if !in_window() {
+    if !in_window() || menu_bar {
         return menu;
     }
     let menus: Vec<OwnedMenuItem> = GlobalState::global(cx).app_menus().iter().cloned().map(OwnedMenuItem::Submenu).collect();

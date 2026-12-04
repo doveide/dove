@@ -23,6 +23,7 @@ use gpui_kit::component::{
         BasePanelView, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin,
         InsertTarget, NodeId, PaneRef, PanelHandle, PanelId, panel_handle,
     },
+    menu::AppMenuBar,
     notification::{Notification, NotificationType},
     v_flex,
 };
@@ -41,7 +42,8 @@ use crate::{
         flight_bar::{BlockChip, ChipClick, ChipIcon, FlightBar},
         nest::{NestCard, NestEvent, NestKind, NestView},
         path_popover::{PathPopover, PathPopoverEvent},
-        top_strip::{self, Crumb, TopStrip, TopStripInfo, crumbs_for},
+        status::{CursorStatus, Status, status_bar},
+        top_strip::{self, CompactStrip, Crumb, TopStrip, TopStripInfo, crumbs_for},
         workers,
     },
     first_run::{FirstRun, FirstRunEvent},
@@ -70,7 +72,7 @@ use crate::{
     settings::{self, Material, NestMode, Settings},
     settings_sheet::{SettingsPage, SettingsSheet, SettingsSheetEvent},
     flow_editor::{FlowEditor, FlowEditorEvent},
-    theme::{self, ThemeId, tokens},
+    theme::{self, ThemeId, Tokens, tokens},
     views::{self, Emptied, ViewKind, Views},
     win_icon,
 };
@@ -111,8 +113,6 @@ const ORCHESTRATION_FLOW_NEEDS_WIDTH: Pixels = px(340.);
 /// A crumb click this soon after its popover closed (the press outside the
 /// popover closed it) closes rather than reopens it.
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
-/// Gap between the flight sheet and the flight bar.
-const SHEET_GAP: Pixels = px(8.);
 /// The empty window's one line, while no project is open.
 const NO_PROJECT: &str = concat!("No project open. Open a folder with + or ", crate::actions::secondary_name!(), "+O.");
 /// Where the path popover's card sits relative to the crumb pill: 14px further
@@ -608,6 +608,10 @@ pub struct Workspace {
     /// No project open (crate::projects): the window's empty state. No
     /// dock, no layout saved, only what works without a folder.
     blank: bool,
+    /// The window's own menu bar, where the system has none.
+    menu_bar: Option<Entity<AppMenuBar>>,
+    /// The status bar's cursor of the file in front.
+    cursor_status: Entity<CursorStatus>,
     /// The files that were in front, for Back and Forward.
     history: History,
     _subscriptions: Vec<Subscription>,
@@ -856,6 +860,8 @@ impl Workspace {
             last_saved: None,
             save_task: None,
             blank,
+            menu_bar: crate::app_menu::in_window().then(|| AppMenuBar::new(cx)),
+            cursor_status: cx.new(|_| CursorStatus::new()),
             history: History::default(),
             _subscriptions: subscriptions,
         };
@@ -1435,6 +1441,7 @@ impl Workspace {
                     Some(file) => self.set_active_file(&file, cx),
                     None => {
                         self.active_file = None;
+                        self.cursor_status.update(cx, |status, cx| status.set_file(None, cx));
                         self.refresh_crumbs(cx);
                     }
                 }
@@ -1638,6 +1645,7 @@ impl Workspace {
             return;
         }
         self.active_file = Some(file.downgrade());
+        self.cursor_status.update(cx, |status, cx| status.set_file(Some(file), cx));
         self.history.visit(file.read(cx).path());
         self.push_recent(file.read(cx).path().to_path_buf(), cx);
         self.refresh_crumbs(cx);
@@ -3050,7 +3058,9 @@ impl Workspace {
             self.remove_panel(git, window, cx);
         } else {
             let git = cx.new(|cx| GitPanel::new(self.deps(), window, cx));
-            self.add_panel(panel_handle(git), DockPlacement::Right, None, window, cx);
+            // Compact's git button is over the left side: it opens there.
+            let side = if tokens(cx).compact { DockPlacement::Left } else { DockPlacement::Right };
+            self.add_panel(panel_handle(git), side, None, window, cx);
         }
     }
 
@@ -3666,6 +3676,7 @@ impl Workspace {
             log::warn!("could not save settings: {err:#}");
         }
         self.active_file = None;
+        self.cursor_status.update(cx, |status, cx| status.set_file(None, cx));
         self.history = History::default();
         self.active_terminal = None;
         self.focused_block = None;
@@ -3726,7 +3737,62 @@ impl Workspace {
         });
     }
 
-    fn top_strip_info(&self, cx: &App) -> TopStripInfo {
+    /// The Compact layout's status bar, with the view's `controls`.
+    fn status_bar(&self, controls: Vec<AnyElement>, t: &Tokens, cx: &App) -> Div {
+        let project = self.project.read(cx);
+        let (errors, warnings) = problems::counts(cx);
+        let status = Status {
+            branch: project.git().map(|git| {
+                let branch = &git.branch;
+                (SharedString::from(&branch.name), branch.ahead, branch.behind)
+            }),
+            errors,
+            warnings,
+        };
+        let bell = top_strip::bell(
+            Rc::new(project.notices().to_vec()),
+            project.unread(),
+            self.on_bell.clone(),
+            self.on_clear.clone(),
+            Anchor::BottomRight,
+            t,
+        );
+        status_bar(
+            // Agents run in a project: none open, no stack.
+            (!self.blank).then(|| self.agent_stack.clone().into_any_element()),
+            status,
+            controls,
+            self.cursor_status.clone().into_any_element(),
+            bell.into_any_element(),
+            t,
+        )
+    }
+
+    /// The Compact layout's title bar: the menus, Back and Forward, and the
+    /// search box holding the open sheet's input.
+    fn compact_strip(&self, window: &Window, cx: &App) -> Option<CompactStrip> {
+        if !tokens(cx).compact {
+            return None;
+        }
+        let palette = self.palette.read(cx);
+        let open = self.weak.clone();
+        Some(CompactStrip {
+            menu: self.menu_bar.clone().map(Entity::into_any_element),
+            back: self.history.can_go_back(),
+            forward: self.history.can_go_forward(),
+            search: Some(if self.blank { "dove".into() } else { self.project.read(cx).name() }),
+            input: palette
+                .is_open()
+                .then(|| palette.input_element())
+                .or_else(|| crate::projects::bar_input(window, cx)),
+            on_search: Rc::new(move |window, cx| {
+                let _ = open.update(cx, |this, cx| this.open_palette(PaletteMode::All, window, cx));
+            }),
+            docks: !self.blank && self.views.current() == ViewKind::Code,
+        })
+    }
+
+    fn top_strip_info(&self, window: &Window, cx: &App) -> TopStripInfo {
         let project = self.project.read(cx);
         // No project: no path, no run controls, no split buttons; the bell
         // stays.
@@ -3740,6 +3806,7 @@ impl Workspace {
                 on_crumb: self.on_crumb.clone(),
                 layout_buttons: false,
                 right: Vec::new(),
+                compact: self.compact_strip(window, cx),
             };
         }
         let (crumbs, mut right, mut layout_buttons) = match self.views.current() {
@@ -3798,6 +3865,7 @@ impl Workspace {
             on_crumb: self.on_crumb.clone(),
             layout_buttons,
             right,
+            compact: self.compact_strip(window, cx),
         }
     }
 
@@ -4009,7 +4077,8 @@ impl Render for Workspace {
             view_layers.into_any_element()
         };
 
-        let flight_bar = {
+        // Compact has a status bar where Islands floats the flight bar.
+        let flight_bar = (!t.compact).then(|| {
             let palette = self.palette.read(cx);
             let on_chip = self.weak.clone();
             let on_input = self.weak.clone();
@@ -4039,7 +4108,11 @@ impl Render for Workspace {
             } else {
                 bar
             }
-        };
+        });
+        // Compact keeps the strip clear: the view's controls (the run
+        // configuration, Run, Test) go to the status bar.
+        let mut strip = self.top_strip_info(window, cx);
+        let status_bar = t.compact.then(|| self.status_bar(std::mem::take(&mut strip.right), &t, cx));
         let bar_top = t.dock_bar_bottom + t.dock_bar_height;
 
         div()
@@ -4229,12 +4302,14 @@ impl Render for Workspace {
             .child(
                 v_flex()
                     .size_full()
-                    .child(TopStrip::new(self.top_strip_info(cx)).leading(crate::projects::strip_pills(window, cx)))
+                    .child(TopStrip::new(strip).leading(crate::projects::strip_pills(window, cx)))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .px(t.pane_gap / 2.)
+                            // Compact's leftmost divider falls off the window's edge.
+                            .when(t.compact, |el| el.ml(px(-1.)))
                             // Room for the floating bar, so it never covers a pane.
                             .pb(bar_top + t.pane_gap)
                             .child(canvas),
@@ -4252,18 +4327,10 @@ impl Render for Workspace {
                     .bottom(t.dock_bar_bottom)
                     .flex()
                     .justify_center()
-                    .child(flight_bar),
+                    .children(flight_bar)
+                    .children(status_bar),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(bar_top + SHEET_GAP)
-                    .flex()
-                    .justify_center()
-                    .child(self.palette.clone()),
-            )
+            .child(crate::chrome::sheet_layer(&t).child(self.palette.clone()))
             .children(self.dock_menu.as_ref().map(|menu| menu.entity.clone()))
             .children(self.path_popover.as_ref().map(|popover| popover.entity.clone()))
             .children(self.agents_popover.as_ref().map(|popover| popover.entity.clone()))
