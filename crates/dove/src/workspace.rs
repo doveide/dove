@@ -333,6 +333,9 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     if view.clone().downcast::<ProblemsPanel>().is_ok() {
         return simple(NestKind::Problems, IconName::CircleAlert, "Problems");
     }
+    if view.clone().downcast::<crate::live_share::panel::TeamPanel>().is_ok() {
+        return simple(NestKind::Welcome, IconName::Users, "Team");
+    }
     if view.clone().downcast::<PullRequestsPanel>().is_ok() {
         return simple(NestKind::Git, IconName::GitPullRequest, "Pull requests");
     }
@@ -1164,6 +1167,7 @@ impl Workspace {
             || self.dock_menu.is_some()
             || crate::projects::bar_input(window, cx).is_some()
             || crate::remote::overlay(cx).is_some()
+            || crate::live_share::overlay(cx).is_some()
     }
 
     /// Follow every agent session's workers, so its chip's dots change as
@@ -3775,6 +3779,10 @@ impl Workspace {
                 (self.view_crumbs(kind, cx), right, false)
             }
         };
+        // While a Live Share session is on, its pill, before the host's.
+        if let Some(pill) = crate::live_share::pill(cx) {
+            right.push(pill);
+        }
         // On a remote host, the host switcher pill sits before the bell and
         // stands in for the split buttons (frame 13047).
         if let Some(pill) = crate::remote::host_pill(project.root(), cx) {
@@ -4260,6 +4268,7 @@ impl Render for Workspace {
             .children(self.path_popover.as_ref().map(|popover| popover.entity.clone()))
             .children(self.agents_popover.as_ref().map(|popover| popover.entity.clone()))
             .children(crate::remote::overlay(cx))
+            .children(crate::live_share::overlay(cx))
             .children(crate::projects::overlays(false, window, cx))
             .child(self.nest.clone())
             .child(self.first_run.clone())

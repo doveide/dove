@@ -53,6 +53,7 @@ use crate::{
     agent_loop::{Emit, now_ms},
     flow::{Kin, NodePath, RunId, TalkPolicy},
     session::{Entry, EntryBody, SessionStore},
+    team::wire::AgentInfo,
 };
 
 /// Undelivered messages kept per agent; the oldest go first beyond it (they
@@ -78,6 +79,43 @@ const LINGER: Duration = Duration::from_secs(2);
 /// Pings an agent's thread that mail arrived.
 pub(crate) type Notify = Arc<dyn Fn() + Send + Sync>;
 
+/// A message for a teammate's agent, handed to its proxy seat's relay.
+pub(crate) struct Outgoing<'a> {
+    /// Its id here.
+    pub id: i64,
+    /// The sending agent's name here.
+    pub from: &'a str,
+    pub kind: MessageKind,
+    pub body: &'a str,
+    pub reply_to: Option<i64>,
+}
+
+/// Carries a proxy seat's mail to the dove its agent lives on. Called with
+/// the hub locked: it must not block or use the bus.
+pub(crate) type Relay = Arc<dyn Fn(Outgoing<'_>) + Send + Sync>;
+
+/// What a proxy seat shows of the teammate's agent it stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Remote {
+    /// The teammate's name.
+    pub owner: String,
+    pub handle: String,
+    pub role: String,
+    /// Their lead (`@<handle>` reaches it).
+    pub lead: bool,
+    pub status: String,
+    pub task: Option<String>,
+    pub activity: Option<String>,
+    pub files: Vec<String>,
+}
+
+/// A seat standing for a teammate's agent: what is posted to it goes to
+/// `relay` instead of a mailbox.
+struct Proxy {
+    relay: Relay,
+    remote: Remote,
+}
+
 /// What an agent is doing, as peers see it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Presence {
@@ -101,6 +139,8 @@ pub(crate) enum Receipt {
     Woken,
     /// Idle, not taking wake-ups (or not started yet): it sees it on its next turn.
     Queued,
+    /// A teammate's agent: sent to their dove.
+    Remote,
 }
 
 impl Receipt {
@@ -110,6 +150,7 @@ impl Receipt {
             Receipt::NextStep => "working; sees it at its next step",
             Receipt::Woken => "was idle; woken",
             Receipt::Queued => "queued; sees it on its next turn",
+            Receipt::Remote => "sent to their dove",
         }
     }
 }
@@ -821,6 +862,8 @@ struct Seat {
     /// The Flock flow node it is a copy of (`None`: the conductor, or a
     /// session outside flows).
     node: Option<NodePath>,
+    /// A teammate's agent (Live Share): mail goes to its relay.
+    proxy: Option<Proxy>,
 }
 
 struct Run {
@@ -831,13 +874,20 @@ struct Run {
     emit: Emit,
     /// Team channels (`#ui`) and their members.
     channels: BTreeMap<String, BTreeSet<u64>>,
-    /// What a resumed run found interrupted, for the lead's first briefing.
+    /// What a resumed run found interrupted, and Live Share notices, for
+    /// the lead's next briefing.
     notice: Option<String>,
     /// Who may message whom (a user's Flock flow); `None`: anyone.
     talk: Option<Arc<TalkPolicy>>,
     /// The flow run its agents work in now, for the live view's message
     /// pulses.
     flow_run: Option<RunId>,
+    /// A bridge's run of teammates' agents (Live Share proxies), with no
+    /// root of its own.
+    team: bool,
+    /// A team run whose store is a stand-in until the first local run's
+    /// comes.
+    adopt: bool,
 }
 
 #[derive(Default)]
@@ -852,6 +902,9 @@ struct State {
     asks: HashMap<(usize, i64), Option<i64>>,
     /// Bumped by every message, answer and departure: waits look again.
     version: u64,
+    /// Bumped whenever a local agent joins, leaves or changes what it does:
+    /// the Live Share bridge publishes them again.
+    roster: u64,
 }
 
 /// Who a message goes to.
@@ -921,12 +974,20 @@ impl Hub {
         let resumed = session.is_some();
         let session = session.map_or_else(|| format!("run-{}", uuid::Uuid::now_v7()), str::to_owned);
         let notice = if resumed { recover(&store, &session) } else { None };
-        let run = Run { session, store, emit, channels: BTreeMap::new(), notice, talk: None, flow_run: None };
+        let run = Run { session, store, emit, channels: BTreeMap::new(), notice, talk: None, flow_run: None, team: false, adopt: false };
+        // A team run waiting for a store takes this one: ids must be common.
+        for team in st.runs.values_mut().filter(|run| run.adopt) {
+            team.store = run.store.clone();
+            team.adopt = false;
+        }
         if run.notice.is_some() {
             emit_board(&run);
         }
         st.runs.insert(key, run);
         st.seats.insert(key, seat(key, name.clone(), "lead".into(), None, ""));
+        st.roster += 1;
+        drop(st);
+        self.changed.notify_all();
         Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), prompt: OnceLock::new() })
     }
 
@@ -947,6 +1008,9 @@ impl Hub {
         let mut seat = seat(run, unique.clone(), role.into(), Some(parent), model);
         seat.node = node;
         st.seats.insert(key, seat);
+        st.roster += 1;
+        drop(st);
+        self.changed.notify_all();
         Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), prompt: OnceLock::new() })
     }
 
@@ -954,10 +1018,21 @@ impl Hub {
         let mut st = self.lock();
         let Some(seat) = st.seats.get_mut(&key) else { return };
         let run = seat.run;
-        if seat.parent.is_none() {
+        if seat.proxy.is_some() {
+            // A teammate's agent: just its seat goes.
+            st.seats.remove(&key);
+            if let Some(run) = st.runs.get_mut(&run) {
+                for members in run.channels.values_mut() {
+                    members.remove(&key);
+                }
+            }
+        } else if seat.parent.is_none() {
             st.runs.remove(&run);
             st.seats.retain(|_, seat| seat.run != run);
+            st.roster += 1;
         } else {
+            st.roster += 1;
+            let Some(seat) = st.seats.get_mut(&key) else { return };
             seat.presence = Presence::Done;
             seat.notify = None;
             seat.pending.clear();
@@ -1032,6 +1107,142 @@ impl Hub {
         }
         out
     }
+
+    /// A local agent changed what it does: the roster is published again.
+    fn touch(&self) {
+        self.lock().roster += 1;
+        self.changed.notify_all();
+    }
+
+    // ----- Live Share -----
+
+    /// A run for a bridge's proxy seats (teammates' agents), which are its
+    /// roots: local agents reach them by name like other runs' roots. It
+    /// shares the local runs' store, as both ends of a question must agree
+    /// on its id; with no local run yet it takes the first one's.
+    pub fn open_team(self: &Arc<Self>) -> u64 {
+        let mut st = self.lock();
+        let mut stores: Vec<Arc<Store>> = st.runs.values().filter(|run| !run.team).map(|run| run.store.clone()).collect();
+        stores.extend(st.stores.values().filter_map(Weak::upgrade));
+        let store = stores.iter().find(|store| matches!(***store, Store::Sessions(_))).or(stores.first()).cloned();
+        let adopt = store.is_none();
+        let store = store.unwrap_or_else(|| Arc::new(Store::memory()));
+        st.next += 1;
+        let key = st.next;
+        let run = Run {
+            session: format!("team-{}", uuid::Uuid::now_v7()),
+            store,
+            emit: Arc::new(|_| {}),
+            channels: BTreeMap::new(),
+            notice: None,
+            talk: None,
+            flow_run: None,
+            team: true,
+            adopt,
+        };
+        st.runs.insert(key, run);
+        key
+    }
+
+    /// A team run ends: its proxies leave (questions to them fail).
+    pub fn close_team(&self, run: u64) {
+        let mut st = self.lock();
+        if st.runs.get(&run).is_some_and(|run| run.team) {
+            st.runs.remove(&run);
+            st.seats.retain(|_, seat| seat.run != run);
+        }
+        st.version += 1;
+        self.changed.notify_all();
+    }
+
+    /// A proxy seat for a teammate's agent joins team run `run` as `name`
+    /// (`<handle>/<name>`): live, never woken; what is posted to it goes to
+    /// `relay`.
+    pub fn join_proxy(self: &Arc<Self>, run: u64, name: &str, remote: Remote, relay: Relay) -> Arc<Member> {
+        let mut st = self.lock();
+        st.next += 1;
+        let key = st.next;
+        let mut unique: Arc<str> = name.into();
+        let mut n = 2;
+        while st.seats.values().any(|seat| seat.run == run && seat.name.eq_ignore_ascii_case(&unique)) {
+            unique = format!("{name}-{n}").into();
+            n += 1;
+        }
+        let mut seat = seat(run, unique.clone(), remote.role.as_str().into(), None, "");
+        seat.presence = Presence::Working;
+        seat.wake = false;
+        seat.proxy = Some(Proxy { relay, remote });
+        st.seats.insert(key, seat);
+        st.version += 1;
+        drop(st);
+        self.changed.notify_all();
+        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), prompt: OnceLock::new() })
+    }
+
+    /// A line for every local lead's next briefing. It wakes nobody: an idle
+    /// lead sees it with its next turn.
+    pub fn notice(&self, text: &str) {
+        let block = format!("<flock-briefing>\nLive Share: {}\n</flock-briefing>", text.trim());
+        let mut st = self.lock();
+        for run in st.runs.values_mut().filter(|run| !run.team) {
+            run.notice = Some(match run.notice.take() {
+                Some(earlier) => format!("{earlier}\n{block}"),
+                None => block.clone(),
+            });
+        }
+    }
+
+    /// Every live local agent (not teammates'), as teammates see them, by
+    /// run and age.
+    pub fn local_agents(&self) -> Vec<AgentInfo> {
+        let st = self.lock();
+        let mut runs: Vec<(u64, &Run)> = st.runs.iter().filter(|(_, run)| !run.team).map(|(key, run)| (*key, run)).collect();
+        runs.sort_unstable_by_key(|(key, _)| *key);
+        let mut out = Vec::new();
+        for (key, run) in runs {
+            let saved = run.store.saved_agents(&run.session).unwrap_or_default();
+            for member in st.members(key).into_iter().filter(|member| st.live(*member)) {
+                let seat = &st.seats[&member];
+                let saved = saved.iter().find(|agent| *agent.name == *seat.name);
+                out.push(AgentInfo {
+                    name: seat.name.to_string(),
+                    role: seat.role.to_string(),
+                    lead: seat.parent.is_none(),
+                    status: status_name(seat).to_owned(),
+                    task: saved.map(|agent| agent.task.trim().to_owned()).filter(|task| !task.is_empty()),
+                    activity: saved.and_then(|agent| agent.activity.clone()),
+                    files: saved.map(|agent| agent.files.clone()).unwrap_or_default(),
+                });
+            }
+        }
+        out
+    }
+
+    /// Bumped whenever a local agent joins, leaves or changes what it does.
+    pub fn roster_version(&self) -> u64 {
+        self.lock().roster
+    }
+
+    /// Block until the roster version isn't `seen` (the new one) or `stop`
+    /// is set (`None`).
+    pub fn wait_roster(&self, seen: u64, stop: &AtomicBool) -> Option<u64> {
+        let mut st = self.lock();
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            if st.roster != seen {
+                return Some(st.roster);
+            }
+            st = self.changed.wait_timeout(st, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Wake [`Self::wait_roster`] (to see its stop flag).
+    pub fn wake_waits(&self) {
+        let _st = self.lock();
+        self.changed.notify_all();
+    }
 }
 
 enum Waited<T> {
@@ -1055,6 +1266,19 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         mail: 0,
         urgent: 0,
         node: None,
+        proxy: None,
+    }
+}
+
+/// What an agent is doing, in a word.
+fn status_name(seat: &Seat) -> &'static str {
+    match seat.presence {
+        Presence::Done => "done",
+        _ if seat.waiting > 0 => "waiting",
+        Presence::Starting => "starting",
+        Presence::Working => "working",
+        Presence::Approval => "waiting for approval",
+        Presence::Idle => "idle",
     }
 }
 
@@ -1153,6 +1377,36 @@ impl State {
 
     fn live(&self, key: u64) -> bool {
         self.seats.get(&key).is_some_and(|seat| seat.presence != Presence::Done)
+    }
+
+    /// The live agent `name` of the run whose session is `session` (a worker
+    /// of another run too).
+    fn seat_named(&self, session: &str, name: &str) -> Option<u64> {
+        let (run, _) = self.runs.iter().find(|(_, run)| run.session == session)?;
+        self.members(*run).into_iter().find(|key| self.live(*key) && same_name(&self.seats[key].name, name))
+    }
+
+    /// Where a teammate's mail for `name` goes: the one live local agent so
+    /// named, else the local leads.
+    fn local_target(&self, name: &str) -> Result<Vec<u64>, String> {
+        let mut local: Vec<u64> = self
+            .seats
+            .iter()
+            .filter(|(_, seat)| {
+                seat.presence != Presence::Done && seat.proxy.is_none() && self.runs.get(&seat.run).is_some_and(|run| !run.team)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        local.sort_unstable();
+        let named: Vec<u64> = local.iter().copied().filter(|key| same_name(&self.seats[key].name, name)).collect();
+        if let [key] = named[..] {
+            return Ok(vec![key]);
+        }
+        let leads: Vec<u64> = local.into_iter().filter(|key| self.seats[key].parent.is_none()).collect();
+        if leads.is_empty() {
+            return Err("No agent is running on this dove.".into());
+        }
+        Ok(leads)
     }
 
     /// `key` is below `ancestor` (its child, grandchild, ...).
@@ -1274,6 +1528,28 @@ impl State {
             .collect();
         if let [root] = roots[..] {
             return Ok(vec![root]);
+        }
+        // A teammate's agents (Live Share): `@alice` is her lead.
+        let (handle, agent) = bare.split_once('/').map_or((bare, None), |(handle, agent)| (handle, Some(agent)));
+        let mut theirs: Vec<u64> = self
+            .seats
+            .iter()
+            .filter(|(_, seat)| seat.run != me.run && seat.proxy.as_ref().is_some_and(|proxy| proxy.remote.handle.eq_ignore_ascii_case(handle)))
+            .map(|(key, _)| *key)
+            .collect();
+        theirs.sort_unstable();
+        if !theirs.is_empty() {
+            let lead = |key: &u64| self.seats[key].proxy.as_ref().is_some_and(|proxy| proxy.remote.lead);
+            let names = |keys: &[u64]| keys.iter().map(|key| format!("@{}", self.seats[key].name)).collect::<Vec<_>>().join(", ");
+            if agent.is_none() {
+                let leads: Vec<u64> = theirs.iter().copied().filter(lead).collect();
+                match leads[..] {
+                    [one] => return Ok(vec![one]),
+                    [] => {},
+                    _ => return Err(format!("@{handle} has several leads: {}; name one.", names(&leads))),
+                }
+            }
+            return Err(format!("@{handle} has no live agent `{address}`. Theirs: {}.", names(&theirs)));
         }
         let known: Vec<String> = in_run
             .iter()
@@ -1554,6 +1830,7 @@ impl Member {
             Err(error) => log::warn!("flock: can't forget @{}: {error:#}", seat.name),
         }
         st.version += 1;
+        st.roster += 1;
         self.hub.changed.notify_all();
     }
 
@@ -1571,6 +1848,7 @@ impl Member {
         {
             log::warn!("flock: can't record @{}: {error}", self.name);
         }
+        self.hub.touch();
     }
 
     /// The preamble it runs with, kept so that a revival runs with the same.
@@ -1589,6 +1867,7 @@ impl Member {
         {
             log::warn!("flock: can't record @{}'s activity: {error}", self.name);
         }
+        self.hub.touch();
     }
 
     /// One entry of its transcript, kept so it can be revived.
@@ -1641,15 +1920,22 @@ impl Member {
     }
 
     pub fn set_presence(&self, presence: Presence, model: Option<&str>) {
-        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key)
-            && seat.presence != Presence::Done
+        let mut st = self.hub.lock();
+        let Some(seat) = st.seats.get_mut(&self.key) else { return };
+        if seat.presence == Presence::Done {
+            return;
+        }
+        let changed = seat.presence != presence;
+        seat.presence = presence;
+        if let Some(model) = model
+            && *seat.model != *model
         {
-            seat.presence = presence;
-            if let Some(model) = model
-                && *seat.model != *model
-            {
-                seat.model = model.into();
-            }
+            seat.model = model.into();
+        }
+        if changed {
+            st.roster += 1;
+            drop(st);
+            self.hub.changed.notify_all();
         }
     }
 
@@ -1889,6 +2175,13 @@ impl Member {
         let mut receipts = Vec::new();
         for key in &keys {
             let Some(seat) = st.seats.get_mut(key) else { continue };
+            if let Some(proxy) = &seat.proxy {
+                if !quiet {
+                    (proxy.relay)(Outgoing { id, from: &self.name, kind, body, reply_to });
+                }
+                receipts.push((seat.name.clone(), Receipt::Remote));
+                continue;
+            }
             if quiet {
                 receipts.push((seat.name.clone(), Receipt::Queued));
                 continue;
@@ -2056,6 +2349,13 @@ impl Member {
 
     /// Answer question `question` (one asked of this agent).
     pub fn answer(&self, question: i64, text: &str) -> Result<Sent, String> {
+        self.answer_as(question, text, true, |_| {})
+    }
+
+    /// `own`: only a question asked of this agent. A proxy answers for its
+    /// teammate's dove, which may have routed the question elsewhere.
+    /// `posted` runs before the bus lets go, so before anyone can reply.
+    fn answer_as(&self, question: i64, text: &str, own: bool, posted: impl FnOnce(&Sent)) -> Result<Sent, String> {
         if text.trim().is_empty() {
             return Err("The answer is empty.".into());
         }
@@ -2065,7 +2365,7 @@ impl Member {
         if asked.kind != MessageKind::Question {
             return Err(format!("#{question} isn't a question; reply with `message` and `reply_to` instead."));
         }
-        if !run.store.is_recipient(&run.session, &self.name, question).map_err(db_error)? {
+        if own && !run.store.is_recipient(&run.session, &self.name, question).map_err(db_error)? {
             return Err(format!("Question #{question} was asked of someone else."));
         }
         if run.store.answer_of(question).map_err(db_error)?.is_some() {
@@ -2073,13 +2373,65 @@ impl Member {
         }
         run.store.mark(&run.session, &self.name, &[question], Mark::Acked, now_ms()).map_err(db_error)?;
         let slot = (store_key(run), question);
-        // Whoever asked could reach this agent, so the answer reaches them.
-        let asker = st.resolve(self.key, &asked.from, &[], false)?;
+        // Whoever asked could reach this agent, so the answer reaches them:
+        // by its run and name (a worker of another run, or a teammate's
+        // agent, isn't reachable by name), else by address.
+        let asker = match st.seat_named(&asked.session, &asked.from) {
+            Some(key) => Target::Direct(vec![key]),
+            None => st.resolve(self.key, &asked.from, &[], false)?,
+        };
         let sent = self.post(&mut st, asker, MessageKind::Answer, text, Some(question), false)?;
         if let Some(answer) = st.asks.get_mut(&slot) {
             *answer = Some(sent.id);
         }
+        posted(&sent);
         Ok(sent)
+    }
+
+    // ----- Live Share proxies -----
+
+    /// What this proxy shows of its teammate's agent.
+    pub fn set_remote(&self, remote: Remote) {
+        let mut st = self.hub.lock();
+        if let Some(seat) = st.seats.get_mut(&self.key)
+            && let Some(proxy) = &mut seat.proxy
+        {
+            seat.role = remote.role.as_str().into();
+            proxy.remote = remote;
+        }
+    }
+
+    /// Mail from this proxy's teammate's agent for `to` on this dove: the
+    /// one live local agent so named, else the local leads. `reply_to` is
+    /// kept when it is a message here. `posted` runs before the bus lets go,
+    /// so before anyone can read or answer it.
+    pub fn deliver(
+        &self,
+        to: &str,
+        kind: MessageKind,
+        body: &str,
+        reply_to: Option<i64>,
+        posted: impl FnOnce(&Sent),
+    ) -> Result<Sent, String> {
+        if body.trim().is_empty() {
+            return Err("The message is empty.".into());
+        }
+        let mut st = self.hub.lock();
+        let keys = st.local_target(to)?;
+        let (_, run) = st.run_of(self.key)?;
+        let reply_to = match reply_to {
+            Some(id) if run.store.message(id).map_err(db_error)?.is_some() => Some(id),
+            _ => None,
+        };
+        let sent = self.post(&mut st, Target::Direct(keys), kind, body, reply_to, false)?;
+        posted(&sent);
+        Ok(sent)
+    }
+
+    /// This proxy's teammate's agent answers question `question` asked on
+    /// this dove; `posted` as for [`Member::deliver`].
+    pub fn remote_answer(&self, question: i64, text: &str, posted: impl FnOnce(&Sent)) -> Result<Sent, String> {
+        self.answer_as(question, text, false, posted)
     }
 
     /// Pass the claimed task (if any) and `summary` to `to`, moving the claim.
@@ -2205,7 +2557,7 @@ impl Member {
     // ----- presence -----
 
     /// `agents`: everyone in the run, its channels and the board, plus
-    /// other runs' roots.
+    /// other runs' roots and teammates' agents (Live Share).
     pub fn roster(&self) -> Result<String, String> {
         let st = self.hub.lock();
         let (me, run) = st.run_of(self.key)?;
@@ -2224,14 +2576,7 @@ impl Member {
             } else {
                 ""
             };
-            let status = match seat.presence {
-                Presence::Done => "done",
-                _ if seat.waiting > 0 => "waiting",
-                Presence::Starting => "starting",
-                Presence::Working => "working",
-                Presence::Approval => "waiting for approval",
-                Presence::Idle => "idle",
-            };
+            let status = status_name(seat);
             out.push_str(&format!("- @{}{relation} — {}, {status}", seat.name, seat.role));
             if !seat.model.is_empty() {
                 out.push_str(&format!(", {}", seat.model));
@@ -2264,11 +2609,38 @@ impl Member {
         let others: Vec<String> = st
             .seats
             .values()
-            .filter(|seat| seat.parent.is_none() && seat.run != me.run)
+            .filter(|seat| seat.parent.is_none() && seat.run != me.run && seat.proxy.is_none())
             .map(|seat| format!("@{}", seat.name))
             .collect();
         if !others.is_empty() {
             out.push_str(&format!("Other Flock sessions (message their root by name): {}.\n", others.join(", ")));
+        }
+        let mut teammates: Vec<(&Seat, &Remote)> =
+            st.seats.values().filter_map(|seat| Some((seat, &seat.proxy.as_ref()?.remote))).collect();
+        teammates.sort_by(|a, b| (&a.1.owner, !a.1.lead, &a.0.name).cmp(&(&b.1.owner, !b.1.lead, &b.0.name)));
+        if !teammates.is_empty() {
+            out.push_str(
+                "Teammates (Live Share: agents on your teammates' doves, in the same repository; `message` or \
+                 `ask_agent` them as @<handle>/<name>, or @<handle> for their lead):\n",
+            );
+            for (seat, remote) in teammates {
+                let what = if remote.lead { "lead".to_owned() } else { seat.role.to_string() };
+                out.push_str(&format!("- @{} — {}'s {what}, {}", seat.name, remote.owner, remote.status));
+                if let Some(task) = &remote.task {
+                    out.push_str(&format!(" — task: \"{}\"", clip(task, 160)));
+                }
+                if let Some(activity) = &remote.activity {
+                    out.push_str(&format!("; now: {}", clip(activity, 80)));
+                }
+                if !remote.files.is_empty() {
+                    let shown: Vec<&str> = remote.files.iter().take(8).map(String::as_str).collect();
+                    out.push_str(&format!("; changed: {}", shown.join(", ")));
+                    if remote.files.len() > shown.len() {
+                        out.push_str(&format!(" +{} more", remote.files.len() - shown.len()));
+                    }
+                }
+                out.push('\n');
+            }
         }
         Ok(out)
     }
@@ -2391,6 +2763,15 @@ fn result_summary(envelope: &str) -> String {
         .split_once("<output>")
         .map_or(envelope, |(_, rest)| rest.split("</output>").next().unwrap_or(rest));
     format!("{status}: {}", excerpt(output, RESULT_SUMMARY_CHARS))
+}
+
+/// `text` on one line, at most `max` chars, `…` when cut.
+fn clip(text: &str, max: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
 }
 
 /// `text` on one line, at most `max` bytes (on a char boundary), marked

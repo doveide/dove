@@ -48,7 +48,7 @@ crates/
                    what dove keeps of them beside the repository (last seen, unsent comments)
     palette.rs     the flight sheet (command palette and file finder)
     settings_sheet.rs  the settings sheet (Appearance, Navigation, Desktop dock, Toolchains,
-                   Providers, Models & roles, MCP)
+                   Providers, Models & roles, Live Share, MCP)
     first_run/     the first run: Flock's card and sign-in, MCP sharing, languages, theme,
                    pace, keymap presets, VS Code import, cloning; its step state machine
     desktop_dock/  the desktop dock: its window and drag (view.rs), snap geometry (snap.rs),
@@ -64,6 +64,10 @@ crates/
     project.rs     opened folder: file index, git state polling, notices
     remote/        remote hosts in the UI: the host pill and switcher, daemon-backed terminals on
                    any host, SFTP file access for the explorer and file panes, the reconnect toast
+    live_share/    Live Share, the app's side: the session service (one at a time, an app global:
+                   events to the team and the bridge, approvals, handles), publishing this dove's
+                   work (work.rs: dove-git's work state as the wire's), the health check
+                   (health.rs), the join overlay (join.rs) and the Team block (panel.rs)
     actions.rs     actions, key bindings, palette command table
     app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
                    submenus of the dove mark's menu, after the places visited most
@@ -72,6 +76,9 @@ crates/
   dove-remote/     ssh_config and `wsl -l -v` parsing, host keys and latency probes, the SFTP
                    pool (russh / `ssh -s sftp`), and the persistence daemon (PTYs, scrollback,
                    attach/detach protocol)
+  dove-share/      Live Share networking over iroh: identities, the host's link, admission,
+                   peer-to-peer sessions (a star through the host) carrying JSON payloads,
+                   reconnects; its own small Tokio runtime behind a synchronous API
   dove-git/        libgit2 status, stage/unstage, commit, buffer-vs-index diff; the commit
                    graph's lane layout, the log, line-level patches for `git apply`, stack
                    detection, restack and submit (git CLI and `gh`)
@@ -92,7 +99,9 @@ crates/
   dove-agent-model/ Flock's session model (re-exported by dove-agents)
   dove-llm/        Flock's LLM access: providers, model catalog and role tiers, credentials
   dove-agent/      Flock's runtime: turn loop, tools, SQLite sessions, subagents and roles,
-                   MCP client
+                   MCP client; team/ is Live Share's agent side: the wire payloads, the team
+                   as this dove sees it (state.rs), the test merge predicting conflicts
+                   (predict.rs) and teammates' agents on the Flock bus (bridge.rs)
   dove-flow/       Flock flows: the node graph a user designs for Flock (types and .dove-flow format,
                    ports and wires, validation, the built-in default flow, templates, the per-user store)
 assets/            brand images and .ico, bundled Inter + JetBrains Mono, file-type SVGs, provider marks

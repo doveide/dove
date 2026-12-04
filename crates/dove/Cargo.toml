@@ -37,6 +37,8 @@ dove-lsp.workspace = true
 dove-voice.workspace = true
 # Remote hosts and the persistence daemon (`dove --daemon`) that owns terminal PTYs.
 dove-remote.workspace = true
+# Live Share (src/live_share): the peer-to-peer session with teammates' doves.
+dove-share.workspace = true
 gpui-kit.workspace = true
 anyhow.workspace = true
 chrono.workspace = true

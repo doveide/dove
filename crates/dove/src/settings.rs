@@ -11,7 +11,8 @@
 //!   commands set up for projects no test runner serves, and the desktop
 //!   dock's settings with where it was left on each monitor, the open and
 //!   recent projects, and each language's server switch, own program and
-//!   arguments, and whether to offer installing it.
+//!   arguments, and whether to offer installing it, and Live Share's name
+//!   and network (`live_share`).
 //! - `layouts/<hash>.json`: the dock layout of each workspace folder.
 
 use std::{
@@ -111,6 +112,37 @@ pub enum DockLabels {
     Active,
     All,
     None,
+}
+
+/// How Live Share finds teammates' doves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShareNetwork {
+    /// Anywhere: through relays when no direct path can be made.
+    #[default]
+    Public,
+    /// The same network or a VPN only: direct addresses, no relays.
+    Local,
+}
+
+impl From<ShareNetwork> for dove_share::Network {
+    fn from(network: ShareNetwork) -> Self {
+        match network {
+            ShareNetwork::Public => dove_share::Network::Public,
+            ShareNetwork::Local => dove_share::Network::Local,
+        }
+    }
+}
+
+/// Live Share (Settings › Live Share).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveShareSettings {
+    /// The name teammates see; without one, git's `user.name`, else the
+    /// system's user name.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub network: ShareNetwork,
 }
 
 /// Deserialize a field, falling back to its default when the stored value is
@@ -219,6 +251,9 @@ pub struct Settings {
     /// or not offered for install.
     #[serde(deserialize_with = "lenient")]
     pub language_servers: BTreeMap<String, LanguageServerSettings>,
+    /// Live Share's name and network.
+    #[serde(deserialize_with = "lenient")]
+    pub live_share: LiveShareSettings,
 }
 
 impl Default for Settings {
@@ -250,6 +285,7 @@ impl Default for Settings {
             changes_tree_hidden: false,
             browser_view: None,
             language_servers: BTreeMap::new(),
+            live_share: LiveShareSettings::default(),
         }
     }
 }

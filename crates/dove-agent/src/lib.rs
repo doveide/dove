@@ -22,6 +22,7 @@ pub mod roles;
 pub mod runtime;
 pub mod session;
 pub mod subagent;
+pub mod team;
 pub mod tools;
 mod warm_gate;
 

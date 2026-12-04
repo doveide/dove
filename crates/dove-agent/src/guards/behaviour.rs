@@ -101,6 +101,9 @@ pub(crate) struct Behaviour {
     /// The output of this turn's last check run, while it failed: what an
     /// edit to a test may have been fitted to.
     failed: Option<String>,
+    /// Live Share: the overlaps with teammates' changes the agent was told
+    /// about and coordinated on (kept across turns).
+    pub team: super::team::Coordination,
 }
 
 fn hash_of(parts: &[&str]) -> u64 {
@@ -274,6 +277,7 @@ impl Behaviour {
             Detector::OutOfScope => {
                 self.allowed.insert(sighting.key.clone());
             },
+            Detector::TeamOverlap => self.team.allow(&sighting.key),
             Detector::TestWeakening | Detector::ToolCallAsText | Detector::UnknownTool => {},
         }
     }
@@ -323,6 +327,13 @@ impl Behaviour {
         let mut seen = Vec::new();
         let mut progress = false;
         for call in ran {
+            // Mail to a teammate's agent coordinates what the team guard
+            // told about them.
+            if !call.is_error && matches!(call.name, "message" | "ask_agent")
+                && let Some(to) = call.args.get("to").and_then(Json::as_str)
+            {
+                self.team.sent(to);
+            }
             if call.plan {
                 self.plan_age = Some(0);
                 self.edited.clear();

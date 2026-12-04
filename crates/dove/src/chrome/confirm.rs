@@ -169,6 +169,22 @@ impl Confirm {
         }
         async move { receiver.recv().await.ok() }
     }
+
+    /// Take back the question titled `title` if it is still open over
+    /// `window` (what it asked about went away): it answers with its cancel
+    /// button, as Esc would.
+    pub fn withdraw(title: &str, window: &mut Window, cx: &mut App) {
+        let Some(layer) = window.root::<Root>().flatten().and_then(|root| root.read(cx).plugin::<ConfirmLayer>()) else {
+            return;
+        };
+        layer.update(cx, |layer, cx| {
+            let Some(shown) = layer.shown.as_ref().filter(|shown| !shown.closing && shown.question.title.as_ref() == title) else {
+                return;
+            };
+            let cancel = shown.picker.cancel;
+            layer.answer(cancel, window, cx);
+        });
+    }
 }
 
 /// A key the card handles.

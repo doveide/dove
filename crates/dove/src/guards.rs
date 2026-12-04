@@ -335,6 +335,7 @@ pub fn detector_title(detector: Detector) -> &'static str {
         Detector::ToolCallAsText => "A tool call written as text instead of made",
         Detector::UnknownTool => "A call to a tool that doesn't exist",
         Detector::DroppedPlan => "Its plan dropped on a long run",
+        Detector::TeamOverlap => "Teammate's change",
     }
 }
 
