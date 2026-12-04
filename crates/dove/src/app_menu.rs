@@ -4,13 +4,15 @@
 //! handler).
 //!
 //! Who draws them is the platform's: macOS in its menu bar, under the
-//! application menu it expects ([`macos`]); everywhere else they are handed
-//! to gpui-component for a window to draw ([`in_window`], `AppMenuBar`).
+//! application menu it expects ([`macos`]); everywhere else the dove mark's
+//! menu has them as submenus ([`mark_menu`]), after the places visited most.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     GlobalState,
     dock::ToggleZoom,
     input::{Copy, Cut, GoToDefinition, Paste, Redo, Replace, Search, SelectAll, Undo},
+    menu::PopupMenu,
 };
 use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::*;
@@ -18,6 +20,7 @@ use gpui_kit::*;
 use crate::{
     actions::*,
     panes::debug::{RestartDebugging, ShowDebug, StartDebugging, StopDebugging, ToggleBreakpoint},
+    projects::ProjectSwitcher,
 };
 
 actions!(dove, [About, Quit]);
@@ -41,7 +44,7 @@ pub fn install(cx: &mut App) {
     });
     #[cfg(target_os = "macos")]
     macos::bind(cx);
-    // The window's own menu bar reads them from gpui-component.
+    // The dove mark's menu reads them from gpui-component.
     GlobalState::global_mut(cx).set_app_menus(menus().into_iter().map(Menu::owned).collect());
     cx.set_menus(menus());
 }
@@ -158,6 +161,82 @@ fn menus() -> Vec<Menu> {
     }
     menus.push(Menu::new("Help").items(help));
     menus
+}
+
+/// The dove mark's menu: the places visited most (settings, the palette,
+/// projects, Flock's views) and, where the window draws dove's menus, each of
+/// them as a submenu. Its items act on `focused`, what had focus before the
+/// press that opened it (the menu takes focus), and show their shortcuts
+/// there. Without it (opened from the keyboard, or nothing had focus) they
+/// act from the menu, inside the workspace, as from the `mark` button. Either
+/// way an item is greyed where nothing handles it, as in a menu bar.
+pub fn mark_menu(
+    menu: PopupMenu,
+    focused: Option<FocusHandle>,
+    mark: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let from = focused.clone().unwrap_or_else(|| mark.clone());
+    let mut menu = match focused {
+        Some(focused) => menu.action_context(focused),
+        None => menu,
+    };
+    menu = item(menu, &from, "Settings…", Some(IconName::Settings), Box::new(OpenSettings), window, cx);
+    menu = item(menu, &from, "Command Palette…", Some(IconName::Command), Box::new(CommandPalette), window, cx);
+    menu = item(menu, &from, "Projects…", Some(IconName::FolderKanban), Box::new(ProjectSwitcher), window, cx);
+    menu = menu.separator();
+    menu = item(menu, &from, "Agents Manager", Some(IconName::LayoutDashboard), Box::new(OpenAgentsManager), window, cx);
+    menu = item(menu, &from, "Chat History", Some(IconName::MessagesSquare), Box::new(ShowChatHistory), window, cx);
+    menu = item(menu, &from, "Edit Flock Flow…", Some(IconName::Workflow), Box::new(EditFlockFlow), window, cx);
+    if !in_window() {
+        return menu;
+    }
+    let menus: Vec<OwnedMenuItem> = GlobalState::global(cx).app_menus().iter().cloned().map(OwnedMenuItem::Submenu).collect();
+    add_items(menu.separator(), &menus, &from, window, cx)
+}
+
+/// `items` into `menu`, each submenu opening beside it.
+fn add_items(
+    mut menu: PopupMenu,
+    items: &[OwnedMenuItem],
+    from: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    for entry in items {
+        menu = match entry {
+            OwnedMenuItem::Action { name, action, .. } => item(menu, from, name.clone(), None, action.boxed_clone(), window, cx),
+            OwnedMenuItem::Separator => menu.separator(),
+            OwnedMenuItem::Submenu(submenu) => {
+                let (items, from) = (submenu.items.clone(), from.clone());
+                menu.submenu(submenu.name.clone(), window, cx, move |menu, window, cx| add_items(menu, &items, &from, window, cx))
+            },
+            // The system's own menus (Services) are macOS's, in its menu bar.
+            OwnedMenuItem::SystemMenu(_) => menu,
+        };
+    }
+    menu
+}
+
+/// `action` under `label`, greyed where nothing handles it from `from`:
+/// neither the views along its path nor the app (Exit, About, the debugger;
+/// asked while this window builds the menu, the app can't look into the
+/// window, so it answers from its own handlers only).
+fn item(
+    menu: PopupMenu,
+    from: &FocusHandle,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+    action: Box<dyn Action>,
+    window: &Window,
+    cx: &mut App,
+) -> PopupMenu {
+    let handled = window.is_action_available_in(action.as_ref(), from) || cx.is_action_available(action.as_ref());
+    match icon {
+        Some(icon) => menu.menu_with_icon_and_disabled(label, icon, action, !handled),
+        None => menu.menu_with_disabled(label, action, !handled),
+    }
 }
 
 /// Run `f` on the focused dove window, if there is one.

@@ -48,9 +48,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   view; closing a view's last pane closes the view. Tool views aren't saved: they are built
   again the next time they open.
 - **Top strip** — the dove mark, the breadcrumb path of the focused file, split buttons, the
-  notification bell and the Windows caption buttons. Clicking a folder in the path opens a
-  **path popover** to browse, filter and open files in place (Ctrl+Enter opens in a split,
-  Ctrl+B pins the folder as the files block).
+  notification bell and the Windows caption buttons. Clicking the mark opens dove's menu:
+  Settings, the command palette, Projects, the Agents manager, Chat history and the Flock flow
+  editor first, then (on Windows and Linux, where there's no menu bar) File … Help as
+  submenus; an item shows its shortcut and is greyed where it doesn't apply. Clicking a folder
+  in the path opens a **path popover** to browse, filter and open files in place (Ctrl+Enter
+  opens in a split, Ctrl+B pins the folder as the files block).
 - **Projects** — several projects open in one window, each a live workspace of its own: its
   dock layout, terminals, builds and agent blocks keep running while another project is shown,
   and switching is instant. The top strip starts with a **pill per open project** (its agents'

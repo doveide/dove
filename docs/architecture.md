@@ -10,7 +10,7 @@ crates/
     motion.rs      the Pace setting, spring presets, staggering and FLIP helpers
     settings.rs    settings.json (theme, pace, material, navigation) and layout files
     chrome/        navigation chrome, fed plain data + actions:
-      top_strip.rs     brand mark, breadcrumb path, layout buttons, bell, caption buttons
+      top_strip.rs     dove mark and its menu, breadcrumb path, layout buttons, bell, caption buttons
       path_popover.rs  folder browser under a path crumb
       flight_bar.rs    the floating bar: block chips, the agent stack and the flight sheet's input
       quick_fix.rs     the quick-fix popover under a squiggle: server fixes, explain with the agent
@@ -65,8 +65,8 @@ crates/
     remote/        remote hosts in the UI: the host pill and switcher, daemon-backed terminals on
                    any host, SFTP file access for the explorer and file panes, the reconnect toast
     actions.rs     actions, key bindings, palette command table
-    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, handed
-                   to gpui-component for a window to draw elsewhere
+    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
+                   submenus of the dove mark's menu, after the places visited most
     history.rs     Back and Forward through the files that were in front
   dove-terminal/   TerminalView: alacritty_terminal + PTY, rendered with GPUI
   dove-remote/     ssh_config and `wsl -l -v` parsing, host keys and latency probes, the SFTP

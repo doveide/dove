@@ -1,8 +1,8 @@
-//! The top strip: the brand mark, the breadcrumb path of the focused file,
-//! optional extra controls (the run configuration, Run and Test), the
-//! layout buttons, the notification bell, the caption buttons, and window
-//! dragging. It has no background of its own; it sits on the translucent
-//! window.
+//! The top strip: the dove mark (the button for dove's menu), the
+//! breadcrumb path of the focused file, optional extra controls (the run
+//! configuration, Run and Test), the layout buttons, the notification bell,
+//! the caption buttons, and window dragging. It has no background of its
+//! own; it sits on the translucent window.
 //!
 //! Folder crumbs are buttons: clicking one reports its index and on-screen
 //! bounds through [`TopStripInfo::on_crumb`], so the workspace can open a
@@ -31,7 +31,7 @@ use gpui_kit::*;
 
 use crate::{
     actions::{SplitDown, SplitRight, TestProject},
-    motion,
+    app_menu, motion,
     panes::{build, file_icon},
     project::{Notice, NoticeLevel},
     theme::{Tokens, tokens},
@@ -181,6 +181,55 @@ fn tile_mark(t: &Tokens) -> &'static str {
     } else {
         "brand/dove-mark-cream.png"
     }
+}
+
+/// The dove mark, the button for dove's menu ([`app_menu::mark_menu`]). The
+/// tile stays where it was: the button grows into the gaps around it.
+fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    // The menu takes focus on the press that opens it, so what had focus is
+    // noted first (capture runs before the trigger's own handler) for its
+    // items to act there, and forgotten when it closes.
+    let button = window.use_keyed_state("top-strip-mark-button", cx, |_, cx| cx.focus_handle()).read(cx).clone();
+    let before = window.use_keyed_state("top-strip-mark-focus", cx, |_, _| None::<FocusHandle>);
+    let (note, forget) = (before.clone(), before.clone());
+    div()
+        .flex_none()
+        .mx(-(BUTTON_SIZE - MARK_TILE) * 0.5)
+        .capture_any_mouse_down(move |event, window, cx| {
+            if event.button == MouseButton::Left {
+                let focused = window.focused(cx);
+                note.update(cx, |before, _| *before = focused);
+            }
+        })
+        .child(
+            Button::new("dove-mark")
+                .track_focus(&button)
+                .ghost()
+                .rounded(BUTTON_RADIUS)
+                .w(BUTTON_SIZE)
+                .h(BUTTON_SIZE)
+                .p_0()
+                .tooltip("Menu")
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(MARK_TILE)
+                        .rounded(MARK_RADIUS)
+                        .bg(t.text)
+                        .child(img(tile_mark(t)).w(px(14.)).h(px(13.2))),
+                )
+                .dropdown_menu(move |menu, window, cx| {
+                    let focused = before.read(cx).clone();
+                    app_menu::mark_menu(menu, focused, &button, window, cx)
+                })
+                .on_open_change(move |open, _, cx| {
+                    if !open {
+                        forget.update(cx, |before, _| *before = None);
+                    }
+                }),
+        )
 }
 
 /// A 26px ghost button with a 15px icon in the secondary ink.
@@ -621,17 +670,7 @@ impl RenderOnce for TopStrip {
                     .min_w_0()
                     .flex_1()
                     .gap(GAP)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .size(MARK_TILE)
-                            .rounded(MARK_RADIUS)
-                            .bg(t.text)
-                            .child(img(tile_mark(&t)).w(px(14.)).h(px(13.2))),
-                    )
+                    .child(mark(&t, window, cx))
                     .children(leading)
                     .child(path),
             )
