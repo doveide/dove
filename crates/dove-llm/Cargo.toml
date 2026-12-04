@@ -16,7 +16,7 @@ serde_json.workspace = true
 ureq.workspace = true
 # auth.db and models.db.
 rusqlite.workspace = true
-# Recover existing auth.db keys from the OS keyring.
+# Master keys on Windows and macOS, and legacy key recovery on Linux.
 keyring.workspace = true
 tempfile = "3"
 chacha20poly1305.workspace = true
