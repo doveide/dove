@@ -77,5 +77,6 @@ jobs:
         run: |
           dbus-run-session -- bash -c '
             echo -n "ci" | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+            cargo test -p dove-llm --locked --lib encrypted_round_trip_through_the_keyring -- --ignored &&
             cargo test --workspace --locked --no-fail-fast
           '

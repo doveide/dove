@@ -1,5 +1,6 @@
 //! Credentials: environment variables, stored API keys and OAuth logins in
-//! `auth.db`, sealed with a master key from the OS keyring.
+//! `auth.db`, sealed with a master key kept in the OS keyring or, on Linux,
+//! a private file beside the database.
 //!
 //! Resolution order for a provider: `models.yml` `apiKey`, stored OAuth
 //! (refreshed 60 s before expiry), a login-saved API key, environment

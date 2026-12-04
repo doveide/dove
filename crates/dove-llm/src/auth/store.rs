@@ -1,12 +1,15 @@
 //! `auth.db` in the agent directory, in an `auth_credentials` table, with
-//! each row's `data` sealed by ChaCha20-Poly1305 under a 32-byte master key
-//! kept in the OS keyring (Windows Credential Manager on Windows).
+//! each row's `data` sealed by ChaCha20-Poly1305 under a 32-byte master key.
+//! On Windows and macOS that key lives in the OS keyring (Credential Manager,
+//! the Keychain); on Linux it lives in a private `auth.key` beside `auth.db`,
+//! because the kernel keyutils store alone loses the key on reboot.
 //!
 //! Only the key lives in the keyring: Credential Manager caps a secret at
 //! 2 560 bytes, too small for ChatGPT's JWT bundles (checked by
 //! `credential_manager_caps_secrets_at_2560_bytes`).
 
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError, RwLock},
     time::Duration,
@@ -113,7 +116,7 @@ struct RawRow {
 
 impl AuthStore {
     pub fn open(agent_dir: &Path) -> anyhow::Result<Self> {
-        let key = master_key(KEYRING_SERVICE, KEYRING_USER)?;
+        let key = master_key(KEYRING_SERVICE, KEYRING_USER, agent_dir)?;
         Self::open_with_key(agent_dir, &key)
     }
 
@@ -474,14 +477,13 @@ impl AuthStore {
         Ok(sealed)
     }
 
-    fn unseal(&self, provider: &str, kind: CredentialType, sealed: &[u8]) -> Option<Json> {
+    fn unseal(cipher: &ChaCha20Poly1305, provider: &str, kind: CredentialType, sealed: &[u8]) -> Option<Json> {
         if sealed.len() <= NONCE_LEN {
             return None;
         }
         let (nonce, ciphertext) = sealed.split_at(NONCE_LEN);
         let aad = Self::aad(provider, kind);
-        let plaintext =
-            self.cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad: aad.as_bytes() }).ok()?;
+        let plaintext = cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: ciphertext, aad: aad.as_bytes() }).ok()?;
         serde_json::from_slice(&plaintext).ok()
     }
 
@@ -513,7 +515,7 @@ impl AuthStore {
 
     fn open_row(&self, raw: RawRow) -> Option<Row> {
         let kind = CredentialType::parse(&raw.kind)?;
-        match self.unseal(&raw.provider, kind, &raw.sealed) {
+        match Self::unseal(&self.cipher, &raw.provider, kind, &raw.sealed) {
             Some(data) => Some(Row {
                 id: raw.id,
                 provider: raw.provider,
@@ -522,7 +524,7 @@ impl AuthStore {
                 updated_at: raw.updated_at,
             }),
             None => {
-                log::warn!("auth.db: credential {} ({}) can't be decrypted with this keyring's key", raw.id, raw.provider);
+                log::warn!("auth.db: credential {} ({}) can't be decrypted with the current master key", raw.id, raw.provider);
                 None
             }
         }
@@ -813,15 +815,39 @@ pub fn mask_key(key: &str) -> String {
     format!("{head}••••{tail}")
 }
 
-/// The 32-byte master key in the OS keyring, created on first use.
-fn master_key(service: &str, user: &str) -> anyhow::Result<[u8; 32]> {
+/// A fresh random master key.
+fn random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    rand::rng().fill_bytes(&mut key);
+    key
+}
+
+/// The 32-byte master key of `agent_dir`'s `auth.db`, created on first use.
+#[cfg(target_os = "linux")]
+fn master_key(service: &str, user: &str, agent_dir: &Path) -> anyhow::Result<[u8; 32]> {
+    use keyring::keyutils::KeyutilsCredential;
+
+    // Entry::new uses Secret Service. Construct the old kernel entry
+    // explicitly so upgrading before the first reboot can rescue its key.
+    let legacy = std::iter::once_with(|| {
+        let entry = KeyutilsCredential::new_with_target(None, service, user)
+            .map(|credential| keyring::Entry::new_with_credential(Box::new(credential)));
+        keyring_get(entry).context("reading the legacy keyutils entry")
+    });
+    let persistent = std::iter::once_with(|| {
+        keyring_get(keyring::Entry::new(service, user)).context("reading the Secret Service entry")
+    });
+    linux_master_key(agent_dir, legacy.chain(persistent))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn master_key(service: &str, user: &str, _agent_dir: &Path) -> anyhow::Result<[u8; 32]> {
     let entry = keyring::Entry::new(service, user).context("opening the OS keyring")?;
     match entry.get_secret() {
         Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
             .map_err(|_| anyhow!("the auth master key in the OS keyring ({service}/{user}) is not 32 bytes")),
         Err(keyring::Error::NoEntry) => {
-            let mut key = [0u8; 32];
-            rand::rng().fill_bytes(&mut key);
+            let key = random_key();
             entry.set_secret(&key).context("storing the auth master key in the OS keyring")?;
             Ok(key)
         }
@@ -829,22 +855,134 @@ fn master_key(service: &str, user: &str) -> anyhow::Result<[u8; 32]> {
     }
 }
 
+/// On Linux, only consult the keyring to recover an existing database.
+/// A fresh profile must work without a D-Bus session or a kernel keyring.
+#[cfg(target_os = "linux")]
+fn linux_master_key(
+    agent_dir: &Path,
+    candidates: impl IntoIterator<Item = anyhow::Result<Option<[u8; 32]>>>,
+) -> anyhow::Result<[u8; 32]> {
+    if let Some(key) = read_key_file(agent_dir)? {
+        return Ok(key);
+    }
+    let Some(db) = database_with_credentials(agent_dir)? else {
+        return write_key_file(agent_dir, &random_key());
+    };
+
+    let mut keyring_error = None;
+    for candidate in candidates {
+        match candidate {
+            Ok(Some(key)) if unlocks_database(&db, &key)? => return write_key_file(agent_dir, &key),
+            Err(err) => keyring_error = Some(err),
+            _ => {}
+        }
+    }
+    // Another instance may have migrated the database during these lookups.
+    if let Some(key) = read_key_file(agent_dir)? {
+        return Ok(key);
+    }
+    let message = format!(
+        "Dove couldn't recover the master key for {}. Saved sign-ins were left unchanged. \
+         Restore the original key, or close Dove and move the credential database aside before signing in again.",
+        agent_dir.join("auth.db").display()
+    );
+    Err(match keyring_error {
+        Some(err) => err.context(message),
+        None => anyhow!(message),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn keyring_get(entry: keyring::Result<keyring::Entry>) -> anyhow::Result<Option<[u8; 32]>> {
+    match entry?.get_secret() {
+        Ok(secret) => <[u8; 32]>::try_from(secret.as_slice())
+            .map(Some)
+            .map_err(|_| anyhow!("the keyring's auth master key is not 32 bytes")),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// A legacy key is only worth persisting if it opens at least one row.
+/// The old build could have minted a different key after an earlier reboot.
+#[cfg(target_os = "linux")]
+fn unlocks_database(db: &Connection, key: &[u8; 32]) -> anyhow::Result<bool> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let mut statement = db.prepare("SELECT provider, credential_type, data FROM auth_credentials")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let Some(kind) = CredentialType::parse(row.get_ref(1)?.as_str()?) else { continue };
+        if AuthStore::unseal(&cipher, row.get_ref(0)?.as_str()?, kind, row.get_ref(2)?.as_blob()?).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `auth.key` beside `auth.db`.
+fn key_file(agent_dir: &Path) -> PathBuf {
+    agent_dir.join("auth.key")
+}
+
+/// Only a missing file permits initialization or migration.
+fn read_key_file(agent_dir: &Path) -> anyhow::Result<Option<[u8; 32]>> {
+    let path = key_file(agent_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|_| anyhow!("{} is not a 32-byte master key; restore the original file", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Publish a complete, owner-only key without replacing a concurrent
+/// opener's key. Every opener must use the first key published.
+fn write_key_file(agent_dir: &Path, key: &[u8; 32]) -> anyhow::Result<[u8; 32]> {
+    std::fs::create_dir_all(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
+    let path = key_file(agent_dir);
+    let mut temp = tempfile::NamedTempFile::new_in(agent_dir).context("creating a private auth master key file")?;
+    temp.write_all(key).context("writing the auth master key")?;
+    temp.as_file().sync_all().context("syncing the auth master key")?;
+    match temp.persist_noclobber(&path) {
+        Ok(_) => {
+            #[cfg(target_os = "linux")]
+            std::fs::File::open(agent_dir)?.sync_all().context("syncing the auth master key directory")?;
+            Ok(*key)
+        }
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_key_file(agent_dir)?.context("the auth master key disappeared during startup")
+        }
+        Err(err) => Err(err.error).with_context(|| format!("publishing {}", path.display())),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn database_with_credentials(agent_dir: &Path) -> anyhow::Result<Option<Connection>> {
+    let path = agent_dir.join("auth.db");
+    if !path.try_exists().with_context(|| format!("checking {}", path.display()))? {
+        return Ok(None);
+    }
+    let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| format!("opening {}", path.display()))?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    let table = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'")?
+        .exists([])?;
+    if !table || !db.prepare("SELECT 1 FROM auth_credentials LIMIT 1")?.exists([])? {
+        return Ok(None);
+    }
+    Ok(Some(db))
+}
+
 /// The master key of a test instance's store: `auth.key` beside its
 /// `auth.db`, created on first use, so a test never reads or writes the
 /// user's keyring.
 fn file_master_key(agent_dir: &Path) -> anyhow::Result<[u8; 32]> {
-    let path = agent_dir.join("auth.key");
-    match std::fs::read(&path) {
-        Ok(bytes) => <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| anyhow!("{} is not 32 bytes", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let mut key = [0u8; 32];
-            rand::rng().fill_bytes(&mut key);
-            std::fs::create_dir_all(agent_dir).with_context(|| format!("creating {}", agent_dir.display()))?;
-            std::fs::write(&path, key).with_context(|| format!("writing {}", path.display()))?;
-            Ok(key)
-        }
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    if let Some(key) = read_key_file(agent_dir)? {
+        return Ok(key);
     }
+    write_key_file(agent_dir, &random_key())
 }
 
 #[cfg(test)]
@@ -893,12 +1031,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
-    }
-
-    fn random_key() -> [u8; 32] {
-        let mut key = [0u8; 32];
-        rand::rng().fill_bytes(&mut key);
-        key
     }
 
     /// One recorded request to the mock token server.
@@ -1285,23 +1417,125 @@ mod tests {
         assert!(other.resolve("dove-test-provider").unwrap().is_none());
     }
 
-    /// The master key goes through the real OS keyring (a test service).
+    /// An older database whose key is in the real OS keyring can still open.
     #[test]
-    #[cfg_attr(not(windows), ignore = "needs an OS keyring service")]
+    #[cfg_attr(not(windows), ignore = "needs an unlocked OS keyring")]
     fn encrypted_round_trip_through_the_keyring() {
         let dir = TempDir::new("keyring");
         let service = format!("dove-test-{}-{}", std::process::id(), now_ms());
         let entry = keyring::Entry::new(&service, KEYRING_USER).unwrap();
-        let first = master_key(&service, KEYRING_USER).unwrap();
-        let store = AuthStore::open_with_key(&dir.0, &first).unwrap();
+        let key = random_key();
+        entry.set_secret(&key).unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
         store.set_api_key("dove-test-provider", "sk-keyring-round-trip").unwrap();
         drop(store);
 
-        let again = master_key(&service, KEYRING_USER).unwrap();
-        assert_eq!(first, again, "the keyring returns the stored key");
-        let store = AuthStore::open_with_key(&dir.0, &again).unwrap();
-        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-keyring-round-trip");
+        let recovered = master_key(&service, KEYRING_USER, &dir.0);
         entry.delete_credential().unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &recovered.unwrap()).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-keyring-round-trip");
+    }
+
+    /// Run in a separate kernel session keyring (`keyctl session - cargo test ...`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs kernel keyutils access"]
+    fn linux_recovers_the_real_keyutils_entry() {
+        use keyring::keyutils::KeyutilsCredential;
+
+        let dir = TempDir::new("kernel-keyring");
+        let service = format!("dove-test-{}-{}", std::process::id(), now_ms());
+        let entry = KeyutilsCredential::new_with_target(None, &service, KEYRING_USER).unwrap();
+        let entry = keyring::Entry::new_with_credential(Box::new(entry));
+        let key = random_key();
+        entry.set_secret(&key).unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
+        store.set_api_key("dove-test-provider", "sk-keyutils").unwrap();
+        drop(store);
+
+        let recovered = master_key(&service, KEYRING_USER, &dir.0);
+        entry.delete_credential().unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &recovered.unwrap()).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-keyutils");
+
+        drop(store);
+        let store = AuthStore::open(&dir.0).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-keyutils");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_migrates_legacy_credentials_before_the_keyring_is_cleared() {
+        let dir = TempDir::new("legacy-key");
+        let key = random_key();
+        let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
+        store.set_api_key("dove-test-provider", "sk-legacy").unwrap();
+        drop(store);
+
+        // A key minted on a different boot must not win over the original.
+        linux_master_key(&dir.0, [Ok(Some(random_key())), Ok(Some(key))]).unwrap();
+
+        // Reboot simulation: only the database and key file remain.
+        let reopened = linux_master_key(&dir.0, [Ok(None), Ok(None)]).unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &reopened).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-legacy");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_lost_key_leaves_credentials_recoverable() {
+        let dir = TempDir::new("lost-key");
+        let key = random_key();
+        let store = AuthStore::open_with_key(&dir.0, &key).unwrap();
+        store.set_api_key("dove-test-provider", "sk-lost").unwrap();
+        drop(store);
+
+        for candidates in [[Ok(None), Ok(None)], [Ok(None), Err(anyhow!("no session bus"))]] {
+            let err = linux_master_key(&dir.0, candidates).unwrap_err();
+            assert!(err.to_string().contains("Saved sign-ins were left unchanged"));
+            assert!(!key_file(&dir.0).exists(), "a replacement key would mask the original");
+        }
+
+        let recovered = linux_master_key(&dir.0, [Ok(Some(key))]).unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &recovered).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-lost");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fresh_profile_keeps_sign_ins_without_a_keyring() {
+        let dir = TempDir::new("headless-key");
+        let store = AuthStore::open(&dir.0).unwrap();
+        store.set_api_key("dove-test-provider", "sk-headless").unwrap();
+        drop(store);
+
+        let store = AuthStore::open(&dir.0).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-headless");
+    }
+
+    /// The file beside `auth.db` is owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn the_key_file_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new("key-mode");
+        write_key_file(&dir.0, &random_key()).unwrap();
+        let mode = std::fs::metadata(dir.0.join("auth.key")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn a_second_key_publisher_uses_the_first_key() {
+        let dir = TempDir::new("key-race");
+        let first = write_key_file(&dir.0, &random_key()).unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &first).unwrap();
+        store.set_api_key("dove-test-provider", "sk-first").unwrap();
+        drop(store);
+
+        let second = write_key_file(&dir.0, &random_key()).unwrap();
+        let store = AuthStore::open_with_key(&dir.0, &second).unwrap();
+        assert_eq!(store.resolve("dove-test-provider").unwrap().unwrap().token, "sk-first");
     }
 
     /// A test instance's store keeps its key in a file beside it.

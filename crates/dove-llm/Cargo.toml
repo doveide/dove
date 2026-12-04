@@ -16,8 +16,9 @@ serde_json.workspace = true
 ureq.workspace = true
 # auth.db and models.db.
 rusqlite.workspace = true
-# The auth.db master key lives in the OS keyring; data is sealed with it.
+# Recover existing auth.db keys from the OS keyring.
 keyring.workspace = true
+tempfile = "3"
 chacha20poly1305.workspace = true
 # PKCE (S256), OAuth state and JWT claims.
 base64.workspace = true
