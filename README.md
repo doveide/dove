@@ -89,6 +89,13 @@ reports) anywhere. On first launch dove shows what it found on your machine; pic
 **Settings › Providers** (Ctrl+,) to give Flock a model. Environment variables such as
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
 
+On Linux, saved provider sign-ins need both `auth.db` and `auth.key` in Dove's
+agent configuration directory. Keep the key private. If upgrading from a build
+that loses sign-ins after reboot, launch the new build before rebooting so it
+can recover the old key. If the old key is already gone, the saved sign-ins
+can't be decrypted. Close Dove, move `auth.db` and any `auth.db-wal` and
+`auth.db-shm` files aside, then reopen Dove and sign in again.
+
 ## What it does
 
 ### 01 · A team, not a chat box
