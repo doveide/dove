@@ -147,7 +147,7 @@ fn the_catalog_has_packs_and_files_and_reports_problems() {
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(errors.iter().any(|error| error.contains("same id")));
     assert!(errors.iter().any(|error| error.contains("look-around")));
-    assert_eq!(found.packs.iter().map(|pack| &*pack.id).collect::<Vec<_>>(), ["builtin", "deepseek", "tool-text"]);
+    assert_eq!(found.packs.iter().map(|pack| &*pack.id).collect::<Vec<_>>(), ["builtin", "deepseek", "tool-text", "live-share"]);
     assert!(found.packs[0].guards.iter().any(|guard| &**guard == "builtin/same-call"));
 }
 
@@ -169,6 +169,20 @@ fn settings_turn_guards_and_packs_on_and_off() {
     let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tmp.0.join("config.json")).unwrap()).unwrap();
     assert_eq!(config["thinking"], "high", "other settings are kept");
     assert!(set_pack_enabled(&tmp.0, "nope", true).is_err());
+}
+
+#[test]
+fn the_team_guard_rewinds_unless_the_user_asked_to_be_asked_first() {
+    let tmp = Tmp::new("team-ask-first");
+    let ladder = |found: &super::Catalog| {
+        let guard = found.guards.iter().find(|guard| &*guard.id == "live-share/teammate-overlap").expect("the team guard");
+        assert!(guard.enabled, "on by default");
+        guard.ladder.clone()
+    };
+    assert_eq!(ladder(&catalog(&tmp.0, &tmp.0)), [GuardResponse::Rewind]);
+    super::set_team_ask_first(&tmp.0, true).unwrap();
+    assert!(super::team_ask_first(&tmp.0));
+    assert_eq!(ladder(&catalog(&tmp.0, &tmp.0)), [GuardResponse::Pause]);
 }
 
 #[test]

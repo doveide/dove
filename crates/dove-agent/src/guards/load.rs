@@ -11,7 +11,8 @@
 //!   "thresholds": { "builtin/same-call": 4 },
 //!   "judgeModel": "@smol",
 //!   "learn": true,
-//!   "learnModel": "@smol"
+//!   "learnModel": "@smol",
+//!   "teamAskFirst": false
 //! }
 //! ```
 
@@ -23,7 +24,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use dove_agent_model::{GuardId, GuardOrigin, GuardProblem, GuardSource};
+use dove_agent_model::{Detector, GuardId, GuardOrigin, GuardProblem, GuardResponse, GuardSource};
 use dove_flow::GuardRef;
 use serde_json::{Map, Value};
 
@@ -48,6 +49,10 @@ pub(crate) struct GuardSettings {
     pub learn: bool,
     /// The drafter's model selector (else `@smol`).
     pub learn_model: Option<String>,
+    /// Live Share: an edit that would conflict with a teammate's change
+    /// pauses for the user instead of sending the agent to coordinate
+    /// (`teamAskFirst`, off unless `true`).
+    pub team_ask_first: bool,
 }
 
 impl Default for GuardSettings {
@@ -61,6 +66,7 @@ impl Default for GuardSettings {
             judge_model: None,
             learn: true,
             learn_model: None,
+            team_ask_first: false,
         }
     }
 }
@@ -95,6 +101,7 @@ impl GuardSettings {
             settings.learn = on;
         }
         settings.learn_model = guards.get("learnModel").and_then(Value::as_str).map(str::to_owned);
+        settings.team_ask_first = guards.get("teamAskFirst").and_then(Value::as_bool).unwrap_or(false);
         settings
     }
 
@@ -107,7 +114,8 @@ impl GuardSettings {
         self.packs.get(pack).copied().unwrap_or(true)
     }
 
-    /// `guard` with the settings applied: on or off, its threshold.
+    /// `guard` with the settings applied: on or off, its threshold, the
+    /// team guard's ladder.
     fn apply(&self, mut guard: Guard) -> Guard {
         let pack_on = guard.source.pack.as_deref().is_none_or(|pack| self.pack_on(pack));
         guard.enabled = if self.off.contains(&*guard.id) {
@@ -119,6 +127,9 @@ impl GuardSettings {
         };
         if let Some(threshold) = self.thresholds.get(&*guard.id) {
             guard.threshold = *threshold;
+        }
+        if self.team_ask_first && guard.source.origin == GuardOrigin::Builtin && guard.detector == Some(Detector::TeamOverlap) {
+            guard.ladder = vec![GuardResponse::Pause];
         }
         guard
     }
@@ -346,6 +357,21 @@ pub fn set_learning(agent_dir: &Path, on: bool) -> anyhow::Result<()> {
     update_guards(agent_dir, |guards| {
         guards.insert("learn".to_owned(), on.into());
     })
+}
+
+/// Live Share: pause for the user on an edit that would conflict with a
+/// teammate's change, instead of sending the agent to coordinate
+/// (`guards.teamAskFirst`).
+pub fn set_team_ask_first(agent_dir: &Path, on: bool) -> anyhow::Result<()> {
+    update_guards(agent_dir, |guards| {
+        guards.insert("teamAskFirst".to_owned(), on.into());
+    })
+}
+
+/// Whether an edit that would conflict with a teammate's change pauses for
+/// the user (`guards.teamAskFirst`).
+pub fn team_ask_first(agent_dir: &Path) -> bool {
+    GuardSettings::load(agent_dir).team_ask_first
 }
 
 fn update_guards(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> anyhow::Result<()> {

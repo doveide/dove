@@ -1,6 +1,6 @@
 //! The settings sheet: a glass window over a scrim with a sidebar of pages
 //! (Appearance, Navigation, Desktop dock, Toolchains, Providers, Models &
-//! roles, Guards, MCP servers) and cards of settings rows.
+//! roles, Guards, Live Share, MCP servers) and cards of settings rows.
 //!
 //! Every row here changes something real. A change is written straight to
 //! `settings.json` (load, modify, save), applied live where it can be (theme,
@@ -62,7 +62,7 @@ use crate::{
     desktop_dock::DesktopDockPage,
     lean, lsp, motion,
     panes::{PaneDeps, file_icon, home_relative},
-    settings::{self, DockLabels, Material, NestMode, Pace, Settings},
+    settings::{self, DockLabels, Material, NestMode, Pace, Settings, ShareNetwork},
     theme::{Tokens, tokens},
     toolchains::{self, Toolchain},
     first_run::theme_choice::{ThemeChoice, apply_theme},
@@ -86,10 +86,11 @@ pub enum SettingsPage {
     Providers,
     Models,
     Guards,
+    LiveShare,
     Mcp,
 }
 
-const PAGE_COUNT: usize = 8;
+const PAGE_COUNT: usize = 9;
 
 impl SettingsPage {
     const ALL: [SettingsPage; PAGE_COUNT] = [
@@ -100,6 +101,7 @@ impl SettingsPage {
         SettingsPage::Providers,
         SettingsPage::Models,
         SettingsPage::Guards,
+        SettingsPage::LiveShare,
         SettingsPage::Mcp,
     ];
 
@@ -116,6 +118,7 @@ impl SettingsPage {
             SettingsPage::Providers => "Providers",
             SettingsPage::Models => "Models & roles",
             SettingsPage::Guards => "Guards",
+            SettingsPage::LiveShare => "Live Share",
             SettingsPage::Mcp => "MCP servers",
         }
     }
@@ -142,6 +145,10 @@ impl SettingsPage {
                 "What watches the agents as they work, and steps in before a mistake runs: built-in packs and \
                  your guard files."
             }
+            SettingsPage::LiveShare => {
+                "Work with teammates on one repository: each of you sees what the others change, and your agents \
+                 coordinate before changing the same lines."
+            }
             SettingsPage::Mcp => "The MCP servers set up for Flock and the other coding tools on this machine.",
         }
     }
@@ -155,6 +162,7 @@ impl SettingsPage {
             SettingsPage::Providers => IconName::Lock,
             SettingsPage::Models => IconName::Layers,
             SettingsPage::Guards => IconName::ShieldCheck,
+            SettingsPage::LiveShare => IconName::Users,
             SettingsPage::Mcp => IconName::Plug,
         }
     }
@@ -188,6 +196,8 @@ enum Setting {
     TypingAnimation,
     LeanLook,
     OpenProblemsOnFailure,
+    ShareNetwork,
+    TeamAskFirst,
 }
 
 enum Control {
@@ -219,9 +229,12 @@ const NEST_MODES: [NestMode; 2] = [NestMode::Hold, NestMode::Toggle];
 const NEST_MODE_LABELS: &[&str] = &["Hold", "Toggle"];
 const PACES: [Pace; 3] = [Pace::Calm, Pace::Balanced, Pace::Fast];
 const PACE_LABELS: &[&str] = &["Calm", "Balanced", "Fast"];
+const SHARE_NETWORKS: [ShareNetwork; 2] = [ShareNetwork::Public, ShareNetwork::Local];
+const SHARE_NETWORK_LABELS: &[&str] = &["Public", "Local"];
+const TEAM_CONFLICT_LABELS: &[&str] = &["Coordinate", "Ask me first"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 13] = [
+static ROWS: [RowSpec; 15] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
@@ -330,6 +343,25 @@ static ROWS: [RowSpec; 13] = [
         description: "A failed build, check or test opens the problems block at the first error. \
             Focus stays where it was.",
         control: Control::Switch,
+    },
+    RowSpec {
+        setting: Setting::ShareNetwork,
+        page: SettingsPage::LiveShare,
+        group: "Connection",
+        title: "Network",
+        description: "Public works across networks, through an encrypted relay when no direct path can be made. \
+            Local reaches doves on the same network or VPN only.",
+        control: Control::Choice(SHARE_NETWORK_LABELS),
+    },
+    RowSpec {
+        setting: Setting::TeamAskFirst,
+        page: SettingsPage::LiveShare,
+        group: "Agents",
+        title: "Conflicting edits",
+        description: "When an agent's edit would change the same lines as a teammate's. Coordinate: dove stops \
+            the edit until the agent has agreed on it with the teammate's agent. Ask me first: the agent waits \
+            for you to decide.",
+        control: Control::Choice(TEAM_CONFLICT_LABELS),
     },
 ];
 
@@ -640,6 +672,10 @@ pub struct SettingsSheet {
     guards: Entity<GuardsPage>,
     /// Toolchains › Language servers.
     language_servers: Entity<LanguageServersPage>,
+    /// Live Share › You: the name teammates see.
+    share_name: Entity<InputState>,
+    /// `guards.teamAskFirst` in Flock's config, as of the last show or change.
+    team_ask_first: bool,
 
     /// Flock's view of the MCP servers: remote servers' sign-in and status.
     mcp_auth: Vec<McpServerAuth>,
@@ -672,6 +708,13 @@ impl SettingsSheet {
         let desktop_dock = cx.new(DesktopDockPage::new);
         let guards = cx.new(GuardsPage::new);
         let language_servers = cx.new(|cx| LanguageServersPage::new(window, cx));
+        let share_name = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("Your git user.name");
+            if let Some(name) = Settings::load().live_share.name {
+                input.set_value(name, window, cx);
+            }
+            input
+        });
         let subscriptions = vec![
             cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -701,6 +744,14 @@ impl SettingsSheet {
             cx.subscribe_in(&mcp_field, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     this.submit_mcp_paste(window, cx);
+                }
+            }),
+            cx.subscribe(&share_name, |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let name = input.read(cx).value().trim().to_string();
+                    if this.settings.live_share.name.as_deref().unwrap_or_default() != name {
+                        this.update_settings(cx, |stored, _| stored.live_share.name = (!name.is_empty()).then_some(name));
+                    }
                 }
             }),
         ];
@@ -768,6 +819,8 @@ impl SettingsSheet {
             desktop_dock,
             guards,
             language_servers,
+            share_name,
+            team_ask_first: team_ask_first(),
             mcp_auth: Vec::new(),
             mcp_auth_task: None,
             mcp_action: None,
@@ -782,6 +835,7 @@ impl SettingsSheet {
     /// Open the sheet on `page`, or switch to `page` when it is open.
     pub fn show(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = Settings::load();
+        self.team_ask_first = team_ask_first();
         if self.visibility != Visibility::Open {
             if self.visibility == Visibility::Hidden {
                 self.restore_focus = window.focused(cx);
@@ -1225,6 +1279,19 @@ impl SettingsSheet {
         if self.selected(setting, cx) == index {
             return;
         }
+        if setting == Setting::TeamAskFirst {
+            // Flock's guard settings, not dove's.
+            let ask = index == 1;
+            match dove_agents::native::agent_dir() {
+                Some(dir) => match dove_agent::guards::set_team_ask_first(&dir, ask) {
+                    Ok(()) => self.team_ask_first = ask,
+                    Err(err) => log::warn!("could not save the Live Share conflict setting: {err:#}"),
+                },
+                None => log::warn!("Flock has no configuration folder for the Live Share conflict setting"),
+            }
+            cx.notify();
+            return;
+        }
         self.update_settings(cx, |stored, cx| match setting {
             Setting::Theme => {
                 let choice = ThemeChoice::ALL[index];
@@ -1238,6 +1305,7 @@ impl SettingsSheet {
                 motion::set_pace(PACES[index], cx);
                 stored.pace = PACES[index];
             }
+            Setting::ShareNetwork => stored.live_share.network = SHARE_NETWORKS[index],
             Setting::NestEnabled
             | Setting::FilesDrawerPinned
             | Setting::FolderPopovers
@@ -1245,7 +1313,8 @@ impl SettingsSheet {
             | Setting::SmoothScroll
             | Setting::TypingAnimation
             | Setting::LeanLook
-            | Setting::OpenProblemsOnFailure => {}
+            | Setting::OpenProblemsOnFailure
+            | Setting::TeamAskFirst => {}
         });
     }
 
@@ -1263,7 +1332,9 @@ impl SettingsSheet {
             | Setting::Material
             | Setting::DockLabels
             | Setting::NestOpensAs
-            | Setting::Pace => {}
+            | Setting::Pace
+            | Setting::ShareNetwork
+            | Setting::TeamAskFirst => {}
         });
     }
 
@@ -1278,6 +1349,8 @@ impl SettingsSheet {
             Setting::DockLabels => DOCK_LABELS.iter().position(|l| *l == s.dock_labels),
             Setting::NestOpensAs => NEST_MODES.iter().position(|m| *m == s.nest_opens_as),
             Setting::Pace => PACES.iter().position(|p| *p == motion::pace(cx)),
+            Setting::ShareNetwork => SHARE_NETWORKS.iter().position(|n| *n == s.live_share.network),
+            Setting::TeamAskFirst => Some(usize::from(self.team_ask_first)),
             Setting::NestEnabled
             | Setting::FilesDrawerPinned
             | Setting::FolderPopovers
@@ -1305,7 +1378,9 @@ impl SettingsSheet {
             | Setting::Material
             | Setting::DockLabels
             | Setting::NestOpensAs
-            | Setting::Pace => false,
+            | Setting::Pace
+            | Setting::ShareNetwork
+            | Setting::TeamAskFirst => false,
         }
     }
 
@@ -1622,6 +1697,9 @@ impl SettingsSheet {
             };
         } else {
             let rows = self.page_rows();
+            if self.page == SettingsPage::LiveShare {
+                content = content.child(self.render_share_name(&mut index, t, cx));
+            }
             content = content.children(self.render_groups(&rows, false, &mut index, t, cx));
             if self.page == SettingsPage::Appearance
                 && let Some(graphics) = self.render_graphics(&mut index, t, cx)
@@ -1690,6 +1768,54 @@ impl SettingsSheet {
             card = card.child(self.enter(row, index, cx));
         }
         Some(section(section_label("Graphics", t), card))
+    }
+
+    /// Live Share › You: the name teammates see, typed in place.
+    fn render_share_name(&self, index: &mut usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let row = h_flex()
+            .w_full()
+            .gap(px(20.))
+            .py(px(12.))
+            .px(px(16.))
+            .items_center()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(ROW_TITLE_SIZE))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child("Name"),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.row_size)
+                            .line_height(px(18.))
+                            .text_color(t.text_muted)
+                            .child(
+                                "What teammates see. Your first name, lowercased, is your handle: their agents \
+                                 reach yours as @hana/Flock. Empty: git's user.name.",
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(220.))
+                    .h(px(SEARCH_HEIGHT))
+                    .px(px(10.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(CONTROL_RADIUS))
+                    .bg(t.raised_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(Input::new(&self.share_name).appearance(false).px_0().py_0().text_size(t.row_size)),
+            );
+        section(section_label("You", t), card(t).child(self.enter(row, index, cx)))
     }
 
     /// Cards of `rows` (indices into `ROWS`), one per consecutive group.
@@ -2353,6 +2479,12 @@ fn small_shadow(color: Hsla, blur: f32) -> BoxShadow {
 /// software adapter draws dove.
 fn row_shown(setting: Setting, cx: &App) -> bool {
     setting != Setting::LeanLook || lean::graphics(cx).is_some_and(|graphics| graphics.software)
+}
+
+/// Whether an edit that would conflict with a teammate's change waits for
+/// the user (Flock's `guards.teamAskFirst`).
+fn team_ask_first() -> bool {
+    dove_agents::native::agent_dir().is_some_and(|dir| dove_agent::guards::team_ask_first(&dir))
 }
 
 /// What a row says when the system holds its setting: Material is Solid on

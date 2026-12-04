@@ -152,6 +152,12 @@ fn menus() -> Vec<Menu> {
             Item::action("Orchestration", OrchestrationView),
             Item::separator(),
             Item::action("Edit Flock Flow…", EditFlockFlow),
+            Item::separator(),
+            Item::action("Start Live Share", StartLiveShare),
+            Item::action("Join Live Share…", JoinLiveShare),
+            Item::action("Team", ShowTeam),
+            Item::action("Copy Live Share Link", CopyLiveShareLink),
+            Item::action("Stop Live Share", StopLiveShare),
         ]),
     ];
     #[cfg(target_os = "macos")]

@@ -13,6 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 # The one rule for "is this text" ([`compare::Content`]), shared with the diff.
 dove-diff.workspace = true
+# The hash of each version of a changed file in a work state.
+xxhash-rust.workspace = true
 
 [lints]
 workspace = true

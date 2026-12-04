@@ -584,8 +584,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Settings sheet** (Ctrl+,) — Appearance (theme, window material), Navigation (dock labels,
   nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
   servers and debuggers found on this machine), Providers and Models & roles (Flock's
-  sign-ins and the model each role runs on) and MCP (servers configured for the project), with
-  search.
+  sign-ins and the model each role runs on), Live Share (your name, the network, and what
+  agents do before changing a teammate's lines) and MCP (servers configured for the project),
+  with search.
   - **Routing** in Models & roles keeps selected and hovered row backgrounds inside the
     card's rounded outer corners, with a square divider between the two choices.
   - **Providers** lists every provider of the catalog's sign-in roster (in its order:
@@ -904,6 +905,36 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   WSL terminals run `wsl.exe -d <distro>` and files are `\\wsl.localhost\<distro>` paths.
   Crumbs, file headers and terminal tabs show the host. The daemon runs on this PC: SSH
   blocks survive the window, not this PC going away (no `dove remote serve` yet).
+- **Live Share** (`crates/dove-share`, `crates/dove-agent/src/team`, `src/live_share`) —
+  teammates working on one repository, each in their own dove, see each other's work and their
+  agents coordinate instead of colliding. "Start Live Share" (palette, Flock menu) shares the
+  shown project's git repository and copies a `dove://join/…` link; a teammate opens the same
+  repository (their own clone), runs "Join Live Share…" and pastes it. The host lets each
+  person in from a card ("Hana wants to join Live Share", with the key the joining dove
+  shows; Allow / Deny, also in the Team block). Doves connect peer to peer over iroh (QUIC,
+  encrypted, hole punching; no server of ours): Settings › Live Share › Network is Public
+  (across networks, through an encrypted relay when no direct path can be made) or Local
+  (same network or VPN only). **What's shared**: every dove's branch, where it left the
+  default branch, and every changed file (committed on the branch, staged, unstaged,
+  untracked) with its base and current text (at most 200 files, 1 MiB a file, 16 MiB in
+  all; binary files by hash), again whenever git or an agent changes something; and its
+  agents, which join every other dove's Flock bus as `@<handle>/<name>` (`@alice/Flock`,
+  `@alice` for her lead) so `message`, `ask_agent`, `answer` and `agents` work across
+  machines. A handle is the first name lowercased (Settings › Live Share › Name, else git's
+  `user.name`), with the start of the key added when two people share it. **Conflicts**:
+  before an agent's edit or write runs, it is test-merged against each teammate's version of
+  the file; where both change the same or touching lines differently the edit is stopped and
+  the agent told whose work it would hit (their agent, its task, both sides' lines) and to
+  agree with that agent first; once it has asked, the edit goes through. Settings › Live
+  Share › "Ask me first" pauses for you instead (`guards.teamAskFirst`). The top strip's
+  "Live · N" pill (green: every connection direct, amber: one is relayed) opens the **Team
+  block**: the session (link, Copy, Stop or Leave), the people with their branch, files and
+  agents, the conflicts predicted between your work and theirs, and a health check per
+  teammate (same repository, dove version, connection, agents answering, conflicts) run when
+  someone joins and with Check again; its summary goes to your agents' leads and a toast
+  ("Alice joined. 2 files you both changed, 1 conflict predicted."). Stopping ends the
+  session for everyone (host) or leaves it (guest). One session at a time, on a repository
+  on this PC.
 - **Markdown block** — Rendered/Source toggle in the pane header (headings, lists, task
   checkboxes, code spans and highlighted blocks).
 - **Image block** — PNG, JPEG, GIF (animated), WebP, BMP, ICO, TIFF and SVG files (and a

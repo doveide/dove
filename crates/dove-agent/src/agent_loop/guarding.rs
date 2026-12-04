@@ -18,6 +18,7 @@ use crate::{
         judge,
     },
     session::{Entry, EntryBody},
+    tools::{ToolCx, edit, write},
 };
 
 /// A call that ran, as the behaviour detectors read it.
@@ -231,6 +232,7 @@ impl Agent {
                 .flat_map(|paths| [Some(&paths.main), paths.given.as_ref(), Some(&paths.copy)].into_iter().flatten().cloned())
                 .collect();
             let mut seen = self.guards.behaviour.before(&planned, &tools, &self.cwd, &roots, Some(&self.run_ctx.scratch));
+            seen.extend(self.team_sightings(&calls));
             if calls.is_empty() {
                 // Healed calls arrived as calls: only what is left as text counts.
                 let written = match dsml_leaked {
@@ -266,6 +268,59 @@ impl Agent {
                 GuardAnswer::Stop => Guarded::Stop,
             },
         }
+    }
+
+    /// Live Share: the planned `edit`s and `write`s that would conflict
+    /// with a teammate's change in a shared repository, about which the
+    /// agent hasn't coordinated with them yet.
+    fn team_sightings(&mut self, calls: &[(String, String, Json)]) -> Vec<Sighting> {
+        let registry = crate::team::state::registry();
+        let edits = calls.iter().any(|(_, name, _)| name == edit::NAME || name == write::NAME);
+        if !edits || !registry.sharing() || !self.guards.watches(dove_agent_model::Detector::TeamOverlap) {
+            return Vec::new();
+        }
+        let run_ctx = self.run_ctx.clone();
+        let (progress, card) = (|_: &str| {}, |_: dove_agent_model::ToolCard| {});
+        let mut seen = Vec::new();
+        for (id, name, args) in calls {
+            let writes = name == write::NAME;
+            if !writes && name != edit::NAME {
+                continue;
+            }
+            // An isolated agent edits its copy: previewed there, checked as
+            // the same file of the shared tree.
+            let args = match &run_ctx.paths {
+                Some(paths) => paths.args_to_copy(args.clone()),
+                None => args.clone(),
+            };
+            let cx = ToolCx {
+                cwd: &run_ctx.cwd,
+                call_id: id,
+                item_id: "",
+                agent: self.agent_name.as_deref(),
+                abort: &self.abort,
+                progress: &progress,
+                card: &card,
+                snapshots: &run_ctx.snapshots,
+                ui: &*run_ctx.ui,
+                spawner: None,
+                artifacts_dir: &run_ctx.artifacts_dir,
+                agent_dir: &run_ctx.agent_dir,
+                env: &run_ctx.env,
+                scratch: Some(&run_ctx.scratch),
+                after: None,
+                checks: &run_ctx.checks,
+            };
+            let previews = if writes { write::preview(&args, &cx) } else { edit::preview(&args, &cx) };
+            for preview in previews {
+                let path = run_ctx.paths.as_ref().map_or_else(|| preview.path.clone(), |paths| paths.to_main(&preview.path));
+                let Some((team, rel)) = registry.for_path(&path) else { continue };
+                for overlap in team.overlaps(&rel, preview.current.as_deref(), preview.planned.as_deref()) {
+                    seen.extend(self.guards.behaviour.team.sighting(&overlap, id, preview.planned.is_none()));
+                }
+            }
+        }
+        seen
     }
 
     /// A dropped step: its cost counted, its shown calls marked as never

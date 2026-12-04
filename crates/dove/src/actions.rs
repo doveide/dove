@@ -84,6 +84,18 @@ actions!(
         /// The multi-agent orchestration view of the latest Flock run: the
         /// lead, its workers and what needs you.
         OrchestrationView,
+        /// Start a Live Share session on the project's repository: copies
+        /// the link teammates join with.
+        StartLiveShare,
+        /// Join a teammate's Live Share session: paste their link.
+        JoinLiveShare,
+        /// End the Live Share session you host, or leave the one you joined.
+        StopLiveShare,
+        /// The Team block: who's in the Live Share session, their work and
+        /// agents, predicted conflicts and the health check.
+        ShowTeam,
+        /// Copy the link of the Live Share session you host.
+        CopyLiveShareLink,
         /// Copy the file pane's absolute path.
         CopyPath,
         /// Copy the file pane's path relative to the project folder.
@@ -455,6 +467,8 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<OpenMcpSettings>(),
         TypeId::of::<OpenGuardsSettings>(),
         TypeId::of::<OpenToolchainsSettings>(),
+        TypeId::of::<StopLiveShare>(),
+        TypeId::of::<CopyLiveShareLink>(),
         TypeId::of::<ShowFirstRun>(),
         TypeId::of::<SelectTheme>(),
     ]
@@ -539,6 +553,23 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::Workflow,
             OrchestrationView,
         ),
+        spec(
+            Agents,
+            "Start Live Share",
+            Some("work with teammates on this repository: their agents and yours coordinate"),
+            IconName::Users,
+            StartLiveShare,
+        ),
+        spec(Agents, "Join Live Share…", Some("paste a teammate's link"), IconName::Link, JoinLiveShare),
+        spec(
+            Agents,
+            "Team",
+            Some("who's in the Live Share session, their work and predicted conflicts"),
+            IconName::Users,
+            ShowTeam,
+        ),
+        spec(Agents, "Copy Live Share link", None, IconName::Copy, CopyLiveShareLink),
+        spec(Agents, "Stop Live Share", Some("end the session you host, or leave"), IconName::LogOut, StopLiveShare),
         spec(File, "Open file…", None, IconName::FileSearch, FileFinder),
         spec(File, "Open folder…", Some("as a project of this window"), IconName::FolderOpen, OpenFolder),
         spec(

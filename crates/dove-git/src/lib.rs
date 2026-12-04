@@ -11,6 +11,7 @@ pub mod graph;
 pub mod log;
 pub mod patch;
 pub mod stack;
+pub mod workstate;
 
 use std::{
     collections::HashMap,

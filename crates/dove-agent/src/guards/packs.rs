@@ -31,7 +31,14 @@ pub const TOOL_TEXT: PackDef = PackDef {
     description: "Tool calls written as text instead of made, and calls to tools that don't exist.",
 };
 
-pub const PACKS: [&PackDef; 3] = [&BEHAVIOUR, &DEEPSEEK, &TOOL_TEXT];
+pub const LIVE_SHARE: PackDef = PackDef {
+    id: "live-share",
+    name: "Live Share",
+    description: "In a Live Share session, an edit that would conflict with a teammate's change waits until the agent has \
+                  agreed on it with the teammate's agent.",
+};
+
+pub const PACKS: [&PackDef; 4] = [&BEHAVIOUR, &DEEPSEEK, &TOOL_TEXT, &LIVE_SHARE];
 
 /// One built-in guard.
 struct Def {
@@ -211,6 +218,22 @@ const DEFS: &[Def] = &[
         repeat: Repeat::Turn,
         models: &[],
         message: "There is no tool `{detail}`. Use only these tools: {tools}.",
+    },
+    Def {
+        pack: &LIVE_SHARE,
+        name: "teammate-overlap",
+        title: "Teammate's change",
+        description: "An edit or write that would conflict with a teammate's change to the same file in a Live Share \
+                      session (the same or touching lines changed differently, or the file deleted on one side): it \
+                      is stopped until the agent has asked or told the teammate's agent about it, and again once their \
+                      version changes. Only fires in a shared repository.",
+        detector: Detector::TeamOverlap,
+        threshold: None,
+        // `guards.teamAskFirst` makes it a pause (load.rs).
+        ladder: &[Rewind],
+        repeat: Repeat::Turn,
+        models: &[],
+        message: "{detail}",
     },
 ];
 

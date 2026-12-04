@@ -19,7 +19,7 @@ pub mod version;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use dove_agent_model::{Diff, ToolCard};
 use dove_llm::{Json, ToolSpec};
@@ -367,6 +367,40 @@ fn spans(changed: &[(u32, u32)]) -> String {
         return "nothing".into();
     }
     changed.iter().map(|&(first, last)| numbered::span(first, last)).collect::<Vec<_>>().join(", ")
+}
+
+/// What a call would make of one file, worked out without writing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preview {
+    /// The file, absolute.
+    pub path: PathBuf,
+    /// Its text now; `None` when it doesn't exist (or isn't text).
+    pub current: Option<String>,
+    /// Its text after the call; `None` when the call deletes it (or moves
+    /// it away).
+    pub planned: Option<String>,
+}
+
+/// What an `edit` call would leave each file it changes as, without
+/// writing anything; empty when the call can't apply.
+pub fn preview(args: &Json, cx: &ToolCx) -> Vec<Preview> {
+    let Ok(mut entries) = args::parse(args) else { return Vec::new() };
+    args::drop_no_ops(&mut entries);
+    let Ok(staged) = stage::stage(cx, &entries) else { return Vec::new() };
+    let mut previews = Vec::new();
+    for file in staged {
+        match file.outcome {
+            Outcome::Write { text, .. } => previews.push(Preview { path: file.abs, current: file.old_text, planned: Some(text) }),
+            Outcome::Delete => previews.push(Preview { path: file.abs, current: file.old_text, planned: None }),
+            Outcome::Move { abs, text, .. } => {
+                previews.push(Preview { path: file.abs, current: file.old_text, planned: None });
+                if text.is_some() {
+                    previews.push(Preview { path: abs, current: None, planned: text });
+                }
+            }
+        }
+    }
+    previews
 }
 
 /// The changed spans of `old` → `new` in the new numbering, for language

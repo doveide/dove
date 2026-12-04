@@ -149,6 +149,7 @@ pub(crate) fn detector_name(detector: Detector) -> &'static str {
         Detector::ToolCallAsText => "tool_call_as_text",
         Detector::UnknownTool => "unknown_tool",
         Detector::DroppedPlan => "dropped_plan",
+        Detector::TeamOverlap => "team_overlap",
     }
 }
 
@@ -166,6 +167,7 @@ pub(crate) fn parse_detector(text: &str) -> Option<Detector> {
         Detector::ToolCallAsText,
         Detector::UnknownTool,
         Detector::DroppedPlan,
+        Detector::TeamOverlap,
     ]
     .into_iter()
     .find(|detector| detector_name(*detector) == key)
@@ -185,7 +187,8 @@ pub(crate) fn default_threshold(detector: Detector) -> u32 {
         Detector::TestWeakening
         | Detector::OutOfScope
         | Detector::ToolCallAsText
-        | Detector::UnknownTool => 1,
+        | Detector::UnknownTool
+        | Detector::TeamOverlap => 1,
         Detector::DroppedPlan => super::behaviour::PLAN_DRIFT_STEPS,
     }
 }

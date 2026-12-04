@@ -21,6 +21,7 @@ members = [
     "crates/dove-review",
     "crates/dove-home",
     "crates/dove-flow",
+    "crates/dove-share",
 ]
 default-members = ["crates/dove"]
 # The vendored crates are patches of dependencies, not workspace members.
@@ -79,6 +80,11 @@ dove-llm = { path = "crates/dove-llm" }
 dove-agent = { path = "crates/dove-agent" }
 # Flock flows: the node graph a user designs for Flock (model, ports, rules, store).
 dove-flow = { path = "crates/dove-flow" }
+# Live Share networking: peer-to-peer sessions over iroh (QUIC, hole punching,
+# relay fallback). Default features: TLS with ring, which rustls already brings.
+dove-share = { path = "crates/dove-share" }
+iroh = "1.6"
+iroh-tickets = "1"
 
 # GPUI is published as the `gpui-pre-*` snapshot crates. This is the exact
 # snapshot gpui-component (gpui-kit) v0.9.1 is built against; bump both together.

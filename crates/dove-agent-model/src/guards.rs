@@ -104,6 +104,10 @@ pub enum Detector {
     /// A plan left behind: an item `doing` for many steps while the edits
     /// went to files of later items, or of none (DeepSeek).
     DroppedPlan,
+    /// An edit that would conflict with a teammate's change in a Live Share
+    /// session (their version of the same or touching lines), before the
+    /// agent coordinated with the teammate's agent.
+    TeamOverlap,
 }
 
 /// What fired a guard.

@@ -36,6 +36,7 @@ mod github;
 mod guards;
 mod history;
 mod lean;
+mod live_share;
 mod lsp;
 pub mod motion;
 mod palette;
@@ -216,6 +217,7 @@ fn main() {
             projects::init(cx);
             panes::register(cx);
             remote::init(cx);
+            live_share::init(cx);
             panes::debug::init(cx);
             // After every key binding: the menu items show their shortcuts.
             app_menu::install(cx);

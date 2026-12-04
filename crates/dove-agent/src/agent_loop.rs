@@ -3827,6 +3827,12 @@ impl Agent {
         diffs.extend(output.details.more_diffs.iter().cloned());
         if !output.is_error && !diffs.is_empty() {
             self.learn_edits(&call.id, &diffs);
+            // Live Share: teammates hear of the change (nothing when no
+            // repository is shared).
+            let team = crate::team::state::registry();
+            for diff in &diffs {
+                team.local_changed(&diff.path);
+            }
         }
         if self.guards.is_on() {
             self.ran_calls.push(RanCall {

@@ -251,6 +251,26 @@ pub fn paths(args: &Json) -> Vec<&str> {
     entries(args).into_iter().filter_map(|entry| util::str_arg(entry, "path")).collect()
 }
 
+/// What a `write` call would leave each file it names as, without writing
+/// anything (files that aren't text now are left out). Both texts as
+/// `edit` sees them: without a BOM, with LF line endings.
+pub fn preview(args: &Json, cx: &ToolCx) -> Vec<super::edit::Preview> {
+    entries(args)
+        .into_iter()
+        .filter_map(|entry| {
+            let path = util::str_arg(entry, "path").map(str::trim).filter(|path| !path.is_empty())?;
+            let content = util::str_arg(entry, "content")?;
+            let abs = cx.resolve(path);
+            let current = match util::read_bytes(&abs) {
+                Ok(bytes) => Some(util::TextFile::decode(String::from_utf8(bytes).ok()?).text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(_) => return None,
+            };
+            Some(super::edit::Preview { path: abs, current, planned: Some(util::normalize_to_lf(content).into_owned()) })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -262,6 +282,47 @@ mod tests {
 
     fn version_in(text: &str) -> String {
         text.rsplit(" · ").next().unwrap().trim().to_owned()
+    }
+
+    /// A BOM and CRLF file written again with the same text changes no line,
+    /// so it doesn't overlap a teammate's change to its first line.
+    #[test]
+    fn the_preview_reads_the_file_as_edit_does() {
+        use crate::team::{
+            state::{Person, registry},
+            wire::{ChangeKind, FileChange, FileText},
+        };
+        let h = Harness::new();
+        h.write_bytes("bom.txt", "\u{feff}a\r\nb\r\nc\r\n".as_bytes());
+        let args = json!({ "path": "bom.txt", "content": "a\nb\nc\n" });
+        let previews = preview(&args, &h.cx());
+        assert_eq!(previews.len(), 1);
+        assert_eq!((previews[0].current.as_deref(), previews[0].planned.as_deref()), (Some("a\nb\nc\n"), Some("a\nb\nc\n")));
+
+        let team = registry().open(&h.root);
+        team.upsert_person(Person { id: "peer".into(), name: "Alice".into(), handle: "alice".into() });
+        let change = FileChange {
+            path: "bom.txt".into(),
+            old_path: None,
+            kind: ChangeKind::Modified,
+            base: Some(FileText::new(b"a\nb\nc\n")),
+            current: Some(FileText::new(b"A\nb\nc\n")),
+        };
+        team.set_work("peer", crate::team::wire::WorkState {
+            repo: Default::default(),
+            branch: None,
+            head: "h".into(),
+            default_ref: None,
+            base: None,
+            ahead: 0,
+            behind: 0,
+            files: vec![change],
+            truncated: false,
+            at_ms: 0,
+        });
+        let found = team.overlaps("bom.txt", previews[0].current.as_deref(), previews[0].planned.as_deref());
+        registry().close(&h.root);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     #[test]

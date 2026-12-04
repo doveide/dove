@@ -232,6 +232,10 @@ pub fn register(cx: &mut App) {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| problems::ProblemsPanel::new(deps, window, cx)))
     });
+    register_panel(cx, crate::live_share::panel::PANEL_NAME, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| crate::live_share::panel::TeamPanel::new(deps, window, cx)))
+    });
     register_panel(cx, build::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| build::BuildPanel::new(deps, window, cx)))

@@ -10,8 +10,8 @@ use std::{
 };
 
 use dove_agent_model::{
-    AlsoFired, DroppedPartial, GuardAnswer, GuardFiring, GuardId, GuardKind, GuardProblem, GuardResponse, GuardStream,
-    GuardTrigger,
+    AlsoFired, Detector, DroppedPartial, GuardAnswer, GuardFiring, GuardId, GuardKind, GuardProblem, GuardResponse,
+    GuardStream, GuardTrigger,
 };
 use dove_flow::GuardRef;
 
@@ -218,6 +218,12 @@ impl Guards {
         self.on
     }
 
+    /// Whether a guard in force for this agent watches `detector` (so its
+    /// sightings are worth working out).
+    pub fn watches(&self, detector: Detector) -> bool {
+        self.on && self.guards.iter().any(|compiled| compiled.guard.detector == Some(detector) && compiled.applies_to(&self.who).is_ok())
+    }
+
     pub fn set_session(&mut self, session: Option<String>) {
         self.session = session;
     }
@@ -385,7 +391,12 @@ impl Guards {
                 if compiled.guard.detector != Some(sighting.detector) || sighting.count < compiled.guard.threshold {
                     continue;
                 }
-                if !self.may_fire(compiled, &sighting.key) || self.held.iter().any(|pending| pending.guard == index) {
+                // One firing per guard and step; the team guard's per file
+                // and teammate, so the correction names every one.
+                let held = self.held.iter().any(|pending| {
+                    pending.guard == index && (sighting.detector != Detector::TeamOverlap || pending.key() == sighting.key)
+                });
+                if !self.may_fire(compiled, &sighting.key) || held {
                     continue;
                 }
                 // DeepSeek markup removed from the reply: the DSML message,
@@ -589,6 +600,10 @@ fn summary_of(sighting: &Sighting) -> String {
         ToolCallAsText => "tool call written as text".into(),
         UnknownTool => format!("unknown tool `{}`", sighting.detail),
         DroppedPlan => format!("plan untouched for {} steps", sighting.count),
+        TeamOverlap => match sighting.key.rsplit_once('|') {
+            Some((path, _)) => format!("conflicts with a teammate's change to {path}"),
+            None => "conflicts with a teammate's change".into(),
+        },
     }
 }
 

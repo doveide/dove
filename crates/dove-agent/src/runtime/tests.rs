@@ -4808,3 +4808,6 @@ fn an_effort_the_user_pinned_holds_under_auto() {
 
 #[path = "edit_tests.rs"]
 mod edit_tests;
+
+#[path = "team_tests.rs"]
+mod team_tests;

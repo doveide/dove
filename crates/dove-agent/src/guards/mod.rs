@@ -40,6 +40,7 @@ pub mod replay;
 mod spec;
 mod stats;
 mod stream_args;
+pub(crate) mod team;
 #[cfg(test)]
 mod tests;
 
@@ -52,7 +53,7 @@ use std::{
 pub use dove_agent_model::{GuardId, GuardProblem, GuardStats, GuardStream};
 pub use load::{
     Catalog, Pack, catalog, delete_guard, flow_guards, personal_dir, project_dirs, save_guard, set_enabled, set_guards_enabled,
-    set_learning, set_pack_enabled,
+    set_learning, set_pack_enabled, set_team_ask_first, team_ask_first,
 };
 pub(crate) use load::stamp as load_stamp;
 pub use spec::{Guard, InterruptMode, Repeat, guard_file_text, parse_guard};
