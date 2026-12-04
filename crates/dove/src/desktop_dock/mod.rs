@@ -16,9 +16,12 @@
 //! - [`view`]: the bar, its panel, cards and toasts, and dragging.
 //! - [`overlay`]: the snap guides shown while dragging.
 //! - [`platform`]: the Win32 side (placement, region, focus, notifications).
+//! - [`watch`]: snapshots of every agent, for the rows and the events.
+//! - [`notices`]: system notifications where the dock is not offered.
 //! - [`page`]: `Settings · Desktop dock`.
 
 mod model;
+mod notices;
 mod overlay;
 mod page;
 pub(crate) mod platform;
@@ -26,6 +29,7 @@ pub(crate) mod ring;
 pub mod settings;
 pub(crate) mod snap;
 mod view;
+mod watch;
 
 use std::{sync::Arc, time::Instant};
 
@@ -35,6 +39,7 @@ pub use page::DesktopDockPage;
 pub use settings::DockSettings;
 
 use self::{
+    notices::SystemNotices,
     settings::ShowDock,
     view::{DockView, LINGER},
 };
@@ -61,9 +66,13 @@ impl Global for GlobalDock {}
 
 pub struct DesktopDock {
     settings: DockSettings,
-    /// Dove's main window, and whether it is minimized.
+    /// Dove's main window, whether it is minimized, and whether it is the
+    /// active window.
     main: Option<AnyWindowHandle>,
     main_hidden: bool,
+    main_active: bool,
+    /// System notifications, where the dock is not offered.
+    notices: Option<SystemNotices>,
     dock: Option<(AnyWindowHandle, Entity<DockView>)>,
     /// When an agent was last seen running.
     last_running: Option<Instant>,
@@ -82,10 +91,17 @@ impl DesktopDock {
                 settings,
                 main: None,
                 main_hidden: false,
+                main_active: false,
+                notices: (!platform::supported()).then(|| SystemNotices::new(&store, cx)),
                 dock: None,
                 last_running: None,
                 linger: None,
-                _subscriptions: vec![cx.observe(&store, |this: &mut Self, _, cx: &mut Context<Self>| this.sync_now(cx))],
+                _subscriptions: vec![cx.observe(&store, |this: &mut Self, store, cx: &mut Context<Self>| {
+                    this.sync_now(cx);
+                    if let Some(notices) = &mut this.notices {
+                        notices.refresh(&store, this.settings.notify, this.main, this.main_active, cx);
+                    }
+                })],
             }
         });
         cx.set_global(GlobalDock(dock));
@@ -103,9 +119,13 @@ impl DesktopDock {
             return;
         };
         let handle = window.window_handle();
-        dock.update(cx, |dock, _| {
+        dock.update(cx, |dock, cx| {
             dock.main = Some(handle);
             dock.main_hidden = !window.is_visible();
+            dock.main_active = window.is_window_active();
+            dock._subscriptions.push(cx.observe_window_activation(window, |dock, window, _| {
+                dock.main_active = window.is_window_active();
+            }));
         });
         // After the window is built: the dock may open a window of its own.
         cx.defer(Self::sync);

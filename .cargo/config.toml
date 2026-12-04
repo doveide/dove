@@ -17,3 +17,8 @@ CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
 # C/C++ with /MT too (whisper.cpp is the C++ one).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# `cargo run -p dove` on macOS starts dove from a dev app bundle, so system
+# notifications and the microphone work in dev builds (tools/dev/macos-run.sh).
+[target.'cfg(target_os = "macos")']
+runner = "tools/dev/macos-run.sh"
