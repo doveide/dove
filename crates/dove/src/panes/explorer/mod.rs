@@ -7,9 +7,9 @@
 //! (Enter makes it, nested paths and all; Esc or a click elsewhere cancels;
 //! a name that can't be used says why under the field), Rename (F2) edits
 //! the name in place and open files follow it, Delete (Del) moves the item
-//! to the Recycle Bin after asking, Duplicate copies it beside itself. The
-//! tree is read again at once after each, with the new or renamed item
-//! selected and in view. [`ops`] does the work without the UI.
+//! to the Recycle Bin (the Trash on macOS) after asking, Duplicate copies it
+//! beside itself. The tree is read again at once after each, with the new or
+//! renamed item selected and in view. [`ops`] does the work without the UI.
 
 mod ops;
 
@@ -61,7 +61,7 @@ actions!(
         NewFolder,
         /// Rename the selected file or folder in place.
         RenameEntry,
-        /// Move the selected file or folder to the Recycle Bin, after asking.
+        /// Move the selected file or folder to the Recycle Bin or the Trash, after asking.
         DeleteEntry,
     ]
 );
@@ -71,6 +71,9 @@ pub fn register(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("f2", RenameEntry, Some(CONTEXT)),
         KeyBinding::new("delete", DeleteEntry, Some(CONTEXT)),
+        // A Mac's Delete key is backspace; Finder moves to the Trash with Cmd+Delete.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-backspace", DeleteEntry, Some(CONTEXT)),
     ]);
     register_panel(cx, PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
@@ -700,7 +703,8 @@ impl ExplorerPanel {
         });
     }
 
-    /// Ask, then move `path` to the Recycle Bin and close its file panes.
+    /// Ask, then move `path` to the Recycle Bin or the Trash ([`ops::BIN`])
+    /// and close its file panes.
     fn delete(&mut self, path: PathBuf, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) || path == self.root(cx) {
             return;
@@ -717,15 +721,15 @@ impl ExplorerPanel {
                     .any(|panel| panel.read(cx).is_dirty())
             });
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            let mut detail = String::from(if is_dir {
-                "The folder and everything in it can be restored from the Recycle Bin."
+            let mut detail = if is_dir {
+                format!("The folder and everything in it can be restored from {}.", ops::BIN)
             } else {
-                "It can be restored from the Recycle Bin."
-            });
+                format!("It can be restored from {}.", ops::BIN)
+            };
             if unsaved {
                 detail.push_str(" Unsaved changes in its open tabs are lost.");
             }
-            let answer = Confirm::new(format!("Move {name} to the Recycle Bin?"))
+            let answer = Confirm::new(format!("Move {name} to {}?", ops::BIN))
                 .detail(detail)
                 .danger("Move")
                 .cancel("Cancel")
@@ -748,7 +752,7 @@ impl ExplorerPanel {
                             window,
                             cx,
                             NoticeLevel::Error,
-                            format!("Could not move {name} to the Recycle Bin: {err}"),
+                            format!("Could not move {name} to {}: {err}", ops::BIN),
                         ),
                     });
                 })
@@ -756,7 +760,7 @@ impl ExplorerPanel {
         });
     }
 
-    /// `path` went to the Recycle Bin: the tree forgets it and its tabs close.
+    /// `path` went to the Recycle Bin or the Trash: the tree forgets it and its tabs close.
     fn deleted(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded.retain(|open| !open.starts_with(&path));
         if self.selected.as_ref().is_some_and(|selected| selected.starts_with(&path)) {
@@ -1219,7 +1223,7 @@ fn entry_menu(
         let terminal = if is_dir { path.clone() } else { folder };
         menu = menu
             .separator()
-            .item(menu_item(this, "Reveal in File Explorer", IconName::ExternalLink, move |_, _, cx| {
+            .item(menu_item(this, ops::REVEAL, IconName::ExternalLink, move |_, _, cx| {
                 // The project folder opens; anything else is selected in
                 // its folder.
                 if clicked.is_some() {

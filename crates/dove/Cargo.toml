@@ -85,6 +85,9 @@ windows = { version = "0.62", features = [
 raw-window-handle = "0.6"
 core-graphics = "0.24"
 objc2 = "0.6"
+# The Trash the files block deletes to (src/panes/explorer/ops.rs); already
+# built for gpui.
+objc2-foundation = { version = "0.3", features = ["NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [build-dependencies]
 winresource = "0.1"

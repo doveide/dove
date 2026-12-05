@@ -1,7 +1,7 @@
 //! The Files panel's file operations without its UI: the folder a new item
 //! goes into, whether a typed name can be used, creating nested paths,
 //! copies, where open files go when a rename moves them, and the Recycle
-//! Bin.
+//! Bin (the Trash on macOS).
 
 use std::{
     fs, io,
@@ -220,11 +220,51 @@ pub(crate) fn recycle(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Only Windows has the Recycle Bin dove uses.
-#[cfg(not(windows))]
-pub(crate) fn recycle(_: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "there is no Recycle Bin on this system"))
+/// Move `path` (a file, or a folder with everything in it) to the Trash.
+#[cfg(target_os = "macos")]
+pub(crate) fn recycle(path: &Path) -> io::Result<()> {
+    trash(path).map(drop)
 }
+
+/// Move `path` to the Trash and say where it is there (the Trash renames an
+/// item whose name it already holds).
+#[cfg(target_os = "macos")]
+fn trash(path: &Path) -> io::Result<PathBuf> {
+    use objc2_foundation::{NSFileManager, NSURL};
+
+    let path = std::path::absolute(path)?;
+    // The file manager's objects are released when the pool ends: this runs
+    // on a background thread, which has none of its own.
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::from_file_path(&path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "macOS can't name this path"))?;
+        let mut trashed = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
+            .map_err(|err| io::Error::other(err.localizedDescription().to_string()))?;
+        trashed
+            .and_then(|url| url.to_file_path())
+            .ok_or_else(|| io::Error::other("macOS did not say where it went"))
+    })
+}
+
+/// dove moves items to the Recycle Bin on Windows and the Trash on macOS.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn recycle(_: &Path) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "dove can't move items to the Trash on this system yet"))
+}
+
+/// Where Delete moves an item, as the system names it.
+pub(crate) const BIN: &str = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
+
+/// The menu item that shows an item in the system's file manager.
+pub(crate) const REVEAL: &str = if cfg!(windows) {
+    "Reveal in File Explorer"
+} else if cfg!(target_os = "macos") {
+    "Reveal in Finder"
+} else {
+    "Open containing folder"
+};
 
 #[cfg(test)]
 mod tests {
@@ -344,6 +384,21 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("a.rs")).unwrap(), "fn a() {}");
         assert_eq!(fs::read_to_string(to.join("deep").join("b.rs")).unwrap(), "fn b() {}");
         assert!(copy_recursive(&from.join("a.rs"), &to.join("a.rs")).is_err(), "never over a file");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_deleted_item_is_in_the_trash_with_everything_in_it() {
+        let dir = scratch("trash");
+        let folder = dir.join("old code");
+        fs::create_dir_all(folder.join("deep")).unwrap();
+        fs::write(folder.join("deep").join("b.rs"), "fn b() {}").unwrap();
+        let trashed = trash(&folder).unwrap();
+        assert!(!folder.exists(), "it left the project");
+        assert_eq!(fs::read_to_string(trashed.join("deep").join("b.rs")).unwrap(), "fn b() {}");
+        assert!(trash(&folder).is_err(), "nothing is there to move any more");
+        let _ = fs::remove_dir_all(&trashed);
         let _ = fs::remove_dir_all(&dir);
     }
 

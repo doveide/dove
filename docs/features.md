@@ -620,8 +620,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder
   clicked, the clicked file's folder, or the top), Rename (F2), Duplicate (`name copy.ext`),
-  Delete (Del: moves it to the Recycle Bin after the in-app confirmation, Enter takes Move,
-  its open tabs close), Copy path / Copy relative path, Reveal in File Explorer, Open in
+  Delete (Del, or Cmd+Delete on macOS: moves it to the Recycle Bin, the Trash on macOS, after the in-app confirmation,
+  Enter takes Move, its open tabs close), Copy path / Copy relative path, Reveal in File
+  Explorer (Reveal in Finder on macOS), Open in
   terminal, and Open to the side for files; the ⋯ menu and an empty folder's buttons have New
   file / New folder too. New items and renames are named in a field in the tree, right where
   the item goes: Enter makes it (a path like `src/a/b.rs` makes the folders on the way and a
@@ -1029,7 +1030,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+\` | Toggle terminal dock |
 | Ctrl+\\ / Ctrl+Shift+\\ | Split focused pane right / down with a terminal |
 | Ctrl+B | Toggle the files block (in a path popover: pin that folder) |
-| F2 / Del (files block) | Rename the selected file or folder / move it to the Recycle Bin |
+| F2 / Del (files block) | Rename the selected file or folder / move it to the Recycle Bin (on macOS: the Trash, also with Cmd+Delete) |
 | Ctrl+Shift+G | Toggle git panel |
 | Ctrl+Alt+G | Git view: graph & stacks (history, line staging, stack); again: back to Code |
 | Esc (tool view) | Back to the code view (when the pane has no use for Esc) |
