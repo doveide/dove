@@ -73,6 +73,15 @@ actions!(
         FocusBlock7,
         FocusBlock8,
         FocusBlock9,
+        /// Show the tab after the focused block's, and the one before it
+        /// (wrapping around).
+        NextTab,
+        PreviousTab,
+        /// Focus the block beside the focused one.
+        FocusBlockLeft,
+        FocusBlockRight,
+        FocusBlockUp,
+        FocusBlockDown,
         /// Start Flock in a new agent block.
         NewAgent,
         /// The project's earlier agent chats, over the focused agent block.

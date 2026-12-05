@@ -21,7 +21,7 @@ use gpui_kit::component::{
     Placement, TitleBar, WindowExt as _,
     dock::{
         BasePanelView, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin,
-        InsertTarget, NodeId, PaneRef, PanelHandle, PanelId, panel_handle,
+        InsertTarget, NodeId, PaneNode, PaneRef, PanelHandle, PanelId, panel_handle,
     },
     notification::{Notification, NotificationType},
     v_flex,
@@ -163,6 +163,88 @@ struct Block {
     panels: Vec<PanelId>,
     /// The displayed tab.
     active: PanelId,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Direction {
+    /// The axis a split lays its panes along for this direction to cross.
+    fn axis(self) -> Axis {
+        match self {
+            Direction::Left | Direction::Right => Axis::Horizontal,
+            Direction::Up | Direction::Down => Axis::Vertical,
+        }
+    }
+
+    fn forward(self) -> bool {
+        matches!(self, Direction::Right | Direction::Down)
+    }
+}
+
+/// The tab group beside the tab group `from` in `direction`, within one
+/// region's layout.
+fn neighbor(root: &PaneNode, from: NodeId, direction: Direction) -> Option<NodeId> {
+    enum Search {
+        Absent,
+        /// `from` is in this node, with nothing beside it there.
+        Inside,
+        Found(NodeId),
+    }
+    fn search(node: &PaneNode, from: NodeId, direction: Direction) -> Search {
+        let PaneRef::Split { axis, children, .. } = node.kind() else {
+            return if node.id() == from { Search::Inside } else { Search::Absent };
+        };
+        for (ix, child) in children.iter().enumerate() {
+            match search(child, from, direction) {
+                Search::Absent => {}
+                Search::Found(node) => return Search::Found(node),
+                Search::Inside => {
+                    let beside = if axis != direction.axis() {
+                        None
+                    } else if direction.forward() {
+                        children.get(ix + 1)
+                    } else {
+                        ix.checked_sub(1).and_then(|ix| children.get(ix))
+                    };
+                    return beside.map_or(Search::Inside, |beside| Search::Found(edge(beside, direction)));
+                }
+            }
+        }
+        Search::Absent
+    }
+    match search(root, from, direction) {
+        Search::Found(node) => Some(node),
+        Search::Absent | Search::Inside => None,
+    }
+}
+
+/// The tab group of `node` reached first when entering it in `direction`.
+fn edge(node: &PaneNode, direction: Direction) -> NodeId {
+    let PaneRef::Split { axis, children, .. } = node.kind() else {
+        return node.id();
+    };
+    let far = axis == direction.axis() && !direction.forward();
+    let child = if far { children.last() } else { children.first() };
+    child.map_or(node.id(), |child| edge(child, direction))
+}
+
+/// The region beside `placement` in `direction`: the side docks flank the
+/// centre, the bottom dock lies under all three.
+fn region_beside(placement: DockPlacement, direction: Direction) -> Option<DockPlacement> {
+    Some(match (placement, direction) {
+        (DockPlacement::Center, Direction::Left) => DockPlacement::Left,
+        (DockPlacement::Center, Direction::Right) => DockPlacement::Right,
+        (DockPlacement::Left, Direction::Right) | (DockPlacement::Right, Direction::Left) => DockPlacement::Center,
+        (DockPlacement::Bottom, Direction::Up) => DockPlacement::Center,
+        (DockPlacement::Left | DockPlacement::Center | DockPlacement::Right, Direction::Down) => DockPlacement::Bottom,
+        _ => return None,
+    })
 }
 
 /// The id a block's chip carries. Tab groups are identified by their layout
@@ -1698,6 +1780,51 @@ impl Workspace {
             return;
         };
         self.close_transient(window, cx);
+        self.focus_panel(active, window, cx);
+    }
+
+    /// Show the tab after (or before) the focused block's, wrapping around.
+    fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.focused_panel(window, cx).map(|panel| panel.panel_id(cx)) else {
+            return;
+        };
+        let Some(block) = self.blocks.iter().find(|block| block.panels.contains(&panel)) else {
+            return;
+        };
+        let tabs = block.panels.len();
+        let Some(ix) = block.panels.iter().position(|tab| *tab == block.active) else {
+            return;
+        };
+        let target = block.panels[(ix + if forward { 1 } else { tabs - 1 }) % tabs];
+        if target != block.active {
+            self.focus_panel(target, window, cx);
+        }
+    }
+
+    /// Focus the block beside the focused one: in its region's layout, or
+    /// the open region next to it.
+    fn focus_beside(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.focused_panel(window, cx).map(|panel| panel.panel_id(cx)) else {
+            return;
+        };
+        let Some((placement, node)) = self.locate(panel, cx) else {
+            return;
+        };
+        let dock = self.dock_area.read(cx);
+        let target = dock
+            .layout(placement)
+            .and_then(|tree| neighbor(tree.root(), node, direction))
+            .or_else(|| {
+                let region = region_beside(placement, direction)?;
+                let open = region == DockPlacement::Center || dock.is_dock_open(region);
+                open.then(|| dock.layout(region).map(|tree| edge(tree.root(), direction))).flatten()
+            });
+        let Some(active) = target
+            .and_then(|node| self.blocks.iter().find(|block| block.node == node))
+            .map(|block| block.active)
+        else {
+            return;
+        };
         self.focus_panel(active, window, cx);
     }
 
@@ -4108,6 +4235,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusBlock7, window, cx| this.focus_block(6, window, cx)))
             .on_action(cx.listener(|this, _: &FocusBlock8, window, cx| this.focus_block(7, window, cx)))
             .on_action(cx.listener(|this, _: &FocusBlock9, window, cx| this.focus_block(8, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::NextTab, window, cx| this.cycle_tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::PreviousTab, window, cx| this.cycle_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::FocusBlockLeft, window, cx| this.focus_beside(Direction::Left, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::FocusBlockRight, window, cx| this.focus_beside(Direction::Right, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::FocusBlockUp, window, cx| this.focus_beside(Direction::Up, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::FocusBlockDown, window, cx| this.focus_beside(Direction::Down, window, cx)))
             .on_action(cx.listener(|this, _: &NewTerminal, window, cx| this.new_terminal(window, cx)))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.split(Placement::Right, window, cx)

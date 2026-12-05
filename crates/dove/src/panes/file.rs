@@ -49,7 +49,9 @@ use crate::{
         debug::{self as debugger, editor::EditorDebug},
     },
     project::{NoticeLevel, Project, ProjectEvent},
+    first_run::keymap,
     theme::tokens,
+    vim::{self, Vim},
     workspace::notify,
 };
 
@@ -120,6 +122,10 @@ pub struct FilePanel {
     /// Breakpoints, the execution line and inline values (the debugger).
     debug: EditorDebug,
     diff_task: Option<Task<()>>,
+    /// Modal editing, while the Vim preset is on.
+    vim: Vim,
+    /// Types the `j` Vim holds back for `jk` when no key follows it.
+    jk_flush: Option<Task<()>>,
     tools: Tools,
     _subscriptions: Vec<Subscription>,
 }
@@ -234,6 +240,19 @@ impl FilePanel {
         if lsp.is_some() {
             subscriptions.extend(Self::observe_lsp(cx));
         }
+        // The Vim preset: a key pressed in this pane's editor goes to Vim
+        // first, before any binding.
+        let weak = cx.weak_entity();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let Some(this) = weak.upgrade() else { return };
+            if !keymap::vim_editing(cx) || !this.read(cx).editor.read(cx).focus_handle(cx).is_focused(window) {
+                return;
+            }
+            if this.update(cx, |this, cx| this.vim_key(&event.keystroke, window, cx)) {
+                cx.stop_propagation();
+            }
+        }));
+        subscriptions.push(cx.observe_global::<keymap::VimEditing>(|this, cx| this.sync_vim(cx)));
         let name: SharedString = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -287,6 +306,8 @@ impl FilePanel {
             problems,
             debug,
             diff_task: None,
+            vim: Vim::default(),
+            jk_flush: None,
             tools,
             _subscriptions: subscriptions,
         };
@@ -295,6 +316,7 @@ impl FilePanel {
         this.debug.sync(&this.path, &this.editor, cx);
         this.lsp_status = this.lsp.as_ref().and_then(|lsp| lsp.status_label(cx));
         this.lsp_missing = this.lsp.as_ref().is_some_and(|lsp| lsp.missing(cx).is_some());
+        this.sync_vim(cx);
         let id = cx.entity_id();
         cx.on_release(move |_, _| server_bar::forget(id)).detach();
         this
@@ -892,6 +914,85 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// Start over in normal mode, or leave Vim, as the preset says.
+    fn sync_vim(&mut self, cx: &mut Context<Self>) {
+        self.vim.reset();
+        self.jk_flush = None;
+        let block = keymap::vim_editing(cx);
+        self.editor.update(cx, |editor, cx| editor.set_block_caret(block, cx));
+    }
+
+    /// A key pressed in the editor under the Vim preset: whether Vim took
+    /// it (it then goes no further).
+    fn vim_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let outcome = {
+            let editor = self.editor.read(cx);
+            let view = vim::View {
+                text: editor.text(),
+                selection: editor.selected_range(),
+                reversed: editor.is_selection_reversed(),
+            };
+            let clipboard = || cx.read_from_clipboard().and_then(|item| item.text());
+            self.vim.key(vim::Key::of(keystroke), &view, &clipboard)
+        };
+        self.apply_vim(outcome, window, cx)
+    }
+
+    /// The `j` held back for `jk` is typed: nothing followed it.
+    fn flush_vim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let outcome = {
+            let editor = self.editor.read(cx);
+            let view = vim::View {
+                text: editor.text(),
+                selection: editor.selected_range(),
+                reversed: editor.is_selection_reversed(),
+            };
+            self.vim.flush(&view)
+        };
+        self.apply_vim(outcome, window, cx);
+    }
+
+    fn apply_vim(&mut self, outcome: vim::Outcome, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let vim::Outcome { handled, edit, history, selection, yank, command, wait } = outcome;
+        let normal = self.vim.mode() == vim::Mode::Normal;
+        let (shown, reversed) = self.editor.update(cx, |editor, cx| {
+            if let Some(edit) = edit {
+                editor.set_selected_range(edit.range, cx);
+                editor.replace(edit.text, window, cx);
+            }
+            let selection = match history {
+                Some(history) => {
+                    match history {
+                        vim::History::Undo(count) => (0..count).for_each(|_| editor.undo(&input::Undo, window, cx)),
+                        vim::History::Redo(count) => (0..count).for_each(|_| editor.redo(&input::Redo, window, cx)),
+                    }
+                    let cursor = vim::rest(editor.text(), editor.selected_range().start);
+                    Some((cursor..cursor, false))
+                }
+                None => selection,
+            };
+            if let Some((range, reversed)) = selection {
+                editor.set_selected_range_with_direction(range, reversed, cx);
+            }
+            editor.set_block_caret(normal, cx);
+            (editor.selected_range(), editor.is_selection_reversed())
+        });
+        self.vim.showed(shown, reversed);
+        if let Some(text) = yank {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if let Some(command) = command {
+            window.dispatch_action(vim_action(command), cx);
+        }
+        self.jk_flush = wait.then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(vim::JK_TIMEOUT).await;
+                let _ = this.update_in(cx, |this, window, cx| this.flush_vim(window, cx));
+            })
+        });
+        handled
+    }
+
     /// The file's folders, its icon and name, then the definition the cursor
     /// is in (`{} Queue::submit`), from the highlighter's syntax tree.
     fn render_breadcrumb(&self, cx: &App) -> Div {
@@ -948,6 +1049,41 @@ impl FilePanel {
                             .child(symbol),
                     )
             })
+            .when(keymap::vim_editing(cx) && !self.rendered && self.load_error.is_none(), |this| {
+                let mode = self.vim.mode();
+                this.child(div().flex_1()).child(
+                    div()
+                        .flex_none()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(if mode == vim::Mode::Normal { t.text_muted } else { t.text_secondary })
+                        .child(mode.label()),
+                )
+            })
+    }
+}
+
+/// The action a Vim key's command runs.
+fn vim_action(command: vim::Command) -> Box<dyn Action> {
+    use crate::actions;
+    match command {
+        vim::Command::Save => Box::new(SaveFile),
+        vim::Command::FileFinder => Box::new(actions::FileFinder),
+        vim::Command::CopyPath => Box::new(CopyPath),
+        vim::Command::CopyRelativePath => Box::new(CopyRelativePath),
+        vim::Command::FindReferences => Box::new(FindReferences),
+        vim::Command::QuickFix => Box::new(QuickFix),
+        vim::Command::ToggleExplorer => Box::new(actions::ToggleExplorer),
+        vim::Command::ToggleTerminal => Box::new(actions::ToggleTerminalDock),
+        vim::Command::ToggleGitPanel => Box::new(actions::ToggleGitPanel),
+        vim::Command::AskAgent => Box::new(AskAgentAboutSelection),
+        vim::Command::Search => Box::new(input::Search),
+        vim::Command::NextTab => Box::new(actions::NextTab),
+        vim::Command::PreviousTab => Box::new(actions::PreviousTab),
+        vim::Command::FocusLeft => Box::new(actions::FocusBlockLeft),
+        vim::Command::FocusDown => Box::new(actions::FocusBlockDown),
+        vim::Command::FocusUp => Box::new(actions::FocusBlockUp),
+        vim::Command::FocusRight => Box::new(actions::FocusBlockRight),
     }
 }
 

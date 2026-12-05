@@ -613,7 +613,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   MCP servers other tools have that Flock lacks, added to it in one click), the languages (compilers and
   tools found; a missing one installs with winget
   or npm), the theme (Dusk, Ivory or matching Windows), the pace and the keys (Dove, VS Code,
-  JetBrains, or Vim's window keys). Then open a folder, clone a repository or connect to a
+  JetBrains, or Vim: modal editing in files and Vim's window keys). Then open a folder, clone a repository or connect to a
   host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
   is saved as it is made; settings from before the first run existed count as done.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
@@ -1051,3 +1051,33 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Shift+C / Ctrl+Shift+V, Shift+Insert (terminal) | Copy / paste |
 | Shift+PageUp / PageDown (terminal) | Scroll back |
 
+### Vim preset
+
+With the Vim preset, a file's editor is modal: it opens in normal mode with a block caret, and
+the pane's header shows the mode. Other inputs (the terminal, the commit box, the agent composer)
+are unchanged.
+
+| Keys | Command |
+| --- | --- |
+| `i a I A o O`, `Esc` or `jk` | Insert mode, and back to normal mode |
+| `v` / `V` | Visual / visual-line mode (a mouse selection is a visual one) |
+| `h j k l`, `w b e W B E`, `0 ^ $`, `gg G`, `f t F T ; ,` | Motions, with a count (`3w`, `12G`) |
+| `d c y > <` + motion, `dd cc yy >> <<`, `x D C` | Delete, change, yank, indent, outdent |
+| `p` / `P` | Paste after / before the cursor. Yanks and deletes use the system clipboard |
+| `u` / Ctrl+R | Undo / redo |
+| Tab / Backspace (visual) | Indent / outdent the selected lines |
+| `/` | The editor's search bar |
+| `H` / `L` | Previous / next tab of the block |
+| Ctrl+H / J / K / L (macOS) | Focus the block to the left / below / above / right |
+| Space `s`, `q`, `S` | Save |
+| Space `ff`, `fb`, `e` | Flight sheet: files |
+| Space `yf` / `yr` | Copy the file's path / relative path |
+| Space `yg`, `ya` | Copy the whole file |
+| Space `va` | Select every line |
+| Space `gr`, `fd` | References |
+| Space `la` | Quick fix |
+| Space `b` / `.` / `gv` | Files block / terminal dock / git panel |
+| Space `as` (visual) | Ask the agent about the selection |
+| Ctrl+W then `v` / `s` / `q` / `o` / `n` | Split right / down, close, zoom, new terminal |
+
+Not there: text objects (`iw`, `i(`), `.` repeat, marks, registers, macros and the `:` command line.
