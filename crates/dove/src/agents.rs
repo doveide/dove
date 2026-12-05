@@ -314,12 +314,15 @@ impl AgentStore {
                 | AgentSessionEvent::ItemsRemoved(_)
                 | AgentSessionEvent::ItemChanged(_)
                 | AgentSessionEvent::TextAppended(_)
-                | AgentSessionEvent::StatusChanged
                 | AgentSessionEvent::QueueChanged
                 | AgentSessionEvent::CompactionChanged
                 | AgentSessionEvent::FlockChanged
                 | AgentSessionEvent::FlowChanged
                 | AgentSessionEvent::Message(_) => {}
+                // Whoever announces a finish (the desktop dock, system
+                // notifications) has to have seen the session working: a
+                // turn without a tool reports nothing else on the way.
+                AgentSessionEvent::StatusChanged => cx.notify(),
                 // Settings › Guards lists the open chats' latest firings.
                 AgentSessionEvent::GuardsChanged => cx.notify(),
             }
