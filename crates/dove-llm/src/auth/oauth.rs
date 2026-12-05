@@ -450,36 +450,37 @@ pub(crate) fn run_callback_flow<T>(
         (Some(server), None) => format!("http://{}:{}{}", callback.hostname, server.port, callback.path),
         (None, None) => callback.fixed_redirect(),
     };
-    let receiver = native_receiver(callback, &redirect_uri, ui);
-    let (url, instructions) = authorize(&state, &redirect_uri)?;
-    let done = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel();
-    let outcome = thread::scope(|scope| {
-        let (state, done, redirect) = (state.as_str(), &done, redirect_uri.as_str());
-        if let Some(server) = &server {
-            let server_tx = tx.clone();
-            scope.spawn(move || server.serve(&callback.path, state, done, &server_tx));
-        }
-        if let Some(receiver) = &receiver {
-            let native_tx = tx.clone();
-            scope.spawn(move || wait_native(receiver, redirect, state, done, &native_tx));
-        }
-        ui.open_url(&url);
-        ui.progress(if server.is_some() || receiver.is_some() {
-            "Waiting for browser authentication..."
-        } else {
-            "Waiting for the pasted authorization code..."
-        });
-        let paste_tx = tx.clone();
-        let instructions = instructions.as_str();
-        scope.spawn(move || paste_loop(ui, instructions, state, done, &paste_tx));
-        drop(tx);
-        let outcome = rx.recv_timeout(LOGIN_TIMEOUT);
-        done.store(true, Ordering::SeqCst);
-        ui.dismiss_prompt();
-        outcome
-    });
-    drop(receiver);
+    let outcome = {
+        let receiver = native_receiver(callback, &redirect_uri, ui);
+        let (url, instructions) = authorize(&state, &redirect_uri)?;
+        let done = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let (state, done, redirect) = (state.as_str(), &done, redirect_uri.as_str());
+            if let Some(server) = &server {
+                let server_tx = tx.clone();
+                scope.spawn(move || server.serve(&callback.path, state, done, &server_tx));
+            }
+            if let Some(receiver) = &receiver {
+                let native_tx = tx.clone();
+                scope.spawn(move || wait_native(receiver, redirect, state, done, &native_tx));
+            }
+            ui.open_url(&url);
+            ui.progress(if server.is_some() || receiver.is_some() {
+                "Waiting for browser authentication..."
+            } else {
+                "Waiting for the pasted authorization code..."
+            });
+            let paste_tx = tx.clone();
+            let instructions = instructions.as_str();
+            scope.spawn(move || paste_loop(ui, instructions, state, done, &paste_tx));
+            drop(tx);
+            let outcome = rx.recv_timeout(LOGIN_TIMEOUT);
+            done.store(true, Ordering::SeqCst);
+            ui.dismiss_prompt();
+            outcome
+        })
+    };
     let (code, returned_state) = match outcome {
         Ok(Outcome::Code { code, state }) => (code, state),
         Ok(Outcome::Denied(message)) => bail!("{message}"),
