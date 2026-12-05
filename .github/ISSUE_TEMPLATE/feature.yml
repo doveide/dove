@@ -1,0 +1,38 @@
+name: Feature request
+description: Something dove should do, or do better
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: What you are trying to do, and how dove gets in the way or falls short today.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What dove should do. Describe what you would see and do, not how to build it.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Leave empty when it applies everywhere.
+      multiple: true
+      options:
+        - Windows
+        - macOS
+        - Linux
+  - type: textarea
+    id: where
+    attributes:
+      label: Where
+      description: The part of dove (a pane, a setting, a crate or file), if you know it.
+  - type: textarea
+    id: done-when
+    attributes:
+      label: Done when
+      description: How someone could tell it is finished. One or two things to try.

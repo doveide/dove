@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/doveide/dove/security/advisories/new
+    about: Report it privately, never in a public issue.
+  - name: Question, or something to show
+    url: https://discord.gg/doveai
+    about: Ask on Discord.
