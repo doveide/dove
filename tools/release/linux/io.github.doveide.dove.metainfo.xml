@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.doveide.dove</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>dove</name>
+  <summary>Code editor with a built-in agent team</summary>
+  <description>
+    <p>dove is a native code editor with language servers, a debugger, an integrated terminal, and Git tools.</p>
+    <p>Its agent team, Flock, can plan changes, run builds and tests, and hand the results back for review.</p>
+  </description>
+  <launchable type="desktop-id">dove.desktop</launchable>
+  <url type="homepage">https://github.com/doveide/dove</url>
+  <url type="bugtracker">https://github.com/doveide/dove/issues</url>
+  <developer_name>dove contributors</developer_name>
+  <content_rating type="oars-1.1" />
+</component>

@@ -5,9 +5,9 @@
 //! 2. Where the browser lands ([`CallbackSpec`]): a loopback listener on the
 //!    flow's port and host (`localhost` binds IPv4 and IPv6), falling back to
 //!    a random port where the provider allows it; or no listener for
-//!    redirects that never reach this machine (`vscode://`, `zcode://`),
-//!    where a custom scheme can be caught by registering dove as its handler
-//!    while the login waits ([`super::scheme`]).
+//!    redirects that never reach this machine (`vscode://`, `zcode://`).
+//!    A native handler can catch some of those redirects while the login
+//!    waits ([`super::scheme`]).
 //! 3. The authorization URL goes to [`LoginUi::open_url`]; at the same time
 //!    [`LoginUi::prompt_paste`] accepts the final redirect URL or the code,
 //!    for browsers that can't reach this machine. First valid answer wins.
@@ -263,8 +263,7 @@ pub(crate) struct CallbackSpec {
     /// No listener: the redirect never reaches this machine's loopback, so
     /// the user pastes it (or the native receiver catches it).
     pub manual_only: bool,
-    /// Register dove for a custom-scheme redirect while the login waits
-    /// ([`super::scheme`]).
+    /// Listen for a custom-scheme redirect while the login waits ([`super::scheme`]).
     pub native_scheme: bool,
 }
 
@@ -451,36 +450,37 @@ pub(crate) fn run_callback_flow<T>(
         (Some(server), None) => format!("http://{}:{}{}", callback.hostname, server.port, callback.path),
         (None, None) => callback.fixed_redirect(),
     };
-    let receiver = native_receiver(callback, &redirect_uri, ui);
-    let (url, instructions) = authorize(&state, &redirect_uri)?;
-    let done = AtomicBool::new(false);
-    let (tx, rx) = mpsc::channel();
-    let outcome = thread::scope(|scope| {
-        let (state, done, redirect) = (state.as_str(), &done, redirect_uri.as_str());
-        if let Some(server) = &server {
-            let server_tx = tx.clone();
-            scope.spawn(move || server.serve(&callback.path, state, done, &server_tx));
-        }
-        if let Some(receiver) = &receiver {
-            let native_tx = tx.clone();
-            scope.spawn(move || wait_native(receiver, redirect, state, done, &native_tx));
-        }
-        ui.open_url(&url);
-        ui.progress(if server.is_some() || receiver.is_some() {
-            "Waiting for browser authentication..."
-        } else {
-            "Waiting for the pasted authorization code..."
-        });
-        let paste_tx = tx.clone();
-        let instructions = instructions.as_str();
-        scope.spawn(move || paste_loop(ui, instructions, state, done, &paste_tx));
-        drop(tx);
-        let outcome = rx.recv_timeout(LOGIN_TIMEOUT);
-        done.store(true, Ordering::SeqCst);
-        ui.dismiss_prompt();
-        outcome
-    });
-    drop(receiver);
+    let outcome = {
+        let receiver = native_receiver(callback, &redirect_uri, ui);
+        let (url, instructions) = authorize(&state, &redirect_uri)?;
+        let done = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let (state, done, redirect) = (state.as_str(), &done, redirect_uri.as_str());
+            if let Some(server) = &server {
+                let server_tx = tx.clone();
+                scope.spawn(move || server.serve(&callback.path, state, done, &server_tx));
+            }
+            if let Some(receiver) = &receiver {
+                let native_tx = tx.clone();
+                scope.spawn(move || wait_native(receiver, redirect, state, done, &native_tx));
+            }
+            ui.open_url(&url);
+            ui.progress(if server.is_some() || receiver.is_some() {
+                "Waiting for browser authentication..."
+            } else {
+                "Waiting for the pasted authorization code..."
+            });
+            let paste_tx = tx.clone();
+            let instructions = instructions.as_str();
+            scope.spawn(move || paste_loop(ui, instructions, state, done, &paste_tx));
+            drop(tx);
+            let outcome = rx.recv_timeout(LOGIN_TIMEOUT);
+            done.store(true, Ordering::SeqCst);
+            ui.dismiss_prompt();
+            outcome
+        })
+    };
     let (code, returned_state) = match outcome {
         Ok(Outcome::Code { code, state }) => (code, state),
         Ok(Outcome::Denied(message)) => bail!("{message}"),
@@ -521,8 +521,9 @@ fn wait_native(
     tx: &mpsc::Sender<Outcome>,
 ) {
     while !done.load(Ordering::SeqCst) {
-        if let Some(url) = receiver.take() {
-            let _ = tx.send(parse_native_callback(&url, redirect_uri, state));
+        // The desktop may deliver a redirect from an earlier login. Keep waiting.
+        if let Some(outcome) = receiver.take().and_then(|url| parse_native_callback(&url, redirect_uri, state)) {
+            let _ = tx.send(outcome);
             return;
         }
         thread::sleep(Duration::from_millis(100));
@@ -531,28 +532,28 @@ fn wait_native(
 
 /// A native callback: it must target the advertised redirect and carry our
 /// state; `authCode` counts as `code`.
-fn parse_native_callback(url: &str, redirect_uri: &str, state: &str) -> Outcome {
+fn parse_native_callback(url: &str, redirect_uri: &str, state: &str) -> Option<Outcome> {
     let target = |url: &str| -> String {
         let base = url.split(['?', '#']).next().unwrap_or(url);
         base.to_ascii_lowercase()
     };
     if target(url) != target(redirect_uri) {
-        return Outcome::Denied("The OAuth application returned an unexpected callback target".into());
+        return None;
     }
     let query = url.split_once('?').map_or("", |(_, query)| query.split('#').next().unwrap_or(query));
     let pairs = parse_query(query);
     let returned = query_value(&pairs, "state").unwrap_or("");
     if !state.is_empty() && returned != state {
-        return Outcome::Denied("State mismatch; possible CSRF attempt".into());
+        return None;
     }
     if let Some(error) = query_value(&pairs, "error").filter(|error| !error.is_empty()) {
         let description = query_value(&pairs, "error_description").filter(|text| !text.is_empty()).unwrap_or(error);
-        return Outcome::Denied(format!("Authorization failed: {description}"));
+        return Some(Outcome::Denied(format!("Authorization failed: {description}")));
     }
-    match query_value(&pairs, "code").or_else(|| query_value(&pairs, "authCode")).filter(|code| !code.is_empty()) {
+    Some(match query_value(&pairs, "code").or_else(|| query_value(&pairs, "authCode")).filter(|code| !code.is_empty()) {
         Some(code) => Outcome::Code { code: code.to_owned(), state: returned.to_owned() },
         None => Outcome::Denied("The OAuth application's callback has no authorization code".into()),
-    }
+    })
 }
 
 fn paste_loop(ui: &dyn LoginUi, instructions: &str, state: &str, done: &AtomicBool, tx: &mpsc::Sender<Outcome>) {
@@ -804,6 +805,22 @@ fn run_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_callback_checks_target_and_state_before_accepting_code() {
+        let redirect = "zcode://zai-auth/callback";
+        let parse = |url| parse_native_callback(url, redirect, "current");
+        assert!(parse("zcode://other/callback?authCode=code&state=current").is_none());
+        assert!(parse("zcode://zai-auth/callback?authCode=code&state=stale").is_none());
+        assert!(matches!(
+            parse("ZCODE://zai-auth/callback?authCode=a%2Bb&state=current"),
+            Some(Outcome::Code { code, state }) if code == "a+b" && state == "current"
+        ));
+        assert!(matches!(
+            parse("zcode://zai-auth/callback?error=denied&state=current"),
+            Some(Outcome::Denied(_))
+        ));
+    }
 
     #[test]
     fn pkce_challenge_is_s256_of_the_verifier() {

@@ -33,12 +33,14 @@ provider. Free and open source.
 **90+** providers · **15+** languages with language servers · **8** test runners · **6** debug adapters · **0** accounts
 
 > [!NOTE]
-> dove runs on Windows 10 and 11. **dove v2**, a rebuild on our own GPU renderer with a new design,
-> is in the works and will land in this repository when it's ready.
+> dove runs on Windows 10 and 11, Apple Silicon Macs, and Linux (x86-64 and ARM64).
+> **dove v2**, a rebuild on our own GPU renderer with a new design, is in the works
+> and will land in this repository when it's ready.
 
 ## Contents
 
 - [Install on macOS](#install-on-macos)
+- [Install on Linux](#install-on-linux)
 - [Build and run](#build-and-run)
 - [What it does](#what-it-does)
   - [01 · A team, not a chat box](#01--a-team-not-a-chat-box)
@@ -76,10 +78,51 @@ Then open a folder from a terminal with `dove .` (`dove --help` for more). Homeb
 `dove` command on your PATH; with the `.dmg`, choose **dove › Install "dove" Command…** once. It
 hands the folder to the running dove, or starts dove and gives the terminal back.
 
+## Install on Linux
+
+Linux downloads are available on [Releases](https://github.com/doveide/dove/releases). The x86-64
+build targets Ubuntu 22.04 or newer; ARM64 targets Ubuntu 24.04 or newer. Both formats use the
+host's system libraries (ALSA, FreeType, Fontconfig, XCB, xkbcommon) and Vulkan driver.
+
+### Run without installing
+
+Download `dove-<version>-linux-<arch>.AppImage` (`x86_64` or `aarch64`), mark it executable,
+and run it:
+
+```sh
+image=dove-0.1.0-linux-x86_64.AppImage  # use the filename you downloaded
+chmod +x "$image"
+./"$image" /path/to/project
+```
+
+If FUSE is unavailable, run `./"$image" --appimage-extract-and-run /path/to/project`.
+Running the AppImage alone does not install a menu entry or register browser callbacks.
+
+### Install the tarball for desktop integration
+
+Download `dove-<version>-linux-<arch>.tar.gz` for your architecture:
+
+```sh
+archive=dove-0.1.0-linux-x86_64.tar.gz  # use the filename you downloaded
+tar xzf "$archive"
+cd "${archive%.tar.gz}"
+sudo install -Dm755 bin/dove /usr/local/bin/dove
+sudo cp -r share/. /usr/local/share/
+```
+
+Open **dove** from your application menu or run `dove /path/to/project`. You can also run
+`bin/dove` directly from the extracted archive without installing it. For readable debugger
+backtraces, keep `bin/dove.debug` next to the executable (or install it as `/usr/local/bin/dove.debug`).
+
+To use dove for Z.AI browser callbacks, select dove when prompted by the browser. If your
+desktop already routes `zcode://` to another app, you can keep it and paste the redirect URL
+into dove, or explicitly switch the default with `xdg-mime default dove.desktop x-scheme-handler/zcode`.
+
 ## Build and run
 
-You need Rust 1.85 or newer with the MSVC toolchain, and the Windows SDK (for `fxc.exe` and
-`rc.exe`; it comes with Visual Studio's C++ workload).
+Use the current stable Rust toolchain. On Windows, use MSVC and install the Windows SDK (for
+`fxc.exe` and `rc.exe`; it comes with Visual Studio's C++ workload). For Linux build dependencies,
+see [the release instructions](tools/release/README.md#linux).
 
 ```sh
 git clone https://github.com/doveide/dove

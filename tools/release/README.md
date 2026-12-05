@@ -1,4 +1,6 @@
-# release: dove for Apple Silicon
+# Release: dove for macOS and Linux
+
+## macOS
 
 ```sh
 tools/release/bundle-mac.sh        # target/macos: dove.app, .dmg, .zip, .dSYM.zip, SHA256SUMS
@@ -9,16 +11,45 @@ tools/release/bundle-mac.sh        # target/macos: dove.app, .dmg, .zip, .dSYM.z
 packs the downloads. Without `MACOS_SIGNING_IDENTITY` the signature is ad-hoc; with it the app is
 signed with the hardened runtime, notarized and stapled (see the script's header for the variables).
 
+## Linux
+
+On x86-64 or ARM64 Linux, use the current stable Rust toolchain and install the dependencies
+listed in the Linux job in [release.yml](../../.github/workflows/release.yml), then run:
+
+```sh
+tools/release/bundle-linux.sh
+```
+
+The native `dove-<version>-linux-<arch>.tar.gz` in `target/linux` contains `bin/dove`,
+`bin/dove.debug`, and the files for desktop integration. To repackage an existing build
+without rebuilding, pass `--binary /path/to/dove`; the ELF must still have its debug line tables
+(`CARGO_PROFILE_RELEASE_STRIP=none`).
+
+To make the single-file AppImage from that tarball without rebuilding dove:
+
+```sh
+tools/release/bundle-appimage.sh target/linux/dove-0.1.0-linux-x86_64.tar.gz  # use your tarball's filename
+```
+
+The script downloads and verifies the AppImage builder and runtime, then writes
+`dove-<version>-linux-<arch>.AppImage` next to the tarball. The tarball remains the source of the
+matching `dove.debug` symbols. See [Install on Linux](../../README.md#install-on-linux) for
+launch and desktop integration instructions.
+
 ## Cutting a release
 
 1. Set `version` in the workspace `Cargo.toml`, commit.
 2. `git tag v0.2.0 && git push origin v0.2.0`.
 
-`.github/workflows/release.yml` checks the tag against the version, runs `bundle-mac.sh` on a
-`macos-15` runner, publishes a GitHub Release with the `.dmg`, `.zip`, dSYM and `SHA256SUMS`, and
+The [release workflow](../../.github/workflows/release.yml) checks the tag against the workspace
+version, builds on macOS (Apple Silicon), Ubuntu 22.04 (x86-64), and Ubuntu 24.04 (ARM64), then
+publishes all packages and their checksums in one GitHub Release. For a stable tag, it also
 writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
 [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
 is a pre-release and leaves the cask alone.
+
+Pull requests that change release tooling also build and smoke-test the x86-64 packages on
+Ubuntu 22.04. The packages are workflow artifacts only; pull requests do not publish releases.
 
 ## Secrets
 
