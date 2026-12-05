@@ -2768,7 +2768,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The files block moved `path` to the Recycle Bin: its file panes (and
+    /// The files block moved `path` to the Recycle Bin or the Trash: its file panes (and
     /// those of the files in it) close, unsaved or not.
     pub(crate) fn close_files_under(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         for panel in self.file_panels_under(path, cx) {
