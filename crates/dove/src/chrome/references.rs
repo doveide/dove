@@ -1,5 +1,7 @@
 //! The references popover: every place the language server says a symbol
-//! is used, as a glass list under it (the quick-fix menu's look).
+//! is used, as a glass list under it (the quick-fix menu's look). The
+//! same list shows a symbol's implementations or type definitions when
+//! there is more than one to go to.
 //!
 //! Opened from a file pane (Shift+F12 on the cursor's symbol, or the hover
 //! card's References). Up and Down move, Enter or a click opens the place,
@@ -7,7 +9,6 @@
 
 use std::{
     path::{Path, PathBuf},
-    rc::Rc,
     time::Duration,
 };
 
@@ -21,7 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    lsp::{LspDocument, Reference},
+    lsp::Reference,
     motion,
     theme::{Tokens, tokens},
     workspace::Workspace,
@@ -37,7 +38,12 @@ const FADE_IN: Duration = Duration::from_millis(120);
 /// What a file pane hands the popover.
 pub struct ReferencesRequest {
     pub editor: Entity<EditorState>,
-    pub doc: Rc<LspDocument>,
+    /// What the list is of, for its header: "References".
+    pub title: &'static str,
+    /// What it says with nothing in it: "No references found".
+    pub empty: &'static str,
+    /// The places, once the language server has answered.
+    pub places: Task<anyhow::Result<Vec<Reference>>>,
     /// Byte offset of the symbol in the editor's text.
     pub offset: usize,
     /// The project folder, for showing paths relative to it.
@@ -58,6 +64,8 @@ enum Load {
 
 pub struct ReferencesPopover {
     focus_handle: FocusHandle,
+    title: &'static str,
+    empty: &'static str,
     root: PathBuf,
     workspace: WeakEntity<Workspace>,
     /// The symbol, for the header.
@@ -82,23 +90,23 @@ impl Focusable for ReferencesPopover {
 impl ReferencesPopover {
     /// Asks the server and takes focus.
     pub fn new(request: ReferencesRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (rope, word, anchor) = {
+        let (word, anchor) = {
             let editor = request.editor.read(cx);
-            let rope = editor.text().clone();
+            let rope = editor.text();
             let word = rope.word_range(request.offset).unwrap_or(request.offset..request.offset);
             let bounds = editor
                 .range_to_bounds(&word)
                 .unwrap_or_else(|| Bounds::new(editor.input_bounds().origin, size(px(0.), px(0.))));
             let symbol = rope.slice(word.clone()).to_string();
-            (rope, symbol, point(bounds.left() - px(10.), bounds.bottom() + px(4.)))
+            (symbol, point(bounds.left() - px(10.), bounds.bottom() + px(4.)))
         };
-        let task = request.doc.references(&rope, request.offset, cx);
+        let task = request.places;
         let fetch = cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.load = match result {
                     Ok(references) => Load::Loaded(references),
-                    Err(err) => Load::Failed(format!("{err:#}").into()),
+                    Err(err) => Load::Failed(crate::lsp::error_text(&err).into()),
                 };
                 this.highlight = 0;
                 cx.notify();
@@ -108,6 +116,8 @@ impl ReferencesPopover {
         focus_handle.focus(window, cx);
         Self {
             focus_handle,
+            title: request.title,
+            empty: request.empty,
             root: request.root,
             workspace: request.workspace,
             symbol: word.into(),
@@ -257,7 +267,7 @@ impl Render for ReferencesPopover {
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_muted)
-                    .child("References"),
+                    .child(self.title),
             )
             .child(
                 div()
@@ -290,7 +300,7 @@ impl Render for ReferencesPopover {
                     .children(rows)
                     .into_any_element()
             }
-            Load::Loaded(_) => message("No references found", &t),
+            Load::Loaded(_) => message(self.empty, &t),
             Load::Loading => message("Asking the language server…", &t),
             Load::Failed(err) => message(err.clone(), &t),
         };

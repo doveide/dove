@@ -72,7 +72,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   their last folder); each keeps its own layout file. Ctrl+O opens a folder as a new project.
 - **Flight bar** — a floating glass bar at the bottom with one chip per block (Alt+1…9 jump to
   them; the git chip shows the change count) and the input of the **flight sheet** (Ctrl+K):
-  fuzzy (nucleo) commands and files in All / Files / Commands tabs, with key chips. Clicking
+  fuzzy (nucleo) commands and files in All / Files / Commands tabs, with key chips, and the
+  language servers' symbols in Symbols / Project symbols tabs. Clicking
   the focused block's chip (or right-clicking any chip) opens its **dock menu**: the block's
   tabs, recent files, Split, Focus and Close. With a query, the sheet's first row asks Flock
   (`Ask Flock: …`), starting a session with the query as its first prompt.
@@ -635,7 +636,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   header, CRLF preserved, unsaved-changes prompt on close. Right-click menu (drawn like the
   dock menu, with keycaps): cut, copy, paste, select all, copy path / relative path, reveal
   in Files, open a terminal in the file's folder, and ask Flock about the
-  selection (Go to definition and code actions only when a language server provides them).
+  selection (Go to definition, type definition and implementation, code actions, Rename
+  symbol and Format document only when a language server provides them).
 - **Language servers** (`crates/dove-lsp`) — for C/C++ (clangd, given the build's
   `compile_commands.json` folder, with clang-tidy), Rust (rust-analyzer), Go (gopls),
   TypeScript/JavaScript (typescript-language-server), Python (pyright, else pylsp), JSON,
@@ -646,7 +648,28 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   backoff when it crashes. Edits sync incrementally; the editor gets hover, go to
   definition, completion and code actions; diagnostics fill the problems block under the
   tool that reported them (clangd, clang-tidy, rustc, …). The file pane's header shows
-  "● clangd 22" while its server runs.
+  "● clangd 22" while its server runs. Each of the following is there when the file's
+  server says it can; asked for without that, a notice says which server can't.
+  - **Rename symbol** (F2; Shift+F6 under the JetBrains keys, where F2 stays the next
+    problem): a small input under the symbol with its name selected (what the server says a
+    rename there renames). Enter renames it in every file, in the editors of the open ones
+    (one undo step each) and on disk for the rest; Esc cancels. A name the server refuses
+    is said under the input, which stays open.
+  - **Go to symbol**: Ctrl+Shift+O lists the active file's symbols in the flight sheet's
+    Symbols tab, Ctrl+T the project's in Project symbols (asked of the project's running
+    servers as you type), each with its kind, what it is in and its line; fuzzy-filtered like
+    the other tabs, Enter opens the file at the symbol.
+  - **Format document** (Shift+Alt+F): the server's formatting as one undo step, the
+    cursor kept on its text. **Format on save** (Settings › Toolchains › Editor, off by
+    default) formats before every save; a server that fails or takes over 3 s is said and
+    the file is saved as it is.
+  - **Signature help**: typing one of the server's trigger characters (`(`, `,`) shows the
+    call's signature above the cursor with the parameter being typed highlighted, and what
+    the server documents about it. It follows the cursor through the arguments and goes
+    when the cursor leaves the call or on Esc.
+  - **Go to type definition** and **Go to implementation** (Go menu, right-click menu,
+    palette): one place opens; several (a trait's implementations) list in the references
+    popover.
   - **The registry** (`crates/dove-lsp/servers.toml`) is data, not code: each language's
     file globs and servers in order of preference; each server's program, arguments,
     version flag, root markers, initialization options, workspace settings and install
@@ -1025,6 +1048,10 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Alt+\` (editor) | Terminal in the file's folder |
 | Ctrl+I (editor) | Ask Flock about the selection |
 | Ctrl+. (editor) | Quick fix for the problem under the cursor |
+| F2 (editor) | Rename the symbol at the cursor |
+| Shift+Alt+F (editor) | Format the document |
+| Ctrl+Shift+O | Flight sheet: the active file's symbols |
+| Ctrl+T | Flight sheet: the project's symbols (in a terminal on Windows and Linux Ctrl+T stays the shell's) |
 | Ctrl+Shift+\` | New terminal |
 | Ctrl+\` | Toggle terminal dock |
 | Ctrl+\\ / Ctrl+Shift+\\ | Split focused pane right / down with a terminal |

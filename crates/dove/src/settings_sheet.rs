@@ -196,6 +196,7 @@ enum Setting {
     TypingAnimation,
     LeanLook,
     OpenProblemsOnFailure,
+    FormatOnSave,
     ShareNetwork,
     TeamAskFirst,
 }
@@ -234,7 +235,7 @@ const SHARE_NETWORK_LABELS: &[&str] = &["Public", "Local"];
 const TEAM_CONFLICT_LABELS: &[&str] = &["Coordinate", "Ask me first"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 15] = [
+static ROWS: [RowSpec; 16] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
@@ -342,6 +343,14 @@ static ROWS: [RowSpec; 15] = [
         title: "Show problems when a build fails",
         description: "A failed build, check or test opens the problems block at the first error. \
             Focus stays where it was.",
+        control: Control::Switch,
+    },
+    RowSpec {
+        setting: Setting::FormatOnSave,
+        page: SettingsPage::Toolchains,
+        group: "Editor",
+        title: "Format on save",
+        description: "Saving a file first formats it with its language server, where the server formats.",
         control: Control::Switch,
     },
     RowSpec {
@@ -1314,6 +1323,7 @@ impl SettingsSheet {
             | Setting::TypingAnimation
             | Setting::LeanLook
             | Setting::OpenProblemsOnFailure
+            | Setting::FormatOnSave
             | Setting::TeamAskFirst => {}
         });
     }
@@ -1328,6 +1338,7 @@ impl SettingsSheet {
             Setting::TypingAnimation => stored.typing_animation = !stored.typing_animation,
             Setting::LeanLook => stored.lean_look = !stored.lean_look,
             Setting::OpenProblemsOnFailure => stored.open_problems_on_failure = !stored.open_problems_on_failure,
+            Setting::FormatOnSave => stored.format_on_save = !stored.format_on_save,
             Setting::Theme
             | Setting::Material
             | Setting::DockLabels
@@ -1358,7 +1369,8 @@ impl SettingsSheet {
             | Setting::SmoothScroll
             | Setting::TypingAnimation
             | Setting::LeanLook
-            | Setting::OpenProblemsOnFailure => None,
+            | Setting::OpenProblemsOnFailure
+            | Setting::FormatOnSave => None,
         }
         .unwrap_or(0)
     }
@@ -1374,6 +1386,7 @@ impl SettingsSheet {
             Setting::TypingAnimation => s.typing_animation,
             Setting::LeanLook => s.lean_look,
             Setting::OpenProblemsOnFailure => s.open_problems_on_failure,
+            Setting::FormatOnSave => s.format_on_save,
             Setting::Theme
             | Setting::Material
             | Setting::DockLabels

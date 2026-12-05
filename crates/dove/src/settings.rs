@@ -11,8 +11,8 @@
 //!   commands set up for projects no test runner serves, and the desktop
 //!   dock's settings with where it was left on each monitor, the open and
 //!   recent projects, and each language's server switch, own program and
-//!   arguments, and whether to offer installing it, and Live Share's name
-//!   and network (`live_share`).
+//!   arguments, and whether to offer installing it, whether saving formats
+//!   a file, and Live Share's name and network (`live_share`).
 //! - `layouts/<hash>.json`: the dock layout of each workspace folder.
 
 use std::{
@@ -208,6 +208,9 @@ pub struct Settings {
     /// problems block (keeping focus where it was).
     #[serde(deserialize_with = "lenient_true")]
     pub open_problems_on_failure: bool,
+    /// Whether saving a file first formats it with its language server.
+    #[serde(deserialize_with = "lenient")]
+    pub format_on_save: bool,
     /// The run target and configuration picked for each project, by
     /// [`project_key`].
     #[serde(deserialize_with = "lenient")]
@@ -274,6 +277,7 @@ impl Default for Settings {
             typing_animation: true,
             recent_models: Vec::new(),
             open_problems_on_failure: true,
+            format_on_save: false,
             run_configs: BTreeMap::new(),
             test_commands: BTreeMap::new(),
             first_run_done: false,

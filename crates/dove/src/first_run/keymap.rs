@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::{
     self, BuildProject, CloseFile, CommandList, CommitStaged, FILE_CONTEXT, FileFinder, NewTerminal, NextProblem,
-    OpenSettings, PreviousProblem, QuickFix, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild, TestProject,
-    ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
+    OpenSettings, PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild,
+    TestProject, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
 };
 
 /// Which shortcuts dove starts from.
@@ -102,6 +102,9 @@ fn preset(keymap: Keymap) -> Vec<Bound> {
             bound(secondary!("shift-f10"), TestProject, None),
             bound(secondary!("f2"), StopBuild, None),
             bound("f2", NextProblem, None),
+            // Over dove's F2 in a file pane (rename), which is Shift+F6 here.
+            bound("f2", NextProblem, file),
+            bound("shift-f6", RenameSymbol, file),
             bound("shift-f2", PreviousProblem, None),
             bound(secondary!("f4"), CloseFile, file),
             bound("alt-enter", QuickFix, Some(FILE_INPUT)),
@@ -215,5 +218,29 @@ mod tests {
         let bindings = switch_bindings(Keymap::JetBrains, Keymap::JetBrains, &actions::default_bindings());
         assert_eq!(bindings.len(), preset(Keymap::JetBrains).len());
         assert!(switch_bindings(Keymap::Dove, Keymap::Dove, &actions::default_bindings()).is_empty());
+    }
+
+    #[test]
+    fn the_editor_keys_under_every_preset() {
+        let file = Some(FILE_CONTEXT);
+        for keymap in Keymap::ALL {
+            let bindings = keymap_after(keymap, &[]);
+            let name = keymap.label();
+            assert_eq!(winner(&bindings, "alt-shift-f", file), Some("dove::FormatDocument"), "{name}");
+            assert_eq!(winner(&bindings, secondary!("shift-o"), None), Some("dove::GoToSymbol"), "{name}");
+            assert_eq!(winner(&bindings, secondary!("t"), None), Some("dove::GoToProjectSymbol"), "{name}");
+            // JetBrains has F2 for the next problem, in files too, and
+            // renames with Shift+F6.
+            let (f2, shift_f6) = match keymap {
+                Keymap::JetBrains => ("dove::NextProblem", Some("dove::RenameSymbol")),
+                _ => ("dove::RenameSymbol", None),
+            };
+            assert_eq!(winner(&bindings, "f2", file), Some(f2), "{name}");
+            assert_eq!(winner(&bindings, "shift-f6", file), shift_f6, "{name}");
+        }
+        // Leaving JetBrains gives F2 in a file back to rename.
+        let back = keymap_after(Keymap::JetBrains, &[Keymap::VsCode]);
+        assert_eq!(winner(&back, "f2", file), Some("dove::RenameSymbol"));
+        assert_eq!(winner(&back, "shift-f6", file), Some("zed::NoAction"));
     }
 }

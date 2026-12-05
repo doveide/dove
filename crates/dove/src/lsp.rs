@@ -10,7 +10,9 @@
 //! missing offers to install it ([`installs`]); one switched off in
 //! Settings gets none. File panes [`attach`] their editors: edits go to the
 //! server as incremental `didChange`s, saves as `didSave`, and the editor
-//! gets hover, go to definition, completion and code actions from it. What
+//! gets hover, go to definition, completion and code actions from it; the
+//! file pane asks it for references, type definitions, implementations,
+//! renames, formatting, signature help and the file's symbols. What
 //! the server reports lands in the problems store under the tool that said
 //! it (`clangd`, `clang-tidy`, `rustc`, …).
 //!
@@ -26,10 +28,16 @@
 //! Agents ask the same servers through their `lsp` tool ([`agent`]).
 
 mod agent;
+mod edits;
 pub mod installs;
+mod signature;
+mod symbols;
 mod words;
 
 pub use agent::serve_agents;
+pub use edits::RenameTarget;
+pub use signature::Signature;
+pub use symbols::Symbol;
 
 use std::{
     collections::HashMap,
@@ -570,6 +578,143 @@ impl LspDocument {
     pub fn references(&self, rope: &Rope, offset: usize, cx: &mut App) -> Task<Result<Vec<Reference>>> {
         self.provider.references_at(rope, offset, cx)
     }
+
+    /// Whether the server answers `goto`.
+    pub fn has_goto(&self, goto: Goto, cx: &App) -> bool {
+        self.provider.running(cx).is_some_and(|(_, info)| goto.supported(&info))
+    }
+
+    /// Where the type of the symbol at `offset` (bytes in `rope`) is
+    /// defined, or where it is implemented, by file and line.
+    pub fn goto(&self, goto: Goto, rope: &Rope, offset: usize, cx: &mut App) -> Task<Result<Vec<Reference>>> {
+        self.provider.goto(goto, rope, offset, cx)
+    }
+
+    /// Whether the server renames symbols.
+    pub fn has_rename(&self, cx: &App) -> bool {
+        self.provider.running(cx).is_some_and(|(_, info)| info.has_rename())
+    }
+
+    /// What a rename at `offset` (bytes in `rope`) would rename, as the
+    /// server says (`textDocument/prepareRename`) or, from one that doesn't,
+    /// the word there. `None`: nothing there can be renamed.
+    pub fn prepare_rename(&self, rope: &Rope, offset: usize, cx: &mut App) -> Task<Result<Option<RenameTarget>>> {
+        self.provider.prepare_rename(rope, offset, cx)
+    }
+
+    /// Rename `target` (in `rope`) to `new_name` in every file: in the
+    /// editors of the open ones, on disk for the rest. Resolves with how
+    /// many files changed.
+    pub fn rename(&self, rope: &Rope, target: &RenameTarget, new_name: String, cx: &mut App) -> Task<Result<usize>> {
+        self.provider.rename(rope, target, new_name, cx)
+    }
+
+    /// Whether the server lists the file's symbols.
+    pub fn has_symbols(&self, cx: &App) -> bool {
+        self.provider.running(cx).is_some_and(|(_, info)| info.has_document_symbols())
+    }
+
+    /// The file's symbols, in the server's order.
+    pub fn symbols(&self, cx: &mut App) -> Task<Result<Vec<Symbol>>> {
+        self.provider.symbols(cx)
+    }
+
+    /// Whether the server formats documents.
+    pub fn has_formatting(&self, cx: &App) -> bool {
+        self.provider.running(cx).is_some_and(|(_, info)| info.has_formatting())
+    }
+
+    /// Format the file as the server would (`textDocument/formatting`): its
+    /// edits land in the editor as one undo step. Resolves with whether
+    /// there was anything to change.
+    pub fn format(&self, cx: &mut App) -> Task<Result<bool>> {
+        self.provider.format(cx)
+    }
+
+    /// The characters that open signature help and those that ask again
+    /// while it shows; `None` from a server without it.
+    pub fn signature_triggers(&self, cx: &App) -> Option<(Vec<String>, Vec<String>)> {
+        let (_, info) = self.provider.running(cx).filter(|(_, info)| info.has_signature_help())?;
+        Some((info.signature_triggers().to_vec(), info.signature_retriggers().to_vec()))
+    }
+
+    /// The signature of the call around `offset` (bytes in `rope`), with
+    /// the parameter being typed; `None` outside a call. `trigger` is the
+    /// character typed that asks, `retrigger` whether help already shows.
+    pub fn signature_help(
+        &self,
+        rope: &Rope,
+        offset: usize,
+        trigger: Option<char>,
+        retrigger: bool,
+        cx: &mut App,
+    ) -> Task<Result<Option<Signature>>> {
+        self.provider.signature_help(rope, offset, trigger, retrigger, cx)
+    }
+}
+
+/// The places the server goes to from a symbol, besides its definition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goto {
+    /// `textDocument/typeDefinition`
+    TypeDefinition,
+    /// `textDocument/implementation`
+    Implementation,
+}
+
+impl Goto {
+    fn supported(self, info: &ServerInfo) -> bool {
+        match self {
+            Goto::TypeDefinition => info.has_type_definition(),
+            Goto::Implementation => info.has_implementation(),
+        }
+    }
+}
+
+/// What a failed request says to the user: a server's own message without
+/// the protocol's error code, anything else in full.
+pub fn error_text(err: &anyhow::Error) -> String {
+    match err.downcast_ref::<dove_lsp::Error>() {
+        Some(dove_lsp::Error::Server { message, .. }) => message.clone(),
+        _ => format!("{err:#}"),
+    }
+}
+
+/// The symbols matching `query` in the project at `root`, from every
+/// running server there that finds symbols by name (`workspace/symbol`).
+/// `None` when no such server runs.
+pub fn project_symbols(root: &Path, query: &str, cx: &mut App) -> Option<Task<Result<Vec<Symbol>>>> {
+    let store = cx.try_global::<LspGlobal>()?.0.read(cx);
+    let requests: Vec<_> = store
+        .entries
+        .iter()
+        .filter(|entry| entry.root.starts_with(root) || root.starts_with(&entry.root))
+        .filter_map(Entry::running)
+        .filter(|(_, info)| info.has_workspace_symbols())
+        .map(|(client, info)| (client.workspace_symbols(query.to_owned()), info))
+        .collect();
+    if requests.is_empty() {
+        return None;
+    }
+    Some(cx.background_executor().spawn(async move {
+        let mut symbols = Vec::new();
+        let mut failed = None;
+        let asked = requests.len();
+        for (request, info) in requests {
+            match request.await {
+                Ok(response) => symbols.extend(symbols::of_workspace(response, info.encoding)),
+                Err(err) => {
+                    log::debug!("{}: workspace/symbol: {err}", info.name);
+                    failed = Some(err);
+                }
+            }
+        }
+        // One server's failure is the answer only when it was the only one.
+        match failed {
+            Some(err) if asked == 1 => Err(err.into()),
+            _ => Ok(symbols),
+        }
+    }))
 }
 
 /// A language whose server isn't installed, and the offer to install it.
@@ -1202,29 +1347,22 @@ impl LspStore {
         let path = uri_to_path(uri).ok_or_else(|| format!("{} is not a file", uri.as_str()))?;
         if let Some((editor, window)) = self.open_editor(&path) {
             let rope = editor.read(cx).text().clone();
-            let mut ranges: Vec<(usize, usize, usize, &str)> = edits
-                .iter()
-                .enumerate()
-                .map(|(ix, edit)| {
-                    let start = byte_offset(&rope, edit.range.start, encoding);
-                    let end = byte_offset(&rope, edit.range.end, encoding).max(start);
-                    (start, end, ix, edit.new_text.as_str())
-                })
-                .collect();
-            // Last first, so earlier positions stay put; inserts at one
-            // place keep their order.
-            ranges.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
-            let char_edits: Vec<lsp::TextEdit> = ranges
-                .into_iter()
-                .map(|(start, end, _, text)| {
-                    lsp::TextEdit::new(
-                        lsp::Range::new(rope.offset_to_position(start), rope.offset_to_position(end)),
-                        text.to_owned(),
-                    )
-                })
-                .collect();
+            let text = rope.to_string();
+            let edits = edits::byte_edits(&rope, edits, encoding);
+            // One replacement, so the edits undo together.
+            let Some((range, new_text)) = edits::merged(&text, &edits) else {
+                return Ok(());
+            };
+            let caret = edits::moved(&text, editor.read(cx).cursor(), &edits);
+            let merged = vec![lsp::TextEdit::new(
+                lsp::Range::new(rope.offset_to_position(range.start), rope.offset_to_position(range.end)),
+                new_text,
+            )];
             cx.update_window(window, |_, window, cx| {
-                editor.update(cx, |editor, cx| editor.apply_lsp_edits(&char_edits, window, cx));
+                editor.update(cx, |editor, cx| {
+                    editor.apply_lsp_edits(&merged, window, cx);
+                    editor.set_selected_range(caret..caret, cx);
+                });
             })
             .map_err(|err| err.to_string())
         } else {
@@ -1445,41 +1583,139 @@ impl DocProvider {
         let request = client.references(self.uri.clone(), lsp_position(rope, offset, encoding));
         let rope = rope.clone();
         let own = self.path.clone();
+        cx.background_executor()
+            .spawn(async move { Ok(references_from(request.await?.unwrap_or_default(), &rope, &own, encoding)) })
+    }
+
+    fn goto(&self, goto: Goto, rope: &Rope, offset: usize, cx: &mut App) -> Task<Result<Vec<Reference>>> {
+        let Some((client, info)) = self.running(cx).filter(|(_, info)| goto.supported(info)) else {
+            return Task::ready(Ok(Vec::new()));
+        };
+        let encoding = info.encoding;
+        let position = lsp_position(rope, offset, encoding);
+        let request: std::pin::Pin<Box<dyn Future<Output = dove_lsp::Result<Option<lsp::GotoDefinitionResponse>>> + Send>> =
+            match goto {
+                Goto::TypeDefinition => Box::pin(client.type_definition(self.uri.clone(), position)),
+                Goto::Implementation => Box::pin(client.implementation(self.uri.clone(), position)),
+            };
+        let rope = rope.clone();
+        let own = self.path.clone();
         cx.background_executor().spawn(async move {
-            let locations = request.await?.unwrap_or_default();
-            // Other files are read for their lines and character columns.
-            let mut files: HashMap<PathBuf, String> = HashMap::new();
-            let mut references = Vec::with_capacity(locations.len());
-            for location in locations {
-                let Some(path) = uri_to_path(&location.uri) else {
-                    continue;
-                };
-                let row = location.range.start.line as usize;
-                let line = if same_path(&path, &own) {
-                    if row >= rope.lines_len() {
-                        continue;
-                    }
-                    line_text(&rope, row)
-                } else {
-                    let text = files
-                        .entry(path.clone())
-                        .or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
-                    let Some(line) = text.split('\n').nth(row) else {
-                        continue;
-                    };
-                    line.strip_suffix('\r').unwrap_or(line).to_owned()
-                };
-                let col = char_column(&line, location.range.start.character, encoding);
-                references.push(Reference {
-                    path,
-                    line: location.range.start.line + 1,
-                    col: col + 1,
-                    text: line.trim().to_owned(),
-                });
-            }
-            references.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
-            Ok(references)
+            let at = |link: lsp::LocationLink| lsp::Location::new(link.target_uri, link.target_selection_range);
+            let locations = match request.await? {
+                None => Vec::new(),
+                Some(lsp::GotoDefinitionResponse::Scalar(location)) => vec![location],
+                Some(lsp::GotoDefinitionResponse::Array(locations)) => locations,
+                Some(lsp::GotoDefinitionResponse::Link(links)) => links.into_iter().map(at).collect(),
+            };
+            Ok(references_from(locations, &rope, &own, encoding))
         })
+    }
+
+    fn prepare_rename(&self, rope: &Rope, offset: usize, cx: &mut App) -> Task<Result<Option<RenameTarget>>> {
+        let Some((client, info)) = self.running(cx).filter(|(_, info)| info.has_rename()) else {
+            return Task::ready(Ok(None));
+        };
+        let encoding = info.encoding;
+        if !info.prepares_rename() {
+            return Task::ready(Ok(edits::rename_target(rope, offset, encoding, None)));
+        }
+        let request = client.prepare_rename(self.uri.clone(), lsp_position(rope, offset, encoding));
+        let rope = rope.clone();
+        cx.background_executor()
+            .spawn(async move { Ok(edits::rename_target(&rope, offset, encoding, Some(request.await?))) })
+    }
+
+    fn rename(&self, rope: &Rope, target: &RenameTarget, new_name: String, cx: &mut App) -> Task<Result<usize>> {
+        let Some((client, info)) = self.running(cx) else {
+            return Task::ready(Err(anyhow!("the language server is not running")));
+        };
+        let position = edits::rename_position(rope, target, info.encoding);
+        let request = client.rename(self.uri.clone(), position, new_name);
+        let store = self.store.clone();
+        let key = self.key;
+        cx.spawn(async move |cx| {
+            let Some(edit) = request.await? else {
+                return Ok(0);
+            };
+            store
+                .update(cx, |store, cx| store.apply_workspace_edit(key, &edit, cx))?
+                .map_err(anyhow::Error::msg)?;
+            Ok(edits::files_in(&edit))
+        })
+    }
+
+    fn symbols(&self, cx: &mut App) -> Task<Result<Vec<Symbol>>> {
+        let Some((client, info)) = self.running(cx) else {
+            return Task::ready(Err(anyhow!("the language server is not running")));
+        };
+        // The server's positions are read in the text it has.
+        let Some(rope) = self.synced(cx) else {
+            return Task::ready(Err(anyhow!("the language server has not opened the file yet")));
+        };
+        let request = client.document_symbols(self.uri.clone());
+        let path = self.path.clone();
+        cx.background_executor()
+            .spawn(async move { Ok(symbols::of_document(request.await?, &path, &rope, info.encoding)) })
+    }
+
+    fn format(&self, cx: &mut App) -> Task<Result<bool>> {
+        let Some((client, info)) = self.running(cx) else {
+            return Task::ready(Err(anyhow!("the language server is not running")));
+        };
+        let Some(rope) = self.synced(cx) else {
+            return Task::ready(Err(anyhow!("the language server has not opened the file yet")));
+        };
+        // The file panes' indent.
+        let options = lsp::FormattingOptions { tab_size: 4, insert_spaces: true, ..Default::default() };
+        let request = client.formatting(self.uri.clone(), options);
+        let store = self.store.clone();
+        let key = self.key;
+        let uri = self.uri.clone();
+        let uri_key = self.uri_key.clone();
+        cx.spawn(async move |cx| {
+            let edits = request.await?.unwrap_or_default();
+            if edits.is_empty() {
+                return Ok(false);
+            }
+            store
+                .update(cx, |store, cx| {
+                    // The edits are for the text they were asked about.
+                    let synced = store.entries.get(key).and_then(|entry| entry.docs.get(&uri_key)?.synced.as_ref());
+                    if synced != Some(&rope) {
+                        return Err("the file changed while it was being formatted".to_owned());
+                    }
+                    store.apply_text_edits(&uri, &edits, info.encoding, cx)
+                })?
+                .map_err(anyhow::Error::msg)?;
+            Ok(true)
+        })
+    }
+
+    fn signature_help(
+        &self,
+        rope: &Rope,
+        offset: usize,
+        trigger: Option<char>,
+        retrigger: bool,
+        cx: &mut App,
+    ) -> Task<Result<Option<Signature>>> {
+        let Some((client, info)) = self.running(cx).filter(|(_, info)| info.has_signature_help()) else {
+            return Task::ready(Ok(None));
+        };
+        let context = lsp::SignatureHelpContext {
+            trigger_kind: match trigger {
+                Some(_) => lsp::SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+                None => lsp::SignatureHelpTriggerKind::CONTENT_CHANGE,
+            },
+            trigger_character: trigger.map(String::from),
+            is_retrigger: retrigger,
+            active_signature_help: None,
+        };
+        let request =
+            client.signature_help(self.uri.clone(), lsp_position(rope, offset, info.encoding), Some(context));
+        cx.background_executor()
+            .spawn(async move { Ok(request.await?.as_ref().and_then(signature::shown)) })
     }
 
     fn perform(&self, action: lsp::CodeAction, cx: &mut App) -> Task<Result<()>> {
@@ -1883,20 +2119,51 @@ fn apply_to_text(text: &str, edits: &[lsp::TextEdit], encoding: PositionEncoding
         let line = line.strip_suffix('\r').unwrap_or(line);
         start + encoding.byte_of_column(line, position.character)
     };
-    let mut ranges: Vec<(usize, usize, usize, &str)> = edits
+    let ranges: Vec<(Range<usize>, &str)> = edits
         .iter()
-        .enumerate()
-        .map(|(ix, edit)| {
+        .map(|edit| {
             let start = offset(edit.range.start);
-            (start, offset(edit.range.end).max(start), ix, edit.new_text.as_str())
+            (start..offset(edit.range.end).max(start), edit.new_text.as_str())
         })
         .collect();
-    ranges.sort_by(|a, b| b.0.cmp(&a.0).then(b.2.cmp(&a.2)));
-    let mut out = text.to_owned();
-    for (start, end, _, new_text) in ranges {
-        out.replace_range(start..end, new_text);
+    edits::applied(text, &ranges)
+}
+
+/// A server's `locations` by file and line, as the references popover
+/// lists them. `rope` is the text of `own`, the file that asked; other
+/// files are read for their lines and character columns.
+fn references_from(locations: Vec<lsp::Location>, rope: &Rope, own: &Path, encoding: PositionEncoding) -> Vec<Reference> {
+    let mut files: HashMap<PathBuf, String> = HashMap::new();
+    let mut references = Vec::with_capacity(locations.len());
+    for location in locations {
+        let Some(path) = uri_to_path(&location.uri) else {
+            continue;
+        };
+        let row = location.range.start.line as usize;
+        let line = if same_path(&path, own) {
+            if row >= rope.lines_len() {
+                continue;
+            }
+            line_text(rope, row)
+        } else {
+            let text = files
+                .entry(path.clone())
+                .or_insert_with(|| std::fs::read_to_string(&path).unwrap_or_default());
+            let Some(line) = text.split('\n').nth(row) else {
+                continue;
+            };
+            line.strip_suffix('\r').unwrap_or(line).to_owned()
+        };
+        let col = char_column(&line, location.range.start.character, encoding);
+        references.push(Reference {
+            path,
+            line: location.range.start.line + 1,
+            col: col + 1,
+            text: line.trim().to_owned(),
+        });
     }
-    out
+    references.dedup_by(|a, b| a.path == b.path && a.line == b.line && a.col == b.col);
+    references
 }
 
 // Problems.

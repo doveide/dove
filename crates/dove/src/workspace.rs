@@ -3721,8 +3721,10 @@ impl Workspace {
             .filter(|_| !self.blank)
             .map(|info| SharedString::from(info.name.clone()));
         let project = !self.blank;
+        // The Symbols tab lists the file that is (or was last) in front.
+        let symbol_doc = self.active_file().and_then(|file| file.read(cx).language_server());
         self.palette.update(cx, |palette, cx| {
-            palette.open(mode, &shell, nest, project, ask_agent, files, root, window, cx)
+            palette.open(mode, &shell, nest, project, ask_agent, symbol_doc, files, root, window, cx)
         });
     }
 
@@ -4075,6 +4077,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &FileFinder, window, cx| {
                 this.open_palette(PaletteMode::Files, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToSymbol, window, cx| {
+                this.open_palette(PaletteMode::Symbols, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToProjectSymbol, window, cx| {
+                this.open_palette(PaletteMode::ProjectSymbols, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings(SettingsPage::Appearance, window, cx)

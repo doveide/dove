@@ -28,9 +28,9 @@ use gpui_kit::*;
 
 use crate::{
     actions::{
-        AskAgentAboutSelection, CloseFile, CopyPath, CopyRelativePath, FILE_CONTEXT, FindReferences,
-        OpenMarkdownPreview, OpenTerminalHere, QuickFix, RevealInFiles, SaveFile, ShowDisassembly, SplitRight,
-        ToggleMarkdownMode,
+        AskAgentAboutSelection, CloseFile, CopyPath, CopyRelativePath, FILE_CONTEXT, FindReferences, FormatDocument,
+        GoToImplementation, GoToTypeDefinition, OpenMarkdownPreview, OpenTerminalHere, QuickFix, RenameSymbol,
+        RevealInFiles, SaveFile, ShowDisassembly, SplitRight, ToggleMarkdownMode,
     },
     chrome::{
         confirm::Confirm,
@@ -38,8 +38,10 @@ use crate::{
         server_bar,
         quick_fix::{self, QuickFix as QuickFixPopover, QuickFixEvent, QuickFixRequest},
         references::{self, ReferencesEvent, ReferencesPopover, ReferencesRequest},
+        rename::{self, RenameEvent, RenamePopover, RenameRequest},
+        signature_help::SignatureHelp,
     },
-    lsp::{self, LspDocument},
+    lsp::{self, Goto, LspDocument, Reference, RenameTarget},
     panes::{
         FileState, PaneDeps, SELECT_EASE, Tool, Tools, build, ease, ease_id, file_icon, language_for, language_label,
         mix, panel_state,
@@ -49,6 +51,7 @@ use crate::{
         debug::{self as debugger, editor::EditorDebug},
     },
     project::{NoticeLevel, Project, ProjectEvent},
+    settings::Settings,
     theme::tokens,
     workspace::notify,
 };
@@ -59,6 +62,9 @@ pub const PANEL_NAME: &str = "dove.file";
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Delay between an edit and recomputing the git gutter.
 const GUTTER_DEBOUNCE: Duration = Duration::from_millis(150);
+/// How long a save waits for the language server to format the file
+/// before it saves it as it is.
+const FORMAT_ON_SAVE_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEnding {
@@ -105,6 +111,15 @@ pub struct FilePanel {
     hover_card: Entity<HoverCard>,
     /// The open references popover.
     references: Option<(Entity<ReferencesPopover>, Subscription)>,
+    /// The open rename popover.
+    rename: Option<(Entity<RenamePopover>, Subscription)>,
+    /// The signature of the call being typed, above the cursor.
+    signature_help: Entity<SignatureHelp>,
+    /// The language server answering a rename's preparation, a go to or a
+    /// format; the next one asked replaces it.
+    lsp_request: Task<()>,
+    /// Formatting before a save (Settings › Toolchains › Format on save).
+    saving: Task<()>,
     load_error: Option<SharedString>,
     /// The image view, for a picture (by its name, or by its first bytes
     /// when the name says nothing); shown while `rendered`.
@@ -201,6 +216,7 @@ impl FilePanel {
                 cx,
             )
         });
+        let signature_help = cx.new(|cx| SignatureHelp::new(editor.clone(), lsp.clone(), window, cx));
 
         let mut subscriptions = vec![
             cx.subscribe_in(&hover_card, window, |this, _, event: &HoverCardEvent, window, cx| {
@@ -271,6 +287,10 @@ impl FilePanel {
             dirty: false,
             line_ending,
             details,
+            rename: None,
+            signature_help,
+            lsp_request: Task::ready(()),
+            saving: Task::ready(()),
             lsp_status: None,
             lsp,
             lsp_missing: false,
@@ -392,6 +412,8 @@ impl FilePanel {
             None => lsp::attach(&self.editor, &self.path, &root, self.deps.workspace.clone(), window, cx).map(Rc::new),
             Some(_) => None,
         };
+        let doc = self.lsp.clone();
+        self.signature_help.update(cx, |help, cx| help.set_doc(doc, cx));
         if self.lsp.is_some() && !had_lsp {
             let subscriptions = Self::observe_lsp(cx);
             self._subscriptions.extend(subscriptions);
@@ -575,11 +597,53 @@ impl FilePanel {
         }
     }
 
-    /// Write the buffer to disk.
+    /// Save the file: write the buffer to disk, formatted first by its
+    /// language server when Settings says so (and the server formats).
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_then(false, window, cx);
+    }
+
+    /// [`Self::save`], and with `close` remove the pane once the file is
+    /// written.
+    fn save_then(&mut self, close: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.load_error.is_some() {
             return;
         }
+        let formatter = self
+            .lsp
+            .clone()
+            .filter(|lsp| lsp.has_formatting(cx) && Settings::load().format_on_save);
+        let Some(formatter) = formatter else {
+            self.write(window, cx);
+            if close && !self.dirty {
+                self.remove(window, cx);
+            }
+            return;
+        };
+        let format = formatter.format(cx);
+        let late = cx.background_executor().timer(FORMAT_ON_SAVE_WAIT);
+        self.saving = cx.spawn_in(window, async move |this, cx| {
+            let formatted = smol::future::or(format, async {
+                late.await;
+                Err(anyhow::anyhow!("the language server took too long"))
+            })
+            .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The file is saved either way, as it is.
+                if let Err(err) = formatted {
+                    let text = format!("Saved {} without formatting: {}", this.name, lsp::error_text(&err));
+                    notify(window, cx, NoticeLevel::Error, text);
+                }
+                this.write(window, cx);
+                if close && !this.dirty {
+                    this.remove(window, cx);
+                }
+            });
+        });
+    }
+
+    /// Write the buffer to disk.
+    fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).text().to_string();
         let on_disk = match self.line_ending {
             LineEnding::Lf => text.clone(),
@@ -677,12 +741,7 @@ impl FilePanel {
                     return;
                 };
                 let _ = this.update_in(cx, |this, window, cx| match answer {
-                    0 => {
-                        this.save(window, cx);
-                        if !this.dirty {
-                            this.remove(window, cx);
-                        }
-                    }
+                    0 => this.save_then(true, window, cx),
                     1 => this.remove(window, cx),
                     _ => {}
                 });
@@ -716,6 +775,24 @@ impl FilePanel {
                 Box::new(input::GoToDefinition),
             );
         }
+        if let Some(lsp) = &self.lsp {
+            if lsp.has_goto(Goto::TypeDefinition, cx) {
+                menu = menu.menu_with_icon_disabled(
+                    "Go to type definition",
+                    IconName::Shapes,
+                    !enabled,
+                    Box::new(GoToTypeDefinition),
+                );
+            }
+            if lsp.has_goto(Goto::Implementation, cx) {
+                menu = menu.menu_with_icon_disabled(
+                    "Go to implementation",
+                    IconName::Shapes,
+                    !enabled,
+                    Box::new(GoToImplementation),
+                );
+            }
+        }
         if capabilities.has_code_actions() {
             menu = menu.menu_with_icon_disabled(
                 "Show code actions",
@@ -723,6 +800,24 @@ impl FilePanel {
                 !editable,
                 Box::new(QuickFix),
             );
+        }
+        if let Some(lsp) = &self.lsp {
+            if lsp.has_rename(cx) {
+                menu = menu.menu_with_icon_disabled(
+                    "Rename symbol",
+                    IconName::PencilLine,
+                    !editable,
+                    Box::new(RenameSymbol),
+                );
+            }
+            if lsp.has_formatting(cx) {
+                menu = menu.menu_with_icon_disabled(
+                    "Format document",
+                    IconName::WandSparkles,
+                    !editable,
+                    Box::new(FormatDocument),
+                );
+            }
         }
         if !menu.is_empty() {
             menu = menu.separator();
@@ -872,9 +967,27 @@ impl FilePanel {
         let Some(doc) = self.lsp.clone() else {
             return;
         };
+        let rope = self.editor.read(cx).text().clone();
+        let places = doc.references(&rope, offset, cx);
+        self.open_places("References", "No references found", places, offset, window, cx);
+    }
+
+    /// The references popover's list of `places` the symbol at byte
+    /// `offset` leads to, under `title`.
+    fn open_places(
+        &mut self,
+        title: &'static str,
+        empty: &'static str,
+        places: Task<anyhow::Result<Vec<Reference>>>,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let request = ReferencesRequest {
             editor: self.editor.clone(),
-            doc,
+            title,
+            empty,
+            places,
             offset,
             root: self.deps.project.read(cx).root().to_path_buf(),
             workspace: self.deps.workspace.clone(),
@@ -890,6 +1003,138 @@ impl FilePanel {
         });
         self.references = Some((popover, subscription));
         cx.notify();
+    }
+
+    /// The file's language server when it runs and `can` do what was asked
+    /// for; else a notice says who can't `what` ("rename symbols").
+    fn server_that(
+        &self,
+        can: impl Fn(&LspDocument, &App) -> bool,
+        what: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Rc<LspDocument>> {
+        if self.load_error.is_some() || self.rendered {
+            return None;
+        }
+        let lsp = self.lsp.as_ref();
+        if let Some(lsp) = lsp.filter(|lsp| can(lsp, cx)) {
+            return Some(lsp.clone());
+        }
+        let text = match lsp.and_then(|lsp| Some((lsp.server_name(cx)?, lsp.status_label(cx).is_some()))) {
+            Some((server, true)) => format!("{server} can't {what}"),
+            Some((server, false)) => format!("{server} isn't running: nothing here can {what}"),
+            None => format!("No language server for {}: nothing here can {what}", self.name),
+        };
+        notify(window, cx, NoticeLevel::Info, text);
+        None
+    }
+
+    /// Go to where the type of the symbol at the cursor is defined, or to
+    /// its implementation; several open as a list.
+    fn go_to(&mut self, goto: Goto, window: &mut Window, cx: &mut Context<Self>) {
+        let (what, title, empty) = match goto {
+            Goto::TypeDefinition => ("find type definitions", "Type definitions", "No type definition found"),
+            Goto::Implementation => ("find implementations", "Implementations", "No implementation found"),
+        };
+        let Some(doc) = self.server_that(|lsp, cx| lsp.has_goto(goto, cx), what, window, cx) else {
+            return;
+        };
+        let (rope, offset) = {
+            let editor = self.editor.read(cx);
+            (editor.text().clone(), editor.cursor())
+        };
+        let places = doc.goto(goto, &rope, offset, cx);
+        self.lsp_request = cx.spawn_in(window, async move |this, cx| {
+            let places = places.await;
+            let _ = this.update_in(cx, |this, window, cx| match places {
+                Err(err) => notify(window, cx, NoticeLevel::Error, lsp::error_text(&err)),
+                Ok(places) if places.is_empty() => notify(window, cx, NoticeLevel::Info, empty),
+                Ok(mut places) if places.len() == 1 => {
+                    let place = places.remove(0);
+                    let workspace = this.deps.workspace.clone();
+                    // After this pane's update: the workspace reads its panes.
+                    window.defer(cx, move |window, cx| {
+                        let _ = workspace.update(cx, |workspace, cx| {
+                            workspace.open_file_at(place.path, place.line, place.col, window, cx)
+                        });
+                    });
+                }
+                Ok(places) => this.open_places(title, empty, Task::ready(Ok(places)), offset, window, cx),
+            });
+        });
+    }
+
+    /// The rename popover for the symbol at the cursor, once the language
+    /// server has said what a rename there renames.
+    pub fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.server_that(LspDocument::has_rename, "rename symbols", window, cx) else {
+            return;
+        };
+        let (rope, offset) = {
+            let editor = self.editor.read(cx);
+            (editor.text().clone(), editor.cursor())
+        };
+        let prepared = doc.prepare_rename(&rope, offset, cx);
+        self.lsp_request = cx.spawn_in(window, async move |this, cx| {
+            let prepared = prepared.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Typed on meanwhile: the answer is about another text.
+                if *this.editor.read(cx).text() != rope {
+                    return;
+                }
+                match prepared {
+                    Ok(Some(target)) => this.open_rename(doc, rope, target, window, cx),
+                    Ok(None) => notify(window, cx, NoticeLevel::Info, "Nothing to rename here"),
+                    Err(err) => {
+                        notify(window, cx, NoticeLevel::Error, format!("Can't rename: {}", lsp::error_text(&err)))
+                    }
+                }
+            });
+        });
+    }
+
+    fn open_rename(
+        &mut self,
+        doc: Rc<LspDocument>,
+        rope: input::Rope,
+        target: RenameTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = RenameRequest { editor: self.editor.clone(), doc, rope, target };
+        let popover = cx.new(|cx| RenamePopover::new(request, window, cx));
+        let subscription = cx.subscribe_in(&popover, window, |this, _, event: &RenameEvent, window, cx| {
+            let RenameEvent::Dismissed { refocus } = event;
+            this.rename = None;
+            if *refocus {
+                this.editor.update(cx, |editor, cx| editor.focus(window, cx));
+            }
+            cx.notify();
+        });
+        self.rename = Some((popover, subscription));
+        cx.notify();
+    }
+
+    /// Format the file with its language server.
+    pub fn format(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.server_that(LspDocument::has_formatting, "format documents", window, cx) else {
+            return;
+        };
+        let format = doc.format(cx);
+        self.lsp_request = cx.spawn_in(window, async move |this, cx| {
+            if let Err(err) = format.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let text = format!("Could not format {}: {}", this.name, lsp::error_text(&err));
+                    notify(window, cx, NoticeLevel::Error, text);
+                });
+            }
+        });
+    }
+
+    /// The file's language server, for the flight sheet's Symbols tab.
+    pub(crate) fn language_server(&self) -> Option<Rc<LspDocument>> {
+        self.lsp.clone().filter(|_| self.load_error.is_none())
     }
 
     /// The file's folders, its icon and name, then the definition the cursor
@@ -1229,6 +1474,18 @@ impl Render for FilePanel {
                 let offset = this.editor.read(cx).cursor();
                 this.open_references(offset, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &GoToTypeDefinition, window, cx| {
+                this.go_to(Goto::TypeDefinition, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToImplementation, window, cx| {
+                this.go_to(Goto::Implementation, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RenameSymbol, window, cx| this.start_rename(window, cx)))
+            .on_action(cx.listener(|this, _: &FormatDocument, window, cx| this.format(window, cx)))
+            // Escape closes signature help on its way to the editor.
+            .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
+                this.signature_help.update(cx, |help, cx| help.dismiss(cx));
+            }))
             .on_action(cx.listener(|this, _: &ShowDisassembly, window, cx| {
                 if this.load_error.is_none() && !this.rendered {
                     // After this pane's update: it reads the cursor.
@@ -1257,7 +1514,10 @@ impl Render for FilePanel {
             .child(div().flex_1().min_h_0().child(body))
             .when_some(self.quick_fix.as_ref(), |this, (popover, _)| this.child(quick_fix::overlay(popover, cx)))
             .when_some(self.references.as_ref(), |this, (popover, _)| this.child(references::overlay(popover, cx)))
-            .when(!self.rendered && self.load_error.is_none(), |this| this.child(self.hover_card.clone()))
+            .when_some(self.rename.as_ref(), |this, (popover, _)| this.child(rename::overlay(popover, cx)))
+            .when(!self.rendered && self.load_error.is_none(), |this| {
+                this.child(self.hover_card.clone()).child(self.signature_help.clone())
+            })
             .when(!self.rendered && self.load_error.is_none(), |this| {
                 this.relative()
                     .children(debugger::toolbar::for_file_pane(

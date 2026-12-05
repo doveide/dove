@@ -2,7 +2,8 @@
 //! the floating flight bar with its dock menu, the nest overview, and the
 //! agent chrome (the dock's agent stack, its popover, the agents manager,
 //! the composer's model picker and the models' provider logos), and the
-//! editor's quick-fix popover, hover card, references popover and the bar
+//! editor's quick-fix popover, hover card, references popover, rename
+//! popover and signature help, and the bar
 //! offering to install a file's missing language server; and the
 //! confirmation card every window asks its questions with.
 //!
@@ -23,6 +24,8 @@ pub mod path_popover;
 pub mod provider_logo;
 pub mod quick_fix;
 pub mod references;
+pub mod rename;
 pub mod server_bar;
+pub mod signature_help;
 pub mod top_strip;
 pub mod workers;

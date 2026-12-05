@@ -1,12 +1,15 @@
-//! The flight sheet: Ctrl+K's command palette and Ctrl+P's file finder.
+//! The flight sheet: Ctrl+K's command palette, Ctrl+P's file finder and the
+//! two symbol lists.
 //!
 //! A glass sheet that rises out of the flight bar with a fuzzy-filtered,
-//! grouped result list and tabs for All, Files and Commands. Its text input
+//! grouped result list and tabs for All, Files, Commands, Symbols (the
+//! active file's, from its language server) and Project symbols (found by
+//! the project's language servers as you type). Its text input
 //! lives in the flight bar ([`Palette::input_element`]); the sheet itself is
 //! this view, which the workspace places absolutely so its bottom edge sits
 //! just above the bar. Choosing an entry closes the sheet, gives focus back
 //! to the pane that had it, and then runs the entry, so pane-scoped actions
-//! (save, close) reach the right pane.
+//! (save, close) reach the right pane; a symbol opens its file at its name.
 //!
 //! AI first: with a query, the All tab's first row asks Flock
 //! (`Ask Flock: <query>`), which starts a session with the query as its
@@ -33,6 +36,7 @@ use crate::{
     actions::{self, CommandSpec, binding_chips},
     chrome::{agent_stack::flock_tile, flight_bar::{bounds_probe, key_chip}},
     fuzzy,
+    lsp::{self, LspDocument, Symbol},
     motion::{self, Pace},
     panes::file_icon,
     theme::{Tokens, active_theme, tokens},
@@ -60,6 +64,11 @@ const ROW_GAP: f32 = 2.;
 const LABEL_SHRINK: f32 = 0.05;
 /// Key context of the flight bar input while the sheet is open.
 const KEY_CONTEXT: &str = "DoveFlight";
+/// Symbols listed in a Symbols tab.
+const LISTED_SYMBOLS: usize = 500;
+/// Typing pauses this long before the language servers are asked for the
+/// project's symbols.
+const SYMBOL_DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// What the sheet lists; each is one tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,16 +77,28 @@ pub enum PaletteMode {
     All,
     Files,
     Commands,
+    /// The active file's symbols, from its language server.
+    Symbols,
+    /// The project's symbols matching the query, from its language servers.
+    ProjectSymbols,
 }
 
 impl PaletteMode {
-    const TABS: [PaletteMode; 3] = [PaletteMode::All, PaletteMode::Files, PaletteMode::Commands];
+    const TABS: [PaletteMode; 5] = [
+        PaletteMode::All,
+        PaletteMode::Files,
+        PaletteMode::Commands,
+        PaletteMode::Symbols,
+        PaletteMode::ProjectSymbols,
+    ];
 
     fn index(self) -> usize {
         match self {
             PaletteMode::All => 0,
             PaletteMode::Files => 1,
             PaletteMode::Commands => 2,
+            PaletteMode::Symbols => 3,
+            PaletteMode::ProjectSymbols => 4,
         }
     }
 
@@ -86,6 +107,8 @@ impl PaletteMode {
             PaletteMode::All => "All",
             PaletteMode::Files => "Files",
             PaletteMode::Commands => "Commands",
+            PaletteMode::Symbols => "Symbols",
+            PaletteMode::ProjectSymbols => "Project symbols",
         }
     }
 
@@ -94,7 +117,14 @@ impl PaletteMode {
             PaletteMode::All => "Search commands and files…",
             PaletteMode::Files => "Search files by name…",
             PaletteMode::Commands => "Type a command…",
+            PaletteMode::Symbols => "Go to a symbol in this file…",
+            PaletteMode::ProjectSymbols => "Go to a symbol in the project…",
         }
+    }
+
+    /// Whether the tab lists a language server's symbols.
+    fn lists_symbols(self) -> bool {
+        matches!(self, PaletteMode::Symbols | PaletteMode::ProjectSymbols)
     }
 }
 
@@ -120,6 +150,8 @@ enum Target {
     Command { ix: usize, icon: IconName, flock: bool },
     /// Index into `Palette::files`.
     File(usize),
+    /// Index into `Palette::symbols`, with its kind's icon.
+    Symbol { ix: usize, icon: IconName },
     /// Ask Flock the query.
     Ask,
 }
@@ -164,6 +196,19 @@ pub struct Palette {
     project: bool,
     /// The name of the agent the Ask row starts, when one can start.
     ask_agent: Option<SharedString>,
+    /// The active file's language server, for the Symbols tab.
+    symbol_doc: Option<Rc<LspDocument>>,
+    /// What a Symbols tab lists: the file's symbols, or the project's for
+    /// `symbols_query`.
+    symbols: Vec<Symbol>,
+    /// What each symbol is matched on: its name and what it is in.
+    symbol_keys: Vec<String>,
+    /// The query the project's `symbols` were asked with.
+    symbols_query: String,
+    /// What a Symbols tab says with nothing to list: asking, why not.
+    symbols_note: Option<SharedString>,
+    /// Asking the language servers.
+    symbols_task: Task<()>,
     rows: Rc<Vec<Row>>,
     /// Row index of each selectable item.
     selectable: Vec<usize>,
@@ -173,7 +218,7 @@ pub struct Palette {
     list: ListState,
     hovered_tab: Option<usize>,
     tabs_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    tab_bounds: [Rc<Cell<Option<Bounds<Pixels>>>>; 3],
+    tab_bounds: [Rc<Cell<Option<Bounds<Pixels>>>>; 5],
     /// Where the input sits in the bar: clicks there do not dismiss the sheet.
     input_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     restore_focus: Option<FocusHandle>,
@@ -203,6 +248,12 @@ impl Palette {
             project: true,
             root: PathBuf::new(),
             ask_agent: None,
+            symbol_doc: None,
+            symbols: Vec::new(),
+            symbol_keys: Vec::new(),
+            symbols_query: String::new(),
+            symbols_note: None,
+            symbols_task: Task::ready(()),
             rows: Rc::default(),
             selectable: Vec::new(),
             selected: 0,
@@ -231,6 +282,7 @@ impl Palette {
         nest: bool,
         project: bool,
         ask_agent: Option<SharedString>,
+        symbol_doc: Option<Rc<LspDocument>>,
         files: Arc<Vec<String>>,
         root: PathBuf,
         window: &mut Window,
@@ -261,11 +313,13 @@ impl Palette {
         }
         self.files = files;
         self.root = root;
+        self.symbol_doc = symbol_doc;
         self.mode = mode;
         self.input.update(cx, |input, cx| {
             input.set_value("", window, cx);
             input.set_placeholder(mode.placeholder(), window, cx);
         });
+        self.load_symbols(true, cx);
         self.rebuild("");
         self.restart_reveal();
 
@@ -384,6 +438,10 @@ impl Palette {
         match event {
             InputEvent::Change => {
                 let query = self.input.read(cx).value();
+                // The project's symbols are the servers' to find.
+                if self.mode == PaletteMode::ProjectSymbols {
+                    self.load_symbols(false, cx);
+                }
                 self.rebuild(&query);
                 cx.notify();
             }
@@ -406,6 +464,7 @@ impl Palette {
             let query = self.input.read(cx).value();
             self.input
                 .update(cx, |input, cx| input.set_placeholder(mode.placeholder(), window, cx));
+            self.load_symbols(true, cx);
             self.rebuild(&query);
             self.restart_reveal();
         }
@@ -419,8 +478,134 @@ impl Palette {
         self.set_mode(PaletteMode::TABS[next], window, cx);
     }
 
+    /// Ask for what the shown Symbols tab lists: the file's symbols once,
+    /// the project's for the query (after a pause in typing). On another
+    /// tab, forget them. `entered`: the tab was just shown, so what is
+    /// listed is another tab's.
+    fn load_symbols(&mut self, entered: bool, cx: &mut Context<Self>) {
+        match self.mode {
+            PaletteMode::Symbols => {
+                self.set_symbols(Vec::new(), String::new());
+                let Some(doc) = self.symbol_doc.clone() else {
+                    self.symbols_note = Some("Open a file with a language server to list its symbols".into());
+                    self.symbols_task = Task::ready(());
+                    return;
+                };
+                if !doc.has_symbols(cx) {
+                    let server = doc.server_name(cx).unwrap_or("The language server");
+                    let why = if doc.status_label(cx).is_some() { "doesn't list this file's symbols" } else { "isn't running" };
+                    self.symbols_note = Some(format!("{server} {why}").into());
+                    self.symbols_task = Task::ready(());
+                    return;
+                }
+                self.symbols_note = Some("Asking the language server…".into());
+                let symbols = doc.symbols(cx);
+                self.symbols_task = cx.spawn(async move |this, cx| {
+                    let symbols = symbols.await;
+                    let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, String::new(), cx));
+                });
+            }
+            PaletteMode::ProjectSymbols => {
+                let query = self.input.read(cx).value().trim().to_owned();
+                if entered {
+                    self.set_symbols(Vec::new(), String::new());
+                    self.symbols_note = Some("Asking the language servers…".into());
+                }
+                self.symbols_task = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
+                    let Ok(request) = this.update(cx, |this, cx| lsp::project_symbols(&this.root, &query, cx)) else {
+                        return;
+                    };
+                    let symbols = match request {
+                        Some(request) => request.await,
+                        None => Err(anyhow::anyhow!(
+                            "No running language server finds symbols by name: open one of the project's files first"
+                        )),
+                    };
+                    let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, query, cx));
+                });
+            }
+            PaletteMode::All | PaletteMode::Files | PaletteMode::Commands => {
+                self.set_symbols(Vec::new(), String::new());
+                self.symbols_note = None;
+                self.symbols_task = Task::ready(());
+            }
+        }
+    }
+
+    fn set_symbols(&mut self, symbols: Vec<Symbol>, query: String) {
+        self.symbol_keys = symbols
+            .iter()
+            .map(|symbol| match &symbol.container {
+                Some(container) => format!("{} {container}", symbol.name),
+                None => symbol.name.clone(),
+            })
+            .collect();
+        self.symbols = symbols;
+        self.symbols_query = query;
+    }
+
+    /// The language servers answered for `query`.
+    fn symbols_loaded(&mut self, symbols: anyhow::Result<Vec<Symbol>>, query: String, cx: &mut Context<Self>) {
+        self.symbols_note = match &symbols {
+            Err(err) => Some(lsp::error_text(err).into()),
+            Ok(symbols) if !symbols.is_empty() => None,
+            Ok(_) if self.mode == PaletteMode::Symbols => Some("No symbols in this file".into()),
+            Ok(_) if query.is_empty() => Some("Type a name to find it in the project".into()),
+            Ok(_) => Some("No matches".into()),
+        };
+        self.set_symbols(symbols.unwrap_or_default(), query);
+        let query = self.input.read(cx).value();
+        self.rebuild(&query);
+        cx.notify();
+    }
+
+    /// The rows of a Symbols tab: the symbols matching `query`, best first
+    /// (an empty query keeps the servers' order).
+    fn rebuild_symbols(&mut self, query: &str) {
+        let candidates = self.symbols.iter().zip(&self.symbol_keys).map(|(symbol, key)| (symbol.name.as_str(), key.as_str()));
+        let mut listed: Vec<usize> =
+            fuzzy::rank_labeled(query, candidates, LISTED_SYMBOLS).into_iter().map(|hit| hit.ix).collect();
+        // What the servers found for this very query and dove's matching
+        // would not have: theirs to judge.
+        if self.mode == PaletteMode::ProjectSymbols && query == self.symbols_query {
+            let mut found = vec![false; self.symbols.len()];
+            listed.iter().for_each(|ix| found[*ix] = true);
+            listed.extend((0..self.symbols.len()).filter(|ix| !found[*ix]).take(LISTED_SYMBOLS - listed.len()));
+        }
+        let mut rows = Vec::with_capacity(listed.len() + 1);
+        if !listed.is_empty() {
+            rows.push(Row::Header(if self.mode == PaletteMode::Symbols { "In this file" } else { "In the project" }));
+        }
+        let mut selectable = Vec::with_capacity(listed.len());
+        for ix in listed {
+            let symbol = &self.symbols[ix];
+            selectable.push(rows.len());
+            rows.push(Row::Item(Item {
+                target: Target::Symbol { ix, icon: symbol_icon(symbol) },
+                slot: selectable.len() - 1,
+                label: SharedString::from(symbol.name.clone()),
+                detail: Some(symbol_detail(symbol, &self.root, self.mode == PaletteMode::ProjectSymbols).into()),
+                chips: None,
+                disabled: false,
+            }));
+        }
+        self.count_label = match selectable.len() {
+            1 => SharedString::new_static("1 result"),
+            n => SharedString::from(format!("{n} results")),
+        };
+        self.list.reset(rows.len());
+        self.rows = Rc::new(rows);
+        self.selectable = selectable;
+        self.selected = 0;
+    }
+
     fn rebuild(&mut self, query: &str) {
         let query = query.trim();
+        if self.mode.lists_symbols() {
+            self.rebuild_symbols(query);
+            return;
+        }
         let mut rows = Vec::new();
         let mut selectable = Vec::new();
         let mut push_item = |rows: &mut Vec<Row>, mut item: Item| {
@@ -601,6 +786,7 @@ impl Palette {
         enum Run {
             Action(Box<dyn Action>),
             Open(PathBuf),
+            Symbol(Symbol),
             Ask(String),
         }
         let run = match item.target {
@@ -609,6 +795,7 @@ impl Palette {
                 self.root
                     .join(self.files[ix].replace('/', std::path::MAIN_SEPARATOR_STR)),
             ),
+            Target::Symbol { ix, .. } => Run::Symbol(self.symbols[ix].clone()),
             Target::Ask => Run::Ask(self.input.read(cx).value().trim().to_string()),
         };
         // Closing gives focus back to the pane first, so the entry, run after
@@ -619,6 +806,12 @@ impl Palette {
             Run::Action(action) => window.dispatch_action(action, cx),
             Run::Open(path) => {
                 let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
+            }
+            Run::Symbol(symbol) => {
+                let (line, col) = symbol.place();
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.open_file_at(symbol.path, line, col, window, cx)
+                });
             }
             Run::Ask(prompt) => {
                 let _ = workspace.update(cx, |workspace, cx| workspace.ask_agent(prompt, window, cx));
@@ -721,10 +914,12 @@ impl Palette {
 
     fn render_results(&self, open: bool, t: &Rc<Tokens>, cx: &App) -> AnyElement {
         if self.rows.is_empty() {
-            let empty = if !self.project && self.mode == PaletteMode::Files {
-                "No project open: open a folder to find its files"
+            let empty: SharedString = if !self.project && self.mode == PaletteMode::Files {
+                "No project open: open a folder to find its files".into()
+            } else if self.mode.lists_symbols() {
+                self.symbols_note.clone().unwrap_or_else(|| "No matches".into())
             } else {
-                "No matches"
+                "No matches".into()
             };
             return div()
                 .flex_1()
@@ -929,6 +1124,11 @@ impl RowContext {
                     .border_color(t.border_strong)
                     .child(Icon::new(icon).size(px(16.)).text_color(t.text_secondary)),
             },
+            Target::Symbol { icon, .. } => tile
+                .bg(t.panel_bg)
+                .border_1()
+                .border_color(t.border_strong)
+                .child(Icon::new(icon).size(px(16.)).text_color(t.text_secondary)),
             Target::File(file) => tile.bg(t.panel_bg).border_1().border_color(t.border_strong).child(
                 file_icon(Path::new(&self.files[file]), t.text_secondary, t).size(px(15.)),
             ),
@@ -1004,6 +1204,41 @@ impl RowContext {
                 move |row, amount| row.bg(tint.opacity(amount.clamp(0., 1.))),
             );
         div().w_full().pb(px(ROW_GAP)).child(row).into_any_element()
+    }
+}
+
+/// The icon of a symbol's kind.
+fn symbol_icon(symbol: &Symbol) -> IconName {
+    use dove_lsp::lsp_types::SymbolKind as Kind;
+    match symbol.kind {
+        Kind::FUNCTION | Kind::METHOD | Kind::CONSTRUCTOR | Kind::OPERATOR => IconName::SquareFunction,
+        Kind::STRUCT | Kind::CLASS | Kind::OBJECT => IconName::Box,
+        Kind::INTERFACE => IconName::Shapes,
+        Kind::ENUM | Kind::ENUM_MEMBER => IconName::List,
+        Kind::MODULE | Kind::NAMESPACE | Kind::PACKAGE | Kind::FILE => IconName::Package,
+        Kind::VARIABLE | Kind::FIELD | Kind::PROPERTY | Kind::KEY => IconName::Variable,
+        Kind::CONSTANT | Kind::NUMBER | Kind::STRING | Kind::BOOLEAN => IconName::Hash,
+        Kind::TYPE_PARAMETER => IconName::Type,
+        _ => IconName::Braces,
+    }
+}
+
+/// What a symbol's row says after its name: its kind, what it is in and
+/// where it is (its line, with its file for a project symbol).
+fn symbol_detail(symbol: &Symbol, root: &Path, with_file: bool) -> String {
+    let place = if with_file {
+        let file = symbol
+            .path
+            .strip_prefix(root)
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| symbol.path.to_string_lossy().into_owned());
+        format!("{file}:{}", symbol.line())
+    } else {
+        format!("line {}", symbol.line())
+    };
+    match &symbol.container {
+        Some(container) => format!("{} in {container} · {place}", symbol.kind_label()),
+        None => format!("{} · {place}", symbol.kind_label()),
     }
 }
 
