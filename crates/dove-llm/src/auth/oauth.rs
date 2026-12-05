@@ -521,14 +521,8 @@ fn wait_native(
     tx: &mpsc::Sender<Outcome>,
 ) {
     while !done.load(Ordering::SeqCst) {
-        if let Some(url) = receiver.take() {
-            // On Linux the desktop may deliver a stale redirect while a new
-            // login is waiting. Ignore callbacks from a different attempt.
-            let outcome = match parse_native_callback(&url, redirect_uri, state) {
-                Ok(outcome) => outcome,
-                Err(_) if cfg!(target_os = "linux") => continue,
-                Err(reason) => Outcome::Denied(reason.into()),
-            };
+        // The desktop may deliver a redirect from an earlier login. Keep waiting.
+        if let Some(outcome) = receiver.take().and_then(|url| parse_native_callback(&url, redirect_uri, state)) {
             let _ = tx.send(outcome);
             return;
         }
@@ -538,25 +532,25 @@ fn wait_native(
 
 /// A native callback: it must target the advertised redirect and carry our
 /// state; `authCode` counts as `code`.
-fn parse_native_callback(url: &str, redirect_uri: &str, state: &str) -> Result<Outcome, &'static str> {
+fn parse_native_callback(url: &str, redirect_uri: &str, state: &str) -> Option<Outcome> {
     let target = |url: &str| -> String {
         let base = url.split(['?', '#']).next().unwrap_or(url);
         base.to_ascii_lowercase()
     };
     if target(url) != target(redirect_uri) {
-        return Err("The OAuth application returned an unexpected callback target");
+        return None;
     }
     let query = url.split_once('?').map_or("", |(_, query)| query.split('#').next().unwrap_or(query));
     let pairs = parse_query(query);
     let returned = query_value(&pairs, "state").unwrap_or("");
     if !state.is_empty() && returned != state {
-        return Err("State mismatch; possible CSRF attempt");
+        return None;
     }
     if let Some(error) = query_value(&pairs, "error").filter(|error| !error.is_empty()) {
         let description = query_value(&pairs, "error_description").filter(|text| !text.is_empty()).unwrap_or(error);
-        return Ok(Outcome::Denied(format!("Authorization failed: {description}")));
+        return Some(Outcome::Denied(format!("Authorization failed: {description}")));
     }
-    Ok(match query_value(&pairs, "code").or_else(|| query_value(&pairs, "authCode")).filter(|code| !code.is_empty()) {
+    Some(match query_value(&pairs, "code").or_else(|| query_value(&pairs, "authCode")).filter(|code| !code.is_empty()) {
         Some(code) => Outcome::Code { code: code.to_owned(), state: returned.to_owned() },
         None => Outcome::Denied("The OAuth application's callback has no authorization code".into()),
     })
@@ -816,15 +810,15 @@ mod tests {
     fn native_callback_checks_target_and_state_before_accepting_code() {
         let redirect = "zcode://zai-auth/callback";
         let parse = |url| parse_native_callback(url, redirect, "current");
-        assert!(parse("zcode://other/callback?authCode=code&state=current").is_err());
-        assert!(parse("zcode://zai-auth/callback?authCode=code&state=stale").is_err());
+        assert!(parse("zcode://other/callback?authCode=code&state=current").is_none());
+        assert!(parse("zcode://zai-auth/callback?authCode=code&state=stale").is_none());
         assert!(matches!(
             parse("ZCODE://zai-auth/callback?authCode=a%2Bb&state=current"),
-            Ok(Outcome::Code { code, state }) if code == "a+b" && state == "current"
+            Some(Outcome::Code { code, state }) if code == "a+b" && state == "current"
         ));
         assert!(matches!(
             parse("zcode://zai-auth/callback?error=denied&state=current"),
-            Ok(Outcome::Denied(_))
+            Some(Outcome::Denied(_))
         ));
     }
 

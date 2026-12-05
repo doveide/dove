@@ -89,6 +89,15 @@ pub(crate) fn publish_once(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn take_published(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    // Clear the slot so a callback from the current login can follow a stale one.
+    let _ = fs::remove_file(path);
+    let url = text.trim();
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
 /// `true` for a scheme dove may register: RFC 3986 syntax, never `http(s)`
 /// or `file`.
 pub(crate) fn valid_scheme(scheme: &str) -> bool {
@@ -139,13 +148,11 @@ impl SchemeReceiver {
         Ok(Some(Self { dir, transaction }))
     }
 
-    /// The callback URL, once the relay has published it.
+    /// Consume the next published callback URL.
     pub fn take(&self) -> Option<String> {
         #[cfg(windows)]
         {
-            let text = fs::read_to_string(self.dir.join(CALLBACK_FILE)).ok()?;
-            let url = text.trim();
-            (!url.is_empty()).then(|| url.to_owned())
+            take_published(&self.dir.join(CALLBACK_FILE))
         }
         #[cfg(target_os = "linux")]
         {
@@ -682,6 +689,20 @@ mod tests {
         assert!(publish_once(&dir.join("other.txt"), b"x").is_err());
         assert!(publish_once(&dir.join("gone").join(CALLBACK_FILE), b"x").is_err());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn consuming_a_callback_frees_the_slot_for_the_next_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(CALLBACK_FILE);
+        let send = |url: &str| relay([file.clone().into_os_string(), OsString::from(url)].into_iter()).unwrap();
+        let stale = "zcode://zai-auth/callback?code=old&state=previous";
+        let current = "zcode://zai-auth/callback?code=new&state=current";
+        send(stale);
+        assert_eq!(take_published(&file).as_deref(), Some(stale));
+        send(current);
+        assert_eq!(take_published(&file).as_deref(), Some(current));
+        assert_eq!(take_published(&file), None);
     }
 
     /// Registers a throwaway scheme under HKCU, receives a relayed callback,

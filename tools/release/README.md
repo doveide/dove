@@ -13,8 +13,8 @@ signed with the hardened runtime, notarized and stapled (see the script's header
 
 ## Linux
 
-On x86-64 or ARM64 Linux, install the build and packaging dependencies listed in the Linux
-release job in [release.yml](../../.github/workflows/release.yml), then run:
+On x86-64 or ARM64 Linux, use the current stable Rust toolchain and install the dependencies
+listed in the Linux job in [release.yml](../../.github/workflows/release.yml), then run:
 
 ```sh
 tools/release/bundle-linux.sh
@@ -47,6 +47,9 @@ publishes all packages and their checksums in one GitHub Release. For a stable t
 writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
 [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
 is a pre-release and leaves the cask alone.
+
+Pull requests that change release tooling also build and smoke-test the x86-64 packages on
+Ubuntu 22.04. The packages are workflow artifacts only; pull requests do not publish releases.
 
 ## Secrets
 

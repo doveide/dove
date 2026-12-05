@@ -5,12 +5,17 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'tools/release/**'
 
 permissions:
   contents: read
 
 jobs:
   macos:
+    if: github.event_name == 'push'
     runs-on: macos-15
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -80,15 +85,13 @@ jobs:
 
   linux:
     name: Linux ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
     env:
       DOVE_ARCH: ${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: ubuntu-22.04, arch: x86_64 }
-          - { os: ubuntu-24.04-arm, arch: aarch64 }
+        arch: ${{ fromJSON(github.event_name == 'push' && '["x86_64","aarch64"]' || '["x86_64"]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -103,15 +106,25 @@ jobs:
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             binutils imagemagick desktop-file-utils appstream curl
 
+      - name: Read the workspace version
+        id: version
+        run: |
+          pkgid="$(cargo pkgid --locked -p dove)"
+          echo "version=${pkgid##*[#@]}" >>"$GITHUB_OUTPUT"
+
       - name: Build the tarball and AppImage
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           tools/release/bundle-linux.sh
-          tools/release/bundle-appimage.sh target/linux/dove-*-linux-"$DOVE_ARCH".tar.gz
+          tools/release/bundle-appimage.sh "target/linux/dove-$VERSION-linux-$DOVE_ARCH.tar.gz"
 
       - name: Smoke-test the AppImage without FUSE
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          image="target/linux/dove-${GITHUB_REF_NAME#v}-linux-$DOVE_ARCH.AppImage"
-          test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --version)" = "dove ${GITHUB_REF_NAME#v}"
+          image="target/linux/dove-$VERSION-linux-$DOVE_ARCH.AppImage"
+          test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --version)" = "dove $VERSION"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -123,12 +136,14 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'push'
     needs: [macos, linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
       VERSION: ${{ needs.macos.outputs.version }}
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -154,7 +169,6 @@ jobs:
         # Stable releases only; a pre-release stays off `brew install`.
         if: env.HOMEBREW_TAP_TOKEN != '' && !contains(needs.macos.outputs.version, '-')
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           SIGNING: ${{ needs.macos.outputs.signing }}
         run: |
           sha256="$(sha256sum "release-assets/dove-$VERSION-arm64.dmg" | cut -d' ' -f1)"
