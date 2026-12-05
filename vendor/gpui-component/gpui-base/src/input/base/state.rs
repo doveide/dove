@@ -591,6 +591,9 @@ pub struct InputBaseState<M: InputModeKind> {
     /// dove patch (hover cards): the application draws the hover and
     /// diagnostic popovers itself, so the overlay host leaves them out.
     pub(super) host_hover_cards: bool,
+    /// dove patch (block caret): the caret covers the character it stands
+    /// on (a modal editor's normal mode) instead of standing before it.
+    pub(super) block_caret: bool,
 
     context_menu_handler: Option<
         Rc<dyn Fn(NativeMenu, InputContextMenuCapabilities, Point<Pixels>, &mut Window, &mut App)>,
@@ -851,6 +854,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.host_hover_cards
     }
 
+    /// dove patch (block caret): draw the caret as a block over the
+    /// character at the cursor, or as the bar before it.
+    pub fn set_block_caret(&mut self, block: bool, cx: &mut Context<Self>) {
+        if self.block_caret != block {
+            self.block_caret = block;
+            cx.notify();
+        }
+    }
+
     pub fn presentation(&self) -> InputPresentation {
         InputPresentation {
             focus_handle: self.focus_handle.clone(),
@@ -1101,6 +1113,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scrollbar_renderer: None,
             diagnostic_popover: None,
             host_hover_cards: false, // dove patch (hover cards)
+            block_caret: false,      // dove patch (block caret)
             context_menu_handler: None,
             pending_context_menu: None,
             enable_context_menu: true,
@@ -3520,11 +3533,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         recorded
     }
 
-    pub(super) fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+    // dove patch (block caret): public, with `redo`, for a host's own undo keys.
+    pub fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         self.replay_history(true, window, cx);
     }
 
-    pub(super) fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
         self.replay_history(false, window, cx);
     }
 

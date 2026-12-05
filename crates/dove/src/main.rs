@@ -54,6 +54,7 @@ mod tool_watch;
 mod toolchains;
 mod user;
 mod views;
+mod vim;
 mod viewport_math;
 mod win_icon;
 mod workspace;

@@ -200,6 +200,13 @@ Options: `--radius <px>`, `--panel <w>x<h>`, `--no-pill`, `--still`,
 
 Marked `// dove patch (idle frames)`.
 
+## gpui-base: block caret
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: `InputBaseState::set_block_caret` (field `block_caret`); `InputBaseState::undo` and `redo` are public.
+- `gpui-component/gpui-base/src/input/base/element.rs`, `layout_cursors` and the caret paint: with `block_caret` and no selection the caret is as wide as the character at the cursor (0.4 of the line height at a line's end) and painted at 45% of the caret's opacity.
+
+dove's file panes set it in Vim's normal mode (`crates/dove/src/vim`). Marked `// dove patch (block caret)`.
+
 ## gpui-component: a spinner turns in steps
 
 - `gpui-component/src/spinner.rs`: a spinning `Spinner` turns in steps 100 ms apart (`TICK`), 24 to a turn (15°, a third of the 8-spoke loader's symmetry) at the default speed, linear. It no longer animates with `with_animation`, which asked for every frame. The angle comes from one clock shared by every spinner (`epoch`), rounded down to the step. New `spinner::step_time(window, cx)` returns that step's time and schedules one timer for the view being drawn (`Window::current_view`), at most one per view (`PENDING`); the timer notifies the view at the next step. The spinner calls it, and so do dove's progress rings, so their redraws land in the same frames. With `App::reduce_motion` the spinner is still and runs no timer.

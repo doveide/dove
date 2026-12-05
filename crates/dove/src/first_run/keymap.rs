@@ -7,8 +7,8 @@
 //! the new preset again, after giving each key the old preset took either
 //! back to dove's binding for it or (when dove has none) to nothing.
 //!
-//! Vim here means Vim's window keys (`Ctrl+W` then `v`, `s`, `q`, `o`) in
-//! file panes; dove's editor itself is not modal.
+//! Vim means modal editing in file panes ([`crate::vim`], on while
+//! [`vim_editing`]) and Vim's window keys (`Ctrl+W` then `v`, `s`, `q`, `o`).
 
 use gpui_kit::component::dock::ToggleZoom;
 use gpui_kit::*;
@@ -58,7 +58,9 @@ impl Keymap {
             Keymap::JetBrains => {
                 "Ctrl+Shift+A actions, Ctrl+Shift+N files, Alt+1 project, Ctrl+K commit, Ctrl+F9 build, Shift+F10 run"
             }
-            Keymap::Vim => "Ctrl+W then v / s / q / o to split, close and zoom in files",
+            Keymap::Vim => {
+                "Modal editing in files (normal, insert, visual; Space leader), and Ctrl+W then v / s / q / o to split, close and zoom"
+            }
         }
     }
 }
@@ -117,6 +119,15 @@ fn preset(keymap: Keymap) -> Vec<Bound> {
     }
 }
 
+/// Whether file panes edit modally: set with the Vim preset.
+pub struct VimEditing(bool);
+
+impl Global for VimEditing {}
+
+pub fn vim_editing(cx: &App) -> bool {
+    cx.try_global::<VimEditing>().is_some_and(|vim| vim.0)
+}
+
 /// Bind `keymap` over dove's shortcuts. Call once at startup, after
 /// [`actions::bind_keys`].
 pub fn install(keymap: Keymap, cx: &mut App) {
@@ -124,12 +135,14 @@ pub fn install(keymap: Keymap, cx: &mut App) {
     if !bindings.is_empty() {
         cx.bind_keys(bindings);
     }
+    cx.set_global(VimEditing(keymap == Keymap::Vim));
 }
 
 /// Switch from the bound preset `from` to `to`, live.
 pub fn switch(from: Keymap, to: Keymap, cx: &mut App) {
     if from != to {
         cx.bind_keys(switch_bindings(from, to, &actions::default_bindings()));
+        cx.set_global(VimEditing(to == Keymap::Vim));
     }
 }
 

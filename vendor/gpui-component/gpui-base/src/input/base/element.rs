@@ -1254,6 +1254,17 @@ impl<M: InputModeKind> TextElement<M> {
             let cursor_pos = caret_for(cursor_row, cursor, affinity);
             let cursor_start = caret_for(sel_start_row, selected_range.start, false);
             let cursor_end = caret_for(sel_end_row, selected_range.end, false);
+            // dove patch (block caret): a block covers the character it stands
+            // on; at a line's end, where there is none, a cell's worth.
+            let block = state.block_caret && selected_range.len() == 0 && !state.masked;
+            let caret_width = if block {
+                let next = cursor
+                    + state.text.char_at(cursor).filter(|c| *c != '\n').map_or(0, char::len_utf8);
+                let cell = caret_for(cursor_row, next, false).x - cursor_pos.x;
+                if cell > px(0.) { cell } else { 0.4 * line_height }
+            } else {
+                CURSOR_WIDTH
+            };
 
             if is_active {
                 current_row = Some(cursor_row);
@@ -1329,9 +1340,10 @@ impl<M: InputModeKind> TextElement<M> {
                         cursor_x,
                         bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
                     ),
-                    size(CURSOR_WIDTH, cursor_height),
+                    size(caret_width, cursor_height),
                 ),
                 is_active,
+                block,
             });
         }
 
@@ -3669,6 +3681,8 @@ impl<M: InputModeKind> TextElement<M> {
 struct CursorRenderInfo {
     bounds: Bounds<Pixels>,
     is_active: bool,
+    /// dove patch (block caret): drawn translucent, over its character.
+    block: bool,
 }
 
 pub(super) struct PrepaintState {
@@ -3731,6 +3745,7 @@ impl PrepaintState {
                 CursorRenderInfo {
                     bounds,
                     is_active: info.is_active,
+                    block: info.block,
                 }
             })
             .collect()
@@ -5106,9 +5121,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     cursor_info.bounds.origin =
                         point(origin.x, origin.y + prepaint.cursor_scroll_offset.y);
                 }
+                // dove patch (block caret): its character shows through.
+                let opacity = if cursor_info.block { 0.45 * caret_opacity } else { caret_opacity };
                 window.paint_quad(fill(
                     snap_caret_to_device_pixels(cursor_info.bounds, window.scale_factor()),
-                    editor_style.caret.opacity(caret_opacity),
+                    editor_style.caret.opacity(opacity),
                 ));
             }
         }
