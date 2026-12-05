@@ -1,0 +1,54 @@
+# Who is asked to review a pull request, by what it touches. The last
+# matching line wins. An owner needs write access to the repository; add
+# people here when they get it.
+
+*                                   @whosstyler @wizardengineer
+
+# The agent runtime, models and flows
+/crates/dove-agent/                 @whosstyler
+/crates/dove-agent-model/           @whosstyler
+/crates/dove-agents/                @whosstyler
+/crates/dove-flow/                  @whosstyler
+/crates/dove-llm/                   @whosstyler
+/crates/dove/src/agents/            @whosstyler
+/crates/dove/src/agents.rs          @whosstyler
+/crates/dove/src/panes/agent/       @whosstyler
+/crates/dove/src/panes/watch.rs     @whosstyler
+
+# Sharing, remote hosts and the terminal daemon
+/crates/dove-share/                 @whosstyler
+/crates/dove-remote/                @whosstyler
+/crates/dove/src/live_share/        @whosstyler
+/crates/dove/src/remote/            @whosstyler
+
+# Language tooling
+/crates/dove-lsp/                   @whosstyler @wizardengineer
+/crates/dove-dap/                   @whosstyler
+/crates/dove-build/                 @whosstyler
+/crates/dove-tests/                 @whosstyler
+/crates/dove-disasm/                @whosstyler
+/crates/dove-profile/               @whosstyler
+
+# The app's shell: menus, the top strip, projects, the first run, keys
+/crates/dove/src/app_menu.rs        @wizardengineer
+/crates/dove/src/actions.rs         @wizardengineer @whosstyler
+/crates/dove/src/chrome/            @wizardengineer @whosstyler
+/crates/dove/src/projects/          @wizardengineer
+/crates/dove/src/first_run/         @wizardengineer @whosstyler
+/crates/dove/src/cli.rs             @wizardengineer
+/crates/dove/src/shell_env.rs       @wizardengineer
+
+# The desktop dock (Windows) and the patched GPUI
+/crates/dove/src/desktop_dock/      @whosstyler
+/vendor/                            @whosstyler
+
+# Builds, releases and CI
+/.github/workflows/                 @whosstyler
+/tools/release/                     @wizardengineer
+/tools/reel/                        @whosstyler
+/tools/shots/                       @whosstyler
+
+# Docs
+/README.md                          @whosstyler @wizardengineer
+/CONTRIBUTING.md                    @wizardengineer
+/docs/                              @whosstyler @wizardengineer

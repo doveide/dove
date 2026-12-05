@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in dove doesn't work, or works differently from what it says
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what-happens
+    attributes:
+      label: What happens
+      description: What you did and what dove did, step by step. Paste the exact message if there was one.
+      placeholder: |
+        1. Open a folder
+        2. Right-click a file in Files › Delete
+        3. "Could not move a.txt to the Trash: …"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+      description: What should have happened instead.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      multiple: true
+      options:
+        - Windows x64
+        - Windows arm64
+        - macOS Apple Silicon
+        - macOS Intel
+        - Linux x64
+        - Linux arm64
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: dove version
+      description: "`dove --version`, or the commit when you built it yourself."
+      placeholder: dove 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: OS version
+      description: On Linux also the desktop and whether it is Wayland or X11.
+      placeholder: macOS 15.5 / Windows 11 24H2 / Ubuntu 24.04, GNOME on Wayland
+  - type: textarea
+    id: where
+    attributes:
+      label: Where
+      description: The file, function or setting, if you know it. Leave empty otherwise.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, screenshots or a crash report
+      description: >-
+        A screenshot or a short clip for anything you can see. Remove API keys, tokens and private
+        paths from logs before pasting them.
