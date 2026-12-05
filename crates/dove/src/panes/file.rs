@@ -447,6 +447,11 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// The language, indentation, encoding and line endings, as one line.
+    pub fn details(&self) -> &SharedString {
+        &self.details
+    }
+
     /// The cursor's 1-based line and column.
     pub fn cursor(&self, cx: &App) -> (u32, u32) {
         let position = self.editor.read(cx).cursor_position();

@@ -9,6 +9,12 @@
 //! traits (title, title suffix, dropdown menu) each pane already implements
 //! and the header tools ([`Tools`]) of dove's panes.
 //!
+//! In the Compact layout (`Tokens::compact`) the same islands lie flush:
+//! square, a hairline on their top and left edges for the dividers, boxed
+//! tabs, and a line over the focused one's header in place of the ring.
+//! The left dock is the side bar there, under a row of buttons for what
+//! it shows ([`activity_row`]).
+//!
 //! A tab group's frame clips its children, so the island sits inset by half
 //! the pane gap inside it and the group's content is laid out beneath the
 //! island's header. The focus glow would be cut off by that clip, so the dock
@@ -26,7 +32,9 @@ use gpui_kit::base::motion::{Spring, spring};
 use gpui_kit::base::{HandleEdge, ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, resize_handle};
 use gpui_kit::component::{
     Icon, Placement, Sizable as _,
+    badge::Badge,
     button::{Button, ButtonVariants as _},
+    v_flex,
     dock::{
         AnyDrag, BasePanelView, ClosePanel, DockArea, DockAreaRenderer, DockContext, DockEvent,
         DockPlacement, DockSkin, DragPanel, DropIndicator, InsertTarget, NodeId, PanelControl, PanelHandle,
@@ -39,9 +47,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::CloseFile,
+    actions::{CloseFile, FileFinder, NestOverview, ToggleExplorer, ToggleGitPanel},
     motion,
     panes::{
+        PaneDeps, debug::ShowDebug,
         HOVER_EASE, SELECT_EASE, Tools, ease, ease_id, explorer::ExplorerPanel, file::FilePanel, git::GitPanel, mix,
         problems::ProblemsPanel, terminal::TerminalPanel, tests::explorer::TestsPanel, watch::WatchPanel,
     },
@@ -56,6 +65,10 @@ const HEADER_PAD_RIGHT: Pixels = px(8.);
 const HEADER_GAP: Pixels = px(8.);
 /// Space between neighbouring tabs.
 const TAB_GAP: Pixels = px(26.);
+/// A button of the row over the Compact layout's side bar.
+const ACTIVITY_BUTTON: Pixels = px(26.);
+/// Left and right padding of a boxed tab (the Compact layout's).
+const BOXED_TAB_PAD: Pixels = px(12.);
 /// The narrowest a tab shrinks to (its label ellipsized) before the strip
 /// scrolls instead, and the room the strip keeps before toolbar tools give
 /// way to it.
@@ -255,9 +268,18 @@ impl DockAreaRenderer for DoveDock {
         dock: &DockContext,
         content: AnyElement,
         _: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) -> AnyElement {
         let placement = dock.placement();
+        let content = if placement == DockPlacement::Left && tokens(cx).compact {
+            v_flex()
+                .size_full()
+                .child(activity_row(cx))
+                .child(div().flex().flex_1().min_h_0().child(content))
+                .into_any_element()
+        } else {
+            content
+        };
         // One id per placement: the docks render under one stateful ancestor,
         // and a shared id would share the handles' element state.
         let id = match placement {
@@ -314,6 +336,44 @@ impl DockAreaRenderer for DoveDock {
             close: self.close.clone(),
         })
     }
+}
+
+/// The row over the Compact layout's side bar: the files, finding one, git
+/// (with the count of changed files), the debugger and every block.
+fn activity_row(cx: &App) -> Div {
+    let t = tokens(cx);
+    let changes = cx
+        .try_global::<PaneDeps>()
+        .and_then(|deps| deps.project.read(cx).git().map(|git| git.files.len()))
+        .unwrap_or(0);
+    let button = |id: &'static str, icon: IconName, label: &'static str, action: Box<dyn Action>| {
+        Button::new(id)
+            .ghost()
+            .size(ACTIVITY_BUTTON)
+            .p_0()
+            .tab_stop(false)
+            .child(Icon::new(icon).size(px(16.)).text_color(t.text_secondary))
+            .tooltip_with_action(label, action.as_ref(), None)
+            .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+    };
+    h_flex()
+        .flex_none()
+        .h(t.pane_header_height)
+        .pl(HEADER_PAD_LEFT - px(4.))
+        .gap(px(4.))
+        .border_t_1()
+        .border_color(t.border)
+        .bg(t.panel_bg)
+        .child(button("activity-files", IconName::Folder, "Files", Box::new(ToggleExplorer)))
+        .child(button("activity-find", IconName::Search, "Open file", Box::new(FileFinder)))
+        .child(
+            Badge::new()
+                .count(changes)
+                .max(99)
+                .child(button("activity-git", IconName::GitBranch, "Git changes", Box::new(ToggleGitPanel))),
+        )
+        .child(button("activity-debug", IconName::Bug, "Debugger", Box::new(ShowDebug)))
+        .child(button("activity-blocks", IconName::LayoutGrid, "All blocks", Box::new(NestOverview)))
 }
 
 /// A divider: invisible at rest (the pane gap is the divider), with a pill
@@ -702,6 +762,8 @@ impl DoveTabs {
         cx: &mut App,
     ) -> Stateful<Div> {
         let t = tokens(cx);
+        // Compact marks the active tab of several with a raised box.
+        let boxed = t.compact && underline;
         let panel = &group.panels()[ix];
         let node = group.node();
         let key = (node.as_u64() << 16) | ix as u64;
@@ -748,7 +810,16 @@ impl DoveTabs {
             .min_w(TAB_MIN_WIDTH)
             .overflow_hidden()
             .items_center()
-            .px(px(4.))
+            .map(|this| {
+                if boxed {
+                    this.px(BOXED_TAB_PAD)
+                        .border_r_1()
+                        .border_color(t.border)
+                        .bg(t.raised_bg.opacity(active))
+                } else {
+                    this.px(px(4.))
+                }
+            })
             .text_size(t.row_size)
             .text_color(color)
             .font_weight(if active > 0.5 { FontWeight::MEDIUM } else { FontWeight::NORMAL })
@@ -759,7 +830,7 @@ impl DoveTabs {
             .when(closable, |this| {
                 this.child(self.render_tab_close(panel.panel_id(cx), ix, hovered, cx))
             })
-            .when(underline && active > 0.01, |this| {
+            .when(underline && !boxed && active > 0.01, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -1155,11 +1226,16 @@ impl TabGroupRenderer for DoveTabs {
     /// nothing to show has no island and no inset.
     fn content_frame(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> Stateful<Div> {
         let t = tokens(cx);
-        let inset = t.pane_gap / 2. + t.pane_focus_border;
         div()
             .id("dove-pane-content")
             .when(!group.is_collapsed() && group.active_panel().is_some(), |this| {
-                this.mt(t.pane_gap / 2. + t.pane_header_height).mx(inset).mb(inset)
+                if t.compact {
+                    // Inside the island's top and left hairlines.
+                    this.mt(BORDER + t.pane_header_height).ml(BORDER)
+                } else {
+                    let inset = t.pane_gap / 2. + t.pane_focus_border;
+                    this.mt(t.pane_gap / 2. + t.pane_header_height).mx(inset).mb(inset)
+                }
             })
     }
 
@@ -1184,6 +1260,7 @@ impl TabGroupRenderer for DoveTabs {
         // A lone pane shows its title plainly; the underline marks the active
         // tab only when there are tabs to choose between.
         let underline = group.panels().iter().filter(|panel| panel.visible(cx)).count() > 1;
+        let boxed = t.compact && underline;
         let mut tabs = Vec::with_capacity(group.panels().len());
         let mut target = None;
         for (ix, panel) in group.panels().iter().enumerate() {
@@ -1218,17 +1295,31 @@ impl TabGroupRenderer for DoveTabs {
             .bottom(t.pane_gap / 2.)
             .flex()
             .flex_col()
-            .rounded(t.radius_pane)
-            .bg(t.panel_bg)
-            .border_color(mix(t.border, t.accent_border, ring));
-        let width = if ring > 0. { t.pane_focus_border } else { BORDER };
-        island.style().border_widths = EdgesRefinement {
-            top: Some(width.into()),
-            right: Some(width.into()),
-            bottom: Some(width.into()),
-            left: Some(width.into()),
-        };
-        if ring > 0.01 {
+            .bg(t.panel_bg);
+        if t.compact {
+            // The hairlines are the dividers; focus is a line over the header.
+            island = island.border_t_1().border_l_1().border_color(t.border).when(ring > 0.01, |island| {
+                island.child(
+                    div()
+                        .absolute()
+                        .top(-BORDER)
+                        .left_0()
+                        .right_0()
+                        .h(BORDER)
+                        .bg(t.accent.opacity(ring)),
+                )
+            });
+        } else {
+            island = island.rounded(t.radius_pane).border_color(mix(t.border, t.accent_border, ring));
+            let width = if ring > 0. { t.pane_focus_border } else { BORDER };
+            island.style().border_widths = EdgesRefinement {
+                top: Some(width.into()),
+                right: Some(width.into()),
+                bottom: Some(width.into()),
+                left: Some(width.into()),
+            };
+        }
+        if ring > 0.01 && !t.compact {
             let glow = self.glow.clone();
             island = island.child(
                 canvas(move |bounds, _, _| glow.island.set(Some((bounds, ring))), |_, _, _, _| {})
@@ -1258,8 +1349,10 @@ impl TabGroupRenderer for DoveTabs {
                     .relative()
                     .flex_none()
                     .map(|this| if collapsed { this.h_full() } else { this.h(t.pane_header_height) })
-                    .pl(HEADER_PAD_LEFT)
+                    // Boxed tabs start at the island's edge.
+                    .pl(if boxed { px(0.) } else { HEADER_PAD_LEFT })
                     .pr(HEADER_PAD_RIGHT)
+                    .when(t.compact && !collapsed, |this| this.border_b_1().border_color(t.border))
                     .gap(HEADER_GAP)
                     .child(
                         // Tabs shrink to `TAB_MIN_WIDTH`, then the strip
@@ -1269,7 +1362,7 @@ impl TabGroupRenderer for DoveTabs {
                             .id(("dove-tabs", node as usize))
                             .h_full()
                             .min_w(TAB_MIN_WIDTH)
-                            .gap(TAB_GAP)
+                            .gap(if boxed { px(0.) } else { TAB_GAP })
                             .overflow_x_scroll()
                             .track_scroll(&self.strip.scroll)
                             .children(tabs),

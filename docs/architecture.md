@@ -8,7 +8,7 @@ crates/
     theme.rs       every colour, radius, spacing and font token for Dusk and Ivory; file-type
                    icon table; derives the gpui-component theme and the terminal palette
     motion.rs      the Pace setting, spring presets, staggering and FLIP helpers
-    settings.rs    settings.json (theme, pace, material, navigation) and layout files
+    settings.rs    settings.json (theme, pace, material, layout, navigation) and layout files
     chrome/        navigation chrome, fed plain data + actions:
       top_strip.rs     dove mark and its menu, breadcrumb path, layout buttons, bell, caption buttons
       path_popover.rs  folder browser under a path crumb
@@ -32,7 +32,8 @@ crates/
                    pane, debug console, toolbar, breakpoint gutter and inline values),
                    changes_view (the Changes pane) on diff_surface (the complete diff as rows:
                    the row model, the element that draws it, headers and fold rows);
-                   skin.rs draws them as islands with dove's headers, tabs and dividers
+                   skin.rs draws them as islands with dove's headers, tabs and dividers (flush,
+                   with boxed tabs, in the Compact layout)
     pr_flock/      Flock on pull requests: the Open pull request sheet (sheet.rs), the
                    description written from a run (describe.rs), and addressing a review
                    (jobs.rs: threads as jobs, the brief, commit, push then reply; run.rs: the
@@ -69,8 +70,8 @@ crates/
                    work (work.rs: dove-git's work state as the wire's), the health check
                    (health.rs), the join overlay (join.rs) and the Team block (panel.rs)
     actions.rs     actions, key bindings, palette command table
-    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS, elsewhere
-                   submenus of the dove mark's menu, after the places visited most
+    app_menu.rs    the menus (File … Help), one list: the system's menu bar on macOS; elsewhere
+                   the Compact title bar's menu bar, or in Islands submenus of the dove mark's menu
     history.rs     Back and Forward through the files that were in front
   dove-terminal/   TerminalView: alacritty_terminal + PTY, rendered with GPUI
   dove-remote/     ssh_config and `wsl -l -v` parsing, host keys and latency probes, the SFTP
