@@ -120,8 +120,9 @@ into dove, or explicitly switch the default with `xdg-mime default dove.desktop 
 
 ## Build and run
 
-You need Rust 1.85 or newer with the MSVC toolchain, and the Windows SDK (for `fxc.exe` and
-`rc.exe`; it comes with Visual Studio's C++ workload).
+Use the current stable Rust toolchain. On Windows, use MSVC and install the Windows SDK (for
+`fxc.exe` and `rc.exe`; it comes with Visual Studio's C++ workload). For Linux build dependencies,
+see [the release instructions](tools/release/README.md#linux).
 
 ```sh
 git clone https://github.com/doveide/dove
