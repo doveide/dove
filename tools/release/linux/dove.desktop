@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=dove
+Comment=Code editor with a built-in agent team
+Exec=dove %u
+TryExec=dove
+Icon=dove
+Terminal=false
+Categories=Development;IDE;
+StartupWMClass=dove
+MimeType=x-scheme-handler/zcode;

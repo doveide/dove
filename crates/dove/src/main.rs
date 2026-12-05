@@ -92,9 +92,8 @@ fn folder_argument(path: PathBuf) -> PathBuf {
 
 fn main() {
     env_logger_init();
-    // `dove --oauth-callback <file> <url>`: Windows hands a sign-in's custom
-    // scheme redirect (`zcode://…`) to this short-lived copy, which passes
-    // it to the dove waiting for it and exits.
+    // A short-lived copy launched by the desktop forwards the sign-in redirect
+    // to the dove waiting for it and exits, without opening a second window.
     if dove_llm::auth::scheme::relay_if_asked() {
         return;
     }
