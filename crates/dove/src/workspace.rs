@@ -3432,6 +3432,16 @@ impl Workspace {
         view.write(line.into_bytes());
     }
 
+    /// Type `command` into a new terminal tab in its folder, as that
+    /// terminal's shell takes it.
+    pub(crate) fn type_in_new_terminal(&mut self, command: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.new_terminal_in(command.cwd.clone(), window, cx);
+        if let Some(view) = terminal.read(cx).terminal().cloned() {
+            let view = view.read(cx);
+            view.write(shell_line(&view.shell_name(), command, &command.cwd).into_bytes());
+        }
+    }
+
     /// Focus the problems block, adding it on the right first.
     fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
@@ -4330,6 +4340,27 @@ mod tests {
 
     fn panel(n: u64) -> PanelId {
         PanelId::from(EntityId::from(n))
+    }
+
+    #[test]
+    fn a_program_is_typed_as_its_shell_runs_it() {
+        let gh = |program: &str| RunCommand {
+            program: program.into(),
+            args: vec!["auth".into(), "login".into()],
+            cwd: "/work/app".into(),
+        };
+        let line = |shell: &str, program: &str| shell_line(shell, &gh(program), Path::new("/work/app"));
+        // `&` is PowerShell's call operator: zsh and bash would start a job with it.
+        assert_eq!(line("zsh", "/opt/homebrew/bin/gh"), "/opt/homebrew/bin/gh auth login\r");
+        assert_eq!(line("bash", "/Apps/GitHub CLI/gh"), "'/Apps/GitHub CLI/gh' auth login\r");
+        assert_eq!(
+            line("pwsh", r"C:\Program Files\GitHub CLI\gh.exe"),
+            "& 'C:\\Program Files\\GitHub CLI\\gh.exe' auth login\r"
+        );
+        assert_eq!(
+            line("cmd.exe", r"C:\Program Files\GitHub CLI\gh.exe"),
+            "\"C:\\Program Files\\GitHub CLI\\gh.exe\" auth login\r"
+        );
     }
 
     #[test]

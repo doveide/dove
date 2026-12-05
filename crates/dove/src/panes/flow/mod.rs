@@ -159,39 +159,38 @@ fn shadow(color: Hsla, y: f32, blur: f32) -> Vec<BoxShadow> {
     }]
 }
 
-/// Type `line` into a new terminal tab in the project folder.
-pub(crate) fn run_in_terminal(deps: &PaneDeps, line: String, window: &mut Window, cx: &mut App) {
+/// Type `program` with `args` into a new terminal tab in the project folder,
+/// as that terminal's shell takes it.
+pub(crate) fn run_in_terminal(deps: &PaneDeps, program: PathBuf, args: &[&str], window: &mut Window, cx: &mut App) {
     let workspace = deps.workspace.clone();
-    let root = deps.project.read(cx).root().to_path_buf();
+    let command = dove_build::RunCommand {
+        program,
+        args: args.iter().map(|arg| arg.to_string()).collect(),
+        cwd: deps.project.read(cx).root().to_path_buf(),
+    };
     window.defer(cx, move |window, cx| {
-        let _ = workspace.update(cx, |workspace, cx| {
-            let terminal = workspace.new_terminal_in(root, window, cx);
-            if let Some(view) = terminal.read(cx).terminal().cloned() {
-                view.read(cx).write(format!("{line}\r").into_bytes());
-            }
-        });
+        let _ = workspace.update(cx, |workspace, cx| workspace.type_in_new_terminal(&command, window, cx));
     });
 }
 
 /// Install the GitHub CLI, sign in, or publish the repository, in a dove
 /// terminal (they all ask questions).
 pub(crate) fn connect_github(deps: &PaneDeps, status: &GhStatus, window: &mut Window, cx: &mut App) {
-    let line = match status {
-        GhStatus::Missing if cfg!(windows) => "winget install --id GitHub.cli -e".to_string(),
-        GhStatus::Missing if cfg!(target_os = "macos") => "brew install gh".to_string(),
+    let (program, args): (PathBuf, &[&str]) = match status {
+        GhStatus::Missing if cfg!(windows) => ("winget".into(), &["install", "--id", "GitHub.cli", "-e"]),
+        GhStatus::Missing if cfg!(target_os = "macos") => ("brew".into(), &["install", "gh"]),
         GhStatus::Missing => {
             cx.open_url("https://github.com/cli/cli#installation");
             return;
         }
-        GhStatus::SignedOut => match gh::program() {
-            Some(program) if dove_build::which("gh").is_none() => {
-                format!("& \"{}\" auth login", program.display())
-            }
-            _ => "gh auth login".to_string(),
-        },
-        GhStatus::Ready { .. } => "gh repo create".to_string(),
+        // By its path when it is installed but not on `PATH`.
+        GhStatus::SignedOut => {
+            let program = dove_build::which("gh").map(|_| "gh".into()).or_else(gh::program);
+            (program.unwrap_or_else(|| "gh".into()), &["auth", "login"])
+        }
+        GhStatus::Ready { .. } => ("gh".into(), &["repo", "create"]),
     };
-    run_in_terminal(deps, line, window, cx);
+    run_in_terminal(deps, program, args, window, cx);
 }
 
 /// The GitHub affordance for the header, when GitHub isn't fully there.
