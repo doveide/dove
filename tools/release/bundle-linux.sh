@@ -52,15 +52,15 @@ install -Dm644 LICENSE "$bundle/share/licenses/dove/LICENSE"
 desktop-file-validate "$bundle/share/applications/dove.desktop"
 appstreamcli validate --no-net "$bundle/share/metainfo/io.github.doveide.dove.metainfo.xml"
 
-icon="assets/brand/app-icon-dark-256.png"
+# Use the standalone mark as an alpha mask for a pure black Linux icon.
+icon="assets/brand/dove-mark-ink.png"
 for size in 16 32 48 64 128 256; do
     dir="$bundle/share/icons/hicolor/${size}x${size}/apps"
     mkdir -p "$dir"
-    if [[ "$size" == 256 ]]; then
-        install -m644 "$icon" "$dir/dove.png"
-    else
-        convert "$icon" -resize "${size}x${size}" "$dir/dove.png"
-    fi
+    mark_size=$((size * 7 / 8))
+    convert "$icon" -channel RGB -evaluate set 0 +channel \
+        -resize "${mark_size}x${mark_size}" -background none -gravity center \
+        -extent "${size}x${size}" "$dir/dove.png"
 done
 
 tar -czf "$staging/$name.tar.gz" -C "$staging" "$name"
