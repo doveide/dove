@@ -2,7 +2,9 @@
 //!
 //! [`Client`] speaks JSON-RPC 2.0 over a server's stdio: the
 //! initialize/initialized handshake, document sync (didOpen, incremental
-//! didChange, didSave, didClose), hover, definition, completion, code
+//! didChange, didSave, didClose), hover, definition, type definition,
+//! implementation, references, completion, signature help, rename,
+//! formatting, document and workspace symbols, code
 //! actions and their resolve, server-sent `workspace/applyEdit`, the work a
 //! server reports under way (`$/progress`, rust-analyzer's serverStatus),
 //! and shutdown. Reading and writing run on their own threads; requests

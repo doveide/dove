@@ -18,12 +18,13 @@ use lsp_types::{
     ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse, CodeAction, CodeActionContext, CodeActionKind,
     CodeActionParams, CodeActionResponse, CompletionContext, CompletionItem, CompletionParams, CompletionResponse, Diagnostic,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    ExecuteCommandParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, Location,
-    PartialResultParams, Position, PublishDiagnosticsParams, Range, ReferenceContext, ReferenceParams,
-    ServerCapabilities, TextDocumentContentChangeEvent,
+    DocumentFormattingParams, DocumentSymbolParams, DocumentSymbolResponse, ExecuteCommandParams, FormattingOptions,
+    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, Location, PartialResultParams, Position,
+    PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceContext, ReferenceParams, RenameParams,
+    ServerCapabilities, SignatureHelp, SignatureHelpContext, SignatureHelpParams, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability,
-    TextDocumentSyncKind, TextDocumentSyncSaveOptions, Uri, VersionedTextDocumentIdentifier,
-    WorkDoneProgressParams, WorkspaceEdit,
+    TextDocumentSyncKind, TextDocumentSyncSaveOptions, TextEdit, Uri, VersionedTextDocumentIdentifier,
+    WorkDoneProgressParams, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
     notification::{self, Notification},
     request::{self, Request},
 };
@@ -92,6 +93,79 @@ impl ServerInfo {
             lsp_types::OneOf::Left(on) => *on,
             lsp_types::OneOf::Right(_) => true,
         })
+    }
+
+    pub fn has_type_definition(&self) -> bool {
+        self.capabilities.type_definition_provider.as_ref().is_some_and(|definition| match definition {
+            lsp_types::TypeDefinitionProviderCapability::Simple(on) => *on,
+            lsp_types::TypeDefinitionProviderCapability::Options(_) => true,
+        })
+    }
+
+    pub fn has_implementation(&self) -> bool {
+        self.capabilities.implementation_provider.as_ref().is_some_and(|implementation| match implementation {
+            lsp_types::ImplementationProviderCapability::Simple(on) => *on,
+            lsp_types::ImplementationProviderCapability::Options(_) => true,
+        })
+    }
+
+    pub fn has_rename(&self) -> bool {
+        self.capabilities.rename_provider.as_ref().is_some_and(|rename| match rename {
+            lsp_types::OneOf::Left(on) => *on,
+            lsp_types::OneOf::Right(_) => true,
+        })
+    }
+
+    /// Whether `textDocument/prepareRename` says what a rename would rename.
+    pub fn prepares_rename(&self) -> bool {
+        matches!(
+            &self.capabilities.rename_provider,
+            Some(lsp_types::OneOf::Right(options)) if options.prepare_provider == Some(true)
+        )
+    }
+
+    pub fn has_document_symbols(&self) -> bool {
+        self.capabilities.document_symbol_provider.as_ref().is_some_and(|symbols| match symbols {
+            lsp_types::OneOf::Left(on) => *on,
+            lsp_types::OneOf::Right(_) => true,
+        })
+    }
+
+    pub fn has_workspace_symbols(&self) -> bool {
+        self.capabilities.workspace_symbol_provider.as_ref().is_some_and(|symbols| match symbols {
+            lsp_types::OneOf::Left(on) => *on,
+            lsp_types::OneOf::Right(_) => true,
+        })
+    }
+
+    pub fn has_formatting(&self) -> bool {
+        self.capabilities.document_formatting_provider.as_ref().is_some_and(|formatting| match formatting {
+            lsp_types::OneOf::Left(on) => *on,
+            lsp_types::OneOf::Right(_) => true,
+        })
+    }
+
+    pub fn has_signature_help(&self) -> bool {
+        self.capabilities.signature_help_provider.is_some()
+    }
+
+    /// The characters that open signature help (`(`, `,`).
+    pub fn signature_triggers(&self) -> &[String] {
+        self.capabilities
+            .signature_help_provider
+            .as_ref()
+            .and_then(|signature| signature.trigger_characters.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The characters that ask again while signature help shows, besides
+    /// the ones that open it.
+    pub fn signature_retriggers(&self) -> &[String] {
+        self.capabilities
+            .signature_help_provider
+            .as_ref()
+            .and_then(|signature| signature.retrigger_characters.as_deref())
+            .unwrap_or_default()
     }
 
     pub fn has_code_actions(&self) -> bool {
@@ -421,6 +495,112 @@ impl Client {
             text_document_position_params: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
             work_done_progress_params: WorkDoneProgressParams::default(),
             partial_result_params: PartialResultParams::default(),
+        })
+    }
+
+    pub fn type_definition(
+        &self,
+        uri: Uri,
+        position: Position,
+    ) -> impl Future<Output = Result<Option<GotoDefinitionResponse>>> + Send + 'static + use<> {
+        self.request::<request::GotoTypeDefinition>(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+    }
+
+    pub fn implementation(
+        &self,
+        uri: Uri,
+        position: Position,
+    ) -> impl Future<Output = Result<Option<GotoDefinitionResponse>>> + Send + 'static + use<> {
+        self.request::<request::GotoImplementation>(GotoDefinitionParams {
+            text_document_position_params: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+    }
+
+    /// `textDocument/prepareRename`: what a rename at `position` would
+    /// rename, `None` when nothing there can be.
+    pub fn prepare_rename(
+        &self,
+        uri: Uri,
+        position: Position,
+    ) -> impl Future<Output = Result<Option<PrepareRenameResponse>>> + Send + 'static + use<> {
+        self.request::<request::PrepareRenameRequest>(TextDocumentPositionParams::new(
+            TextDocumentIdentifier::new(uri),
+            position,
+        ))
+    }
+
+    /// `textDocument/rename`: the edit that renames the symbol at
+    /// `position` everywhere.
+    pub fn rename(
+        &self,
+        uri: Uri,
+        position: Position,
+        new_name: String,
+    ) -> impl Future<Output = Result<Option<WorkspaceEdit>>> + Send + 'static + use<> {
+        self.request::<request::Rename>(RenameParams {
+            text_document_position: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
+            new_name,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        })
+    }
+
+    /// `textDocument/documentSymbol`: a tree of `DocumentSymbol`s, or a
+    /// flat list of `SymbolInformation` from servers that send those.
+    pub fn document_symbols(
+        &self,
+        uri: Uri,
+    ) -> impl Future<Output = Result<Option<DocumentSymbolResponse>>> + Send + 'static + use<> {
+        self.request::<request::DocumentSymbolRequest>(DocumentSymbolParams {
+            text_document: TextDocumentIdentifier::new(uri),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+    }
+
+    /// `workspace/symbol`: the project's symbols matching `query`.
+    pub fn workspace_symbols(
+        &self,
+        query: String,
+    ) -> impl Future<Output = Result<Option<WorkspaceSymbolResponse>>> + Send + 'static + use<> {
+        self.request::<request::WorkspaceSymbolRequest>(WorkspaceSymbolParams {
+            query,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+            partial_result_params: PartialResultParams::default(),
+        })
+    }
+
+    /// `textDocument/formatting`: the edits that format the document, all
+    /// against the text as it is now.
+    pub fn formatting(
+        &self,
+        uri: Uri,
+        options: FormattingOptions,
+    ) -> impl Future<Output = Result<Option<Vec<TextEdit>>>> + Send + 'static + use<> {
+        self.request::<request::Formatting>(DocumentFormattingParams {
+            text_document: TextDocumentIdentifier::new(uri),
+            options,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        })
+    }
+
+    /// `textDocument/signatureHelp`: the signatures of the call around
+    /// `position`, `None` outside one.
+    pub fn signature_help(
+        &self,
+        uri: Uri,
+        position: Position,
+        context: Option<SignatureHelpContext>,
+    ) -> impl Future<Output = Result<Option<SignatureHelp>>> + Send + 'static + use<> {
+        self.request::<request::SignatureHelpRequest>(SignatureHelpParams {
+            context,
+            text_document_position_params: TextDocumentPositionParams::new(TextDocumentIdentifier::new(uri), position),
+            work_done_progress_params: WorkDoneProgressParams::default(),
         })
     }
 
@@ -882,6 +1062,10 @@ fn initialize_params(root_uri: &Uri, folder_name: &str, root_path: &str, options
                     "failureHandling": "abort",
                 },
                 "workspaceFolders": true,
+                "symbol": {
+                    "dynamicRegistration": false,
+                    "symbolKind": { "valueSet": (1..=26).collect::<Vec<u32>>() },
+                },
                 "configuration": true,
                 "didChangeConfiguration": { "dynamicRegistration": false },
                 "executeCommand": { "dynamicRegistration": false },
@@ -902,9 +1086,29 @@ fn initialize_params(root_uri: &Uri, folder_name: &str, root_path: &str, options
                 },
                 "hover": { "contentFormat": ["markdown", "plaintext"] },
                 "definition": { "linkSupport": true },
+                "typeDefinition": { "linkSupport": true },
+                "implementation": { "linkSupport": true },
                 "references": { "dynamicRegistration": false },
                 // Symbols as a tree, each with the range of its name.
-                "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                "documentSymbol": {
+                    "hierarchicalDocumentSymbolSupport": true,
+                    "symbolKind": { "valueSet": (1..=26).collect::<Vec<u32>>() },
+                },
+                "rename": {
+                    "dynamicRegistration": false,
+                    "prepareSupport": true,
+                    // Identifier (1): a server may leave the range to the editor.
+                    "prepareSupportDefaultBehavior": 1,
+                },
+                "formatting": { "dynamicRegistration": false },
+                "signatureHelp": {
+                    "signatureInformation": {
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "parameterInformation": { "labelOffsetSupport": true },
+                        "activeParameterSupport": true,
+                    },
+                    "contextSupport": true,
+                },
                 "completion": {
                     "completionItem": {
                         "snippetSupport": true,
@@ -1531,5 +1735,356 @@ mod tests {
         let exit = server.recv();
         assert_eq!(exit["method"], "exit");
         assert!(exit.get("id").is_none());
+    }
+
+    fn file_uri(name: &str) -> Uri {
+        path_to_uri(Path::new(env!("CARGO_MANIFEST_DIR")).join(name).as_path())
+    }
+
+    #[test]
+    fn initialize_declares_the_editor_features() {
+        let (client, mut server, _events) = connect("clangd");
+        let _init = client.initialize(Path::new("/"), None);
+        let request = server.recv();
+        let text = &request["params"]["capabilities"]["textDocument"];
+        assert_eq!(text["rename"]["prepareSupport"], true);
+        assert_eq!(text["documentSymbol"]["hierarchicalDocumentSymbolSupport"], true);
+        assert_eq!(text["formatting"]["dynamicRegistration"], false);
+        assert_eq!(text["signatureHelp"]["signatureInformation"]["parameterInformation"]["labelOffsetSupport"], true);
+        assert_eq!(text["signatureHelp"]["signatureInformation"]["activeParameterSupport"], true);
+        assert_eq!(text["signatureHelp"]["contextSupport"], true);
+        assert_eq!(text["typeDefinition"]["linkSupport"], true);
+        assert_eq!(text["implementation"]["linkSupport"], true);
+        let kinds = &request["params"]["capabilities"]["workspace"]["symbol"]["symbolKind"]["valueSet"];
+        assert_eq!(kinds.as_array().map(Vec::len), Some(26));
+    }
+
+    #[test]
+    fn feature_capabilities_in_their_boolean_and_options_forms() {
+        let (client, _server, _events) = initialized(json!({}));
+        let none = client.info().unwrap();
+        assert!(!none.has_rename() && !none.prepares_rename());
+        assert!(!none.has_document_symbols() && !none.has_workspace_symbols());
+        assert!(!none.has_formatting() && !none.has_signature_help());
+        assert!(!none.has_type_definition() && !none.has_implementation());
+        assert!(none.signature_triggers().is_empty() && none.signature_retriggers().is_empty());
+
+        let (client, _server, _events) = initialized(json!({
+            "renameProvider": true,
+            "documentSymbolProvider": true,
+            "workspaceSymbolProvider": true,
+            "documentFormattingProvider": true,
+            "typeDefinitionProvider": true,
+            "implementationProvider": true,
+            "signatureHelpProvider": {},
+        }));
+        let on = client.info().unwrap();
+        assert!(on.has_rename() && !on.prepares_rename());
+        assert!(on.has_document_symbols() && on.has_workspace_symbols() && on.has_formatting());
+        assert!(on.has_type_definition() && on.has_implementation());
+        assert!(on.has_signature_help());
+        assert!(on.signature_triggers().is_empty());
+
+        let (client, _server, _events) = initialized(json!({
+            "renameProvider": false,
+            "documentSymbolProvider": false,
+            "workspaceSymbolProvider": false,
+            "documentFormattingProvider": false,
+            "typeDefinitionProvider": false,
+            "implementationProvider": false,
+        }));
+        let off = client.info().unwrap();
+        assert!(!off.has_rename() && !off.has_document_symbols() && !off.has_workspace_symbols());
+        assert!(!off.has_formatting() && !off.has_type_definition() && !off.has_implementation());
+
+        let (client, _server, _events) = initialized(json!({
+            "renameProvider": { "prepareProvider": true },
+            "documentSymbolProvider": { "label": "Rust" },
+            "workspaceSymbolProvider": { "resolveProvider": false },
+            "documentFormattingProvider": { "workDoneProgress": false },
+            "typeDefinitionProvider": { "documentSelector": null },
+            "implementationProvider": { "documentSelector": null, "id": "impl" },
+            "signatureHelpProvider": { "triggerCharacters": ["(", ","], "retriggerCharacters": [")"] },
+        }));
+        let options = client.info().unwrap();
+        assert!(options.has_rename() && options.prepares_rename());
+        assert!(options.has_document_symbols() && options.has_workspace_symbols() && options.has_formatting());
+        assert!(options.has_type_definition() && options.has_implementation());
+        assert_eq!(options.signature_triggers(), ["(", ","]);
+        assert_eq!(options.signature_retriggers(), [")"]);
+
+        // Options without prepareProvider, or with it off: no prepare.
+        let (client, _server, _events) = initialized(json!({ "renameProvider": { "prepareProvider": false } }));
+        let info = client.info().unwrap();
+        assert!(info.has_rename() && !info.prepares_rename());
+    }
+
+    #[test]
+    fn prepare_rename_in_its_three_forms() {
+        let (client, mut server, _events) = initialized(json!({ "renameProvider": { "prepareProvider": true } }));
+        let uri = file_uri("lib.rs");
+        let range = json!({ "start": { "line": 2, "character": 3 }, "end": { "line": 2, "character": 8 } });
+        let mut ask = |answer: Value| {
+            let prepared = client.prepare_rename(uri.clone(), Position::new(2, 4));
+            let request = server.recv();
+            assert_eq!(request["method"], "textDocument/prepareRename");
+            assert_eq!(request["params"]["textDocument"]["uri"], uri.as_str());
+            assert_eq!(request["params"]["position"], json!({ "line": 2, "character": 4 }));
+            server.respond(&request, answer);
+            block_on(prepared).unwrap()
+        };
+        let expected = Range::new(Position::new(2, 3), Position::new(2, 8));
+        assert_eq!(ask(range.clone()), Some(PrepareRenameResponse::Range(expected)));
+        assert_eq!(
+            ask(json!({ "range": range, "placeholder": "total" })),
+            Some(PrepareRenameResponse::RangeWithPlaceholder { range: expected, placeholder: "total".into() })
+        );
+        assert_eq!(
+            ask(json!({ "defaultBehavior": true })),
+            Some(PrepareRenameResponse::DefaultBehavior { default_behavior: true })
+        );
+        assert_eq!(ask(Value::Null), None);
+    }
+
+    #[test]
+    fn rename_returns_the_workspace_edit_or_the_servers_error() {
+        let (client, mut server, _events) = initialized(json!({ "renameProvider": true }));
+        let uri = file_uri("lib.rs");
+        let other = file_uri("main.rs");
+        let renamed = client.rename(uri.clone(), Position::new(2, 4), "sum".into());
+        let request = server.recv();
+        assert_eq!(request["method"], "textDocument/rename");
+        assert_eq!(request["params"]["textDocument"]["uri"], uri.as_str());
+        assert_eq!(request["params"]["position"], json!({ "line": 2, "character": 4 }));
+        assert_eq!(request["params"]["newName"], "sum");
+        let edit = |line: u32| {
+            json!({
+                "range": { "start": { "line": line, "character": 3 }, "end": { "line": line, "character": 8 } },
+                "newText": "sum",
+            })
+        };
+        server.respond(
+            &request,
+            json!({ "documentChanges": [
+                { "textDocument": { "uri": uri, "version": 4 }, "edits": [edit(2)] },
+                { "textDocument": { "uri": other, "version": null }, "edits": [edit(7), edit(9)] },
+            ] }),
+        );
+        let Some(lsp_types::DocumentChanges::Edits(files)) = block_on(renamed).unwrap().unwrap().document_changes else {
+            panic!("expected document changes");
+        };
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].text_document.uri, other);
+        assert_eq!(files[1].edits.len(), 2);
+
+        let refused = client.rename(uri, Position::new(0, 0), "fn".into());
+        let request = server.recv();
+        server.send(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "error": { "code": -32602, "message": "Invalid name `fn`: not an identifier" },
+        }));
+        assert_eq!(
+            block_on(refused).unwrap_err(),
+            Error::Server { code: -32602, message: "Invalid name `fn`: not an identifier".into() }
+        );
+    }
+
+    #[test]
+    fn document_symbols_nested_and_flat() {
+        let (client, mut server, _events) = initialized(json!({ "documentSymbolProvider": true }));
+        let uri = file_uri("lib.rs");
+        let range = |line: u32| json!({ "start": { "line": line, "character": 0 }, "end": { "line": line, "character": 9 } });
+        let symbols = client.document_symbols(uri.clone());
+        let request = server.recv();
+        assert_eq!(request["method"], "textDocument/documentSymbol");
+        assert_eq!(request["params"]["textDocument"]["uri"], uri.as_str());
+        server.respond(
+            &request,
+            json!([{
+                "name": "Queue", "kind": 23, "range": range(1), "selectionRange": range(1),
+                "children": [{ "name": "push", "kind": 6, "detail": "fn(&mut self)", "range": range(4), "selectionRange": range(4) }],
+            }]),
+        );
+        let Some(DocumentSymbolResponse::Nested(tree)) = block_on(symbols).unwrap() else {
+            panic!("expected a tree");
+        };
+        assert_eq!(tree[0].name, "Queue");
+        assert_eq!(tree[0].kind, lsp_types::SymbolKind::STRUCT);
+        let children = tree[0].children.as_ref().unwrap();
+        assert_eq!(children[0].name, "push");
+        assert_eq!(children[0].selection_range.start.line, 4);
+
+        let symbols = client.document_symbols(uri.clone());
+        let request = server.recv();
+        server.respond(
+            &request,
+            json!([{ "name": "push", "kind": 12, "containerName": "Queue", "location": { "uri": uri, "range": range(4) } }]),
+        );
+        let Some(DocumentSymbolResponse::Flat(list)) = block_on(symbols).unwrap() else {
+            panic!("expected a flat list");
+        };
+        assert_eq!(list[0].container_name.as_deref(), Some("Queue"));
+        assert_eq!(list[0].location.range.start.line, 4);
+
+        let symbols = client.document_symbols(uri);
+        let request = server.recv();
+        server.respond(&request, Value::Null);
+        assert_eq!(block_on(symbols).unwrap(), None);
+    }
+
+    #[test]
+    fn workspace_symbols_with_and_without_a_range() {
+        let (client, mut server, _events) = initialized(json!({ "workspaceSymbolProvider": true }));
+        let uri = file_uri("lib.rs");
+        let symbols = client.workspace_symbols("que".into());
+        let request = server.recv();
+        assert_eq!(request["method"], "workspace/symbol");
+        assert_eq!(request["params"]["query"], "que");
+        let range = json!({ "start": { "line": 1, "character": 11 }, "end": { "line": 1, "character": 16 } });
+        server.respond(
+            &request,
+            json!([{ "name": "Queue", "kind": 23, "location": { "uri": uri, "range": range } }]),
+        );
+        let Some(WorkspaceSymbolResponse::Flat(list)) = block_on(symbols).unwrap() else {
+            panic!("expected symbol information");
+        };
+        assert_eq!(list[0].name, "Queue");
+        assert_eq!(list[0].location.range.start, Position::new(1, 11));
+
+        // LSP 3.17's WorkspaceSymbol may name only the file.
+        let symbols = client.workspace_symbols(String::new());
+        let request = server.recv();
+        assert_eq!(request["params"]["query"], "");
+        server.respond(&request, json!([{ "name": "Queue", "kind": 23, "location": { "uri": uri } }]));
+        let Some(WorkspaceSymbolResponse::Nested(list)) = block_on(symbols).unwrap() else {
+            panic!("expected workspace symbols");
+        };
+        assert!(matches!(&list[0].location, lsp_types::OneOf::Right(place) if place.uri == uri));
+    }
+
+    #[test]
+    fn formatting_sends_the_options_and_returns_the_edits() {
+        let (client, mut server, _events) = initialized(json!({ "documentFormattingProvider": true }));
+        let uri = file_uri("lib.rs");
+        let options = FormattingOptions { tab_size: 4, insert_spaces: true, ..Default::default() };
+        let edits = client.formatting(uri.clone(), options.clone());
+        let request = server.recv();
+        assert_eq!(request["method"], "textDocument/formatting");
+        assert_eq!(request["params"]["textDocument"]["uri"], uri.as_str());
+        assert_eq!(request["params"]["options"]["tabSize"], 4);
+        assert_eq!(request["params"]["options"]["insertSpaces"], true);
+        server.respond(
+            &request,
+            json!([
+                { "range": { "start": { "line": 3, "character": 0 }, "end": { "line": 3, "character": 2 } }, "newText": "    " },
+                { "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 0 } }, "newText": "    " },
+            ]),
+        );
+        let edits = block_on(edits).unwrap().unwrap();
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0].range, Range::new(Position::new(3, 0), Position::new(3, 2)));
+        assert_eq!(edits[1].new_text, "    ");
+
+        // Already formatted: null.
+        let edits = client.formatting(uri, options);
+        let request = server.recv();
+        server.respond(&request, Value::Null);
+        assert_eq!(block_on(edits).unwrap(), None);
+    }
+
+    #[test]
+    fn signature_help_sends_its_context_and_reads_the_active_parameter() {
+        let (client, mut server, _events) = initialized(json!({ "signatureHelpProvider": { "triggerCharacters": ["("] } }));
+        let uri = file_uri("main.rs");
+        let context = SignatureHelpContext {
+            trigger_kind: lsp_types::SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+            trigger_character: Some("(".into()),
+            is_retrigger: false,
+            active_signature_help: None,
+        };
+        let help = client.signature_help(uri.clone(), Position::new(5, 12), Some(context));
+        let request = server.recv();
+        assert_eq!(request["method"], "textDocument/signatureHelp");
+        assert_eq!(request["params"]["textDocument"]["uri"], uri.as_str());
+        assert_eq!(request["params"]["position"], json!({ "line": 5, "character": 12 }));
+        assert_eq!(request["params"]["context"]["triggerKind"], 2);
+        assert_eq!(request["params"]["context"]["triggerCharacter"], "(");
+        assert_eq!(request["params"]["context"]["isRetrigger"], false);
+        server.respond(
+            &request,
+            json!({
+                "signatures": [{
+                    "label": "fn add(a: i32, b: i32) -> i32",
+                    "documentation": { "kind": "markdown", "value": "Adds." },
+                    "parameters": [{ "label": [7, 13] }, { "label": "b: i32" }],
+                    "activeParameter": 1,
+                }],
+                "activeSignature": 0,
+                "activeParameter": 0,
+            }),
+        );
+        let help = block_on(help).unwrap().unwrap();
+        assert_eq!(help.active_signature, Some(0));
+        let signature = &help.signatures[0];
+        assert_eq!(signature.active_parameter, Some(1));
+        let parameters = signature.parameters.as_ref().unwrap();
+        assert_eq!(parameters[0].label, lsp_types::ParameterLabel::LabelOffsets([7, 13]));
+        assert_eq!(parameters[1].label, lsp_types::ParameterLabel::Simple("b: i32".into()));
+
+        // Outside a call: null; and no context is no `context` field.
+        let help = client.signature_help(uri, Position::new(0, 0), None);
+        let request = server.recv();
+        assert!(request["params"].get("context").is_none());
+        server.respond(&request, Value::Null);
+        assert_eq!(block_on(help).unwrap(), None);
+    }
+
+    #[test]
+    fn type_definition_and_implementation() {
+        let (client, mut server, _events) =
+            initialized(json!({ "typeDefinitionProvider": true, "implementationProvider": true }));
+        let uri = file_uri("main.rs");
+        let target = file_uri("shape.rs");
+        let range = json!({ "start": { "line": 3, "character": 11 }, "end": { "line": 3, "character": 16 } });
+
+        let definition = client.type_definition(uri.clone(), Position::new(8, 9));
+        let request = server.recv();
+        assert_eq!(request["method"], "textDocument/typeDefinition");
+        assert_eq!(request["params"]["textDocument"]["uri"], uri.as_str());
+        assert_eq!(request["params"]["position"], json!({ "line": 8, "character": 9 }));
+        server.respond(&request, json!({ "uri": target, "range": range }));
+        match block_on(definition).unwrap() {
+            Some(GotoDefinitionResponse::Scalar(location)) => {
+                assert_eq!(location.uri, target);
+                assert_eq!(location.range.start, Position::new(3, 11));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let implementations = client.implementation(uri.clone(), Position::new(1, 6));
+        let request = server.recv();
+        assert_eq!(request["method"], "textDocument/implementation");
+        assert_eq!(request["params"]["position"], json!({ "line": 1, "character": 6 }));
+        server.respond(
+            &request,
+            json!([
+                { "targetUri": target, "targetRange": range, "targetSelectionRange": range },
+                { "targetUri": uri, "targetRange": range, "targetSelectionRange": range },
+            ]),
+        );
+        match block_on(implementations).unwrap() {
+            Some(GotoDefinitionResponse::Link(links)) => {
+                assert_eq!(links.len(), 2);
+                assert_eq!(links[0].target_uri, target);
+                assert_eq!(links[1].target_selection_range.start.character, 11);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let none = client.implementation(uri, Position::new(0, 0));
+        let request = server.recv();
+        server.respond(&request, Value::Null);
+        assert!(block_on(none).unwrap().is_none());
     }
 }

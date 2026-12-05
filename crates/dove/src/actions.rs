@@ -150,6 +150,24 @@ actions!(
         /// The references popover for the symbol at the file pane's cursor
         /// (the language server's `textDocument/references`).
         FindReferences,
+        /// Go to where the type of the symbol at the file pane's cursor is
+        /// defined (the language server's `textDocument/typeDefinition`).
+        GoToTypeDefinition,
+        /// Go to where the symbol at the file pane's cursor is implemented
+        /// (`textDocument/implementation`); several open the references
+        /// popover's list.
+        GoToImplementation,
+        /// The rename popover for the symbol at the file pane's cursor (the
+        /// language server's `textDocument/rename`).
+        RenameSymbol,
+        /// Format the file pane's file with its language server
+        /// (`textDocument/formatting`).
+        FormatDocument,
+        /// The flight sheet on its Symbols tab: the active file's symbols
+        /// (`textDocument/documentSymbol`).
+        GoToSymbol,
+        /// The flight sheet on its Project symbols tab (`workspace/symbol`).
+        GoToProjectSymbol,
         /// Keep the agent's latest changes: dismiss its Changes card.
         KeepChanges,
         /// The first run's welcome, again.
@@ -307,6 +325,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         // Suggestions at the caret (cmd-space is the system's on macOS).
         KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("DoveFile > Input")),
         KeyBinding::new("shift-f12", FindReferences, Some(FILE_CONTEXT)),
+        // As VS Code: rename, format, and the two symbol lists.
+        KeyBinding::new("f2", RenameSymbol, Some(FILE_CONTEXT)),
+        KeyBinding::new("alt-shift-f", FormatDocument, Some(FILE_CONTEXT)),
+        KeyBinding::new(secondary!("shift-o"), GoToSymbol, None),
+        KeyBinding::new(secondary!("t"), GoToProjectSymbol, None),
         KeyBinding::new(secondary!("="), ZoomImageIn, Some(IMAGE_CONTEXT)),
         KeyBinding::new(secondary!("+"), ZoomImageIn, Some(IMAGE_CONTEXT)),
         KeyBinding::new(secondary!("-"), ZoomImageOut, Some(IMAGE_CONTEXT)),
@@ -367,6 +390,8 @@ pub fn default_bindings() -> Vec<KeyBinding> {
             // the cursor); Ctrl+Shift+W closes it there, as in VS Code.
             KeyBinding::new("ctrl-w", NoAction, Some(TERMINAL_CONTEXT)),
             KeyBinding::new("ctrl-shift-w", ClosePanel, Some(TERMINAL_CONTEXT)),
+            // Ctrl+T is the shell's too (swap two characters, fzf's files).
+            KeyBinding::new("ctrl-t", NoAction, Some(TERMINAL_CONTEXT)),
         ]);
     }
     bindings
@@ -609,6 +634,24 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(File, "Save file", None, IconName::Save, SaveFile),
         spec(File, "Close file", None, IconName::X, CloseFile),
+        spec(
+            File,
+            "Go to symbol in file…",
+            Some("the active file's functions and types, from its language server"),
+            IconName::Braces,
+            GoToSymbol,
+        ),
+        spec(
+            File,
+            "Go to symbol in project…",
+            Some("any function or type by name, from the language servers"),
+            IconName::Braces,
+            GoToProjectSymbol,
+        ),
+        spec(File, "Go to type definition", Some("of the symbol at the cursor"), IconName::Shapes, GoToTypeDefinition),
+        spec(File, "Go to implementation", Some("of the symbol at the cursor"), IconName::Shapes, GoToImplementation),
+        spec(File, "Rename symbol", Some("everywhere it is used"), IconName::PencilLine, RenameSymbol),
+        spec(File, "Format document", Some("with the file's language server"), IconName::WandSparkles, FormatDocument),
         spec(
             View,
             "Settings",
@@ -877,6 +920,30 @@ mod tests {
             assert_eq!(action_for("ctrl-shift-w", &files), Some("dove::CloseWindow"));
             assert_eq!(action_for("alt-f4", &terminal), Some("dove::CloseWindow"));
         }
+    }
+
+    #[test]
+    fn editor_keys_reach_the_file_pane_and_leave_the_others_theirs() {
+        let files = ["Root", "DoveWorkspace", "DoveExplorer"];
+        let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
+        let editor = ["Root", "DoveWorkspace", FILE_CONTEXT, "Input"];
+        let terminal = ["Root", "DoveWorkspace", TERMINAL_CONTEXT];
+        assert_eq!(action_for("f2", &editor), Some("dove::RenameSymbol"));
+        assert_eq!(action_for("alt-shift-f", &editor), Some("dove::FormatDocument"));
+        // F2 renames the selected file in the files block (its own binding).
+        assert_eq!(action_for("f2", &files), None);
+        assert_eq!(action_for("alt-shift-f", &terminal), None);
+        // The symbol lists open from anywhere.
+        for contexts in [&files[..], &file[..], &editor[..]] {
+            assert_eq!(action_for(secondary!("shift-o"), contexts), Some("dove::GoToSymbol"));
+            assert_eq!(action_for(secondary!("t"), contexts), Some("dove::GoToProjectSymbol"));
+        }
+        // Ctrl+T stays the shell's; Cmd+T on macOS is free there.
+        assert_eq!(action_for("ctrl-t", &terminal), None);
+        // Existing keys keep their actions.
+        assert_eq!(action_for(secondary!("o"), &editor), Some("dove::OpenFolder"));
+        assert_eq!(action_for(secondary!("shift-t"), &editor), Some("dove::TestProject"));
+        assert_eq!(action_for("shift-f12", &editor), Some("dove::FindReferences"));
     }
 }
 
