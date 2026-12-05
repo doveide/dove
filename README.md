@@ -316,11 +316,12 @@ open an issue or ask on Discord first so we can talk it through. Bugs and ideas 
 [issues](https://github.com/doveide/dove/issues); security problems through
 [a private report](https://github.com/doveide/dove/security/advisories/new).
 
-Before sending a change, run:
+[CONTRIBUTING.md](CONTRIBUTING.md) has how to build dove on each platform, the checks CI runs,
+where code goes, and how pull requests are handled. Before sending a change, run:
 
 ```sh
-cargo clippy --workspace --all-targets
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
 
 ## License
