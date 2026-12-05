@@ -1,6 +1,5 @@
 # Push a tag vX.Y.Z (matching the workspace version) to publish dove for Apple
-# Silicon: a GitHub Release with the .dmg, .zip and dSYM, and the Homebrew cask
-# in doveide/homebrew-tap. Secrets and the signing setup: tools/release/README.md.
+# Silicon and Linux. Secrets and the signing setup: tools/release/README.md.
 name: Release
 
 on:
@@ -8,18 +7,20 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   macos:
     runs-on: macos-15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      signing: ${{ steps.bundle.outputs.signing }}
     env:
       MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
       MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
       APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
       APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
       APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -62,32 +63,105 @@ jobs:
           echo "APPLE_NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >>"$GITHUB_ENV"
 
       - name: Build and bundle
-        run: tools/release/bundle-mac.sh
+        id: bundle
+        run: |
+          tools/release/bundle-mac.sh
+          signing=ad-hoc
+          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then signing=notarized; fi
+          echo "signing=$signing" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: |
+            target/macos/dove-*.dmg
+            target/macos/dove-*.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    env:
+      DOVE_ARCH: ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libclang-dev \
+            libasound2-dev libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            binutils imagemagick desktop-file-utils appstream curl
+
+      - name: Build the tarball and AppImage
+        run: |
+          tools/release/bundle-linux.sh
+          tools/release/bundle-appimage.sh target/linux/dove-*-linux-"$DOVE_ARCH".tar.gz
+
+      - name: Smoke-test the AppImage without FUSE
+        run: |
+          image="target/linux/dove-${GITHUB_REF_NAME#v}-linux-$DOVE_ARCH.AppImage"
+          test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --version)" = "dove ${GITHUB_REF_NAME#v}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            target/linux/dove-*-linux-${{ matrix.arch }}.tar.gz
+            target/linux/dove-*-linux-${{ matrix.arch }}.AppImage
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    needs: [macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.macos.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
 
       - name: Publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+        working-directory: release-assets
         run: |
           prerelease=()
           if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+          sha256sum dove-* >SHA256SUMS
           gh release create "$GITHUB_REF_NAME" "${prerelease[@]}" \
             --title "dove $VERSION" --generate-notes --verify-tag \
-            target/macos/dove-*.dmg target/macos/dove-*.zip target/macos/SHA256SUMS
+            dove-* SHA256SUMS
 
       - name: Update the Homebrew cask
         # Stable releases only; a pre-release stays off `brew install`.
-        if: env.HOMEBREW_TAP_TOKEN != '' && !contains(steps.version.outputs.version, '-')
+        if: env.HOMEBREW_TAP_TOKEN != '' && !contains(needs.macos.outputs.version, '-')
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          SIGNING: ${{ needs.macos.outputs.signing }}
         run: |
-          signing=ad-hoc
-          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then signing=notarized; fi
-          sha256="$(shasum -a 256 "target/macos/dove-$VERSION-arm64.dmg" | cut -d' ' -f1)"
+          sha256="$(sha256sum "release-assets/dove-$VERSION-arm64.dmg" | cut -d' ' -f1)"
           tap="$RUNNER_TEMP/homebrew-tap"
           git clone "https://x-access-token:$HOMEBREW_TAP_TOKEN@github.com/doveide/homebrew-tap.git" "$tap"
           mkdir -p "$tap/Casks"
-          tools/release/homebrew-cask.sh "$VERSION" "$sha256" "$signing" >"$tap/Casks/dove.rb"
+          tools/release/homebrew-cask.sh "$VERSION" "$sha256" "$SIGNING" >"$tap/Casks/dove.rb"
           cd "$tap"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

@@ -1,45 +1,57 @@
 //! Custom-scheme OAuth callbacks (`zcode://zai-auth/callback`).
 //!
 //! Some providers only accept a desktop-app redirect (Z.AI allowlists ZCode's
-//! `zcode://` and rejects every loopback URI). While such a login waits,
-//! dove registers itself as the scheme's handler under
-//! `HKCU\Software\Classes\<scheme>`: the browser launches
-//! `dove.exe --oauth-callback <file> <url>`, that short-lived process writes
-//! the URL to `<file>` and exits ([`relay_if_asked`]), and the waiting login
-//! in the running dove reads it ([`SchemeReceiver::take`]). Dropping the
-//! receiver restores the handler that was there before (ZCode's, say).
+//! `zcode://` and rejects every loopback URI).
 //!
-//! The registry change is a journaled transaction: the prior state is written
-//! to `~/.dove/oauth-callback/<scheme>/journal.json` before anything changes,
-//! and a marker value carries the transaction id, so a dove that crashed
-//! mid-login restores the old handler on the next login, and values someone
-//! else changed in the meantime are left alone. Other platforms have no
-//! receiver: the login falls back to pasting the redirect URL.
+//! On Windows, dove temporarily registers under `HKCU\Software\Classes\<scheme>`.
+//! The browser launches `dove.exe --oauth-callback <file> <url>`; the helper
+//! writes the URL to `<file>` and exits. Dropping the receiver restores the
+//! previous handler. A journal in `~/.dove/oauth-callback/<scheme>/journal.json`
+//! lets the next login restore it after a crash, without overwriting a handler
+//! changed by someone else in the meantime.
+//!
+//! On Linux, `dove.desktop` advertises `zcode://` without changing a user's
+//! default handler. If selected by the desktop, `dove <url>` forwards the
+//! URL over a socket owned by the waiting login and exits.
+//! Pasting the redirect URL works on all platforms.
 
 use std::{
     ffi::OsString,
     fs,
     io::Write as _,
-    path::{Path, PathBuf},
+    path::Path,
 };
+#[cfg(any(windows, test))]
+use std::path::PathBuf;
 
 use anyhow::Context as _;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// The relay argument dove's `main` recognizes.
 pub const RELAY_ARG: &str = "--oauth-callback";
 const CALLBACK_FILE: &str = "callback.url";
 
-/// `dove --oauth-callback <file> <url>`: publish `url` for the waiting login
-/// and report `true` so `main` exits before starting the app.
+/// Forward a desktop callback to the waiting login and report `true` so
+/// `main` exits before starting the app.
 pub fn relay_if_asked() -> bool {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_none_or(|arg| arg != RELAY_ARG) {
-        return false;
+    let Some(arg) = args.next() else { return false };
+    if arg == RELAY_ARG {
+        if let Err(err) = relay(args) {
+            log::error!("OAuth callback relay: {err:#}");
+        }
+        return true;
     }
-    if let Err(err) = relay(args) {
-        log::error!("OAuth callback relay: {err:#}");
+    #[cfg(target_os = "linux")]
+    if let Some(url) = arg.to_str().filter(|url| linux::is_callback(url)) {
+        if let Err(err) = linux::relay(url) {
+            log::warn!("OAuth callback relay: {err:#}");
+        }
+        return true;
     }
-    true
+    false
 }
 
 /// The relay body: exactly a callback file and a URL.
@@ -89,42 +101,58 @@ pub(crate) fn valid_scheme(scheme: &str) -> bool {
 
 /// A registered scheme handler waiting for one callback URL.
 pub struct SchemeReceiver {
+    #[cfg(windows)]
     dir: PathBuf,
     #[cfg(windows)]
     transaction: windows::Transaction,
+    #[cfg(target_os = "linux")]
+    receiver: linux::Receiver,
 }
 
 impl SchemeReceiver {
-    /// Register dove for `scheme` until the receiver drops. `Ok(None)` where
-    /// the platform has no receiver.
+    /// Listen for a callback until the receiver drops. `Ok(None)` when
+    /// there is no native receiver for this platform or scheme.
     pub fn start(scheme: &str) -> anyhow::Result<Option<Self>> {
-        let root = dove_home::home_dir().context("no home folder")?.join(".dove").join("oauth-callback");
-        let helper = std::env::current_exe().context("locating dove's executable")?;
-        Self::start_in(scheme, &root, &helper)
-    }
-
-    #[cfg_attr(not(windows), allow(unused_variables))]
-    pub(crate) fn start_in(scheme: &str, root: &Path, helper: &Path) -> anyhow::Result<Option<Self>> {
         anyhow::ensure!(valid_scheme(scheme), "refusing to register the {scheme:?} URL scheme");
         #[cfg(windows)]
         {
-            let dir = root.join(scheme.to_ascii_lowercase());
-            fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            // A dove that crashed mid-login left its registration: undo it first.
-            windows::recover(scheme, &dir, helper)?;
-            let _ = fs::remove_file(dir.join(CALLBACK_FILE));
-            let transaction = windows::Transaction::begin(scheme, &dir, helper)?;
-            Ok(Some(Self { dir, transaction }))
+            let root = dove_home::home_dir().context("no home folder")?.join(".dove").join("oauth-callback");
+            let helper = std::env::current_exe().context("locating dove's executable")?;
+            Self::start_in(scheme, &root, &helper)
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            Ok(linux::Receiver::start(scheme)?.map(|receiver| Self { receiver }))
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         Ok(None)
+    }
+
+    #[cfg(windows)]
+    fn start_in(scheme: &str, root: &Path, helper: &Path) -> anyhow::Result<Option<Self>> {
+        let dir = root.join(scheme.to_ascii_lowercase());
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        // A dove that crashed mid-login left its registration: undo it first.
+        windows::recover(scheme, &dir, helper)?;
+        let _ = fs::remove_file(dir.join(CALLBACK_FILE));
+        let transaction = windows::Transaction::begin(scheme, &dir, helper)?;
+        Ok(Some(Self { dir, transaction }))
     }
 
     /// The callback URL, once the relay has published it.
     pub fn take(&self) -> Option<String> {
-        let text = fs::read_to_string(self.dir.join(CALLBACK_FILE)).ok()?;
-        let url = text.trim();
-        (!url.is_empty()).then(|| url.to_owned())
+        #[cfg(windows)]
+        {
+            let text = fs::read_to_string(self.dir.join(CALLBACK_FILE)).ok()?;
+            let url = text.trim();
+            (!url.is_empty()).then(|| url.to_owned())
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.receiver.take()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        None
     }
 
     #[cfg(all(windows, test))]
@@ -133,9 +161,9 @@ impl SchemeReceiver {
     }
 }
 
+#[cfg(windows)]
 impl Drop for SchemeReceiver {
     fn drop(&mut self) {
-        #[cfg(windows)]
         if let Err(err) = self.transaction.end() {
             log::warn!("OAuth callback: restoring the previous URL handler failed (kept the journal): {err:#}");
         }
