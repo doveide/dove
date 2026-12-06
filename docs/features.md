@@ -584,8 +584,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Ctrl and press Tab to step, release to jump; or set it to toggle.
 - **Settings sheet** (Ctrl+,; Up and Down move between its pages) — Appearance (theme, window material), Navigation (dock labels,
   nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
-  servers and debuggers found on this machine), Providers and Models & roles (Flock's
-  sign-ins and the model each role runs on), Live Share (your name, the network, and what
+  servers and debuggers found on this machine; one that is installed but can't start, such as
+  an `lldb-dap.exe` whose DLL is missing, counts as not found, and Windows shows no "System
+  Error" box for it or for any other program dove starts outside a terminal), Providers and
+  Models & roles (Flock's sign-ins and the model each role runs on), Live Share (your name,
+  the network, and what
   agents do before changing a teammate's lines) and MCP (servers configured for the project),
   with search.
   - **Routing** in Models & roles keeps selected and hovered row backgrounds inside the
@@ -917,7 +920,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   with scrollback · offline 2.1 s"). Each build has its own daemon (the handshake checks the
   build): a new build starts its own for new blocks and reattaches older blocks through
   their daemon, which exits once idle. A block whose daemon is gone comes back as a fresh
-  shell in the same folder; without any daemon a terminal runs a PTY of its own.
+  shell in the same folder; without any daemon a terminal runs a PTY of its own. On Windows a
+  program run in a terminal that can't start (a missing DLL) gets Windows' own "System Error"
+  box, as in any terminal; everything dove starts by itself (toolchain detection, language
+  servers, builds, an agent's commands) exits quietly instead and is reported where it ran: a
+  build's log says `could not start …: a DLL it needs was not found`. A terminal running
+  without the daemon is quiet too.
 - **Remote hosts** (`crates/dove-remote`) — a project can live on this PC, an SSH host from
   `~/.ssh/config` or a WSL distro (`wsl -l -v`). The host switcher (Ctrl+Shift+J, or the
   host pill in the top strip on a remote host) lists every host with its transport and
