@@ -1055,6 +1055,23 @@ fn tokens_for(id: ThemeId, material: Material) -> Tokens {
         tokens.popover_blur = px(0.);
         tokens.sheet_blur = px(0.);
         tokens.scrim_blur = px(0.);
+    } else if cfg!(target_os = "macos") {
+        // Soften text without losing the larger shapes behind the glass. Sheets
+        // also see the scrim's blur, so keep that pass light and let more of the
+        // filtered backdrop through the sheet and popover tints.
+        tokens.glass_blur = px(8.);
+        tokens.popover_blur = px(8.);
+        tokens.sheet_blur = px(10.);
+        tokens.scrim_blur = px(5.);
+        if tokens.dark {
+            tokens.glass_bg.a = 0.65;
+            tokens.popover_bg.a = 0.79;
+            tokens.sheet_bg.a = 0.82;
+            tokens.scrim.a = 0.35;
+        } else {
+            tokens.popover_bg.a = 0.84;
+            tokens.sheet_bg.a = 0.87;
+        }
     }
     tokens
 }
@@ -1117,3 +1134,6 @@ pub fn apply(id: ThemeId, cx: &mut App) {
     tokens.popup_style().install(cx);
     cx.refresh_windows();
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_glass_tests;

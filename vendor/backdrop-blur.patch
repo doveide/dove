@@ -1,5 +1,5 @@
-# dove patch (backdrop blur) against the crates.io sources of gpui-pre 0.3.12 and
-# gpui-pre-windows 0.3.12. Apply inside vendor/ after copying fresh crates:
+# dove patch (backdrop blur) against the crates.io sources of gpui-pre,
+# gpui-pre-apple, and gpui-pre-windows 0.3.12. Apply after copying fresh crates:
 #   git apply --directory=vendor vendor/backdrop-blur.patch
 # Regenerate: put the crates.io sources in a/, the vendored crates in b/, then
 #   git diff --no-index a b  (and strip the doubled a/ b/ prefixes)
@@ -1730,4 +1730,805 @@ index 2f9a00c..ad42dce 100644
 +    output.color = blur_sample(input.position.xy * blur_amount);
 +    output.coverage = float4(coverage, coverage, coverage, coverage);
 +    return output;
++}
+diff --git a/gpui-pre-apple/src/metal_renderer/backdrop_blur.rs b/gpui-pre-apple/src/metal_renderer/backdrop_blur.rs
+new file mode 100644
+index 0000000..52057f9
+--- /dev/null
++++ b/gpui-pre-apple/src/metal_renderer/backdrop_blur.rs
+@@ -0,0 +1,502 @@
++//! dove patch (backdrop blur): encode GPUI's Gaussian and dual Kawase passes in Metal.
++
++use super::*;
++use gpui::{BackdropBlur, BlurPasses, GAUSSIAN_REACH, KAWASE_LEVELS};
++use std::{
++    array,
++    sync::LazyLock,
++    time::{Duration, Instant},
++};
++
++pub(super) fn enabled() -> bool {
++    static ENABLED: LazyLock<bool> =
++        LazyLock::new(|| std::env::var("GPUI_FILTERS").as_deref() != Ok("0"));
++    *ENABLED
++}
++
++type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
++type Pipeline = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
++type Encoder = Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>;
++type Extent = [usize; 2];
++
++#[derive(Clone, Copy)]
++struct Region {
++    min: Extent,
++    max: Extent,
++}
++
++impl Region {
++    fn union(self, other: Self) -> Self {
++        Self {
++            min: array::from_fn(|i| self.min[i].min(other.min[i])),
++            max: array::from_fn(|i| self.max[i].max(other.max[i])),
++        }
++    }
++
++    fn extent(self, level: usize) -> Extent {
++        array::from_fn(|i| (self.max[i] - self.min[i]).div_ceil(1 << level))
++    }
++}
++
++struct Plan {
++    index: usize,
++    clip: [f32; 4],
++    region: Region,
++    passes: BlurPasses,
++}
++
++impl Plan {
++    fn new(index: usize, blur: &BackdropBlur, viewport: Extent) -> Option<Self> {
++        let bounds = blur.bounds.intersect(&blur.content_mask.bounds);
++        let clip = [
++            bounds.origin.x.0.max(0.),
++            bounds.origin.y.0.max(0.),
++            bounds.right().0.min(viewport[0] as f32),
++            bounds.bottom().0.min(viewport[1] as f32),
++        ];
++        if clip[2] <= clip[0] || clip[3] <= clip[1] || blur.opacity <= 0. || blur.radius.0 <= 0. {
++            return None;
++        }
++        let passes = BlurPasses::for_sigma(blur.radius.0);
++        let (margin, align) = match passes {
++            BlurPasses::Gaussian(sigma) => ((sigma * GAUSSIAN_REACH).ceil() + 1., 1),
++            BlurPasses::Kawase(kawase) => (
++                kawase.reach().min((blur.radius.0 * 3.).ceil()),
++                1 << kawase.levels,
++            ),
++        };
++        let region = Region {
++            min: array::from_fn(|i| (clip[i] - margin).max(0.) as usize / align * align),
++            max: array::from_fn(|i| {
++                ((clip[i + 2] + margin).ceil() as usize)
++                    .min(viewport[i])
++                    .next_multiple_of(align)
++                    .min(viewport[i])
++            }),
++        };
++        Some(Self {
++            index,
++            clip,
++            region,
++            passes,
++        })
++    }
++}
++
++// Matched by the float4 fields of the same names in shaders.metal.
++#[repr(C)]
++struct FilterParams {
++    source_clamp: [f32; 4],
++    transform: [f32; 4],
++    direction: [f32; 4],
++}
++
++#[repr(C)]
++struct CompositeParams {
++    bounds: [f32; 4],
++    clip: [f32; 4],
++    radii: [f32; 4],
++    transform: [f32; 4],
++    source_clamp: [f32; 4],
++    viewport: [f32; 4],
++}
++
++fn texel_centers(origin: Extent, extent: Extent) -> [f32; 4] {
++    [
++        origin[0] as f32 + 0.5,
++        origin[1] as f32 + 0.5,
++        (origin[0] + extent[0]) as f32 - 0.5,
++        (origin[1] + extent[1]) as f32 - 0.5,
++    ]
++}
++
++#[derive(Default)]
++struct Scratch {
++    frame: Option<Texture>,
++    snapshot: Option<Texture>,
++    levels: [Option<Texture>; KAWASE_LEVELS],
++    gaussian: [Option<Texture>; 2],
++}
++
++pub(super) struct BackdropRenderer {
++    gaussian: Pipeline,
++    down: Pipeline,
++    up: Pipeline,
++    punch: Pipeline,
++    add: Pipeline,
++    present: Pipeline,
++    scratch: Scratch,
++    plans: Vec<Plan>,
++    last_use: Option<Instant>,
++}
++
++impl BackdropRenderer {
++    pub(super) fn new(
++        device: &ProtocolObject<dyn MTLDevice>,
++        library: &ProtocolObject<dyn MTLLibrary>,
++    ) -> Result<Self> {
++        let filter = |name| pipeline(device, library, "backdrop_fullscreen_vertex", name, None);
++        let composite = |name, source, destination| {
++            pipeline(
++                device,
++                library,
++                "backdrop_composite_vertex",
++                name,
++                Some((source, destination)),
++            )
++        };
++        Ok(Self {
++            gaussian: filter("backdrop_gaussian")?,
++            down: filter("backdrop_kawase_down")?,
++            up: filter("backdrop_kawase_up")?,
++            punch: composite(
++                "backdrop_punch",
++                MTLBlendFactor::Zero,
++                MTLBlendFactor::OneMinusSourceAlpha,
++            )?,
++            add: composite("backdrop_add", MTLBlendFactor::One, MTLBlendFactor::One)?,
++            present: filter("backdrop_copy")?,
++            scratch: Scratch::default(),
++            plans: Vec::new(),
++            last_use: None,
++        })
++    }
++
++    pub(super) fn begin_frame(&mut self, uses_blur: bool) {
++        if uses_blur {
++            self.last_use = Some(Instant::now());
++        } else if self
++            .last_use
++            .take_if(|last| last.elapsed() >= Duration::from_secs(2))
++            .is_some()
++        {
++            self.scratch = Scratch::default();
++        }
++    }
++
++    pub(super) fn frame_target(
++        &mut self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        viewport: Size<DevicePixels>,
++    ) -> Result<Texture> {
++        // Match the drawable exactly: the clear at the start of the frame covers this texture.
++        let extent = extent(viewport);
++        if let Some(texture) = &self.scratch.frame
++            && (texture.width() != extent[0] || texture.height() != extent[1])
++        {
++            self.scratch = Scratch::default();
++        }
++        Ok(scratch_texture(device, &mut self.scratch.frame, extent, true)?.retain())
++    }
++
++    pub(super) fn draw(
++        &mut self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        target: &ProtocolObject<dyn MTLTexture>,
++        viewport: Size<DevicePixels>,
++        blurs: &[BackdropBlur],
++    ) -> Result<()> {
++        let viewport = extent(viewport);
++        self.plans.clear();
++        self.plans.extend(
++            blurs
++                .iter()
++                .enumerate()
++                .filter_map(|(i, blur)| Plan::new(i, blur, viewport)),
++        );
++        let Some(region) = self
++            .plans
++            .iter()
++            .map(|plan| plan.region)
++            .reduce(Region::union)
++        else {
++            return Ok(());
++        };
++        let snapshot =
++            scratch_texture(device, &mut self.scratch.snapshot, region.extent(0), false)?;
++        // One snapshot per run, including overlapping blurs: none can sample another blur in
++        // the same run. Only the union of the sampling regions is copied, not the entire frame.
++        let copy = command_buffer
++            .blitCommandEncoder()
++            .context("copying backdrop region")?;
++        let [width, height] = region.extent(0);
++        // SAFETY: The source rect is clipped to the viewport, the snapshot fits it, and both are
++        // single-sample 2D BGRA8 textures with disjoint storage.
++        unsafe {
++            copy.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
++                target, 0, 0, MTLOrigin { x: region.min[0], y: region.min[1], z: 0 },
++                MTLSize { width, height, depth: 1 }, snapshot, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
++            );
++        }
++        copy.endEncoding();
++
++        for plan in &self.plans {
++            let local_origin = array::from_fn(|i| plan.region.min[i] - region.min[i]);
++            let source_extent = plan.region.extent(0);
++            let origin = local_origin.map(|x| x as f32);
++            let (blurred, level) = match plan.passes {
++                BlurPasses::Gaussian(sigma) => {
++                    let [horizontal, vertical] = &mut self.scratch.gaussian;
++                    let horizontal = scratch_texture(device, horizontal, source_extent, true)?;
++                    let vertical = scratch_texture(device, vertical, source_extent, true)?;
++                    filter_pass(
++                        command_buffer,
++                        &self.gaussian,
++                        snapshot,
++                        horizontal,
++                        source_extent,
++                        FilterParams {
++                            source_clamp: texel_centers(local_origin, source_extent),
++                            transform: [origin[0], origin[1], 1., sigma],
++                            direction: [1., 0., 0., 0.],
++                        },
++                    )?;
++                    filter_pass(
++                        command_buffer,
++                        &self.gaussian,
++                        horizontal,
++                        vertical,
++                        source_extent,
++                        FilterParams {
++                            source_clamp: texel_centers([0; 2], source_extent),
++                            transform: [0., 0., 1., sigma],
++                            direction: [0., 1., 0., 0.],
++                        },
++                    )?;
++                    (vertical, 0)
++                }
++                BlurPasses::Kawase(kawase) => {
++                    let levels = &mut self.scratch.levels[..kawase.levels];
++                    for (index, slot) in levels.iter_mut().enumerate() {
++                        scratch_texture(device, slot, plan.region.extent(index + 1), true)?;
++                    }
++                    let texture = |level: usize| levels[level - 1].as_deref().unwrap();
++                    for level in 1..=kawase.levels {
++                        let (source, offset, xy) = if level == 1 {
++                            (snapshot, local_origin, origin)
++                        } else {
++                            (texture(level - 1), [0; 2], [0.; 2])
++                        };
++                        filter_pass(
++                            command_buffer,
++                            &self.down,
++                            source,
++                            texture(level),
++                            plan.region.extent(level),
++                            FilterParams {
++                                source_clamp: texel_centers(offset, plan.region.extent(level - 1)),
++                                transform: [xy[0], xy[1], 2., kawase.offset],
++                                direction: [0.; 4],
++                            },
++                        )?;
++                    }
++                    let settled = texture(kawase.settled);
++                    filter_pass(
++                        command_buffer,
++                        &self.up,
++                        texture(kawase.levels),
++                        settled,
++                        plan.region.extent(kawase.settled),
++                        FilterParams {
++                            source_clamp: texel_centers([0; 2], plan.region.extent(kawase.levels)),
++                            transform: [0., 0., 0.5, kawase.offset],
++                            direction: [0.; 4],
++                        },
++                    )?;
++                    (settled, kawase.settled)
++                }
++            };
++            let blur = &blurs[plan.index];
++            let params = CompositeParams {
++                bounds: [
++                    blur.bounds.origin.x.0,
++                    blur.bounds.origin.y.0,
++                    blur.bounds.size.width.0,
++                    blur.bounds.size.height.0,
++                ],
++                clip: plan.clip,
++                radii: [
++                    blur.corner_radii.top_left.0,
++                    blur.corner_radii.top_right.0,
++                    blur.corner_radii.bottom_right.0,
++                    blur.corner_radii.bottom_left.0,
++                ],
++                transform: [
++                    plan.region.min[0] as f32,
++                    plan.region.min[1] as f32,
++                    1. / (1 << level) as f32,
++                    blur.opacity,
++                ],
++                source_clamp: texel_centers([0; 2], plan.region.extent(level)),
++                viewport: [viewport[0] as f32, viewport[1] as f32, 0., 0.],
++            };
++            let encoder = encoder(command_buffer, target, viewport, MTLLoadAction::Load)?;
++            encoder.setRenderPipelineState(&self.punch);
++            // SAFETY: Metal copies these live repr(C) bytes into the matching shader slots.
++            unsafe {
++                encoder.setVertexBytes_length_atIndex(
++                    ptr::NonNull::from(&params).cast(),
++                    mem::size_of_val(&params),
++                    0,
++                );
++                encoder.setFragmentBytes_length_atIndex(
++                    ptr::NonNull::from(&params).cast(),
++                    mem::size_of_val(&params),
++                    0,
++                );
++            }
++            // Lerp premultiplied RGBA, not source-over: punch removes coverage * dst, add
++            // contributes coverage * blurred. In particular, a clear backdrop stays clear.
++            draw_triangles(&encoder, 6);
++            encoder.setRenderPipelineState(&self.add);
++            unsafe { encoder.setFragmentTexture_atIndex(Some(blurred), 0) };
++            draw_triangles(&encoder, 6);
++            encoder.endEncoding();
++        }
++        Ok(())
++    }
++
++    pub(super) fn present(
++        &self,
++        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        source: &ProtocolObject<dyn MTLTexture>,
++        drawable: &ProtocolObject<dyn MTLTexture>,
++        viewport: Size<DevicePixels>,
++    ) -> Result<()> {
++        let encoder = encoder(
++            command_buffer,
++            drawable,
++            extent(viewport),
++            MTLLoadAction::DontCare,
++        )?;
++        encoder.setRenderPipelineState(&self.present);
++        unsafe { encoder.setFragmentTexture_atIndex(Some(source), 0) };
++        draw_triangles(&encoder, 3);
++        encoder.endEncoding();
++        Ok(())
++    }
++}
++
++fn extent(viewport: Size<DevicePixels>) -> Extent {
++    [viewport.width.0 as usize, viewport.height.0 as usize]
++}
++
++fn pipeline(
++    device: &ProtocolObject<dyn MTLDevice>,
++    library: &ProtocolObject<dyn MTLLibrary>,
++    vertex: &str,
++    fragment: &str,
++    blend: Option<(MTLBlendFactor, MTLBlendFactor)>,
++) -> Result<Pipeline> {
++    let descriptor = MTLRenderPipelineDescriptor::new();
++    let vertex = library
++        .newFunctionWithName(&NSString::from_str(vertex))
++        .context("loading backdrop vertex shader")?;
++    let fragment_fn = library
++        .newFunctionWithName(&NSString::from_str(fragment))
++        .with_context(|| format!("loading {fragment}"))?;
++    descriptor.setVertexFunction(Some(&vertex));
++    descriptor.setFragmentFunction(Some(&fragment_fn));
++    let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
++    attachment.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++    if let Some((src, dst)) = blend {
++        attachment.setBlendingEnabled(true);
++        attachment.setRgbBlendOperation(MTLBlendOperation::Add);
++        attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
++        attachment.setSourceRGBBlendFactor(src);
++        attachment.setSourceAlphaBlendFactor(src);
++        attachment.setDestinationRGBBlendFactor(dst);
++        attachment.setDestinationAlphaBlendFactor(dst);
++    }
++    device
++        .newRenderPipelineStateWithDescriptor_error(&descriptor)
++        .with_context(|| format!("creating {fragment} pipeline"))
++}
++
++fn scratch_texture<'a>(
++    device: &ProtocolObject<dyn MTLDevice>,
++    slot: &'a mut Option<Texture>,
++    extent: Extent,
++    render: bool,
++) -> Result<&'a ProtocolObject<dyn MTLTexture>> {
++    if slot
++        .as_ref()
++        .is_none_or(|texture| texture.width() < extent[0] || texture.height() < extent[1])
++    {
++        let descriptor = MTLTextureDescriptor::new();
++        // SAFETY: Planned regions have positive dimensions and create 2D textures.
++        unsafe {
++            descriptor.setWidth(extent[0]);
++            descriptor.setHeight(extent[1]);
++        }
++        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
++        descriptor.setStorageMode(MTLStorageMode::Private);
++        let mut usage = MTLTextureUsage::ShaderRead;
++        if render {
++            usage |= MTLTextureUsage::RenderTarget;
++        }
++        descriptor.setUsage(usage);
++        *slot = Some(
++            device
++                .newTextureWithDescriptor(&descriptor)
++                .context("allocating Metal backdrop texture")?,
++        );
++    }
++    Ok(slot.as_deref().unwrap())
++}
++
++fn encoder(
++    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++    target: &ProtocolObject<dyn MTLTexture>,
++    [width, height]: Extent,
++    load: MTLLoadAction,
++) -> Result<Encoder> {
++    let pass = MTLRenderPassDescriptor::new();
++    let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
++    attachment.setTexture(Some(target));
++    attachment.setLoadAction(load);
++    attachment.setStoreAction(MTLStoreAction::Store);
++    let encoder = command_buffer
++        .renderCommandEncoderWithDescriptor(&pass)
++        .context("creating backdrop render encoder")?;
++    encoder.setViewport(MTLViewport {
++        originX: 0.,
++        originY: 0.,
++        width: width as f64,
++        height: height as f64,
++        znear: 0.,
++        zfar: 1.,
++    });
++    Ok(encoder)
++}
++
++fn filter_pass(
++    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++    pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
++    source: &ProtocolObject<dyn MTLTexture>,
++    target: &ProtocolObject<dyn MTLTexture>,
++    extent: Extent,
++    params: FilterParams,
++) -> Result<()> {
++    let encoder = encoder(command_buffer, target, extent, MTLLoadAction::DontCare)?;
++    encoder.setRenderPipelineState(pipeline);
++    // SAFETY: The snapshot or previous pass source is a live, separate texture. The filter
++    // clamps to the written portion, which may be smaller than the reused scratch texture.
++    unsafe {
++        encoder.setFragmentTexture_atIndex(Some(source), 0);
++        encoder.setFragmentBytes_length_atIndex(
++            ptr::NonNull::from(&params).cast(),
++            mem::size_of_val(&params),
++            0,
++        );
++    }
++    draw_triangles(&encoder, 3);
++    encoder.endEncoding();
++    Ok(())
++}
++
++fn draw_triangles(encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>, count: usize) {
++    // SAFETY: The vertex shaders generate three or six vertices by index; no vertex buffer.
++    unsafe { encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, count) }
++}
+diff --git a/gpui-pre-apple/src/metal_renderer.rs b/gpui-pre-apple/src/metal_renderer.rs
+index 9b98a23..bf9f0b2 100644
+--- a/gpui-pre-apple/src/metal_renderer.rs
++++ b/gpui-pre-apple/src/metal_renderer.rs
+@@ -3,7 +3,7 @@ use anyhow::{Context as _, Result};
+ use block2::RcBlock;
+ use gpui::{
+     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
+-    PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
++    PrimitiveBatch, RenderStep, ScaledPixels, Scene, Size, point, size,
+ };
+ #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+ use image::RgbaImage;
+@@ -26,13 +26,16 @@ use objc2_metal::{
+     MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
+     MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+ };
++use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize}; // dove patch (backdrop blur)
+ #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
++use objc2_metal::MTLRegion;
+ use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
+ use parking_lot::Mutex;
+ 
+ use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+ 
++mod backdrop_blur; // dove patch (backdrop blur)
++
+ // Exported to metal
+ pub(crate) type PointF = gpui::Point<f32>;
+ 
+@@ -150,6 +153,9 @@ pub struct MetalRenderer {
+     path_intermediate_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+     path_intermediate_msaa_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+     path_sample_count: u32,
++    // dove patch (backdrop blur): build the extra pipelines only on first use.
++    backdrop_library: Retained<ProtocolObject<dyn MTLLibrary>>,
++    backdrop_renderer: Option<backdrop_blur::BackdropRenderer>,
+     /// Offscreen render target reused across `render_scene` calls when
+     /// rendering headlessly without reading pixels back.
+     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+@@ -438,6 +444,8 @@ impl MetalRenderer {
+             path_intermediate_texture: None,
+             path_intermediate_msaa_texture: None,
+             path_sample_count: PATH_SAMPLE_COUNT,
++            backdrop_library: library, // dove patch (backdrop blur)
++            backdrop_renderer: None,
+             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+             headless_render_target: None,
+         })
+@@ -855,10 +863,27 @@ impl MetalRenderer {
+             .commandBuffer()
+             .context("creating command buffer")?;
+         let alpha = if self.opaque { 1. } else { 0. };
++        // dove patch (backdrop blur): framebuffer-only drawables stay that way. Only a frame
++        // that needs sampling draws to a readable intermediate and presents it in a final pass.
++        let uses_backdrop = !scene.backdrop_blurs.is_empty() && backdrop_blur::enabled();
++        if uses_backdrop && self.backdrop_renderer.is_none() {
++            self.backdrop_renderer = Some(backdrop_blur::BackdropRenderer::new(
++                &self.device,
++                &self.backdrop_library,
++            )?);
++        }
++        let mut intermediate = None;
++        if let Some(backdrop) = &mut self.backdrop_renderer {
++            backdrop.begin_frame(uses_backdrop);
++            if uses_backdrop && texture.isFramebufferOnly() {
++                intermediate = Some(backdrop.frame_target(&self.device, viewport_size)?);
++            }
++        }
++        let target = intermediate.as_deref().unwrap_or(texture);
+ 
+         let mut command_encoder = new_command_encoder_for_texture(
+             &command_buffer,
+-            texture,
++            target,
+             viewport_size,
+             Some(MTLClearColor {
+                 red: 0.,
+@@ -868,7 +893,29 @@ impl MetalRenderer {
+             }),
+         )?;
+ 
+-        for batch in scene.batches() {
++        for step in scene.batches_with_backdrop_blurs() {
++            let batch = match step {
++                RenderStep::Batch(batch) => batch,
++                RenderStep::BackdropBlurs(range) => {
++                    if uses_backdrop {
++                        command_encoder.endEncoding();
++                        self.backdrop_renderer.as_mut().unwrap().draw(
++                            &self.device,
++                            &command_buffer,
++                            target,
++                            viewport_size,
++                            &scene.backdrop_blurs[range],
++                        )?;
++                        command_encoder = new_command_encoder_for_texture(
++                            &command_buffer,
++                            target,
++                            viewport_size,
++                            None,
++                        )?;
++                    }
++                    continue;
++                }
++            };
+             match batch {
+                 PrimitiveBatch::Shadows(range) => {
+                     self.draw_shadows(range, instance_bindings, viewport_size, &command_encoder)
+@@ -889,7 +936,7 @@ impl MetalRenderer {
+ 
+                     command_encoder = new_command_encoder_for_texture(
+                         &command_buffer,
+-                        texture,
++                        target,
+                         viewport_size,
+                         None,
+                     )?;
+@@ -943,6 +990,14 @@ impl MetalRenderer {
+         }
+ 
+         command_encoder.endEncoding();
++        if intermediate.is_some() {
++            self.backdrop_renderer.as_ref().unwrap().present(
++                &command_buffer,
++                target,
++                texture,
++                viewport_size,
++            )?;
++        }
+ 
+         Ok(command_buffer)
+     }
+diff --git a/gpui-pre-apple/src/shaders.metal b/gpui-pre-apple/src/shaders.metal
+index 2b52bb9..620110c 100644
+--- a/gpui-pre-apple/src/shaders.metal
++++ b/gpui-pre-apple/src/shaders.metal
+@@ -1277,3 +1277,154 @@ float4 fill_color(Background background,
+ 
+   return color;
+ }
++
++/*
++**              Backdrop blur (dove patch, see vendor/README.md)
++**
++** The Gaussian and dual Kawase kernels are ported from dove's DirectX
++** shaders, adapted from the sonorahq/gpui fork of GPUI (https://github.com/sonorahq/gpui,
++** crates/gpui_windows/src/shaders.hlsl at 6f271bf, Apache-2.0).
++** Their tap offsets are unchanged, so Kawase::for_sigma stays calibrated.
++*/
++
++struct BackdropPosition {
++  float4 position [[position]];
++};
++
++struct BackdropPassParams {
++  float4 source_clamp; // Min and max source texel centers.
++  float4 transform;    // Source offset (xy), scale (z), sigma or Kawase offset (w).
++  float4 direction;    // Gaussian axis (xy).
++};
++
++struct BackdropCompositeParams {
++  float4 bounds;       // Origin (xy), size (zw).
++  float4 clip_rect;    // Min (xy), max (zw).
++  float4 radii;        // TL, TR, BR, BL.
++  float4 transform;    // Frame-space region origin (xy), source scale (z), opacity (w).
++  float4 source_clamp; // Min and max source texel centers.
++  float4 viewport;     // Viewport size (xy).
++};
++
++vertex BackdropPosition backdrop_fullscreen_vertex(uint vertex_id [[vertex_id]]) {
++  float2 corner = float2(vertex_id & 1u, vertex_id >> 1u);
++  return BackdropPosition{float4(corner * float2(4.0f, -4.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f)};
++}
++
++float2 backdrop_inverse_texture_size(texture2d<float> source) {
++  return 1.0f / float2(source.get_width(), source.get_height());
++}
++
++float4 backdrop_sample(texture2d<float> source, float2 texel, float4 source_clamp,
++                       float2 inverse_size) {
++  constexpr sampler bilinear(coord::normalized, address::clamp_to_edge, filter::linear);
++  float2 clamped = clamp(texel, source_clamp.xy, source_clamp.zw);
++  return source.sample(bilinear, clamped * inverse_size, level(0.0f));
++}
++
++fragment float4 backdrop_gaussian(BackdropPosition input [[stage_in]],
++                                 texture2d<float> source [[texture(0)]],
++                                 constant BackdropPassParams &params [[buffer(0)]]) {
++  float2 inverse_size = backdrop_inverse_texture_size(source);
++  float2 center = params.transform.xy + input.position.xy * params.transform.z;
++  float sigma = max(params.transform.w, 0.0001f);
++  float reach = min(ceil(3.0f * sigma), 24.0f);
++  float spread = 2.0f * sigma * sigma;
++
++  float4 total = backdrop_sample(source, center, params.source_clamp, inverse_size);
++  float weight = 1.0f;
++  for (float inner = 1.0f; inner <= reach; inner += 2.0f) {
++    float outer = inner + 1.0f;
++    float inner_weight = exp(-inner * inner / spread);
++    float outer_weight = outer <= reach ? exp(-outer * outer / spread) : 0.0f;
++    float pair = inner_weight + outer_weight;
++    if (pair == 0.0f) {
++      break;
++    }
++    // One bilinear fetch blends adjacent taps by their relative weights.
++    float2 step = params.direction.xy * (inner + outer_weight / pair);
++    total += pair * backdrop_sample(source, center + step, params.source_clamp, inverse_size);
++    total += pair * backdrop_sample(source, center - step, params.source_clamp, inverse_size);
++    weight += 2.0f * pair;
++  }
++  return total / weight;
++}
++
++fragment float4 backdrop_kawase_down(BackdropPosition input [[stage_in]],
++                                    texture2d<float> source [[texture(0)]],
++                                    constant BackdropPassParams &params [[buffer(0)]]) {
++  float2 inverse_size = backdrop_inverse_texture_size(source);
++  float2 center = params.transform.xy + input.position.xy * params.transform.z;
++  float step = 0.5f * params.transform.w;
++  float2 diagonal = float2(step, step);
++  float2 flipped = float2(step, -step);
++
++  float4 total = 4.0f * backdrop_sample(source, center, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center - diagonal, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center + diagonal, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center - flipped, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center + flipped, params.source_clamp, inverse_size);
++  return total / 8.0f;
++}
++
++fragment float4 backdrop_kawase_up(BackdropPosition input [[stage_in]],
++                                  texture2d<float> source [[texture(0)]],
++                                  constant BackdropPassParams &params [[buffer(0)]]) {
++  float2 inverse_size = backdrop_inverse_texture_size(source);
++  float2 center = params.transform.xy + input.position.xy * params.transform.z;
++  float step = 0.25f * params.transform.w;
++  float2 diagonal = float2(step, step);
++  float2 flipped = float2(step, -step);
++  float2 across = float2(2.0f * step, 0.0f);
++  float2 down = float2(0.0f, 2.0f * step);
++
++  float4 total = backdrop_sample(source, center + across, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center - across, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center + down, params.source_clamp, inverse_size);
++  total += backdrop_sample(source, center - down, params.source_clamp, inverse_size);
++  total += 2.0f * backdrop_sample(source, center + diagonal, params.source_clamp, inverse_size);
++  total += 2.0f * backdrop_sample(source, center - diagonal, params.source_clamp, inverse_size);
++  total += 2.0f * backdrop_sample(source, center + flipped, params.source_clamp, inverse_size);
++  total += 2.0f * backdrop_sample(source, center - flipped, params.source_clamp, inverse_size);
++  return total / 12.0f;
++}
++
++fragment float4 backdrop_copy(BackdropPosition input [[stage_in]],
++                             texture2d<float, access::read> source [[texture(0)]]) {
++  return source.read(uint2(input.position.xy));
++}
++
++vertex BackdropPosition backdrop_composite_vertex(
++    uint vertex_id [[vertex_id]], constant BackdropCompositeParams &params [[buffer(0)]]) {
++  constexpr uint corners[] = {0, 1, 2, 2, 1, 3};
++  uint corner = corners[vertex_id];
++  float2 unit = float2(corner & 1u, corner >> 1u);
++  float2 pixel = mix(params.clip_rect.xy, params.clip_rect.zw, unit);
++  float2 clip = pixel / params.viewport.xy * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f);
++  return BackdropPosition{float4(clip, 0.0f, 1.0f)};
++}
++
++float backdrop_coverage(float2 point, constant BackdropCompositeParams &params) {
++  float2 half_size = 0.5f * params.bounds.zw;
++  float2 center_to_point = point - (params.bounds.xy + half_size);
++  float radius = center_to_point.y < 0.0f
++      ? (center_to_point.x < 0.0f ? params.radii.x : params.radii.y)
++      : (center_to_point.x < 0.0f ? params.radii.w : params.radii.z);
++  float distance = quad_sdf_impl(fabs(center_to_point) - half_size + radius, radius);
++  return saturate(0.5f - distance) * params.transform.w;
++}
++
++// The punch attenuates the destination, then the add completes the premultiplied lerp.
++fragment float4 backdrop_punch(BackdropPosition input [[stage_in]],
++                              constant BackdropCompositeParams &params [[buffer(0)]]) {
++  return float4(0.0f, 0.0f, 0.0f, backdrop_coverage(input.position.xy, params));
++}
++
++fragment float4 backdrop_add(BackdropPosition input [[stage_in]],
++                            texture2d<float> source [[texture(0)]],
++                            constant BackdropCompositeParams &params [[buffer(0)]]) {
++  float2 texel = (input.position.xy - params.transform.xy) * params.transform.z;
++  float4 blurred = backdrop_sample(source, texel, params.source_clamp,
++                                   backdrop_inverse_texture_size(source));
++  return blurred * backdrop_coverage(input.position.xy, params);
 +}

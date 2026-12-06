@@ -1,14 +1,13 @@
 # Vendored crates
 
-## gpui-pre, gpui-pre-windows: backdrop blur
+## gpui-pre, gpui-pre-apple, gpui-pre-windows: backdrop blur
 
-`gpui-pre/` and `gpui-pre-windows/` are `gpui-pre` and `gpui-pre-windows`
-0.3.12 from crates.io (snapshots of zed@d2a4fb6; Apache-2.0, see each crate's
-`LICENSE-APACHE`), patched with **backdrop blur** and **drop shadows clipped to
-outside their element**. The workspace `Cargo.toml` points `[patch.crates-io]`
-at these copies, so everything that depends on `gpui-pre` (dove, gpui-kit,
-gpui-component) builds against them. `vendor/` is excluded from the
-workspace, so they are not members.
+The matching `gpui-pre`, `gpui-pre-apple` and `gpui-pre-windows` directories
+come from crates.io version 0.3.12 (snapshots of zed@d2a4fb6; Apache-2.0,
+see each crate's `LICENSE-APACHE`). Dove patches them for **backdrop blur**
+and, on DirectX, **drop shadows clipped to outside their element**. The
+workspace `Cargo.toml` points `[patch.crates-io]` at these copies. `vendor/`
+is excluded from the workspace, so they are not members.
 
 Every change is marked with a `dove patch` comment (`grep -rn "dove patch"`).
 `backdrop-blur.patch` is the whole diff against the crates.io sources.
@@ -47,6 +46,8 @@ Taken from it, with header comments in each file:
 - `gpui-pre-windows/src/directx_renderer/backdrop_blur.rs`: targets created
   on first use and released after 2 s unused; `GPUI_FILTERS=0` turns blurs
   off (sonorahq/gpui has that switch in its Metal renderer).
+- `gpui-pre-apple/src/shaders.metal`: the same three blur kernels, using the
+  same radius calibration as DirectX.
 
 Not taken: their `Styled::blur` / `layer_scale` / `layer_translate` layers,
 squircle corners (`corner_smoothing`), and how their DirectX renderer reaches
@@ -76,13 +77,10 @@ border. The element's opacity fades the blur too. Lower level,
 primitive `BackdropBlur { order, radius, bounds, content_mask, corner_radii,
 opacity }` (sonorahq/gpui calls it `Backdrop` with `blur` for `radius`).
 
-Only the DirectX renderer (Windows) draws it. Renderers that call
-`Scene::batches()` (Metal, wgpu) never receive the primitive and draw the
-element unblurred; their code is unchanged and still compiles, because
-`PrimitiveBatch` keeps its variants. A renderer opts in by iterating
-`Scene::batches_with_backdrop_blurs()`, which yields
-`RenderStep::Batch(PrimitiveBatch)` and `RenderStep::BackdropBlurs(range)` in
-paint order.
+The DirectX (Windows) and Metal (macOS) renderers draw it. They iterate
+`Scene::batches_with_backdrop_blurs()`, which yields ordinary batches and
+runs of blurs in paint order. The wgpu renderer still calls `Scene::batches()`
+and skips blur primitives without changing the element's fill.
 
 Drop shadows (`box_shadow` without `inset`) are now clipped to outside their
 element, as in CSS, so a glow or focus ring around a translucent element
@@ -159,6 +157,17 @@ blur demo at 3200x2000 device px (250 % scale), median of 120 frames:
 The gaussian path (radii up to 4 device px) works at full resolution, so it
 costs more than a wide blur on large areas.
 
+### Metal
+
+A consecutive run takes one GPU snapshot of the union of its sampling
+regions, so overlapping blurs cannot read one another. Gaussian passes run
+at full resolution over their region; dual Kawase passes progressively shrink
+it. The composite replaces premultiplied RGBA inside the rounded bounds and
+content clip, preserving translucent windows. Frames without blur still
+render straight to the drawable. With blur, a framebuffer-only drawable
+gets a final draw from a readable intermediate; offscreen captures can
+render directly. `GPUI_FILTERS=0` disables both implementations.
+
 ### Demo
 
 ```
@@ -174,10 +183,10 @@ Options: `--radius <px>`, `--panel <w>x<h>`, `--no-pill`, `--still`,
 
 ### Updating GPUI
 
-1. Copy the new `gpui-pre-X` and `gpui-pre-windows-X` from
-   `~/.cargo/registry/src/index.crates.io-*/` over `gpui-pre/` and
-   `gpui-pre-windows/` (delete `.cargo-ok`), and bump the versions in the
-   workspace `Cargo.toml` together with gpui-kit.
+1. Copy the new `gpui-pre-X`, `gpui-pre-apple-X` and `gpui-pre-windows-X`
+   from `~/.cargo/registry/src/index.crates.io-*/` over their directories in
+   `vendor/` (delete `.cargo-ok`), and bump the versions in the workspace
+   `Cargo.toml` together with gpui-kit.
 2. From the repository root: `git apply --directory=vendor
    vendor/backdrop-blur.patch`, or by hand where it no longer applies (the
    hunks are small and commented).

@@ -124,7 +124,7 @@ pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
             .pr(px(8.))
             .gap(px(2.))
             .rounded(px(14.))
-            .backdrop_blur(px(12.))
+            .backdrop_blur(t.glass_blur.min(px(12.)))
             .bg(t.glass_bg)
             .border_1()
             .border_color(t.glass_border)

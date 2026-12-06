@@ -87,3 +87,7 @@ winresource = "0.1"
 # not clash with the `gpui` that `gpui_kit::*` brings in.
 [dev-dependencies]
 gpui-test = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Pixel tests exercise the real Metal renderer without screen capture permissions.
+gpui-apple = { package = "gpui-pre-apple", version = "=0.3.12", features = ["test-support"] }

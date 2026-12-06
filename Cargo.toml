@@ -149,11 +149,11 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 gpui-base = { path = "vendor/gpui-component/gpui-base" }
 gpui-component = { path = "vendor/gpui-component/gpui-component" }
 
-# gpui-pre and gpui-pre-windows 0.3.12 patched with backdrop blur (see
-# vendor/README.md). Everything depending on gpui-pre, gpui-kit and
-# gpui-component included, builds against these copies.
+# GPUI 0.3.12 patched with backdrop blur (see vendor/README.md). Everything
+# depending on these crates, including gpui-kit, builds against these copies.
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre" }
+gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
 
 [profile.release]
