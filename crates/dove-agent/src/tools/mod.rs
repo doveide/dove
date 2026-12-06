@@ -30,6 +30,7 @@ pub mod search;
 pub mod show_image;
 pub mod service;
 pub mod task;
+pub mod waiting;
 pub mod web;
 pub mod write;
 pub mod yield_;

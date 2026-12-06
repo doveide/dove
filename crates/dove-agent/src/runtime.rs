@@ -104,6 +104,8 @@ pub(crate) struct Hooks {
     /// thread, before the request does): the prompt, and whether it is kept
     /// for the user's next message (its turn is over).
     pub refreshing: Arc<dyn Fn(&dove_llm::Context, bool) + Send + Sync>,
+    /// When a silent program of the session counts as waiting for someone.
+    pub wait_limits: crate::tools::waiting::Limits,
 }
 
 impl Default for Hooks {
@@ -114,6 +116,7 @@ impl Default for Hooks {
             max_retries: dove_llm::http::MAX_RETRIES,
             keep_warm_after: Duration::from_secs(270),
             refreshing: Arc::new(|_, _| {}),
+            wait_limits: crate::tools::waiting::Limits::default(),
         }
     }
 }
@@ -233,7 +236,8 @@ impl Shared {
 
     /// A fresh set of the builtin (or test) tools, with `service` over the
     /// session's services and `build` and `browser` watched by the app;
-    /// `task` is each agent's own ([`Self::agent_tools`]).
+    /// `task` is each agent's own ([`Self::agent_tools`]), and so is a
+    /// `bash` that keeps a silent command as a service.
     pub fn local_tools(&self) -> Vec<Arc<dyn Tool>> {
         let mut tools = match &self.hooks.tools {
             Some(make) => make(),
@@ -276,7 +280,14 @@ impl Shared {
         });
         let allowed = agent.and_then(|agent| agent.def.tools.as_ref());
         let read_only_lsp = agent.is_some_and(|agent| agent.read_only_lsp);
-        self.local_tools()
+        let tools = self.local_tools();
+        // A command gone silent is kept as a service only for an agent that
+        // has `service` to wait for it and stop it with. (A test's own
+        // `bash` stays.)
+        let serviced = self.hooks.tools.is_none()
+            && allowed.is_none_or(|allowed| allowed.iter().any(|name| name == "service"))
+            && tools.iter().any(|tool| tool.spec().name == "service");
+        tools
             .into_iter()
             .filter_map(|tool| {
                 let name = tool.spec().name;
@@ -285,6 +296,9 @@ impl Shared {
                 }
                 if allowed.is_some_and(|allowed| !allowed.contains(&name)) {
                     return None;
+                }
+                if name == "bash" && serviced {
+                    return Some(Arc::new(crate::tools::bash::SessionBash::new(self.services.clone())) as Arc<dyn Tool>);
                 }
                 if name == "lsp" && read_only_lsp {
                     return Some(Arc::new(ReadOnlyLsp(tool)) as Arc<dyn Tool>);
@@ -765,6 +779,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
         (settings, flow) => settings.or(flow),
     };
     let guards = Arc::new(crate::guards::engine::GuardBook::load(&options.cwd, &deps.agent_dir));
+    let wait_limits = hooks.wait_limits;
     let shared = Arc::new(Shared {
         live: RwLock::new(settings.clone()),
         config: Mutex::new(ConfigState { stamp, generation: 0, overrides: deps.overrides.clone() }),
@@ -781,7 +796,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
         settings,
         hooks,
         host_tools: deps.overrides.host_tools.clone(),
-        services: crate::tools::service::Services::new(deps.overrides.watch.services.clone()),
+        services: crate::tools::service::Services::with_limits(deps.overrides.watch.services.clone(), wait_limits),
         watch: deps.overrides.watch.clone(),
         mcp_frozen: OnceLock::new(),
         warm: Arc::default(),

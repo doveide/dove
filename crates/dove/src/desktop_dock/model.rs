@@ -25,6 +25,9 @@ pub struct AgentKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgentState {
     NeedsYou,
+    /// Cut off when dove closed: neither at work nor finished, it waits for
+    /// Resume.
+    Interrupted,
     Working,
     Starting,
     Done,
@@ -44,13 +47,15 @@ impl AgentState {
         matches!(self, AgentState::Done | AgentState::Idle)
     }
 
-    /// The order rows are listed in: needs you, then at work, then the rest.
+    /// The order rows are listed in: needs you, then what waits for Resume,
+    /// then at work, then the rest.
     fn rank(self) -> u8 {
         match self {
             AgentState::NeedsYou => 0,
-            AgentState::Working | AgentState::Starting => 1,
-            AgentState::Done | AgentState::Idle => 2,
-            AgentState::Failed | AgentState::Exited => 3,
+            AgentState::Interrupted => 1,
+            AgentState::Working | AgentState::Starting => 2,
+            AgentState::Done | AgentState::Idle => 3,
+            AgentState::Failed | AgentState::Exited => 4,
         }
     }
 }
@@ -75,6 +80,23 @@ impl ApprovalSnap {
     /// taken alone ("Other…" needs a field, so the dock leaves it out).
     pub fn choices(&self) -> impl Iterator<Item = &ApprovalOption> {
         self.options.iter().filter(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick))
+    }
+
+    /// An `ask` question, rather than the approval of a call, a guard's
+    /// pause or a budget's offer (which offer choices too, but whose
+    /// detail says what they are about).
+    pub fn asks(&self) -> bool {
+        dove_agents::Approval::is_ask(&self.id)
+    }
+
+    /// What a notification says of it. For an approval, the command it is
+    /// about. For an `ask` question, the question itself: it is the title,
+    /// and the detail only says what each choice implies.
+    pub fn notice(&self) -> SharedString {
+        match &self.detail {
+            Some(detail) if !self.asks() => detail.clone(),
+            _ => self.title.clone(),
+        }
     }
 }
 
@@ -123,6 +145,8 @@ pub struct DockModel {
     /// Agents behind the `+N` circle.
     pub overflow: usize,
     pub needs_you: usize,
+    /// Cut off when dove closed, waiting for Resume.
+    pub interrupted: usize,
     /// At work or starting (not counting those that need you).
     pub working: usize,
     /// Every agent, before the filter, still running: whether "While agents
@@ -136,10 +160,11 @@ pub struct DockModel {
 /// compared in the whole seconds they show. The once-a-second tick redraws
 /// only when this is false, so a dock of finished agents draws nothing.
 pub fn draws_same(a: &DockModel, b: &DockModel) -> bool {
-    let DockModel { agents, avatars, overflow, needs_you, working, running_total, cost } = a;
+    let DockModel { agents, avatars, overflow, needs_you, interrupted, working, running_total, cost } = a;
     *avatars == b.avatars
         && *overflow == b.overflow
         && *needs_you == b.needs_you
+        && *interrupted == b.interrupted
         && *working == b.working
         && *running_total == b.running_total
         && *cost == b.cost
@@ -189,8 +214,10 @@ pub fn build(snaps: Vec<AgentSnap>, filter: DockAgents) -> DockModel {
         .iter()
         .filter(|snap| matches!(snap.state, AgentState::Working | AgentState::Starting))
         .count();
+    let interrupted = agents.iter().filter(|snap| snap.state == AgentState::Interrupted).count();
     let avatars = agents.len().min(MAX_AVATARS);
     DockModel {
+        interrupted,
         overflow: agents.len() - avatars,
         avatars,
         needs_you,
@@ -209,13 +236,15 @@ impl DockModel {
             .find_map(|snap| snap.approval.as_ref().map(|approval| (snap, approval)))
     }
 
-    /// The bar's first line and its dot: "1 needs you", "3 working", "All
-    /// done", "No agents".
+    /// The bar's first line and its dot: "1 needs you", "3 working", "2
+    /// interrupted", "All done", "No agents".
     pub fn headline(&self) -> (SharedString, Tone) {
         if self.needs_you > 0 {
             (format!("{} needs you", self.needs_you).into(), Tone::NeedsYou)
         } else if self.working > 0 {
             (format!("{} working", self.working).into(), Tone::Working)
+        } else if self.interrupted > 0 {
+            (format!("{} interrupted", self.interrupted).into(), Tone::NeedsYou)
         } else if !self.agents.is_empty() {
             ("All done".into(), Tone::Done)
         } else {
@@ -228,8 +257,10 @@ impl DockModel {
     pub fn subline(&self, cost: &str) -> SharedString {
         if self.needs_you > 0 {
             format!("{} working · {cost}", self.working).into()
+        } else if self.working == 0 && self.interrupted > 0 {
+            format!("Resume in Dove · {cost}").into()
         } else if self.working > 0 || !self.agents.is_empty() {
-            let finished = self.agents.len() - self.working;
+            let finished = self.agents.len() - self.working - self.interrupted;
             format!("{finished} finished · {cost}").into()
         } else {
             "start one in Dove".into()
@@ -296,12 +327,7 @@ pub fn describe(event: &DockEvent, snap: &AgentSnap) -> (SharedString, SharedStr
     match event {
         DockEvent::NeedsYou { .. } => {
             let question = snap.approval.as_ref();
-            (
-                format!("{} needs you", snap.label).into(),
-                question
-                    .map(|question| question.detail.clone().unwrap_or_else(|| question.title.clone()))
-                    .unwrap_or_default(),
-            )
+            (format!("{} needs you", snap.label).into(), question.map(ApprovalSnap::notice).unwrap_or_default())
         }
         DockEvent::Done(_) => {
             let stats = if snap.edits.added + snap.edits.removed > 0 { format!("+{} −{} · ", snap.edits.added, snap.edits.removed) } else { Default::default() };
@@ -441,6 +467,30 @@ mod tests {
         assert_eq!(done.headline(), ("All done".into(), Tone::Done));
         assert_eq!(done.subline("$0.50"), SharedString::from("1 finished · $0.50"));
         assert_eq!(build(Vec::new(), DockAgents::All).headline().1, Tone::Quiet);
+
+        // A session dove's closing cut off, with its two workers: not done,
+        // not failed, and nothing at work.
+        let cut = vec![
+            snap(1, None, AgentState::Interrupted, 0.5),
+            snap(1, Some("W1"), AgentState::Interrupted, 0.),
+            snap(1, Some("W2"), AgentState::Interrupted, 0.),
+            snap(2, None, AgentState::Done, 0.),
+        ];
+        let interrupted = build(cut.clone(), DockAgents::All);
+        assert_eq!(interrupted.headline(), ("3 interrupted".into(), Tone::NeedsYou));
+        assert_eq!(interrupted.subline("$0.50"), SharedString::from("Resume in Dove · $0.50"));
+        assert_eq!(interrupted.agents[0].state, AgentState::Interrupted, "listed before what finished");
+        assert_eq!(interrupted.running_total, 0, "it doesn't keep a dock that shows while agents run");
+        // With something at work, that comes first; the interrupted aren't "finished".
+        let mut busy = cut;
+        busy.push(snap(3, None, AgentState::Working, 0.));
+        let busy = build(busy, DockAgents::All);
+        assert_eq!(busy.headline(), ("1 working".into(), Tone::Working));
+        assert_eq!(busy.subline("$0.50"), SharedString::from("1 finished · $0.50"));
+        // Nothing announces it as done or failed.
+        let before = vec![snap(1, None, AgentState::Working, 0.)];
+        let after = vec![snap(1, None, AgentState::Interrupted, 0.)];
+        assert!(events(&before, &after).is_empty());
     }
 
     #[test]
@@ -510,6 +560,75 @@ mod tests {
         assert!(events(&after, &after).is_empty());
         let newcomer = [snap(7, None, AgentState::Done, 0.)];
         assert!(events(&[], &newcomer).is_empty());
+    }
+
+    /// An agent that can't answer the program it runs (`Continue? [y/N]`)
+    /// asks the user, quoting it: the notification must say that question,
+    /// not what its choices imply. An approval's still names the command.
+    #[test]
+    fn a_question_is_announced_by_what_it_asks() {
+        let option = |label: &str, kind| ApprovalOption {
+            id: label.into(),
+            label: label.into(),
+            kind,
+        };
+        let mut asking = snap(3, None, AgentState::NeedsYou, 0.);
+        asking.approval = Some(ApprovalSnap {
+            id: "ask-1-0".into(),
+            title: "deploy.sh asks `Continue? [y/N]`. Let it go on?".into(),
+            detail: Some("Yes: it replaces what is deployed".into()),
+            options: vec![
+                option("Yes", ApprovalKind::Choice),
+                option("Other…", ApprovalKind::Typed),
+                option("Dismiss", ApprovalKind::RejectOnce),
+            ],
+        });
+        let needs = |snap: &AgentSnap| {
+            let event = DockEvent::NeedsYou {
+                key: snap.key.clone(),
+                approval: snap.approval.as_ref().unwrap().id.clone(),
+            };
+            describe(&event, snap)
+        };
+        assert_eq!(
+            needs(&asking),
+            ("Flock · lead needs you".into(), "deploy.sh asks `Continue? [y/N]`. Let it go on?".into())
+        );
+        // One that only takes a written answer is a question too.
+        asking.approval.as_mut().unwrap().options.remove(0);
+        assert_eq!(needs(&asking).1, SharedString::from("deploy.sh asks `Continue? [y/N]`. Let it go on?"));
+        let mut waiting = snap(2, None, AgentState::NeedsYou, 0.);
+        waiting.approval = Some(approval("a1"));
+        assert_eq!(needs(&waiting).1, SharedString::from("cmake --build build/bench -j 16"));
+        // A guard's pause and a budget's offer choices too, but they are
+        // no `ask`: their detail says what it is about, as before.
+        let mut paused = snap(4, None, AgentState::NeedsYou, 0.);
+        paused.approval = Some(ApprovalSnap {
+            id: "guard-2".into(),
+            title: "Flock read the same lines four times. Continue?".into(),
+            detail: Some("read src/queue.rs:10-80, four times in a row".into()),
+            options: vec![
+                option("Continue", ApprovalKind::AllowOnce),
+                option("Change approach", ApprovalKind::Choice),
+                option("Stop", ApprovalKind::RejectOnce),
+            ],
+        });
+        assert_eq!(needs(&paused).1, SharedString::from("read src/queue.rs:10-80, four times in a row"));
+        let mut spent = snap(5, None, AgentState::NeedsYou, 0.);
+        spent.approval = Some(ApprovalSnap {
+            id: "flow-task-budget-7-0193".into(),
+            title: "Researcher 2 reached its $1.00 task budget. Continue?".into(),
+            detail: Some("Flock flow ‘Research’: the other agents of the run go on meanwhile.".into()),
+            options: vec![
+                option("Continue up to $2", ApprovalKind::Choice),
+                option("Raise it for every Researcher copy in this run", ApprovalKind::Choice),
+                option("Stop this copy", ApprovalKind::RejectOnce),
+            ],
+        });
+        assert_eq!(
+            needs(&spent).1,
+            SharedString::from("Flock flow ‘Research’: the other agents of the run go on meanwhile.")
+        );
     }
 
     #[test]
