@@ -69,6 +69,12 @@ SignedUninstaller=yes
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[Messages]
+; The page that offers to close a running dove. The Restart Manager ends dove the way
+; Windows does at sign-out, and dove does not ask about unsaved files then.
+ApplicationsFound=The following applications are using files that need to be updated by Setup. It is recommended that you allow Setup to automatically close these applications.%n%ndove closes without asking to save: unsaved changes in open files will be lost. Save them first.
+ApplicationsFound2=The following applications are using files that need to be updated by Setup. It is recommended that you allow Setup to automatically close these applications. After the installation has completed, Setup will attempt to restart the applications.%n%ndove closes without asking to save: unsaved changes in open files will be lost. Save them first.
+
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Add dove to PATH, so ""dove ."" opens a folder from any terminal"; GroupDescription: "Command line:"
@@ -268,6 +274,7 @@ begin
     begin
       Ask := False;
       if MsgBox('These programs are using dove.exe:' + #13#10#13#10 + Names + #13#10#13#10 +
+        'dove closes without asking to save: unsaved changes in open files will be lost.' + #13#10#13#10 +
         'Close them and uninstall dove?', mbConfirmation, MB_YESNO) <> IDYES then
       begin
         Result := StatusRefused;

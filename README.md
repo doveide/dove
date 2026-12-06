@@ -86,8 +86,13 @@ Windows 10 (1703 or newer) and Windows 11, on 64-bit Intel and AMD processors. D
 it. It installs dove for all users in `C:\Program Files\dove` with a Start menu entry, and offers
 two extras: `dove` on the PATH (on unless you untick it) and a desktop icon. A newer setup
 upgrades the install in place and closes dove first if it is running. To remove dove, uninstall it
-under **Settings › Apps › Installed apps**.
+under **Settings › Apps › Installed apps**; it too closes a running dove first.
 
+- **Save your work before you upgrade or uninstall.** The setup and the uninstaller close a
+  running dove without it asking to save: unsaved changes in open files are lost. Both say so
+  before they close it, except when run silently, which closes it without asking.
+- **What uninstalling leaves.** Your settings and dove's data stay in `%APPDATA%\dove` and
+  `%LOCALAPPDATA%\dove`, for a later install to pick up; delete both folders to remove them too.
 - **"Windows protected your PC".** The setup is not signed yet, so SmartScreen stops it the first
   time: choose **More info**, then **Run anyway**. To check the download first, compare
   `Get-FileHash dove-<version>-x64-setup.exe` with `SHA256SUMS` on the release page.
