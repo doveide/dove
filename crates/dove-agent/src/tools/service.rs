@@ -1947,13 +1947,17 @@ mod tests {
         }
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
-        let (port, _opened) = opens_soon(http("500 Internal Server Error", "text/plain", "boom"));
-        let start = json!({"op": "start", "name": "db", "command": "sleep 30", "ready_port": port, "ready_http": false, "timeout": 10});
+        let (port, requests) = serves_while_up(h.path("up"), vec![http("500 Internal Server Error", "text/plain", "boom")]);
+        let start = json!({"op": "start", "name": "db", "command": "touch up; sleep 30", "ready_port": port, "ready_http": false, "timeout": 10});
         let out = h.run(&tool, start);
         let text = h.text(&out);
         let headline = text.lines().next().unwrap();
         assert!(!out.is_error && headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "{text}");
-        assert!(!text.contains("GET ") && !text.contains("500"), "{text}");
+        // What the server got, and what it would have answered. Not "500"
+        // anywhere in the result: its pid, port and log path are numbers
+        // that may hold it.
+        assert_eq!(requests.try_iter().count(), 0, "{text}");
+        assert!(!text.contains("GET ") && !text.contains("Internal Server Error") && !text.contains("boom"), "{text}");
         assert_eq!(card_of(&out).state, ServiceState::Ready);
     }
 
