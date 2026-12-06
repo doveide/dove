@@ -1465,7 +1465,8 @@ impl Composer {
             return None;
         }
         let FlowPill { name, this_chat, current, flows } = self.flow.clone()?;
-        let this_chat = this_chat && self.fold() == BarFold::None;
+        let fold = self.fold();
+        let label = this_chat && shows_this_chat(fold);
         let busy = self.busy;
         let hover = t.pill_bg;
         let weak = cx.weak_entity();
@@ -1489,8 +1490,8 @@ impl Composer {
                         .gap(px(5.))
                         .child(Icon::new(IconName::Workflow).size(px(12.)).text_color(t.text_muted).flex_none())
                         .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_secondary).child(name))
-                        .when(this_chat, |this| {
-                            this.child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child("· this chat"))
+                        .when(label, |this| {
+                            this.child(div().flex_none().text_size(px(THIS_CHAT_SIZE)).text_color(t.text_muted).child(THIS_CHAT))
                         })
                         .child(Icon::new(IconName::ChevronDown).size(px(11.)).text_color(t.text_muted).flex_none()),
                 )
@@ -1523,12 +1524,16 @@ impl Composer {
                     menu
                 });
         // Measures the chip, which keeps its width whatever the bar's (the
-        // menu wraps it): the fold counts it in while a turn runs.
+        // menu wraps it): the fold counts it in while a turn runs, with
+        // "· this chat" whether that shows or not, so that the fold does
+        // not change what it is charged.
         let (bar, flow, load) = (self.bar_width.clone(), self.flow_width.clone(), self.load());
+        let ui_font = t.ui_font.clone();
         let measure = canvas(
             move |bounds, window, _| {
                 let before = bar_fold(bar.get(), BarLoad { flow: flow.get(), ..load });
-                flow.set(bounds.size.width + px(GAP));
+                let label = || this_chat_width(&ui_font, window);
+                flow.set(flow_charge(bounds.size.width + px(GAP), label, this_chat, fold));
                 if bar_fold(bar.get(), BarLoad { flow: flow.get(), ..load }) != before {
                     window.refresh();
                 }
@@ -1745,6 +1750,43 @@ impl Composer {
     }
 }
 
+/// What the flow chip adds when the chat picked its flow, at the size
+/// it is drawn.
+const THIS_CHAT: &str = "· this chat";
+const THIS_CHAT_SIZE: f32 = 11.5;
+/// The gap before it in the chip.
+const THIS_CHAT_GAP: f32 = 5.;
+
+/// Whether the flow chip shows [`THIS_CHAT`] (when the chat picked its
+/// flow) at `fold`.
+fn shows_this_chat(fold: BarFold) -> bool {
+    fold == BarFold::None
+}
+
+/// [`THIS_CHAT`]'s width with its gap, as the chip lays it out.
+fn this_chat_width(ui_font: &SharedString, window: &mut Window) -> Pixels {
+    let run = TextRun {
+        len: THIS_CHAT.len(),
+        font: font(ui_font.clone()),
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(SharedString::new_static(THIS_CHAT), px(THIS_CHAT_SIZE), &[run], None);
+    px(f32::from(line.width()).ceil() + THIS_CHAT_GAP)
+}
+
+/// What the bar is charged for a flow chip measured `drawn` wide (with
+/// its gap) at `fold`: with [`THIS_CHAT`] (`label` wide, with its gap)
+/// when the chat picked its flow, whether the chip shows it or not. Were
+/// it charged only what is drawn, a bar whose fold drops the label would
+/// measure a narrower chip, unfold, show the label, and fold again, every
+/// frame.
+fn flow_charge(drawn: Pixels, label: impl FnOnce() -> Pixels, this_chat: bool, fold: BarFold) -> Pixels {
+    if this_chat && !shows_this_chat(fold) { drawn + label() } else { drawn }
+}
+
 /// How much the composer's bottom bar has folded to fit its width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum BarFold {
@@ -1827,7 +1869,7 @@ fn bar_fold(width: Pixels, load: BarLoad) -> BarFold {
 mod tests {
     use gpui_kit::px;
 
-    use super::{BarFold, BarLoad, bar_fold};
+    use super::{BarFold, BarLoad, bar_fold, flow_charge, shows_this_chat};
 
     const IDLE: BarLoad = BarLoad { working: false, flow: px(0.), offer: false };
     const WORKING: BarLoad = BarLoad { working: true, flow: px(0.), offer: false };
@@ -1881,5 +1923,26 @@ mod tests {
         assert_eq!(bar_fold(px(246.), flow), BarFold::Flow);
         // Idle, the chips fold nothing: there they cut the hint.
         assert_eq!(bar_fold(px(430.), BarLoad { working: false, ..both }), BarFold::None);
+    }
+
+    #[test]
+    fn the_bar_settles_on_one_fold_with_a_flow_this_chat_picked() {
+        // "Flock (default)" with its gap, and "· this chat" with its own,
+        // which the chip shows only on an unfolded bar.
+        let (chip, label) = (px(127.), px(62.));
+        for offer in [false, true] {
+            for width in 150..1200 {
+                let width = px(width as f32);
+                // The fold the bar takes from the chip as drawn at `drawn`.
+                let fold_from = |drawn: BarFold| {
+                    let measured = if shows_this_chat(drawn) { chip + label } else { chip };
+                    bar_fold(width, BarLoad { flow: flow_charge(measured, || label, true, drawn), offer, ..WORKING })
+                };
+                let settled = fold_from(BarFold::None);
+                for drawn in [BarFold::Effort, BarFold::Modes, BarFold::Flow, BarFold::Bare] {
+                    assert_eq!(fold_from(drawn), settled, "a {width:?} bar, the chip drawn at {drawn:?}");
+                }
+            }
+        }
     }
 }
