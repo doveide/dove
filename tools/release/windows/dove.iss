@@ -79,11 +79,14 @@ Name: "addtopath"; Description: "Add dove to PATH, so ""dove ."" opens a folder 
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "dove.exe"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\dove"; Filename: "{app}\dove.exe"
-Name: "{autodesktop}\dove"; Filename: "{app}\dove.exe"; Tasks: desktopicon
+; Start in the home folder of whoever opens the shortcut: with no project open yet, dove
+; shows the folder it starts in, and the default would be Program Files\dove.
+Name: "{autoprograms}\dove"; Filename: "{app}\dove.exe"; WorkingDir: "%USERPROFILE%"
+Name: "{autodesktop}\dove"; Filename: "{app}\dove.exe"; WorkingDir: "%USERPROFILE%"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\dove.exe"; Description: "{cm:LaunchProgram,dove}"; Flags: nowait postinstall skipifsilent
+; Through the Start menu shortcut, so "Launch dove" starts it the same way.
+Filename: "{autoprograms}\dove.lnk"; Description: "{cm:LaunchProgram,dove}"; Flags: shellexec nowait postinstall skipifsilent
 
 [Code]
 const

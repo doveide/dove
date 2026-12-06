@@ -127,9 +127,10 @@ public static class RestartManager {
 }
 '@
 
-# Start a test instance of dove (docs/automation.md) and wait until its window is open and
-# it has its exe to itself.
-function Start-Dove([string]$Exe) {
+# Start a test instance of dove (docs/automation.md) on a project of its own, or with
+# -Shortcut the way that shortcut starts it, and wait until its window is open and it has
+# its exe to itself.
+function Start-Dove([string]$Exe, [string]$Shortcut) {
     $script:instances++
     $doveHome = Join-Path $scratch "home$script:instances"
     $project = Join-Path $doveHome 'project'
@@ -149,8 +150,12 @@ function Start-Dove([string]$Exe) {
         [Environment]::SetEnvironmentVariable($name, $variables[$name])
     }
     try {
-        $dove = Start-Process $Exe -ArgumentList '--new-instance', '--foreground', "`"$project`"" -PassThru `
-            -RedirectStandardError $errors -RedirectStandardOutput (Join-Path $doveHome 'stdout.log')
+        $dove = if ($Shortcut) {
+            Start-Process $Shortcut -PassThru
+        } else {
+            Start-Process $Exe -ArgumentList '--new-instance', '--foreground', "`"$project`"" -PassThru `
+                -RedirectStandardError $errors -RedirectStandardOutput (Join-Path $doveHome 'stdout.log')
+        }
     } finally {
         foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     }
@@ -224,7 +229,7 @@ foreach ($file in $exe, $setup, $zip, $symbols) {
 }
 $built = Get-Sha256 $exe
 
-$scratch = Join-Path ([IO.Path]::GetTempPath()) "dove-smoke-$PID"
+$scratch = Join-Path $Dir "smoke-$PID"
 New-Item $scratch -ItemType Directory | Out-Null
 $instances = 0
 $before = Get-MachinePath
@@ -265,6 +270,11 @@ try {
     $reported = (& $installed --version | Out-String).Trim()
     Assert ($reported -eq "dove $version") "`"$installed`" --version prints `"$reported`""
     Assert ((Get-ShortcutTarget $startMenu) -eq $installed) 'the Start menu shortcut opens it'
+    $dove = Start-Dove $installed -Shortcut $startMenu
+    $root = (Send-Dove $dove '{"cmd":"state"}' | ConvertFrom-Json).workspace.root
+    Assert ($root -ieq $dove.Home) "opened from it with no project yet, dove shows the home folder, not $installDir"
+    Send-Dove $dove '{"cmd":"quit"}' | Out-Null
+    Assert ($dove.Process.WaitForExit(15000)) 'and closes when told to quit'
     Assert (-not (Test-Path $desktop)) 'no desktop icon unless asked for'
     $entries = @(Get-UninstallEntries)
     Assert ($entries.Count -eq 1) 'one entry in Installed apps'
