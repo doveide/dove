@@ -234,6 +234,10 @@ pub(crate) struct SavedAgent {
     /// The agent that started it; `None`: the lead (and rows saved before
     /// parents were kept).
     pub parent: Option<String>,
+    /// How it was started (its model, effort, output schema, own copy and
+    /// merge mode, as JSON), which a revival starts it with again; `None`
+    /// in a row saved before that was kept.
+    pub spec: Option<String>,
 }
 
 /// How an agent left the run.
@@ -295,6 +299,7 @@ CREATE TABLE IF NOT EXISTS flock_tasks (
     status     TEXT NOT NULL,
     claimed_by TEXT,
     note       TEXT,
+    cut_from   TEXT,
     created_by TEXT NOT NULL,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -314,6 +319,7 @@ CREATE TABLE IF NOT EXISTS flock_agents (
     preamble   TEXT,
     peers      TEXT,
     parent     TEXT,
+    spec       TEXT,
     PRIMARY KEY (session_id, name)
 );
 
@@ -350,14 +356,16 @@ enum Mark {
     Acked,
 }
 
-/// Create the bus tables in `db`; `flock_agents` of a database created
-/// before its newer columns gets them in place.
+/// Create the bus tables in `db`; tables of a database created before
+/// their newer columns get them in place.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
-    for column in ["preamble", "peers", "parent"] {
-        let present = db.prepare("SELECT 1 FROM pragma_table_info('flock_agents') WHERE name = ?1")?.exists([column])?;
+    let newer =
+        [("flock_agents", "preamble"), ("flock_agents", "peers"), ("flock_agents", "parent"), ("flock_agents", "spec"), ("flock_tasks", "cut_from")];
+    for (table, column) in newer {
+        let present = db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?;
         if !present {
-            db.execute_batch(&format!("ALTER TABLE flock_agents ADD COLUMN {column} TEXT"))?;
+            db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
         }
     }
     Ok(())
@@ -589,7 +597,7 @@ impl Store {
     fn saved_agents(&self, session: &str) -> anyhow::Result<Vec<SavedAgent>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent FROM flock_agents \
+            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent, spec FROM flock_agents \
              WHERE session_id = ?1 ORDER BY updated_at",
         )?;
         let rows = statement.query_map([session], |row| {
@@ -604,6 +612,7 @@ impl Store {
                 preamble: row.get(7)?,
                 peers: row.get(8)?,
                 parent: row.get(9)?,
+                spec: row.get(10)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -737,7 +746,7 @@ impl Store {
     /// so two claimers can't both win).
     fn claim(&self, session: &str, number: i64, agent: &str, at: i64) -> anyhow::Result<Claim> {
         let changed = self.db().execute(
-            "UPDATE flock_tasks SET status = 'claimed', claimed_by = ?3, updated_at = ?4 \
+            "UPDATE flock_tasks SET status = 'claimed', claimed_by = ?3, cut_from = NULL, updated_at = ?4 \
              WHERE session_id = ?1 AND number = ?2 AND status = 'open'",
             params![session, number, agent, at],
         )?;
@@ -754,6 +763,8 @@ impl Store {
         })
     }
 
+    /// `number` is `status` (whoever held it when dove's closing cut them
+    /// off is forgotten: see [`Self::task_cut`]).
     fn set_task(
         &self,
         session: &str,
@@ -764,10 +775,35 @@ impl Store {
         at: i64,
     ) -> anyhow::Result<()> {
         self.db().execute(
-            "UPDATE flock_tasks SET status = ?3, claimed_by = ?4, note = COALESCE(?5, note), updated_at = ?6 \
+            "UPDATE flock_tasks SET status = ?3, claimed_by = ?4, note = COALESCE(?5, note), cut_from = NULL, updated_at = ?6 \
              WHERE session_id = ?1 AND number = ?2",
             params![session, number, state_name(status), claimed_by, note, at],
         )?;
+        Ok(())
+    }
+
+    /// `number` is open again because dove's closing cut `holder` off: it
+    /// is `holder`'s again when `Command::Resume` brings `holder` back.
+    fn task_cut(&self, session: &str, number: i64, holder: &str) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flock_tasks SET cut_from = ?3 WHERE session_id = ?1 AND number = ?2 AND status = 'open'",
+            params![session, number, holder],
+        )?;
+        Ok(())
+    }
+
+    /// The open tasks dove's closing took from `holder`.
+    fn tasks_cut_from(&self, session: &str, holder: &str) -> anyhow::Result<Vec<i64>> {
+        let db = self.db();
+        let mut statement =
+            db.prepare_cached("SELECT number FROM flock_tasks WHERE session_id = ?1 AND status = 'open' AND cut_from = ?2 ORDER BY number")?;
+        let rows = statement.query_map(params![session, holder], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Nobody takes back what dove's closing cut off in `session`.
+    fn forget_cuts(&self, session: &str) -> anyhow::Result<()> {
+        self.db().execute("UPDATE flock_tasks SET cut_from = NULL WHERE session_id = ?1", params![session])?;
         Ok(())
     }
 }
@@ -885,8 +921,9 @@ struct Seat {
     node: Option<NodePath>,
     /// Told to stop on purpose (the user's Stop, its lead's, its parent's
     /// end): it ends `stopped`. Else an end before it finished is the
-    /// session's (dove closing): `interrupted`.
-    told_to_stop: bool,
+    /// session's (dove closing): `interrupted`. Shared with its
+    /// [`Member`], which may outlive the seat.
+    told_to_stop: Arc<AtomicBool>,
     /// A teammate's agent (Live Share): mail goes to its relay.
     proxy: Option<Proxy>,
 }
@@ -966,12 +1003,18 @@ impl Hub {
     /// the session id when it exists already (resume: its board and
     /// messages carry on). Runs on one session store share its bus store,
     /// so messages between them are found on both ends.
-    pub fn join_root(
-        self: &Arc<Self>,
-        sessions: Option<Arc<SessionStore>>,
-        session: Option<&str>,
-        emit: Emit,
-    ) -> Arc<Member> {
+    pub fn join_root(self: &Arc<Self>, sessions: Option<Arc<SessionStore>>, session: Option<&str>, emit: Emit) -> Arc<Member> {
+        self.join(sessions, session, true, emit)
+    }
+
+    /// [`Self::join_root`] for a session another dove process has open:
+    /// its agents are running there, so none is marked interrupted and no
+    /// task is taken from them here.
+    pub fn join_root_beside(self: &Arc<Self>, sessions: Option<Arc<SessionStore>>, session: &str, emit: Emit) -> Arc<Member> {
+        self.join(sessions, Some(session), false, emit)
+    }
+
+    fn join(self: &Arc<Self>, sessions: Option<Arc<SessionStore>>, session: Option<&str>, recovers: bool, emit: Emit) -> Arc<Member> {
         let mut st = self.lock();
         let slot = sessions.as_ref().map_or(0, |sessions| Arc::as_ptr(sessions) as usize);
         let store = match st.stores.get(&slot).and_then(Weak::upgrade) {
@@ -1000,7 +1043,7 @@ impl Hub {
         }
         let resumed = session.is_some();
         let session = session.map_or_else(|| format!("run-{}", uuid::Uuid::now_v7()), str::to_owned);
-        let recovered = if resumed { recover(&store, &session) } else { None };
+        let recovered = if resumed && recovers { recover(&store, &session) } else { None };
         let run = Run {
             session,
             store,
@@ -1022,11 +1065,13 @@ impl Hub {
             emit_board(&run);
         }
         st.runs.insert(key, run);
-        st.seats.insert(key, seat(key, name.clone(), "lead".into(), None, ""));
+        let lead = seat(key, name.clone(), "lead".into(), None, "");
+        let told = lead.told_to_stop.clone();
+        st.seats.insert(key, lead);
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), prompt: OnceLock::new() })
+        Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), told, prompt: OnceLock::new() })
     }
 
     fn join_child(self: &Arc<Self>, parent: u64, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
@@ -1045,11 +1090,12 @@ impl Hub {
         }
         let mut seat = seat(run, unique.clone(), role.into(), Some(parent), model);
         seat.node = node;
+        let told = seat.told_to_stop.clone();
         st.seats.insert(key, seat);
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), prompt: OnceLock::new() })
+        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new() })
     }
 
     fn leave(&self, key: u64, end: End) {
@@ -1076,7 +1122,7 @@ impl Hub {
             seat.pending.clear();
             let name = seat.name.clone();
             let parent = seat.parent;
-            let told_to_stop = seat.told_to_stop;
+            let told_to_stop = seat.told_to_stop.load(Ordering::SeqCst);
             // The parent re-checks what it is waiting on (it may be idle
             // with nothing left running).
             if let Some(notify) = parent.and_then(|parent| st.seats.get(&parent)).and_then(|seat| seat.notify.clone()) {
@@ -1092,7 +1138,10 @@ impl Hub {
                         End::Done => format!("Released: @{name} finished without marking it done."),
                         End::Failed | End::Stopped => interrupted_note(&name),
                     };
-                    if let Err(error) = store.set_task(session, number, TaskState::Open, None, Some(&note), now_ms()) {
+                    let released = store.set_task(session, number, TaskState::Open, None, Some(&note), now_ms());
+                    // Cut off with the session: its own again on Resume.
+                    let cut = end == End::Stopped && !told_to_stop;
+                    if let Err(error) = released.and_then(|()| if cut { store.task_cut(session, number, &name) } else { Ok(()) }) {
                         log::warn!("flock: can't release {}: {error:#}", task.id);
                     }
                     emit_board(run_state);
@@ -1213,11 +1262,12 @@ impl Hub {
         seat.presence = Presence::Working;
         seat.wake = false;
         seat.proxy = Some(Proxy { relay, remote });
+        let told = seat.told_to_stop.clone();
         st.seats.insert(key, seat);
         st.version += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), prompt: OnceLock::new() })
+        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new() })
     }
 
     /// A line for every local lead's next briefing. It wakes nobody: an idle
@@ -1306,7 +1356,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         waiting: 0,
         mail: 0,
         urgent: 0,
-        told_to_stop: false,
+        told_to_stop: Arc::default(),
         node: None,
         proxy: None,
     }
@@ -1345,7 +1395,7 @@ fn recover(store: &Store, session: &str) -> Option<String> {
         let holder = task.claimed_by.as_deref().unwrap_or("?");
         let note = interrupted_note(holder);
         let number = parse_task_ref(&task.id).unwrap_or_default();
-        match store.set_task(session, number, TaskState::Open, None, Some(&note), at) {
+        match store.set_task(session, number, TaskState::Open, None, Some(&note), at).and_then(|()| store.task_cut(session, number, holder)) {
             Ok(()) => freed.push(format!("{} \"{}\" (was @{holder})", task.id, task.title)),
             Err(error) => log::warn!("flock: can't release {}: {error:#}", task.id),
         }
@@ -1466,6 +1516,23 @@ impl State {
             parent = self.seats.get(&at).and_then(|seat| seat.parent);
         }
         false
+    }
+
+    /// `key` was told to stop on purpose: `stopped` in the store from now
+    /// on (its own end says how it ended, if it gets to: done, failed or
+    /// stopped), so that it never reopens as cut off by dove's closing.
+    fn tell_to_stop(&mut self, key: u64) {
+        let Some(seat) = self.seats.get_mut(&key) else { return };
+        seat.told_to_stop.store(true, Ordering::SeqCst);
+        if seat.proxy.is_some() || seat.parent.is_none() {
+            return;
+        }
+        let (run, name) = (seat.run, seat.name.clone());
+        if let Some(run) = self.runs.get(&run)
+            && let Err(error) = run.store.agent_ended(&run.session, &name, "stopped", now_ms())
+        {
+            log::warn!("flock: can't record that @{name} was stopped: {error:#}");
+        }
     }
 
     /// A lead: the orchestrator, or an agent that spawned workers.
@@ -1703,6 +1770,8 @@ pub(crate) struct Member {
     key: u64,
     name: Arc<str>,
     left: AtomicBool,
+    /// Its seat's `told_to_stop`.
+    told: Arc<AtomicBool>,
     /// Its system-prompt block, built once: the system prompt stays
     /// byte-identical for the whole session (prompt caching).
     prompt: OnceLock<String>,
@@ -1909,29 +1978,27 @@ impl Member {
     }
 
     /// Every live agent below this one is told to stop on purpose (the
-    /// user's Stop, this agent's own end): each ends `stopped`, where an
-    /// agent cut off with the session ends `interrupted`.
+    /// user's Stop, this agent's own end): each is `stopped` from now on,
+    /// where an agent cut off with the session ends `interrupted`. Saved at
+    /// once: the session may be gone before they get to leave.
     pub fn stop_descendants(&self) {
         let mut st = self.hub.lock();
         let below: Vec<u64> = st.seats.keys().copied().filter(|key| st.live(*key) && st.descends_from(*key, self.key)).collect();
         for key in below {
-            if let Some(seat) = st.seats.get_mut(&key) {
-                seat.told_to_stop = true;
-            }
+            st.tell_to_stop(key);
         }
     }
 
     /// This agent was told to stop on purpose (the user stopped its turn).
     pub fn stopping(&self) {
-        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key) {
-            seat.told_to_stop = true;
-        }
+        self.hub.lock().tell_to_stop(self.key);
     }
 
     /// Whether it was told to stop on purpose ([`Self::stop_descendants`],
-    /// [`Self::stopping`]); else what ends it is the session's end.
+    /// [`Self::stopping`]); else what ends it is the session's end. Known
+    /// after its seat is gone too (the session left first).
     pub fn told_to_stop(&self) -> bool {
-        self.hub.lock().seats.get(&self.key).is_some_and(|seat| seat.told_to_stop)
+        self.told.load(Ordering::SeqCst)
     }
 
     /// `Command::Resume` takes up what dove's closing cut off: the run's
@@ -1940,7 +2007,9 @@ impl Member {
     /// that listed them for the lead to revive is dropped.
     pub fn take_interrupted(&self) -> Vec<SavedAgent> {
         let cut = self.saved_agents().into_iter().filter(|agent| agent.status == "interrupted").collect();
-        self.settle_interrupted();
+        if let Err(error) = self.with_run(|run| run.store.settle_interrupted(&run.session, now_ms())) {
+            log::warn!("flock: can't settle the interrupted agents: {error}");
+        }
         let mut st = self.hub.lock();
         if let Some(run) = st.seats.get(&self.key).map(|seat| seat.run)
             && let Some(run) = st.runs.get_mut(&run)
@@ -1950,35 +2019,42 @@ impl Member {
         cut
     }
 
-    /// The run's `interrupted` agents are `stopped`: the user went on
-    /// without them, so a later restart doesn't offer them again.
+    /// The run's `interrupted` agents are `stopped`, and the tasks they
+    /// held stay open for anyone: the user went on without them, so a
+    /// later restart doesn't offer them again.
     pub fn settle_interrupted(&self) {
-        if let Err(error) = self.with_run(|run| run.store.settle_interrupted(&run.session, now_ms())) {
+        let settled = self.with_run(|run| {
+            run.store.settle_interrupted(&run.session, now_ms())?;
+            run.store.forget_cuts(&run.session)
+        });
+        if let Err(error) = settled {
             log::warn!("flock: can't settle the interrupted agents: {error}");
         }
     }
 
     /// This agent goes on after dove's closing cut it off: the tasks it
-    /// held then (opened again by [`recover`]) are its own again.
+    /// held then (open again since) are its own again.
     pub fn reclaim(&self) {
         let reclaimed = self.with_run(|run| {
-            let freed = interrupted_note(&self.name);
-            let mut any = false;
-            for task in run.store.tasks(&run.session)? {
-                if task.status == TaskState::Open && task.note.as_deref() == Some(freed.as_str()) {
-                    let number = parse_task_ref(&task.id).unwrap_or_default();
-                    let note = format!("@{} went on with it when dove reopened", self.name);
-                    run.store.set_task(&run.session, number, TaskState::Claimed, Some(&self.name), Some(&note), now_ms())?;
-                    any = true;
-                }
+            let cut = run.store.tasks_cut_from(&run.session, &self.name)?;
+            for number in &cut {
+                let note = format!("@{} went on with it when dove reopened", self.name);
+                run.store.set_task(&run.session, *number, TaskState::Claimed, Some(&self.name), Some(&note), now_ms())?;
             }
-            if any {
+            if !cut.is_empty() {
                 emit_board(run);
             }
             Ok(())
         });
         if let Err(error) = reclaimed {
             log::warn!("flock: can't give @{} its tasks back: {error}", self.name);
+        }
+    }
+
+    /// How it was started, kept so that a revival starts it the same way.
+    pub fn record_spec(&self, spec: &str) {
+        if let Err(error) = self.with_run(|run| run.store.agent_prompt_part(&run.session, &self.name, "spec", spec)) {
+            log::warn!("flock: can't save how @{} was started: {error}", self.name);
         }
     }
 

@@ -743,3 +743,230 @@ fn a_resumed_agent_brings_back_the_agent_it_had_started() {
     assert!(read(lead.last().unwrap(), "Mid went on, with Sub's part"), "the lead read Mid's result");
     assert!(!lead.iter().any(|ctx| read(ctx, "from=\"Sub\"")), "Sub's result is none of the lead's");
 }
+
+// ===== what dove's closing cut off, in a user's flow =====
+
+/// A flow file with exactly `nodes` and `wires`, valid as dove-flow judges
+/// it; its path.
+fn whole_flow_file(dir: &Path, name: &str, nodes: Vec<Json>, wires: Vec<Json>) -> PathBuf {
+    let file = json!({
+        "format": "dove-flow", "version": 1, "id": "0193c2e4-0000-7000-8000-00000000f10f", "name": name, "rev": 1,
+        "limits": { "budget": null, "maxAgents": 8, "maxDepth": 2 }, "talk": "wired",
+        "graph": { "nodes": nodes, "wires": wires }, "swarms": {}
+    });
+    let text = serde_json::to_string_pretty(&file).unwrap();
+    let flow = dove_flow::parse(&text).unwrap();
+    let errors: Vec<_> = dove_flow::validate(&flow).into_iter().filter(|p| p.severity == dove_flow::Severity::Error).collect();
+    assert!(errors.is_empty(), "the test flow is invalid: {errors:#?}");
+    let path = dir.join(format!("{name}.dove-flow"));
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn on_prompt() -> Json {
+    json!({ "id": "p", "at": [0, 0], "kind": "onPrompt" })
+}
+
+fn report() -> Json {
+    json!({ "id": "rep", "at": [0, 0], "kind": "reportToYou", "chat": true, "destinations": [], "when": "always" })
+}
+
+/// Nothing asks before a command or an edit runs (and the spend guard is
+/// off, as in every harness here).
+fn allow_everything(dir: &Path) {
+    let config = r#"{"guards":{"off":["builtin/spend-velocity"]},"approvals":{"mode":"yolo"}}"#;
+    std::fs::write(dir.join("agent").join("config.json"), config).unwrap();
+}
+
+fn session_of(h: &Harness) -> Arc<str> {
+    h.seen
+        .iter()
+        .find_map(|event| match event {
+            Event::SessionId(id) => Some(id.clone()),
+            _ => None,
+        })
+        .expect("the session has an id")
+}
+
+fn notices(h: &Harness) -> Vec<String> {
+    h.seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::ItemAdded(dove_agent_model::Item::Notice { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `count` agents are listed, each waiting for mail.
+fn until_waiting(h: &mut Harness, count: usize) {
+    h.until("its agents wait", |event| {
+        matches!(event, Event::Subagents(list) if list.len() == count
+            && list.iter().all(|agent| agent.activity.as_deref().is_some_and(|activity| activity.starts_with("inbox"))))
+    });
+    // Each call is saved right after it shows; then its wait starts.
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+/// dove goes away under `h` mid-run; its profile stays.
+fn close_keeping_profile(mut h: Harness) {
+    h.dir = std::env::temp_dir().join("dove-flow-nonexistent");
+    drop(h);
+}
+
+/// The status a reopened session settles in: the first after `Starting`.
+fn reopened(h: &mut Harness) -> Status {
+    match h.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting)) {
+        Event::Status(status) => status,
+        _ => unreachable!(),
+    }
+}
+
+/// On prompt → a command → the lead, which hands work to `W`; `W` waits
+/// for mail and, back after dove closed, hands in.
+fn after_a_command(ctx: &Context) -> (Vec<Content>, StopReason) {
+    let back = user_texts(ctx).iter().any(|user| user.starts_with("dove closed while you were working"));
+    match me(ctx).as_str() {
+        "Flock" if results(ctx).is_empty() => {
+            tool("task", json!({ "context": "", "tasks": [{ "agent": "worker", "task": "dig", "name": "W" }] }))
+        },
+        "W" if back => tool("yield", json!({ "result": "W went on" })),
+        "W" => tool("inbox", json!({ "wait_seconds": 60 })),
+        _ => say("ok"),
+    }
+}
+
+/// Resume takes the run up at its agent: a command the flow runs before the
+/// lead ran when the prompt was sent, and doesn't run again.
+#[test]
+fn resuming_does_not_run_the_nodes_before_the_lead_again() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Prepare", "command": "echo ran >> runs.txt" }),
+        agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None),
+        agent("wrk", "agent", "Worker", "Does the work.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("c", "run")),
+        wire("w2", "runsNext", ("c", "then"), ("lead", "start")),
+        wire("w3", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w4", "handsWorkTo", ("lead", "hands"), ("wrk", "task")),
+        wire("w5", "runsNext", ("lead", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "Prepared", nodes, wires);
+    let mut first = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, after_a_command);
+    first.until_idle();
+    first.prompt("go");
+    until_waiting(&mut first, 1);
+    let session = session_of(&first);
+    let runs = dir.join("project").join("runs.txt");
+    let once = std::fs::read(&runs).expect("the command ran before the lead");
+    close_keeping_profile(first);
+
+    let mut second = Harness::start(dir, None, Some(session), after_a_command);
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    second.send(Command::Resume);
+    second.until("the end", |event| matches!(event, Event::Status(Status::Done)));
+    assert_eq!(second.requests_of("W").len(), 1, "its agent went on");
+    assert_eq!(std::fs::read(&runs).unwrap(), once, "the command didn't run a second time");
+}
+
+/// A flow whose Worker node gives each copy its own copy of the project.
+/// The worker writes one file and waits; back after dove closed, a second.
+fn own_copy(notes: PathBuf) -> impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static {
+    move |ctx| {
+        let back = user_texts(ctx).iter().any(|user| user.starts_with("dove closed while you were working"));
+        let writes = results(ctx).iter().filter(|(tool, _, _)| tool == "write").count();
+        match (me(ctx).as_str(), back, writes) {
+            ("Flock", ..) if results(ctx).is_empty() => {
+                tool("task", json!({ "context": "", "tasks": [{ "agent": "worker", "task": "write the notes", "name": "W" }] }))
+            },
+            ("W", false, 0) => tool("write", json!({ "path": notes, "content": "isolated notes\n" })),
+            ("W", false, _) => tool("inbox", json!({ "wait_seconds": 60 })),
+            ("W", true, 1) => tool("write", json!({ "path": notes.with_file_name("more.txt"), "content": "more notes\n" })),
+            ("W", true, _) => tool("yield", json!({ "result": "both written" })),
+            _ => say("ok"),
+        }
+    }
+}
+
+/// Resume never makes an agent's copy of the project anew over the one it
+/// left: after dove closed, that copy is the only place its edits are. It
+/// goes on there, and everything it wrote merges when it is done.
+#[test]
+fn an_agent_of_a_node_with_its_own_copy_resumes_in_the_copy_it_left() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let mut worker = agent("wrk", "agent", "Worker", "Does the work.", &["editFiles"], 1, None);
+    worker["limits"]["ownWorktree"] = json!(true);
+    let nodes = vec![agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None), worker];
+    let wires = vec![wire("w1", "handsWorkTo", ("lead", "hands"), ("wrk", "task"))];
+    let path = flow_file(&dir, "Own copies", nodes, wires, json!({ "budget": null, "maxAgents": 8, "maxDepth": 2 }));
+    let project = dir.join("project");
+    std::fs::write(project.join("existing.txt"), "kept\n").unwrap();
+    let notes = project.join("notes.txt");
+    let mut first = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, own_copy(notes.clone()));
+    first.until_idle();
+    first.prompt("go");
+    until_waiting(&mut first, 1);
+    let session = session_of(&first);
+    close_keeping_profile(first);
+    let copy = dir.join("agent").join("worktrees").join(&*session).join("W");
+    assert_eq!(std::fs::read_to_string(copy.join("notes.txt")).unwrap(), "isolated notes\n", "its copy stays, with its edit");
+    assert!(!notes.exists(), "which is none of the lead's tree yet");
+
+    let mut second = Harness::start(dir, None, Some(session), own_copy(notes.clone()));
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    second.send(Command::Resume);
+    second.until("the end", |event| matches!(event, Event::Status(Status::Done)));
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "isolated notes\n", "what it wrote before dove closed merged too");
+    assert_eq!(std::fs::read_to_string(notes.with_file_name("more.txt")).unwrap(), "more notes\n");
+}
+
+/// A flow without a lead: On prompt starts two agents, which wait for mail.
+fn two_waiting(_: &Context) -> (Vec<Content>, StopReason) {
+    tool("inbox", json!({ "wait_seconds": 60 }))
+}
+
+/// Kill, or closing the chat's block, on a flow that runs without a lead:
+/// stop and close come back to back. That is no interruption: the chat
+/// reopens idle and says nothing about dove having closed on it.
+#[test]
+fn a_run_without_a_lead_that_was_closed_on_purpose_reopens_idle() {
+    let dir = scratch();
+    let nodes = vec![
+        on_prompt(),
+        json!({ "id": "par", "at": [0, 0], "kind": "parallel", "lanes": 2 }),
+        agent("a", "agent", "Alpha", "Does one half.", &[], 1, None),
+        agent("b", "agent", "Beta", "Does the other.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("par", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("par", "task")),
+        wire("w3", "handsWorkTo", ("par", "a"), ("a", "task")),
+        wire("w4", "handsWorkTo", ("par", "b"), ("b", "task")),
+        wire("w5", "runsNext", ("a", "then"), ("rep", "report")),
+        wire("w6", "runsNext", ("b", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "Two halves", nodes, wires);
+    let mut first = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, two_waiting);
+    first.until_idle();
+    first.prompt("go");
+    until_waiting(&mut first, 2);
+    let session = session_of(&first);
+    first.send(Command::Cancel);
+    close_keeping_profile(first);
+
+    let mut second = Harness::start(dir, None, Some(session), two_waiting);
+    assert_eq!(reopened(&mut second), Status::Idle);
+    assert!(!notices(&second).iter().any(|text| text.starts_with("Interrupted")), "{:#?}", notices(&second));
+    let listed = second.seen.iter().rev().find_map(|event| match event {
+        Event::Subagents(list) => Some(list.clone()),
+        _ => None,
+    });
+    assert!(listed.is_some_and(|list| list.len() == 2 && list.iter().all(|agent| agent.status == Status::Idle)), "its agents are stopped");
+}

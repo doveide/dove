@@ -1304,6 +1304,18 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_agent_keeps_its_row_and_says_so() {
+        let agents = [agent("Cut", Status::Interrupted), agent("Docs", Status::Done)];
+        // Not finished: it stays among the live rows, with its own chip.
+        let live = rows(&agents, false);
+        assert_eq!(names(&live), [("Cut", 0)]);
+        assert_eq!(live[0].chip, Chip::Interrupted);
+        assert_eq!(chip(&agents[0]), Chip::Interrupted);
+        assert_eq!(done_names(&agents), ["Docs"]);
+        assert!(running_team(&agents).is_empty(), "it is not at work");
+    }
+
+    #[test]
     fn nested_agents_sit_under_the_agent_that_started_them() {
         let mut agents = vec![
             agent("Lead2", Status::Working),

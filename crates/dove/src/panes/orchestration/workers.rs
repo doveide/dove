@@ -27,7 +27,7 @@ use super::{
     phase_color, remove_later,
 };
 use crate::{
-    agents::{AgentSession, is_running},
+    agents::AgentSession,
     chrome::agent_stack::{flock_logo, format_cost},
     motion,
     panes::{PaneDeps, SELECT_EASE, ease, ease_id, mix},
@@ -714,23 +714,7 @@ impl Panel for WorkersPanel {
         let t = tokens(cx);
         let meta = self.orchestration.as_ref().map(|orchestration| {
             let subagents = orchestration.read(cx).session().read(cx).subagents();
-            let running = subagents.iter().filter(|agent| is_running(&agent.status)).count();
-            let done = subagents.iter().filter(|agent| super::finished(&agent.status)).count();
-            let failed = subagents.len() - running - done;
-            let mut parts = Vec::new();
-            match (subagents.len(), running) {
-                (0, _) => parts.push("none yet".to_string()),
-                (_, 0) => {}
-                (_, 1) => parts.push("1 running".to_string()),
-                (_, n) => parts.push(format!("{n} running in parallel")),
-            }
-            if done > 0 {
-                parts.push(format!("{done} done"));
-            }
-            if failed > 0 {
-                parts.push(format!("{failed} failed"));
-            }
-            SharedString::from(parts.join(" · "))
+            SharedString::from(model::tally(subagents).header())
         });
         header_title(IconName::Workflow, "Workers", meta, &t)
     }

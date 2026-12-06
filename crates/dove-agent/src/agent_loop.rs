@@ -62,6 +62,7 @@ use crate::{
             pays_to_compact, plan_compaction, summary_max_tokens, summary_requests,
         },
         context::{TURN_END, build_context, interrupted_turn},
+        owner,
         title::{TITLE_PROMPT, parse_title, title_messages},
     },
     subagent::{
@@ -185,6 +186,10 @@ pub(crate) struct ChildSetup {
     pub policy: ApprovalPolicy,
     pub depth: usize,
     pub abort: AbortSignal,
+    /// Its parent's signal to everything it started in the background: set
+    /// at once when the parent stops or its session ends, where `abort` of
+    /// an agent started while its call streamed hears of it a poll later.
+    pub parent_abort: AbortSignal,
     pub emit: Emit,
     pub registry: Arc<Registry>,
     pub snapshots: Arc<EditStore>,
@@ -514,6 +519,8 @@ pub(crate) struct Agent {
     headless: bool,
     /// The parent's abort (subagents).
     external_abort: Option<AbortSignal>,
+    /// [`ChildSetup::parent_abort`] (subagents).
+    parent_abort: Option<AbortSignal>,
     /// The running turn's abort.
     abort: AbortSignal,
     steering: VecDeque<UserInput>,
@@ -585,6 +592,12 @@ pub(crate) struct Agent {
     /// What the reopened session found cut off, until `Command::Resume`
     /// takes it up or the user goes on without it.
     interrupted: Option<resuming::Interrupted>,
+    /// The session is this process's while it is open
+    /// ([`crate::session::owner`]).
+    owned: Option<owner::Owned>,
+    /// Another dove process has the session open: its agents may be running
+    /// there, so nothing here is taken for cut off.
+    elsewhere: bool,
     run_ctx: Arc<RunCtx>,
     registry: Arc<Registry>,
     child: Option<ChildState>,
@@ -668,7 +681,12 @@ impl Agent {
             paths: None,
             checks: Default::default(),
         });
-        let flock = Hub::global().join_root(Some(shared.sessions.clone()), session.as_deref(), emit.clone());
+        let owned = session.as_deref().map(|id| owner::own(&shared.agent_dir, id));
+        let elsewhere = matches!(owned, Some(Err(owner::Elsewhere)));
+        let flock = match session.as_deref() {
+            Some(id) if elsewhere => Hub::global().join_root_beside(Some(shared.sessions.clone()), id, emit.clone()),
+            id => Hub::global().join_root(Some(shared.sessions.clone()), id, emit.clone()),
+        };
         let ping = tx.clone();
         flock.connect(Arc::new(move || {
             let _ = ping.send(Inbox::Flock);
@@ -710,6 +728,7 @@ impl Agent {
             emit,
             headless: false,
             external_abort: None,
+            parent_abort: None,
             abort: AbortSignal::default(),
             steering: VecDeque::new(),
             follow_ups: VecDeque::new(),
@@ -742,6 +761,8 @@ impl Agent {
             closed: false,
             stop_asked: false,
             interrupted: None,
+            owned: owned.and_then(Result::ok),
+            elsewhere,
             run_ctx,
             child: None,
             cache_key: uuid::Uuid::now_v7().to_string(),
@@ -868,6 +889,7 @@ impl Agent {
             policy: setup.policy,
             headless: true,
             external_abort: Some(setup.abort),
+            parent_abort: Some(setup.parent_abort),
             abort: AbortSignal::default(),
             steering: VecDeque::new(),
             follow_ups: VecDeque::new(),
@@ -900,6 +922,8 @@ impl Agent {
             closed: false,
             stop_asked: false,
             interrupted: None,
+            owned: None,
+            elsewhere: false,
             run_ctx,
             registry: setup.registry,
             child: Some(ChildState::default()),
@@ -966,11 +990,13 @@ impl Agent {
                 self.fire(trigger, payload);
             }
         }
+        // Its agents hear that the session ends before anything else ends
+        // them (a stopped run fails their next request): cut off, not failed.
+        self.stop_children();
         if let Some(run) = &self.flow_run {
             run.stop();
         }
         self.reject_pending();
-        self.stop_children();
         // Its services end with it, whoever else still holds the registry.
         self.shared.services.stop_all();
         // So is its scratch folder, though a worker may still hold it.
@@ -997,7 +1023,8 @@ impl Agent {
                     self.restore_guards(&branch);
                     self.restore_suggestions(&branch);
                     self.auto = auto_effort::restore(&branch);
-                    if interrupted_turn(&branch) {
+                    // (Elsewhere: that turn may be running in the other dove.)
+                    if interrupted_turn(&branch) && !self.elsewhere {
                         let unfinished = unfinished_calls(&branch);
                         cut_turn = Some(unfinished.iter().map(|(_, name)| name.clone()).collect::<Vec<String>>());
                         // Each call gets its result, so the next request is
@@ -1021,7 +1048,10 @@ impl Agent {
             // The run's agents as the bus kept them (a running one is
             // `interrupted` by now), so the Flock card comes back.
             let saved = self.flock.as_ref().map(|flock| flock.saved_agents()).unwrap_or_default();
-            let found = resuming::interrupted(cut_turn.is_some(), &saved);
+            let found = if self.elsewhere { None } else { resuming::interrupted(cut_turn.is_some(), &saved) };
+            if self.elsewhere {
+                self.notice(NoticeLevel::Warning, resuming::notice_elsewhere());
+            }
             self.registry.restore(saved);
             let flow = self.shared.flow();
             match found {
@@ -1292,11 +1322,14 @@ impl Agent {
     fn cut_off(&self) -> bool {
         match &self.child {
             None => self.closed && !self.stop_asked,
-            Some(_) => {
-                self.external_abort.as_ref().is_some_and(AbortSignal::is_aborted)
-                    && self.flock.as_ref().is_some_and(|flock| !flock.told_to_stop())
-            },
+            Some(_) => self.ended_from_above() && self.flock.as_ref().is_some_and(|flock| !flock.told_to_stop()),
         }
+    }
+
+    /// A subagent's parent ended it: its own abort, or its parent's signal
+    /// to all its agents.
+    fn ended_from_above(&self) -> bool {
+        [&self.external_abort, &self.parent_abort].into_iter().flatten().any(AbortSignal::is_aborted)
     }
 
     /// A turn that ended on purpose where its messages alone would read as
@@ -1314,18 +1347,32 @@ impl Agent {
     /// `Command::Resume`: the session goes on from where dove's closing
     /// stopped it, as a run of its flow from On prompt (as a prompt is).
     fn resume(&mut self) {
-        let Some(found) = self.interrupted.take() else { return };
+        // Whoever asked waits for the session's status: said again where
+        // nothing goes on.
+        let Some(found) = self.interrupted.take() else {
+            self.say_status();
+            return;
+        };
         if self.model.is_none() {
             self.notice(NoticeLevel::Error, "No model is available: sign in or add an API key, then resume.".into());
             self.interrupted = Some(found);
+            self.say_status();
             return;
         }
         match self.prompt_trigger() {
             Some(trigger) if self.shared.flow().mode == RunMode::Entry => {
-                let asked = UserInput::text(self.last_user_text());
+                let asked = UserInput::text(self.log.branch().map(|branch| resuming::asked(&branch)).unwrap_or_default());
                 self.run_flow(trigger, asked, Some(found), None, Vec::new());
             },
             _ => self.go_on(found, ""),
+        }
+    }
+
+    /// The session's status again, as it is (past [`Self::set_status`],
+    /// which says it only when it changes).
+    fn say_status(&self) {
+        if let Some(status) = &self.status {
+            (self.emit)(Event::Status(status.clone()));
         }
     }
 
@@ -1335,6 +1382,9 @@ impl Agent {
     /// this agent handed it.
     fn go_on(&mut self, found: resuming::Interrupted, inputs: &str) {
         let (revived, failed) = self.revive();
+        for (name, why) in &failed {
+            self.notice(NoticeLevel::Warning, format!("@{name} could not be started again: {why}"));
+        }
         let mut note = resuming::lead_note(found.turn, &revived, &failed);
         if !inputs.is_empty() {
             note = format!("{note}\n\n{inputs}");
@@ -1382,20 +1432,6 @@ impl Agent {
         self.registry.settle_interrupted();
     }
 
-    /// The text of the transcript's latest user message.
-    fn last_user_text(&self) -> String {
-        self.log
-            .context()
-            .ok()
-            .and_then(|context| {
-                context.messages.iter().rev().find_map(|message| match message {
-                    Message::User(user) => Some(split_user_content(&user.content).0),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default()
-    }
-
     // ===== Flock flows =====
 
     /// The top level's On prompt: what a chat prompt fires.
@@ -1436,7 +1472,8 @@ impl Agent {
     /// this agent runs no model: the flow runs, a follow-up steers its
     /// agents, and the report is the answer. `resumed` (entry mode only):
     /// nothing new was asked, the run is what dove's closing cut off going
-    /// on ([`Self::go_on`]), and `input` the prompt it was working on.
+    /// on ([`Self::go_on`]) and `input` the prompt it was working on; it
+    /// starts at this agent, so the nodes before it don't run again.
     fn run_flow(
         &mut self,
         trigger: NodePath,
@@ -1447,6 +1484,7 @@ impl Agent {
     ) {
         let compiled = self.shared.flow();
         let entry = compiled.mode == RunMode::Entry;
+        self.stop_asked = false;
         let mut text = input.text.clone();
         if !entry {
             // A follow-up after a run: the run before reported this.
@@ -1469,10 +1507,17 @@ impl Agent {
         }
         let Some(spawner) = self.spawner() else {
             self.notice(NoticeLevel::Error, "This agent can't start agents, so it can't run a flow.".into());
+            if resumed.is_some() {
+                self.interrupted = resumed;
+                self.say_status();
+            }
             return;
         };
         self.set_status(Status::Working);
-        run.start(Spawner::clone(&spawner));
+        match resumed {
+            Some(_) => run.start_at_entry(Spawner::clone(&spawner)),
+            None => run.start(Spawner::clone(&spawner)),
+        }
         loop {
             if entry {
                 match run.entry_wait() {
@@ -1502,11 +1547,16 @@ impl Agent {
                 Some(Inbox::Flow | Inbox::Flock) => {},
                 Some(other) => self.background(other),
                 None => {
+                    self.stop_children();
                     run.stop();
                     return;
                 },
             }
             if self.closed {
+                // Closed on purpose (stopped first): the run is over.
+                if !self.cut_off() {
+                    self.close_turn();
+                }
                 return;
             }
         }
@@ -1554,14 +1604,17 @@ impl Agent {
                     _ => self.follow_ups.push_back(UserInput { text, attachments }),
                 }
             },
+            // The agents are told first: one that ends as the run stops is
+            // stopped, not cut off.
             Command::Cancel => {
-                run.stop();
+                self.stop_asked = true;
                 self.end_children();
+                run.stop();
             },
             Command::Close => {
                 self.closed = true;
-                run.stop();
                 self.stop_children();
+                run.stop();
             },
             command => self.busy_command(command),
         }
@@ -4301,9 +4354,7 @@ impl Agent {
     /// subagent sees its parent's abort (then `self.abort` is set).
     fn next(&mut self, deadline: Option<Instant>) -> Option<Inbox> {
         loop {
-            if let Some(external) = &self.external_abort
-                && external.is_aborted()
-            {
+            if self.ended_from_above() {
                 self.abort.abort();
                 self.children_abort.abort();
             }
@@ -4333,7 +4384,7 @@ impl Agent {
             match self.inbox.recv_timeout(wait) {
                 Ok(message) => return Some(message),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if self.external_abort.as_ref().is_some_and(AbortSignal::is_aborted) {
+                    if self.ended_from_above() {
                         self.abort.abort();
                         self.children_abort.abort();
                         return None;
@@ -4494,6 +4545,7 @@ impl Agent {
                     if let Some(flock) = &self.flock {
                         flock.set_session(&id);
                     }
+                    self.owned = owner::own(&self.shared.agent_dir, &id).ok();
                     (self.emit)(Event::SessionId(id.to_string().into()));
                     *session = Some(id);
                 },

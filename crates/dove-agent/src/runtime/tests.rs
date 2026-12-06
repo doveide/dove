@@ -35,13 +35,15 @@ type Respond = dyn Fn(&Context, &StreamOptions, Sink) + Send + Sync;
 struct FakeProvider {
     respond: Box<Respond>,
     requests: Mutex<Vec<Context>>,
+    /// The model each of `requests` went to.
+    models: Mutex<Vec<String>>,
     /// The cache refreshes it has answered (the reply's end delivered).
     refreshes_answered: AtomicUsize,
 }
 
 impl FakeProvider {
     fn new(respond: Box<Respond>) -> Self {
-        Self { respond, requests: Mutex::new(Vec::new()), refreshes_answered: AtomicUsize::new(0) }
+        Self { respond, requests: Mutex::new(Vec::new()), models: Mutex::default(), refreshes_answered: AtomicUsize::new(0) }
     }
 }
 
@@ -50,9 +52,10 @@ impl Provider for FakeProvider {
         Api::AnthropicMessages
     }
 
-    fn stream(&self, _model: &Model, ctx: &Context, opts: &StreamOptions, _auth: &ResolvedAuth, sink: Sink) {
+    fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions, _auth: &ResolvedAuth, sink: Sink) {
         if !is_title(ctx) {
             self.requests.lock().unwrap().push(ctx.clone());
+            self.models.lock().unwrap().push(model.id.to_string());
         }
         (self.respond)(ctx, opts, sink);
         if std::thread::current().name() == Some(crate::agent_loop::REFRESH_THREAD) {
@@ -204,6 +207,8 @@ struct Setup {
     retry_delay: Option<Arc<dyn Fn(u32) -> Duration + Send + Sync>>,
     keep_warm_after: Option<Duration>,
     resume: bool,
+    /// An earlier harness's folder to open again, instead of a new one.
+    dir: Option<PathBuf>,
     models: Vec<Model>,
     overrides: Overrides,
     mcp: Option<Arc<crate::mcp::McpHub>>,
@@ -218,6 +223,7 @@ impl Setup {
             retry_delay: None,
             keep_warm_after: None,
             resume: false,
+            dir: None,
             models: vec![model()],
             overrides: Overrides::default(),
             mcp: None,
@@ -234,9 +240,12 @@ impl Harness {
 
     /// [`Self::start`] in a project holding `files` (path, text).
     fn start_with_files(setup: Setup, files: &[(&str, &str)]) -> Self {
-        let n = DIRS.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dove-agent-loop-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = setup.dir.unwrap_or_else(|| {
+            let n = DIRS.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("dove-agent-loop-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir
+        });
         let cwd = dir.join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         for (path, text) in files {
@@ -4809,6 +4818,9 @@ fn an_effort_the_user_pinned_holds_under_auto() {
 
 #[path = "edit_tests.rs"]
 mod edit_tests;
+
+#[path = "resume_tests.rs"]
+mod resume_tests;
 
 #[path = "team_tests.rs"]
 mod team_tests;

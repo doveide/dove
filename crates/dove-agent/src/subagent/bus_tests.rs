@@ -785,3 +785,74 @@ fn a_flow_lets_agents_reach_only_kin_and_wired_peers_and_the_user_anyone() {
         .collect();
     assert_eq!(pulses, ["w7: hi", "w7: all"]);
 }
+
+/// A revived agent takes back the tasks dove's closing took from it, and
+/// only those: one it dropped by failing earlier reads the same on the
+/// board ("interrupted: … stopped before finishing") and stays anyone's.
+#[test]
+fn only_the_tasks_doves_closing_took_from_an_agent_are_its_own_again() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-reclaim-{}", uuid::Uuid::now_v7()));
+    {
+        let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+        let hub = Hub::new();
+        let lead = hub.join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+        lead.task_add(&[("parser".into(), None), ("lexer".into(), None)]).unwrap();
+        // It fails holding the parser.
+        let worker = lead.join_child("Worker1", "worker", "m", None);
+        worker.record_start("worker", None, "write the parser");
+        worker.task_claim("T-1").unwrap();
+        worker.finish("<agent-report from=\"Worker1\" status=\"failed\">\n<output>\nno\n</output>\n</agent-report>", true, End::Failed);
+        // Its lead revives it and it takes the lexer; then dove is killed.
+        let worker = lead.join_child("Worker1", "worker", "m", None);
+        worker.record_start("worker", None, "write the lexer instead");
+        worker.task_claim("T-2").unwrap();
+        std::mem::forget(worker);
+        std::mem::forget(lead);
+        std::mem::forget(hub);
+    }
+
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let lead = Hub::new().join_root(Some(sessions), Some("s1"), Arc::new(|_| {}));
+    let board = lead.tasks().unwrap();
+    let note = "interrupted: @Worker1 stopped before finishing";
+    assert_eq!((board[0].status, board[0].note.as_deref()), (TaskState::Open, Some(note)));
+    assert_eq!((board[1].status, board[1].note.as_deref()), (TaskState::Open, Some(note)), "the two read the same");
+    // `Command::Resume` brings it back.
+    assert_eq!(lead.take_interrupted().iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(), ["Worker1"]);
+    let worker = lead.join_child("Worker1", "worker", "m", None);
+    worker.record_start("worker", None, "write the lexer instead");
+    worker.reclaim();
+    let board = lead.tasks().unwrap();
+    assert_eq!((board[0].status, board[0].claimed_by.as_deref()), (TaskState::Open, None), "what it had dropped before stays open");
+    assert_eq!((board[1].status, board[1].claimed_by.as_deref()), (TaskState::Claimed, Some("Worker1")), "what dove's closing took is its own");
+    drop(worker);
+    drop(lead);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Agents told to stop are saved as stopped at once: the session may be
+/// gone before they get to leave.
+#[test]
+fn agents_told_to_stop_are_saved_as_stopped_before_they_leave() {
+    let dir = std::env::temp_dir().join(format!("dove-flock-stopped-{}", uuid::Uuid::now_v7()));
+    let sessions = Arc::new(SessionStore::open(&dir).unwrap());
+    let hub = Hub::new();
+    let lead = hub.join_root(Some(sessions.clone()), Some("s1"), Arc::new(|_| {}));
+    let worker = lead.join_child("Worker1", "worker", "m", None);
+    worker.record_start("worker", None, "write the parser");
+    let below = worker.join_child("Helper1", "worker", "m", None);
+    below.record_start("worker", None, "help");
+    lead.stop_descendants();
+    // The session leaves first: its run and every seat go with it.
+    drop(lead);
+    assert!(worker.told_to_stop() && below.told_to_stop(), "they still know why they end");
+    below.finish("", true, End::Stopped);
+    worker.finish("", true, End::Stopped);
+
+    let lead = Hub::new().join_root(Some(sessions), Some("s1"), Arc::new(|_| {}));
+    let saved: Vec<(String, String)> = lead.saved_agents().into_iter().map(|agent| (agent.name, agent.status)).collect();
+    assert!(saved.iter().all(|(_, status)| status == "stopped") && saved.len() == 2, "{saved:?}");
+    assert_eq!(lead.briefing(), None, "nothing was interrupted");
+    drop(lead);
+    let _ = std::fs::remove_dir_all(&dir);
+}

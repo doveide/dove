@@ -2818,6 +2818,9 @@ mod tests {
         assert_eq!(tabs[0].agent, None);
         assert_eq!(tabs[2].state, TabState::NeedsYou);
         assert_eq!(tabs[5].state, TabState::Failed);
+        // Cut off by dove's closing: idle, never failed.
+        assert_eq!(TabState::of(&Status::Interrupted), TabState::Idle);
+        assert!(!TabState::of(&Status::Interrupted).running());
         assert_eq!(tabs[1].model.as_ref().map(|model| model.as_ref()), Some("sonnet-5"));
         // Each keeps its place among the subagents, for its colour.
         assert_eq!(tabs[1].ix, Some(1));

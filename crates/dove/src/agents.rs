@@ -1904,8 +1904,11 @@ impl AgentSession {
         let mut applied = Applied::default();
         // The backend answered the prompt sent last: its turn started (or
         // ended or failed already).
-        self.prompt_pending = false;
+        let answered = std::mem::take(&mut self.prompt_pending);
         if self.status == status {
+            // Said again (a Resume the backend couldn't start): what waited
+            // on its answer shows again.
+            applied.status = answered;
             return applied;
         }
         let was_working = self.is_working();
@@ -2808,6 +2811,33 @@ pub(crate) mod tests {
         assert!(sent_texts(&sent).is_empty());
         assert_eq!(Interruption { agents: 0 }.line(), "Interrupted when dove closed");
         assert_eq!(Interruption { agents: 1 }.hint(), "Go on from where it stopped, with its agent");
+    }
+
+    #[test]
+    fn a_resume_the_backend_cannot_start_is_offered_again() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        session.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        assert!(session.is_busy() && session.interruption().is_none(), "it waits for the backend's answer");
+        session.outbox.clear();
+        // No model to run on: the backend says the session is interrupted still.
+        let emitted = deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert!(emitted.contains(&AgentSessionEvent::StatusChanged), "the chat draws the offer again");
+        assert!(!session.is_busy(), "prompts don't queue behind a Resume that never started");
+        assert_eq!(session.interruption(), Some(Interruption { agents: 0 }));
+        session.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"], "and Resume asks again");
+
+        // Set to resume by itself: it tried once, as the chat reopened, and
+        // then waits for the user like any other.
+        let (mut session, sent) = live_session();
+        session.resumes_itself = true;
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert!(sent_texts(&sent).is_empty(), "no second try by itself");
+        assert!(session.interruption().is_some());
     }
 
     #[test]

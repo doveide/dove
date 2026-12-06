@@ -347,3 +347,20 @@ fn last_change(root: &Path) -> Option<i64> {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|since| since.as_secs() as i64)
 }
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+    use crate::agents::tests::{apply, session};
+
+    #[test]
+    fn an_interrupted_session_is_idle_on_its_project_never_failed_nor_running() {
+        let mut interrupted = session();
+        apply(&mut interrupted, vec![dove_agents::Event::Status(Status::Interrupted)]);
+        let state = AgentState::of(&interrupted);
+        assert_eq!(state, AgentState::Idle);
+        assert!(!state.is_running());
+    }
+}

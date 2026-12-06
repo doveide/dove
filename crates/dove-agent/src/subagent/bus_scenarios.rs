@@ -1314,3 +1314,117 @@ fn going_on_by_hand_lets_the_interrupted_agents_go() {
     let mut third = Harness::open(dir, None, Some(session), dig(true), lead_tools);
     assert_eq!(reopened(&mut third), Status::Idle);
 }
+
+/// Kill, or closing the chat's block, while workers run: stop and close
+/// come back to back, and the session is gone before its workers get to
+/// say how they ended. That is still a stop someone asked for: the chat
+/// reopens idle, its workers stopped, with nothing to resume.
+#[test]
+fn a_session_ended_on_purpose_while_its_workers_run_reopens_idle_with_them_stopped() {
+    for lead_waits in [true, false] {
+        let dir = scratch();
+        let (first, session) = digging(&dir, lead_waits);
+        first.send(Command::Cancel);
+        drop(first);
+
+        let mut second = Harness::open(dir, None, Some(session), dig(lead_waits), lead_tools);
+        assert_eq!(reopened(&mut second), Status::Idle, "lead_waits: {lead_waits}");
+        let listed = subagent_lists(&second).pop().unwrap();
+        assert!(listed.iter().all(|s| s.status == Status::Idle), "stopped, not interrupted: {listed:#?}");
+        assert!(!notices(&second).iter().any(|text| text.starts_with("Interrupted")), "{:#?}", notices(&second));
+    }
+}
+
+/// The agent folder of `dir` as it is at this moment, in a folder of its
+/// own: what a crash right now leaves behind (nothing closes in order).
+fn crash_image(dir: &std::path::Path) -> PathBuf {
+    let image = scratch();
+    for entry in std::fs::read_dir(dir.join("agent")).unwrap() {
+        let entry = entry.unwrap();
+        // (SQLite rebuilds the write-ahead log's index; `open/` holds this
+        // process's lock on the session.)
+        if entry.file_type().unwrap().is_file() && !entry.file_name().to_string_lossy().ends_with("-shm") {
+            std::fs::copy(entry.path(), image.join("agent").join(entry.file_name())).unwrap();
+        }
+    }
+    image
+}
+
+/// How the store of `dir` has each agent, by name.
+fn saved_statuses(dir: &std::path::Path) -> Vec<String> {
+    let db = rusqlite::Connection::open(dir.join("agent").join("dove.db")).unwrap();
+    let mut statement = db.prepare("SELECT status FROM flock_agents ORDER BY name").unwrap();
+    statement.query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// A crash: the store keeps the agents as running and the lead's call
+/// without a result. Opened again that reads as interrupted, and one Resume
+/// takes all of it up.
+#[test]
+fn a_session_dove_crashed_on_reopens_interrupted_and_resumes() {
+    let dir = scratch();
+    let (first, session) = digging(&dir, true);
+    let image = crash_image(&dir);
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(saved_statuses(&image), ["running", "running"], "as a crash leaves them");
+
+    let mut second = Harness::open(image, None, Some(session), dig(true), lead_tools);
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    let listed = subagent_lists(&second).pop().expect("its workers are listed again");
+    assert!(listed.len() == 2 && listed.iter().all(|s| s.status == Status::Interrupted), "{listed:#?}");
+    let said = notices(&second).join("\n");
+    assert!(said.contains("(`inbox` never finished)"), "the lead's own call never got its result: {said}");
+    assert!(second.requests().is_empty(), "nothing goes on before the user says so");
+
+    second.send(Command::Resume);
+    second.until_status(Status::Done);
+    for name in ["W1", "W2"] {
+        let requests = second.requests_of(name);
+        assert_eq!(requests.len(), 1, "{name} was started once");
+        // The call the crash cut has a result, so its transcript is whole.
+        assert!(results(&requests[0]).iter().any(|(tool, _, failed)| tool == "inbox" && *failed), "{:#?}", results(&requests[0]));
+    }
+    let lead = second.requests().into_iter().find(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let (_, cut, failed) = results(&lead).into_iter().find(|(tool, _, _)| tool == "inbox").unwrap();
+    assert!(failed && cut.contains("dove closed"), "{cut}");
+    let last = second.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let read = seen_text(&last);
+    assert!(read.contains("W1 went on") && read.contains("W2 went on"), "{read}");
+}
+
+/// The chat is open in another dove (started beside this one, or `flock
+/// --resume`), where its agents are running. Opened here too, nothing is
+/// taken for interrupted and nothing can be resumed: Resume there would
+/// run every agent twice. Once that dove is gone, it is.
+#[test]
+fn a_chat_another_dove_has_open_offers_nothing_to_resume() {
+    let dir = scratch();
+    let (first, session) = digging(&dir, true);
+    let image = crash_image(&dir);
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+    // The dove that runs it is alive: it holds the session's lock.
+    let lock = crate::session::owner::lock_path(&image.join("agent"), &session);
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let other = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).unwrap();
+    other.try_lock().expect("nobody else holds it");
+
+    let mut second = Harness::open(image.clone(), None, Some(session.clone()), dig(true), lead_tools);
+    second.owns_dir = false;
+    assert_eq!(reopened(&mut second), Status::Idle);
+    let said = notices(&second).join("\n");
+    assert!(said.contains("open in another dove") && !said.contains("Interrupted"), "{said}");
+    let listed = subagent_lists(&second).pop().unwrap();
+    assert!(listed.iter().all(|s| s.status == Status::Working), "they run, there: {listed:#?}");
+    second.send(Command::Resume);
+    second.until_status(Status::Idle);
+    assert!(second.requests().is_empty(), "Resume starts nothing here");
+    drop(second);
+    assert_eq!(saved_statuses(&image), ["running", "running"], "its agents are still that dove's");
+
+    // That dove is gone (it quit, or crashed: the system drops its lock).
+    drop(other);
+    let mut third = Harness::open(image, None, Some(session), dig(true), lead_tools);
+    assert_eq!(reopened(&mut third), Status::Interrupted);
+}

@@ -27,7 +27,7 @@ use std::{
 };
 
 use dove_agent_model::{
-    Approval, Command, Event, Item, NodeState, Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage as UiUsage,
+    Approval, Command, Event, Item, NodeState, NoticeLevel, Status, Subagent, ToolCall, ToolKind, ToolStatus, Usage as UiUsage,
 };
 use dove_llm::{AbortSignal, Effort, Json, Model, Usage};
 
@@ -290,8 +290,9 @@ fn restored(agent: SavedAgent) -> Subagent {
         "failed" => Status::Failed("failed".into()),
         // Stopped on purpose: by the user, its lead, or its parent's end.
         "stopped" => Status::Idle,
-        // `interrupted`; `running` can't be: the bus marks those
-        // `interrupted` on resume.
+        // Another dove process has the session open: it runs there (here
+        // the bus marks a `running` one `interrupted` on resume).
+        "running" => Status::Working,
         _ => Status::Interrupted,
     };
     Subagent {
@@ -345,6 +346,42 @@ struct Revival {
     /// ([`Spawner::resume`]), with the cut-off agents under it, which it
     /// brings back in turn.
     cut_off: Option<Vec<SavedAgent>>,
+}
+
+/// How an agent was started, as its row keeps it (`flock_agents.spec`): a
+/// revival starts it the same way, unless its `task` item says otherwise.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct StartedAs {
+    /// The item's `model`, as written.
+    model: Option<String>,
+    effort: Option<Effort>,
+    output_schema: Option<Json>,
+    /// The item asked for a copy of the project of its own (a flow node
+    /// that gives its agents one does again by itself).
+    isolated: bool,
+    /// How its change goes back, as fixed when it started ([`MergeMode::name`]).
+    merge: Option<String>,
+}
+
+impl StartedAs {
+    fn of(spec: &TaskSpec, merge: MergeMode) -> Self {
+        Self {
+            model: spec.model.clone(),
+            effort: spec.effort,
+            output_schema: spec.output_schema.clone(),
+            isolated: spec.isolated,
+            merge: Some(merge.name().to_owned()),
+        }
+    }
+
+    /// `spec`, a revival's item, with what it doesn't say itself.
+    fn fill(self, spec: &mut TaskSpec) {
+        spec.model = spec.model.take().or(self.model);
+        spec.effort = spec.effort.or(self.effort);
+        spec.output_schema = spec.output_schema.take().or(self.output_schema);
+        spec.isolated |= self.isolated;
+        spec.merge = spec.merge.or_else(|| self.merge.as_deref().and_then(MergeMode::parse));
+    }
 }
 
 /// Room for [`MAX_CONCURRENCY`] running agents of one `task` call.
@@ -650,6 +687,11 @@ impl Spawner {
                                 spec.role = saved.role;
                             }
                             spec.name = Some(saved.name);
+                            match saved.spec.as_deref().map(serde_json::from_str::<StartedAs>) {
+                                Some(Ok(how)) => how.fill(&mut spec),
+                                Some(Err(error)) => log::warn!("flock: how @{name} was started is unreadable: {error}"),
+                                None => {},
+                            }
                             peers = saved.peers;
                             revival =
                                 Some(Revival { history, preamble: saved.preamble, finished: saved.status == "done", cut_off });
@@ -704,6 +746,10 @@ impl Spawner {
                             seat.revive_prompt_block(peers);
                         }
                         seat.record_start(&plan.def.name, plan.role.as_deref(), &spec.task);
+                        match serde_json::to_string(&StartedAs::of(&spec, self.merge_mode(&spec, plan))) {
+                            Ok(how) => seat.record_spec(&how),
+                            Err(error) => log::warn!("flock: can't save how @{id} was started: {error}"),
+                        }
                         // The tasks it held when dove closed are its own again.
                         if revival.as_ref().is_some_and(|revival| revival.cut_off.is_some()) {
                             seat.reclaim();
@@ -730,6 +776,7 @@ impl Spawner {
         let tasks = own
             .into_iter()
             .map(|(agent, below)| {
+                // The rest of how it was started comes from its saved row.
                 let spec = TaskSpec {
                     name: None,
                     agent: None,
@@ -853,6 +900,14 @@ impl Spawner {
         Ok(Plan { def: child.def.clone(), model, effort, auto, role, node: child.path.clone(), flow: flow.clone() })
     }
 
+    /// How an isolated item's change goes back: its own `merge`, its flow
+    /// node's, else the setting.
+    fn merge_mode(&self, spec: &TaskSpec, plan: &Plan) -> MergeMode {
+        spec.merge
+            .or_else(|| plan.flow.agent(&plan.node).and_then(|node| node.merge))
+            .unwrap_or_else(|| self.shared.live_settings().isolation_merge)
+    }
+
     /// Run one job (`shared_tree`: its batch has several agents editing the
     /// lead's tree); its result also goes to the parent over the bus
     /// (`quiet`: already read, for a blocking batch). In a flow run, the
@@ -922,7 +977,13 @@ impl Spawner {
         };
         let isolation = if spec.isolated || def.isolated {
             let dir = self.shared.agent_dir.join("worktrees").join(&self.session);
-            match Isolation::create(&self.cwd, &dir, id) {
+            // A revived agent goes on in the copy it had: its work so far
+            // is there, and nowhere else until it merges.
+            let (copy, failure) = match revival {
+                Some(_) => (Isolation::reopen(&self.cwd, &dir, id), format!("@{id} can't go on in its own copy of the project")),
+                None => (Isolation::create(&self.cwd, &dir, id), format!("Couldn't give {id} its own copy of the project")),
+            };
+            match copy {
                 Ok(isolation) => Some(isolation),
                 Err(error) => {
                     let result = TaskResult {
@@ -930,11 +991,19 @@ impl Spawner {
                         agent: agent_name,
                         model: Some(model_id(&plan.model).to_string()),
                         exit_code: 1,
-                        output: format!("Couldn't give {id} its own copy of the project: {error}"),
+                        output: format!("{failure}: {error}"),
                         structured_output: None,
                         usage: Usage::default(),
                         duration: started.elapsed(),
                     };
+                    if revival.is_some() {
+                        // Not started again: the user reads where its work is.
+                        self.registry.forward(Event::ItemAdded(Item::Notice {
+                            id: format!("notice-{}", uuid::Uuid::now_v7()).into(),
+                            level: NoticeLevel::Warning,
+                            text: result.output.clone(),
+                        }));
+                    }
                     self.registry.update(id, |subagent| subagent.status = Status::Failed(result.output.as_str().into()));
                     copy_ended(&result);
                     if let Some(seat) = seat {
@@ -950,10 +1019,7 @@ impl Spawner {
         // How its change goes back, fixed when it starts: with `review` its
         // edits wait in its copy for the user and are none of the lead's
         // tree until merged.
-        let merge = spec
-            .merge
-            .or_else(|| node.and_then(|node| node.merge))
-            .unwrap_or_else(|| self.shared.live_settings().isolation_merge);
+        let merge = self.merge_mode(spec, plan);
         let held = isolation.is_some() && merge == MergeMode::Review;
 
         let registry = self.registry.clone();
@@ -1049,6 +1115,7 @@ impl Spawner {
                     policy: self.policy.clone(),
                     depth: self.depth + 1,
                     abort: abort.clone(),
+                    parent_abort: self.background_abort.clone(),
                     emit: emit.clone(),
                     registry: self.registry.clone(),
                     snapshots: self.snapshots.clone(),
@@ -1131,20 +1198,29 @@ impl Spawner {
             subagent.status = status;
             subagent.activity = None;
         });
+        // Its parent stopped it or the session ended ([`ChildSetup::parent_abort`]).
+        let aborted = abort.is_aborted() || self.background_abort.is_aborted();
         if let Some(isolation) = isolation {
-            let finished = result.exit_code == 0 && !abort.is_aborted();
-            let merged = isolation.finish(merge, finished);
-            let in_tree = matches!(merged, Merged::Nothing | Merged::Clean { .. } | Merged::Conflict { markers: true, .. });
-            if !in_tree {
-                self.registry.forward(Event::WorkerUnmerged { agent: id.clone() });
-            }
-            let report = merged.report();
+            // dove closing under it (nobody told it to stop): its copy stays
+            // as it is, for it to go on in.
+            let cut = aborted && !stopped_by_user && seat.as_ref().is_some_and(|seat| !seat.told_to_stop());
+            let report = if cut {
+                isolation.left()
+            } else {
+                let finished = result.exit_code == 0 && !aborted;
+                let merged = isolation.finish(merge, finished);
+                let in_tree = matches!(merged, Merged::Nothing | Merged::Clean { .. } | Merged::Conflict { markers: true, .. });
+                if !in_tree {
+                    self.registry.forward(Event::WorkerUnmerged { agent: id.clone() });
+                }
+                merged.report()
+            };
             result.output = if result.output.trim().is_empty() { report } else { format!("{}\n\n{report}", result.output) };
         }
         result.duration = started.elapsed();
         copy_ended(&result);
         if let Some(seat) = seat {
-            let end = if stopped_by_user { End::Stopped } else { outcome_end(result.exit_code, abort.is_aborted()) };
+            let end = if stopped_by_user { End::Stopped } else { outcome_end(result.exit_code, aborted) };
             if stopped_by_user {
                 seat.stopping();
             }

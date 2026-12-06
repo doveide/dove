@@ -97,6 +97,64 @@ pub(crate) fn waits_on(agent: &Subagent) -> Option<&str> {
         .filter(|subject| !subject.is_empty())
 }
 
+/// How a run's workers stand: at it, finished (done or stopped), cut off
+/// by dove's closing (they go on with Resume), or failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub running: usize,
+    pub finished: usize,
+    pub interrupted: usize,
+    pub failed: usize,
+}
+
+pub(crate) fn tally(subagents: &[Subagent]) -> Tally {
+    let mut tally = Tally::default();
+    for agent in subagents {
+        match &agent.status {
+            Status::Starting | Status::Working | Status::NeedsYou => tally.running += 1,
+            Status::Done | Status::Idle | Status::Exited => tally.finished += 1,
+            Status::Interrupted => tally.interrupted += 1,
+            Status::Failed(_) => tally.failed += 1,
+        }
+    }
+    tally
+}
+
+impl Tally {
+    /// The Workers header: "4 running in parallel · 1 done · 2 interrupted".
+    pub fn header(self) -> String {
+        let total = self.running + self.finished + self.interrupted + self.failed;
+        let mut parts = Vec::new();
+        match (total, self.running) {
+            (0, _) => parts.push("none yet".to_string()),
+            (_, 0) => {}
+            (_, 1) => parts.push("1 running".to_string()),
+            (_, n) => parts.push(format!("{n} running in parallel")),
+        }
+        for (count, word) in [(self.finished, "done"), (self.interrupted, "interrupted"), (self.failed, "failed")] {
+            if count > 0 {
+                parts.push(format!("{count} {word}"));
+            }
+        }
+        parts.join(" · ")
+    }
+
+    /// The lead's line once no worker runs: "All 3 workers finished",
+    /// "Workers finished · 1 failed", "2 workers interrupted".
+    pub fn settled(self) -> String {
+        let failed = match self.failed {
+            0 => String::new(),
+            n => format!(" · {n} failed"),
+        };
+        match self.interrupted {
+            0 if self.failed == 0 => format!("All {} workers finished", self.finished),
+            0 => format!("Workers finished{failed}"),
+            1 => format!("1 worker interrupted{failed}"),
+            n => format!("{n} workers interrupted{failed}"),
+        }
+    }
+}
+
 /// The first non-empty line of `text`, trimmed.
 pub(crate) fn first_line(text: &str) -> &str {
     text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("")
@@ -567,10 +625,36 @@ mod tests {
     }
 
     #[test]
+    fn workers_cut_off_by_doves_closing_are_counted_as_interrupted_not_failed() {
+        let cut = vec![agent("a", Status::Interrupted, None), agent("b", Status::Interrupted, None)];
+        assert_eq!(tally(&cut), Tally { interrupted: 2, ..Tally::default() });
+        assert_eq!(tally(&cut).header(), "2 interrupted");
+        assert_eq!(tally(&cut).settled(), "2 workers interrupted");
+        let mixed = vec![
+            agent("a", Status::Interrupted, None),
+            agent("b", Status::Failed("exit 1".into()), None),
+            agent("c", Status::Done, None),
+            agent("d", Status::Working, None),
+            agent("e", Status::Idle, None),
+        ];
+        assert_eq!(tally(&mixed).header(), "1 running · 2 done · 1 interrupted · 1 failed");
+        assert_eq!(Tally { running: 0, ..tally(&mixed) }.settled(), "1 worker interrupted · 1 failed");
+        let ended = vec![agent("a", Status::Done, None), agent("b", Status::Failed("x".into()), None)];
+        assert_eq!(tally(&ended).settled(), "Workers finished · 1 failed");
+        assert_eq!(tally(&ended[..1]).settled(), "All 1 workers finished");
+        assert_eq!(tally(&[]).header(), "none yet");
+        let busy = vec![agent("a", Status::Working, None), agent("b", Status::Starting, None)];
+        assert_eq!(tally(&busy).header(), "2 running in parallel");
+    }
+
+    #[test]
     fn phases_read_the_activity() {
         assert_eq!(phase(&agent("a", Status::Working, Some("$ npx vitest run"))), Phase::Tests);
         assert_eq!(phase(&agent("a", Status::Working, Some("inbox"))), Phase::Waiting);
         assert_eq!(phase(&agent("a", Status::Exited, None)), Phase::Done);
+        // Cut off by dove's closing: its own phase, neither failed nor at work.
+        let cut = phase(&agent("a", Status::Interrupted, Some("$ cargo test")));
+        assert_eq!((cut, cut.label(), cut.running()), (Phase::Interrupted, "interrupted", false));
         assert_eq!(waits_on(&agent("a", Status::Working, Some("wait_agents: @queue"))), Some("queue"));
         assert_eq!(waits_on(&agent("a", Status::Working, Some("edit: a.rs"))), None);
     }

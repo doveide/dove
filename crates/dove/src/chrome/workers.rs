@@ -432,6 +432,21 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_doves_closing_cut_off_reads_interrupted_and_stays_listed() {
+        let agents = vec![
+            agent("Cut", Status::Interrupted, Some("$ cargo test"), None),
+            agent("Docs", Status::Done, None, None),
+        ];
+        // Folding the finished ones keeps it: it is not finished.
+        let list = workers(&agents, &[], true);
+        assert_eq!(names(&list, &agents), vec![("Cut", 1)]);
+        assert_eq!((list.rows[0].chip, list.rows[0].line.as_str()), (WorkerChip::Interrupted, "interrupted · resumes with its lead"));
+        assert_eq!(WorkerChip::Interrupted.label(), "interrupted");
+        assert_eq!((list.running, list.finished), (0, 1), "it is not at work, nor one of the finished");
+        assert!(dots(&agents).is_empty(), "no dot says it runs");
+    }
+
+    #[test]
     fn finished_workers_fold_once_nothing_runs_under_them() {
         let agents = vec![
             agent("Docs", Status::Done, None, None),

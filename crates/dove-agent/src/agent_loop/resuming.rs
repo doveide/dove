@@ -8,7 +8,12 @@
 //! session: each agent brings back the agents it had started itself
 //! ([`split`]), so the tree comes back as it was.
 
-use crate::subagent::bus::SavedAgent;
+use dove_llm::Message;
+
+use crate::{
+    session::{Entry, EntryBody},
+    subagent::bus::SavedAgent,
+};
 
 /// The entry type of [`lead_note`] in the transcript: read by the model as
 /// a message that isn't the user's.
@@ -85,6 +90,32 @@ pub(crate) fn notice(found: &Interrupted, unfinished: &[String]) -> String {
 /// without a lead, and a flow run isn't saved to go on from.
 pub(crate) fn notice_unresumable(flow: &str) -> String {
     format!("Interrupted: dove closed while the Flock flow ‘{flow}’ ran, so it didn't finish. Its run can't go on from where it stopped: send the prompt again to run it again.")
+}
+
+/// The notice of a chat that another dove process has open: its agents may
+/// be running there, so nothing here says they were cut off.
+pub(crate) fn notice_elsewhere() -> String {
+    "This chat is open in another dove too, and its agents may still be working there: nothing is resumed here. Close it \
+     there first, then open it again."
+        .to_owned()
+}
+
+/// The prompt a cut-off session was working on: the latest message of
+/// `branch` the user wrote. A briefing or a reminder dove put in the
+/// transcript reads as a user message too, and is none of theirs.
+pub(crate) fn asked(branch: &[Entry]) -> String {
+    branch
+        .iter()
+        .rev()
+        .find_map(|entry| match &entry.body {
+            EntryBody::Message { message: Message::User(user) } => {
+                let text = super::split_user_content(&user.content).0;
+                let own = !["<flock-briefing>", "<system-reminder"].iter().any(|mark| text.trim_start().starts_with(mark));
+                own.then_some(text)
+            },
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// The agents of `cut` that `parent` (`None`: the lead) had started itself,
@@ -175,11 +206,29 @@ mod tests {
             preamble: None,
             peers: None,
             parent: parent.map(str::to_owned),
+            spec: None,
         }
     }
 
     fn names(agents: &[SavedAgent]) -> Vec<&str> {
         agents.iter().map(|agent| agent.name.as_str()).collect()
+    }
+
+    /// What Resume hands the flow as the prompt it goes on with is the
+    /// user's, not the last thing dove put in the transcript for the model.
+    #[test]
+    fn the_prompt_a_cut_off_session_was_on_is_the_users_own() {
+        use crate::session::testing::{assistant, chain, message, user};
+        let branch = chain(vec![
+            message(user("first")),
+            message(assistant("done")),
+            message(user("split the parser")),
+            message(user("<flock-briefing>\nNew messages for @Flock.\n</flock-briefing>")),
+            EntryBody::CustomMessage { custom_type: RESUMED.into(), content: lead_note(true, &[], &[]) },
+            message(user("<system-reminder>\nYou have open plan items.\n</system-reminder>")),
+        ]);
+        assert_eq!(asked(&branch), "split the parser");
+        assert_eq!(asked(&[]), "");
     }
 
     #[test]
