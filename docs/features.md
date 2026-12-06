@@ -279,8 +279,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     the program they wait on is waiting for someone, and the result says for what, so the agent
     acts on it like on any failure instead of sitting out a timeout. Other waits don't look yet:
     `build` (its builds, checks and test runs go through dove's own runners), `debug`, `browser`
-    and `computer`. The two entries after this one say the same for a program's dialogs
-    (Windows) and for a web app that is up and broken.
+    and `computer`. A program's dialogs (Windows) and a web app that is up and broken are the
+    two entries after this one.
     - *A question.* A program that printed a question (`Continue? [y/N]`, `Password:`, `Press
       any key`, a last line ending in `?`, `:` or `>`) and is blocked reading the answer is a
       prompt after a second without output or work. The result quotes the question and says to
@@ -386,28 +386,41 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     - The `debug` tool's waits look for neither dialogs nor questions yet.
   - **Web apps that are up and broken** — a port that answers and a page that loaded are not
     yet an app that works, and the agent is told when it isn't. `service` `start` with
-    `ready_port` asks the server for `/` once the port answers and says the first response in
-    the line that says it is ready (`GET http://localhost:5173/ → 200 OK`; a redirect with where
-    it goes, followed once when it stays on the same server). A 5xx fails the start, though the
-    service keeps running: the result has the status and the readable part of the error page
-    (the message out of the scripts of Vite's and Next.js's error pages, the text of Express's,
-    Django's and Flask's, a JSON error's message; eight lines at most), and its card reads
-    `serves 500`. A 4xx is said with what its body says and is no failure (an API with no page
-    at `/`). A port that speaks something else is ready as before, decided from the bytes it
-    sends back: one that speaks TLS or only HTTP/2 is named as such, a database's greeting adds
-    nothing, and one that sends nothing is given up on after a second (or while the service is
-    working, as a dev server compiling its first page is, for 20 s at most). A server that
-    closes the connection without an answer and exits within half a second was killed by its
-    first request: the start says it exited, with its last output.
+    `ready_port` asks the server for `/` (one `GET`, on localhost) once the port answers and
+    says the first response in the line that says it is ready (`GET http://localhost:5173/ → 200
+    OK`; a redirect with where it goes, followed once when it stays on the same server), and so
+    does `restart`. A start readied by `ready_log`, or with no check, sends nothing, and
+    `ready_http: false` keeps a `ready_port` start from asking (a database, a custom TCP
+    server). A 5xx fails the start, though the service keeps running: the result has the status
+    and the readable part of the error page (the message out of the scripts of Vite's and
+    Next.js's error pages, the text of Express's, Django's and Flask's, a JSON error's message;
+    eight lines at most), and its card reads `serves 500`; its port answered, so like a ready
+    service it is never reported stalled. A 502, 503 or 504 is asked for again
+    for up to three seconds first (a proxy whose upstream is still coming up). A 4xx is said
+    with what its body says and is no failure (an API with no page at `/`). Only an error's
+    body is read: a page that works is known by its status, though its body never ends (a
+    stream). A port that speaks something else is ready as before, decided from the bytes it
+    sends back: one that speaks TLS or only HTTP/2 is named as such; one that answers something
+    that isn't HTTP, or closes the connection, is ready with a note that names the request dove
+    made and `ready_http: false`; one that sends nothing is given up on a second after the
+    service last worked (a dev server compiling its first page is waited for, 20 s at most). A
+    server that closes the connection without an answer and exits within half a second was
+    killed by its first request: the start says it exited right after that request, with its
+    last output.
     Every result of a `browser` op on a page ends with what went wrong on it since the last
-    result, said once: uncaught exceptions with their place, the page itself or a script of it
-    that failed to load or answered an error status, a dev server's error overlay (Vite's,
-    Next.js's, webpack-dev-server's: the message, the file and the line it points at; waited
-    for up to 0.8 s after a failure, told once per page load) and a page left blank by a
-    failure. A failed op (a `wait` that timed out) carries them too. The same lines name each
-    dialog the tool answered so the page could go on (`alert`, `confirm`, `prompt`,
-    `beforeunload`): its kind, its text and the answer given, in order. `console` and `network`
-    still list everything.
+    result, said once: uncaught exceptions with their place (one thrown again and again is said
+    once, with how often), the page itself or a script of it that failed to load or answered an
+    error status, a dev server's error overlay (Vite's, Next.js's, webpack-dev-server's: the
+    message, the file and the line it points at; waited for up to 0.8 s after a failure, told
+    once per page load) and a page left blank by a failure (no text and nothing that takes up
+    room, in the page or in its components' shadow trees). What went wrong before the tab moved
+    on is listed as the page before's. A failed op (a `wait` that timed out, a `click` on
+    nothing) carries them too. The same lines name each dialog the tool answered so the page
+    could go on (`alert`, `confirm`, `prompt`, `beforeunload`): its kind, its text and the
+    answer given, in order. `console` and `network` still list everything. Only a page of this
+    machine (a file, or served from localhost or a loopback address) is asked what it shows and
+    comes with the line that tells the agent to fix it: of any other site the same lines are
+    marked as the page's own words, with no instruction.
   - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
     `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
     `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the

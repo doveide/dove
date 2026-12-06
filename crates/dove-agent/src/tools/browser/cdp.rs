@@ -16,7 +16,11 @@ use std::{
 use dove_llm::{AbortSignal, Json};
 use serde_json::json;
 
-use super::{live::Tally, problems::News, ws};
+use super::{
+    live::Tally,
+    problems::{News, Told},
+    ws,
+};
 
 /// Console lines kept per tab between two `console` calls.
 const CONSOLE_CAP: usize = 200;
@@ -434,7 +438,7 @@ pub(super) struct TabEvents {
     pub tally: Tally,
     /// What went wrong, and the dialogs answered, since the last result
     /// that told the agent ([`Self::take_news`]).
-    news: Vec<News>,
+    news: Vec<Told>,
     news_dropped: usize,
     /// Failed requests a result told since the last `network`.
     failed_told: usize,
@@ -491,7 +495,7 @@ impl TabEvents {
 
     /// How many of the news are exceptions, and how many failed loads.
     fn told_by_news(&self) -> (usize, usize) {
-        let count = |matches: fn(&News) -> bool| self.news.iter().filter(|news| matches(news)).count();
+        let count = |matches: fn(&News) -> bool| self.news.iter().filter(|told| matches(&told.news)).map(|told| told.times).sum();
         (count(|news| matches!(news, News::Threw(_))), count(|news| matches!(news, News::Load { .. })))
     }
 
@@ -503,19 +507,27 @@ impl TabEvents {
 
     /// What went wrong on the page and which dialogs were answered since
     /// the last call, in order, and how many older ones were dropped.
-    pub fn take_news(&mut self) -> (Vec<News>, usize) {
+    pub fn take_news(&mut self) -> (Vec<Told>, usize) {
         let (threw, loads) = self.told_by_news();
         self.errors = self.errors.saturating_sub(threw);
-        self.failed_told += loads;
+        // No more than `network` still has: it may have listed them first.
+        self.failed_told = (self.failed_told + loads).min(self.failed.len());
         (std::mem::take(&mut self.news), std::mem::take(&mut self.news_dropped))
     }
 
+    /// Keep `news` for the next result. The same thing again on the same
+    /// page is counted, not kept twice: a page that throws in a loop
+    /// doesn't push everything else out.
     fn tell(&mut self, news: News) {
+        if let Some(same) = self.news.iter_mut().find(|told| !told.earlier && told.news == news) {
+            same.times += 1;
+            return;
+        }
         if self.news.len() >= NEWS_CAP {
             self.news.remove(0);
             self.news_dropped += 1;
         }
-        self.news.push(news);
+        self.news.push(Told { news, times: 1, earlier: false });
     }
 
     /// A failed request, for `network`, and for the next result when it
@@ -647,9 +659,13 @@ impl TabEvents {
             "Page.frameStoppedLoading" if params["frameId"] == self.target_id.as_str() => {
                 self.stopped = self.started;
             }
-            // A new document: an overlay on it is news again.
+            // A new document: an overlay on it is news again, and what is
+            // not told yet happened on the page before it.
             "Page.frameNavigated" if params["frame"]["parentId"].is_null() && params["frame"]["id"] == self.target_id.as_str() => {
                 self.overlay = None;
+                for told in &mut self.news {
+                    told.earlier = true;
+                }
             }
             "Inspector.targetCrashed" => {
                 self.gone = true;
@@ -931,8 +947,9 @@ mod tests {
         // image and the frame's document).
         assert_eq!((tab.errors, tab.untold()), (1, (0, 2)), "of five failed requests");
         let (news, dropped) = tab.take_news();
+        assert!(news.iter().all(|told| told.times == 1 && !told.earlier), "{news:?}");
         assert_eq!(
-            news,
+            news.into_iter().map(|told| told.news).collect::<Vec<_>>(),
             [
                 News::Load { page: true, line: "GET 500 http://x/".into() },
                 News::Load { page: false, line: "GET 404 http://x/app.js".into() },
@@ -958,16 +975,37 @@ mod tests {
         tab.apply("Page.frameNavigated", &json!({ "frame": { "id": "frame-2", "parentId": "T1", "url": "http://x/ad" } }), now);
         tab.apply("Page.navigatedWithinDocument", &json!({ "frameId": "T1", "url": "http://x/#cart" }), now);
         assert!(tab.overlay.is_some());
+        tab.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": "Uncaught on the old page" } }), now);
         tab.apply("Page.frameNavigated", &json!({ "frame": { "id": "T1", "url": "http://x/" } }), now);
         assert_eq!(tab.overlay, None);
 
-        // A page that never stops throwing: the newest are kept.
+        // What was thrown before the tab went on is of the page before;
+        // the same thing thrown again and again is kept once, counted.
+        for _ in 0..500 {
+            tab.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": "Uncaught again" } }), now);
+        }
+        tab.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": "Uncaught on the old page" } }), now);
+        assert_eq!(tab.untold().0, 1, "the console error; all 502 exceptions are told");
+        let (news, dropped) = tab.take_news();
+        let told = |text: &str, times, earlier| Told { news: News::Threw(format!("[page error] Uncaught {text}")), times, earlier };
+        assert_eq!(news, [told("on the old page", 1, true), told("again", 500, false), told("on the old page", 1, false)]);
+        assert_eq!((dropped, tab.untold().0), (0, 1));
+
+        // Failed loads `network` listed before the result told them are
+        // not counted against the ones that fail later.
+        answered(&mut tab, "7", "http://x/late.js", "Script", "T1", 404);
+        assert_eq!(tab.take_network().failed.len(), 1);
+        assert_eq!(tab.take_news().0.len(), 1);
+        answered(&mut tab, "8", "http://x/late.png", "Image", "T1", 404);
+        assert_eq!(tab.untold().1, 1, "the image is new");
+
+        // A page that never stops throwing something new: the newest are kept.
         for n in 0..NEWS_CAP + 2 {
             tab.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": format!("Uncaught {n}") } }), now);
         }
         let (news, dropped) = tab.take_news();
         assert_eq!((news.len(), dropped), (NEWS_CAP, 2));
-        assert_eq!(news[0], News::Threw("[page error] Uncaught 2".into()));
+        assert_eq!(news[0].news, News::Threw("[page error] Uncaught 2".into()));
     }
 
     #[test]
