@@ -67,7 +67,12 @@ function Invoke-Installer([string]$Exe, [string[]]$Arguments, [string]$Log, [int
     # Asked for now, or the exit code is not kept.
     $null = $process.Handle
     $ended = $process.WaitForExit(300000)
-    if (-not $ended) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $ended) {
+        # Each runs as two processes: the exe, and a copy it puts in a temp folder and
+        # starts (the setup's is-*.tmp\...setup.tmp, the uninstaller's copy of itself),
+        # which does the work. Ending the exe alone would leave that one going on.
+        & taskkill.exe /PID $process.Id /T /F | Write-Host
+    }
     if (-not $ended -or $process.ExitCode -ne $Expect) {
         if (Test-Path $Log) { Get-Content $Log | Write-Host }
         if (-not $ended) { throw "$Exe was still running after five minutes" }
