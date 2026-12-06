@@ -15,6 +15,7 @@ use gpui_kit::*;
 
 use super::{model::BreakpointField, store};
 use crate::{
+    chrome::floating::{self, Afloat},
     panes::{SELECT_EASE, ease, ease_id, mix},
     theme::tokens,
 };
@@ -40,6 +41,7 @@ pub struct ConditionEditor {
     /// Window coordinates of the card's top left.
     anchor: Point<Pixels>,
     _subscription: Subscription,
+    afloat: Afloat,
 }
 
 impl EventEmitter<ConditionEvent> for ConditionEditor {}
@@ -79,6 +81,7 @@ impl ConditionEditor {
             input,
             anchor,
             _subscription: subscription,
+            afloat: floating::enter(floating::Kind::BreakpointEditor, window, cx),
         }
     }
 
@@ -206,13 +209,9 @@ impl Render for ConditionEditor {
     }
 }
 
-/// The card anchored where it belongs, above everything.
+/// The card anchored where it belongs, above its pane's content. It takes
+/// the pointer: the code under it is not hovered.
 pub fn overlay(editor: &Entity<ConditionEditor>, cx: &App) -> impl IntoElement + use<> {
-    deferred(
-        anchored()
-            .position(editor.read(cx).anchor())
-            .snap_to_window_with_margin(px(8.))
-            .child(editor.clone()),
-    )
-    .with_priority(1)
+    let card = editor.read(cx);
+    floating::layer(&card.afloat, card.anchor(), editor.clone())
 }

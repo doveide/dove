@@ -130,9 +130,11 @@ fn line_reports_failure(line: &str) -> bool {
 }
 
 /// What a check call showed: `Some(true)` when the checks it ran passed,
-/// `Some(false)` when one failed, `None` for a command that runs no check.
+/// `Some(false)` when one failed, `None` for a command that runs no check
+/// and for one still running, handed over as a service: nothing has
+/// passed or failed yet.
 pub(crate) fn outcome(command: &str, output: &str, is_error: bool) -> Option<bool> {
-    if !is_check(command) {
+    if !is_check(command) || output.starts_with(super::STILL_RUNNING) {
         return None;
     }
     let footers: Vec<&str> = output.lines().filter(|line| line.starts_with(FOOTER)).collect();

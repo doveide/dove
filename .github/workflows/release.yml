@@ -1,5 +1,8 @@
 # Push a tag vX.Y.Z (matching the workspace version) to publish dove for Apple
-# Silicon and Linux. Secrets and the signing setup: tools/release/README.md.
+# Silicon, Linux and Windows x64. Pull requests that touch the release tooling,
+# or what its smoke tests depend on, build and smoke-test the Linux x86-64 and
+# the Windows packages; they publish nothing. Secrets and the signing setup:
+# tools/release/README.md.
 name: Release
 
 on:
@@ -9,9 +12,32 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'tools/release/**'
+      # A tag publishes nothing unless every job passes, and by then a fix needs
+      # a new tag. So a change to what the smoke tests lean on runs them here:
+      # the build settings and dependencies (static C runtime, dove.pdb, the
+      # version), and the parts of dove the Windows test talks to (--version in
+      # a terminal, the automation pipe, the crash log, the exe's name).
+      - '.cargo/config.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/dove/build.rs'
+      - 'crates/dove/src/main.rs'
+      - 'crates/dove/src/cli.rs'
+      - 'crates/dove/src/crash.rs'
+      - 'crates/dove/src/automation/**'
+      - 'crates/dove/src/projects/instance.rs'
+      - 'crates/dove-home/**'
+      # How dove answers the Restart Manager, which the setup and the uninstaller
+      # close it with: GPUI's WM_QUERYENDSESSION / WM_ENDSESSION handling.
+      - 'vendor/gpui-pre-windows/**'
 
 permissions:
   contents: read
+
+# A newer push to a pull request supersedes its run; a tag's run always finishes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   macos:
@@ -134,10 +160,72 @@ jobs:
             target/linux/dove-*-linux-${{ matrix.arch }}.AppImage
           compression-level: 0
           if-no-files-found: error
+          # A pull request's packages are kept a week; a tag's, the repository's default (0).
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
+
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # Only a tag signs, and only with the secrets set. The secrets themselves go
+      # to the two steps that need them, after the build.
+      SIGNING: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup, which the runner image has, rather than an action: this job holds
+      # the signing secrets, so it runs no third-party code at a moving tag.
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build dove.exe
+        env:
+          # whisper.cpp for any x64 CPU (#59), as bundle-windows.ps1 builds it.
+          GGML_NATIVE: "OFF"
+        run: cargo build --release --locked -p dove
+
+      - name: Fetch the Azure Trusted Signing client
+        if: env.SIGNING == 'true'
+        env:
+          ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          CERTIFICATE_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+        run: >
+          tools/release/windows/signing-client.ps1 -Destination (Join-Path $env:RUNNER_TEMP 'signing')
+          -Endpoint $env:ENDPOINT -Account $env:ACCOUNT -CertificateProfile $env:CERTIFICATE_PROFILE
+          >>$env:GITHUB_ENV
+
+      - name: Pack the setup and the zips
+        env:
+          AZURE_TENANT_ID: ${{ env.SIGNING == 'true' && secrets.AZURE_TENANT_ID || '' }}
+          AZURE_CLIENT_ID: ${{ env.SIGNING == 'true' && secrets.AZURE_CLIENT_ID || '' }}
+          AZURE_CLIENT_SECRET: ${{ env.SIGNING == 'true' && secrets.AZURE_CLIENT_SECRET || '' }}
+        run: tools/release/bundle-windows.ps1 -Binary target/release/dove.exe
+
+      - name: Smoke-test them - install, upgrade, uninstall
+        # It takes about a minute. Every wait in it has its own limit; this one is for
+        # the machine: a stuck step ends with its log instead of holding the job.
+        timeout-minutes: 15
+        run: tools/release/windows/smoke-test.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            target/windows/dove-*-x64-setup.exe
+            target/windows/dove-*-x64.zip
+            target/windows/dove-*-x64.pdb.zip
+          compression-level: 0
+          if-no-files-found: error
+          # A pull request's packages are kept a week; a tag's, the repository's default (0).
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
 
   publish:
     if: github.event_name == 'push'
-    needs: [macos, linux]
+    needs: [macos, linux, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

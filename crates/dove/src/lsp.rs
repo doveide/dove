@@ -459,6 +459,25 @@ pub struct LspDocument {
     _link: Link,
 }
 
+impl LspDocument {
+    /// A document of no server, for tests of what only holds one: every
+    /// request it is asked for comes back empty.
+    #[cfg(test)]
+    pub(crate) fn detached(path: &str, cx: &mut App) -> Self {
+        let path = PathBuf::from(path);
+        let uri = path_to_uri(&path);
+        let provider = Rc::new(DocProvider {
+            store: WeakEntity::new_invalid(),
+            key: 0,
+            uri_key: uri.as_str().to_owned(),
+            uri,
+            path,
+            language_id: "c",
+        });
+        Self { provider, _link: Link::Held { _hold: cx.new(|_| Hold) } }
+    }
+}
+
 /// What keeps a document open.
 enum Link {
     /// An editor's edits, forwarded.

@@ -4,7 +4,9 @@
 //! under it), filtered by status in the sidebar, and the selected agent's
 //! task, model, activity, usage and lineage on the right. Kill ends a
 //! session; Open transcript focuses its block; double-clicking a row opens
-//! the session's watch view; the sidebar's New agent starts a session.
+//! the session's watch view; the sidebar's New agent starts a session. A
+//! session dove's closing interrupted (or one of its agents) shows a card
+//! with Resume, which takes the session and every agent under it up again.
 //!
 //! The sheet is an overlay: render the entity over the workspace at all
 //! times. It draws nothing while hidden and animates its own entrance and
@@ -82,12 +84,12 @@ impl Filter {
     }
 
     /// Whether an agent in `status` (waiting on the user when `needs_you`)
-    /// passes.
+    /// passes. An interrupted one waits on the user too: for Resume.
     fn matches(self, status: &Status, needs_you: bool) -> bool {
         match self {
             Filter::All => true,
             Filter::Running => !needs_you && matches!(status, Status::Working | Status::Starting),
-            Filter::NeedsYou => needs_you || *status == Status::NeedsYou,
+            Filter::NeedsYou => needs_you || matches!(status, Status::NeedsYou | Status::Interrupted),
             Filter::Done => matches!(status, Status::Done | Status::Idle),
             Filter::Ended => is_ended(status),
         }
@@ -203,6 +205,9 @@ struct Detail {
     /// The parent's logo and name, for a subagent.
     lineage: Option<(AnyElement, SharedString)>,
     failure: Option<SharedString>,
+    /// dove's closing cut it off: its session (the one Resume acts on, for
+    /// a subagent too), what happened and what Resume does.
+    interrupted: Option<(Entity<AgentSession>, SharedString, SharedString)>,
     /// The open question and its answers, on the session that asks.
     approval: Option<(Entity<AgentSession>, ApprovalView)>,
     context: Option<f32>,
@@ -915,6 +920,31 @@ impl AgentsManager {
                     t,
                 )
             }))
+            .children(detail.interrupted.map(|(session, title, text)| {
+                v_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .bg(t.warning.opacity(0.1))
+                    .border_1()
+                    .border_color(t.warning.opacity(0.4))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(Icon::new(IconName::CirclePause).size(px(14.)).text_color(t.warning))
+                            .child(div().text_size(t.ui_size).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title)),
+                    )
+                    .child(div().text_size(t.status_size).text_color(t.text_secondary).child(text))
+                    .child(
+                        h_flex().child(
+                            agent_button("agents-manager-resume", "Resume", None, ButtonKind::Warning, true, t)
+                                .relative()
+                                .on_click(move |_, _, cx| session.update(cx, |session, cx| session.resume(cx)))
+                                .child(crate::panes::agent::guard_probe("manager-resume")),
+                        ),
+                    )
+            }))
             .children(detail.approval.map(|(session, (approval, title, text, options))| {
                 let mut first_allow = true;
                 v_flex()
@@ -1223,6 +1253,9 @@ impl Render for AgentsManager {
                                 Status::Failed(reason) => Some(SharedString::from(reason.to_string())),
                                 _ => None,
                             },
+                            interrupted: session.interruption().map(|cut| {
+                                (entity.clone(), "Interrupted when dove closed".into(), format!("{}.", cut.hint()).into())
+                            }),
                             approval: session.approval().map(|approval| {
                                 (
                                     entity.clone(),
@@ -1266,6 +1299,14 @@ impl Render for AgentsManager {
                                 Status::Failed(reason) => Some(SharedString::from(reason.to_string())),
                                 _ => None,
                             },
+                            // One action on its lead: never one per worker.
+                            interrupted: session.interruption().filter(|_| sub.status == Status::Interrupted).map(|cut| {
+                                (
+                                    entity.clone(),
+                                    "Interrupted when dove closed".into(),
+                                    format!("It resumes with {}: {}.", session.title(), lower_first(&cut.hint())).into(),
+                                )
+                            }),
                             approval: None,
                             context: sub.usage.context_used,
                         }
@@ -1389,6 +1430,15 @@ fn is_ended(status: &Status) -> bool {
     matches!(status, Status::Failed(_) | Status::Exited)
 }
 
+/// `text` with its first letter in lower case, to go on a sentence.
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// A subagent's status as the design's lower-case pill word.
 fn status_word(status: &Status) -> &'static str {
     match status {
@@ -1397,6 +1447,7 @@ fn status_word(status: &Status) -> &'static str {
         Status::Working => "working",
         Status::NeedsYou => "needs you",
         Status::Done => "done",
+        Status::Interrupted => "interrupted",
         Status::Failed(_) => "failed",
         Status::Exited => "exited",
     }
@@ -1566,5 +1617,10 @@ mod tests {
         assert!(Filter::Done.matches(&Status::Idle, false));
         assert!(Filter::Ended.matches(&Status::Exited, false));
         assert!(!Filter::Ended.matches(&Status::Done, false));
+        // Interrupted is not ended, failed or done: it waits for Resume.
+        assert!(Filter::NeedsYou.matches(&Status::Interrupted, false));
+        for filter in [Filter::Running, Filter::Done, Filter::Ended] {
+            assert!(!filter.matches(&Status::Interrupted, false), "{filter:?}");
+        }
     }
 }

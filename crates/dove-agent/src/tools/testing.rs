@@ -29,6 +29,8 @@ pub struct Harness {
     pub progress: Mutex<String>,
     /// The cards calls streamed while running.
     pub cards: Mutex<Vec<ToolCard>>,
+    /// Extra environment for the commands calls run.
+    pub env: Vec<(String, String)>,
 }
 
 impl ToolUi for Harness {
@@ -66,6 +68,7 @@ impl Harness {
             asked: Mutex::new(Vec::new()),
             progress: Mutex::new(String::new()),
             cards: Mutex::new(Vec::new()),
+            env: Vec::new(),
         }
     }
 
@@ -95,7 +98,7 @@ impl Harness {
             spawner,
             artifacts_dir: &self.artifacts,
             agent_dir: &self.artifacts,
-            env: &[],
+            env: &self.env,
             scratch: None,
             after: None,
             checks: &self.checks,

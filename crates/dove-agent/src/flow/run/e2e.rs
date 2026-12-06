@@ -148,6 +148,9 @@ struct Setup {
     saved: Option<dove_flow::Flow>,
     mcp: bool,
     config: Option<Json>,
+    /// The session's real tools instead of the fakes, with these limits on
+    /// a silent command.
+    real_tools: Option<crate::tools::waiting::Limits>,
 }
 
 impl Setup {
@@ -160,6 +163,7 @@ impl Setup {
             saved: None,
             mcp: true,
             config: None,
+            real_tools: None,
         }
     }
 }
@@ -212,7 +216,7 @@ impl Harness {
         providers.register(provider.clone());
         let (bash, build) = (Arc::new(Mutex::default()), Arc::new(Mutex::default()));
         let (bash_calls, build_calls, bash_answer, build_answer) = (bash.clone(), build.clone(), setup.bash, setup.build);
-        let hooks = Hooks {
+        let fakes = Hooks {
             tools: Some(Box::new(move || {
                 vec![
                     Arc::new(FakeTool { name: "bash", answer: bash_answer.clone(), calls: bash_calls.clone() }) as Arc<dyn Tool>,
@@ -221,6 +225,10 @@ impl Harness {
                 ]
             })),
             ..Hooks::default()
+        };
+        let hooks = match setup.real_tools {
+            Some(wait_limits) => Hooks { wait_limits, ..Hooks::default() },
+            None => fakes,
         };
         let server = setup.mcp.then(HttpServer::start);
         let mcp = server.as_ref().map(|server| {
@@ -715,6 +723,40 @@ fn report_node(id: &str, when: &str, destinations: Json) -> Json {
 
 fn no_model(_: &Context) -> (Vec<Content>, StopReason) {
     answer("Summary.")
+}
+
+/// A Run command node runs headless: nobody there could wait for a
+/// command kept as a service, or stop it. So a command that sits silent
+/// (a `sleep`, a wait on a deployment) runs to its end, and the node is
+/// done when it is.
+#[test]
+fn a_run_command_node_waits_for_a_silent_command() {
+    let flow = small_flow(
+        "Silent step",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Wait for it", "command": "sleep 4; echo deployed" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([wire("w1", "runsNext", ("p", "then"), ("c", "run")), wire("w2", "runsNext", ("c", "then"), ("r", "report"))]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("go");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let states: Vec<NodeState> = h
+        .flow()
+        .into_iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, state, .. } if &*node == "c" => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states.last(), Some(&NodeState::Done), "{states:?}");
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

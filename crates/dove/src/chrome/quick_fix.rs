@@ -25,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    chrome::floating::{self, Afloat},
     lsp::LspDocument,
     motion,
     panes::{
@@ -89,6 +90,7 @@ pub struct QuickFix {
     anchor: Point<Pixels>,
     closed: bool,
     _fetch: Option<Task<()>>,
+    afloat: Afloat,
 }
 
 impl EventEmitter<QuickFixEvent> for QuickFix {}
@@ -155,6 +157,7 @@ impl QuickFix {
             anchor,
             closed: false,
             _fetch: fetch,
+            afloat: floating::enter(floating::Kind::QuickFix, window, cx),
         }
     }
 
@@ -373,13 +376,8 @@ impl Render for QuickFix {
 
 /// The popover anchored where it belongs, above the pane's content.
 pub fn overlay(quick_fix: &Entity<QuickFix>, cx: &App) -> impl IntoElement + use<> {
-    deferred(
-        anchored()
-            .position(quick_fix.read(cx).anchor())
-            .snap_to_window_with_margin(px(8.))
-            .child(quick_fix.clone()),
-    )
-    .with_priority(1)
+    let fixes = quick_fix.read(cx);
+    floating::layer(&fixes.afloat, fixes.anchor(), quick_fix.clone())
 }
 
 /// A key chip.

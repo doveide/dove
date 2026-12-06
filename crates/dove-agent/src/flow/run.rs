@@ -313,6 +313,27 @@ impl FlowRun {
         self.leave(&trigger);
     }
 
+    /// [`Self::start`] for a run that goes on after dove's closing cut it
+    /// off (entry mode): it starts at the entry agent. The trigger and the
+    /// nodes between it and the agent ran when the prompt was sent (their
+    /// results are in the agent's transcript) and don't run again.
+    pub fn start_at_entry(self: &Arc<Self>, spawner: Spawner) {
+        let _ = self.spawner.set(spawner);
+        self.event(FlowEvent::RunStarted {
+            run: self.id.clone(),
+            trigger: self.trigger.clone(),
+            at: now_ms(),
+            budget_usd: self.budget.limit(),
+        });
+        let trigger = self.trigger.clone();
+        self.enter(&trigger);
+        self.set_node(&trigger, NodeState::Done, None);
+        if let Some(entry) = self.compiled.entry.clone() {
+            self.entry_arrive(&entry, Payload { from: Some(trigger.clone()), ..self.payload.clone() });
+        }
+        self.leave(&trigger);
+    }
+
     // ===== the entry agent =====
 
     /// Where the entry agent's run stands (entry mode).

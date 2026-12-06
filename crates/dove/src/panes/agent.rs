@@ -21,7 +21,10 @@
 //!
 //! A block remembers its chat in the saved layout (Flock's session id in
 //! `dove.db`): restored, it reopens it, transcript and Flock card replayed,
-//! ready to go on (a turn dove closed during says it was interrupted). The ⋯
+//! ready to go on. A chat dove closed on while it worked comes back
+//! interrupted: a line over the composer says so and offers Resume, one
+//! action for the session and its agents (taken by itself when the user
+//! set interrupted agents to resume). The ⋯
 //! menu's "Chat history", the palette's and `/resume` show the project's
 //! earlier chats ([`history`]); "New chat" leaves this one in the history.
 //! A restored or emptied block starts Flock as soon as it has loaded, as a
@@ -78,7 +81,7 @@ use crate::{
     actions::KeepChanges,
     agents::{self, AgentSession, AgentSessionEvent, AgentStore, AgentStoreEvent},
     chrome::{
-        agent_stack::{flock_tile, format_cost},
+        agent_stack::{flock_tile, format_cost, resume_pill},
         confirm::Confirm,
         model_picker::{ModelPicker, ModelPickerEvent},
         provider_logo,
@@ -607,7 +610,7 @@ impl AgentPanel {
         };
         let resume = self.pending_resume.take();
         self.start_fresh = false;
-        let session = store.update(cx, |store, cx| store.start_resumed(&info, self.cwd.clone(), resume, cx));
+        let session = store.update(cx, |store, cx| store.start_restored(&info, self.cwd.clone(), resume, cx));
         self.attach(session, window, cx);
     }
 
@@ -1901,6 +1904,35 @@ impl AgentPanel {
             )
     }
 
+    /// A line offering to go on with what dove's closing cut off: the
+    /// session and every agent under it, in one action.
+    fn render_interrupted(&self, session: &AgentSession, t: &Tokens, cx: &Context<Self>) -> Option<AnyElement> {
+        let cut = session.interruption()?;
+        let hint = SharedString::from(cut.hint());
+        Some(
+            h_flex()
+                .flex_none()
+                .px(px(24.))
+                .pb(px(10.))
+                .gap(px(8.))
+                .text_size(t.row_size)
+                .text_color(t.warning)
+                .child(Icon::new(IconName::CirclePause).size(px(13.)))
+                .child(div().min_w_0().truncate().child(cut.line()))
+                .child(
+                    resume_pill("agent-resume", t)
+                        .managed_tooltip(move |window, cx| Tooltip::new(hint.clone()).build(window, cx))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(session) = &this.session {
+                                session.update(cx, |session, cx| session.resume(cx));
+                            }
+                        }))
+                        .child(guard_probe("resume")),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// A line offering a restart once the session has ended.
     fn render_ended(&self, session: &AgentSession, t: &Tokens, cx: &Context<Self>) -> Option<AnyElement> {
         if session.is_live() {
@@ -2212,6 +2244,7 @@ impl Render for AgentPanel {
         }
         let background = self.render_background(&t, cx);
         let ended = self.session.clone().and_then(|session| self.render_ended(session.read(cx), &t, cx));
+        let interrupted = self.session.clone().and_then(|session| self.render_interrupted(session.read(cx), &t, cx));
         root.pb(px(12.))
             // ↑/↓ in a prompt holding `/resume` move the history's highlight.
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_resume(false, cx)))
@@ -2219,6 +2252,7 @@ impl Render for AgentPanel {
             .children(background)
             .child(self.transcript_region(transcript))
             .children(ended)
+            .children(interrupted)
             .child(div().flex_none().px(px(24.)).child(self.composer.clone()))
             .children(self.model_picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.history.as_ref().map(|(history, _, _)| history.clone()))

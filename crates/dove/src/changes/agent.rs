@@ -41,6 +41,16 @@ pub enum Who {
     Worker(Arc<str>),
 }
 
+/// Whose change "what this session did" is: its lead's, until the lead
+/// hands work to a worker (a `task` call in its transcript), and
+/// everyone's from then on. The transcript says so the same way before a
+/// worker's first edit and after a restart, when dove no longer has the
+/// workers' edits.
+pub fn session_who(items: &[Item]) -> Who {
+    let handed_out = items.iter().any(|item| matches!(item, Item::Tool(call) if call.kind == dove_agents::ToolKind::Task));
+    if handed_out { Who::Everyone } else { Who::Lead }
+}
+
 /// Which of those edits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Span {
@@ -617,6 +627,18 @@ mod tests {
     use crate::changes::edits::tests::{edit, user};
     use core::prelude::v1::test;
     use dove_agents::ToolKind;
+
+    #[test]
+    fn a_session_is_its_leads_until_work_is_handed_out() {
+        let lead_edit = Item::Tool(edit("e1", "/p/a.rs", Some("a\n"), "b\n"));
+        assert_eq!(session_who(&[]), Who::Lead);
+        assert_eq!(session_who(&[user("u1"), lead_edit.clone()]), Who::Lead);
+        // The `task` call alone says so: no worker has edited yet, and
+        // after a restart none of their edits is known.
+        let mut task = edit("t1", "/p/a.rs", None, "");
+        (task.kind, task.diff) = (ToolKind::Task, None);
+        assert_eq!(session_who(&[user("u1"), lead_edit, Item::Tool(task)]), Who::Everyone);
+    }
 
     fn worker(agent: &str, call: dove_agents::ToolCall, after_item: usize) -> WorkerEdit {
         WorkerEdit { agent: agent.into(), call, after_item, held: false }
