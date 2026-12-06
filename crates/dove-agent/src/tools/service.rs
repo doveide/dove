@@ -79,8 +79,9 @@ result quotes it: answer with send, or restart it so that it doesn't ask), or it
 work for a minute (stalled; reported once per silence, wait again to keep waiting). Treat either like a failure: \
 read what it says, get past it, fix the cause.\n\
 On Windows they end the same way when the service shows a dialog: a message box, an assertion, an installer's page, \
-whatever else it prints meanwhile. The result has the dialog's title, text and buttons and a picture of it: press the \
-button that fits with the computer tool, or stop the service, and fix what it reports. Windows' administrator prompt \
+whatever else it prints meanwhile. The result has the dialog's title, text and buttons and a picture of it: get the \
+button that fits pressed (with the computer tool, if you have it, else by the user), or stop the service, and fix what \
+it reports. Windows' administrator prompt \
 is not a window of the service: one waiting for it is reported as stalled, as is a program stopped at a dialog on \
 macOS and Linux, where no window is looked at.";
 

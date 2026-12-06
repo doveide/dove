@@ -442,8 +442,8 @@ pub(super) fn next(reason: &WaitReason, reach: Reach<'_>) -> String {
         format!("{stop} (nothing here can press its buttons), or `ask` the user to answer the dialog")
     } else {
         format!(
-            "press the button that fits with the `computer` tool ({{\"op\": \"click\", \"window\": {window}, \"element\": \"<the \
-             button's name>\"}}) or {stop}"
+            "get the button that fits pressed (with the `computer` tool, if you have it: {{\"op\": \"click\", \"window\": {window}, \
+             \"element\": \"<the button's name>\"}}; without it, `ask` the user to press it) or {stop}"
         )
     };
     let ask = if *hung || *guarded { String::new() } else { format!(" {ASK}") };
@@ -847,14 +847,15 @@ mod tests {
         // The buttons are named by what the dialog says; none is chosen:
         // the default of "Delete everything?" is whatever Enter does.
         let next = shown.next(Reach::Service("game"));
-        let press = "To get past it, press the button that fits with the `computer` tool ({\"op\": \"click\", \"window\": 1312646, \
-                     \"element\": \"<the button's name>\"}) or `stop` `game`; then fix what it reports and run it again.";
-        assert!(next.starts_with("It says why the program stopped: read it. To get past it, press") && next.contains(press), "{next}");
+        let press = "To get past it, get the button that fits pressed (with the `computer` tool, if you have it: {\"op\": \"click\", \
+                     \"window\": 1312646, \"element\": \"<the button's name>\"}; without it, `ask` the user to press it) or `stop` \
+                     `game`; then fix what it reports and run it again.";
+        assert!(next.starts_with("It says why the program stopped: read it. To get past it, get the button") && next.contains(press), "{next}");
         assert!(!next.contains("Cancel") && !next.contains("Retry"), "{next}");
         assert!(next.contains("If only the user can decide, `ask` them, quoting the dialog."), "{next}");
         assert!(next.ends_with("`wait` again: a dialog is reported once."), "{next}");
         let kept = shown.next(Reach::Kept("game"));
-        assert!(kept.starts_with("It says why the program stopped: read it. It keeps running as service `game`. To get past it, press"), "{kept}");
+        assert!(kept.starts_with("It says why the program stopped: read it. It keeps running as service `game`. To get past it, get the button"), "{kept}");
         assert!(kept.contains("or `service stop` it;") && kept.ends_with("`service wait` again: a dialog is reported once."), "{kept}");
         let stopped = shown.next(Reach::Stopped);
         assert!(stopped.contains("The command was stopped, and the dialog went with it.") && !stopped.contains("\"op\""), "{stopped}");

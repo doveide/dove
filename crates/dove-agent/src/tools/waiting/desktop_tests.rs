@@ -431,7 +431,10 @@ fn start_ends_on_a_dialog_and_pressing_its_button_lets_the_service_finish() {
     assert!(text.starts_with("Started `app` (pid ") && text.contains("), but it is not ready. It is showing a dialog"), "{text}");
     let window = assert_dialog(&h, &started, "It");
     // The buttons are named, none is chosen for the agent.
-    let press_it = format!("with the `computer` tool ({{\"op\": \"click\", \"window\": {window}, \"element\": \"<the button's name>\"}})");
+    let press_it = format!(
+        "with the `computer` tool, if you have it: {{\"op\": \"click\", \"window\": {window}, \"element\": \"<the button's name>\"}}; \
+         without it, `ask` the user to press it)"
+    );
     assert!(text.contains(&press_it) && text.contains("or `stop` `app`") && !text.contains("\"element\": \"Retry\""), "{text}");
     let card = card_of(&started);
     assert_eq!(card.state, ServiceState::Waiting { on: "a click".into() });
@@ -701,7 +704,7 @@ fn a_command_that_shows_a_dialog_ends_the_call_and_runs_on_as_a_service() {
     assert!(text.starts_with("[Still running after ") && text.contains(&format!(", as service `{name}`: it is showing a dialog]\n")), "{text}");
     assert!(text.contains("starting"), "what it printed so far: {text}");
     let window = assert_dialog(&h, &output, "It");
-    assert!(text.contains(&format!("It keeps running as service `{name}`. To get past it, press the button that fits")), "{text}");
+    assert!(text.contains(&format!("It keeps running as service `{name}`. To get past it, get the button that fits pressed")), "{text}");
 
     let service = ServiceTool::new(services);
     let waited = h.run(&service, json!({ "op": "wait", "name": name, "timeout": 2 }));
