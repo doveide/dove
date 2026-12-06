@@ -695,7 +695,9 @@ fn drive(
     while let Ok(event) = smol::block_on(events.recv()) {
         out.event(&event);
         match &event {
-            Event::Status(Status::Idle) if !prompted => {
+            // A session dove's closing cut off takes the prompt too: the
+            // user goes on by hand, and the lead is told what was cut off.
+            Event::Status(Status::Idle | Status::Interrupted) if !prompted => {
                 prompted = true;
                 send()?;
             },

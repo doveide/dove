@@ -15,6 +15,7 @@
 //! short countdown ([`driving::heads_up`]): Not now fails the op. Off with
 //! `computer.headsUp: false` in `config.json`, and where no IDE shows it.
 
+pub(crate) mod dialog;
 pub mod driving;
 #[cfg(windows)]
 mod hotkey;
@@ -28,6 +29,7 @@ use std::sync::Mutex;
 use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
+pub use self::dialog::{Button, Picture};
 use super::{Concurrency, Tier, Tool, ToolCx, ToolOutput, ToolTier, util};
 
 /// One per agent: the heads-up it was last cleared for.

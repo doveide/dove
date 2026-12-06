@@ -157,6 +157,62 @@ pub(crate) fn text(parts: &[Part]) -> String {
     out
 }
 
+/// Lines picked in a diff to ask an agent about: lines of a file as a change
+/// left it, or as they were before it (lines the change removed, which the
+/// file no longer holds).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Quote {
+    pub excerpt: Excerpt,
+    /// The lines are the file's before the change.
+    pub before: bool,
+}
+
+impl Quote {
+    /// Lines `rows` (0-based) of `text`: what `path` holds after the change,
+    /// or held `before` it. `None` when `text` has no such lines.
+    pub(crate) fn of(path: &str, text: &str, rows: Range<usize>, before: bool, language: &str) -> Option<Self> {
+        let lines: Vec<&str> = text.lines().skip(rows.start).take(rows.len()).collect();
+        if lines.is_empty() || lines.len() < rows.len() {
+            return None;
+        }
+        Some(Self {
+            excerpt: Excerpt {
+                path: path.to_owned(),
+                first: rows.start + 1,
+                last: rows.end,
+                language: language.to_owned(),
+                code: lines.join("\n"),
+                marked: None,
+                labelled: !before,
+            },
+            before,
+        })
+    }
+
+    /// As the agent gets it: "Lines a-b of `path`:" and the lines, or for
+    /// removed ones "Before the change, `path:a-b`:".
+    pub(crate) fn parts(&self) -> Vec<Part> {
+        let lines = Part::Lines(self.excerpt.clone());
+        if self.before {
+            let Excerpt { path, first, last, .. } = &self.excerpt;
+            vec![Part::Text(format!("\nBefore the change, `{path}:{first}-{last}`:\n\n")), lines]
+        } else {
+            vec![lines]
+        }
+    }
+}
+
+/// `typed` with `quotes` under it, as it is sent.
+pub(crate) fn with_quotes(mut typed: String, quotes: &[Quote]) -> String {
+    for quote in quotes {
+        if !typed.is_empty() && !typed.ends_with('\n') {
+            typed.push('\n');
+        }
+        typed.push_str(&text(&quote.parts()));
+    }
+    typed
+}
+
 /// Mark in each excerpt the line the question names (`used at
 /// tests/queue_test.cpp:6`), when it names one inside it.
 fn mark(parts: &mut [Part]) {
@@ -593,5 +649,36 @@ mod tests {
         assert_eq!(shown_rows(30, Some(20), false), 14..26);
         assert_eq!(shown_rows(30, Some(29), false), 18..30);
         assert_eq!(shown_rows(30, Some(20), true), 0..30);
+    }
+
+    const FILE: &str = "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n\nfn main() {}\n";
+
+    #[test]
+    fn picked_lines_are_quoted_with_their_file_and_numbers() {
+        let quote = Quote::of("src/area.rs", FILE, 0..3, false, "rust").unwrap();
+        assert_eq!((quote.excerpt.first, quote.excerpt.last), (1, 3));
+        assert_eq!(quote.excerpt.code, "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}");
+        let sent = with_quotes("Why not checked_mul?".into(), std::slice::from_ref(&quote));
+        assert_eq!(sent, "Why not checked_mul?\n\nLines 1-3 of `src/area.rs`:\n\n```rust\nfn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n```\n");
+        // The chat folds them back into a chip under the question.
+        assert_eq!(parse(&sent), [Part::Text("Why not checked_mul?\n".into()), Part::Lines(quote.excerpt.clone())]);
+        // One line, the last one, and lines the text does not have.
+        let one = Quote::of("src/area.rs", FILE, 4..5, false, "rust").unwrap();
+        assert_eq!((one.excerpt.first, one.excerpt.last, one.excerpt.code.as_str()), (5, 5, "fn main() {}"));
+        assert_eq!(Quote::of("src/area.rs", FILE, 4..7, false, "rust"), None);
+        assert_eq!(Quote::of("src/area.rs", FILE, 9..10, false, "rust"), None);
+        assert_eq!(Quote::of("src/area.rs", "", 0..1, false, "rust"), None);
+    }
+
+    #[test]
+    fn removed_lines_say_they_are_from_before_the_change() {
+        let quote = Quote::of("src/area.rs", FILE, 1..2, true, "rust").unwrap();
+        let sent = with_quotes(String::new(), std::slice::from_ref(&quote));
+        assert_eq!(sent, "\nBefore the change, `src/area.rs:2-2`:\n\n```rust\n    w * h\n```\n");
+        assert_eq!(parse(&sent), [Part::Text("\nBefore the change, `src/area.rs:2-2`:\n\n".into()), Part::Lines(quote.excerpt.clone())]);
+        // Several quotes follow one another, each under its own label.
+        let after = Quote::of("src/area.rs", FILE, 4..5, false, "rust").unwrap();
+        let both = with_quotes("Keep this?".into(), &[quote.clone(), after.clone()]);
+        assert_eq!(parse(&both).iter().filter(|part| part.is_context()).collect::<Vec<_>>(), [&Part::Lines(quote.excerpt), &Part::Lines(after.excerpt)]);
     }
 }

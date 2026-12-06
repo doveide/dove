@@ -68,6 +68,7 @@ use crate::settings::Settings;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
+    cli::attach_console();
     println!(
         "dove {}\n\nUsage: dove [--new-instance] [--foreground] [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, restore and save nothing\n  --foreground    start dove in this terminal and wait for it",
         VERSION
@@ -86,6 +87,7 @@ fn folder_argument(path: PathBuf) -> PathBuf {
     if path.is_dir() {
         return workspace::dunce_canonical(&path);
     }
+    cli::attach_console();
     eprintln!("dove: {} is not a folder", path.display());
     std::process::exit(2);
 }
@@ -113,6 +115,7 @@ fn main() {
         usage();
     }
     if args.version {
+        cli::attach_console();
         println!("dove {VERSION}");
         std::process::exit(0);
     }

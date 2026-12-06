@@ -20,8 +20,8 @@ const LINE_MAX: usize = 120;
 pub enum Phase {
     /// Starting or at work.
     Running,
-    /// Blocked: on you (an approval) or on other agents (`wait_agents`,
-    /// `inbox`, `ask_agent`).
+    /// Blocked: on you (an approval, or a Resume after dove's closing cut
+    /// it off) or on other agents (`wait_agents`, `inbox`, `ask_agent`).
     Waiting,
     /// Finished, failed or stopped.
     Done,
@@ -44,6 +44,8 @@ pub enum WorkerChip {
     Done,
     Failed,
     Stopped,
+    /// dove closed while it worked: it goes on when its lead is resumed.
+    Interrupted,
 }
 
 impl WorkerChip {
@@ -61,6 +63,7 @@ impl WorkerChip {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
         }
     }
 
@@ -69,7 +72,7 @@ impl WorkerChip {
     pub fn color(self, t: &Tokens) -> Hsla {
         match self {
             Self::Starting | Self::Working | Self::Editing | Self::Running | Self::Reading => t.accent,
-            Self::Tests | Self::Review => t.warning,
+            Self::Tests | Self::Review | Self::Interrupted => t.warning,
             Self::Done => t.status_done,
             Self::Failed => t.danger,
             Self::Waiting | Self::Stopped => t.text_muted,
@@ -215,6 +218,8 @@ fn state(agent: &Subagent) -> (Phase, WorkerChip) {
         Status::Starting => (Phase::Running, WorkerChip::Starting),
         Status::NeedsYou => (Phase::Waiting, WorkerChip::Review),
         Status::Done => (Phase::Done, WorkerChip::Done),
+        // Not finished: it stays listed until it goes on.
+        Status::Interrupted => (Phase::Waiting, WorkerChip::Interrupted),
         Status::Failed(_) => (Phase::Done, WorkerChip::Failed),
         Status::Idle | Status::Exited => (Phase::Done, WorkerChip::Stopped),
         Status::Working => match agent.activity.as_deref().map(Call::parse) {
@@ -294,6 +299,7 @@ fn line(agent: &Subagent, chip: WorkerChip, messages: &[FlockMessage]) -> String
             return result.map_or_else(|| "done".into(), clip);
         }
         Status::Idle | Status::Exited => return "stopped".into(),
+        Status::Interrupted => return "interrupted · resumes with its lead".into(),
         Status::Starting => return "starting…".into(),
         Status::NeedsYou | Status::Working => {}
     }
@@ -423,6 +429,21 @@ mod tests {
         assert_eq!(row("Budget"), (WorkerChip::Failed, "no such file"));
         assert_eq!(row("Json").0, WorkerChip::Reading);
         assert_eq!(row("Worker").1, humanize_activity("edit: render/queue.cpp"));
+    }
+
+    #[test]
+    fn an_agent_doves_closing_cut_off_reads_interrupted_and_stays_listed() {
+        let agents = vec![
+            agent("Cut", Status::Interrupted, Some("$ cargo test"), None),
+            agent("Docs", Status::Done, None, None),
+        ];
+        // Folding the finished ones keeps it: it is not finished.
+        let list = workers(&agents, &[], true);
+        assert_eq!(names(&list, &agents), vec![("Cut", 1)]);
+        assert_eq!((list.rows[0].chip, list.rows[0].line.as_str()), (WorkerChip::Interrupted, "interrupted · resumes with its lead"));
+        assert_eq!(WorkerChip::Interrupted.label(), "interrupted");
+        assert_eq!((list.running, list.finished), (0, 1), "it is not at work, nor one of the finished");
+        assert!(dots(&agents).is_empty(), "no dot says it runs");
     }
 
     #[test]

@@ -170,6 +170,25 @@ fn static_block(p: &PromptInputs) -> String {
          - When something fails, read the error and work out why before you try again: the same call made again \
          fails the same way.\n"
     );
+    if p.has("bash") {
+        s.push_str(
+            "- A program you run can stop for a person: it asks a question, or sits there doing nothing. The tool's \
+             result then says what it is waiting for. That is a failure like any other: get past it (answer it, or \
+             stop the program), fix what made it ask or stall, and run it again.",
+        );
+        // Listed, or run on demand through `tool`.
+        if p.has("computer") || p.on_demand.iter().any(|spec| spec.name == "computer") {
+            s.push_str(
+                " A dialog it puts up (a message box, an assertion, an installer's page) ends the wait the same way, with \
+                 its text, its buttons and a picture: read it, then press a button with `computer` or stop the program.",
+            );
+        }
+        s.push_str(if p.has("ask") {
+            " When only the user can answer, `ask` them, quoting the question, instead of waiting.\n"
+        } else {
+            "\n"
+        });
+    }
     s.push_str(if p.has("ask") {
         "- When a choice is the user's to make (designs with different costs, a step that can't be undone, access \
          you lack), ask with `ask`. What the code, the docs or the history can tell you, find out yourself.\n"
@@ -650,6 +669,23 @@ mod tests {
         assert!(!tools.contains("shell text tools") && !tools.contains("`plan`") && tools.contains("`edit`"));
         let checks = section(&prompt, CHECKS).unwrap();
         assert!(!checks.contains("$TMPDIR") && !checks.contains("pip install"), "scratch and installs are for shells");
+        // Only an agent that runs programs meets one that stops for a person.
+        let stops = "A program you run can stop for a person";
+        let approach = section(&full, APPROACH).unwrap();
+        assert!(approach.contains(stops) && approach.contains("`ask` them, quoting the question"), "{approach}");
+        assert!(!section(&prompt, APPROACH).unwrap().contains(stops));
+        // The dialog a program puts up, where there is a tool to press its
+        // button with (listed, or run on demand).
+        let dialogs = "A dialog it puts up";
+        assert!(!approach.contains(dialogs), "{approach}");
+        let said = "press a button with `computer` or stop the program. When only";
+        let listed = PromptInputs { tools: inputs("/w", false).tools.into_iter().chain([tool("computer")]).collect(), ..inputs("/w", false) };
+        let on_demand = PromptInputs { on_demand: vec![tool("computer")], ..inputs("/w", false) };
+        for driving in [listed, on_demand] {
+            let prompt = build_system_prompt(&driving).remove(0);
+            let approach = section(&prompt, APPROACH).unwrap();
+            assert!(approach.contains(dialogs) && approach.contains(said), "{approach}");
+        }
         let none = PromptInputs { tools: Vec::new(), ..inputs("/w", false) };
         assert!(section(&build_system_prompt(&none)[0], TOOLS).is_none());
         let ask = section(&full, APPROACH).unwrap();

@@ -1156,7 +1156,7 @@ impl Workspace {
 
     /// Whether anything floats over the panes: a sheet, a popover, the dock
     /// menu, the nest, or the Projects sheet or host switcher.
-    fn overlay_open(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn overlay_open(&self, window: &Window, cx: &App) -> bool {
         self.palette.read(cx).is_open()
             || self.settings_sheet.read(cx).is_visible()
             || self.nest.read(cx).is_visible()
@@ -3337,19 +3337,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Everyone's whole change is "what the session did": its lead's
+        // change until there are workers, with the review the watch view
+        // writes in.
+        let whole = who == crate::changes::Who::Everyone && span == crate::changes::Span::Session;
         let mut pending = Some((session, who));
         let pane = self.show_pane(
             DockPlacement::Center,
             |deps, window, cx| {
                 let (session, who) = pending.take().expect("the pane is built once");
-                ChangesView::agent(deps, session, who, span, window, cx)
+                if whole { ChangesView::session(deps, session, window, cx) } else { ChangesView::agent(deps, session, who, span, window, cx) }
             },
             window,
             cx,
         );
         // A pane that was there already shows the agent's change.
         if let Some((session, who)) = pending {
-            pane.update(cx, |pane, cx| pane.show_agent(session, who, span, window, cx));
+            pane.update(cx, |pane, cx| if whole { pane.show_session(session, window, cx) } else { pane.show_agent(session, who, span, window, cx) });
         }
         self.focus_panel(PanelId::from(pane.entity_id()), window, cx);
     }

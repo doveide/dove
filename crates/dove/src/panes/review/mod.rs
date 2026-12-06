@@ -21,8 +21,10 @@
 //!
 //! A git comparison's review lives beside its repository, an agent's
 //! change's beside dove's sessions, or in memory for a session with no saved
-//! id ([`store`]); each is read when the pane opens the change and written a
-//! moment after each change to a thread (at once if the pane closes first).
+//! id ([`store`]); each is read when it is first opened and written a
+//! moment after each change to a thread. The review itself is one
+//! [`ReviewDoc`] per store, whichever views show it ([`doc`]): this
+//! module's [`ReviewThreads`] is one view of it, on one diff.
 //!
 //! # The agents
 //!
@@ -37,10 +39,13 @@
 
 mod bar;
 mod card;
+mod doc;
 mod lanes;
 mod link;
 mod list;
 mod store;
+#[cfg(test)]
+mod tests;
 
 use std::{
     cell::RefCell,
@@ -53,7 +58,7 @@ use std::{
 };
 
 use dove_agents::Attachment;
-use dove_diff::{Diff, DiffOptions, Side};
+use dove_diff::Side;
 use dove_review::{Agent, Anchor, Marker, Refused, Review, Sent, ThreadFilter, ThreadId, ThreadState, Timestamp};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, TextareaState};
@@ -62,16 +67,19 @@ use gpui_kit::*;
 use crate::{
     actions::secondary,
     agents::{AgentSession, AgentStore},
-    changes::{ChangeSet, ChangeSetEvent, FileId, FileStatus, SideText, Span, Who},
+    changes::{Actions, ChangeSet, ChangeSetEvent, FileId, FileStatus, SideText, Span},
     chrome::confirm::Confirm,
     motion,
     panes::{
         agent::composer::{Composer as AgentComposer, ComposerDeps, ComposerEvent, SteerBox},
-        diff_surface::{DiffSurface, HostLine, HostSlots, LaneCell},
+        diff_surface::{DiffSurface, HostLine, HostSlots, KeepEverything, LaneCell},
     },
 };
 pub(crate) use card::{SPLIT_CODE, Tone, UNIFIED_CODE, action, badge};
 use lanes::{LaneIndex, marker_line};
+pub(crate) use doc::{ReviewDoc, agent_store, has_threads};
+use doc::DocEvent;
+pub(crate) use link::{pass_on_request, send_to_worker};
 pub(crate) use store::Store;
 
 /// The review's keys: they work anywhere in the Changes pane.
@@ -189,17 +197,21 @@ pub(crate) enum ApplyCheck {
     Unavailable(SharedString),
 }
 
-/// The threads of the change a Changes pane shows.
+/// The threads of the change a view shows (the Changes pane, or an agent's
+/// watch view), on that view's diff. The review is the [`ReviewDoc`]'s;
+/// what is here is how this view draws it and what is being written in it.
 pub(crate) struct ReviewThreads {
+    /// This entity, to tell it from the other views of its review.
+    me: EntityId,
     set: Entity<ChangeSet>,
     surface: WeakEntity<DiffSurface>,
-    review: Review,
-    store: Option<Store>,
-    /// The saved review was read: nothing is written before, so a slow read
-    /// cannot be overwritten by an empty review.
-    loaded: bool,
-    /// Per path: the text of the new side the anchors count lines of.
-    bases: HashMap<String, Arc<str>>,
+    /// The review, which every view of it shares.
+    doc: Entity<ReviewDoc>,
+    /// The threads as the review last had them: what this view draws.
+    /// Never changed here ([`Self::edit`] changes the review's own).
+    review: Arc<Review>,
+    /// What the saved review held is drawn, and the reviewers followed.
+    ready: bool,
     paths: HashMap<FileId, SharedString>,
     ids: HashMap<String, FileId>,
     lanes: HashMap<(FileId, Side), LaneIndex>,
@@ -220,19 +232,7 @@ pub(crate) struct ReviewThreads {
     checks: HashMap<ThreadId, ApplyCheck>,
     list_focus: FocusHandle,
     list_scroll: ScrollHandle,
-    saving: Option<Task<()>>,
-    /// A change to a thread waits for `saving` to write it: a pane closed
-    /// before then writes it as it goes.
-    unsaved: bool,
-    loading: Option<Task<()>>,
     syncs: HashMap<FileId, Task<()>>,
-    /// Where a new agent session starts: the project's folder.
-    root: PathBuf,
-    /// Messages about threads whose answers are still coming ([`link`]).
-    flights: Vec<link::Flight>,
-    /// Sessions started for agents a thread was addressed to as "another
-    /// agent", by the agent's id.
-    started: HashMap<String, Entity<AgentSession>>,
     /// The field under a sent thread: add to it, steer, or reply, with
     /// attachments as in a chat; with the placeholder it shows.
     replies: HashMap<ThreadId, (Entity<AgentComposer>, Subscription, String)>,
@@ -241,8 +241,6 @@ pub(crate) struct ReviewThreads {
     _findings: Option<Subscription>,
     /// A repaint a second while an agent works (the bar's timer).
     ticker: Option<Task<()>>,
-    /// A repaint once "sending" has had its moment.
-    sending_timer: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -279,24 +277,25 @@ pub(crate) fn to_diff_side(side: dove_review::Side) -> Side {
 
 impl ReviewThreads {
     pub fn new(set: Entity<ChangeSet>, surface: &Entity<DiffSurface>, store: Option<Store>, root: PathBuf, cx: &mut Context<Self>) -> Self {
+        let session = set.read(cx).agent_session().map(|(session, _)| session.clone());
+        let doc = ReviewDoc::open(store, session, root, cx);
         let subscriptions = vec![
             cx.subscribe(&set, Self::on_set),
-            cx.on_release(|this: &mut Self, _| {
-                if this.unsaved
-                    && let Some((store, json, bases)) = this.snapshot()
-                    && let Err(err) = store.save(&json, &bases)
-                {
-                    log::warn!("review: could not save: {store}: {err}");
-                }
+            cx.subscribe(&doc, Self::on_doc),
+            // The bar's "sending" and what a working agent is doing.
+            cx.observe(&doc, |this, _, cx| {
+                this.tick(cx);
+                cx.notify();
             }),
+            cx.on_release(Self::released),
         ];
         let mut this = Self {
+            me: cx.entity_id(),
             set,
             surface: surface.downgrade(),
-            review: Review::new(),
-            store,
-            loaded: false,
-            bases: HashMap::new(),
+            review: doc.read(cx).review().clone(),
+            doc,
+            ready: false,
             paths: HashMap::new(),
             ids: HashMap::new(),
             lanes: HashMap::new(),
@@ -311,24 +310,17 @@ impl ReviewThreads {
             checks: HashMap::new(),
             list_focus: cx.focus_handle(),
             list_scroll: ScrollHandle::new(),
-            saving: None,
-            unsaved: false,
-            loading: None,
             syncs: HashMap::new(),
-            root,
-            flights: Vec::new(),
-            started: HashMap::new(),
             replies: HashMap::new(),
             findings_read: 0,
             _findings: None,
             ticker: None,
-            sending_timer: None,
             _subscriptions: subscriptions,
         };
         this.index_files(cx);
         // Reviewer findings are read once the saved review is in: threads
         // made before it would keep it from being restored.
-        this.load(cx);
+        this.loaded(cx);
         this
     }
 
@@ -351,6 +343,86 @@ impl ReviewThreads {
         &self.review
     }
 
+    /// The review this is a view of.
+    #[cfg(test)]
+    pub fn doc(&self) -> &Entity<ReviewDoc> {
+        &self.doc
+    }
+
+    /// Whether something is being written in this view: a comment, or an
+    /// answer in the field under a thread.
+    pub fn is_writing(&self, window: &Window, cx: &App) -> bool {
+        self.composer.is_some() || self.replies.values().any(|(field, ..)| field.focus_handle(cx).contains_focused(window, cx))
+    }
+
+    /// Change the review's threads; this view draws the result at once,
+    /// the others as soon as its update is over.
+    fn edit<R>(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Review) -> R) -> R {
+        let result = self.doc.update(cx, |doc, cx| doc.edit(cx, change));
+        self.review = self.doc.read(cx).review().clone();
+        result
+    }
+
+    fn on_doc(&mut self, _: Entity<ReviewDoc>, event: &DocEvent, cx: &mut Context<Self>) {
+        match event {
+            DocEvent::Notice(text) => cx.emit(ReviewEvent::Notice(text.clone())),
+            DocEvent::Loaded => self.loaded(cx),
+            DocEvent::Changed => self.took(cx),
+        }
+    }
+
+    /// The review changed: draw what it holds now. A change this view made
+    /// is drawn already.
+    fn took(&mut self, cx: &mut Context<Self>) {
+        let (review, writer) = {
+            let doc = self.doc.read(cx);
+            (doc.review().clone(), self.composer.as_ref().and_then(|composer| doc.writer(composer.thread)))
+        };
+        let drawn = Arc::ptr_eq(&self.review, &review);
+        self.review = review;
+        // A comment being written here stays open while it is still a
+        // draft and no other view took it up.
+        if let Some(id) = self.composer.as_ref().map(|composer| composer.thread)
+            && !(writer == Some(self.me) && self.review.thread(id).is_some_and(|thread| thread.state == ThreadState::Draft))
+        {
+            self.composer = None;
+            if let Some(surface) = self.surface() {
+                surface.update(cx, |surface, cx| surface.set_commenting(None, cx));
+            }
+        } else if drawn {
+            return;
+        }
+        self.refresh_lanes(cx);
+        self.checks.clear();
+        if let Some(surface) = self.surface() {
+            surface.update(cx, |surface, cx| surface.host_changed(None, cx));
+        }
+        self.tick(cx);
+        cx.notify();
+    }
+
+    /// This view closes with a comment being written: a draft with words
+    /// in it is kept as one line, an empty one goes.
+    fn released(&mut self, cx: &mut App) {
+        let Some(id) = self.composer.take().map(|composer| composer.thread) else {
+            return;
+        };
+        let me = self.me;
+        self.doc.update(cx, |doc, cx| {
+            if doc.writer(id) != Some(me) || !doc.review().thread(id).is_some_and(|thread| thread.state == ThreadState::Draft) {
+                return;
+            }
+            doc.edit(cx, |review| {
+                let empty = review.thread(id).and_then(|thread| thread.comments.last()).is_none_or(|comment| comment.body.trim().is_empty() && comment.suggestion.is_none());
+                if empty {
+                    let _ = review.discard(id);
+                } else {
+                    let _ = review.keep_draft(id);
+                }
+            });
+        });
+    }
+
     /// How many threads `path` has, and whether one of them waits for the
     /// user's check.
     pub fn count_on(&self, path: &str) -> (usize, bool) {
@@ -365,60 +437,57 @@ impl ReviewThreads {
         cx.emit(ReviewEvent::Notice(text.into()));
     }
 
+    /// Whether a message to `agent` can go now, and if not, why.
+    fn reachable(&self, agent: &Agent, cx: &App) -> Result<(), SharedString> {
+        self.doc.read(cx).reachable(agent, cx)
+    }
+
+    /// Deliver `message` ([`ReviewDoc::deliver`]): the review follows the
+    /// agent's answer, whatever becomes of this view.
+    fn deliver(&mut self, message: dove_review::Outgoing, follow: bool, attachments: Vec<Attachment>, cx: &mut Context<Self>) -> Result<(), SharedString> {
+        let delivered = self.doc.update(cx, |doc, cx| doc.deliver(message, follow, attachments, cx));
+        self.review = self.doc.read(cx).review().clone();
+        delivered
+    }
+
+    /// Stop the agent working on thread `id`: its turn is cancelled and
+    /// the threads it was on are open again.
+    fn stop_agent(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        self.doc.update(cx, |doc, cx| doc.stop_agent(id, cx));
+        self.review = self.doc.read(cx).review().clone();
+        self.changed(None, cx);
+    }
+
     /// The path and id of every file of the change.
-    fn index_files(&mut self, cx: &App) {
-        let set = self.set.read(cx);
-        self.paths = set.files().iter().map(|file| (file.id, file.display.clone())).collect();
-        self.ids = set.files().iter().map(|file| (file.display.to_string(), file.id)).collect();
-        for file in set.files() {
-            self.review.set_file_removed(&file.display, file.status == FileStatus::Deleted);
-        }
+    fn index_files(&mut self, cx: &mut Context<Self>) {
+        let files: Vec<(FileId, SharedString, bool)> = self.set.read(cx).files().iter().map(|file| (file.id, file.display.clone(), file.status == FileStatus::Deleted)).collect();
+        self.paths = files.iter().map(|(id, path, _)| (*id, path.clone())).collect();
+        self.ids = files.iter().map(|(id, path, _)| (path.to_string(), *id)).collect();
+        self.doc.update(cx, |doc, cx| {
+            for (_, path, removed) in &files {
+                doc.mark_removed(path, *removed, cx);
+            }
+        });
+        self.review = self.doc.read(cx).review().clone();
     }
 
-    /// Read the saved review, off the UI thread, then follow the reviewers.
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
-            self.loaded = true;
-            self.follow_findings(cx);
+    /// Once the saved review is read: draw it, anchor it on what the files
+    /// hold now, and follow the reviewers.
+    fn loaded(&mut self, cx: &mut Context<Self>) {
+        if self.ready || !self.doc.read(cx).loaded() {
             return;
-        };
-        let read = cx.background_executor().spawn(async move { store.load() });
-        self.loading = Some(cx.spawn(async move |this, cx| {
-            let saved = read.await;
-            let _ = this.update(cx, |this, cx| this.restored(saved, cx));
-        }));
-    }
-
-    fn restored(&mut self, saved: Result<store::Saved, String>, cx: &mut Context<Self>) {
-        self.loaded = true;
-        match saved {
-            Ok(saved) if self.review.threads().is_empty() => {
-                self.review = saved.review;
-                self.bases = saved.bases;
-                self.index_files(cx);
-                // No composer is open after a restart: drafts are kept.
-                let open: Vec<ThreadId> = self.review.threads().iter().filter(|thread| thread.state == ThreadState::Draft && !thread.kept).map(|thread| thread.id).collect();
-                for id in open {
-                    let _ = self.review.keep_draft(id);
-                }
-                // Nothing follows an agent's work across a restart: what it
-                // was working on is sent and waits for it again.
-                let working: Vec<ThreadId> = self.review.threads().iter().filter(|thread| thread.state == ThreadState::Working).map(|thread| thread.id).collect();
-                for id in working {
-                    let _ = self.review.stop(id);
-                }
-            }
-            Ok(_) => log::warn!("review: threads were written before the saved review was read; it is not restored"),
-            Err(message) => {
-                log::warn!("review: {message}");
-                self.notice(format!("The saved review could not be read: {message}"), cx);
-            }
         }
+        self.ready = true;
+        self.index_files(cx);
         self.changed(None, cx);
         // The files may have moved on since: anchor on what they hold now.
-        let files: Vec<FileId> = self.ids.values().copied().collect();
-        for file in files {
-            self.sync_file(file, cx);
+        // While part of an agent's change is shown, the threads stay
+        // counted on the whole of it (as in `on_set`).
+        if !self.set.read(cx).shows_part() {
+            let files: Vec<FileId> = self.ids.values().copied().collect();
+            for file in files {
+                self.sync_file(file, cx);
+            }
         }
         self.follow_findings(cx);
     }
@@ -458,61 +527,37 @@ impl ReviewThreads {
                 SideText::Unknown | SideText::Binary { .. } => return,
             };
             let _ = this.update(cx, |this, cx| {
-                // An edit while an agent answers threads on the file names
-                // them; an agent's edit keeps the number it has in the change.
-                let names = this.answering(&path);
+                // An agent's edit keeps the number it has in the change.
                 let edit = this.set.read(cx).last_edit_of(file).map(|edit| u32::try_from(edit).unwrap_or(u32::MAX));
-                this.rebase(Some(file), &path, text, &names, edit, cx);
+                this.rebase(Some(file), &path, text, edit, cx);
             });
         });
         self.syncs.insert(file, task);
     }
 
     /// `path` holds `text` now, after edit number `edit` (the next one when
-    /// `None`): remap its threads from the base to it, following `names`.
-    fn rebase(&mut self, file: Option<FileId>, path: &str, text: Arc<str>, names: &[ThreadId], edit: Option<u32>, cx: &mut Context<Self>) {
+    /// `None`): the review remaps its threads from the base to it.
+    fn rebase(&mut self, file: Option<FileId>, path: &str, text: Arc<str>, edit: Option<u32>, cx: &mut Context<Self>) {
         // What Apply and Undo offer is worked out against the file as it is.
         self.checks.clear();
-        let base = self.bases.get(path).cloned();
-        match base {
-            None => {
-                self.bases.insert(path.to_owned(), text);
-                self.save(cx);
-            }
-            Some(base) if *base == *text => cx.notify(),
-            Some(base) => {
-                let diff = Diff::new(&base, &text, &DiffOptions::default());
-                let edit = edit.unwrap_or_else(|| self.next_edit(cx));
-                // An answering agent's edit names the threads whose lines it
-                // changed: those follow the new code and list the edit.
-                let names: Vec<ThreadId> = names
-                    .iter()
-                    .copied()
-                    .filter(|id| {
-                        self.review.thread(*id).is_some_and(|thread| {
-                            let known = thread.anchor.range.start.min(diff.old_lines().len())..thread.anchor.range.end.min(diff.old_lines().len());
-                            matches!(diff.map_range(Side::Old, known), dove_diff::RangeMapping::Changed { .. })
-                        })
-                    })
-                    .collect();
-                let moved = self.review.remap(path, &diff, &text, edit, &names);
-                if !moved.is_empty() {
-                    log::info!("review: {} thread(s) of {path} moved with the file", moved.len());
-                }
-                self.bases.insert(path.to_owned(), text);
-                // A composer stays on its lines.
-                if let Some(composer) = &self.composer
-                    && let Some(thread) = self.review.thread(composer.thread)
-                    && thread.anchor.path == path
-                {
-                    let commenting = file.map(|file| (file, to_diff_side(thread.anchor.side), thread.anchor.range.clone()));
-                    if let Some(surface) = self.surface() {
-                        surface.update(cx, |surface, cx| surface.set_commenting(commenting, cx));
-                    }
-                }
-                self.changed(file, cx);
+        let edit = edit.unwrap_or_else(|| self.next_edit(cx));
+        let moved = self.doc.update(cx, |doc, cx| doc.rebase(path, text, edit, cx));
+        self.review = self.doc.read(cx).review().clone();
+        if !moved {
+            cx.notify();
+            return;
+        }
+        // A composer stays on its lines.
+        if let Some(composer) = &self.composer
+            && let Some(thread) = self.review.thread(composer.thread)
+            && thread.anchor.path == path
+        {
+            let commenting = file.map(|file| (file, to_diff_side(thread.anchor.side), thread.anchor.range.clone()));
+            if let Some(surface) = self.surface() {
+                surface.update(cx, |surface, cx| surface.set_commenting(commenting, cx));
             }
         }
+        self.changed(file, cx);
     }
 
     /// The number of the last edit anchors count lines after.
@@ -533,14 +578,14 @@ impl ReviewThreads {
         self.edit_count(cx) + 1
     }
 
-    /// The threads changed: the lane, the rows, the counts.
+    /// The threads changed: the lane, the rows, the counts of this view.
     fn changed(&mut self, file: Option<FileId>, cx: &mut Context<Self>) {
         self.refresh_lanes(cx);
         self.checks.clear();
         if let Some(surface) = self.surface() {
             surface.update(cx, |surface, cx| surface.host_changed(file, cx));
         }
-        self.save(cx);
+        self.tick(cx);
         cx.notify();
     }
 
@@ -577,37 +622,6 @@ impl ReviewThreads {
         self.lanes = by_lane.into_iter().map(|(lane, threads)| (lane, LaneIndex::new(threads))).collect();
         *self.rows.borrow_mut() = rows;
     }
-
-    /// Write the review a moment from now.
-    fn save(&mut self, cx: &mut Context<Self>) {
-        if !self.loaded || self.store.is_none() {
-            return;
-        }
-        self.unsaved = true;
-        self.saving = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_PAUSE).await;
-            let Ok(Some((store, json, bases))) = this.update(cx, |this, _| {
-                this.unsaved = false;
-                this.snapshot()
-            }) else {
-                return;
-            };
-            let written = cx.background_executor().spawn(async move { store.save(&json, &bases).map_err(|err| format!("{store}: {err}")) }).await;
-            if let Err(message) = written {
-                log::warn!("review: could not save: {message}");
-            }
-        }));
-    }
-
-    /// What [`Self::save`] writes: where, the review, and the texts of the
-    /// files that still have threads.
-    fn snapshot(&self) -> Option<(Store, String, HashMap<String, Arc<str>>)> {
-        let store = self.store.clone()?;
-        let json = self.review.to_json().ok()?;
-        let bases = self.bases.iter().filter(|(path, _)| self.review.threads().iter().any(|thread| &thread.anchor.path == *path)).map(|(path, text)| (path.clone(), text.clone())).collect();
-        Some((store, json, bases))
-    }
-
     /// Who a new comment on `path` goes to: the agent whose change this is
     /// (for everyone's change, the worker that edited the file last, else
     /// the lead), else a new Flock session.
@@ -615,16 +629,9 @@ impl ReviewThreads {
         let set = self.set.read(cx);
         if let Some((session, who)) = set.agent_session() {
             let lead = session.read(cx).info().name.to_string();
-            let name = match who {
-                Who::Worker(name) => name.to_string(),
-                Who::Lead => lead,
-                Who::Everyone => path
-                    .and_then(|path| self.ids.get(path))
-                    .and_then(|&file| set.file(file))
-                    .and_then(|file| file.agents.iter().rev().find(|agent| ***agent != *lead).map(|agent| agent.to_string()))
-                    .unwrap_or(lead),
-            };
-            return Agent::new(link::agent_id(session, &name, cx), name);
+            let edited_by = path.and_then(|path| self.ids.get(path)).and_then(|&file| set.file(file)).map(|file| file.agents.as_slice()).unwrap_or_default();
+            let name = link::author_of(who, edited_by, &lead);
+            return Agent::new(link::agent_id(session, name, cx), name);
         }
         Agent::new(link::NEW_SESSION, dove_agents::native::NAME)
     }
@@ -650,7 +657,7 @@ impl ReviewThreads {
     }
 
     fn address_to(&mut self, id: ThreadId, agent: Agent, cx: &mut Context<Self>) {
-        match self.review.address_to(id, agent) {
+        match self.edit(cx, |review| review.address_to(id, agent)) {
             Ok(()) => self.changed(self.file_of(id), cx),
             Err(refused) => self.notice(refused.to_string(), cx),
         }
@@ -693,15 +700,20 @@ impl ReviewThreads {
             return;
         };
         self.close_composer(window, cx);
-        let id = self.review.next_id();
         let anchor = Anchor::capture(path.clone(), to_review_side(side), lines, &text, self.edit_count(cx));
         let to = self.address(Some(&path), cx);
-        if let Err(refused) = self.review.start_draft(id, anchor, to, now()) {
-            self.notice(refused.to_string(), cx);
-            return;
-        }
+        // The id is the review's next one as it is now, whatever another
+        // view added since this one last drew it.
+        let started = self.edit(cx, |review| {
+            let id = review.next_id();
+            review.start_draft(id, anchor, to, now()).map(|_| id)
+        });
+        let id = match started {
+            Ok(id) => id,
+            Err(refused) => return self.notice(refused.to_string(), cx),
+        };
         if let Some(new) = new {
-            self.bases.entry(path).or_insert(new);
+            self.doc.update(cx, |doc, cx| doc.set_base(&path, new, false, cx));
         }
         self.current = Some(id);
         self.open_composer(id, window, cx);
@@ -757,8 +769,7 @@ impl ReviewThreads {
         let subscription = cx.subscribe_in(&body, window, move |this, input, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
                 let value = input.read(cx).value().to_string();
-                if this.review.edit_body(id, value).is_ok() {
-                    this.save(cx);
+                if this.edit(cx, |review| review.edit_body(id, value)).is_ok() {
                     cx.notify();
                 }
             }
@@ -767,6 +778,9 @@ impl ReviewThreads {
             _ => {}
         });
         self.composer = Some(Composer { thread: id, body: body.clone(), suggestion: None, shown: Instant::now(), _subscriptions: vec![subscription] });
+        // A comment is written in one view at a time: this one, now.
+        let me = self.me;
+        self.doc.update(cx, |doc, cx| doc.write_in(id, me, cx));
         if let Some(text) = suggestion_text {
             self.open_suggestion(id, text, false, window, cx);
         }
@@ -783,9 +797,8 @@ impl ReviewThreads {
         let subscription = cx.subscribe(&input, move |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let value = input.read(cx).value().to_string();
-                if this.review.set_suggestion(id, Some(value)).is_ok() {
+                if this.edit(cx, |review| review.set_suggestion(id, Some(value))).is_ok() {
                     this.checks.remove(&id);
-                    this.save(cx);
                     cx.notify();
                 }
             }
@@ -812,9 +825,9 @@ impl ReviewThreads {
         {
             let empty = thread.comments.last().is_none_or(|comment| comment.body.trim().is_empty() && comment.suggestion.is_none());
             if empty {
-                let _ = self.review.discard(id);
+                let _ = self.edit(cx, |review| review.discard(id));
             } else {
-                let _ = self.review.keep_draft(id);
+                let _ = self.edit(cx, |review| review.keep_draft(id));
             }
         }
         if let Some(surface) = self.surface() {
@@ -828,7 +841,7 @@ impl ReviewThreads {
 
     /// Enter in the composer: the comment joins the review.
     fn add_to_review(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        match self.review.add_to_review(id) {
+        match self.edit(cx, |review| review.add_to_review(id)) {
             Ok(_) => {
                 self.composer = None;
                 let file = self.file_of(id);
@@ -872,7 +885,7 @@ impl ReviewThreads {
         if let Some(why) = agents.iter().find_map(|(agent, _)| self.reachable(agent, cx).err()) {
             return self.notice(why, cx);
         }
-        match self.review.send_review(confirmed) {
+        match self.edit(cx, |review| review.send_review(confirmed)) {
             Ok(sent) => self.dispatch(sent, true, cx),
             Err(Refused::PendingOutdated { count }) => {
                 let question = if count == 1 { "1 pending comment is outdated: its lines changed. Send anyway?".to_string() } else { format!("{count} pending comments are outdated: their lines changed. Send anyway?") };
@@ -899,7 +912,7 @@ impl ReviewThreads {
         if let Err(why) = self.reachable(&to, cx) {
             return self.notice(why, cx);
         }
-        match self.review.send_now(id) {
+        match self.edit(cx, |review| review.send_now(id)) {
             Ok(sent) => {
                 if self.composer.as_ref().is_some_and(|composer| composer.thread == id) {
                     self.composer = None;
@@ -942,8 +955,8 @@ impl ReviewThreads {
         // The thread keeps the words; the files go to the agent with them.
         let said = if text.is_empty() { attachment_note(&attachments) } else { text.clone() };
         // An answer is still awaited: the words join it.
-        let awaited = self.flight_of(id).is_some();
-        match self.review.reply(id, said, now()) {
+        let awaited = self.doc.read(cx).flight_of(id).is_some();
+        match self.edit(cx, |review| review.reply(id, said, now())) {
             Ok(sent) => {
                 self.replies.remove(&id);
                 self.dispatch_with(sent, !awaited, attachments.clone(), cx);
@@ -963,7 +976,7 @@ impl ReviewThreads {
             return input.clone();
         }
         let agent_name = self.review.thread(id).and_then(|thread| thread.addressed_to.as_ref()).map_or_else(|| SharedString::new_static("the agent"), |agent| SharedString::from(agent.name.clone()));
-        let deps = ComposerDeps { cwd: self.root.clone(), agent_name };
+        let deps = ComposerDeps { cwd: self.doc.read(cx).root.clone(), agent_name };
         let look = SteerBox { lines: 6, scale: 1., framed: false, icon: Some((IconName::Reply, |t| t.text_muted)) };
         let input = cx.new(|cx| {
             let mut composer = AgentComposer::steer_box(deps, look, window, cx);
@@ -988,7 +1001,7 @@ impl ReviewThreads {
         if let Err(why) = self.reachable(&to, cx) {
             return self.notice(why, cx);
         }
-        match self.review.send_finding(id, to) {
+        match self.edit(cx, |review| review.send_finding(id, to)) {
             Ok(sent) => self.dispatch(sent, true, cx),
             Err(refused) => self.notice(refused.to_string(), cx),
         }
@@ -1001,14 +1014,14 @@ impl ReviewThreads {
             return;
         };
         let to = self.address(Some(&path), cx);
-        match self.review.add_finding_to_review(id, to) {
+        match self.edit(cx, |review| review.add_finding_to_review(id, to)) {
             Ok(_) => self.changed(self.file_of(id), cx),
             Err(refused) => self.notice(refused.to_string(), cx),
         }
     }
 
     fn dismiss(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        match self.review.dismiss(id) {
+        match self.edit(cx, |review| review.dismiss(id)) {
             Ok(_) => self.changed(self.file_of(id), cx),
             Err(refused) => self.notice(refused.to_string(), cx),
         }
@@ -1036,7 +1049,7 @@ impl ReviewThreads {
             return;
         }
         self.close_composer(window, cx);
-        if self.review.continue_draft(id).is_ok() {
+        if self.edit(cx, |review| review.continue_draft(id)).is_ok() {
             self.current = Some(id);
             self.open_composer(id, window, cx);
             self.changed(self.file_of(id), cx);
@@ -1047,7 +1060,7 @@ impl ReviewThreads {
     /// Take a pending comment back out of the review to edit it.
     fn edit_pending(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.close_composer(window, cx);
-        match self.review.remove_from_review(id) {
+        match self.edit(cx, |review| review.remove_from_review(id)) {
             Ok(_) => {
                 self.current = Some(id);
                 self.open_composer(id, window, cx);
@@ -1070,7 +1083,7 @@ impl ReviewThreads {
                 });
             }
         }
-        match self.review.discard(id) {
+        match self.edit(cx, |review| review.discard(id)) {
             Ok(_) => self.changed(file, cx),
             Err(refused) => self.notice(refused.to_string(), cx),
         }
@@ -1090,14 +1103,14 @@ impl ReviewThreads {
         let Some(text) = self.review.thread(id).map(|thread| thread.anchor.text.clone()) else {
             return;
         };
-        if self.review.set_suggestion(id, Some(text.clone())).is_ok() {
+        if self.edit(cx, |review| review.set_suggestion(id, Some(text.clone()))).is_ok() {
             self.open_suggestion(id, text, true, window, cx);
             self.changed(self.file_of(id), cx);
         }
     }
 
     fn remove_suggestion(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.review.set_suggestion(id, None).is_ok() {
+        if self.edit(cx, |review| review.set_suggestion(id, None)).is_ok() {
             if let Some(composer) = self.composer.as_mut().filter(|composer| composer.thread == id) {
                 composer.suggestion = None;
                 composer.body.update(cx, |input, cx| input.focus(window, cx));
@@ -1153,19 +1166,16 @@ impl ReviewThreads {
             Ok(found) => found,
             Err(why) => return self.notice(why, cx),
         };
-        let before = (self.review.clone(), self.bases.clone());
+        let before = self.doc.read(cx).state();
         let edit = self.next_edit(cx);
-        let applied = match self.review.apply_suggestion(id, &text, edit) {
+        let applied = match self.edit(cx, |review| review.apply_suggestion(id, &text, edit)) {
             Ok(applied) => applied,
             Err(refused) => return self.notice(refused.to_string(), cx),
         };
         if let Some(steer) = applied.steer.clone() {
             // The comment went out and the agent has not started on it:
             // it is told to drop it, and nothing waits for its answer.
-            for flight in &mut self.flights {
-                flight.threads.retain(|thread| *thread != id);
-            }
-            self.flights.retain(|flight| !flight.threads.is_empty());
+            self.doc.update(cx, |doc, cx| doc.unfollow(id, cx));
             if let Err(why) = self.deliver(steer, false, Vec::new(), cx) {
                 self.notice(why, cx);
             }
@@ -1181,7 +1191,7 @@ impl ReviewThreads {
         }
         let path = self.review.thread(id).map(|thread| thread.anchor.path.clone()).unwrap_or_default();
         let new_text: Arc<str> = Arc::from(applied.text.as_str());
-        self.bases.insert(path, new_text);
+        self.doc.update(cx, |doc, cx| doc.set_base(&path, new_text, true, cx));
         self.write(file, revision, applied.text, before, cx);
         self.flash = Some((id, Instant::now()));
         self.changed(Some(file), cx);
@@ -1194,9 +1204,9 @@ impl ReviewThreads {
             Ok(found) => found,
             Err(why) => return self.notice(why, cx),
         };
-        let before = (self.review.clone(), self.bases.clone());
+        let before = self.doc.read(cx).state();
         let edit = self.next_edit(cx);
-        let undone = match self.review.undo_apply(id, &text, edit) {
+        let undone = match self.edit(cx, |review| review.undo_apply(id, &text, edit)) {
             Ok(undone) => undone,
             Err(refused) => return self.notice(refused.to_string(), cx),
         };
@@ -1207,7 +1217,7 @@ impl ReviewThreads {
             }
         }
         let path = self.review.thread(id).map(|thread| thread.anchor.path.clone()).unwrap_or_default();
-        self.bases.insert(path, Arc::from(undone.text.as_str()));
+        self.doc.update(cx, |doc, cx| doc.set_base(&path, Arc::from(undone.text.as_str()), true, cx));
         self.write(file, revision, undone.text, before, cx);
         self.flash = Some((id, Instant::now()));
         self.changed(Some(file), cx);
@@ -1222,12 +1232,13 @@ impl ReviewThreads {
 
     /// Write `text` over `file` through the change set; when that fails,
     /// the review goes back to `before`.
-    fn write(&mut self, file: FileId, revision: u64, text: String, before: (Review, HashMap<String, Arc<str>>), cx: &mut Context<Self>) {
+    fn write(&mut self, file: FileId, revision: u64, text: String, before: (Arc<Review>, HashMap<String, Arc<str>>), cx: &mut Context<Self>) {
         let write = self.set.update(cx, |set, cx| set.write_text(file, revision, text, cx));
         cx.spawn(async move |this, cx| {
             if let Err(error) = write.await {
                 let _ = this.update(cx, |this, cx| {
-                    (this.review, this.bases) = before;
+                    this.doc.update(cx, |doc, cx| doc.restore(before, cx));
+                    this.review = this.doc.read(cx).review().clone();
                     let why = match error {
                         crate::changes::WriteError::EditedSince => "The file changed on disk since it was read; nothing was written.".to_string(),
                         crate::changes::WriteError::Stale => "The file changed while it was being written; nothing was written.".to_string(),
@@ -1247,7 +1258,7 @@ impl ReviewThreads {
         let Some(thread) = self.review.thread(id) else {
             return;
         };
-        let result = if matches!(thread.state, ThreadState::Resolved | ThreadState::Dismissed) { self.review.reopen(id) } else { self.review.resolve(id) };
+        let result = if matches!(thread.state, ThreadState::Resolved | ThreadState::Dismissed) { self.edit(cx, |review| review.reopen(id)) } else { self.edit(cx, |review| review.resolve(id)) };
         match result {
             Ok(_) => {
                 self.opened.remove(&id);
@@ -1264,10 +1275,10 @@ impl ReviewThreads {
         let Some(path) = self.review.thread(id).map(|thread| thread.anchor.path.clone()) else {
             return;
         };
-        let Some(text) = self.bases.get(&path).cloned() else {
+        let Some(text) = self.doc.read(cx).base(&path).cloned() else {
             return;
         };
-        match self.review.move_to_match(id, &text) {
+        match self.edit(cx, |review| review.move_to_match(id, &text)) {
             Ok(_) => {
                 self.current = Some(id);
                 self.changed(self.file_of(id), cx);
@@ -1393,6 +1404,47 @@ impl ReviewThreads {
 
     pub fn close_composer_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_composer(window, cx);
+    }
+
+    /// `C`: comment on the selected lines, the line under the pointer, or
+    /// the change the keys are on.
+    pub fn comment_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(surface) = self.surface() else {
+            return;
+        };
+        let Some((file, side, lines)) = surface.read(cx).comment_target() else {
+            return;
+        };
+        surface.update(cx, |surface, cx| surface.set_selection(None, cx));
+        self.comment_on(file, side, lines, window, cx);
+    }
+
+    /// The review's keys on `host`, the element around the diff `this` is
+    /// drawn on: every view of a review answers them the same way. `C` is
+    /// the host's ([`CommentHere`]): a pull request's view takes it too.
+    pub fn keys<E: InteractiveElement>(this: &Entity<Self>, host: E) -> E {
+        fn run<A: 'static>(this: &Entity<ReviewThreads>, act: fn(&mut ReviewThreads, &mut Window, &mut Context<ReviewThreads>)) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+            let this = this.clone();
+            move |_, window, cx| this.update(cx, |this, cx| act(this, window, cx))
+        }
+        let keeps = this.clone();
+        host.key_context(REVIEW_CONTEXT)
+            // Ctrl Y keeps through the review, which asks first when
+            // comments were never sent or answers never checked.
+            .capture_action(move |_: &KeepEverything, window, cx| {
+                if keeps.read(cx).set.read(cx).actions() == Actions::KeepUndo {
+                    cx.stop_propagation();
+                    keeps.update(cx, |review, cx| review.keep(window, cx));
+                }
+            })
+            .on_action(run::<NextThread>(this, |this, _, cx| this.step(true, cx)))
+            .on_action(run::<PreviousThread>(this, |this, _, cx| this.step(false, cx)))
+            .on_action(run::<ToggleResolved>(this, |this, _, cx| this.toggle_resolved_here(cx)))
+            .on_action(run::<ApplySuggestion>(this, Self::apply_here))
+            .on_action(run::<EditThread>(this, Self::edit_here))
+            .on_action(run::<Suggest>(this, Self::suggest_here))
+            .on_action(run::<CloseComposer>(this, Self::close_composer_here))
+            .on_action(run::<SendReview>(this, Self::send_review_here))
     }
 
     /// The Threads list's filter.

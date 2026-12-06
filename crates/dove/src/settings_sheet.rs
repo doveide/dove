@@ -209,6 +209,7 @@ enum Setting {
     LeanLook,
     OpenProblemsOnFailure,
     FormatOnSave,
+    ResumeInterrupted,
     ShareNetwork,
     TeamAskFirst,
 }
@@ -247,7 +248,7 @@ const SHARE_NETWORK_LABELS: &[&str] = &["Public", "Local"];
 const TEAM_CONFLICT_LABELS: &[&str] = &["Coordinate", "Ask me first"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 16] = [
+static ROWS: [RowSpec; 17] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
@@ -363,6 +364,16 @@ static ROWS: [RowSpec; 16] = [
         group: "Editor",
         title: "Format on save",
         description: "Saving a file first formats it with its language server, where the server formats.",
+        control: Control::Switch,
+    },
+    // Under the models and roles (`render_content`).
+    RowSpec {
+        setting: Setting::ResumeInterrupted,
+        page: SettingsPage::Models,
+        group: "When dove reopens",
+        title: "Resume interrupted agents",
+        description: "Agents that were working when dove closed or crashed go on from where they stopped as soon \
+            as their chat reopens. Off: they show as interrupted and wait for you to press Resume.",
         control: Control::Switch,
     },
     RowSpec {
@@ -1336,6 +1347,7 @@ impl SettingsSheet {
             | Setting::LeanLook
             | Setting::OpenProblemsOnFailure
             | Setting::FormatOnSave
+            | Setting::ResumeInterrupted
             | Setting::TeamAskFirst => {}
         });
     }
@@ -1351,6 +1363,7 @@ impl SettingsSheet {
             Setting::LeanLook => stored.lean_look = !stored.lean_look,
             Setting::OpenProblemsOnFailure => stored.open_problems_on_failure = !stored.open_problems_on_failure,
             Setting::FormatOnSave => stored.format_on_save = !stored.format_on_save,
+            Setting::ResumeInterrupted => stored.resume_interrupted_agents = !stored.resume_interrupted_agents,
             Setting::Theme
             | Setting::Material
             | Setting::DockLabels
@@ -1382,7 +1395,8 @@ impl SettingsSheet {
             | Setting::TypingAnimation
             | Setting::LeanLook
             | Setting::OpenProblemsOnFailure
-            | Setting::FormatOnSave => None,
+            | Setting::FormatOnSave
+            | Setting::ResumeInterrupted => None,
         }
         .unwrap_or(0)
     }
@@ -1399,6 +1413,7 @@ impl SettingsSheet {
             Setting::LeanLook => s.lean_look,
             Setting::OpenProblemsOnFailure => s.open_problems_on_failure,
             Setting::FormatOnSave => s.format_on_save,
+            Setting::ResumeInterrupted => s.resume_interrupted_agents,
             Setting::Theme
             | Setting::Material
             | Setting::DockLabels
@@ -1723,6 +1738,9 @@ impl SettingsSheet {
             content = content.child(self.providers.clone());
         } else if self.page == SettingsPage::Models {
             content = content.child(self.models.clone());
+            // How agents behave, after which models they run on.
+            let rows = self.page_rows();
+            content = content.children(self.render_groups(&rows, false, &mut index, t, cx));
         } else if self.page == SettingsPage::DesktopDock {
             content = content.child(self.desktop_dock.clone());
         } else if self.page == SettingsPage::Guards {

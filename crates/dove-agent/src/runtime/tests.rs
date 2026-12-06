@@ -35,13 +35,15 @@ type Respond = dyn Fn(&Context, &StreamOptions, Sink) + Send + Sync;
 struct FakeProvider {
     respond: Box<Respond>,
     requests: Mutex<Vec<Context>>,
+    /// The model each of `requests` went to.
+    models: Mutex<Vec<String>>,
     /// The cache refreshes it has answered (the reply's end delivered).
     refreshes_answered: AtomicUsize,
 }
 
 impl FakeProvider {
     fn new(respond: Box<Respond>) -> Self {
-        Self { respond, requests: Mutex::new(Vec::new()), refreshes_answered: AtomicUsize::new(0) }
+        Self { respond, requests: Mutex::new(Vec::new()), models: Mutex::default(), refreshes_answered: AtomicUsize::new(0) }
     }
 }
 
@@ -50,9 +52,10 @@ impl Provider for FakeProvider {
         Api::AnthropicMessages
     }
 
-    fn stream(&self, _model: &Model, ctx: &Context, opts: &StreamOptions, _auth: &ResolvedAuth, sink: Sink) {
+    fn stream(&self, model: &Model, ctx: &Context, opts: &StreamOptions, _auth: &ResolvedAuth, sink: Sink) {
         if !is_title(ctx) {
             self.requests.lock().unwrap().push(ctx.clone());
+            self.models.lock().unwrap().push(model.id.to_string());
         }
         (self.respond)(ctx, opts, sink);
         if std::thread::current().name() == Some(crate::agent_loop::REFRESH_THREAD) {
@@ -204,6 +207,8 @@ struct Setup {
     retry_delay: Option<Arc<dyn Fn(u32) -> Duration + Send + Sync>>,
     keep_warm_after: Option<Duration>,
     resume: bool,
+    /// An earlier harness's folder to open again, instead of a new one.
+    dir: Option<PathBuf>,
     models: Vec<Model>,
     overrides: Overrides,
     mcp: Option<Arc<crate::mcp::McpHub>>,
@@ -218,6 +223,7 @@ impl Setup {
             retry_delay: None,
             keep_warm_after: None,
             resume: false,
+            dir: None,
             models: vec![model()],
             overrides: Overrides::default(),
             mcp: None,
@@ -234,9 +240,12 @@ impl Harness {
 
     /// [`Self::start`] in a project holding `files` (path, text).
     fn start_with_files(setup: Setup, files: &[(&str, &str)]) -> Self {
-        let n = DIRS.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("dove-agent-loop-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = setup.dir.unwrap_or_else(|| {
+            let n = DIRS.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!("dove-agent-loop-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            dir
+        });
         let cwd = dir.join("project");
         std::fs::create_dir_all(&cwd).unwrap();
         for (path, text) in files {
@@ -507,13 +516,14 @@ fn a_full_turn_streams_runs_tools_persists_and_titles() {
         .map(|body| match body {
             EntryBody::ModelChange { .. } => "model",
             EntryBody::ThinkingLevelChange { .. } => "thinking",
+            EntryBody::Custom { custom_type, .. } if custom_type == crate::session::context::TURN_START => "start",
             EntryBody::Message { message: Message::User(_) } => "user",
             EntryBody::Message { message: Message::Assistant(_) } => "assistant",
             EntryBody::Message { message: Message::ToolResult(_) } => "result",
             _ => "other",
         })
         .collect();
-    assert_eq!(kinds, ["model", "thinking", "user", "assistant", "result", "assistant"]);
+    assert_eq!(kinds, ["model", "thinking", "start", "user", "assistant", "result", "assistant"]);
     let info = &h.store.list_recent(&h.cwd, 1).unwrap()[0];
     assert_eq!(info.title.as_deref(), Some("Reading a file"));
 }
@@ -586,6 +596,8 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
     let id = store.list_recent(&cwd, 1).unwrap()[0].id.clone();
     // dove closed while a step's tools ran: the calls were saved, their
     // results never were.
+    let started = EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) };
+    store.append(&id, started).unwrap();
     store.append(&id, EntryBody::Message { message: Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 }) }).unwrap();
     let cut_off = message(vec![call("b1", "bash", json!({ "command": "sleep 100" }))], StopReason::ToolUse, None);
     store.append(&id, EntryBody::Message { message: Message::Assistant(cut_off) }).unwrap();
@@ -606,12 +618,13 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
         start_with(deps, StartOptions { cwd, model: None, resume: Some(id.clone()), flow: None }, Hooks::default()).unwrap();
     let events = session.events();
     let mut seen = Vec::new();
-    while !matches!(seen.last(), Some(Event::Status(Status::Idle))) {
+    // It comes back interrupted (not idle, not failed), and says what Resume does.
+    while !matches!(seen.last(), Some(Event::Status(Status::Interrupted))) {
         seen.push(smol::block_on(events.recv()).unwrap());
     }
     assert!(
         seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::Notice { level: NoticeLevel::Warning, text, .. })
-            if text.contains("`bash`"))),
+            if text.contains("(`bash` never finished). Resume goes on from where it stopped"))),
         "{seen:#?}"
     );
     let last = store.branch(&id).unwrap().pop().unwrap();
@@ -935,6 +948,64 @@ fn a_steer_is_injected_after_the_batch_and_skips_unstarted_calls() {
     assert_eq!((results[1].1.as_str(), results[1].2), (crate::agent_loop::SKIPPED, true));
     // The steer comes after the batch's results, before the next request.
     assert!(matches!(second.messages.last(), Some(Message::User(user)) if crate::agent_loop::text_of(&user.content) == "stop, do something else"));
+}
+
+/// A steer the loop had not taken when the turn was stopped stays in the
+/// conversation (the next turn's model reads it), and the loop says so
+/// before it shows it: a UI must not show it as delivered.
+#[test]
+fn a_steer_waiting_when_the_turn_is_stopped_is_kept_and_said_to_be_unread() {
+    let gate = Arc::new(Gate::default());
+    let tool_gate = gate.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("c1", "read", json!({ "path": "slow.txt" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Going on.")], StopReason::Stop);
+        }
+    });
+    setup.tools = Some(Box::new(move || vec![Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until("read running", |event| {
+        matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Running && call.title == "read: slow.txt")
+    });
+    h.send(Command::Steer { text: "use pnpm".into(), attachments: Vec::new() });
+    h.send(Command::Cancel);
+    // Let both land before the call returns.
+    std::thread::sleep(Duration::from_millis(100));
+    gate.open();
+    h.until_status(Status::Idle);
+
+    let unread = dove_agent_model::Deferred::Unread { messages: 1 };
+    let said = h.seen.iter().position(|event| matches!(event, Event::Deferred(deferred) if *deferred == unread));
+    let said = said.unwrap_or_else(|| panic!("the loop never said the steer was not read: {:#?}", h.seen));
+    assert!(
+        matches!(&h.seen[said + 1], Event::ItemAdded(Item::User { text, .. }) if text == "use pnpm"),
+        "{:#?}",
+        &h.seen[said..]
+    );
+    assert_eq!(h.requests().len(), 1, "no request went with the steer");
+
+    // The next turn's model reads it, before the new message.
+    h.send(Command::Prompt { text: "go on".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let requests = h.requests();
+    let users: Vec<String> = requests[1]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some(crate::agent_loop::text_of(&user.content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.iter().map(String::as_str).skip(1).collect::<Vec<_>>(), ["use pnpm", "go on"]);
+    // A turn that takes every message says nothing of the kind.
+    assert_eq!(h.seen.iter().filter(|event| matches!(event, Event::Deferred(_))).count(), 1);
 }
 
 /// A shared tool that takes turns ([`ToolCx::after`]); the first call is
@@ -4808,6 +4879,9 @@ fn an_effort_the_user_pinned_holds_under_auto() {
 
 #[path = "edit_tests.rs"]
 mod edit_tests;
+
+#[path = "resume_tests.rs"]
+mod resume_tests;
 
 #[path = "team_tests.rs"]
 mod team_tests;

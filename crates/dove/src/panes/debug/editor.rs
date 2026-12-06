@@ -192,10 +192,15 @@ fn on_lane_click(path: &Path, click: &DebugLaneClick, overlay: &Overlay, host: &
         MouseButton::Right => {
             let path = path.to_path_buf();
             let editor = cx.new(|cx| ConditionEditor::new(path, line, BreakpointField::Condition, click.position, window, cx));
-            let close_overlay = overlay.clone();
+            // Weak: the cell holds this subscription, and a callback that
+            // held the cell would keep both, and the editor, for good
+            // after the pane is gone.
+            let close_overlay = Rc::downgrade(overlay);
             let close_host = host.clone();
             let subscription = cx.subscribe(&editor, move |_, ConditionEvent::Closed, cx| {
-                close_overlay.borrow_mut().take();
+                if let Some(overlay) = close_overlay.upgrade() {
+                    overlay.borrow_mut().take();
+                }
                 redraw(&close_host, cx);
             });
             *overlay.borrow_mut() = Some((editor, subscription));
@@ -221,5 +226,45 @@ fn on_lane_click(path: &Path, click: &DebugLaneClick, overlay: &Overlay, host: &
 fn redraw(host: &AnyWeakEntity, cx: &mut App) {
     if let Some(host) = host.upgrade() {
         cx.notify(host.entity_id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
+    // plain tests.
+    use core::prelude::v1::test;
+
+    use super::*;
+    use crate::chrome::floating;
+
+    #[test]
+    fn a_pane_closed_with_its_breakpoint_editor_open_lets_go_of_it() {
+        let cx = gpui_test::TestAppContext::single();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| EditorState::new(window, cx).default_value("int total = 0;\n")))
+                .expect("the test platform opens windows")
+        });
+        // What the pane holds: the cell its lane handler fills.
+        let overlay: Overlay = Rc::new(RefCell::new(None));
+        let entered = |cx: &mut App| window.update(cx, |_, window, cx| floating::entered(window, cx)).expect("the window is open");
+        let editor = cx.update(|cx| {
+            let host = window.entity(cx).expect("the window is open").downgrade().into();
+            let click = DebugLaneClick { line: 0, button: MouseButton::Right, position: point(px(20.), px(8.)), modifiers: Modifiers::default() };
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| on_lane_click(Path::new("src/main.c"), &click, &overlay, &host, window, cx))
+                .expect("the window is open");
+            overlay.borrow().as_ref().map(|(editor, _)| editor.downgrade()).expect("a right click opens the editor")
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(entered), [floating::Kind::BreakpointEditor]);
+
+        // The file is closed from the palette: no press outside the
+        // editor closed it first.
+        cx.update(|_| drop(overlay));
+        cx.run_until_parked();
+        assert!(cx.update(|_| editor.upgrade().is_none()), "the breakpoint editor outlives its pane");
+        assert_eq!(cx.update(entered), []);
     }
 }
