@@ -391,7 +391,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     OK`; a redirect with where it goes, followed once when it stays on the same server), and so
     does `restart`. A start readied by `ready_log`, or with no check, sends nothing, and
     `ready_http: false` keeps a `ready_port` start from asking (a database, a custom TCP
-    server). A 5xx fails the start, though the service keeps running: the result has the status
+    server); `restart` takes it too, and keeps the start's otherwise. A 5xx fails the start,
+    though the service keeps running: the result has the status
     and the readable part of the error page (the message out of the scripts of Vite's and
     Next.js's error pages, the text of Express's, Django's and Flask's, a JSON error's message;
     eight lines at most), and its card reads `serves 500`; its port answered, so like a ready

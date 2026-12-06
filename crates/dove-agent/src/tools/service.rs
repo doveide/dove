@@ -94,8 +94,8 @@ macOS and Linux, where no window is looked at.\n\
 With `ready_port`, start also asks the server for `/` (one `GET`, on localhost) once the port answers and says its \
 first response (`GET http://localhost:5173/ → 200 OK`). A 5xx fails the start with the error page's message, though \
 the service keeps running: read it, fix the cause, restart. For a port that is not a web server (a database, a \
-custom TCP server), pass `ready_http: false`: nothing is sent to it. A start readied by `ready_log`, or with no \
-check, gets no such request.";
+custom TCP server), pass `ready_http: false`: nothing is sent to it. restart takes `ready_http` too, and keeps the \
+start's otherwise. A start readied by `ready_log`, or with no check, gets no such request.";
 
 /// How a start is kept from asking the port for its first page, in the
 /// words of every result that names that request.
@@ -1333,6 +1333,9 @@ impl ServiceTool {
         if let Some(command) = util::str_arg(args, "command").filter(|command| !command.trim().is_empty()) {
             command.clone_into(&mut spec.command);
         }
+        if let Some(http) = util::bool_arg(args, "ready_http") {
+            spec.http = http;
+        }
         if old.running() {
             old.stop();
         }
@@ -1944,48 +1947,57 @@ mod tests {
         assert_eq!(card_of(&out).state, ServiceState::Ready);
     }
 
-    /// `restart` asks again: the page the agent fixed is in the line that
-    /// says the service is ready, and the card no longer reads an error.
-    #[test]
-    fn a_restart_asks_for_the_first_page_again() {
-        use std::io::{BufRead, BufReader, Write};
-        if !bash() {
-            return;
-        }
-        let h = Harness::new();
-        let tool = ServiceTool::new(Services::new(None));
+    /// A server in this process on a free port that is up while the file
+    /// `up` is there, as a service's would be: the service writes it when
+    /// it starts, and the test takes it away before a restart, as the
+    /// stopped server's port closes. Each time it is up it answers every
+    /// request with the next of `pages`. The port, and the request lines.
+    fn serves_while_up(up: PathBuf, pages: Vec<Vec<u8>>) -> (u16, mpsc::Receiver<String>) {
+        use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        // The server here is up while the service's file `up` is there:
-        // the service writes it when it starts, and the test takes it
-        // away before the restart, as the stopped server's port closes.
-        let up = h.path("up");
-        let is_up = up.clone();
+        let (asked, requests) = mpsc::channel();
         thread::spawn(move || {
-            let pages = [http("500 Internal Server Error", "text/plain", "db is not defined"), http("200 OK", "text/html", "<h1>Shop</h1>")];
             for page in pages {
-                while !is_up.exists() {
+                while !up.exists() {
                     thread::sleep(Duration::from_millis(20));
                 }
                 let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
                 listener.set_nonblocking(true).unwrap();
-                while is_up.exists() {
+                while up.exists() {
                     let Ok((mut stream, _)) = listener.accept() else {
                         thread::sleep(Duration::from_millis(20));
                         continue;
                     };
                     stream.set_nonblocking(false).unwrap();
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
                     // The check of the port connects and says nothing.
-                    if reader.read_line(&mut String::new()).unwrap_or_default() == 0 {
+                    if reader.read_line(&mut request).unwrap_or_default() == 0 {
                         continue;
                     }
                     while reader.read_line(&mut String::new()).is_ok_and(|read| read > 2) {}
+                    let _ = asked.send(request.trim().to_owned());
                     let _ = stream.write_all(&page);
                 }
             }
         });
+        (port, requests)
+    }
+
+    /// `restart` asks again: the page the agent fixed is in the line that
+    /// says the service is ready, and the card no longer reads an error.
+    #[test]
+    fn a_restart_asks_for_the_first_page_again() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let up = h.path("up");
+        let pages = vec![http("500 Internal Server Error", "text/plain", "db is not defined"), http("200 OK", "text/html", "<h1>Shop</h1>")];
+        let (port, _requests) = serves_while_up(up.clone(), pages);
         let start = json!({"op": "start", "name": "web", "command": "touch up; sleep 30", "ready_port": port, "timeout": 10});
         let out = h.run(&tool, start);
         assert!(out.is_error && h.text(&out).contains("→ 500 Internal Server Error\ndb is not defined\n"), "{}", h.text(&out));
@@ -1998,6 +2010,32 @@ mod tests {
         assert!(headline.ends_with(&format!("; GET http://localhost:{port}/ → 200 OK.")), "{text}");
         assert_eq!(card_of(&out).state, ServiceState::Ready);
         h.run(&tool, json!({"op": "stop", "name": "web"}));
+    }
+
+    /// `restart` takes `ready_http` as `start` does: a port that turned
+    /// out not to be a web server is restarted without the request.
+    #[test]
+    fn a_restart_told_not_to_ask_for_a_page_sends_the_port_nothing() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let up = h.path("up");
+        let error = http("500 Internal Server Error", "text/plain", "boom");
+        let (port, requests) = serves_while_up(up.clone(), vec![error.clone(), error]);
+        let start = json!({"op": "start", "name": "db", "command": "touch up; sleep 30", "ready_port": port, "timeout": 10});
+        let out = h.run(&tool, start);
+        assert!(out.is_error, "{}", h.text(&out));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), ["GET / HTTP/1.1"]);
+        std::fs::remove_file(&up).unwrap();
+        let out = h.run(&tool, json!({"op": "restart", "name": "db", "ready_http": false, "timeout": 10}));
+        let text = h.text(&out);
+        let headline = text.lines().next().unwrap();
+        assert!(!out.is_error && headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "{text}");
+        assert_eq!(requests.try_iter().count(), 0, "nothing was sent to the port: {text}");
+        assert_eq!(card_of(&out).state, ServiceState::Ready);
+        h.run(&tool, json!({"op": "stop", "name": "db"}));
     }
 
     /// A server the first request kills (an exception nothing catches):
