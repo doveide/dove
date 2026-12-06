@@ -81,6 +81,22 @@ impl ApprovalSnap {
     pub fn choices(&self) -> impl Iterator<Item = &ApprovalOption> {
         self.options.iter().filter(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick))
     }
+
+    /// An `ask` question (choices, or an answer to write) rather than an
+    /// approval of a call.
+    pub fn asks(&self) -> bool {
+        self.options.iter().any(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick | ApprovalKind::Typed))
+    }
+
+    /// What a notification says of it. For an approval, the command it is
+    /// about. For an `ask` question, the question itself: it is the title,
+    /// and the detail only says what each choice implies.
+    pub fn notice(&self) -> SharedString {
+        match &self.detail {
+            Some(detail) if !self.asks() => detail.clone(),
+            _ => self.title.clone(),
+        }
+    }
 }
 
 /// How many edits an agent has made, for the "every edit" toast.
@@ -310,12 +326,7 @@ pub fn describe(event: &DockEvent, snap: &AgentSnap) -> (SharedString, SharedStr
     match event {
         DockEvent::NeedsYou { .. } => {
             let question = snap.approval.as_ref();
-            (
-                format!("{} needs you", snap.label).into(),
-                question
-                    .map(|question| question.detail.clone().unwrap_or_else(|| question.title.clone()))
-                    .unwrap_or_default(),
-            )
+            (format!("{} needs you", snap.label).into(), question.map(ApprovalSnap::notice).unwrap_or_default())
         }
         DockEvent::Done(_) => {
             let stats = if snap.edits.added + snap.edits.removed > 0 { format!("+{} −{} · ", snap.edits.added, snap.edits.removed) } else { Default::default() };
@@ -548,6 +559,46 @@ mod tests {
         assert!(events(&after, &after).is_empty());
         let newcomer = [snap(7, None, AgentState::Done, 0.)];
         assert!(events(&[], &newcomer).is_empty());
+    }
+
+    /// An agent that can't answer the program it runs (`Continue? [y/N]`)
+    /// asks the user, quoting it: the notification must say that question,
+    /// not what its choices imply. An approval's still names the command.
+    #[test]
+    fn a_question_is_announced_by_what_it_asks() {
+        let option = |label: &str, kind| ApprovalOption {
+            id: label.into(),
+            label: label.into(),
+            kind,
+        };
+        let mut asking = snap(3, None, AgentState::NeedsYou, 0.);
+        asking.approval = Some(ApprovalSnap {
+            id: "ask-1-0".into(),
+            title: "deploy.sh asks `Continue? [y/N]`. Let it go on?".into(),
+            detail: Some("Yes: it replaces what is deployed".into()),
+            options: vec![
+                option("Yes", ApprovalKind::Choice),
+                option("Other…", ApprovalKind::Typed),
+                option("Dismiss", ApprovalKind::RejectOnce),
+            ],
+        });
+        let needs = |snap: &AgentSnap| {
+            let event = DockEvent::NeedsYou {
+                key: snap.key.clone(),
+                approval: snap.approval.as_ref().unwrap().id.clone(),
+            };
+            describe(&event, snap)
+        };
+        assert_eq!(
+            needs(&asking),
+            ("Flock · lead needs you".into(), "deploy.sh asks `Continue? [y/N]`. Let it go on?".into())
+        );
+        // One that only takes a written answer is a question too.
+        asking.approval.as_mut().unwrap().options.remove(0);
+        assert_eq!(needs(&asking).1, SharedString::from("deploy.sh asks `Continue? [y/N]`. Let it go on?"));
+        let mut waiting = snap(2, None, AgentState::NeedsYou, 0.);
+        waiting.approval = Some(approval("a1"));
+        assert_eq!(needs(&waiting).1, SharedString::from("cmake --build build/bench -j 16"));
     }
 
     #[test]

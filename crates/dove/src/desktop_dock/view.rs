@@ -1391,7 +1391,7 @@ impl DockView {
         } else {
             question.title.clone()
         };
-        let detail = question.detail.clone().or_else(|| toast.then(|| question.title.clone()));
+        let detail = if toast { Some(question.notice()) } else { question.detail.clone() };
         let header = h_flex()
             .w_full()
             .gap(px(10. * k))
@@ -1410,12 +1410,14 @@ impl DockView {
                             .child(title),
                     )
                     .children(detail.map(|detail| {
-                        div()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(if toast { 11.5 } else { 11. } * k))
-                            .text_color(t.text_secondary)
-                            .truncate()
-                            .child(detail)
+                        let line = div().text_size(px(if toast { 11.5 } else { 11. } * k)).text_color(t.text_secondary);
+                        // A command is one line of mono; the toast of a
+                        // question says it, on up to three lines.
+                        if toast && question.asks() {
+                            line.line_height(px(16. * k)).line_clamp(3).child(detail)
+                        } else {
+                            line.font_family(t.mono_font.clone()).truncate().child(detail)
+                        }
                     })),
             )
             .when(toast, |header| {
