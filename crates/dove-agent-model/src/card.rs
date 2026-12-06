@@ -188,7 +188,7 @@ pub enum ServiceState {
     /// Still running after the wait, not ready.
     NotReady,
     /// Running, and waiting for a person: for what, in a word or two
-    /// (`input`). The last line of its log is what it asks.
+    /// (`input`, `a click`). The last line of its log is what it asks.
     Waiting { on: String },
     /// Running, with no output and no work for a long time.
     Stalled,
@@ -206,7 +206,8 @@ pub struct ServiceCard {
     pub port: Option<u16>,
     /// Seconds it took to be ready.
     pub ready_in: Option<f64>,
-    /// The last lines of its output.
+    /// The last lines of its output; then, of one showing a dialog, a
+    /// line with what the dialog says.
     #[serde(default)]
     pub log: Vec<String>,
     /// Unix milliseconds.

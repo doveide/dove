@@ -63,7 +63,9 @@ use windows::{
 };
 
 use super::{
-    Node, Rect, TreeLimits, View, WindowInfo, downscale_rgb,
+    Node, Rect, TreeLimits, View, WindowInfo,
+    dialog::{self, Contents, Control, Part, Picture, TopWindow},
+    downscale_rgb,
     driving::{self, DriveGuard, Driving, HeadsUp, Target},
     find_by_name, fit_scale, format_windows, hotkey,
     keys::{self, Chord, Key},
@@ -99,12 +101,19 @@ pub(super) fn run(args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>>) -> T
     result.unwrap_or_else(util::err)
 }
 
-/// Per-monitor DPI awareness on this thread for the op.
+/// A DPI awareness on this thread for the op: per-monitor, so that sizes
+/// are the screen's pixels.
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
 impl DpiScope {
     fn enter() -> Self {
         Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+
+    /// The awareness of window `h` itself: sizes as its program counts
+    /// them.
+    fn of(h: HWND) -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::GetWindowDpiAwarenessContext(h)) })
     }
 }
 
@@ -292,8 +301,8 @@ fn icon_png(h: HWND) -> Option<Vec<u8>> {
     }
 }
 
-/// The top-level windows, front to back.
-fn windows() -> Vec<WindowInfo> {
+/// Every top-level window's handle, front to back.
+fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
         let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
         list.push(h);
@@ -303,6 +312,12 @@ fn windows() -> Vec<WindowInfo> {
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM((&raw mut handles) as isize));
     }
+    handles
+}
+
+/// The top-level windows, front to back.
+fn windows() -> Vec<WindowInfo> {
+    let handles = top_level();
     let foreground = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
     let me = unsafe { GetCurrentProcessId() };
     let mut names: HashMap<u32, String> = HashMap::new();
@@ -490,73 +505,88 @@ fn focus_for_typing(uia: &Uia, window: &WindowInfo, element: Option<&str>, role:
 
 // ---- capture ----
 
+/// `bitmap` (`width`×`height`, selected into no DC) as top-down RGBA,
+/// opaque.
+unsafe fn bits(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let rows = unsafe { GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS) };
+    if rows != height {
+        return None;
+    }
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Some(pixels)
+}
+
+/// The pixels of `area` (screen pixels) of window `h`, whose window rect
+/// is `outer`, as the window prints itself: also where it is covered or
+/// off-screen. `None` when it doesn't print.
+fn print(h: HWND, outer: Rect, area: Rect) -> Option<(u32, u32, Vec<u8>)> {
+    if outer.is_empty() || area.is_empty() {
+        return None;
+    }
+    let pixels = unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, outer.w, outer.h);
+        let previous = SelectObject(memory, bitmap.into());
+        let printed = PrintWindow(h, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        SelectObject(memory, previous);
+        let pixels = if printed { bits(memory, bitmap, outer.w, outer.h) } else { None };
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        pixels?
+    };
+    let (ox, oy) = ((area.x - outer.x).max(0) as usize, (area.y - outer.y).max(0) as usize);
+    let w = (area.w as usize).min(outer.w as usize - ox.min(outer.w as usize));
+    let h = (area.h as usize).min(outer.h as usize - oy.min(outer.h as usize));
+    let mut cropped = Vec::with_capacity(w * h * 4);
+    for row in oy..oy + h {
+        let start = (row * outer.w as usize + ox) * 4;
+        cropped.extend_from_slice(&pixels[start..start + w * 4]);
+    }
+    // A composed surface PrintWindow couldn't render is black.
+    (w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0])).then_some((w as u32, h as u32, cropped))
+}
+
 /// The pixels of `area` (screen pixels) as RGBA: printed from `window`
 /// (whose window rect is `outer`) when given, else copied from the screen.
 fn capture(window: Option<(HWND, Rect)>, area: Rect) -> Result<(u32, u32, Vec<u8>)> {
-    unsafe fn bits(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let rows = unsafe { GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS) };
-        if rows != height {
-            return None;
-        }
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        Some(pixels)
-    }
     if area.is_empty() {
         return Err("Nothing to capture: the area is empty.".into());
+    }
+    if let Some((h, outer)) = window
+        && let Some(printed) = print(h, outer, area)
+    {
+        return Ok(printed);
     }
     unsafe {
         let screen = GetDC(None);
         let memory = CreateCompatibleDC(Some(screen));
-        let result = (|| {
-            if let Some((h, outer)) = window {
-                let bitmap = CreateCompatibleBitmap(screen, outer.w, outer.h);
-                let previous = SelectObject(memory, bitmap.into());
-                let printed = PrintWindow(h, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
-                SelectObject(memory, previous);
-                let pixels = if printed { bits(memory, bitmap, outer.w, outer.h) } else { None };
-                let _ = DeleteObject(bitmap.into());
-                if let Some(pixels) = pixels {
-                    let (ox, oy) = ((area.x - outer.x).max(0) as usize, (area.y - outer.y).max(0) as usize);
-                    let w = (area.w as usize).min(outer.w as usize - ox.min(outer.w as usize));
-                    let h = (area.h as usize).min(outer.h as usize - oy.min(outer.h as usize));
-                    let mut cropped = Vec::with_capacity(w * h * 4);
-                    for row in oy..oy + h {
-                        let start = (row * outer.w as usize + ox) * 4;
-                        cropped.extend_from_slice(&pixels[start..start + w * 4]);
-                    }
-                    // A composed surface PrintWindow couldn't render is black.
-                    if w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]) {
-                        return Ok((w as u32, h as u32, cropped));
-                    }
-                }
-            }
-            let bitmap = CreateCompatibleBitmap(screen, area.w, area.h);
-            let previous = SelectObject(memory, bitmap.into());
-            let copied = BitBlt(memory, 0, 0, area.w, area.h, Some(screen), area.x, area.y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
-            SelectObject(memory, previous);
-            let pixels = copied.ok().and_then(|()| bits(memory, bitmap, area.w, area.h));
-            let _ = DeleteObject(bitmap.into());
-            pixels.map(|pixels| (area.w as u32, area.h as u32, pixels)).ok_or_else(|| "Can't read the screen.".to_owned())
-        })();
+        let bitmap = CreateCompatibleBitmap(screen, area.w, area.h);
+        let previous = SelectObject(memory, bitmap.into());
+        let copied = BitBlt(memory, 0, 0, area.w, area.h, Some(screen), area.x, area.y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+        SelectObject(memory, previous);
+        let pixels = copied.ok().and_then(|()| bits(memory, bitmap, area.w, area.h));
+        let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
-        result
+        pixels.map(|pixels| (area.w as u32, area.h as u32, pixels)).ok_or_else(|| "Can't read the screen.".to_owned())
     }
 }
 
@@ -1374,6 +1404,318 @@ fn describe_chord(chord: &Chord) -> String {
     if chord.repeat > 1 { format!("{chord_text}×{}", chord.repeat) } else { chord_text }
 }
 
+// ---- another program's dialogs ----
+
+/// The top-level windows of the processes `pids` (ascending), front to
+/// back. Costs a listing of the desktop's windows; nothing is asked of
+/// the programs themselves.
+pub(super) fn windows_of(pids: &[u32]) -> Vec<TopWindow> {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX},
+    };
+    top_level()
+        .into_iter()
+        .filter_map(|h| {
+            let pid = pid_of(h);
+            pids.binary_search(&pid).ok()?;
+            let (style, ex_style, owner, visible, minimized) = unsafe {
+                (
+                    GetWindowLongW(h, GWL_STYLE) as u32,
+                    GetWindowLongW(h, GWL_EXSTYLE) as u32,
+                    GetWindow(h, GW_OWNER).ok().filter(|owner| !owner.0.is_null()),
+                    IsWindowVisible(h).as_bool(),
+                    IsIconic(h).as_bool(),
+                )
+            };
+            let mut outer = RECT::default();
+            let sized = unsafe { GetWindowRect(h, &raw mut outer) }.is_ok() && !rect(outer).is_empty();
+            Some(TopWindow {
+                id: h.0 as isize,
+                pid,
+                class: class(h),
+                title: title(h),
+                shown: visible && !minimized && sized,
+                caption: style & WS_CAPTION.0 == WS_CAPTION.0,
+                sizes: style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0,
+                tool: ex_style & WS_EX_TOOLWINDOW.0 != 0,
+                modal: owner.is_some_and(|owner| !unsafe { IsWindowEnabled(owner) }.as_bool()),
+            })
+        })
+        .collect()
+}
+
+/// Whether window `id` is still up.
+pub(super) fn is_open(id: isize) -> bool {
+    let h = hwnd(id);
+    unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
+}
+
+/// Child controls read of one window at most.
+const MAX_CONTROLS: usize = 300;
+/// How long a control may take to say its text: a hung program doesn't
+/// hold the wait that looks at it.
+const CONTROL_MS: u32 = 200;
+
+/// The visible child controls of window `h` a reader cares for, in the
+/// window's own order, each with its text.
+fn controls(h: HWND) -> Vec<Control> {
+    use windows::Win32::{
+        Foundation::WPARAM,
+        UI::{
+            Input::KeyboardAndMouse::IsWindowEnabled,
+            WindowsAndMessaging::{EnumChildWindows, GetDlgCtrlID, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETTEXT},
+        },
+    };
+    unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+        list.push(h);
+        BOOL((list.len() < MAX_CONTROLS) as i32)
+    }
+    /// What the control itself says (a text box holds no window text),
+    /// else its window text.
+    fn text(h: HWND) -> String {
+        let mut buffer = vec![0u16; 4096];
+        let mut len = 0usize;
+        let answered = unsafe {
+            SendMessageTimeoutW(
+                h,
+                WM_GETTEXT,
+                WPARAM(buffer.len()),
+                LPARAM(buffer.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                CONTROL_MS,
+                Some(&raw mut len),
+            )
+        };
+        if answered.0 != 0 && len > 0 {
+            return String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
+        }
+        text_of(|buffer| unsafe { GetWindowTextW(h, buffer) })
+    }
+    let mut children: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(collect), LPARAM((&raw mut children) as isize));
+    }
+    children
+        .into_iter()
+        // Visible with every window above it: a wizard's other pages aren't.
+        .filter(|child| unsafe { IsWindowVisible(*child) }.as_bool())
+        .filter_map(|child| {
+            let class = class(child);
+            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
+            let part = dialog::part(&class, style);
+            let text = match part {
+                Part::Button(_) | Part::Choice | Part::Text => text(child),
+                Part::Progress => String::new(),
+                Part::Secret | Part::Other => return None,
+            };
+            Some(Control {
+                class,
+                style,
+                id: unsafe { GetDlgCtrlID(child) },
+                text,
+                enabled: unsafe { IsWindowEnabled(child) }.as_bool(),
+            })
+        })
+        .collect()
+}
+
+/// The control id dialog box `h` names as its default button.
+fn default_button(h: HWND) -> Option<i32> {
+    use windows::Win32::{
+        Foundation::WPARAM,
+        UI::WindowsAndMessaging::{DC_HASDEFID, DM_GETDEFID, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW},
+    };
+    let mut answer = 0usize;
+    let answered = unsafe {
+        SendMessageTimeoutW(h, DM_GETDEFID, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, CONTROL_MS, Some(&raw mut answer))
+    };
+    (answered.0 != 0 && (answer >> 16) as u32 & 0xFFFF == DC_HASDEFID).then_some((answer & 0xFFFF) as i32)
+}
+
+/// What window `id` says and offers: from its child controls, and what
+/// those don't say (a task dialog draws its text itself, a toolkit's
+/// window everything) from its UI Automation tree.
+pub(super) fn read_dialog(id: isize) -> Option<Contents> {
+    let h = hwnd(id);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return None;
+    }
+    // Only a dialog box answers `DM_GETDEFID`; to another window the
+    // message number means something of its own.
+    let default = if class(h) == "#32770" { default_button(h) } else { None };
+    let contents = dialog::from_controls(&controls(h), default);
+    if contents.complete() {
+        return Some(contents);
+    }
+    let _com = ComScope::enter();
+    let automated = uia().ok().and_then(|uia| {
+        let root = unsafe { uia.automation.ElementFromHandle(h) }.ok()?;
+        read_tree(uia, &root).ok()
+    });
+    Some(match automated {
+        Some(tree) => contents.with(dialog::from_tree(&tree)),
+        None => contents,
+    })
+}
+
+/// Window `id` alone as it prints itself, as a PNG; `None` when it
+/// doesn't print.
+pub(super) fn picture(id: isize) -> Option<Picture> {
+    let h = hwnd(id);
+    let outer = |h| {
+        let mut outer = RECT::default();
+        unsafe { GetWindowRect(h, &raw mut outer) }.ok().map(|()| rect(outer)).filter(|outer| !outer.is_empty())
+    };
+    // On screen: the window, and the frame drawn of it (a border for
+    // resizing isn't).
+    let (screen, visible) = {
+        let _dpi = DpiScope::enter();
+        (outer(h)?, frame(h))
+    };
+    // A window that isn't DPI aware prints itself at its own size, not
+    // at the size the screen shows it scaled to.
+    let _dpi = DpiScope::of(h);
+    let own = outer(h)?;
+    let scale = f64::from(own.w) / f64::from(screen.w);
+    let scaled = |pixels: i32| (f64::from(pixels) * scale).round() as i32;
+    let area = Rect {
+        x: own.x + scaled(visible.x - screen.x),
+        y: own.y + scaled(visible.y - screen.y),
+        w: scaled(visible.w),
+        h: scaled(visible.h),
+    };
+    let (w, ht, rgba) = print(h, own, area)?;
+    let (width, height, rgb) = downscale_rgb(w, ht, &rgba, fit_scale(w, ht));
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(&rgb)).ok()?;
+    Some(Picture { png: png.into(), width, height })
+}
+
+/// Whether process `pid` runs at a higher integrity level than this one:
+/// as administrator, when dove doesn't. Windows then lets its windows be
+/// listed and their text be read, but not printed or driven.
+pub(super) fn outranks(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel},
+        System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    /// The integrity level of `process`: 0x2000 medium, 0x3000 high.
+    unsafe fn level(process: HANDLE) -> Option<u32> {
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &raw mut token) == 0 {
+                return None;
+            }
+            // u64s, so that the label in it is aligned.
+            let mut buffer = [0u64; 16];
+            let mut len = 0u32;
+            let read = GetTokenInformation(token, TokenIntegrityLevel, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &raw mut len);
+            CloseHandle(token);
+            if read == 0 {
+                return None;
+            }
+            let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let parts = u32::from(*GetSidSubAuthorityCount(sid));
+            (parts > 0).then(|| *GetSidSubAuthority(sid, parts - 1))
+        }
+    }
+    // SAFETY: handles opened and closed here; the buffer is as large as said.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let theirs = level(process);
+        CloseHandle(process);
+        matches!((theirs, level(GetCurrentProcess())), (Some(theirs), Some(ours)) if theirs > ours)
+    }
+}
+
+/// For how long the youngest process named `name` in this session has
+/// run; `None` when there is none. Read from the system's list of
+/// processes, which names the system's own too: those can't be opened
+/// from here to be asked.
+pub(super) fn process_age(name: &str) -> Option<Duration> {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
+    }
+    /// `SYSTEM_PROCESS_INFORMATION`, as far as its session.
+    #[repr(C)]
+    struct Process {
+        next: u32,
+        threads: u32,
+        reserved: [u64; 3],
+        /// 100 ns since 1601, as are the two after it.
+        created: i64,
+        user: i64,
+        kernel: i64,
+        name_bytes: u16,
+        name_room: u16,
+        name: *const u16,
+        priority: i32,
+        pid: usize,
+        parent: usize,
+        handles: u32,
+        session: u32,
+    }
+    const PROCESSES: u32 = 5;
+    const TOO_SMALL: i32 = 0xC000_0004u32 as i32;
+    /// From 1601 to 1970, in 100 ns.
+    const TO_UNIX: i64 = 116_444_736_000_000_000;
+
+    // u64s, so that the entries are aligned.
+    let mut buffer = vec![0u64; 64 * 1024];
+    let mut written = 0u32;
+    for _ in 0..6 {
+        let room = (buffer.len() * 8) as u32;
+        let mut needed = 0u32;
+        let status = unsafe { NtQuerySystemInformation(PROCESSES, buffer.as_mut_ptr().cast(), room, &raw mut needed) };
+        if status >= 0 {
+            written = needed.min(room);
+            break;
+        }
+        if status != TOO_SMALL {
+            return None;
+        }
+        // Processes start in between: more than it asked for.
+        buffer = vec![0u64; (needed as usize + 64 * 1024).div_ceil(8)];
+    }
+    let (base, me) = (buffer.as_ptr().cast::<u8>(), unsafe { GetCurrentProcessId() } as usize);
+    let mut session = None;
+    let mut found: Vec<(u32, i64)> = Vec::new();
+    let mut at = 0usize;
+    while at + size_of::<Process>() <= written as usize {
+        // SAFETY: within what the system wrote, at an offset it gave.
+        let process = unsafe { &*base.add(at).cast::<Process>() };
+        if process.pid == me {
+            session = Some(process.session);
+        }
+        if !process.name.is_null() {
+            // SAFETY: the name lies in the same buffer, as long as said.
+            let image = unsafe { std::slice::from_raw_parts(process.name, usize::from(process.name_bytes) / 2) };
+            if String::from_utf16_lossy(image).eq_ignore_ascii_case(name) {
+                found.push((process.session, process.created));
+            }
+        }
+        if process.next == 0 {
+            break;
+        }
+        at += process.next as usize;
+    }
+    let session = session?;
+    let created = found.into_iter().filter(|(theirs, _)| *theirs == session).map(|(_, created)| created).max()?;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let now = i64::try_from(now.as_nanos() / 100).ok()? + TO_UNIX;
+    Some(Duration::from_nanos(u64::try_from(now.saturating_sub(created).max(0)).ok()?.saturating_mul(100)))
+}
+
 // ---- clipboard ----
 
 struct Clipboard;
@@ -1466,6 +1808,32 @@ mod tests {
 
     use super::*;
     use crate::tools::{Tool, computer::ComputerTool, testing::Harness};
+
+    /// The system's list of processes names this one, with its age: how
+    /// Windows' administrator prompt, a process of the system's, is found.
+    #[test]
+    fn a_process_of_this_session_is_found_by_name_with_its_age() {
+        let began = Instant::now();
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let age = process_age(name).expect("this process is listed");
+        assert!(age < Duration::from_secs(3600), "the youngest process of this name is this test run's: {age:?}");
+        thread::sleep(Duration::from_millis(300));
+        // Tests run this binary again as their children, each younger still.
+        assert!(process_age(&name.to_uppercase()).is_some(), "names compare without case");
+        assert_eq!(process_age("dove-no-such-program.exe"), None);
+        assert!(began.elapsed() < Duration::from_secs(5), "three listings: {:?}", began.elapsed());
+    }
+
+    /// A process outranks dove only at a higher integrity level, which
+    /// one dove started the usual way never has.
+    #[test]
+    fn a_process_at_this_integrity_level_does_not_outrank_dove() {
+        assert!(!outranks(std::process::id()));
+        assert!(!outranks(u32::MAX), "a process that can't be asked");
+        assert!(windows_of(&[]).is_empty());
+        assert!(!is_open(0) && read_dialog(0).is_none() && picture(0).is_none());
+    }
 
     /// A WinForms window of our own, small, in the primary screen's top
     /// right corner (notifications pop up in the bottom one): a notes box,

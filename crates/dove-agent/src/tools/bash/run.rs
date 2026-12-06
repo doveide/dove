@@ -76,11 +76,12 @@ pub(crate) struct Ran {
 /// Spawns `command` (already prepared with [`super::tree::prepare`]) and
 /// feeds its merged output to `sink` and `cx.progress` until it ends.
 ///
-/// Without `watch` that is its exit, `limit` or an abort, nothing else.
-/// With it, a command found waiting for an answer nobody can give (its
-/// stdin is closed) is stopped; one that only looks that way, or looks
-/// stalled, may be fine, and is left running and handed back
-/// ([`Ran::live`]).
+/// Without `watch` that is its exit, `limit`, an abort or a dialog it puts
+/// up (Windows), which nobody can answer once the call is over: the
+/// command is stopped. With it, a command found waiting for an answer
+/// nobody can give (its stdin is closed) is stopped; one that only looks
+/// that way, looks stalled or shows a dialog is left running and handed
+/// back ([`Ran::live`]).
 pub(crate) fn execute(
     mut command: Command,
     limit: Option<Duration>,
@@ -101,7 +102,11 @@ pub(crate) fn execute(
     let started = Instant::now();
     let rx = read_pipes(&mut child);
     let mut output = Output { rx, decoders: [Decoder::default(), Decoder::default()], open: true, last: None, recent: String::new() };
-    let mut lookout = watch.map(|watch| (Lookout::new(watch.limits), watch.stall));
+    // A dialog is looked for wherever the command runs; the rest only where
+    // somebody can take the command over (`watch`).
+    let keep = watch.is_some();
+    let stall = watch.is_some_and(|watch| watch.stall);
+    let mut lookout = Some(Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits)));
     let mut kept = false;
 
     let end = loop {
@@ -126,20 +131,27 @@ pub(crate) fn execute(
             }
         }
         let quiet = output.last.map_or(started.elapsed(), |last| last.elapsed());
-        if let Some((watching, stall)) = &mut lookout
+        if let Some(watching) = &mut lookout
             && watching.due(quiet)
             && let Some(reason) = watching.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
         {
             match reason {
-                WaitReason::Prompt { reading: true, .. } => {
+                WaitReason::Prompt { reading: true, .. } if keep => {
                     tree.kill();
                     break End::Waiting(reason);
                 }
-                WaitReason::Stalled { .. } if !*stall => {}
-                _ => {
+                WaitReason::Stalled { .. } if !stall => {}
+                _ if keep => {
                     kept = true;
                     break End::Waiting(reason);
                 }
+                // A dialog is no guess, and nobody can press its button once
+                // this call is over: stopped, like a question nobody can answer.
+                WaitReason::Dialog { .. } => {
+                    tree.kill();
+                    break End::Waiting(reason);
+                }
+                _ => lookout = None,
             }
         }
     };

@@ -352,6 +352,7 @@ mod tests {
                     assert_eq!((for_, read), (facts.quiet, reading), "{why}");
                     STALLED
                 }
+                Some(other) => panic!("{why}: the command line never says {other:?}"),
             };
             assert_eq!(kind, what, "{why}: {facts:?}");
         }

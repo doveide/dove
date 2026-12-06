@@ -7,8 +7,9 @@
 //! [`WaitReason`] it returns ends the wait, and its words go into the
 //! tool's result and card.
 //!
-//! The seam, for a surface this module doesn't look at yet (the windows of
-//! the tree, the page a server serves):
+//! The command line is looked at ([`CommandLine`]) and, on Windows, the
+//! program's windows ([`Desktop`]). The seam, for a surface this module
+//! doesn't look at yet (the page a server serves):
 //! - a [`Detector`] answers from [`Seen`]: the tree's processes, the stdin
 //!   dove holds, how long the program has been quiet and idle, the end of
 //!   its output;
@@ -22,6 +23,9 @@
 //! ones (`Services::with_limits`).
 
 mod command_line;
+mod desktop;
+#[cfg(all(test, windows))]
+mod desktop_tests;
 mod input;
 
 use std::time::{Duration, Instant};
@@ -30,10 +34,12 @@ use dove_agent_model::ServiceState;
 
 pub(crate) use self::{
     command_line::{CommandLine, unanswered},
+    desktop::{Desktop, WATCHES_WINDOWS},
     input::Stdin,
 };
 use super::{
     bash::tree::{Census, ProcessTree},
+    computer::{Button, Picture},
     service::duration,
 };
 
@@ -56,6 +62,28 @@ pub enum WaitReason {
         /// on screen.
         reading: bool,
     },
+    /// A window of it asks: a message box, an assertion, an installer's
+    /// page (Windows).
+    Dialog {
+        /// The window, as the `computer` tool names it.
+        window: isize,
+        title: String,
+        /// What it says, a line per piece of text.
+        text: String,
+        /// The buttons that can be pressed.
+        buttons: Vec<Button>,
+        /// The window as it looked, where it could be captured.
+        picture: Option<Picture>,
+        /// Its program runs with more rights than dove (as
+        /// administrator): Windows lets dove read the dialog, but not
+        /// picture it or press its buttons.
+        guarded: bool,
+    },
+    /// Windows shows its administrator prompt (User Account Control),
+    /// up for `asked`, and the program went still as it came up: it
+    /// looks like the program asked to run something as administrator.
+    /// The prompt is the system's: it can't be read or answered.
+    Elevation { asked: Duration },
 }
 
 /// Who could answer a waiting program, which decides what the agent is
@@ -102,6 +130,7 @@ impl WaitReason {
             WaitReason::Prompt { reading: true, .. } => "it is waiting for an answer",
             WaitReason::Prompt { reading: false, .. } => "it looks like it is waiting for an answer",
             WaitReason::Stalled { .. } => "it looks stalled",
+            WaitReason::Dialog { .. } | WaitReason::Elevation { .. } => desktop::brief(self),
         }
     }
 
@@ -123,6 +152,7 @@ impl WaitReason {
                     duration(*quiet)
                 )
             }
+            WaitReason::Dialog { .. } | WaitReason::Elevation { .. } => desktop::says(self, subject),
         }
     }
 
@@ -162,6 +192,7 @@ impl WaitReason {
                  it, `service stop` to end it. If it is stuck, stop it, fix the cause and run it again. A command \
                  that is meant to sit silent: give `bash` a `timeout`, and it is waited for that long."
             ),
+            (WaitReason::Dialog { .. } | WaitReason::Elevation { .. }, reach) => desktop::next(self, reach),
         }
     }
 
@@ -170,6 +201,7 @@ impl WaitReason {
         match self {
             WaitReason::Prompt { .. } => ServiceState::Waiting { on: "input".into() },
             WaitReason::Stalled { .. } => ServiceState::Stalled,
+            WaitReason::Dialog { .. } | WaitReason::Elevation { .. } => desktop::card(self),
         }
     }
 }
@@ -183,7 +215,8 @@ pub struct Limits {
     /// A question last on screen, a process blocked reading the answer,
     /// and no output or work for this long: a prompt. A program prints
     /// its prompt and reads at once, so a second of all three rules out a
-    /// line that only precedes more output.
+    /// line that only precedes more output. A dialog counts once it has
+    /// stood for as long.
     pub prompt: Duration,
     /// The same without having seen the read (a shell's `read` on Windows,
     /// Node everywhere): the question and the stillness are all there is,
@@ -247,7 +280,7 @@ pub(crate) trait Detector: Send {
 /// The detectors of one wait, asked in this order; the first reason ends
 /// it. A new surface goes before [`CommandLine`].
 fn detectors() -> Vec<Box<dyn Detector>> {
-    vec![Box::new(CommandLine)]
+    vec![Box::new(Desktop::default()), Box::new(CommandLine)]
 }
 
 /// One wait's eye on its program: asked on every turn of the wait's loop,

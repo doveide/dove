@@ -413,11 +413,15 @@ impl Call {
         let mut footers = footers(&view, &id, captured.artifact.is_some());
         footers.splice(0..0, check_footers);
         let text = compose(&ran, kept.as_deref(), self.timeout, &view.body, &notices, &footers);
-        ToolOutput {
+        let mut output = ToolOutput {
             content: vec![util::text(text)],
             is_error: failed,
             details: ToolDetails { artifact: captured.artifact.clone(), ..ToolDetails::default() },
+        };
+        if let End::Waiting(reason) = &ran.end {
+            reason.show(cx, &mut output);
         }
+        output
     }
 }
 
@@ -652,11 +656,21 @@ const KEPT: &str = " A command that prints nothing and does no work for a minute
 /// And where a process can be seen stopped for the terminal (Unix).
 const STOPPED: &str = "; one found waiting on the terminal is stopped, its question quoted";
 
+/// What `bash` does about a command that puts up a dialog (Windows): in a
+/// session it is kept like a silent one, `timeout` or not (nobody can
+/// press the button once the call is over), outside one it is stopped.
+const DIALOG_KEPT: &str = " On Windows a command that puts up a dialog (a message box, an assertion) is kept the same way, \
+                           `timeout` or not: the call ends with the dialog's title, text and buttons and a picture of it, \
+                           and the command keeps running as a service whose dialog the `computer` tool can answer.";
+const DIALOG_STOPPED: &str = " On Windows a command that puts up a dialog (a message box, an assertion) is stopped, and the \
+                              result has the dialog's title, text and buttons and a picture of it.";
+
 /// The tool description, for the shell commands will run in; `in_session`
 /// for [`SessionBash`].
 fn description(shell: &Shell, in_session: bool) -> String {
     let kept = if in_session { KEPT } else { "" };
     let stopped = if in_session && cfg!(unix) { STOPPED } else { "" };
+    let dialog = if !cfg!(windows) { "" } else if in_session { DIALOG_KEPT } else { DIALOG_STOPPED };
     let mut text = format!(
         "Run a command line in a shell and get back what it printed (stdout and stderr together, in order) and how it exited.\n\
          \n\
@@ -665,7 +679,7 @@ fn description(shell: &Shell, in_session: bool) -> String {
          - `cwd`: folder to run in, relative to the session folder (the default). A command that starts with `cd <dir> &&` runs the rest in that folder the same way.\n\
          - `timeout`: seconds until the command and everything it started are killed; default {DEFAULT_TIMEOUT} ({} min), at most {MAX_TIMEOUT} ({} min). Larger values are lowered to the maximum.\n\
          \n\
-         Nothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that asks anyway reads the end of its input instead of an answer; when it fails for that, the result names the question{stopped}. Then run it again so that it doesn't ask, or start it with the `service` tool and answer with `send`.{kept}\n\
+         Nothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that asks anyway reads the end of its input instead of an answer; when it fails for that, the result names the question{stopped}. Then run it again so that it doesn't ask, or start it with the `service` tool and answer with `send`.{kept}{dialog}\n\
          Processes left in the background (`&`, `nohup`) are stopped when the command finishes; start servers and watchers with the `service` tool.\n\
          Put scratch files in `$TMPDIR` (also `TMP` and `TEMP`): a folder of this session's own, deleted when it ends.\n\
          Long output is cut down to its start and end (mostly the end when the command fails), with colors and progress redraws removed and repeated lines merged; a test or build command that is the whole command line and passes comes back as its summary lines (counts, timing). The full output is then saved as `artifact://<id>`; open it with `read`. A test or build inside a longer line (a pipe, `&&`, `;`) gets a `[check: …]` line with its own exit status, and one run again on files unchanged since its last run says so.\n\
