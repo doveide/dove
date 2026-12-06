@@ -98,14 +98,17 @@ under **Settings › Apps › Installed apps**.
   `dove-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` installs or upgrades
   silently, with the same choices as last time. `/MERGETASKS="desktopicon"` adds the desktop icon
   and `/MERGETASKS="!addtopath"` keeps dove off the PATH.
-  `"C:\Program Files\dove\unins000.exe" /VERYSILENT` uninstalls.
+  `"C:\Program Files\dove\unins000.exe" /VERYSILENT` uninstalls; if dove is open and does not
+  close, it ends with exit code 1 and removes nothing.
 
 `dove-<version>-x64.zip` is `dove.exe` alone, for running it without installing: it needs no
 runtime and no other file. `dove-<version>-x64.pdb.zip` holds its debug symbols; with `dove.pdb`
 beside `dove.exe`, crash logs name source lines. There is no build for Windows on Arm yet.
 
 Then open a folder from a terminal with `dove .` (`dove --help` for more). It hands the folder to
-the running dove, or starts dove and gives the terminal back.
+the running dove, or starts dove and gives the terminal back. dove is a windowed program, so
+the prompt does not wait for it: what `dove --version` and `dove --help` print appears just
+after the prompt has come back.
 
 ## Install on Linux
 

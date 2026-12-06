@@ -146,7 +146,16 @@ var
   Path, Changed: String;
 begin
   if not RegQueryStringValue(HKLM, EnvironmentKey, 'Path', Path) then
+  begin
+    { No Path at all is an empty one. One that is there and cannot be read as text is left
+      alone: writing would replace whatever it holds with dove's folder. }
+    if RegValueExists(HKLM, EnvironmentKey, 'Path') then
+    begin
+      Log('PATH is not a text value: left as it is');
+      Exit;
+    end;
     Path := '';
+  end;
   if Present then
     Changed := WithEntry(Path, ExpandConstant('{app}'))
   else
@@ -167,31 +176,81 @@ begin
 end;
 
 { Setup closes a running dove through CloseApplications; the uninstaller has no such
-  setting, so it asks the Restart Manager itself. A dove.exe still running could not be
+  setting, so it asks the Restart Manager itself. A dove.exe still open could not be
   deleted, and the uninstall would leave it behind. }
+const
+  ERROR_FAIL_NOACTION_REBOOT = 350;
+  StatusRefused = -1;
+
+type
+  { RM_PROCESS_INFO: one program that has a registered file open. }
+  TRmProcessInfo = record
+    ProcessId, StartTimeLow, StartTimeHigh: DWORD;
+    AppName: array [0..255] of Char;
+    ServiceShortName: array [0..63] of Char;
+    ApplicationType, AppStatus, SessionId, Restartable: DWORD;
+  end;
+  TRmProcessInfos = array of TRmProcessInfo;
+
 function RmStartSession(var Session: DWORD; Flags: DWORD; Key: String): DWORD;
   external 'RmStartSession@rstrtmgr.dll stdcall delayload';
 function RmRegisterResources(Session: DWORD; FileCount: UINT; Files: TArrayOfString;
   ApplicationCount: UINT; Applications: DWORD; ServiceCount: UINT; Services: DWORD): DWORD;
   external 'RmRegisterResources@rstrtmgr.dll stdcall delayload';
-function RmGetList(Session: DWORD; var Needed: UINT; var Count: UINT; Processes: DWORD;
+function RmGetList(Session: DWORD; var Needed: UINT; var Count: UINT; Processes: TRmProcessInfos;
   var RebootReasons: DWORD): DWORD;
   external 'RmGetList@rstrtmgr.dll stdcall delayload';
 function RmShutdown(Session: DWORD; Flags: DWORD; StatusCallback: DWORD): DWORD;
   external 'RmShutdown@rstrtmgr.dll stdcall delayload';
 function RmEndSession(Session: DWORD): DWORD;
   external 'RmEndSession@rstrtmgr.dll stdcall delayload';
+function GetTickCount: DWORD;
+  external 'GetTickCount@kernel32.dll stdcall';
 
-{ One try at closing every program that has Exe open, the way Setup does. True when
-  nothing has it open afterwards. With Ask the person is asked first, and Refused says
-  they answered no. }
-function CloseRunningOnce(const Exe: String; Ask: Boolean; var Refused: Boolean): Boolean;
+{ The programs that have the session's file open, by the names the Restart Manager gives
+  them ("dove", a service's display name), one per line. '' when none has it open. }
+function Holders(Session: DWORD): String;
 var
-  Session, RebootReasons, Status: DWORD;
   Needed, Count: UINT;
-  Files: TArrayOfString;
+  RebootReasons, Status: DWORD;
+  Infos: TRmProcessInfos;
+  I, C: Integer;
 begin
-  Result := True;
+  Result := '';
+  Needed := 0;
+  repeat
+    SetArrayLength(Infos, Needed);
+    Count := Needed;
+    Status := RmGetList(Session, Needed, Count, Infos, RebootReasons);
+  until Status <> ERROR_MORE_DATA;
+  if Status <> 0 then
+  begin
+    Log(Format('RmGetList: %d', [Status]));
+    Exit;
+  end;
+  for I := 0 to Count - 1 do
+  begin
+    if I > 0 then
+      Result := Result + #13#10;
+    C := 0;
+    while (C < 256) and (Infos[I].AppName[C] <> #0) do
+    begin
+      Result := Result + Infos[I].AppName[C];
+      C := C + 1;
+    end;
+  end;
+end;
+
+{ One try at closing every program that has Exe open, the way Setup does: 0 when nothing
+  has it open afterwards, StatusRefused when the person was asked and said no, else the
+  Restart Manager's error. Ask: ask first; it goes False once they have been asked. }
+function TryClose(const Exe: String; var Ask: Boolean): Integer;
+var
+  Session: DWORD;
+  Files: TArrayOfString;
+  Names, Listed: String;
+begin
+  Result := 0;
   if RmStartSession(Session, 0, StringOfChar(#0, 33)) <> 0 then
     Exit;
   try
@@ -199,43 +258,56 @@ begin
     Files[0] := Exe;
     if RmRegisterResources(Session, 1, Files, 0, 0, 0, 0) <> 0 then
       Exit;
-    Count := 0;
-    if RmGetList(Session, Needed, Count, 0, RebootReasons) <> ERROR_MORE_DATA then
+    Names := Holders(Session);
+    if Names = '' then
       Exit;
-    Log(Format('%d running from %s', [Needed, Exe]));
-    Result := False;
-    if Ask and (MsgBox('dove is running. Close it and uninstall?', mbConfirmation, MB_YESNO) <> IDYES) then
+    Listed := Names;
+    StringChangeEx(Listed, #13#10, ', ', True);
+    Log('dove.exe is open in: ' + Listed);
+    if Ask then
     begin
-      Refused := True;
-      Exit;
+      Ask := False;
+      if MsgBox('These programs are using dove.exe:' + #13#10#13#10 + Names + #13#10#13#10 +
+        'Close them and uninstall dove?', mbConfirmation, MB_YESNO) <> IDYES then
+      begin
+        Result := StatusRefused;
+        Exit;
+      end;
     end;
-    Status := RmShutdown(Session, 0, 0);
-    Log(Format('RmShutdown: %d', [Status]));
-    Result := Status = 0;
+    Result := RmShutdown(Session, 0, 0);
+    Log(Format('RmShutdown: %d', [Result]));
   finally
     RmEndSession(Session);
   end;
 end;
 
-{ Close dove before its exe is deleted. False when it is still running afterwards, or when
-  the person said not to close it. Several tries: Windows opens an exe it has not seen
-  before for a moment after it starts (its inventory service does, virus scanners do), and
-  while that lasts the Restart Manager's shutdown fails. }
+{ Close what has dove.exe open before it is deleted. False when something still has it
+  open, or when the person said not to close it: the uninstall is then called off and
+  removes nothing (a silent one ends with exit code 1).
+
+  A shutdown that ends with "no action taken" is tried again, for five seconds: Windows
+  opens an exe it has not seen before for a moment after it starts (its inventory service
+  does, virus scanners do), and those cannot be closed. Any other failure is final: by
+  then the Restart Manager has waited some seconds for a dove that does not answer, and
+  a wait like that for every retry would keep a silent uninstall going, with nothing on
+  screen, for a minute. }
 function CloseRunning(const Exe: String): Boolean;
 var
-  Attempt: Integer;
-  Refused: Boolean;
+  Ask: Boolean;
+  Status: Integer;
+  Started: DWORD;
 begin
-  Refused := False;
-  for Attempt := 1 to 10 do
-  begin
-    Result := CloseRunningOnce(Exe, (Attempt = 1) and not UninstallSilent, Refused);
-    if Result or Refused then
-      Exit;
+  Ask := not UninstallSilent;
+  Started := GetTickCount;
+  repeat
+    Status := TryClose(Exe, Ask);
+    if Status <> ERROR_FAIL_NOACTION_REBOOT then
+      Break;
     Sleep(500);
-  end;
-  if not UninstallSilent then
-    MsgBox('dove is still running. Close it, then uninstall again.', mbError, MB_OK);
+  until GetTickCount - Started > 5000;
+  Result := Status = 0;
+  if not Result and (Status <> StatusRefused) and not UninstallSilent then
+    MsgBox('dove.exe is still in use. Close the programs using it, then uninstall again.', mbError, MB_OK);
 end;
 
 { usAppMutexCheck is the step after "Are you sure you want to remove dove?", and the last

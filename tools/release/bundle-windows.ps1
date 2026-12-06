@@ -12,9 +12,9 @@
 #   WINDOWS_SIGNING_DLIB set    Azure Trusted Signing of dove.exe, the uninstaller and the
 #                               setup: the path of the x64 Azure.CodeSigning.Dlib.dll. Needs
 #                               WINDOWS_SIGNING_METADATA (the metadata.json naming the
-#                               account and certificate profile) and an Azure identity to
-#                               sign in with (AZURE_TENANT_ID, AZURE_CLIENT_ID and
-#                               AZURE_CLIENT_SECRET, or `az login`).
+#                               account and certificate profile; windows\signing-client.ps1
+#                               fetches both) and an Azure identity to sign in with
+#                               (AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET).
 param([string]$Binary)
 
 $ErrorActionPreference = 'Stop'

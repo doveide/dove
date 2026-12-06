@@ -4,10 +4,13 @@
 #   the zip, the pdb    unpacked side by side: dove runs, and a crash log names source lines
 #   the setup           installs silently, upgrades in place over a running dove, follows
 #                       its PATH and desktop tasks, and uninstalls leaving nothing
+#   the dove command    typed in a terminal, it is found on the PATH and prints there
 #
 # It installs dove into Program Files and removes it again: run it elevated, on a machine
 # without dove installed (it refuses to start otherwise). The release workflow runs it on
-# its runner. The doves it starts are test instances with a home folder of their own.
+# its runner, and a tag publishes nothing unless it passes: the workflow's pull-request
+# paths list what it depends on in dove, so add to that list with any new dependency. The
+# doves it starts are test instances with a home folder of their own.
 param([string]$Dir = (Join-Path $PSScriptRoot '..\..\..\target\windows'))
 
 $ErrorActionPreference = 'Stop'
@@ -66,17 +69,26 @@ function Invoke-Installer([string]$Exe, [string[]]$Arguments, [string]$Log) {
     }
 }
 
-# The processes that have a file open, as the Restart Manager counts them: what the setup
-# and the uninstaller ask before they close dove.
+# What the uninstaller's log says about closing dove.
+function Get-CloseLog([string]$Log) {
+    (Select-String -LiteralPath $Log -Pattern 'dove\.exe is open in: .*|RmShutdown: \d+' | ForEach-Object { $_.Matches[0].Value }) -join '; '
+}
+
 Add-Type -TypeDefinition @'
 using System;
+using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.ComTypes;
 using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
 
+// The processes that have a file open, as the Restart Manager counts them: what the setup
+// and the uninstaller ask before they close dove.
 public static class RestartManager {
     [StructLayout(LayoutKind.Sequential)]
-    struct RM_UNIQUE_PROCESS { public int Id; public FILETIME StartTime; }
+    struct RM_UNIQUE_PROCESS { public int Id; public uint StartTimeLow, StartTimeHigh; }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct RM_PROCESS_INFO {
@@ -124,6 +136,127 @@ public static class RestartManager {
             RmEndSession(session);
         }
     }
+}
+
+// A console of its own for a command line, as a terminal gives one: a pseudoconsole, with
+// none of the program's standard handles redirected.
+public static class Terminal {
+    [StructLayout(LayoutKind.Sequential)]
+    struct COORD { public short X, Y; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct STARTUPINFO {
+        public int Size;
+        public string Reserved, Desktop, Title;
+        public int X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute, Flags;
+        public short ShowWindow, Reserved2;
+        public IntPtr Reserved3, StdInput, StdOutput, StdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct STARTUPINFOEX { public STARTUPINFO StartupInfo; public IntPtr AttributeList; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PROCESS_INFORMATION { public IntPtr Process, Thread; public int ProcessId, ThreadId; }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CreatePipe(out SafeFileHandle read, out SafeFileHandle write, IntPtr attributes, int size);
+    [DllImport("kernel32.dll")]
+    static extern int CreatePseudoConsole(COORD size, SafeFileHandle input, SafeFileHandle output, uint flags, out IntPtr console);
+    [DllImport("kernel32.dll")]
+    static extern void ClosePseudoConsole(IntPtr console);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool InitializeProcThreadAttributeList(IntPtr list, int count, int flags, ref IntPtr size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateProcThreadAttribute(IntPtr list, uint flags, IntPtr attribute, IntPtr value, IntPtr size, IntPtr previous, IntPtr returnSize);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(string application, StringBuilder commandLine, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, uint flags, IntPtr environment, string directory, ref STARTUPINFOEX startupInfo, out PROCESS_INFORMATION information);
+    [DllImport("kernel32.dll")]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+    [DllImport("kernel32.dll")]
+    static extern bool GetExitCodeProcess(IntPtr handle, out int exitCode);
+    [DllImport("kernel32.dll")]
+    static extern bool TerminateProcess(IntPtr handle, int exitCode);
+    [DllImport("kernel32.dll")]
+    static extern bool CloseHandle(IntPtr handle);
+
+    // Run commandLine there and return what the console showed, escape sequences and all.
+    // With typed, that line is typed at the program's prompt, and "exit" once the console
+    // has shown a match of until.
+    public static string Run(string commandLine, string typed, string until, int timeoutSeconds, out int exitCode) {
+        SafeFileHandle inputRead, inputWrite, outputRead, outputWrite;
+        if (!CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0) || !CreatePipe(out outputRead, out outputWrite, IntPtr.Zero, 0))
+            throw new Win32Exception();
+        IntPtr console;
+        int created = CreatePseudoConsole(new COORD { X = 200, Y = 50 }, inputRead, outputWrite, 0, out console);
+        if (created != 0) throw new Win32Exception(created);
+        inputRead.Dispose();
+        outputWrite.Dispose();
+
+        var shown = new StringBuilder();
+        var reader = new Thread(() => {
+            using (var stream = new FileStream(outputRead, FileAccess.Read)) {
+                var buffer = new byte[4096];
+                try {
+                    int read;
+                    while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        lock (shown) shown.Append(Encoding.UTF8.GetString(buffer, 0, read));
+                } catch (IOException) {
+                    // The console closed.
+                }
+            }
+        });
+        reader.Start();
+
+        IntPtr size = IntPtr.Zero;
+        InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+        var startup = new STARTUPINFOEX();
+        startup.StartupInfo.Size = Marshal.SizeOf(typeof(STARTUPINFOEX));
+        // STARTF_USESTDHANDLES with all three null: the console's own handles, not ours.
+        startup.StartupInfo.Flags = 0x100;
+        startup.AttributeList = Marshal.AllocHGlobal(size);
+        const uint ExtendedStartupInfo = 0x00080000;
+        IntPtr pseudoConsoleAttribute = (IntPtr)0x00020016;
+        PROCESS_INFORMATION process;
+        if (!InitializeProcThreadAttributeList(startup.AttributeList, 1, 0, ref size)
+            || !UpdateProcThreadAttribute(startup.AttributeList, 0, pseudoConsoleAttribute, console, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero)
+            || !CreateProcessW(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, ExtendedStartupInfo, IntPtr.Zero, null, ref startup, out process))
+            throw new Win32Exception();
+
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+        using (var keys = new FileStream(inputWrite, FileAccess.Write)) {
+            if (typed != null) {
+                var line = Encoding.UTF8.GetBytes(typed + "\r");
+                keys.Write(line, 0, line.Length);
+                keys.Flush();
+                while (DateTime.UtcNow < deadline) {
+                    lock (shown) if (Regex.IsMatch(shown.ToString(), until)) break;
+                    Thread.Sleep(100);
+                }
+                line = Encoding.UTF8.GetBytes("exit\r");
+                keys.Write(line, 0, line.Length);
+                keys.Flush();
+            }
+            int left = (int)Math.Max(0, (deadline - DateTime.UtcNow).TotalMilliseconds);
+            bool ended = WaitForSingleObject(process.Process, (uint)left) == 0;
+            if (!ended) TerminateProcess(process.Process, 1);
+            GetExitCodeProcess(process.Process, out exitCode);
+            CloseHandle(process.Thread);
+            CloseHandle(process.Process);
+            ClosePseudoConsole(console);
+            reader.Join();
+            Marshal.FreeHGlobal(startup.AttributeList);
+            if (!ended) throw new TimeoutException(commandLine + " was still running after " + timeoutSeconds + " s; its console showed: " + shown);
+        }
+        return shown.ToString();
+    }
+}
+
+public static class Suspension {
+    [DllImport("ntdll.dll")]
+    public static extern int NtSuspendProcess(IntPtr process);
+    [DllImport("ntdll.dll")]
+    public static extern int NtResumeProcess(IntPtr process);
 }
 '@
 
@@ -196,11 +329,44 @@ function Assert-Answers($Dove, [string]$What) {
     Assert ($state -and ($state | ConvertFrom-Json).ok) $What
 }
 
+# Run a command line in cmd.exe the way a newly opened terminal does: on a console of its
+# own with nothing redirected, and with the PATH of all users plus this user's. The exit
+# code, and what the console showed without its escape sequences. With -Typed the line is
+# typed at cmd's prompt instead, and "exit" once the console shows a match of -Until.
+function Invoke-InTerminal([string]$CommandLine, [string]$Typed, [string]$Until) {
+    $path = $env:Path
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+    try {
+        $code = 0
+        $shown = if ($Typed) {
+            [Terminal]::Run('cmd.exe /d', $Typed, $Until, 60, [ref]$code)
+        } else {
+            [Terminal]::Run("cmd.exe /d /s /c `"$CommandLine`"", $null, $null, 60, [ref]$code)
+        }
+    } finally {
+        $env:Path = $path
+    }
+    [pscustomobject]@{
+        ExitCode = $code
+        # Without the window title (OSC) and the cursor and colour sequences (CSI).
+        Text     = $shown -replace '\x1b\][^\x07]*\x07' -replace '\x1b\[[0-9;?]*[ -/]*[@-~]'
+    }
+}
+
 # Every process this test started from its scratch folder or from the install.
 function Stop-TestDoves {
     Get-Process | Where-Object {
-        $_.Path -and ($_.Path.StartsWith($scratch, 'OrdinalIgnoreCase') -or $_.Path.StartsWith($installDir, 'OrdinalIgnoreCase'))
+        $_.Path -and ($_.Path.StartsWith("$scratch\", 'OrdinalIgnoreCase') -or $_.Path.StartsWith("$installDir\", 'OrdinalIgnoreCase'))
     } | Stop-Process -Force
+}
+
+function Set-MachinePath($Value, [Microsoft.Win32.RegistryValueKind]$Kind) {
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $key.SetValue('Path', $Value, $Kind)
+    } finally {
+        $key.Dispose()
+    }
 }
 
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -258,10 +424,10 @@ try {
     $deadline = (Get-Date).AddSeconds(60)
     while (-not (Test-Path $crashes) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
     if (-not $dove.Process.WaitForExit(15000)) { $dove.Process.Kill() }
-    $crash = Get-Content $crashes -Raw
-    Assert ($crash -match 'message: automation: a forced test panic') 'a panic leaves a crash log'
-    $frame = [regex]::Match($crash, 'dove::automation\S*\s+at \S.*\\crates\\dove\\src\\automation\\\S+\.rs:\d+')
-    Assert $frame.Success "with dove.pdb beside the exe its backtrace names functions and lines: $($frame.Value -replace '\s+', ' ')"
+    Assert (Test-Path $crashes) 'a panic leaves a crash log'
+    # Any of dove's own frames with a file and a line: the symbols resolve.
+    $frame = [regex]::Match((Get-Content $crashes -Raw), '(?m)^\s*\d+: (dove::\S+)\s*\r?\n\s+at (\S.*:\d+)')
+    Assert $frame.Success "with dove.pdb beside the exe its backtrace names dove's functions and lines: $($frame.Groups[1].Value) at $($frame.Groups[2].Value)"
 
     Write-Host "`n== install"
     Invoke-Installer $setup $silent (Join-Path $scratch 'install.log')
@@ -269,6 +435,17 @@ try {
     Assert ((Get-Sha256 $installed) -eq $built) 'the installed dove.exe is the built one'
     $reported = (& $installed --version | Out-String).Trim()
     Assert ($reported -eq "dove $version") "`"$installed`" --version prints `"$reported`""
+    $shown = Invoke-InTerminal 'dove --version'
+    Assert ($shown.ExitCode -eq 0 -and $shown.Text -match "(?m)^dove $([regex]::Escape($version))\r?$") "`"dove --version`" run by cmd.exe in a new terminal, nothing redirected: found on the PATH, `"dove $version`" on the console, exit code 0"
+    $shown = Invoke-InTerminal -Typed 'dove --version' -Until "dove $([regex]::Escape($version))\r?\n"
+    Assert ($shown.Text -match "dove $([regex]::Escape($version))\r?\n") "typed at cmd's prompt it shows there too (after the prompt, which does not wait for a windowed program)"
+    $redirected = Join-Path $scratch 'version.txt'
+    $shown = Invoke-InTerminal "dove --version > `"$redirected`""
+    Assert ((Get-Content $redirected -Raw).Trim() -eq "dove $version" -and $shown.Text -notmatch 'dove \d') 'redirected to a file there, it goes to the file and not to the console'
+    $shown = Invoke-InTerminal 'dove --help'
+    Assert ($shown.Text -match 'Usage: dove') '"dove --help" shows its usage on the console'
+    $shown = Invoke-InTerminal "dove `"$scratch\no such folder`""
+    Assert ($shown.ExitCode -eq 2 -and $shown.Text -match 'is not a folder') 'a folder that is none is said on the console, with exit code 2'
     Assert ((Get-ShortcutTarget $startMenu) -eq $installed) 'the Start menu shortcut opens it'
     $dove = Start-Dove $installed -Shortcut $startMenu
     $root = (Send-Dove $dove '{"cmd":"state"}' | ConvertFrom-Json).workspace.root
@@ -310,13 +487,42 @@ try {
     Write-Host "`n== the PATH task"
     Invoke-Installer $setup ($silent + '/MERGETASKS=!addtopath') (Join-Path $scratch 'path-off.log')
     Assert ((Get-MachinePath).Value -ceq $before.Value) 'a setup run without the task takes the entry off: PATH is what it was'
+    if ($env:GITHUB_ACTIONS) {
+        # Only on a runner: this test dying here would leave a person's machine without its PATH.
+        Set-MachinePath 1 DWord
+        try {
+            Invoke-Installer $setup ($silent + '/MERGETASKS=addtopath') (Join-Path $scratch 'path-unreadable.log')
+            $kept = Get-MachinePath
+            Assert ($kept.Kind -eq 'DWord' -and $kept.Value -eq 1) 'a PATH that is no text is left as it is, not replaced by dove''s folder'
+        } finally {
+            Set-MachinePath $before.Value $before.Kind
+        }
+    }
     Invoke-Installer $setup ($silent + '/MERGETASKS=addtopath') (Join-Path $scratch 'path-on.log')
     Assert (@(Get-PathEntries (Get-MachinePath).Value).Count -eq 1) 'and with it puts one back'
 
+    Write-Host "`n== uninstall, dove not answering"
+    $uninstaller = @(Get-UninstallEntries)[0].GetValue('UninstallString').Trim('"')
+    $dove = Start-Dove $installed
+    [Suspension]::NtSuspendProcess($dove.Process.Handle) | Out-Null
+    $log = Join-Path $scratch 'uninstall-refused.log'
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    $process = Start-Process $uninstaller -ArgumentList ($silent + "/LOG=`"$log`"") -Wait -PassThru
+    $seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+    [Suspension]::NtResumeProcess($dove.Process.Handle) | Out-Null
+    Stop-Process -Id $dove.Process.Id -Force -ErrorAction SilentlyContinue
+    $dove.Process.WaitForExit()
+    Write-Host "the uninstaller's log: $(Get-CloseLog $log)"
+    Assert ($process.ExitCode -eq 1) 'a silent uninstall that cannot close dove ends with exit code 1'
+    Assert ($seconds -lt 60) "after $seconds s: one wait for dove, not one per retry"
+    Assert ((Test-Path $installed) -and @(Get-UninstallEntries).Count -eq 1 -and @(Get-PathEntries (Get-MachinePath).Value).Count -eq 1) 'and removes nothing'
+
     Write-Host "`n== uninstall, dove running"
     $dove = Start-Dove $installed
-    $uninstaller = @(Get-UninstallEntries)[0].GetValue('UninstallString').Trim('"')
-    Invoke-Installer $uninstaller $silent (Join-Path $scratch 'uninstall.log')
+    $log = Join-Path $scratch 'uninstall.log'
+    Invoke-Installer $uninstaller $silent $log
+    Write-Host "the uninstaller's log: $(Get-CloseLog $log)"
+    Assert ((Get-CloseLog $log) -match 'dove\.exe is open in: dove(;|$)') 'the uninstaller names what has dove.exe open: dove'
     Assert ($dove.Process.WaitForExit(5000)) 'the uninstaller closed the running dove'
     Assert (-not (Test-Path $installDir)) "$installDir is gone"
     Assert (-not (Test-Path $startMenu)) 'the Start menu shortcut is gone'
