@@ -11,7 +11,7 @@ use gpui_test::TestAppContext;
 use super::*;
 use crate::{
     agents::tests::{feed, live_session},
-    changes::Who,
+    changes::{Who, edits::tests::edit},
 };
 
 type Commands = smol::channel::Receiver<Command>;
@@ -29,7 +29,12 @@ fn setup(cx: &TestAppContext) -> (Entity<AgentSession>, Commands) {
 /// A view of the lead's change of `session`, as a pane makes it: a diff
 /// with the review's threads on its rows.
 fn view(session: &Entity<AgentSession>, store: &Store, cx: &mut App) -> (Entity<ReviewThreads>, Entity<DiffSurface>) {
-    let set = cx.new(|cx| ChangeSet::agent(session.clone(), Who::Lead, Span::Session, cx));
+    view_of(session, Span::Session, store, cx)
+}
+
+/// [`view`] of the lead's edits `span`.
+fn view_of(session: &Entity<AgentSession>, span: Span, store: &Store, cx: &mut App) -> (Entity<ReviewThreads>, Entity<DiffSurface>) {
+    let set = cx.new(|cx| ChangeSet::agent(session.clone(), Who::Lead, span, cx));
     let surface = cx.new(|cx| DiffSurface::new(set.clone(), cx));
     let threads = cx.new(|cx| ReviewThreads::new(set, &surface, Some(store.clone()), PathBuf::from("."), cx));
     let slots = threads.read(cx).host_slots(threads.downgrade());
@@ -342,4 +347,49 @@ fn a_message_for_a_worker_that_finished_goes_through_its_lead() {
     cx.update(|cx| feed(&session, vec![Event::Status(Status::Working)], cx));
     cx.update(|cx| send_to_worker(&session, &worker, "And here?".into(), Vec::new(), pass_on_request, cx));
     assert_eq!(sent(&commands), [format!("prompt {}", pass_on_request("Server", "Why a clamp?")), format!("steer {}", pass_on_request("Server", "And here?"))]);
+}
+
+/// "Show full" on an earlier edit opens a view of that edit alone on the
+/// same review. Opening it remapped every thread onto that edit's older
+/// text: the threads moved to its line numbers, and the ones on lines a
+/// later edit wrote were marked outdated for good.
+#[test]
+fn a_view_of_an_earlier_edit_leaves_the_threads_where_they_are() {
+    let cx = TestAppContext::single();
+    let (session, _commands) = setup(&cx);
+    let (first, now_text) = ("a\nb\nc\n", "x\na\nb\nc\n");
+    cx.update(|cx| {
+        let edits = [edit("e1", "src/a.rs", None, first), edit("e2", "src/a.rs", Some(first), now_text)];
+        feed(&session, edits.into_iter().map(|call| Event::ItemAdded(Item::Tool(call))).collect(), cx);
+    });
+    let store = Store::in_memory();
+    let (whole, _whole_diff) = cx.update(|cx| view(&session, &store, cx));
+    cx.run_until_parked();
+    // One thread on the line the second edit added, one on a line both have.
+    cx.update(|cx| {
+        whole.update(cx, |view, cx| {
+            let to = view.address(None, cx);
+            view.doc().clone().update(cx, |doc, cx| doc.set_base("src/a.rs", Arc::from(now_text), false, cx));
+            view.edit(cx, |review| {
+                for line in [0, 1] {
+                    let id = review.next_id();
+                    review.start_draft(id, Anchor::capture("src/a.rs", ReviewSide::New, line..line + 1, now_text, 2), to.clone(), now()).unwrap();
+                    review.edit_body(id, "Why?").unwrap();
+                    review.add_to_review(id).unwrap();
+                }
+            });
+            view.changed(None, cx);
+        });
+    });
+    cx.run_until_parked();
+    let before = cx.update(|cx| whole.read(cx).review().threads().to_vec());
+    let (part, _part_diff) = cx.update(|cx| view_of(&session, Span::Edits { first: 1, last: 1 }, &store, cx));
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let part = part.read(cx);
+        assert!(part.set.read(cx).shows_part() && part.ids.contains_key("src/a.rs"), "the part view shows the first edit to src/a.rs");
+        assert_eq!(part.doc(), whole.read(cx).doc());
+        assert_eq!(whole.read(cx).review().threads(), before.as_slice());
+        assert_eq!(whole.read(cx).doc().read(cx).base("src/a.rs").map(|base| &**base), Some(now_text));
+    });
 }

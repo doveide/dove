@@ -481,9 +481,13 @@ impl ReviewThreads {
         self.index_files(cx);
         self.changed(None, cx);
         // The files may have moved on since: anchor on what they hold now.
-        let files: Vec<FileId> = self.ids.values().copied().collect();
-        for file in files {
-            self.sync_file(file, cx);
+        // While part of an agent's change is shown, the threads stay
+        // counted on the whole of it (as in `on_set`).
+        if !self.set.read(cx).shows_part() {
+            let files: Vec<FileId> = self.ids.values().copied().collect();
+            for file in files {
+                self.sync_file(file, cx);
+            }
         }
         self.follow_findings(cx);
     }
