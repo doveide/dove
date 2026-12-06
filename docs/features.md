@@ -382,8 +382,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     as Queue, which is what Enter does then, with the key that steers in its tooltip. Each
     message sent meanwhile shows its state above the input: **Queued** (it waits for the turn
     to end), **Steering** (it is in the turn and goes in when the tool call that runs ends,
-    or the reply being written) and **Delivered** once the agent's loop has taken it into the
-    conversation, until the agent goes on from it.
+    or the reply being written), **Delivered** once the agent's loop has taken it into a turn
+    that goes on, until an agent goes on from it, and **Not read** when the turn was stopped
+    or failed first: the message stays in the conversation, and the agent reads it with your
+    next one. During a Flock flow's run a steer goes to the run's agents; with none of them
+    running it is Queued and starts the next run. The loop says which of these happened
+    (`Event::Deferred`), so no label is a guess.
   - **One composer** — everywhere you write to an agent is the chat's composer: the watch
     view's agent (the lead, or a worker on its tab), the orchestration view's steer input
     (`@worker` offered as you type) and its

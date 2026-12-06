@@ -511,6 +511,9 @@ pub enum Event {
     /// UI drops that user item and everything after it, and puts `text` (the
     /// message) back in the composer.
     Rewound { user_index: usize, text: String },
+    /// The loop has a user message it does not run now; a UI that showed
+    /// the message as on its way says what became of it.
+    Deferred(Deferred),
     /// Flock agents talking: a direct message, a channel post,
     /// a question, an answer or a handoff. `to` is the channel (`#flock`) or
     /// the recipients' names joined by `, `; `at` is Unix ms.
@@ -566,6 +569,20 @@ pub enum Event {
     GuardSuggestion(GuardSuggestion),
     /// The session ended; no more events follow.
     Exited { code: Option<i32>, error: Option<String> },
+}
+
+/// What the loop does with a user message it does not run now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum Deferred {
+    /// The turn ended, stopped or failed, before the loop took the messages
+    /// that waited in it: the next `messages` [`Item::User`]s are those,
+    /// kept in the conversation without running. The model reads them with
+    /// the next turn.
+    Unread { messages: usize },
+    /// A message saying `text`, sent while a flow run goes that has no
+    /// agent to steer now: it waits for the run to end and starts the next
+    /// one (its [`Item::User`] comes then).
+    NextRun { text: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

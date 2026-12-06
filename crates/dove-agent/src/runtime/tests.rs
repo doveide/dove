@@ -950,6 +950,64 @@ fn a_steer_is_injected_after_the_batch_and_skips_unstarted_calls() {
     assert!(matches!(second.messages.last(), Some(Message::User(user)) if crate::agent_loop::text_of(&user.content) == "stop, do something else"));
 }
 
+/// A steer the loop had not taken when the turn was stopped stays in the
+/// conversation (the next turn's model reads it), and the loop says so
+/// before it shows it: a UI must not show it as delivered.
+#[test]
+fn a_steer_waiting_when_the_turn_is_stopped_is_kept_and_said_to_be_unread() {
+    let gate = Arc::new(Gate::default());
+    let tool_gate = gate.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("c1", "read", json!({ "path": "slow.txt" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Going on.")], StopReason::Stop);
+        }
+    });
+    setup.tools = Some(Box::new(move || vec![Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until("read running", |event| {
+        matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Running && call.title == "read: slow.txt")
+    });
+    h.send(Command::Steer { text: "use pnpm".into(), attachments: Vec::new() });
+    h.send(Command::Cancel);
+    // Let both land before the call returns.
+    std::thread::sleep(Duration::from_millis(100));
+    gate.open();
+    h.until_status(Status::Idle);
+
+    let unread = dove_agent_model::Deferred::Unread { messages: 1 };
+    let said = h.seen.iter().position(|event| matches!(event, Event::Deferred(deferred) if *deferred == unread));
+    let said = said.unwrap_or_else(|| panic!("the loop never said the steer was not read: {:#?}", h.seen));
+    assert!(
+        matches!(&h.seen[said + 1], Event::ItemAdded(Item::User { text, .. }) if text == "use pnpm"),
+        "{:#?}",
+        &h.seen[said..]
+    );
+    assert_eq!(h.requests().len(), 1, "no request went with the steer");
+
+    // The next turn's model reads it, before the new message.
+    h.send(Command::Prompt { text: "go on".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let requests = h.requests();
+    let users: Vec<String> = requests[1]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some(crate::agent_loop::text_of(&user.content)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(users.iter().map(String::as_str).skip(1).collect::<Vec<_>>(), ["use pnpm", "go on"]);
+    // A turn that takes every message says nothing of the kind.
+    assert_eq!(h.seen.iter().filter(|event| matches!(event, Event::Deferred(_))).count(), 1);
+}
+
 /// A shared tool that takes turns ([`ToolCx::after`]); the first call is
 /// slow. Records the order calls ran in.
 struct TurnTool {

@@ -21,12 +21,12 @@
 mod delivery;
 mod flow_view;
 
-pub use delivery::{Delivery, Sent};
+pub use delivery::{Delivery, Route, Sent};
 pub use flow_view::{FlowView, RunView, clock, usd};
 #[cfg(test)]
 pub use flow_view::Finished;
 
-use delivery::{Deliveries, Route};
+use delivery::Deliveries;
 
 use std::{
     cell::RefCell,
@@ -1424,10 +1424,26 @@ impl AgentSession {
     /// Close the backend and stop listening to it.
     fn shut_down(&mut self, cx: &mut Context<Self>) {
         self.events_task = None;
-        if self.end_core() && !matches!(self.status, Status::Failed(_)) {
+        self.close_core();
+        self.flush(cx);
+    }
+
+    /// The backend is ended on purpose ([`Self::end_core`]): nothing it had
+    /// will come back, so nothing waits for it (a block that stays open on
+    /// the closed session must not show a prompt as queued or a steer as on
+    /// its way).
+    fn close_core(&mut self) {
+        if !self.end_core() {
+            return;
+        }
+        let waited = self.deliveries.clear();
+        if waited || !self.queue.is_empty() {
+            self.queue.clear();
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        }
+        if !matches!(self.status, Status::Failed(_)) {
             self.status = Status::Exited;
-            cx.emit(AgentSessionEvent::StatusChanged);
-            cx.notify();
+            self.outbox.push(AgentSessionEvent::StatusChanged);
         }
     }
 
@@ -1707,19 +1723,29 @@ impl AgentSession {
             Event::ItemAdded(item) => {
                 if let Some(&ix) = self.index.get(item.id()) {
                     applied.activity = self.replace_item(ix, item, added_from);
-                } else if let Item::User { text, id, .. } = &item
-                    && let Some((ix, waited)) = self.echoed_user_item(text)
-                {
-                    // The backend echoed a prompt dove already shows: its
-                    // loop took the message into the conversation.
-                    self.index.insert(id.clone(), ix);
-                    applied.queue = waited;
                 } else {
-                    if let Item::Tool(call) = &item {
-                        self.tool_started.insert(call.id.clone(), Instant::now());
-                        applied.activity = true;
+                    let echoed = match &item {
+                        Item::User { text, .. } => {
+                            let (shown, changed) = self.echoed_user_item(text);
+                            applied.queue = changed;
+                            shown
+                        }
+                        _ => None,
+                    };
+                    match echoed {
+                        // The backend echoed a prompt dove already shows:
+                        // its loop put the message into the conversation.
+                        Some(ix) => {
+                            self.index.insert(item.id().clone(), ix);
+                        }
+                        None => {
+                            if let Item::Tool(call) = &item {
+                                self.tool_started.insert(call.id.clone(), Instant::now());
+                                applied.activity = true;
+                            }
+                            self.push_item(item);
+                        }
                     }
-                    self.push_item(item);
                 }
             }
             Event::TextDelta { id, delta } => match self.index.get(&id) {
@@ -1814,7 +1840,15 @@ impl AgentSession {
             // A worker's own transcript (its approvals also reach this
             // session's approval desk, relayed): applied to the worker's
             // session once the batch is through.
-            Event::Worker { agent, event } => self.worker_inbox.push((agent, *event)),
+            Event::Worker { agent, event } => {
+                // An agent this one started goes on: a message passed on to
+                // them (a steer during a flow's run) has arrived.
+                if matches!(&*event, Event::ItemAdded(item) if !matches!(item, Item::User { .. })) {
+                    applied.queue = self.deliveries.a_worker_went_on();
+                }
+                self.worker_inbox.push((agent, *event));
+            }
+            Event::Deferred(deferred) => applied.queue = self.deliveries.deferred(&deferred),
             Event::WorkerTool { agent, call, held } => {
                 // The worker's transcript has the same call; this keeps its
                 // diff there even when the item arrives later. A replayed
@@ -1969,21 +2003,20 @@ impl AgentSession {
         applied
     }
 
-    /// The user item a backend echoes when its loop takes a message saying
-    /// `text` into the conversation, and whether that message waited: the
-    /// oldest one on its way (delivered with this), else the latest user
-    /// item when it says so.
-    fn echoed_user_item(&mut self, text: &str) -> Option<(usize, bool)> {
-        if let Some(item) = self.deliveries.delivered(text)
-            && let Some(&ix) = self.index.get(item)
-        {
-            return Some((ix, true));
-        }
-        self.items
-            .iter()
-            .rposition(|item| matches!(item, Item::User { .. }))
-            .filter(|&ix| matches!(&self.items[ix], Item::User { text: shown, .. } if shown.trim_end() == text.trim_end()))
-            .map(|ix| (ix, false))
+    /// The loop put a user message saying `text` into the conversation.
+    /// The item dove already shows it as, when it does: the oldest message
+    /// on its way that says so (delivered, or not read, with this), else
+    /// the latest user item when it says so. And whether what the composer
+    /// shows of the messages on their way changed.
+    fn echoed_user_item(&mut self, text: &str) -> (Option<usize>, bool) {
+        let (item, changed) = self.deliveries.echoed(text);
+        let shown = item.and_then(|item| self.index.get(item).copied()).or_else(|| {
+            self.items
+                .iter()
+                .rposition(|item| matches!(item, Item::User { .. }))
+                .filter(|&ix| matches!(&self.items[ix], Item::User { text: shown, .. } if shown.trim_end() == text.trim_end()))
+        });
+        (shown, changed)
     }
 
     /// Replace item `ix`; true when a tool started or ended.
@@ -2027,9 +2060,10 @@ impl AgentSession {
             || status == Status::NeedsYou;
         self.status = status;
         applied.status = true;
-        // The turn is over (or never started): nothing is on its way.
+        // The turn is over (or never started): what the loop did not say
+        // it keeps is not on its way any more.
         if !self.is_working() {
-            applied.queue = self.deliveries.clear();
+            applied.queue = self.deliveries.turn_ended();
         }
         applied
     }
@@ -2558,7 +2592,7 @@ fn describe(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use dove_agents::{ApprovalKind, ApprovalOption, InstallState, ToolCall, ToolKind};
+    use dove_agents::{ApprovalKind, ApprovalOption, Deferred, InstallState, ToolCall, ToolKind};
 
     use super::*;
     // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
@@ -3173,6 +3207,190 @@ pub(crate) mod tests {
         assert_eq!(deliveries(&session), [("still there?", Delivery::Steering)]);
         deliver(&mut session, vec![Event::Exited { code: Some(0), error: None }]);
         assert!(session.deliveries().is_empty());
+    }
+
+    #[test]
+    fn closing_a_session_leaves_nothing_queued_or_on_its_way() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.submit_core("later".into(), Vec::new());
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.outbox.clear();
+        assert_eq!((session.queue().len(), deliveries(&session)), (1, vec![("use pnpm", Delivery::Steering)]));
+        assert!(session.steer_waits_for_tool());
+
+        // Ended from the Agents manager while its block stays open: no
+        // event of the backend's comes after this.
+        session.close_core();
+        assert!(session.queue().is_empty(), "nothing will send it");
+        assert!(session.deliveries().is_empty(), "nothing will take it");
+        assert!(!session.steer_waits_for_tool());
+        assert_eq!(session.status(), &Status::Exited);
+        assert_eq!(std::mem::take(&mut session.outbox), [AgentSessionEvent::QueueChanged, AgentSessionEvent::StatusChanged]);
+        // Closed already: nothing more to say.
+        session.close_core();
+        assert!(session.outbox.is_empty());
+    }
+
+    #[test]
+    fn a_steer_the_stopped_turn_never_took_is_not_read_until_the_next_turn() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.send_core(Command::Cancel);
+        assert_eq!(sent_texts(&sent), ["steer use pnpm", "Cancel"]);
+
+        // The loop stops the call, says it did not read what waited, and
+        // keeps it in the conversation (its echo).
+        let events = deliver(
+            &mut session,
+            vec![
+                Event::ItemUpdated(tool("t1", ToolStatus::Failed)),
+                Event::Deferred(Deferred::Unread { messages: 1 }),
+                Event::ItemAdded(user("u2", "use pnpm")),
+            ],
+        );
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        // A worker it left winding down, then the turn's end: it still
+        // says so, and shows once.
+        deliver(&mut session, vec![worker_event("Worker", Event::ItemAdded(assistant("w1", "Stopping.")))]);
+        let events = deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        assert!(!events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        assert_eq!(user_texts(&session), ["use pnpm"]);
+
+        // The next message starts a turn, which reads both.
+        session.submit_core("go on".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["prompt go on"]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        let events = deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(user("u3", "go on"))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert!(session.deliveries().is_empty());
+        assert_eq!(user_texts(&session), ["use pnpm", "go on"]);
+    }
+
+    #[test]
+    fn a_steer_waiting_when_the_turn_fails_is_not_read_even_while_workers_keep_it_working() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.steer_core("and skip the tests".into(), Vec::new());
+        let failure = Item::Notice { id: "n1".into(), level: ItemNoticeLevel::Error, text: "The provider refused the request.".into() };
+        // The turn failed with both waiting; its workers still run, so the
+        // loop reports no status yet.
+        deliver(
+            &mut session,
+            vec![
+                Event::ItemAdded(failure),
+                Event::Deferred(Deferred::Unread { messages: 2 }),
+                Event::ItemAdded(user("u1", "use pnpm")),
+                Event::ItemAdded(user("u2", "and skip the tests")),
+            ],
+        );
+        assert!(session.is_working());
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread), ("and skip the tests", Delivery::Unread)]);
+        // The workers end, and the loop reports the failure.
+        deliver(&mut session, vec![Event::Status(Status::Failed("The provider refused the request.".into()))]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread), ("and skip the tests", Delivery::Unread)]);
+        assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+    }
+
+    #[test]
+    fn a_steer_during_a_flow_run_goes_to_its_agents_or_waits_for_the_next_run() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        // Agents of the run are running: the loop passes the steer on to
+        // them and echoes it at once. It adds nothing of its own until the
+        // run's report; the first of them to do something goes on from it.
+        session.steer_core("use tokens that expire".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemAdded(user("u1", "use tokens that expire"))]);
+        assert_eq!(deliveries(&session), [("use tokens that expire", Delivery::Delivered)]);
+        deliver(&mut session, vec![worker_event("Build_lead1", Event::ItemUpdated(tool("t0", ToolStatus::Running)))]);
+        assert_eq!(deliveries(&session).len(), 1, "an item of theirs that changes says nothing");
+        let events = deliver(&mut session, vec![worker_event("Build_lead1", Event::ItemAdded(tool("t1", ToolStatus::Running)))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert!(session.deliveries().is_empty());
+
+        // None of them is left to steer: the loop holds the next one for
+        // the next run, and says so. It is queued, not steering.
+        session.steer_core("and add a changelog".into(), Vec::new());
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Steering)]);
+        let events = deliver(&mut session, vec![Event::Deferred(Deferred::NextRun { text: "and add a changelog".into() })]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Queued)]);
+        assert_eq!(session.deliveries()[0].route, Route::Steer);
+        // The run's report and its end leave it waiting.
+        deliver(&mut session, vec![Event::ItemAdded(assistant("a1", "Both swarms are done.")), Event::Status(Status::Done)]);
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Queued)]);
+        // The next run starts with it.
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(user("u2", "and add a changelog"))]);
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Delivered)]);
+        assert_eq!(sent_texts(&sent), ["steer use tokens that expire", "steer and add a changelog"]);
+        assert_eq!(user_texts(&session), ["use tokens that expire", "and add a changelog"]);
+    }
+
+    #[test]
+    fn a_rewind_takes_the_rows_of_the_messages_it_takes_back() {
+        let (mut session, _sent) = live_session();
+        deliver(
+            &mut session,
+            vec![
+                Event::Status(Status::Idle),
+                Event::ItemAdded(user("u1", "one")),
+                Event::ItemAdded(assistant("a1", "1")),
+                Event::Status(Status::Working),
+            ],
+        );
+        // Two steers the stopped turn never took: both show as not read.
+        session.steer_core("two".into(), Vec::new());
+        session.steer_core("three".into(), Vec::new());
+        deliver(
+            &mut session,
+            vec![
+                Event::Deferred(Deferred::Unread { messages: 2 }),
+                Event::ItemAdded(user("u2", "two")),
+                Event::ItemAdded(user("u3", "three")),
+                Event::Status(Status::Idle),
+            ],
+        );
+        assert_eq!(deliveries(&session), [("two", Delivery::Unread), ("three", Delivery::Unread)]);
+
+        // Back to before "three": its row goes with it, the other stays.
+        deliver(&mut session, vec![Event::Rewound { user_index: 2, text: "three".into() }]);
+        assert_eq!(user_texts(&session), ["one", "two"]);
+        assert_eq!(deliveries(&session), [("two", Delivery::Unread)]);
+        // Back to before "two": nothing is left to show.
+        deliver(&mut session, vec![Event::Rewound { user_index: 1, text: "two".into() }]);
+        assert_eq!(user_texts(&session), ["one"]);
+        assert!(session.deliveries().is_empty());
+    }
+
+    #[test]
+    fn a_steer_waits_for_a_tool_call_only_while_one_runs() {
+        let (mut session, _sent) = live_session();
+        // A call runs and nothing is on its way: nothing waits for it.
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        assert!(!session.steer_waits_for_tool());
+        session.steer_core("use pnpm".into(), Vec::new());
+        assert!(session.steer_waits_for_tool());
+        // The call ends and the next has not started (the steer skips it):
+        // what the steer waits for is the loop's step, not a call.
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(tool("t2", ToolStatus::Pending))]);
+        assert!(!session.steer_waits_for_tool());
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t2", ToolStatus::Running))]);
+        assert!(session.steer_waits_for_tool());
+        // Taken: nothing waits any more, though the call still runs.
+        deliver(&mut session, vec![Event::ItemAdded(user("u1", "use pnpm"))]);
+        assert!(!session.steer_waits_for_tool());
+
+        // With no call at all (the reply is being written) it waits for
+        // the step as well.
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(assistant("a1", "Thinking about"))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Steering)]);
+        assert!(!session.steer_waits_for_tool());
     }
 
     #[test]

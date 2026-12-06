@@ -120,15 +120,17 @@ fn rise_in<E: IntoElement + Styled + 'static>(element: E, id: ElementId, cx: &Ap
 
 /// A waiting message's state, as a pill in the state's colour: queued in
 /// the link's, steering in the working colour behind a dot that breathes,
-/// delivered in the done colour behind a tick.
+/// delivered in the done colour behind a tick, not read in the colour of
+/// what needs you.
 fn state_pill(state: Delivery, t: &Tokens, cx: &App) -> Div {
     let color = match state {
         Delivery::Queued => t.link,
         Delivery::Steering => t.accent,
         Delivery::Delivered => t.status_done,
+        Delivery::Unread => t.warning,
     };
     let mark = match state {
-        Delivery::Queued => None,
+        Delivery::Queued | Delivery::Unread => None,
         Delivery::Steering => {
             let dot = div().flex_none().size(px(5.)).rounded_full().bg(color);
             let pulse = motion::duration(PULSE, cx);
@@ -222,7 +224,8 @@ fn waiting_row(
 impl Composer {
     /// The messages handed to the agent while it worked, oldest first: a
     /// steer the loop has not taken yet, then delivered until the agent
-    /// goes on. They are sent: nothing takes them back.
+    /// goes on, or not read when the turn ended first. They are sent:
+    /// nothing takes them back.
     fn render_sent(&self, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.sent
             .iter()
@@ -230,7 +233,7 @@ impl Composer {
             .enumerate()
             .map(|(ix, (sent, label))| {
                 let files = if sent.text.trim().is_empty() { 0 } else { sent.attachments };
-                let note = sent_note(sent.state, self.steer_waits_for_tool);
+                let note = sent_note(sent.state, sent.route, self.steer_waits_for_tool);
                 let row = waiting_row(("composer-sent", ix), sent.state, label.clone(), files, note, t, cx);
                 rise_in(row, ElementId::NamedInteger("composer-sent-in".into(), ix as u64), cx)
             })
@@ -1231,7 +1234,7 @@ impl Composer {
         let quiet = t.pill_bg.opacity(0.8);
         let hover = t.hover_bg;
         // The first thing to go where Stop and send have no room together.
-        let paperclip = (!compacting && dictating.is_none() && self.fold() < BarFold::Attach).then(|| {
+        let paperclip = (!compacting && dictating.is_none() && self.fold() < BarFold::Bare).then(|| {
             square("composer-attach")
                 .bg(quiet)
                 .cursor_pointer()
@@ -1314,6 +1317,7 @@ impl Composer {
                 Tooltip::new(tip.clone()).key_binding(enter.clone().map(Kbd::new)).build(window, cx)
             });
         let width = self.bar_width.clone();
+        let load = self.load();
         h_flex()
             .relative()
             .w_full()
@@ -1322,9 +1326,9 @@ impl Composer {
             .child(
                 canvas(
                     move |bounds, window, _| {
-                        let before = bar_fold(width.get(), working);
+                        let before = bar_fold(width.get(), load);
                         width.set(bounds.size.width);
-                        if bar_fold(bounds.size.width, working) != before {
+                        if bar_fold(bounds.size.width, load) != before {
                             window.refresh();
                         }
                     },
@@ -1333,11 +1337,20 @@ impl Composer {
                 .absolute()
                 .size_full(),
             )
-            .children(modes)
-            .children(pill)
-            .children(flow)
-            .children(offer)
-            .child(hint)
+            // What can be cut is cut here, in a bar too narrow for all of
+            // it: the mic, Stop and send keep their place at its end.
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .gap(px(8.))
+                    .children(modes)
+                    .children(pill)
+                    .children(flow)
+                    .children(offer)
+                    .child(hint),
+            )
             .children(paperclip)
             .children(mic)
             .child(h_flex().flex_none().gap(px(PAIR_GAP)).children(stop).child(send))
@@ -1448,7 +1461,7 @@ impl Composer {
     /// picked it; its menu (titled "Flock flow", not to be confused with
     /// the Flow board) switches the chat's flow from the next prompt.
     fn render_flow(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.steer_box.is_some() || self.compacting.is_some() || self.dictation.is_some() {
+        if self.steer_box.is_some() || self.compacting.is_some() || self.dictation.is_some() || self.fold() >= BarFold::Flow {
             return None;
         }
         let FlowPill { name, this_chat, current, flows } = self.flow.clone()?;
@@ -1457,7 +1470,7 @@ impl Composer {
         let hover = t.pill_bg;
         let weak = cx.weak_entity();
         let edit = (&*current != dove_flow::BUILTIN_ID).then(|| current.clone());
-        Some(
+        let chip =
             Button::new("composer-flow")
                 .ghost()
                 .tab_stop(false)
@@ -1508,9 +1521,21 @@ impl Composer {
                         }));
                     }
                     menu
-                })
-                .into_any_element(),
-        )
+                });
+        // Measures the chip, which keeps its width whatever the bar's (the
+        // menu wraps it): the fold counts it in while a turn runs.
+        let (bar, flow, load) = (self.bar_width.clone(), self.flow_width.clone(), self.load());
+        let measure = canvas(
+            move |bounds, window, _| {
+                let before = bar_fold(bar.get(), BarLoad { flow: flow.get(), ..load });
+                flow.set(bounds.size.width + px(GAP));
+                if bar_fold(bar.get(), BarLoad { flow: flow.get(), ..load }) != before {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        );
+        Some(div().relative().flex_none().child(chip).child(measure.absolute().size_full()).into_any_element())
     }
 
     /// The pill while compacting: a spinning ring and "compacting…".
@@ -1533,8 +1558,8 @@ impl Composer {
 
     /// "91% full · Compact now", from 85% when the agent can compact.
     fn render_compact_offer(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let context = self.context?;
-        if !self.can_compact() || ring::fill(context.used) != ring::Fill::Full {
+        let fold = self.fold();
+        if !self.offers_compact() || fold == BarFold::Bare {
             return None;
         }
         let danger = t.git_deleted;
@@ -1556,9 +1581,13 @@ impl Composer {
                         .text_color(danger)
                         .child(self.context_labels.full.clone()),
                 )
-                .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("· Compact now"))
+                // A folded bar keeps "91% full"; the click and the tooltip
+                // still say what it does.
+                .when(fold < BarFold::Modes, |chip| {
+                    chip.child(div().text_size(px(11.5)).text_color(t.text_secondary).child("· Compact now"))
+                })
                 .managed_tooltip(|window, cx| {
-                    Tooltip::new("Summarize older turns now")
+                    Tooltip::new("Compact now: summarize older turns")
                         .key_binding(Keystroke::parse(crate::actions::secondary!("shift-k")).ok().map(Kbd::new))
                         .build(window, cx)
                 })
@@ -1701,8 +1730,18 @@ impl Composer {
         self.busy && self.compacting.is_none() && self.dictation.is_none()
     }
 
+    /// The "91% full · Compact now" chip shows.
+    fn offers_compact(&self) -> bool {
+        self.can_compact() && self.context.is_some_and(|context| ring::fill(context.used) == ring::Fill::Full)
+    }
+
+    fn load(&self) -> BarLoad {
+        let flow = if self.flow.is_some() { self.flow_width.get() } else { px(0.) };
+        BarLoad { working: self.working(), flow, offer: self.offers_compact() }
+    }
+
     fn fold(&self) -> BarFold {
-        bar_fold(self.bar_width.get(), self.working())
+        bar_fold(self.bar_width.get(), self.load())
     }
 }
 
@@ -1712,34 +1751,72 @@ enum BarFold {
     None,
     /// The model pill's effort label is gone.
     Effort,
-    /// The mode segments show only the active one.
+    /// The mode segments show only the active one, and the compact offer
+    /// only how full the context is.
     Modes,
-    /// The paperclip is gone (files still drop and paste in).
-    Attach,
+    /// The flow chip is gone (while a turn runs it switches nothing).
+    Flow,
+    /// The active mode, the ring, the mic, Stop and send are what is left:
+    /// the paperclip (files still drop and paste in) and the compact offer
+    /// are gone, too.
+    Bare,
 }
 
+/// What the bar carries beyond its idle set (modes, ring, model, effort,
+/// hint, attach, mic, send).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BarLoad {
+    /// A turn runs: Stop sits beside send, and the hint is not to be cut.
+    working: bool,
+    /// The Flock flow chip's width with its gap; zero without the chip.
+    flow: Pixels,
+    /// The "91% full · Compact now" chip shows.
+    offer: bool,
+}
+
+/// The bar's gap, which each chip adds to its own width.
+const GAP: f32 = 8.;
 /// The gap between Stop and the send button beside it.
 const PAIR_GAP: f32 = 4.;
 /// What the bar carries more while a turn runs: Stop beside send, and a
 /// hint that is not to be cut (the idle one may be), whose longer line,
 /// "Ctrl+Enter steers", is some 60px more than a folding bar leaves it.
 const WORKING_EXTRA: f32 = 28. + PAIR_GAP + 58.;
-/// The narrowest bar that holds the folded mode, the ring, the paperclip,
+/// The narrowest bar that holds, while a turn runs, the folded mode, the
+/// ring with the model's name cut short, the whole hint, the paperclip,
 /// the mic, Stop and send.
+const WORKING_FOLDED: f32 = 350.;
+/// The narrowest bar that holds the folded mode, the ring, the paperclip,
+/// the mic, Stop and send, with no room for the hint.
 const WORKING_MIN: f32 = 246.;
+/// The compact offer with its gap, whole ("91% full · Compact now") and as
+/// a folded bar shows it ("91% full").
+const OFFER: f32 = 154. + GAP;
+const OFFER_SHORT: f32 = 64. + GAP;
 
-/// The fold for a bar `width` wide: the full bar (modes, ring, model,
-/// effort, hint, attach, mic, send) needs about 430px, and while a turn
-/// runs (`working`) [`WORKING_EXTRA`] more; under [`WORKING_MIN`] the
-/// paperclip makes room for Stop.
-fn bar_fold(width: Pixels, working: bool) -> BarFold {
-    if working && width < px(WORKING_MIN) {
-        return BarFold::Attach;
+/// The fold for a bar `width` wide. The idle bar (modes, ring, model,
+/// effort, hint, attach, mic, send) needs about 430px, and lets the chips
+/// that show cut its hint. While a turn runs the bar needs
+/// [`WORKING_EXTRA`] more and the chips' widths on top, since the hint is
+/// to stay whole: folded, it keeps the flow chip only where there is room
+/// for it beside the hint, and where Stop and send would not fit beside
+/// the rest it goes bare.
+fn bar_fold(width: Pixels, load: BarLoad) -> BarFold {
+    let (mut width, mut folded) = (width, px(0.));
+    if load.working {
+        let offer = |width: f32| if load.offer { px(width) } else { px(0.) };
+        if width < px(WORKING_MIN) + offer(OFFER_SHORT) {
+            return BarFold::Bare;
+        }
+        if width < px(WORKING_FOLDED) + load.flow + offer(OFFER_SHORT) {
+            return BarFold::Flow;
+        }
+        folded = load.flow + offer(OFFER);
+        width -= px(WORKING_EXTRA);
     }
-    let width = if working { width - px(WORKING_EXTRA) } else { width };
-    if width >= px(430.) {
+    if width - folded >= px(430.) {
         BarFold::None
-    } else if width >= px(370.) {
+    } else if width - folded >= px(370.) {
         BarFold::Effort
     } else {
         BarFold::Modes
@@ -1750,21 +1827,59 @@ fn bar_fold(width: Pixels, working: bool) -> BarFold {
 mod tests {
     use gpui_kit::px;
 
-    use super::{BarFold, bar_fold};
+    use super::{BarFold, BarLoad, bar_fold};
+
+    const IDLE: BarLoad = BarLoad { working: false, flow: px(0.), offer: false };
+    const WORKING: BarLoad = BarLoad { working: true, flow: px(0.), offer: false };
 
     #[test]
     fn the_bar_folds_sooner_while_a_turn_runs() {
-        assert_eq!(bar_fold(px(430.), false), BarFold::None);
-        assert_eq!(bar_fold(px(429.), false), BarFold::Effort);
-        assert_eq!(bar_fold(px(369.), false), BarFold::Modes);
+        assert_eq!(bar_fold(px(430.), IDLE), BarFold::None);
+        assert_eq!(bar_fold(px(429.), IDLE), BarFold::Effort);
+        assert_eq!(bar_fold(px(369.), IDLE), BarFold::Modes);
+        assert_eq!(bar_fold(px(200.), IDLE), BarFold::Modes);
         // A turn runs: Stop and the whole hint take 90px of the same bar.
-        assert_eq!(bar_fold(px(520.), true), BarFold::None);
-        assert_eq!(bar_fold(px(519.), true), BarFold::Effort);
-        assert_eq!(bar_fold(px(460.), true), BarFold::Effort);
-        assert_eq!(bar_fold(px(459.), true), BarFold::Modes);
-        // In the narrowest blocks the paperclip goes, only while Stop shows.
-        assert_eq!(bar_fold(px(246.), true), BarFold::Modes);
-        assert_eq!(bar_fold(px(245.), true), BarFold::Attach);
-        assert_eq!(bar_fold(px(200.), false), BarFold::Modes);
+        assert_eq!(bar_fold(px(520.), WORKING), BarFold::None);
+        assert_eq!(bar_fold(px(519.), WORKING), BarFold::Effort);
+        assert_eq!(bar_fold(px(460.), WORKING), BarFold::Effort);
+        assert_eq!(bar_fold(px(459.), WORKING), BarFold::Modes);
+        assert_eq!(bar_fold(px(350.), WORKING), BarFold::Modes);
+        // Narrower, the hint is what gives (there is no chip to take away),
+        // and in the narrowest blocks the paperclip goes, so that Stop and
+        // send stay.
+        assert_eq!(bar_fold(px(349.), WORKING), BarFold::Flow);
+        assert_eq!(bar_fold(px(246.), WORKING), BarFold::Flow);
+        assert_eq!(bar_fold(px(245.), WORKING), BarFold::Bare);
+    }
+
+    #[test]
+    fn the_chips_that_show_while_a_turn_runs_are_part_of_what_the_bar_needs() {
+        // "Flock (default)" with its gap, as measured.
+        let flow = BarLoad { flow: px(127.), ..WORKING };
+        let offer = BarLoad { offer: true, ..WORKING };
+        let both = BarLoad { flow: px(127.), offer: true, ..WORKING };
+        // Each chip moves the folds by its width.
+        assert_eq!(bar_fold(px(647.), flow), BarFold::None);
+        assert_eq!(bar_fold(px(646.), flow), BarFold::Effort);
+        assert_eq!(bar_fold(px(586.), flow), BarFold::Modes);
+        assert_eq!(bar_fold(px(682.), offer), BarFold::None);
+        assert_eq!(bar_fold(px(621.), offer), BarFold::Modes);
+        assert_eq!(bar_fold(px(809.), both), BarFold::None);
+        // The agent block of a 1200px window has a 451px bar. Folded, it
+        // holds the short offer beside the whole hint, but not the flow
+        // chip: that goes, the hint stays.
+        assert_eq!(bar_fold(px(451.), offer), BarFold::Modes);
+        assert_eq!(bar_fold(px(451.), flow), BarFold::Flow);
+        assert_eq!(bar_fold(px(477.), flow), BarFold::Modes);
+        assert_eq!(bar_fold(px(451.), both), BarFold::Flow);
+        // A 960px window's block has a 211px bar: Stop and send would not
+        // fit beside a chip, so both chips go with the paperclip.
+        assert_eq!(bar_fold(px(211.), flow), BarFold::Bare);
+        assert_eq!(bar_fold(px(211.), offer), BarFold::Bare);
+        assert_eq!(bar_fold(px(317.), offer), BarFold::Bare);
+        assert_eq!(bar_fold(px(318.), offer), BarFold::Flow);
+        assert_eq!(bar_fold(px(246.), flow), BarFold::Flow);
+        // Idle, the chips fold nothing: there they cut the hint.
+        assert_eq!(bar_fold(px(430.), BarLoad { working: false, ..both }), BarFold::None);
     }
 }

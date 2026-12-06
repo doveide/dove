@@ -17,8 +17,9 @@
 //!   compacting the pill spins.
 //! - Above the input: the messages sent while the agent worked, each with
 //!   its state ([`Delivery`]): steers on their way (Steering, then
-//!   Delivered until the agent goes on) and queued prompts (Queued, with
-//!   Send now / edit / remove); then the approval dock (Enter takes the
+//!   Delivered until the agent goes on, or Not read when the turn ended
+//!   first) and queued prompts (Queued, with Send now / edit / remove);
+//!   then the approval dock (Enter takes the
 //!   first allow, Esc denies). A guard's pause docks there as Continue /
 //!   Change approach / Stop; Change approach opens a field for the new
 //!   direction. An `ask` question docks with its choices, ticks and Send
@@ -68,7 +69,7 @@ use self::{
 };
 use super::code_context::{self, Quote};
 use crate::{
-    agents::{Delivery, Sent},
+    agents::{Delivery, Route, Sent},
     project::NoticeLevel,
     theme::Tokens,
     workspace::notify,
@@ -339,6 +340,9 @@ pub struct Composer {
     /// The bottom bar's width at the last layout: in a narrow block the
     /// effort label goes, then the mode segments fold to the active one.
     bar_width: std::rc::Rc<std::cell::Cell<Pixels>>,
+    /// The flow chip's width with the bar's gap, at its last layout (a
+    /// guess before the first): while a turn runs the bar folds for it.
+    flow_width: std::rc::Rc<std::cell::Cell<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -434,6 +438,7 @@ impl Composer {
             tip: Tip::default(),
             model_bounds: Default::default(),
             bar_width: std::rc::Rc::new(std::cell::Cell::new(px(f32::MAX))),
+            flow_width: std::rc::Rc::new(std::cell::Cell::new(px(128.))),
             _subscriptions: subscriptions,
         }
     }
@@ -1334,6 +1339,7 @@ fn state_name(state: Delivery) -> &'static str {
         Delivery::Queued => "Queued",
         Delivery::Steering => "Steering",
         Delivery::Delivered => "Delivered",
+        Delivery::Unread => "Not read",
     }
 }
 
@@ -1347,15 +1353,19 @@ fn queued_note(ix: usize, busy: bool, compacting: bool) -> &'static str {
     }
 }
 
-/// What a message handed to the agent waits for, or that it arrived.
+/// What a message handed to the agent waits for, or what became of it.
 /// `waits_for_tool`: a tool call runs, which a steer waits for.
-fn sent_note(state: Delivery, waits_for_tool: bool) -> &'static str {
-    match state {
-        // Out of the queue, its turn starting.
-        Delivery::Queued => "sending",
-        Delivery::Steering if waits_for_tool => "goes in when the tool call ends",
-        Delivery::Steering => "goes in at the agent's next step",
-        Delivery::Delivered => "the agent has it",
+fn sent_note(state: Delivery, route: Route, waits_for_tool: bool) -> &'static str {
+    match (state, route) {
+        // Sent as a steer and held by the loop: its flow's run has no
+        // agent to steer now.
+        (Delivery::Queued, Route::Steer) => "starts the next run when this one ends",
+        // Out of dove's queue, its turn starting.
+        (Delivery::Queued, _) => "sending",
+        (Delivery::Steering, _) if waits_for_tool => "goes in when the tool call ends",
+        (Delivery::Steering, _) => "goes in at the agent's next step",
+        (Delivery::Delivered, _) => "the agent has it",
+        (Delivery::Unread, _) => "the turn ended first; the agent reads it with your next message",
     }
 }
 
@@ -1404,8 +1414,8 @@ mod tests {
     use dove_agents::ContextBreakdown;
 
     use super::{
-        ContextView, Delivery, context_labels, lines_label, queue_label, queued_note, quote_tooltip, relative, selection_mention,
-        sent_note, state_name,
+        ContextView, Delivery, Route, context_labels, lines_label, queue_label, queued_note, quote_tooltip, relative,
+        selection_mention, sent_note, state_name,
     };
 
     #[test]
@@ -1425,8 +1435,8 @@ mod tests {
     #[test]
     fn a_waiting_message_says_its_state_and_what_it_waits_for() {
         assert_eq!(
-            [Delivery::Queued, Delivery::Steering, Delivery::Delivered].map(state_name),
-            ["Queued", "Steering", "Delivered"]
+            [Delivery::Queued, Delivery::Steering, Delivery::Delivered, Delivery::Unread].map(state_name),
+            ["Queued", "Steering", "Delivered", "Not read"]
         );
         // In the queue: the first waits for the turn (or the compaction),
         // the others for the one before.
@@ -1435,10 +1445,18 @@ mod tests {
         assert_eq!(queued_note(0, false, false), "sends next");
         assert_eq!(queued_note(1, true, false), "sends after the one above");
         // Handed to the agent: a steer waits for the step that runs.
-        assert_eq!(sent_note(Delivery::Steering, true), "goes in when the tool call ends");
-        assert_eq!(sent_note(Delivery::Steering, false), "goes in at the agent's next step");
-        assert_eq!(sent_note(Delivery::Delivered, true), "the agent has it");
-        assert_eq!(sent_note(Delivery::Queued, false), "sending");
+        assert_eq!(sent_note(Delivery::Steering, Route::Steer, true), "goes in when the tool call ends");
+        assert_eq!(sent_note(Delivery::Steering, Route::Steer, false), "goes in at the agent's next step");
+        assert_eq!(sent_note(Delivery::Delivered, Route::Steer, true), "the agent has it");
+        assert_eq!(sent_note(Delivery::Delivered, Route::Queue, false), "the agent has it");
+        // Out of dove's queue, and held in the loop for its flow's next run.
+        assert_eq!(sent_note(Delivery::Queued, Route::Queue, false), "sending");
+        assert_eq!(sent_note(Delivery::Queued, Route::Steer, true), "starts the next run when this one ends");
+        // The turn was stopped, or failed, with it waiting.
+        assert_eq!(
+            sent_note(Delivery::Unread, Route::Steer, false),
+            "the turn ended first; the agent reads it with your next message"
+        );
     }
 
     #[test]

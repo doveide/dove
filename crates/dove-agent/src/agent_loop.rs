@@ -20,8 +20,8 @@ use std::{
 };
 
 use dove_agent_model::{
-    Attachment, Command, CompactionEvent, ContextBreakdown, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource, Item,
-    ItemId, ModelInfo, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
+    Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource,
+    Item, ItemId, ModelInfo, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
     ToolStatus, TriggerPayload, Usage as UiUsage, is_internal_url, str_arg, tool_kind, tool_title,
 };
 use dove_llm::{
@@ -1616,7 +1616,10 @@ impl Agent {
                         }
                         self.add_user_input(UserInput { text, attachments });
                     },
-                    _ => self.follow_ups.push_back(UserInput { text, attachments }),
+                    _ => {
+                        (self.emit)(Event::Deferred(Deferred::NextRun { text: text.clone() }));
+                        self.follow_ups.push_back(UserInput { text, attachments });
+                    },
                 }
             },
             // The agents are told first: one that ends as the run stops is
@@ -1936,6 +1939,10 @@ impl Agent {
     /// conversation (the UI shows them): keep them without running.
     fn flush_queues(&mut self) {
         let queued: Vec<UserInput> = self.steering.drain(..).chain(self.follow_ups.drain(..)).collect();
+        if !queued.is_empty() {
+            // They show as the user's like any other: say they were not read.
+            (self.emit)(Event::Deferred(Deferred::Unread { messages: queued.len() }));
+        }
         for input in queued {
             self.add_user_input(input);
         }
