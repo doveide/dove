@@ -584,8 +584,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Ctrl and press Tab to step, release to jump; or set it to toggle.
 - **Settings sheet** (Ctrl+,; Up and Down move between its pages) — Appearance (theme, window material), Navigation (dock labels,
   nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
-  servers and debuggers found on this machine), Providers and Models & roles (Flock's
-  sign-ins and the model each role runs on), Live Share (your name, the network, and what
+  servers and debuggers found on this machine; one that is installed but can't start, such as
+  an `lldb-dap.exe` whose DLL is missing, counts as not found, and Windows shows no "System
+  Error" box for it or for any other program dove starts outside a terminal), Providers and
+  Models & roles (Flock's sign-ins and the model each role runs on), Live Share (your name,
+  the network, and what
   agents do before changing a teammate's lines) and MCP (servers configured for the project),
   with search.
   - **Routing** in Models & roles keeps selected and hovered row backgrounds inside the
