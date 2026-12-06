@@ -244,12 +244,17 @@ impl DiffSurface {
                 Some(doc) => {
                     let doc = Rc::new(doc);
                     let place = self.set.read(cx).file(id).map_or_else(|| path.to_string_lossy().into_owned(), |file| file.display.to_string());
-                    let card = cx.new(|cx| HoverCard::placed(place, language_for(&path), rope.clone(), Some(doc.clone()), host.workspace.clone(), cx));
+                    let card = cx.new(|cx| HoverCard::placed(place, language_for(&path), rope.clone(), Some(doc.clone()), host.workspace.clone(), window, cx));
                     let events = cx.subscribe_in(&card, window, move |this, _, event: &HoverCardEvent, window, cx| match event {
                         HoverCardEvent::Dismissed => {
-                            this.lookup.shown = None;
-                            this.lookup.target = None;
-                            cx.notify();
+                            // A key says so with no card up, too: only
+                            // what was shown or asked for is given up.
+                            let shown = this.lookup.shown.take().is_some();
+                            let asked = this.lookup.target.take().is_some();
+                            this.lookup.asking = None;
+                            if shown || asked {
+                                cx.notify();
+                            }
                         }
                         HoverCardEvent::GoToDefinition(offset) => this.go_to_definition_from(id, *offset, window, cx),
                         HoverCardEvent::FindReferences(_) => {}

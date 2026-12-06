@@ -770,10 +770,15 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     popover.
   - **The hover card**: resting the pointer on a name shows what the server says about it,
     and on a squiggle the problem with its quick fixes and Explain. It opens only while
-    nothing else is open: not with a menu, the references list, quick fixes, rename, a
-    completion list, or a sheet or popover of the window. It stays while the pointer goes
-    from the name into the card, and closes when the pointer moves on, on a press or a turn
-    of the wheel outside the card, and on any key.
+    nothing else is open over the code: not with a menu, the references list, quick fixes,
+    rename, the breakpoint editor or a completion list (in the pane beside it either), nor
+    with the palette, Settings or another sheet or popover of the window's top strip and
+    dock open; one of them opening closes a card that is up. It stays while the pointer
+    goes from the name into the card, and closes when the pointer moves on, on a press or
+    a turn of the wheel outside the card, and on any key (text composed through an input
+    method counts as one); a key pressed while the card is still on its way cancels it.
+    While the debugger is paused the card shows the variable's value and stays through
+    the keys that step or continue (F10, F11, F5), so the value can be watched.
   - **The registry** (`crates/dove-lsp/servers.toml`) is data, not code: each language's
     file globs and servers in order of preference; each server's program, arguments,
     version flag, root markers, initialization options, workspace settings and install

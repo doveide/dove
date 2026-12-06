@@ -953,10 +953,10 @@ impl FilePanel {
             if *refocus {
                 this.editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
-            this.popovers_changed(cx);
+            cx.notify();
         });
         self.quick_fix = Some((popover, subscription));
-        self.popovers_changed(cx);
+        cx.notify();
     }
 
     /// The references popover for the symbol at byte `offset`.
@@ -999,17 +999,9 @@ impl FilePanel {
             if *refocus {
                 this.editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
-            this.popovers_changed(cx);
+            cx.notify();
         });
         self.references = Some((popover, subscription));
-        self.popovers_changed(cx);
-    }
-
-    /// A popover of the pane (quick fixes, the references list, rename)
-    /// opened or closed: the hover card stays away while one is open.
-    fn popovers_changed(&mut self, cx: &mut Context<Self>) {
-        let open = self.quick_fix.is_some() || self.references.is_some() || self.rename.is_some();
-        self.hover_card.update(cx, |card, cx| card.set_popover_open(open, cx));
         cx.notify();
     }
 
@@ -1118,10 +1110,10 @@ impl FilePanel {
             if *refocus {
                 this.editor.update(cx, |editor, cx| editor.focus(window, cx));
             }
-            this.popovers_changed(cx);
+            cx.notify();
         });
         self.rename = Some((popover, subscription));
-        self.popovers_changed(cx);
+        cx.notify();
     }
 
     /// Format the file with its language server.

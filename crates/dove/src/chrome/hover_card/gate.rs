@@ -4,7 +4,10 @@
 //! first. It opens only while nothing else is open (a menu, the references
 //! list, quick fixes, a completion list, a sheet), and it goes as soon as
 //! the pointer or a key moves on: the pointer off the symbol and the card,
-//! a press or a turn of the wheel outside the card, any key.
+//! a press or a turn of the wheel outside the card, any key. A hover still
+//! on its way (the wait, the server's answer) is given up the same way.
+//! One card stays through keys: a variable's value while the debugger is
+//! paused, through the keys that step, so the value can be watched.
 
 use gpui_kit::{Bounds, Pixels, Point, point};
 
@@ -13,10 +16,10 @@ use gpui_kit::{Bounds, Pixels, Point, point};
 pub(super) struct Others {
     /// A menu: the right-click menu, a dropdown.
     pub menu: bool,
-    /// One of the pane's popovers: the references list, quick fixes,
-    /// rename.
+    /// A popover of a pane, this card's or the one beside it: the
+    /// references list, quick fixes, rename, the breakpoint editor.
     pub popover: bool,
-    /// The editor's own list: completion, code actions.
+    /// An editor's own list: completion, code actions.
     pub list: bool,
     /// A sheet or popover of the window: the flight sheet, a path popover,
     /// the dock menu, settings.
@@ -28,11 +31,25 @@ pub(super) fn may_open(others: Others) -> bool {
     !(others.menu || others.popover || others.list || others.overlay)
 }
 
-/// Whether a key going down closes the card: every key does, wherever the
-/// focus is. A modifier alone is not a key yet (Ctrl held for a
-/// Ctrl+click).
-pub(super) fn key_closes(key: &str) -> bool {
-    !matches!(key, "shift" | "control" | "alt" | "platform" | "function")
+/// A key going down, wherever the focus is.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Key<'a> {
+    /// As GPUI names it: "down", "f10", "a", and "shift" for a modifier
+    /// pressed and released alone.
+    pub key: &'a str,
+    /// It steps or continues the paused program (F10, F11, F5 and what
+    /// the keymap in use binds instead).
+    pub steps: bool,
+}
+
+/// Whether `key` closes the card, or gives up the hover still on its way:
+/// every key does. A modifier alone is not a key yet (Ctrl held for a
+/// Ctrl+click), and the card showing a variable's value in the paused
+/// debugger stays through the keys that step: it shows the value after
+/// the step.
+pub(super) fn key_closes(key: Key, showing_value: bool) -> bool {
+    let modifier = matches!(key.key, "shift" | "control" | "alt" | "platform" | "function");
+    !modifier && !(key.steps && showing_value)
 }
 
 /// What the pointer did while the card was open.
@@ -62,19 +79,43 @@ pub(super) fn pointer_closes(pointer: Pointer, symbol: Bounds<Pixels>, card: Bou
     }
 }
 
-/// Whether `to` is between the symbol and the card on a straight path from
-/// `from` to some point of the card's near edge: inside the triangle those
-/// make. Along the symbol's own line, towards other code, is outside it.
+/// Whether `to` is between the symbol and the card: straight under (or
+/// over) the symbol as far as the card's edge, or on a straight path from
+/// `from` to some point of that edge (inside the triangle those make).
+/// Along the symbol's own line, towards other code, is neither.
 pub(super) fn on_the_way(from: Point<Pixels>, to: Point<Pixels>, symbol: Bounds<Pixels>, card: Bounds<Pixels>) -> bool {
-    let edge = if card.top() >= symbol.bottom() {
-        card.top()
+    let (edge, gap) = if card.top() >= symbol.bottom() {
+        (card.top(), symbol.bottom()..=card.top())
     } else if card.bottom() <= symbol.top() {
-        card.bottom()
+        (card.bottom(), card.bottom()..=symbol.top())
     } else {
         // The card is over its symbol: nothing lies between them.
         return false;
     };
-    in_triangle(to, from, point(card.left(), edge), point(card.right(), edge))
+    let straight = to.x >= symbol.left() && to.x < symbol.right() && gap.contains(&to.y);
+    straight || in_triangle(to, from, point(card.left(), edge), point(card.right(), edge))
+}
+
+/// Where the pointer last was on the symbol, as the pointer moves and as
+/// the card is drawn again: `pointer` while it is on the symbol, else the
+/// point `before` as long as that is on this symbol (another symbol has
+/// none yet).
+pub(super) fn last_on_symbol(before: Option<Point<Pixels>>, pointer: Point<Pixels>, symbol: Bounds<Pixels>) -> Option<Point<Pixels>> {
+    if symbol.contains(&pointer) { Some(pointer) } else { before.filter(|at| symbol.contains(at)) }
+}
+
+/// Where the pointer left the symbol from: where it last was on it, or
+/// the symbol's middle when it never was (the server named a wider symbol
+/// than the word under the pointer).
+pub(super) fn left_from(last: Option<Point<Pixels>>, symbol: Bounds<Pixels>) -> Point<Pixels> {
+    last.unwrap_or_else(|| symbol.center())
+}
+
+/// Whether a move to `to` is kept from the editor: on the way between the
+/// symbol and the card, the editor would hover what is under the pointer
+/// there and replace the card being reached for.
+pub(super) fn held_off(from: Point<Pixels>, to: Point<Pixels>, symbol: Bounds<Pixels>, card: Bounds<Pixels>) -> bool {
+    !symbol.contains(&to) && !card.contains(&to) && on_the_way(from, to, symbol, card)
 }
 
 /// Whether `p` is inside the triangle `a`, `b`, `c` (its edges included).
@@ -126,10 +167,24 @@ mod tests {
     #[test]
     fn any_key_closes_the_card_a_modifier_alone_does_not() {
         for key in ["down", "enter", "escape", "a", "f12", "space", "backspace"] {
-            assert!(key_closes(key), "{key}");
+            assert!(key_closes(Key { key, steps: false }, false), "{key}");
         }
-        for modifier in ["shift", "control", "alt", "platform", "function"] {
-            assert!(!key_closes(modifier), "{modifier}");
+        for key in ["shift", "control", "alt", "platform", "function"] {
+            assert!(!key_closes(Key { key, steps: false }, false), "{key}");
+        }
+        // A key that steps the debugger is a key like any other to a card
+        // that shows no value.
+        assert!(key_closes(Key { key: "f10", steps: true }, false));
+    }
+
+    #[test]
+    fn the_debugger_value_stays_through_the_keys_that_step() {
+        for key in ["f10", "f11", "f5", "f8"] {
+            assert!(!key_closes(Key { key, steps: true }, true), "{key}");
+        }
+        // Esc, typing and moving the caret close it like any card.
+        for key in ["escape", "a", "down", "f12"] {
+            assert!(key_closes(Key { key, steps: false }, true), "{key}");
         }
     }
 
@@ -163,6 +218,54 @@ mod tests {
         for to in [at(450., 315.), at(700., 315.), at(405., 290.), at(360., 340.), at(500., 540.)] {
             assert!(pointer_closes(Pointer::Moved { from, to }, symbol, card), "{to:?}");
         }
+    }
+
+    #[test]
+    fn a_symbol_wider_than_its_card_is_left_straight_down() {
+        // A long diagnostic: 700px of a line, over a card of 460.
+        let symbol = Bounds::new(at(390., 305.), size(px(700.), px(21.)));
+        let card = Bounds::new(at(380., 330.), size(px(460.), px(190.)));
+        let from = at(1000., 315.);
+        // Down into the gap, right of the card's right edge.
+        assert!(on_the_way(from, at(1000., 328.), symbol, card));
+        assert!(!pointer_closes(Pointer::Moved { from, to: at(1000., 328.) }, symbol, card));
+        // From there towards the card: inside the triangle.
+        assert!(!pointer_closes(Pointer::Moved { from, to: at(920., 329.) }, symbol, card));
+        // Past the card's edge, beside the card: moved on.
+        assert!(pointer_closes(Pointer::Moved { from, to: at(1000., 340.) }, symbol, card));
+        // Above its symbol the strip is the one over it.
+        let card = Bounds::new(at(380., 111.), size(px(460.), px(190.)));
+        assert!(!pointer_closes(Pointer::Moved { from, to: at(1000., 303.) }, symbol, card));
+        assert!(pointer_closes(Pointer::Moved { from, to: at(1000., 290.) }, symbol, card));
+    }
+
+    #[test]
+    fn the_last_point_on_the_symbol_follows_the_pointer_and_goes_with_the_symbol() {
+        let (symbol, _) = drawn();
+        let on = at(405., 315.);
+        assert_eq!(last_on_symbol(None, on, symbol), Some(on));
+        assert_eq!(last_on_symbol(Some(on), at(412., 320.), symbol), Some(at(412., 320.)));
+        // Off the symbol: where it last was on it.
+        assert_eq!(last_on_symbol(Some(on), at(600., 328.), symbol), Some(on));
+        // Another symbol is drawn: the point on the old one says nothing.
+        let other = Bounds::new(at(700., 305.), size(px(40.), px(21.)));
+        assert_eq!(last_on_symbol(Some(on), at(600., 328.), other), None);
+        assert_eq!(left_from(None, other), at(720., 315.5));
+        assert_eq!(left_from(Some(on), symbol), on);
+    }
+
+    #[test]
+    fn moves_on_the_way_are_kept_from_the_editor_and_no_others() {
+        let (symbol, card) = drawn();
+        let from = at(405., 315.);
+        // In the gap and on the slant: the code there is not hovered.
+        assert!(held_off(from, at(405., 328.), symbol, card));
+        assert!(held_off(from, at(470., 318.), symbol, card));
+        // On the symbol and on the card the move goes where it belongs,
+        // and so does one that has moved on.
+        assert!(!held_off(from, at(410., 315.), symbol, card));
+        assert!(!held_off(from, at(500., 400.), symbol, card));
+        assert!(!held_off(from, at(700., 315.), symbol, card));
     }
 
     #[test]
