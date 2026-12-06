@@ -15,7 +15,9 @@
 //! at startup covers every spawn. The terminal daemon is the exception: it is
 //! started with `CREATE_DEFAULT_ERROR_MODE` (dove-remote) and never calls
 //! [`silence`], so what the user runs in a terminal keeps Windows' own
-//! behaviour.
+//! behaviour. A terminal that runs without the daemon (the PTY of the view's
+//! own, when the daemon can't start) is a child of dove like any other, and
+//! quiet.
 
 /// Turn the dialogs off for this process and the programs it starts. Call it
 /// in `main` before anything is started. Does nothing on other systems, which
@@ -35,42 +37,61 @@ pub fn silence() {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use std::process::Command;
-
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetErrorMode,
+    use std::{
+        os::windows::process::CommandExt as _,
+        process::{Command, Output},
     };
 
-    const CHILD: &str = "DOVE_HARD_ERRORS_CHILD";
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::{GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX},
+        Threading::CREATE_DEFAULT_ERROR_MODE,
+    };
 
-    /// A program dove starts must get the mode too: it is the child that
-    /// fails to load, and the child's mode that decides whether a box shows.
-    /// The test runs itself as that child and reads the mode it was given.
+    /// Which process of the test this one is.
+    const ROLE: &str = "DOVE_HARD_ERRORS_ROLE";
+
+    /// This test again, as `role`.
+    fn again(role: &str, flags: u32) -> Output {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "hard_errors::tests::a_program_dove_starts_shows_no_system_error_box", "--nocapture"])
+            .env(ROLE, role)
+            .creation_flags(flags)
+            .output()
+            .unwrap()
+    }
+
+    /// It is the program that fails to load whose mode decides whether a
+    /// box shows. The test runs itself as dove started the way Explorer
+    /// starts it (Windows' default mode, whatever mode the tests run in),
+    /// which starts itself once more as the program and passes on the mode
+    /// that one was given.
     #[test]
     fn a_program_dove_starts_shows_no_system_error_box() {
-        if std::env::var_os(CHILD).is_some() {
-            // SAFETY: reads this process's error mode.
-            println!("mode={}", unsafe { GetErrorMode() });
-            return;
+        match std::env::var(ROLE).as_deref() {
+            Ok("program") => {
+                // SAFETY: reads this process's error mode.
+                println!("mode={}", unsafe { GetErrorMode() });
+                return;
+            }
+            Ok("dove") => {
+                super::silence();
+                print!("{}", String::from_utf8_lossy(&again("program", 0).stdout));
+                return;
+            }
+            _ => {}
         }
-        // Whatever started the tests may have set the mode already.
-        // SAFETY: writes this process's error mode.
-        unsafe { SetErrorMode(0) };
-        super::silence();
-
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "hard_errors::tests::a_program_dove_starts_shows_no_system_error_box", "--nocapture"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
+        let output = again("dove", CREATE_DEFAULT_ERROR_MODE);
         let text = String::from_utf8_lossy(&output.stdout);
+        // With one test thread the line starts with the test's name.
         let mode: u32 = text
             .lines()
-            .find_map(|line| line.strip_prefix("mode="))
-            .unwrap_or_else(|| panic!("the child printed no mode: {text}"))
+            .find_map(|line| line.split_once("mode="))
+            .unwrap_or_else(|| panic!("the program printed no mode: {text}"))
+            .1
+            .trim()
             .parse()
             .unwrap();
         let quiet = SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX;
-        assert_eq!(mode & quiet, quiet, "the child's error mode is {mode:#x}");
+        assert_eq!(mode & quiet, quiet, "the program's error mode is {mode:#x}");
     }
 }

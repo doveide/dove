@@ -920,7 +920,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   with scrollback · offline 2.1 s"). Each build has its own daemon (the handshake checks the
   build): a new build starts its own for new blocks and reattaches older blocks through
   their daemon, which exits once idle. A block whose daemon is gone comes back as a fresh
-  shell in the same folder; without any daemon a terminal runs a PTY of its own.
+  shell in the same folder; without any daemon a terminal runs a PTY of its own. On Windows a
+  program run in a terminal that can't start (a missing DLL) gets Windows' own "System Error"
+  box, as in any terminal; everything dove starts by itself (toolchain detection, language
+  servers, builds, an agent's commands) exits quietly instead and is reported where it ran: a
+  build's log says `could not start …: a DLL it needs was not found`. A terminal running
+  without the daemon is quiet too.
 - **Remote hosts** (`crates/dove-remote`) — a project can live on this PC, an SSH host from
   `~/.ssh/config` or a WSL distro (`wsl -l -v`). The host switcher (Ctrl+Shift+J, or the
   host pill in the top strip on a remote host) lists every host with its transport and
