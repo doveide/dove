@@ -576,16 +576,21 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   review, where it did). An agent whose earlier edits can't be put back is not started
   again: the chat says which one and where its change is. In a flow, Resume starts at the
   agent that answers you: a command or an "Ask me first" before it ran when you sent the
-  prompt and doesn't run again. Sending a message instead takes the chat on by hand: the
-  lead is told which agents were cut off and can revive them, and Resume is not offered
-  again. What you stopped yourself (Stop, closing the block, Kill) stays stopped, with
-  agents still running or not. While another dove has the same chat open (a second dove
-  started beside the first, `flock --resume`) its agents are running there: the chat says
-  so and offers no Resume here. A Resume that can't start (no model is signed in) says why
-  and stays on offer. Settings › Models & roles › **Resume interrupted agents**
-  (`resume_interrupted_agents` in `settings.json`, off by default) resumes them without
-  asking as soon as dove reopens their chat. A chat on a flow that runs without a lead can't
-  go on from where it stopped; it says so, and the prompt runs it again.
+  prompt and doesn't run again; when that agent's own turn was over and nothing could go on
+  (an agent the flow started after it), the chat says the rest of the run was not resumed,
+  and nothing after that agent runs again. Sending a message instead takes the chat on by
+  hand: the lead is told which agents were cut off and can revive them, and Resume is not
+  offered again. What you stopped yourself (Stop, closing the block, Kill) stays stopped,
+  with agents still running or not; chats saved by a dove from before Resume never come
+  back interrupted, since it saved no record of what dove's closing cut off. While another
+  dove has the same chat open (a second dove started beside the first, `flock --resume`)
+  its agents are running there: the chat says so and offers no Resume here. A Resume that
+  can't start (no model is signed in) says why and stays on offer. Settings › Models & roles
+  › **Resume interrupted agents** (`resume_interrupted_agents` in `settings.json`, off by
+  default) resumes them without asking as soon as dove reopens their chat; a chat that dove
+  closed on again while it went on by itself (a crash it may have caused) waits for Resume
+  instead and says why, until a turn of it ends. A chat on a flow that runs without a lead
+  can't go on from where it stopped; it says so, and the prompt runs it again.
 - **Flock card** — while agents run, the chat shows a row per working agent (name, role,
   what it is doing, a status chip, how long it has run; nested agents indented), the
   finished ones on one line beside the latest agent message (a result reads as its first
