@@ -4,7 +4,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -160,9 +160,14 @@ fn run_step(step: &Step, sender: &Sender<BuildEvent>, control: &Control) -> std:
     for reader in readers.into_iter().flatten() {
         let _ = reader.join();
     }
-    let status = wait(&mut child);
+    let status = child.wait();
     *control.pid.lock().unwrap_or_else(|err| err.into_inner()) = None;
-    Ok(status && !control.stopped.load(Ordering::SeqCst))
+    let stopped = control.stopped.load(Ordering::SeqCst);
+    // Windows shows no box for it (dove's error mode), so say it here.
+    if !stopped && let Some(why) = status.as_ref().ok().and_then(|status| status.code()).and_then(|code| unloadable(code, cfg!(windows))) {
+        let _ = sender.send_blocking(BuildEvent::Line(format!("error: could not start {}: {why}", step.display)));
+    }
+    Ok(status.is_ok_and(|status| status.success()) && !stopped)
 }
 
 fn forward(events: &mut Vec<BuildEvent>, sender: &Sender<BuildEvent>) {
@@ -171,8 +176,19 @@ fn forward(events: &mut Vec<BuildEvent>, sender: &Sender<BuildEvent>) {
     }
 }
 
-fn wait(child: &mut Child) -> bool {
-    child.wait().is_ok_and(|status| status.success())
+/// Why a program that exited with `code` never ran, when the code is the
+/// status Windows' loader ends a process with.
+fn unloadable(code: i32, windows: bool) -> Option<&'static str> {
+    if !windows {
+        return None;
+    }
+    Some(match code as u32 {
+        0xC000_0135 => "a DLL it needs was not found (exit status 0xC0000135)",
+        0xC000_0139 => "a DLL it needs lacks a function it calls (exit status 0xC0000139)",
+        0xC000_0142 => "a DLL it needs failed to initialize (exit status 0xC0000142)",
+        0xC000_007B => "it, or a DLL it needs, is not a program for this system (exit status 0xC000007B)",
+        _ => return None,
+    })
 }
 
 /// Read `pipe` a line at a time (`\n` or `\r\n`; a bare `\r` rewrites the
@@ -325,6 +341,16 @@ mod tests {
         let events = collect(&handle);
         assert!(events.iter().any(|e| matches!(e, BuildEvent::Line(line) if line.starts_with("error: could not start"))));
         assert!(matches!(events.last(), Some(BuildEvent::Finished { success: false, .. })));
+    }
+
+    #[test]
+    fn a_program_windows_could_not_load_is_named_by_its_exit_status() {
+        assert_eq!(unloadable(0xC000_0135_u32 as i32, true), Some("a DLL it needs was not found (exit status 0xC0000135)"));
+        assert!(unloadable(0xC000_007B_u32 as i32, true).is_some_and(|why| why.contains("0xC000007B")));
+        // An ordinary failure, a crash, and the same number on another system.
+        assert_eq!(unloadable(1, true), None);
+        assert_eq!(unloadable(0xC000_0005_u32 as i32, true), None);
+        assert_eq!(unloadable(0xC000_0135_u32 as i32, false), None);
     }
 
     #[test]
