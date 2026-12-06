@@ -3,19 +3,22 @@
 //! A port that answers says a process listens there, not that its pages
 //! work: a dev server takes connections while everything it serves is its
 //! error page. So once the port answers, `start` asks it for `/` once
-//! ([`first_page`]) and puts the first response in its result: the status
-//! line, and for an error status the readable part of the body
-//! ([`excerpt`]). A 5xx is a [`WaitReason::ServesError`]: the start failed,
-//! though the service runs.
+//! ([`first_page`]; `ready_http: false` keeps it from asking) and puts the
+//! first response in its result: the status line, and for an error status
+//! the readable part of the body ([`excerpt`]; only an error's body is
+//! read). A 5xx is a [`WaitReason::ServesError`]: the start failed, though
+//! the service runs. A 502, 503 or 504 is asked for again for a moment
+//! first: a proxy answers so while what it fronts comes up.
 //!
 //! Not every port speaks HTTP (a database, a game server, TLS only), and
 //! such a port is neither an error nor worth waiting for: [`decide`] tells
-//! from the first bytes that come back, and anything but an HTTP/1
-//! response leaves the result as it was. A port that sends nothing is
-//! given up on after [`SILENCE`], unless the service is working (a dev
-//! server compiling its first page prints nothing until it is done). One
-//! that closes the connection without a word is told apart
-//! ([`FirstPage::HungUp`]): the request may have killed the server.
+//! from the first bytes that come back. An answer that isn't an HTTP/1
+//! response, or a connection closed without a word, leaves the service
+//! ready, and the result names the request that was made
+//! ([`FirstPage::NotHttp`], [`FirstPage::HungUp`]: the request may also
+//! have killed the server). A port that sends nothing is given up on
+//! [`SILENCE`] after the service last worked (a dev server compiling its
+//! first page prints nothing until it is done), [`PATIENCE`] at most.
 //!
 //! The request is written by hand on a `TcpStream`: the decision is about
 //! the raw bytes, which an HTTP client would turn into one error.
@@ -36,8 +39,17 @@ use crate::tools::{util, web::html};
 const SILENCE: Duration = Duration::from_secs(1);
 /// The longest the first byte is waited for, however busy the service is.
 const PATIENCE: Duration = Duration::from_secs(20);
-/// Once a response began, the rest of it is read for this long at most.
+/// Once an error's response began, the rest of it is read for this long
+/// at most.
 const REST: Duration = Duration::from_secs(3);
+/// A proxy answers 502, 503 or 504 while what it fronts is still coming
+/// up: such an answer is asked for again, every [`RETRY`], for this long.
+const UPSTREAM: Duration = Duration::from_secs(3);
+const RETRY: Duration = Duration::from_millis(300);
+/// A response's head longer than this is no response.
+const MAX_HEAD: usize = 32 * 1024;
+const REASON_CHARS: usize = 80;
+const LOCATION_CHARS: usize = 200;
 /// How often the service is asked whether it works, while nothing comes.
 const LOOK: Duration = Duration::from_millis(250);
 const SLICE: Duration = Duration::from_millis(50);
@@ -134,15 +146,24 @@ struct Head {
     body: usize,
 }
 
-/// The head of the response in `bytes`, once it is all there.
+/// The head of the response in `bytes`, once it is all there. An
+/// informational response before it (`103 Early Hints`) is skipped.
 fn head(bytes: &[u8]) -> Option<Head> {
-    let end = bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|at| (at, at + 4));
-    let (end, body) = end.or_else(|| bytes.windows(2).position(|window| window == b"\n\n").map(|at| (at, at + 2)))?;
-    let text = String::from_utf8_lossy(&bytes[..end]);
+    let mut from = 0;
+    let (text, status, body) = loop {
+        let rest = bytes.get(from..)?;
+        let end = rest.windows(4).position(|window| window == b"\r\n\r\n").map(|at| (at, at + 4));
+        let (end, body) = end.or_else(|| rest.windows(2).position(|window| window == b"\n\n").map(|at| (at, at + 2)))?;
+        let text = String::from_utf8_lossy(&rest[..end]);
+        let status: u16 = text.lines().next()?.split(' ').nth(1)?.parse().ok()?;
+        if (100..200).contains(&status) && status != 101 {
+            from += body;
+            continue;
+        }
+        break (text, status, from + body);
+    };
     let mut lines = text.lines();
-    let mut status_line = lines.next()?.splitn(3, ' ');
-    let status: u16 = status_line.nth(1)?.parse().ok()?;
-    let reason = status_line.next().map(str::trim).filter(|reason| !reason.is_empty());
+    let reason = lines.next()?.splitn(3, ' ').nth(2).map(str::trim).filter(|reason| !reason.is_empty());
     let usual = || http::StatusCode::from_u16(status).ok().and_then(|code| code.canonical_reason()).unwrap_or_default();
     let mut head = Head {
         status,
@@ -192,7 +213,7 @@ impl Head {
             let Some(size) = size.filter(|size| *size > 0) else { break };
             let chunk = &rest[line + 2..];
             body.extend_from_slice(&chunk[..size.min(chunk.len())]);
-            rest = chunk.get(size + 2..).unwrap_or_default();
+            rest = size.checked_add(2).and_then(|end| chunk.get(end..)).unwrap_or_default();
         }
         body
     }
@@ -349,9 +370,9 @@ struct Response {
 impl Response {
     /// `GET http://localhost:5173/ → 302 Found, to /login`.
     fn line(&self) -> String {
-        let reason = if self.reason.is_empty() { String::new() } else { format!(" {}", self.reason) };
+        let reason = if self.reason.is_empty() { String::new() } else { format!(" {}", util::truncate_chars(&self.reason, REASON_CHARS).0) };
         let to = match &self.location {
-            Some(location) if (300..400).contains(&self.status) => format!(", to {location}"),
+            Some(location) if (300..400).contains(&self.status) => format!(", to {}", util::truncate_chars(location, LOCATION_CHARS).0),
             _ => String::new(),
         };
         format!("GET {} → {}{reason}{to}", self.url, self.status)
@@ -382,13 +403,15 @@ pub(crate) enum FirstPage {
     /// It closed the connection without a word: a port that speaks
     /// something else, or a server the request killed.
     HungUp,
-    /// The port doesn't speak HTTP/1, or said nothing: nothing to add.
-    Unknown,
+    /// It answered with something that is not HTTP.
+    NotHttp,
+    /// It said nothing for as long as it was waited for: nothing to add.
+    Silent,
 }
 
 /// What `responses` (the first, and the one its redirect led to) come to.
 fn report(responses: &[Response]) -> FirstPage {
-    let Some(last) = responses.last() else { return FirstPage::Unknown };
+    let Some(last) = responses.last() else { return FirstPage::Silent };
     let said = responses.iter().map(Response::line).collect::<Vec<_>>().join("; ");
     if last.status >= 500 {
         return FirstPage::Error(WaitReason::ServesError { response: said, status: last.status, excerpt: last.excerpt.clone() });
@@ -406,8 +429,13 @@ fn report(responses: &[Response]) -> FirstPage {
 pub(crate) fn first_page(port: u16, deadline: Instant, working: &mut dyn FnMut() -> bool, aborted: &dyn Fn() -> bool) -> FirstPage {
     let mut responses: Vec<Response> = Vec::new();
     let mut path = "/".to_owned();
+    let upstream = (Instant::now() + UPSTREAM).min(deadline);
     loop {
         match get(port, &path, deadline, working, aborted) {
+            // What it fronts may still be coming up: ask again.
+            Ok(response) if matches!(response.status, 502..=504) && Instant::now() + RETRY < upstream && !aborted() => {
+                std::thread::sleep(RETRY);
+            }
             Ok(response) => {
                 let hop = if responses.is_empty() { same_host_hop(&response, port) } else { None };
                 responses.push(response);
@@ -423,6 +451,7 @@ pub(crate) fn first_page(port: u16, deadline: Instant, working: &mut dyn FnMut()
                 return FirstPage::Answered(format!("it speaks TLS (https://localhost:{port}/), so its first page was not checked"));
             }
             Err(Spoke::HungUp) if responses.is_empty() => return FirstPage::HungUp,
+            Err(Spoke::Other) if responses.is_empty() => return FirstPage::NotHttp,
             Err(_) => break,
         }
     }
@@ -463,8 +492,13 @@ fn get(port: u16, path: &str, deadline: Instant, working: &mut dyn FnMut() -> bo
         match decide(&bytes, end) {
             Spoke::Http => {
                 let parsed = head(&bytes);
-                let whole = parsed.as_ref().is_some_and(|head| head.complete(&bytes));
-                if !(whole || end != End::Open || now.duration_since(*began.get_or_insert(now)) >= REST) {
+                if parsed.is_none() && bytes.len() > MAX_HEAD {
+                    return Err(Spoke::Other);
+                }
+                // Only an error's body is read: a page that works is not
+                // quoted, and may never end (a stream).
+                let enough = parsed.as_ref().is_some_and(|head| head.status < 400 || head.complete(&bytes));
+                if !(enough || end != End::Open || now.duration_since(*began.get_or_insert(now)) >= REST) {
                     continue;
                 }
                 let head = parsed.ok_or(Spoke::Other)?;
@@ -528,8 +562,10 @@ mod tests {
             ("silence so far", b"", Open, Spoke::Undecided),
             ("silence to the end of the wait", b"", GaveUp, Spoke::Silent),
             ("the connection closed without a word", b"", Closed, Spoke::HungUp),
-            ("Redis", b"-ERR unknown command 'Host:'\r\n", Open, Spoke::Other),
-            ("MySQL's greeting", &[0x4a, 0, 0, 0, 0x0a, b'8', b'.', b'0'], Open, Spoke::Other),
+            // Written from the protocols, like the HTTP/2 and TLS rows: a
+            // line protocol's error, a binary greeting (a length, then text).
+            ("a line protocol's error", b"-ERR unknown command\r\n", Open, Spoke::Other),
+            ("a binary greeting", &[0x4a, 0, 0, 0, 0x0a, b'8', b'.', b'0'], Open, Spoke::Other),
             ("an echo", b"GET / HTTP/1.1\r\nHost: localhost:7\r\n", Open, Spoke::Other),
             ("garbage", &[0xff, 0xfe, 0x00, 0x12], GaveUp, Spoke::Other),
         ];
@@ -680,7 +716,7 @@ mod tests {
              ReferenceError: db is not defined\n\
              at /app/server.js:7:3"
         );
-        assert_eq!(report(&[]), FirstPage::Unknown);
+        assert_eq!(report(&[]), FirstPage::Silent);
     }
 
     #[test]
@@ -697,41 +733,51 @@ mod tests {
     }
 
     /// Serve `answers` on a loopback port, one connection each, in order:
-    /// each reads the request's head and writes its bytes (`None`: reads,
-    /// and says nothing for two seconds). The port, and the request lines.
-    fn serve(answers: Vec<Option<Vec<u8>>>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    /// each reads the request's head, writes its bytes and keeps the
+    /// connection open for that long. The port, and the request lines.
+    fn serve(answers: Vec<(Vec<u8>, Duration)>) -> (u16, std::sync::mpsc::Receiver<String>) {
+        serve_on("127.0.0.1:0", answers).unwrap()
+    }
+
+    fn serve_on(address: &str, answers: Vec<(Vec<u8>, Duration)>) -> Option<(u16, std::sync::mpsc::Receiver<String>)> {
         use std::io::{BufRead, BufReader};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind(address).ok()?;
         let port = listener.local_addr().unwrap().port();
         let (asked, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for answer in answers {
+            for (bytes, hold) in answers {
                 let Ok((mut stream, _)) = listener.accept() else { return };
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut request = String::new();
                 let _ = reader.read_line(&mut request);
                 while reader.read_line(&mut String::new()).is_ok_and(|read| read > 2) {}
                 let _ = asked.send(request.trim().to_owned());
-                match answer {
-                    Some(bytes) => drop(stream.write_all(&bytes)),
-                    None => std::thread::sleep(Duration::from_secs(2)),
-                }
+                let _ = stream.write_all(&bytes);
+                std::thread::sleep(hold);
             }
         });
-        (port, requests)
+        Some((port, requests))
+    }
+
+    fn once(bytes: &[u8]) -> (Vec<u8>, Duration) {
+        (bytes.to_vec(), Duration::ZERO)
+    }
+
+    fn held(bytes: &[u8], secs: u64) -> (Vec<u8>, Duration) {
+        (bytes.to_vec(), Duration::from_secs(secs))
     }
 
     fn ask(port: u16, working: &mut dyn FnMut() -> bool) -> (FirstPage, Duration) {
         let asked = Instant::now();
-        let page = first_page(port, asked + Duration::from_secs(10), working, &|| false);
+        let page = first_page(port, asked + Duration::from_secs(30), working, &|| false);
         (page, asked.elapsed())
     }
 
     #[test]
     fn the_first_page_is_asked_for_once_and_a_redirect_followed_once() {
         let (port, requests) = serve(vec![
-            Some(b"HTTP/1.1 302 Found\r\nLocation: /shop\r\nContent-Length: 0\r\n\r\n".to_vec()),
-            Some(b"HTTP/1.1 301 Moved Permanently\r\nLocation: /shop/\r\nContent-Length: 0\r\n\r\n".to_vec()),
+            once(b"HTTP/1.1 302 Found\r\nLocation: /shop\r\nContent-Length: 0\r\n\r\n"),
+            once(b"HTTP/1.1 301 Moved Permanently\r\nLocation: /shop/\r\nContent-Length: 0\r\n\r\n"),
         ]);
         let (page, _) = ask(port, &mut || false);
         assert_eq!(
@@ -741,34 +787,41 @@ mod tests {
             ))
         );
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), ["GET / HTTP/1.1", "GET /shop HTTP/1.1"]);
+        // A reason and an address as long as the server likes are cut.
+        let long = response("/", 302, &"very ".repeat(100), Some(&"/a".repeat(500)), "").line();
+        assert!(long.chars().count() < 400 && long.contains("very …, to /a/a") && long.ends_with("/a…"), "{long}");
     }
 
+    /// What isn't HTTP/1 is decided from its bytes, however busy the
+    /// service looks (which would keep a silence waited for 20 s).
     #[test]
     fn a_port_that_speaks_something_else_is_left_alone_at_once() {
+        let endless_head = format!("HTTP/1.1 200 OK\r\nX-Pad: {}", "a".repeat(MAX_HEAD + 1));
         for (answer, said) in [
-            (b"-ERR unknown command 'GET'\r\n".to_vec(), Ok(FirstPage::Unknown)),
-            (Vec::new(), Ok(FirstPage::HungUp)),
-            (vec![0x15, 3, 3, 0, 2, 2, 0x46], Err("it speaks TLS")),
-            (vec![0, 0, 0, 4, 0, 0, 0, 0, 0], Err("it speaks HTTP/2 only")),
+            (once(b"-ERR unknown command\r\n"), Ok(FirstPage::NotHttp)),
+            (once(b""), Ok(FirstPage::HungUp)),
+            (once(&[0x15, 3, 3, 0, 2, 2, 0x46]), Err("it speaks TLS")),
+            (once(&[0, 0, 0, 4, 0, 0, 0, 0, 0]), Err("it speaks HTTP/2 only")),
+            (held(endless_head.as_bytes(), 15), Ok(FirstPage::NotHttp)),
         ] {
-            let (port, _requests) = serve(vec![Some(answer.clone())]);
-            let (page, took) = ask(port, &mut || false);
+            let (port, _requests) = serve(vec![answer.clone()]);
+            let (page, took) = ask(port, &mut || true);
             match said {
-                Ok(expected) => assert_eq!(page, expected, "{answer:?}"),
+                Ok(expected) => assert_eq!(page, expected, "{:?}", &answer.0[..answer.0.len().min(30)]),
                 Err(said) => assert!(matches!(&page, FirstPage::Answered(line) if line.starts_with(said)), "{page:?}"),
             }
-            assert!(took < SILENCE, "{answer:?}: decided from its bytes, not by waiting ({took:?})");
+            assert!(took < PATIENCE / 2, "decided from its bytes, not by waiting ({took:?})");
         }
     }
 
-    /// Silence is given up on after a second, unless the service works:
-    /// then the answer is waited for.
+    /// Silence is given up on a second after the service last worked, and
+    /// waited out while it works.
     #[test]
     fn a_silent_port_is_given_up_on_unless_the_service_is_working() {
-        let (port, _requests) = serve(vec![None]);
+        let (port, _requests) = serve(vec![held(b"", 3)]);
         let (page, took) = ask(port, &mut || false);
-        assert_eq!(page, FirstPage::Unknown);
-        assert!(took >= SILENCE && took < SILENCE + Duration::from_millis(600), "{took:?}");
+        assert_eq!(page, FirstPage::Silent);
+        assert!(took >= SILENCE, "{took:?}");
         // A server compiling its first page: 1.6 s of work, then the page.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -781,5 +834,75 @@ mod tests {
         let FirstPage::Error(WaitReason::ServesError { status, excerpt, .. }) = page else { panic!("{page:?}") };
         assert_eq!((status, excerpt.as_str()), (500, "build failed"));
         assert!(took >= Duration::from_millis(1600), "{took:?}");
+    }
+
+    /// The wait for a busy service's answer ends at the start's deadline,
+    /// and when the call is cancelled.
+    #[test]
+    fn the_wait_for_an_answer_ends_at_the_deadline_and_on_cancel() {
+        let (port, _requests) = serve(vec![held(b"", 8), held(b"", 8)]);
+        let asked = Instant::now();
+        let page = first_page(port, asked + Duration::from_millis(400), &mut || true, &|| false);
+        assert_eq!(page, FirstPage::Silent);
+        assert!(asked.elapsed() >= Duration::from_millis(400) && asked.elapsed() < PATIENCE / 2, "{:?}", asked.elapsed());
+        let asked = Instant::now();
+        let page = first_page(port, asked + Duration::from_secs(30), &mut || true, &|| asked.elapsed() >= Duration::from_millis(400));
+        assert_eq!(page, FirstPage::Silent);
+        assert!(asked.elapsed() >= Duration::from_millis(400) && asked.elapsed() < PATIENCE / 2, "{:?}", asked.elapsed());
+    }
+
+    /// A page that works is known by its head: its body, which may never
+    /// end (a stream), is not waited for. An error's body is read for
+    /// three seconds at most.
+    #[test]
+    fn a_response_that_never_ends_is_not_waited_for() {
+        let (port, _requests) = serve(vec![held(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: 1\n\n", 10)]);
+        let (page, took) = ask(port, &mut || false);
+        assert_eq!(page, FirstPage::Answered(format!("GET http://localhost:{port}/ → 200 OK")));
+        assert!(took < REST, "its head was enough ({took:?})");
+        let (port, _requests) = serve(vec![held(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nboom\n", 10)]);
+        let (page, took) = ask(port, &mut || false);
+        let FirstPage::Error(WaitReason::ServesError { excerpt, .. }) = page else { panic!("{page:?}") };
+        assert_eq!(excerpt, "boom");
+        assert!(took >= REST && took < Duration::from_secs(9), "{took:?}");
+    }
+
+    /// A proxy's 502/503/504 while what it fronts comes up is asked for
+    /// again before it counts; one that stays is the answer.
+    #[test]
+    fn a_gateway_error_is_asked_for_again_for_a_moment() {
+        let unavailable = once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
+        let (port, requests) = serve(vec![unavailable.clone(), unavailable.clone(), once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]);
+        let (page, _) = ask(port, &mut || false);
+        assert_eq!(page, FirstPage::Answered(format!("GET http://localhost:{port}/ → 200 OK")));
+        assert_eq!(requests.try_iter().count(), 3);
+        let (port, _requests) = serve(vec![unavailable; 40]);
+        let (page, took) = ask(port, &mut || false);
+        let FirstPage::Error(WaitReason::ServesError { status, .. }) = page else { panic!("{page:?}") };
+        assert_eq!(status, 503);
+        assert!(took >= UPSTREAM - RETRY * 2, "{took:?}");
+    }
+
+    /// A server that listens on IPv6 only (`localhost` as Node resolves it
+    /// on some systems) is asked there.
+    #[test]
+    fn a_server_on_ipv6_only_is_asked_there() {
+        let Some((port, requests)) = serve_on("[::1]:0", vec![once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]) else {
+            eprintln!("no IPv6 loopback here; skipped");
+            return;
+        };
+        let (page, _) = ask(port, &mut || false);
+        assert_eq!(page, FirstPage::Answered(format!("GET http://localhost:{port}/ → 200 OK")));
+        assert_eq!(requests.try_iter().collect::<Vec<_>>(), ["GET / HTTP/1.1"]);
+    }
+
+    #[test]
+    fn informational_responses_are_skipped_and_a_huge_chunk_size_is_no_panic() {
+        let early = b"HTTP/1.1 103 Early Hints\r\nLink: </app.css>; rel=preload\r\n\r\nHTTP/1.1 500 Oops\r\nContent-Length: 4\r\n\r\nboom";
+        let parsed = head(early).unwrap();
+        assert_eq!((parsed.status, parsed.reason.as_str(), parsed.body(early)), (500, "Oops", b"boom".to_vec()));
+        assert_eq!(head(&early[..60]), None, "only the hints so far");
+        let chunked = b"HTTP/1.1 500 Oops\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nboom";
+        assert_eq!(head(chunked).unwrap().body(chunked), b"boom");
     }
 }

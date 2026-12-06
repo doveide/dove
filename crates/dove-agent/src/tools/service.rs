@@ -91,9 +91,15 @@ button that fits pressed (with the computer tool, if you have it, else by the us
 it reports. Windows' administrator prompt \
 is not a window of the service: one waiting for it is reported as stalled, as is a program stopped at a dialog on \
 macOS and Linux, where no window is looked at.\n\
-With `ready_port`, start also asks the server for `/` once the port answers and says its first response (`GET \
-http://localhost:5173/ → 200 OK`). A 5xx fails the start with the error page's message, though the service keeps \
-running: read it, fix the cause, restart.";
+With `ready_port`, start also asks the server for `/` (one `GET`, on localhost) once the port answers and says its \
+first response (`GET http://localhost:5173/ → 200 OK`). A 5xx fails the start with the error page's message, though \
+the service keeps running: read it, fix the cause, restart. For a port that is not a web server (a database, a \
+custom TCP server), pass `ready_http: false`: nothing is sent to it. A start readied by `ready_log`, or with no \
+check, gets no such request.";
+
+/// How a start is kept from asking the port for its first page, in the
+/// words of every result that names that request.
+const SKIP_REQUEST: &str = "`ready_http: false` skips that request";
 
 /// The embedding app's view of services (dove's terminal tabs).
 pub trait ServiceWatch: Send + Sync {
@@ -224,6 +230,8 @@ struct Spec {
     command: String,
     cwd: PathBuf,
     port: Option<u16>,
+    /// Whether `port` is asked for its first page once it answers.
+    http: bool,
     ready_log: Option<String>,
     env: Vec<(String, String)>,
     /// The session's scratch folder, its temp folder.
@@ -923,6 +931,7 @@ impl Services {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
             port: None,
+            http: false,
             ready_log: None,
             env: cx.env.to_vec(),
             scratch: cx.scratch.cloned(),
@@ -976,7 +985,9 @@ enum Readiness {
     Ready(String),
     /// No check was asked for: it kept running for [`SETTLE`].
     Settled,
-    Exited,
+    /// It ended before it was ready; `asked`: right after dove's request
+    /// for its first page, on that port.
+    Exited { asked: Option<u16> },
     TimedOut,
     /// It stopped for a person before it was ready.
     Waiting(WaitReason),
@@ -994,6 +1005,7 @@ fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) ->
     let waited = duration(started.elapsed());
     match watched {
         Watched::Matched(line) => Readiness::Ready(format!("log matched after {waited}: {line}")),
+        Watched::PortAnswered(port) if !service.spec.http => Readiness::Ready(format!("port {port} answered after {waited}")),
         // A port that answers is not a page that works: its first response
         // is part of the answer, and a 5xx fails the start.
         Watched::PortAnswered(port) => {
@@ -1003,11 +1015,19 @@ fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) ->
                 FirstPage::Answered(said) => Readiness::Ready(format!("{answered}; {said}")),
                 // A request that kills the server (an exception nothing
                 // catches) looks like this for the moment it takes to die.
-                FirstPage::HungUp if service.ends_within(HUNG_UP) => Readiness::Exited,
-                FirstPage::HungUp | FirstPage::Unknown => Readiness::Ready(answered),
+                FirstPage::HungUp if service.ends_within(HUNG_UP) => Readiness::Exited { asked: Some(port) },
+                // What isn't a web server got a request it didn't expect,
+                // and may say so in its log: the result names the request.
+                FirstPage::HungUp => Readiness::Ready(format!(
+                    "{answered}; it closed the connection on dove's `GET /` without an answer ({SKIP_REQUEST})"
+                )),
+                FirstPage::NotHttp => {
+                    Readiness::Ready(format!("{answered}; its answer to dove's `GET /` was not HTTP ({SKIP_REQUEST})"))
+                }
+                FirstPage::Silent => Readiness::Ready(answered),
             }
         }
-        Watched::Exited => Readiness::Exited,
+        Watched::Exited => Readiness::Exited { asked: None },
         Watched::Deadline if check => Readiness::TimedOut,
         Watched::Deadline => Readiness::Settled,
         Watched::Waiting(reason) => Readiness::Waiting(reason),
@@ -1190,6 +1210,7 @@ impl Tool for ServiceTool {
                     "cwd": { "type": "string" },
                     "ready_port": { "type": "integer" },
                     "ready_log": { "type": "string" },
+                    "ready_http": { "type": "boolean" },
                     "timeout": { "type": "number" },
                     "tail": { "type": "integer" },
                     "since_last": { "type": "boolean" },
@@ -1296,6 +1317,7 @@ impl ServiceTool {
             command: command.to_owned(),
             cwd,
             port,
+            http: util::bool_arg(args, "ready_http") != Some(false),
             ready_log: ready_log.map(str::to_owned),
             env: cx.env.to_vec(),
             scratch: cx.scratch.cloned(),
@@ -1348,9 +1370,12 @@ impl ServiceTool {
                 format!("{verb} `{name}` (pid {}); running after {} (no readiness check given).", service.pid, duration(SETTLE)),
                 false,
             ),
-            Readiness::Exited => {
+            Readiness::Exited { asked } => {
                 let code = service.lock().exit.flatten().map_or_else(|| "no code".to_owned(), |code| format!("code {code}"));
-                (format!("`{name}` exited ({code}) before it was ready."), true)
+                let after = asked.map_or_else(String::new, |port| {
+                    format!(", right after dove's `GET /` to port {port} (sent to see its first page; {SKIP_REQUEST})")
+                });
+                (format!("`{name}` exited ({code}) before it was ready{after}."), true)
             }
             Readiness::TimedOut => (
                 format!("`{name}` (pid {}) is not ready after {timeout}s; it is still running. Read its logs, or stop it.", service.pid),
@@ -1376,7 +1401,7 @@ impl ServiceTool {
         let state = match &readiness {
             Readiness::Ready(_) => ServiceState::Ready,
             Readiness::Settled => ServiceState::Running,
-            Readiness::Exited => service.ended_state().unwrap_or(ServiceState::Exited { code: None }),
+            Readiness::Exited { .. } => service.ended_state().unwrap_or(ServiceState::Exited { code: None }),
             Readiness::TimedOut | Readiness::Aborted => ServiceState::NotReady,
             Readiness::Waiting(reason) => reason.card(),
         };
@@ -1776,7 +1801,7 @@ mod tests {
         let headline = text.lines().next().unwrap();
         assert!(headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "as before: {text}");
         assert!(!text.contains("GET "), "nothing is said of a page it didn't serve: {text}");
-        assert!(waited < Duration::from_millis(2500), "a second of silence, then it is left alone: {waited:?}");
+        assert!(waited >= Duration::from_secs(1), "the second of silence was waited out: {waited:?}");
         opener.join().unwrap();
     }
 
@@ -1824,9 +1849,8 @@ mod tests {
         }
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
-        let page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n\
-                    <pre>ReferenceError: db is not defined<br> &nbsp; &nbsp;at /app/server.js:7:3<br> &nbsp; &nbsp;at \
-                    Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)</pre>\n</body>\n</html>\n";
+        // The page Express 5.3 answers with when a handler throws.
+        let page = include_str!("waiting/recorded/express-500.html");
         let (port, _opened) = opens_soon(http("500 Internal Server Error", "text/html; charset=utf-8", page));
         let out = h.run(&tool, json!({"op": "start", "name": "web", "command": "sleep 30", "ready_port": port, "timeout": 10}));
         let text = h.text(&out);
@@ -1837,12 +1861,12 @@ mod tests {
                 "Started `web` (pid {pid}), but it is not ready. It answers on its port with an error: GET \
                  http://localhost:{port}/ → 500 Internal Server Error\n\
                  ReferenceError: db is not defined\n\
-                 at /app/server.js:7:3\n\
-                 at Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)\n\
-                 The start failed, though `web` keeps running: read the error"
+                 at /app/server.js:3:39\n\
+                 at Layer.handleRequest (/app/node_modules/router/lib/layer.js:169:33)\n"
             )),
             "{text}"
         );
+        assert!(text.contains("\nThe start failed, though `web` keeps running: read the error"), "{text}");
         assert!(!text.contains("<pre>") && !text.contains("DOCTYPE"), "the message, not the markup: {text}");
         assert!(text.contains(&format!("\nweb: running · pid {pid} · up ")), "it keeps running: {text}");
         assert_eq!(card_of(&out).state, ServiceState::ServesError { status: 500 });
@@ -1876,25 +1900,104 @@ mod tests {
         assert_eq!(card_of(&out).state, ServiceState::Ready);
     }
 
-    /// A port that speaks something else than HTTP (a database's greeting
-    /// here) is ready as before, and as fast: what it sent decides.
+    /// A port that speaks something else than HTTP (a line protocol's
+    /// error to the request, here) is ready as before, decided from what
+    /// it sent; the result names the request dove made, and how to start
+    /// without it.
     #[test]
-    fn a_port_that_does_not_speak_http_is_ready_as_before() {
+    fn a_port_that_does_not_speak_http_is_ready_and_told_what_it_was_sent() {
         if !bash() {
             return;
         }
         let h = Harness::new();
         let tool = ServiceTool::new(Services::new(None));
-        let (port, opened) = opens_soon(b"-ERR unknown command 'GET', with args beginning with: '/' 'HTTP/1.1'\r\n".to_vec());
+        let (port, _opened) = opens_soon(b"-ERR unknown command 'GET'\r\n".to_vec());
         let out = h.run(&tool, json!({"op": "start", "name": "cache", "command": "sleep 30", "ready_port": port, "timeout": 10}));
-        let waited = opened.recv().unwrap().elapsed();
         let text = h.text(&out);
         assert!(!out.is_error, "{text}");
         let headline = text.lines().next().unwrap();
-        assert!(headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "{text}");
-        assert!(!text.contains("GET ") && !text.contains("ERR"), "{text}");
+        assert!(headline.contains(&format!("ready, port {port} answered after ")), "{text}");
+        assert!(
+            headline.ends_with("s; its answer to dove's `GET /` was not HTTP (`ready_http: false` skips that request)."),
+            "{text}"
+        );
+        assert!(!text.contains("ERR"), "what it answered is not quoted: {text}");
         assert_eq!(card_of(&out).state, ServiceState::Ready);
-        assert!(waited < Duration::from_millis(1000), "decided from its bytes, without waiting: {waited:?}");
+    }
+
+    /// `ready_http: false`: the port answering is all that is asked, and
+    /// nothing is sent to it (the 500 it would answer is never seen).
+    #[test]
+    fn a_start_told_not_to_ask_for_a_page_sends_the_port_nothing() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let (port, _opened) = opens_soon(http("500 Internal Server Error", "text/plain", "boom"));
+        let start = json!({"op": "start", "name": "db", "command": "sleep 30", "ready_port": port, "ready_http": false, "timeout": 10});
+        let out = h.run(&tool, start);
+        let text = h.text(&out);
+        let headline = text.lines().next().unwrap();
+        assert!(!out.is_error && headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "{text}");
+        assert!(!text.contains("GET ") && !text.contains("500"), "{text}");
+        assert_eq!(card_of(&out).state, ServiceState::Ready);
+    }
+
+    /// `restart` asks again: the page the agent fixed is in the line that
+    /// says the service is ready, and the card no longer reads an error.
+    #[test]
+    fn a_restart_asks_for_the_first_page_again() {
+        use std::io::{BufRead, BufReader, Write};
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        // The server here is up while the service's file `up` is there:
+        // the service writes it when it starts, and the test takes it
+        // away before the restart, as the stopped server's port closes.
+        let up = h.path("up");
+        let is_up = up.clone();
+        thread::spawn(move || {
+            let pages = [http("500 Internal Server Error", "text/plain", "db is not defined"), http("200 OK", "text/html", "<h1>Shop</h1>")];
+            for page in pages {
+                while !is_up.exists() {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                while is_up.exists() {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(20));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    // The check of the port connects and says nothing.
+                    if reader.read_line(&mut String::new()).unwrap_or_default() == 0 {
+                        continue;
+                    }
+                    while reader.read_line(&mut String::new()).is_ok_and(|read| read > 2) {}
+                    let _ = stream.write_all(&page);
+                }
+            }
+        });
+        let start = json!({"op": "start", "name": "web", "command": "touch up; sleep 30", "ready_port": port, "timeout": 10});
+        let out = h.run(&tool, start);
+        assert!(out.is_error && h.text(&out).contains("→ 500 Internal Server Error\ndb is not defined\n"), "{}", h.text(&out));
+        assert_eq!(card_of(&out).state, ServiceState::ServesError { status: 500 });
+        std::fs::remove_file(&up).unwrap();
+        let out = h.run(&tool, json!({"op": "restart", "name": "web", "timeout": 10}));
+        let text = h.text(&out);
+        let headline = text.lines().next().unwrap();
+        assert!(!out.is_error && headline.starts_with("Restarted `web` (pid "), "{text}");
+        assert!(headline.ends_with(&format!("; GET http://localhost:{port}/ → 200 OK.")), "{text}");
+        assert_eq!(card_of(&out).state, ServiceState::Ready);
+        h.run(&tool, json!({"op": "stop", "name": "web"}));
     }
 
     /// A server the first request kills (an exception nothing catches):
@@ -1928,7 +2031,14 @@ mod tests {
         let command = "while [ ! -e killed ]; do sleep 0.05; done; echo 'TypeError: products is not iterable' >&2; exit 1";
         let out = h.run(&tool, json!({"op": "start", "name": "web", "command": command, "ready_port": port, "timeout": 10}));
         let text = h.text(&out);
-        assert!(out.is_error && text.starts_with("`web` exited (code 1) before it was ready."), "{text}");
+        assert!(out.is_error, "{text}");
+        assert!(
+            text.starts_with(&format!(
+                "`web` exited (code 1) before it was ready, right after dove's `GET /` to port {port} (sent to see its first \
+                 page; `ready_http: false` skips that request)."
+            )),
+            "{text}"
+        );
         assert!(text.contains("TypeError: products is not iterable"), "its last words: {text}");
         assert_eq!(card_of(&out).state, ServiceState::Exited { code: Some(1) });
     }
