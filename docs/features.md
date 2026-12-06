@@ -582,7 +582,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - Its ⋯ menu turns "Hold isolated changes for review" (`isolation.merge: review`) on or off.
 - **Nest overview** (Ctrl+Tab) — every block as a card with a schematic of its contents. Hold
   Ctrl and press Tab to step, release to jump; or set it to toggle.
-- **Settings sheet** (Ctrl+,) — Appearance (theme, window material), Navigation (dock labels,
+- **Settings sheet** (Ctrl+,; Up and Down move between its pages) — Appearance (theme, window material), Navigation (dock labels,
   nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
   servers and debuggers found on this machine), Providers and Models & roles (Flock's
   sign-ins and the model each role runs on), Live Share (your name, the network, and what

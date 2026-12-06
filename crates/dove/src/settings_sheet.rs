@@ -109,6 +109,13 @@ impl SettingsPage {
         self as usize
     }
 
+    /// The page below (`down`) or above this one in the list; the first and
+    /// the last stay where they are.
+    fn neighbour(self, down: bool) -> SettingsPage {
+        let index = if down { (self.index() + 1).min(PAGE_COUNT - 1) } else { self.index().saturating_sub(1) };
+        Self::ALL[index]
+    }
+
     fn title(self) -> &'static str {
         match self {
             SettingsPage::Appearance => "Appearance",
@@ -1413,10 +1420,27 @@ impl SettingsSheet {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visibility != Visibility::Open
-            || event.keystroke.key != "escape"
-            || event.keystroke.modifiers.modified()
-        {
+        if self.visibility != Visibility::Open || event.keystroke.modifiers.modified() {
+            return;
+        }
+        // Up and Down walk the pages while the keys are the sheet's own: from
+        // the search box (where the sheet opens) with nothing typed, not from
+        // a field or a list inside a page.
+        let step = match event.keystroke.key.as_str() {
+            "up" => Some(false),
+            "down" => Some(true),
+            _ => None,
+        };
+        if let Some(down) = step {
+            let own = self.focus_handle.is_focused(window) || self.search.read(cx).focus_handle(cx).is_focused(window);
+            if own && self.query.is_empty() {
+                cx.stop_propagation();
+                let page = self.page.neighbour(down);
+                self.select_page(page, window, cx);
+            }
+            return;
+        }
+        if event.keystroke.key != "escape" {
             return;
         }
         cx.stop_propagation();
