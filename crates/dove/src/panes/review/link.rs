@@ -343,12 +343,14 @@ impl ReviewDoc {
         self.flights.iter().rev().find(|flight| flight.threads.contains(&id))
     }
 
-    /// Nothing waits for an answer on thread `id` any more.
-    pub fn unfollow(&mut self, id: ThreadId) {
+    /// Nothing waits for an answer on thread `id` any more; a review with
+    /// no message left out is not held for one.
+    pub fn unfollow(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         for flight in &mut self.flights {
             flight.threads.retain(|thread| *thread != id);
         }
         self.flights.retain(|flight| !flight.threads.is_empty());
+        self.hold_while_answering(cx);
     }
 
     /// The threads of `path` the agents are answering now: what an edit to
@@ -442,7 +444,14 @@ impl ReviewDoc {
             flight.since = Some(items.len());
             flight.read = items.len();
         }
+        // The session the agent works in (a worker's: its lead's) is gone:
+        // nothing more comes, whether or not the message went out.
+        let gone = !flight.worker.as_ref().map_or(&flight.watch, |(lead, _)| lead).read(cx).is_live();
+        let ended = gone || matches!(watch.status(), Status::Failed(_) | Status::Exited);
         let Some(since) = flight.since.map(|since| since.min(items.len())) else {
+            if ended {
+                found.over = Some(None);
+            }
             return found;
         };
         flight.read = flight.read.clamp(since, items.len());
@@ -480,7 +489,6 @@ impl ReviewDoc {
             }
             flight.messages = messages.len();
         }
-        let ended = matches!(watch.status(), Status::Failed(_) | Status::Exited);
         if (flight.working.is_some() && !busy) || ended {
             let last = last_post.or_else(|| {
                 items[since..].iter().rev().find_map(|item| match item {

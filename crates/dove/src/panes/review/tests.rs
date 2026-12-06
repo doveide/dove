@@ -4,7 +4,7 @@
 
 use std::prelude::rust_2024::test;
 
-use dove_agents::{Command, Event, Item, Status};
+use dove_agents::{Command, CompactionEvent, Event, Item, Status};
 use dove_review::Side as ReviewSide;
 use gpui_test::TestAppContext;
 
@@ -417,4 +417,50 @@ fn a_review_opened_for_a_reopened_chat_sends_to_its_live_session() {
     cx.run_until_parked();
     let sent = sent(&commands);
     assert!(sent.iter().any(|command| command.starts_with("prompt ") && command.contains("Check the deadline.")), "{sent:?}");
+}
+
+/// A sent comment the agent has not started on is dropped (its suggestion
+/// applied by hand): nothing waits for its answer, and the review is let go
+/// with its last view. It used to be held for the rest of the run.
+#[test]
+fn a_review_with_nothing_left_to_follow_is_let_go() {
+    let cx = TestAppContext::single();
+    let (session, _commands) = setup(&cx);
+    let store = Store::in_memory();
+    let (changes, diff) = cx.update(|cx| view(&session, &store, cx));
+    cx.run_until_parked();
+    cx.update(|cx| feed(&session, vec![Event::Status(Status::Working)], cx));
+    let id = cx.update(|cx| comment(&changes, "Check the deadline.", cx));
+    cx.update(|cx| send(&changes, id, cx));
+    cx.run_until_parked();
+    cx.update(|cx| changes.read(cx).doc().clone().update(cx, |doc, cx| doc.unfollow(id, cx)));
+    drop((changes, diff));
+    cx.run_until_parked();
+    cx.update(|_| {});
+    cx.run_until_parked();
+    cx.update(|cx| assert!(ReviewDoc::live(&store, cx).is_none()));
+}
+
+/// A comment waits in the session's queue behind a compaction, and the
+/// session is closed before it goes out. The review followed it for good,
+/// waiting for the agent to take it up, and was held for the rest of the
+/// run.
+#[test]
+fn a_message_that_never_went_out_is_not_followed_past_its_session() {
+    let cx = TestAppContext::single();
+    let (session, _commands) = setup(&cx);
+    let store = Store::in_memory();
+    let (changes, diff) = cx.update(|cx| view(&session, &store, cx));
+    cx.run_until_parked();
+    cx.update(|cx| feed(&session, vec![Event::Compaction(CompactionEvent::Started { turns: 0 })], cx));
+    let id = cx.update(|cx| comment(&changes, "Check the deadline.", cx));
+    cx.update(|cx| send(&changes, id, cx));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(changes.read(cx).doc().read(cx).flight_of(id).is_some(), "the comment is followed"));
+    drop((changes, diff));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(ReviewDoc::live(&store, cx).is_some(), "a review with a message out is kept"));
+    cx.update(|cx| end(&session, cx));
+    cx.run_until_parked();
+    cx.update(|cx| assert!(ReviewDoc::live(&store, cx).is_none()));
 }

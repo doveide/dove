@@ -1175,7 +1175,7 @@ impl ReviewThreads {
         if let Some(steer) = applied.steer.clone() {
             // The comment went out and the agent has not started on it:
             // it is told to drop it, and nothing waits for its answer.
-            self.doc.update(cx, |doc, _| doc.unfollow(id));
+            self.doc.update(cx, |doc, cx| doc.unfollow(id, cx));
             if let Err(why) = self.deliver(steer, false, Vec::new(), cx) {
                 self.notice(why, cx);
             }
