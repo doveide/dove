@@ -82,10 +82,11 @@ impl ApprovalSnap {
         self.options.iter().filter(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick))
     }
 
-    /// An `ask` question (choices, or an answer to write) rather than an
-    /// approval of a call.
+    /// An `ask` question, rather than the approval of a call, a guard's
+    /// pause or a budget's offer (which offer choices too, but whose
+    /// detail says what they are about).
     pub fn asks(&self) -> bool {
-        self.options.iter().any(|option| matches!(option.kind, ApprovalKind::Choice | ApprovalKind::Pick | ApprovalKind::Typed))
+        dove_agents::Approval::is_ask(&self.id)
     }
 
     /// What a notification says of it. For an approval, the command it is
@@ -599,6 +600,35 @@ mod tests {
         let mut waiting = snap(2, None, AgentState::NeedsYou, 0.);
         waiting.approval = Some(approval("a1"));
         assert_eq!(needs(&waiting).1, SharedString::from("cmake --build build/bench -j 16"));
+        // A guard's pause and a budget's offer choices too, but they are
+        // no `ask`: their detail says what it is about, as before.
+        let mut paused = snap(4, None, AgentState::NeedsYou, 0.);
+        paused.approval = Some(ApprovalSnap {
+            id: "guard-2".into(),
+            title: "Flock read the same lines four times. Continue?".into(),
+            detail: Some("read src/queue.rs:10-80, four times in a row".into()),
+            options: vec![
+                option("Continue", ApprovalKind::AllowOnce),
+                option("Change approach", ApprovalKind::Choice),
+                option("Stop", ApprovalKind::RejectOnce),
+            ],
+        });
+        assert_eq!(needs(&paused).1, SharedString::from("read src/queue.rs:10-80, four times in a row"));
+        let mut spent = snap(5, None, AgentState::NeedsYou, 0.);
+        spent.approval = Some(ApprovalSnap {
+            id: "flow-task-budget-7-0193".into(),
+            title: "Researcher 2 reached its $1.00 task budget. Continue?".into(),
+            detail: Some("Flock flow ‘Research’: the other agents of the run go on meanwhile.".into()),
+            options: vec![
+                option("Continue up to $2", ApprovalKind::Choice),
+                option("Raise it for every Researcher copy in this run", ApprovalKind::Choice),
+                option("Stop this copy", ApprovalKind::RejectOnce),
+            ],
+        });
+        assert_eq!(
+            needs(&spent).1,
+            SharedString::from("Flock flow ‘Research’: the other agents of the run go on meanwhile.")
+        );
     }
 
     #[test]

@@ -96,6 +96,15 @@ impl AgentPanel {
             ToolCard::Service(service) => tool_watch::service_status(service.pid, cx).map(Some),
             _ => None,
         };
+        // A card is drawn once, and its service goes on.
+        let card = match card {
+            ToolCard::Service(mut service) => {
+                let waits = tool_watch::service_waits(service.pid, cx);
+                service.state = service_state_now(service.state, live_service.flatten(), waits);
+                ToolCard::Service(service)
+            }
+            other => other,
+        };
         let head = match &card {
             ToolCard::Debug(card) => debug_head(card, t),
             ToolCard::Service(card) => service_head(card, live_service.flatten(), t),
@@ -742,6 +751,21 @@ fn debug_head(card: &DebugCard, t: &Tokens) -> Head {
     Head { icon: IconName::Bug, title: "Debugging".into(), subtitle: clip(&card.program, SUBTITLE_CHARS), pill, running: false }
 }
 
+/// The state a service's card shows now. `shown` is what its call found;
+/// while the service runs, whether it waits for someone (`waits`) is its
+/// own to say: a card that read "waiting for input" does until the answer
+/// is sent, and no longer, and so does every other card of that service.
+fn service_state_now(shown: ServiceState, live: Option<FeedStatus>, waits: Option<ServiceState>) -> ServiceState {
+    if !matches!(live, Some(FeedStatus::Running { .. })) || shown == ServiceState::Starting {
+        return shown;
+    }
+    match (waits, shown) {
+        (Some(waits), _) => waits,
+        (None, ServiceState::Waiting { .. } | ServiceState::Stalled) => ServiceState::Running,
+        (None, shown) => shown,
+    }
+}
+
 fn service_head(card: &ServiceCard, live: Option<FeedStatus>, t: &Tokens) -> Head {
     let ready = card.ready_in.map(|ready| format_duration(Duration::from_secs_f64(ready)));
     let pill = match (live, &card.state) {
@@ -1256,7 +1280,18 @@ mod tests {
         assert_eq!(label(ServiceState::Stalled, running), Some("stalled".into()));
         let exited = Some(FeedStatus::Exited { code: Some(0), after: Duration::from_secs(12) });
         assert_eq!(label(asked.clone(), exited), Some("exited".into()), "answered since, and done");
-        assert_eq!(label(asked, None), Some("ended".into()));
+        assert_eq!(label(asked.clone(), None), Some("ended".into()));
+
+        // The card of an earlier call follows its service: answered, it
+        // runs again; asked later, the card of its start says so too.
+        let now = service_state_now;
+        assert_eq!(now(asked.clone(), running, Some(asked.clone())), asked, "still waiting");
+        assert_eq!(now(asked.clone(), running, None), ServiceState::Running, "the answer was sent");
+        assert_eq!(now(ServiceState::Stalled, running, None), ServiceState::Running, "it printed again");
+        assert_eq!(now(ServiceState::Ready, running, Some(asked.clone())), asked, "it asked after it was ready");
+        assert_eq!(now(ServiceState::Ready, running, None), ServiceState::Ready);
+        assert_eq!(now(ServiceState::Starting, running, Some(asked.clone())), ServiceState::Starting, "its start is still under way");
+        assert_eq!(now(asked.clone(), exited, None), asked, "an ended service's card is the feed's to label");
     }
 
     #[test]
