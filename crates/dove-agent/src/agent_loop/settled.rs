@@ -243,4 +243,34 @@ mod tests {
         settled.observe(cwd, &[call("bash", json!({ "command": "sleep 60" }))], &mut results);
         assert_eq!(reminded(&results), [false]);
     }
+
+    /// A test run that went quiet and was handed over as a service is
+    /// still running: it passed nothing, so waiting on it is no polling of
+    /// settled work, and running it is not a re-verification.
+    #[test]
+    fn a_check_still_running_as_a_service_has_passed_nothing() {
+        let cwd = Path::new("C:/work/p");
+        let pytest = call("bash", json!({ "command": "pytest -q" }));
+        let still = "[Still running after 2.5s, as service `pytest`: it looks stalled]\ntest case_40 ... ok\n40 passed in 0.50s\n\n\
+                     It looks stalled: no output for 2.5s.\nIt keeps running as service `pytest`: `service wait` to keep waiting for it";
+        let wait = [call("service", json!({ "op": "wait", "name": "pytest" }))];
+        // Edited, then the check hangs: nothing is settled.
+        let mut settled = Settled::default();
+        let mut results = [result("write", "ok", false), result("bash", still, false)];
+        settled.observe(cwd, &[call("write", json!({ "path": "src/a.py" })), pytest.clone()], &mut results);
+        let mut waited = [result("service", "`pytest` is still running after 2m0s.", false)];
+        settled.observe(cwd, &wait, &mut waited);
+        assert_eq!(reminded(&waited), [false]);
+        // Settled, then the same check run again hangs: that is no repeat
+        // of the pass, and it may yet change files.
+        let mut settled = Settled::default();
+        let mut results = [result("write", "ok", false), result("bash", "40 passed in 0.50s", false)];
+        settled.observe(cwd, &[call("write", json!({ "path": "src/a.py" })), pytest.clone()], &mut results);
+        let mut results = [result("bash", still, false)];
+        settled.observe(cwd, &[pytest], &mut results);
+        assert_eq!(reminded(&results), [false]);
+        let mut waited = [result("service", "`pytest` is still running after 2m0s.", false)];
+        settled.observe(cwd, &wait, &mut waited);
+        assert_eq!(reminded(&waited), [false]);
+    }
 }

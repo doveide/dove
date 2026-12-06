@@ -68,6 +68,9 @@ const WALL_TIME_NOTICE: Duration = Duration::from_secs(1);
 /// of wall time), not a build whose compilers each work for a while.
 const SPAWN_NOTICE: u64 = 200;
 const SPAWN_NOTICE_CPU: Duration = Duration::from_millis(50);
+/// How the result of a command handed over as a service, still running,
+/// begins ([`compose`]); [`check_outcome`] reads no verdict into it.
+const STILL_RUNNING: &str = "[Still running after ";
 
 pub struct BashTool;
 
@@ -332,9 +335,11 @@ impl Call {
             },
             _ => Vec::new(),
         };
-        // A test or build run that passed, as the whole command, with no
-        // failure in its output: its summary lines; the log is saved.
-        let summary = (!failed && captured.lines >= checks::MIN_LINES && checks::is_whole_check(&self.line))
+        // A test or build run that exited passing, as the whole command,
+        // with no failure in its output: its summary lines; the log is
+        // saved. One still running (handed over) has passed nothing yet.
+        let exited = matches!(&ran.end, End::Exited(_));
+        let summary = (exited && !failed && captured.lines >= checks::MIN_LINES && checks::is_whole_check(&self.line))
             .then(|| checks::summary(&captured))
             .flatten();
         let summarized = summary.is_some();
@@ -469,7 +474,7 @@ fn compose(ran: &Ran, kept: Option<&str>, timeout: Duration, body: &str, notices
         End::Waiting(reason) => {
             let (after, why) = (format_duration(ran.elapsed), reason.brief());
             let head = match kept {
-                Some(name) => format!("[Still running after {after}, as service `{name}`: {why}]"),
+                Some(name) => format!("{STILL_RUNNING}{after}, as service `{name}`: {why}]"),
                 None => format!("[Stopped after {after}: {why}]"),
             };
             sections.push(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });

@@ -569,13 +569,15 @@ fn line_counter_matches_reads_numbering() {
 }
 
 /// A fake `pytest` in the harness folder: 40 passing lines and a count, or
-/// a failure with `FAIL` set.
+/// a failure with `FAIL` set; with `STALL` set it then hangs, silent, for
+/// two minutes.
 fn fake_pytest(harness: &Harness) {
     let script = harness.root.join("pytest");
     std::fs::write(
         &script,
         "#!/bin/sh\nfor i in $(seq 1 40); do echo \"test case_$i ... ok\"; done\n\
-         if [ -n \"$FAIL\" ]; then echo 'FAILED test_x'; echo '1 failed, 39 passed'; exit 1; fi\necho '40 passed in 0.50s'\n",
+         if [ -n \"$FAIL\" ]; then echo 'FAILED test_x'; echo '1 failed, 39 passed'; exit 1; fi\necho '40 passed in 0.50s'\n\
+         if [ -n \"$STALL\" ]; then sleep 120; fi\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -624,6 +626,30 @@ fn a_piped_check_reports_its_own_exit_status() {
     let output = harness.run(&BashTool, json!({ "command": "FAIL=1 PATH=\"$PWD:$PATH\" pytest -q >/dev/null && echo reached" }));
     let text = harness.text(&output);
     assert!(output.is_error && !text.contains("reached") && text.contains("exited 1 (failed)"), "{text}");
+}
+
+/// A test run that hangs after its count is handed over as a service,
+/// still running: it has passed nothing, so its result is no "Passed."
+/// summary and records no check outcome (which would tell the agent its
+/// checks passed and to reply).
+#[test]
+fn a_check_handed_over_still_running_has_passed_nothing() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    fake_pytest(&harness);
+    let services = Services::with_limits(None, PATIENT);
+    let command = "STALL=1 PATH=\"$PWD:$PATH\" pytest -q";
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command }));
+    let text = harness.text(&output);
+    assert!(!output.is_error, "a silence is news, not a failed call: {text}");
+    assert!(text.starts_with("[Still running after ") && text.contains(": it looks stalled]"), "{text}");
+    assert!(!text.contains("Passed."), "{text}");
+    assert_eq!(super::check_outcome(command, &text, output.is_error), None, "{text}");
+    let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap_or_else(|| panic!("{text}"));
+    let stopped = harness.text(&harness.run(&ServiceTool::new(services), json!({ "op": "stop", "name": name })));
+    assert!(stopped.starts_with(&format!("{name}: stopped")), "{stopped}");
 }
 
 #[test]

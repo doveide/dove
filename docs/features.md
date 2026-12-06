@@ -310,7 +310,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
       call ends saying so and the command keeps running as a service named after its program,
       to `service wait` for, read or stop. Without `service` (a flow's Run command node, an
       agent given `bash` alone) nobody could do that, and the command runs to its end or its
-      timeout as before.
+      timeout as before. A test or build run kept as a service has passed nothing yet: it
+      comes back whole, not as its summary lines, and doesn't count as a passed check.
     - An agent that can't get past a question asks the user with `ask`, quoting it: the
       session shows as needing you, and the dock's toast and the system notification say the
       question (for every `ask`: the question itself, where they used to show what its first
