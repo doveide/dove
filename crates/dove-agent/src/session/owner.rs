@@ -79,9 +79,11 @@ impl Drop for Owned {
         let Some((_, count)) = held.get_mut(path) else { return };
         *count -= 1;
         if *count == 0 {
-            // Closing the file releases the lock.
-            held.remove(path);
+            // Removed while still locked, then closed (which releases the
+            // lock): a process that locks the file after that locks the one
+            // on disk, never one that is gone.
             let _ = fs::remove_file(path);
+            held.remove(path);
         }
     }
 }
