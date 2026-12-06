@@ -333,10 +333,18 @@ pub(crate) mod testing {
     /// binary): a stall is never reported.
     pub(crate) const FAST_PROMPTS: Limits = Limits { stalled: Duration::from_secs(3600), ..FAST };
 
+    /// [`FAST`] with margins for a test on a loaded machine, where a shell
+    /// may take seconds to start (Git Bash) and a busy loop may get little
+    /// of a core for a while: a guess takes 3 s of stillness, a stall 6 s.
+    /// For a test that reads what a program printed before it stalled, or
+    /// that a working program is not taken for one that waits.
+    pub(crate) const PATIENT: Limits = Limits { guess: Duration::from_secs(3), stalled: Duration::from_secs(6), ..FAST };
+
     /// A bash command line that prints a question and then computes for
-    /// five seconds without reading anything, and prints `worked`.
+    /// eight seconds (longer than [`PATIENT`]'s stall) without reading
+    /// anything, and prints `worked`.
     pub(crate) const WORKS: &str =
-        "printf 'Continue? [y/N] '; end=$((SECONDS+5)); while [ $SECONDS -lt $end ]; do :; done; echo; echo worked";
+        "printf 'Continue? [y/N] '; end=$((SECONDS+8)); while [ $SECONDS -lt $end ]; do :; done; echo; echo worked";
 
     /// A bash command line that prints `one moment`, then nothing, and
     /// does nothing, for two minutes.

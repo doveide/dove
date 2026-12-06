@@ -25,7 +25,7 @@ use crate::tools::{
     service::{ServiceTool, Services},
     testing::Harness,
     util,
-    waiting::testing::{FAST, SLEEPS, WORKS, asks},
+    waiting::testing::{FAST, PATIENT, SLEEPS, WORKS, asks},
 };
 
 fn is_bash() -> bool {
@@ -1186,7 +1186,7 @@ fn a_stalled_command_ends_the_call_and_runs_on_as_a_service() {
         return;
     }
     let harness = Harness::new();
-    let services = Services::with_limits(None, FAST);
+    let services = Services::with_limits(None, PATIENT);
     let started = Instant::now();
     let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": SLEEPS }));
     let text = harness.text(&output);
@@ -1316,7 +1316,7 @@ fn a_quiet_command_that_is_working_runs_to_its_end() {
         return;
     }
     let harness = Harness::new();
-    let services = Services::with_limits(None, FAST);
+    let services = Services::with_limits(None, PATIENT);
     let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": WORKS, "timeout": 120 }));
     let text = harness.text(&output);
     assert!(!output.is_error && text.contains("worked"), "{text}");

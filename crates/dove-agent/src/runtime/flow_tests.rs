@@ -1065,7 +1065,10 @@ fn only_an_agent_with_the_service_tool_gets_a_silent_command_kept_as_a_service()
     assert!(!output.is_error && text.contains("ok") && !text.contains("service"), "{text}");
     assert!(shared.services.running_note().is_none(), "nothing was left running");
 
-    let output = harness.run(&*tool(lead, "bash").unwrap(), silent);
+    // The lead's command sits silent far longer than the stall threshold:
+    // a moment of work in its tree (a timer, a busy machine) only puts the
+    // report off.
+    let output = harness.run(&*tool(lead, "bash").unwrap(), json!({ "command": "echo one moment; sleep 120" }));
     let text = harness.text(&output);
     assert!(text.contains("as service `echo`: it looks stalled]"), "{text}");
     shared.services.stop_all();

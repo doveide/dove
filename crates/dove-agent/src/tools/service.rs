@@ -1430,7 +1430,7 @@ mod tests {
     use crate::tools::{
         bash::ShellKind,
         testing::Harness,
-        waiting::testing::{FAST, FAST_PROMPTS, SLEEPS, WORKS, asks, asks_twice},
+        waiting::testing::{FAST, FAST_PROMPTS, PATIENT, SLEEPS, WORKS, asks, asks_twice},
     };
 
     fn bash() -> bool {
@@ -1859,7 +1859,7 @@ mod tests {
             return;
         }
         let h = Harness::new();
-        let tool = ServiceTool::new(Services::with_limits(None, FAST));
+        let tool = ServiceTool::new(Services::with_limits(None, PATIENT));
         let started = h.run(&tool, json!({ "op": "start", "name": "build", "command": WORKS, "ready_log": "^worked", "timeout": 120 }));
         let text = h.text(&started);
         assert!(!started.is_error && text.contains("ready, log matched"), "{text}");
@@ -1931,8 +1931,8 @@ mod tests {
             return;
         }
         let h = Harness::new();
-        let tool = ServiceTool::new(Services::with_limits(None, FAST));
-        let command = "echo listening; sleep 7; echo closing";
+        let tool = ServiceTool::new(Services::with_limits(None, PATIENT));
+        let command = "echo listening; sleep 10; echo closing";
         let started = h.run(&tool, json!({ "op": "start", "name": "web", "command": command, "ready_log": "^listening" }));
         assert!(!started.is_error && h.text(&started).contains("ready, log matched"), "{}", h.text(&started));
         let waited = h.run(&tool, json!({ "op": "wait", "name": "web" }));
