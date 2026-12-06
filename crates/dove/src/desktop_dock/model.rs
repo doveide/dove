@@ -25,6 +25,9 @@ pub struct AgentKey {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AgentState {
     NeedsYou,
+    /// Cut off when dove closed: neither at work nor finished, it waits for
+    /// Resume.
+    Interrupted,
     Working,
     Starting,
     Done,
@@ -44,13 +47,15 @@ impl AgentState {
         matches!(self, AgentState::Done | AgentState::Idle)
     }
 
-    /// The order rows are listed in: needs you, then at work, then the rest.
+    /// The order rows are listed in: needs you, then what waits for Resume,
+    /// then at work, then the rest.
     fn rank(self) -> u8 {
         match self {
             AgentState::NeedsYou => 0,
-            AgentState::Working | AgentState::Starting => 1,
-            AgentState::Done | AgentState::Idle => 2,
-            AgentState::Failed | AgentState::Exited => 3,
+            AgentState::Interrupted => 1,
+            AgentState::Working | AgentState::Starting => 2,
+            AgentState::Done | AgentState::Idle => 3,
+            AgentState::Failed | AgentState::Exited => 4,
         }
     }
 }
@@ -123,6 +128,8 @@ pub struct DockModel {
     /// Agents behind the `+N` circle.
     pub overflow: usize,
     pub needs_you: usize,
+    /// Cut off when dove closed, waiting for Resume.
+    pub interrupted: usize,
     /// At work or starting (not counting those that need you).
     pub working: usize,
     /// Every agent, before the filter, still running: whether "While agents
@@ -136,10 +143,11 @@ pub struct DockModel {
 /// compared in the whole seconds they show. The once-a-second tick redraws
 /// only when this is false, so a dock of finished agents draws nothing.
 pub fn draws_same(a: &DockModel, b: &DockModel) -> bool {
-    let DockModel { agents, avatars, overflow, needs_you, working, running_total, cost } = a;
+    let DockModel { agents, avatars, overflow, needs_you, interrupted, working, running_total, cost } = a;
     *avatars == b.avatars
         && *overflow == b.overflow
         && *needs_you == b.needs_you
+        && *interrupted == b.interrupted
         && *working == b.working
         && *running_total == b.running_total
         && *cost == b.cost
@@ -189,8 +197,10 @@ pub fn build(snaps: Vec<AgentSnap>, filter: DockAgents) -> DockModel {
         .iter()
         .filter(|snap| matches!(snap.state, AgentState::Working | AgentState::Starting))
         .count();
+    let interrupted = agents.iter().filter(|snap| snap.state == AgentState::Interrupted).count();
     let avatars = agents.len().min(MAX_AVATARS);
     DockModel {
+        interrupted,
         overflow: agents.len() - avatars,
         avatars,
         needs_you,
@@ -209,13 +219,15 @@ impl DockModel {
             .find_map(|snap| snap.approval.as_ref().map(|approval| (snap, approval)))
     }
 
-    /// The bar's first line and its dot: "1 needs you", "3 working", "All
-    /// done", "No agents".
+    /// The bar's first line and its dot: "1 needs you", "3 working", "2
+    /// interrupted", "All done", "No agents".
     pub fn headline(&self) -> (SharedString, Tone) {
         if self.needs_you > 0 {
             (format!("{} needs you", self.needs_you).into(), Tone::NeedsYou)
         } else if self.working > 0 {
             (format!("{} working", self.working).into(), Tone::Working)
+        } else if self.interrupted > 0 {
+            (format!("{} interrupted", self.interrupted).into(), Tone::NeedsYou)
         } else if !self.agents.is_empty() {
             ("All done".into(), Tone::Done)
         } else {
@@ -228,8 +240,10 @@ impl DockModel {
     pub fn subline(&self, cost: &str) -> SharedString {
         if self.needs_you > 0 {
             format!("{} working · {cost}", self.working).into()
+        } else if self.working == 0 && self.interrupted > 0 {
+            format!("Resume in Dove · {cost}").into()
         } else if self.working > 0 || !self.agents.is_empty() {
-            let finished = self.agents.len() - self.working;
+            let finished = self.agents.len() - self.working - self.interrupted;
             format!("{finished} finished · {cost}").into()
         } else {
             "start one in Dove".into()
@@ -441,6 +455,30 @@ mod tests {
         assert_eq!(done.headline(), ("All done".into(), Tone::Done));
         assert_eq!(done.subline("$0.50"), SharedString::from("1 finished · $0.50"));
         assert_eq!(build(Vec::new(), DockAgents::All).headline().1, Tone::Quiet);
+
+        // A session dove's closing cut off, with its two workers: not done,
+        // not failed, and nothing at work.
+        let cut = vec![
+            snap(1, None, AgentState::Interrupted, 0.5),
+            snap(1, Some("W1"), AgentState::Interrupted, 0.),
+            snap(1, Some("W2"), AgentState::Interrupted, 0.),
+            snap(2, None, AgentState::Done, 0.),
+        ];
+        let interrupted = build(cut.clone(), DockAgents::All);
+        assert_eq!(interrupted.headline(), ("3 interrupted".into(), Tone::NeedsYou));
+        assert_eq!(interrupted.subline("$0.50"), SharedString::from("Resume in Dove · $0.50"));
+        assert_eq!(interrupted.agents[0].state, AgentState::Interrupted, "listed before what finished");
+        assert_eq!(interrupted.running_total, 0, "it doesn't keep a dock that shows while agents run");
+        // With something at work, that comes first; the interrupted aren't "finished".
+        let mut busy = cut;
+        busy.push(snap(3, None, AgentState::Working, 0.));
+        let busy = build(busy, DockAgents::All);
+        assert_eq!(busy.headline(), ("1 working".into(), Tone::Working));
+        assert_eq!(busy.subline("$0.50"), SharedString::from("1 finished · $0.50"));
+        // Nothing announces it as done or failed.
+        let before = vec![snap(1, None, AgentState::Working, 0.)];
+        let after = vec![snap(1, None, AgentState::Interrupted, 0.)];
+        assert!(events(&before, &after).is_empty());
     }
 
     #[test]

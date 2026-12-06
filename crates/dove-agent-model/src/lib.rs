@@ -60,6 +60,11 @@ pub enum Status {
     NeedsYou,
     /// The last turn finished.
     Done,
+    /// dove closed (or crashed) while it worked: its work stopped where it
+    /// was and [`Command::Resume`] takes it up again. Not a failure. A
+    /// session is interrupted when its own turn was cut off, or agents it
+    /// had started were.
+    Interrupted,
     Failed(Arc<str>),
     Exited,
 }
@@ -460,6 +465,14 @@ pub enum Command {
     /// The user's answer to a guard's pause ([`GuardFiring::pause`] is the
     /// approval id). `Respond` with a `guard-*` option works too.
     GuardAnswer { approval: Arc<str>, answer: GuardAnswer },
+    /// Take up what dove's closing cut off ([`Status::Interrupted`]): the
+    /// agents that were running go on from their saved transcripts, and so
+    /// does the session's own turn. One command for the session and every
+    /// agent under it; ignored when nothing was interrupted.
+    Resume,
+    /// The session ends. After [`Command::Cancel`] it was ended on purpose;
+    /// on its own (dropping the [`Session`] sends it too) dove is going
+    /// away, and what was running reopens as [`Status::Interrupted`].
     Close,
 }
 

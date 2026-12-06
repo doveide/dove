@@ -1044,7 +1044,7 @@ impl DockView {
 
     fn state_color(state: AgentState, t: &Tokens) -> Hsla {
         match state {
-            AgentState::NeedsYou => t.warning,
+            AgentState::NeedsYou | AgentState::Interrupted => t.warning,
             AgentState::Working | AgentState::Starting => t.accent,
             AgentState::Done => t.status_done,
             AgentState::Failed => t.danger,
