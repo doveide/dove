@@ -189,6 +189,23 @@ fn static_block(p: &PromptInputs) -> String {
             "\n"
         });
     }
+    if p.has("service") || p.has("browser") {
+        s.push_str("- A web app can be up and broken.");
+        if p.has("service") {
+            s.push_str(
+                " `service` start says the first response of the server it started, and a 5xx fails the start though the \
+                 server keeps running.",
+            );
+        }
+        if p.has("browser") {
+            s.push_str(
+                " A `browser` result ends with what went wrong on the page since the last one (an exception, a script \
+                 that didn't load, an error overlay, a blank page) and the dialogs answered for it.",
+            );
+        }
+        s.push_str(" Each is a failure like any other: read it, fix the cause and load the page again.");
+        s.push_str(if p.has("ask") { " `ask` the user only when the fix is theirs to decide.\n" } else { "\n" });
+    }
     s.push_str(if p.has("ask") {
         "- When a choice is the user's to make (designs with different costs, a step that can't be undone, access \
          you lack), ask with `ask`. What the code, the docs or the history can tell you, find out yourself.\n"
@@ -686,6 +703,19 @@ mod tests {
             let approach = section(&prompt, APPROACH).unwrap();
             assert!(approach.contains(dialogs) && approach.contains(said), "{approach}");
         }
+        // Only an agent that serves or loads pages meets one that is up and broken.
+        let broken = "A web app can be up and broken.";
+        assert!(!approach.contains(broken), "{approach}");
+        let web = PromptInputs { tools: vec![tool("service"), tool("browser"), tool("ask")], ..inputs("/w", false) };
+        let prompt = build_system_prompt(&web).remove(0);
+        let approach = section(&prompt, APPROACH).unwrap();
+        assert!(approach.contains(&format!("{broken} `service` start says the first response")), "{approach}");
+        assert!(approach.contains("A `browser` result ends with what went wrong on the page"), "{approach}");
+        assert!(approach.contains("load the page again. `ask` the user only when the fix is theirs to decide.\n"), "{approach}");
+        let serves = PromptInputs { tools: vec![tool("service")], ..inputs("/w", false) };
+        let prompt = build_system_prompt(&serves).remove(0);
+        let approach = section(&prompt, APPROACH).unwrap();
+        assert!(approach.contains(broken) && !approach.contains("`browser`") && !approach.contains("`ask`"), "{approach}");
         let none = PromptInputs { tools: Vec::new(), ..inputs("/w", false) };
         assert!(section(&build_system_prompt(&none)[0], TOOLS).is_none());
         let ask = section(&full, APPROACH).unwrap();

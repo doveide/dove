@@ -16,12 +16,15 @@ use std::{
 use dove_llm::{AbortSignal, Json};
 use serde_json::json;
 
-use super::{live::Tally, ws};
+use super::{live::Tally, problems::News, ws};
 
 /// Console lines kept per tab between two `console` calls.
 const CONSOLE_CAP: usize = 200;
 /// Failed and slow requests kept per tab between two `network` calls.
 const NETWORK_CAP: usize = 100;
+/// Things gone wrong and dialogs answered that are kept per tab for the
+/// next result.
+const NEWS_CAP: usize = 30;
 const MESSAGE_CHARS: usize = 500;
 const URL_CHARS: usize = 200;
 /// A request slower than this is reported as slow.
@@ -383,6 +386,17 @@ struct Request {
     /// WebSocket and EventSource requests never finish.
     long_lived: bool,
     seen: Instant,
+    /// The tab's own document, a script, or anything else.
+    part: Part,
+}
+
+/// What a request loads, as far as a failure of it is told with the next
+/// result ([`News::Load`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Page,
+    Script,
+    Other,
 }
 
 /// What `network` reports.
@@ -418,6 +432,15 @@ pub(super) struct TabEvents {
     pub gone: bool,
     /// Never drained: what the live view counts.
     pub tally: Tally,
+    /// What went wrong, and the dialogs answered, since the last result
+    /// that told the agent ([`Self::take_news`]).
+    news: Vec<News>,
+    news_dropped: usize,
+    /// Failed requests a result told since the last `network`.
+    failed_told: usize,
+    /// The error overlay the agent was last told of, while the document
+    /// that showed it lives: one that stays up is told once.
+    pub overlay: Option<String>,
 }
 
 impl TabEvents {
@@ -438,6 +461,10 @@ impl TabEvents {
             stopped: 0,
             gone: false,
             tally: Tally::default(),
+            news: Vec::new(),
+            news_dropped: 0,
+            failed_told: 0,
+            overlay: None,
         }
     }
 
@@ -453,14 +480,51 @@ impl TabEvents {
             .count()
     }
 
-    pub fn failed_count(&self) -> usize {
-        self.failed.len()
+    /// The console errors and failed requests since the last `console`
+    /// and `network` that no result has told and the next won't
+    /// ([`Self::take_news`] tells what was thrown and the loads of the
+    /// page and its scripts): what a result counts as new.
+    pub fn untold(&self) -> (usize, usize) {
+        let (threw, loads) = self.told_by_news();
+        (self.errors.saturating_sub(threw), self.failed.len().saturating_sub(self.failed_told + loads))
+    }
+
+    /// How many of the news are exceptions, and how many failed loads.
+    fn told_by_news(&self) -> (usize, usize) {
+        let count = |matches: fn(&News) -> bool| self.news.iter().filter(|news| matches(news)).count();
+        (count(|news| matches!(news, News::Threw(_))), count(|news| matches!(news, News::Load { .. })))
     }
 
     /// The console lines since the last call, and how many were dropped.
     pub fn take_console(&mut self) -> (Vec<String>, usize) {
         self.errors = 0;
         (std::mem::take(&mut self.console), std::mem::take(&mut self.console_dropped))
+    }
+
+    /// What went wrong on the page and which dialogs were answered since
+    /// the last call, in order, and how many older ones were dropped.
+    pub fn take_news(&mut self) -> (Vec<News>, usize) {
+        let (threw, loads) = self.told_by_news();
+        self.errors = self.errors.saturating_sub(threw);
+        self.failed_told += loads;
+        (std::mem::take(&mut self.news), std::mem::take(&mut self.news_dropped))
+    }
+
+    fn tell(&mut self, news: News) {
+        if self.news.len() >= NEWS_CAP {
+            self.news.remove(0);
+            self.news_dropped += 1;
+        }
+        self.news.push(news);
+    }
+
+    /// A failed request, for `network`, and for the next result when it
+    /// is the page itself or a script of it.
+    fn push_failed(&mut self, part: Part, line: String) {
+        if part != Part::Other {
+            self.tell(News::Load { page: part == Part::Page, line: line.clone() });
+        }
+        self.push_network(true, line);
     }
 
     /// The error lines logged since `mark` (an earlier [`Self::logged`])
@@ -476,6 +540,7 @@ impl TabEvents {
 
     pub fn take_network(&mut self) -> NetworkReport {
         let in_flight = self.busy(Instant::now());
+        self.failed_told = 0;
         NetworkReport {
             failed: std::mem::take(&mut self.failed),
             slow: std::mem::take(&mut self.slow),
@@ -547,7 +612,9 @@ impl TabEvents {
                     Some(url) => location(Some(url), details["lineNumber"].as_i64()),
                     None => location(frame["url"].as_str(), frame["lineNumber"].as_i64()),
                 };
-                self.push_console(format!("[page error] {message}{at}"), true);
+                let line = format!("[page error] {message}{at}");
+                self.tell(News::Threw(clip(&line, MESSAGE_CHARS)));
+                self.push_console(line, true);
             }
             "Log.entryAdded" => {
                 let entry = &params["entry"];
@@ -569,6 +636,7 @@ impl TabEvents {
                 let message = params["message"].as_str().unwrap_or_default();
                 self.push_console(format!("[dialog {kind}] {message} (accepted)"), false);
                 let prompt = params["defaultPrompt"].as_str().unwrap_or_default();
+                self.tell(News::dialog(kind, message, prompt));
                 return Some(("Page.handleJavaScriptDialog", json!({ "accept": true, "promptText": prompt })));
             }
             "Page.frameStartedLoading" if params["frameId"] == self.target_id.as_str() => {
@@ -579,8 +647,13 @@ impl TabEvents {
             "Page.frameStoppedLoading" if params["frameId"] == self.target_id.as_str() => {
                 self.stopped = self.started;
             }
+            // A new document: an overlay on it is news again.
+            "Page.frameNavigated" if params["frame"]["parentId"].is_null() && params["frame"]["id"] == self.target_id.as_str() => {
+                self.overlay = None;
+            }
             "Inspector.targetCrashed" => {
                 self.gone = true;
+                self.tell(News::Threw("[page error] The page crashed.".into()));
                 self.push_console("[page error] The page crashed.".into(), true);
             }
             "Network.requestWillBeSent" => {
@@ -603,6 +676,11 @@ impl TabEvents {
                         status: None,
                         long_lived: matches!(params["type"].as_str(), Some("WebSocket" | "EventSource")),
                         seen: now,
+                        part: match params["type"].as_str() {
+                            Some("Document") if params["frameId"] == self.target_id.as_str() => Part::Page,
+                            Some("Script") => Part::Script,
+                            _ => Part::Other,
+                        },
                     },
                 );
                 self.last_network = now;
@@ -619,7 +697,7 @@ impl TabEvents {
                     let secs = params["timestamp"].as_f64().unwrap_or(request.start) - request.start;
                     let status = request.status.unwrap_or_default();
                     if status >= 400 {
-                        self.push_network(true, format!("{} {status} {}", request.method, request.url));
+                        self.push_failed(request.part, format!("{} {status} {}", request.method, request.url));
                     } else if secs >= SLOW_SECS {
                         self.push_network(false, format!("{} {status} {} ({secs:.1}s)", request.method, request.url));
                     }
@@ -633,12 +711,12 @@ impl TabEvents {
                     if let Some(status) = request.status.filter(|status| *status >= 400) {
                         // The page dropped an error response's body (a
                         // stylesheet that 404s): the status is the failure.
-                        self.push_network(true, format!("{} {status} {}", request.method, request.url));
+                        self.push_failed(request.part, format!("{} {status} {}", request.method, request.url));
                     } else if params["canceled"].as_bool() != Some(true) || blocked.is_some() {
                         // Cancelled by navigating away is not a failure.
                         let error = params["errorText"].as_str().unwrap_or("failed");
                         let blocked = blocked.map(|reason| format!(" (blocked: {reason})")).unwrap_or_default();
-                        self.push_network(true, format!("{} {}: {error}{blocked}", request.method, request.url));
+                        self.push_failed(request.part, format!("{} {}: {error}{blocked}", request.method, request.url));
                     }
                 }
                 self.last_network = now;
@@ -789,7 +867,6 @@ mod tests {
             &json!({ "requestId": "3", "errorText": "net::ERR_CONNECTION_REFUSED", "timestamp": 10.2 }),
             now,
         );
-        assert_eq!(tab.failed_count(), 2);
         let report = tab.take_network();
         assert_eq!(
             report,
@@ -808,6 +885,89 @@ mod tests {
         tab.apply("Network.responseReceived", &json!({ "requestId": "6", "response": { "status": 404 } }), now);
         tab.apply("Network.loadingFailed", &json!({ "requestId": "6", "errorText": "net::ERR_ABORTED", "canceled": true }), now);
         assert_eq!(tab.take_network().failed, ["GET 404 http://x/style.css"], "an error response whose body was dropped");
+    }
+
+    /// What the next result tells of a tab is kept as it happens, in
+    /// order, and taken once: exceptions, the page itself or a script
+    /// failing to load, the dialogs answered. `console` and `network` keep
+    /// their own record of the same events.
+    #[test]
+    fn news_keeps_what_went_wrong_and_the_dialogs_answered_until_taken() {
+        let mut tab = tab();
+        let now = Instant::now();
+        let answered = |tab: &mut TabEvents, id: &str, url: &str, kind: &str, frame: &str, status: i64| {
+            tab.apply(
+                "Network.requestWillBeSent",
+                &json!({ "requestId": id, "request": { "url": url, "method": "GET" }, "timestamp": 1.0, "type": kind, "frameId": frame }),
+                now,
+            );
+            tab.apply("Network.responseReceived", &json!({ "requestId": id, "response": { "status": status } }), now);
+            tab.apply("Network.loadingFinished", &json!({ "requestId": id, "timestamp": 1.1 }), now);
+        };
+        answered(&mut tab, "1", "http://x/", "Document", "T1", 500);
+        answered(&mut tab, "2", "http://x/app.js", "Script", "T1", 404);
+        answered(&mut tab, "3", "http://x/logo.png", "Image", "T1", 404);
+        answered(&mut tab, "4", "http://x/ad", "Document", "frame-2", 500);
+        answered(&mut tab, "5", "http://x/ok.js", "Script", "T1", 200);
+        tab.apply(
+            "Network.requestWillBeSent",
+            &json!({ "requestId": "6", "request": { "url": "http://cdn/lib.js", "method": "GET" }, "timestamp": 1.0, "type": "Script", "frameId": "T1" }),
+            now,
+        );
+        tab.apply("Network.loadingFailed", &json!({ "requestId": "6", "errorText": "net::ERR_NAME_NOT_RESOLVED" }), now);
+        tab.apply(
+            "Runtime.exceptionThrown",
+            &json!({ "exceptionDetails": {
+                "text": "Uncaught",
+                "exception": { "description": "ReferenceError: render is not defined\n    at http://x/:9:1" },
+                "url": "http://x/index.html", "lineNumber": 8
+            }}),
+            now,
+        );
+        let confirm = tab.apply("Page.javascriptDialogOpening", &json!({ "type": "confirm", "message": "Delete everything?" }), now);
+        assert_eq!(confirm, Some(("Page.handleJavaScriptDialog", json!({ "accept": true, "promptText": "" }))));
+        tab.apply("Page.javascriptDialogOpening", &json!({ "type": "prompt", "message": "Name?", "defaultPrompt": "Ann" }), now);
+        // Counted as new beside them: only what the news don't tell (the
+        // image and the frame's document).
+        assert_eq!((tab.errors, tab.untold()), (1, (0, 2)), "of five failed requests");
+        let (news, dropped) = tab.take_news();
+        assert_eq!(
+            news,
+            [
+                News::Load { page: true, line: "GET 500 http://x/".into() },
+                News::Load { page: false, line: "GET 404 http://x/app.js".into() },
+                News::Load { page: false, line: "GET http://cdn/lib.js: net::ERR_NAME_NOT_RESOLVED".into() },
+                News::Threw("[page error] Uncaught ReferenceError: render is not defined (index.html:9)".into()),
+                News::Dialog { kind: "confirm".into(), text: "Delete everything?".into(), answer: "answered OK".into() },
+                News::Dialog { kind: "prompt".into(), text: "Name?".into(), answer: "answered \"Ann\" (the text it suggested)".into() },
+            ],
+            "an image, a frame's document and a script that loaded are no news"
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(tab.take_news(), (Vec::new(), 0), "told once");
+        assert_eq!(tab.untold(), (0, 2), "and not counted as new by the result after");
+        assert_eq!(tab.errors, 0);
+        assert_eq!(tab.take_console().0.len(), 3, "`console` still has the exception and the dialogs");
+        assert_eq!(tab.take_network().failed.len(), 5);
+        tab.apply("Runtime.consoleAPICalled", &json!({ "type": "error", "args": [{ "type": "string", "value": "late" }] }), now);
+        assert_eq!(tab.untold(), (1, 0), "a console error is counted, not told");
+
+        // The overlay told of is forgotten with its document, not with a
+        // frame's or a change of address within it.
+        tab.overlay = Some("Vite's error overlay is up: boom".into());
+        tab.apply("Page.frameNavigated", &json!({ "frame": { "id": "frame-2", "parentId": "T1", "url": "http://x/ad" } }), now);
+        tab.apply("Page.navigatedWithinDocument", &json!({ "frameId": "T1", "url": "http://x/#cart" }), now);
+        assert!(tab.overlay.is_some());
+        tab.apply("Page.frameNavigated", &json!({ "frame": { "id": "T1", "url": "http://x/" } }), now);
+        assert_eq!(tab.overlay, None);
+
+        // A page that never stops throwing: the newest are kept.
+        for n in 0..NEWS_CAP + 2 {
+            tab.apply("Runtime.exceptionThrown", &json!({ "exceptionDetails": { "text": format!("Uncaught {n}") } }), now);
+        }
+        let (news, dropped) = tab.take_news();
+        assert_eq!((news.len(), dropped), (NEWS_CAP, 2));
+        assert_eq!(news[0], News::Threw("[page error] Uncaught 2".into()));
     }
 
     #[test]

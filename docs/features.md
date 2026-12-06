@@ -279,8 +279,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     the program they wait on is waiting for someone, and the result says for what, so the agent
     acts on it like on any failure instead of sitting out a timeout. Other waits don't look yet:
     `build` (its builds, checks and test runs go through dove's own runners), `debug`, `browser`
-    and `computer`; nor are a server's pages looked at. A program's dialogs are (Windows): the
-    next entry.
+    and `computer`. The two entries after this one say the same for a program's dialogs
+    (Windows) and for a web app that is up and broken.
     - *A question.* A program that printed a question (`Continue? [y/N]`, `Password:`, `Press
       any key`, a last line ending in `?`, `:` or `>`) and is blocked reading the answer is a
       prompt after a second without output or work. The result quotes the question and says to
@@ -384,6 +384,30 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     - macOS and Linux: no window is looked at (macOS has no computer use yet, Linux no window
       listing here). A program stopped at a dialog there is reported as stalled, a minute in.
     - The `debug` tool's waits look for neither dialogs nor questions yet.
+  - **Web apps that are up and broken** — a port that answers and a page that loaded are not
+    yet an app that works, and the agent is told when it isn't. `service` `start` with
+    `ready_port` asks the server for `/` once the port answers and says the first response in
+    the line that says it is ready (`GET http://localhost:5173/ → 200 OK`; a redirect with where
+    it goes, followed once when it stays on the same server). A 5xx fails the start, though the
+    service keeps running: the result has the status and the readable part of the error page
+    (the message out of the scripts of Vite's and Next.js's error pages, the text of Express's,
+    Django's and Flask's, a JSON error's message; eight lines at most), and its card reads
+    `serves 500`. A 4xx is said with what its body says and is no failure (an API with no page
+    at `/`). A port that speaks something else is ready as before, decided from the bytes it
+    sends back: one that speaks TLS or only HTTP/2 is named as such, a database's greeting adds
+    nothing, and one that sends nothing is given up on after a second (or while the service is
+    working, as a dev server compiling its first page is, for 20 s at most). A server that
+    closes the connection without an answer and exits within half a second was killed by its
+    first request: the start says it exited, with its last output.
+    Every result of a `browser` op on a page ends with what went wrong on it since the last
+    result, said once: uncaught exceptions with their place, the page itself or a script of it
+    that failed to load or answered an error status, a dev server's error overlay (Vite's,
+    Next.js's, webpack-dev-server's: the message, the file and the line it points at; waited
+    for up to 0.8 s after a failure, told once per page load) and a page left blank by a
+    failure. A failed op (a `wait` that timed out) carries them too. The same lines name each
+    dialog the tool answered so the page could go on (`alert`, `confirm`, `prompt`,
+    `beforeunload`): its kind, its text and the answer given, in order. `console` and `network`
+    still list everything.
   - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
     `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
     `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the

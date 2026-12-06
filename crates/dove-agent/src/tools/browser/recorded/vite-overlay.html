@@ -1,0 +1,7 @@
+<div class="backdrop" part="backdrop"><div class="window" part="window"><pre class="message" part="message"><span class="plugin" part="plugin">[plugin:vite:import-analysis] </span><span class="message-body" part="message-body">Failed to resolve import "./missing.js" from "src/main.js". Does the file exist?</span></pre><pre class="file" part="file"><a class="file-link">/app/src/main.js:1:24</a></pre><pre class="frame" part="frame">1  |  import { render } from './missing.js'
+   |                          ^
+2  |  
+3  |  render(document.getElementById('app'))</pre><pre class="stack" part="stack">    at TransformPluginContext._formatLog (<a class="file-link">/app/node_modules/vite/dist/node/chunks/node.js:8811:39</a>)
+    at TransformPluginContext.error (<a class="file-link">/app/node_modules/vite/dist/node/chunks/node.js:8808:14</a>)
+    at resolveId (<a class="file-link">/app/node_modules/vite/dist/node/chunks/node.js:27769:18</a>)
+    at async <a class="file-link">/app/node_modules/vite/dist/node/chunks/node.js:27868:23</a></pre><div class="tip" part="tip">Click outside, press <kbd>Esc</kbd> key, or fix the code to dismiss.<br>You can also disable this overlay by setting <code part="config-option-name">server.hmr.overlay</code> to <code part="config-option-value">false</code> in <code part="config-file-name">vite.config.js</code>.</div></div></div>
