@@ -1396,10 +1396,18 @@ impl Agent {
             note = format!("{note}\n\n{inputs}");
         }
         self.persist(EntryBody::CustomMessage { custom_type: resuming::RESUMED.into(), content: note });
-        if found.turn {
-            self.turns(Opening::Resumed, false);
-        } else {
-            self.settle(Status::Done);
+        match self.flow_run.clone() {
+            _ if found.turn => self.turns(Opening::Resumed, false),
+            // This agent's turn was over and nothing goes on: the run isn't
+            // taken up past this agent, so what the flow runs after it
+            // doesn't run a second time. It ends, stopped.
+            Some(run) if revived.is_empty() => {
+                self.notice(NoticeLevel::Warning, resuming::notice_rest_not_resumed(&self.shared.flow().flow.name));
+                run.stop();
+                self.set_status(Status::Idle);
+                self.entry_settled();
+            },
+            _ => self.settle(Status::Done),
         }
     }
 

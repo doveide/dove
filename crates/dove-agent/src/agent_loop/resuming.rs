@@ -92,6 +92,16 @@ pub(crate) fn notice_unresumable(flow: &str) -> String {
     format!("Interrupted: dove closed while the Flock flow ‘{flow}’ ran, so it didn't finish. Its run can't go on from where it stopped: send the prompt again to run it again.")
 }
 
+/// The notice where Resume brought nothing back and this agent's own turn
+/// was over: the rest of the run of `flow` isn't taken up, so nothing the
+/// flow runs after this agent runs a second time.
+pub(crate) fn notice_rest_not_resumed(flow: &str) -> String {
+    format!(
+        "Nothing could go on, so the run of the Flock flow ‘{flow}’ was not resumed: what it runs after this agent doesn't \
+         run again. Send the prompt again to run it again."
+    )
+}
+
 /// The notice of a chat that another dove process has open: its agents may
 /// be running there, so nothing here says they were cut off.
 pub(crate) fn notice_elsewhere() -> String {

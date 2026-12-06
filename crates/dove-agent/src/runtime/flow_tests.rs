@@ -874,6 +874,64 @@ fn resuming_does_not_run_the_nodes_before_the_lead_again() {
     assert_eq!(std::fs::read(&runs).unwrap(), once, "the command didn't run a second time");
 }
 
+/// The lead answers at once; its agents wait for mail.
+fn lead_answers(ctx: &Context) -> (Vec<Content>, StopReason) {
+    match me(ctx).as_str() {
+        "Flock" => say("ok"),
+        _ => tool("inbox", json!({ "wait_seconds": 60 })),
+    }
+}
+
+/// dove closes while an agent the flow runs after the lead (and after a
+/// command) works. Resume can't bring that agent back, since the lead
+/// didn't start it, and the lead's own turn was over: the run is not taken
+/// up past the lead, so the command and the agent after it don't run again,
+/// and the chat says so.
+#[test]
+fn resuming_runs_nothing_after_the_lead_again() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let nodes = vec![
+        on_prompt(),
+        agent("lead", "teamLead", "Orchestrator", "Plans the work.", &[], 1, None),
+        json!({ "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Prepare", "command": "echo ran >> runs.txt" }),
+        agent("wrk", "agent", "Worker", "Does the work.", &[], 1, None),
+        report(),
+    ];
+    let wires = vec![
+        wire("w1", "runsNext", ("p", "then"), ("lead", "start")),
+        wire("w2", "handsWorkTo", ("p", "task"), ("lead", "task")),
+        wire("w3", "runsNext", ("lead", "then"), ("c", "run")),
+        wire("w4", "runsNext", ("c", "then"), ("wrk", "start")),
+        wire("w5", "results", ("lead", "result"), ("wrk", "inputs")),
+        wire("w6", "runsNext", ("wrk", "then"), ("rep", "report")),
+    ];
+    let path = whole_flow_file(&dir, "After the lead", nodes, wires);
+    let mut first = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, lead_answers);
+    first.until_idle();
+    first.prompt("go");
+    until_waiting(&mut first, 1);
+    let session = session_of(&first);
+    let runs = dir.join("project").join("runs.txt");
+    let once = std::fs::read(&runs).expect("the command ran after the lead");
+    let others = |h: &Harness| h.provider.requests.lock().unwrap().iter().filter(|ctx| me(ctx) != "Flock").count();
+    assert!(others(&first) > 0, "the agent after the command ran");
+    close_keeping_profile(first);
+
+    let mut second = Harness::start(dir, None, Some(session), lead_answers);
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    second.send(Command::Resume);
+    let status = second.until("the resumed session's status", |event| {
+        matches!(event, Event::Status(status) if !matches!(status, Status::Working | Status::Interrupted))
+    });
+    assert!(matches!(status, Event::Status(Status::Idle)), "the lead's part isn't done again: {status:?}");
+    second.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    let said = notices(&second).join("\n");
+    assert!(said.contains("was not resumed"), "{said}");
+    assert_eq!(std::fs::read(&runs).unwrap(), once, "the command after the lead didn't run a second time");
+    assert_eq!(others(&second), 0, "nor did the agent after it");
+}
+
 /// A flow whose Worker node gives each copy its own copy of the project.
 /// The worker writes one file and waits; back after dove closed, a second.
 fn own_copy(notes: PathBuf) -> impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static {
