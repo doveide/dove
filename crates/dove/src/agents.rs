@@ -2065,9 +2065,10 @@ impl AgentSession {
         self.status = status;
         applied.status = true;
         // The turn is over (or never started): what the loop did not say
-        // it keeps is not on its way any more.
+        // it keeps is not on its way any more, and what a stopped or
+        // failed turn took but never answered was not read.
         if !self.is_working() {
-            applied.queue = self.deliveries.turn_ended();
+            applied.queue = self.deliveries.turn_ended(matches!(self.status, Status::Idle | Status::Failed(_)));
         }
         applied
     }
@@ -3319,6 +3320,42 @@ pub(crate) mod tests {
         // Compact now, and it fails: the loop's notice is no turn.
         deliver(&mut session, vec![Event::Compaction(CompactionEvent::Failed { error: "the provider refused".into() })]);
         assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+    }
+
+    #[test]
+    fn a_steer_the_loop_took_is_not_read_when_the_turn_fails_or_stops_before_answering() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        // The loop takes the steer at the call's end, then the next request
+        // fails.
+        session.steer_core("use pnpm".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Delivered)]);
+        let failure = "The provider refused the request.";
+        deliver(
+            &mut session,
+            vec![
+                Event::ItemAdded(Item::Notice { id: "n1".into(), level: ItemNoticeLevel::Error, text: failure.into() }),
+                Event::Status(Status::Failed(failure.into())),
+            ],
+        );
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+
+        // Stopped after the loop took it, before the agent's first item.
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        session.send_core(Command::Cancel);
+        deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+
+        // A turn that ends on its own answered it.
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemAdded(user("u2", "use pnpm")), Event::Status(Status::Done)]);
+        assert!(session.deliveries().is_empty());
     }
 
     #[test]

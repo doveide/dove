@@ -15,7 +15,9 @@
 //!
 //! A delivered message is kept until an agent goes on from it (its next
 //! item, or the end of the turn), one that was not read until a turn reads
-//! it, so the composer can show what became of each.
+//! it, so the composer can show what became of each. A turn stopped or
+//! failed before its agent went on from a delivered message did not read
+//! it either.
 //!
 //! Pure: no GPUI.
 
@@ -161,14 +163,23 @@ impl Deliveries {
         self.retain(|sent| sent.state != Delivery::Delivered)
     }
 
-    /// The turn is over. What was delivered is done with, and a prompt or
-    /// a steer the loop never said it took was not taken (the turn failed
-    /// before it started, or ended as the message went). What the loop
-    /// said it keeps stays: a message not read, until a turn reads it, and
-    /// one held for the next run, until that starts. True when any went.
-    pub fn turn_ended(&mut self) -> bool {
+    /// The turn is over. What was delivered is done with, unless the turn
+    /// was `cut_short` (stopped or failed) before its agent went on from
+    /// it: then nothing read it, and it is not read. A prompt or a steer the
+    /// loop never said it took was not taken (the turn failed before it
+    /// started, or ended as the message went). What the loop said it keeps
+    /// stays: a message not read, until a turn reads it, and one held for
+    /// the next run, until that starts. True when any went or changed.
+    pub fn turn_ended(&mut self, cut_short: bool) -> bool {
         self.unread = 0;
-        self.retain(|sent| sent.state == Delivery::Unread || sent.held())
+        let mut changed = false;
+        if cut_short {
+            for sent in self.sent.iter_mut().filter(|sent| sent.state == Delivery::Delivered) {
+                sent.state = Delivery::Unread;
+                changed = true;
+            }
+        }
+        self.retain(|sent| sent.state == Delivery::Unread || sent.held()) || changed
     }
 
     /// Keep the messages `keep` says to (those whose transcript item is
@@ -238,7 +249,7 @@ mod tests {
         assert!(deliveries.list().is_empty());
         // One whose turn failed before it started goes with the turn.
         deliveries.sent(Route::Queue, "user-5".into(), "and the lints", 0);
-        assert!(deliveries.turn_ended());
+        assert!(deliveries.turn_ended(true));
         assert!(deliveries.list().is_empty());
     }
 
@@ -283,11 +294,34 @@ mod tests {
         // The turn's end, and the workers it leaves winding down, leave it
         // showing: nothing has read it.
         assert!(deliveries.a_worker_went_on());
-        assert!(!deliveries.turn_ended());
+        assert!(!deliveries.turn_ended(true));
         assert!(!deliveries.a_worker_went_on());
         assert_eq!(states(&deliveries), [("and skip the tests", Delivery::Unread)]);
         // The next message starts a turn: that turn reads both.
         assert_eq!(deliveries.echoed("go on"), (None, true));
+        assert!(deliveries.list().is_empty());
+    }
+
+    #[test]
+    fn a_delivered_message_no_turn_answered_is_not_read() {
+        let mut deliveries = Deliveries::default();
+        deliveries.sent(Route::Steer, "user-2".into(), "use pnpm", 0);
+        deliveries.sent(Route::Queue, "user-3".into(), "then the tests", 0);
+        // The loop took the steer at a step's end, then the next request
+        // failed (or Stop was pressed) before the agent said anything.
+        assert_eq!(echoed(&mut deliveries, "use pnpm"), Some("user-2"));
+        assert_eq!(states(&deliveries), [("use pnpm", Delivery::Delivered), ("then the tests", Delivery::Queued)]);
+        assert!(deliveries.turn_ended(true));
+        // The queued prompt never went; the steer is in the conversation,
+        // unread, until a turn reads it.
+        assert_eq!(states(&deliveries), [("use pnpm", Delivery::Unread)]);
+        assert!(!deliveries.turn_ended(true));
+        assert_eq!(deliveries.echoed("go on"), (None, true));
+        assert!(deliveries.list().is_empty());
+        // A turn that ends on its own answered what it was delivered.
+        deliveries.sent(Route::Steer, "user-4".into(), "and the docs", 0);
+        deliveries.echoed("and the docs");
+        assert!(deliveries.turn_ended(false));
         assert!(deliveries.list().is_empty());
     }
 
@@ -324,7 +358,7 @@ mod tests {
         assert_eq!(states(&deliveries), [("add a changelog", Delivery::Queued)]);
         // The run's last items and its end leave it waiting.
         assert!(!deliveries.agent_went_on());
-        assert!(!deliveries.turn_ended());
+        assert!(!deliveries.turn_ended(false));
         assert_eq!(states(&deliveries), [("add a changelog", Delivery::Queued)]);
         // The next run starts with it; the first of its agents to do
         // something goes on from it.
@@ -343,7 +377,7 @@ mod tests {
         assert_eq!(states(&deliveries), [("one", Delivery::Steering)]);
         assert!(!deliveries.retain(|_| true));
         // A steer the loop never said it took goes with the turn.
-        assert!(deliveries.turn_ended());
+        assert!(deliveries.turn_ended(true));
         deliveries.sent(Route::Steer, "user-4".into(), "three", 0);
         deliveries.deferred(&Deferred::Unread { messages: 1 });
         assert!(deliveries.clear());
