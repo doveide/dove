@@ -426,12 +426,13 @@ impl Browser {
         let attached =
             self.call(None, "Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), CALL_TIMEOUT, abort)?;
         let session_id = attached["sessionId"].as_str().ok_or("The browser gave no session for the tab.")?.to_owned();
-        self.adopt(session_id, target_id, abort)
+        self.adopt(session_id, target_id, "about:blank", false, abort)
     }
 
-    /// Watch an attached page (a new tab or a popup) as a tab.
-    pub fn adopt(&mut self, session_id: String, target_id: String, abort: &AbortSignal) -> Result<Tab, String> {
-        self.cdp.register(&session_id, &target_id);
+    /// Watch an attached page (a new tab, or a popup a page `opened`) at
+    /// `url` as a tab.
+    pub fn adopt(&mut self, session_id: String, target_id: String, url: &str, opened: bool, abort: &AbortSignal) -> Result<Tab, String> {
+        self.cdp.register(&session_id, &target_id, url, opened);
         let session = Some(session_id.as_str());
         // A fixed 1280×800 viewport headless (the window's frame would
         // take its share); headed pages fit the real window.

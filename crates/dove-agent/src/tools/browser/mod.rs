@@ -671,7 +671,7 @@ impl Call<'_> {
             self.notes.push(format!("Tab {id} closed (by the page, or it crashed)."));
         }
         for popup in browser.cdp.take_popups() {
-            match browser.adopt(popup.session_id, popup.target_id, self.abort) {
+            match browser.adopt(popup.session_id, popup.target_id, &popup.url, true, self.abort) {
                 Ok(tab) => self.notes.push(format!("The page opened a new tab, {} (now current).", tab.id)),
                 Err(error) => self.notes.push(format!("The page opened a new tab that could not be watched: {error}")),
             }
@@ -866,9 +866,10 @@ impl Call<'_> {
             "network" => news.retain(|told| !matches!(told.news, News::Load { .. })),
             _ => {}
         }
-        // Only a page of this machine is the agent's to fix, and only
-        // such a page is asked what it shows.
-        let local = problems::local(&self.page_url(browser, tab));
+        // Only a page of this machine is asked what it shows; whether each
+        // piece of news is the agent's to fix was decided when it happened.
+        let opened = browser.cdp.with_tab(session, |events| events.opened).unwrap_or(true);
+        let local = problems::local(&self.page_url(browser, tab), opened);
         let failed = news.iter().any(|told| !told.earlier && told.news.failure());
         let look = || {
             let facts = if local { self.facts(browser, tab) } else { None };
@@ -892,7 +893,7 @@ impl Call<'_> {
         let told = browser.cdp.with_tab(session, |events| std::mem::replace(&mut events.overlay, overlay.clone())).flatten();
         let overlay = overlay.filter(|overlay| told.as_ref() != Some(overlay));
         let blank = failed && facts.is_some_and(|facts| facts.blank);
-        let report = problems::report(&news, dropped, &Page { local, overlay: overlay.as_deref(), blank });
+        let report = problems::report(&news, dropped, &Page { overlay: overlay.as_deref(), blank });
         (!report.is_empty()).then_some(report)
     }
 

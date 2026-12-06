@@ -422,9 +422,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     nothing) carries them too. The same lines name each dialog the tool answered so the page
     could go on (`alert`, `confirm`, `prompt`, `beforeunload`): its kind, its text and the
     answer given, in order. `console` and `network` still list everything. Only a page of this
-    machine (a file, or served from localhost or a loopback address) is asked what it shows and
-    comes with the line that tells the agent to fix it: of any other site the same lines are
-    marked as the page's own words, with no instruction.
+    machine (a file, a blank tab dove opened, or served from localhost or a loopback address) is
+    asked what it shows and comes with the line that tells the agent to fix it: of any other
+    site the same lines are marked as the page's own words, with no instruction, after the
+    local page's. Whether a line is of a local page is decided when it happens, so what another
+    site did stays marked after the tab went on to localhost; a blank page that another page
+    opened is that page's.
   - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
     `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
     `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the
