@@ -260,6 +260,13 @@ public static class Suspension {
 }
 '@
 
+# Set an environment variable of this process, or with no value remove it. (PowerShell
+# hands .NET an empty string for $null, and since .NET 9 that sets the variable to "".)
+function Set-Environment([string]$Name, $Value) {
+    if ($null -eq $Value) { $Value = [NullString]::Value }
+    [Environment]::SetEnvironmentVariable($Name, $Value)
+}
+
 # Start a test instance of dove (docs/automation.md) on a project of its own, or with
 # -Shortcut the way that shortcut starts it, and wait until its window is open and it has
 # its exe to itself.
@@ -274,13 +281,18 @@ function Start-Dove([string]$Exe, [string]$Shortcut) {
         APPDATA         = Join-Path $doveHome 'AppData\Roaming'
         LOCALAPPDATA    = Join-Path $doveHome 'AppData\Local'
     }
+    # dove reads provider keys from the environment wherever its home is: a test instance
+    # gets none, so nothing it does can reach a provider on this machine's account.
+    foreach ($name in [Environment]::GetEnvironmentVariables().Keys) {
+        if ($name -match '(_API_KEY|_OAUTH_TOKEN)$') { $variables[$name] = $null }
+    }
     New-Item $project, $variables.APPDATA, $variables.LOCALAPPDATA -ItemType Directory | Out-Null
     Set-Content (Join-Path $project 'notes.txt') 'a project for the smoke test'
     $errors = Join-Path $doveHome 'stderr.log'
     $saved = @{}
     foreach ($name in $variables.Keys) {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
-        [Environment]::SetEnvironmentVariable($name, $variables[$name])
+        Set-Environment $name $variables[$name]
     }
     try {
         $dove = if ($Shortcut) {
@@ -290,7 +302,7 @@ function Start-Dove([string]$Exe, [string]$Shortcut) {
                 -RedirectStandardError $errors -RedirectStandardOutput (Join-Path $doveHome 'stdout.log')
         }
     } finally {
-        foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
+        foreach ($name in $saved.Keys) { Set-Environment $name $saved[$name] }
     }
     # The automation pipe serves the window from the moment it opens. Windows also opens an
     # exe it has not seen before for a moment after it starts (its inventory service does,
