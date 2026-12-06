@@ -358,6 +358,12 @@ enum Mark {
 
 /// Create the bus tables in `db`; tables of a database created before
 /// their newer columns get them in place.
+///
+/// A dove from before `flock_agents.parent` saved every agent that ended
+/// unfinished as `interrupted`, the ones the user stopped too, and left the
+/// ones it was running (or crashed on) `running`: none of that says dove's
+/// closing cut them off, so the upgrade settles them as `stopped` and
+/// nothing of theirs is offered to resume.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
     let newer =
@@ -366,6 +372,9 @@ fn create_schema(db: &Connection) -> rusqlite::Result<()> {
         let present = db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?;
         if !present {
             db.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+            if (table, column) == ("flock_agents", "parent") {
+                db.execute_batch("UPDATE flock_agents SET status = 'stopped' WHERE status IN ('interrupted', 'running')")?;
+            }
         }
     }
     Ok(())

@@ -144,6 +144,8 @@ fn a_resume_that_cannot_start_leaves_the_session_interrupted() {
         h.until("title", |event| matches!(event, Event::Title(_)));
         // dove closed while a step's tools ran.
         let id = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
+        let started = EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) };
+        h.store.append(&id, started).unwrap();
         let asked = Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 });
         h.store.append(&id, EntryBody::Message { message: asked }).unwrap();
         let cut_off = message(vec![call("b1", "bash", json!({ "command": "sleep 100" }))], StopReason::ToolUse, None);

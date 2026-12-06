@@ -516,13 +516,14 @@ fn a_full_turn_streams_runs_tools_persists_and_titles() {
         .map(|body| match body {
             EntryBody::ModelChange { .. } => "model",
             EntryBody::ThinkingLevelChange { .. } => "thinking",
+            EntryBody::Custom { custom_type, .. } if custom_type == crate::session::context::TURN_START => "start",
             EntryBody::Message { message: Message::User(_) } => "user",
             EntryBody::Message { message: Message::Assistant(_) } => "assistant",
             EntryBody::Message { message: Message::ToolResult(_) } => "result",
             _ => "other",
         })
         .collect();
-    assert_eq!(kinds, ["model", "thinking", "user", "assistant", "result", "assistant"]);
+    assert_eq!(kinds, ["model", "thinking", "start", "user", "assistant", "result", "assistant"]);
     let info = &h.store.list_recent(&h.cwd, 1).unwrap()[0];
     assert_eq!(info.title.as_deref(), Some("Reading a file"));
 }
@@ -595,6 +596,8 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
     let id = store.list_recent(&cwd, 1).unwrap()[0].id.clone();
     // dove closed while a step's tools ran: the calls were saved, their
     // results never were.
+    let started = EntryBody::Custom { custom_type: crate::session::context::TURN_START.into(), data: json!(null) };
+    store.append(&id, started).unwrap();
     store.append(&id, EntryBody::Message { message: Message::User(dove_llm::UserMessage { content: vec![text("go on")], timestamp: 5 }) }).unwrap();
     let cut_off = message(vec![call("b1", "bash", json!({ "command": "sleep 100" }))], StopReason::ToolUse, None);
     store.append(&id, EntryBody::Message { message: Message::Assistant(cut_off) }).unwrap();

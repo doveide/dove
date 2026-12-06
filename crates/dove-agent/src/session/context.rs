@@ -164,23 +164,34 @@ fn replayable(messages: Vec<Message>) -> Vec<Message> {
 /// failed, or it finished on a reply that made calls.
 pub const TURN_END: &str = "dove_turn_end";
 
+/// dove's record ([`EntryBody::Custom`]) that a turn starts, saved before
+/// its prompt: a turn that has one and no [`TURN_END`] after it was running
+/// when dove closed. Transcripts saved by a dove from before it have none.
+pub const TURN_START: &str = "dove_turn_start";
+
 /// Whether the branch ends in a turn that was cut off (dove closed while
-/// it ran): an unanswered prompt, or tool calls whose next step never came,
-/// with no [`TURN_END`] after them.
+/// it ran): one that a [`TURN_START`] opened and no [`TURN_END`] closed,
+/// whose messages since read as unfinished (an unanswered prompt, or tool
+/// calls whose next step never came). Without that record the messages
+/// can't tell dove's closing from a stop or a turn that ended on a reply
+/// that made calls, so a turn saved by an older dove never reads as cut off.
 pub fn interrupted_turn(branch: &[Entry]) -> bool {
+    // What the latest messages say, once one does.
+    let mut unfinished = None;
     for entry in branch.iter().rev() {
         let message = match &entry.body {
             EntryBody::Custom { custom_type, .. } if custom_type == TURN_END => return false,
-            EntryBody::Message { message } => message,
+            EntryBody::Custom { custom_type, .. } if custom_type == TURN_START => return unfinished.unwrap_or(false),
+            EntryBody::Message { message } if unfinished.is_none() => message,
             _ => continue,
         };
-        match message {
-            Message::User(_) => return true,
-            Message::ToolResult(_) => {}
+        unfinished = match message {
+            Message::User(_) => Some(true),
+            Message::ToolResult(_) => None,
             Message::Assistant(reply) => {
-                return !failed(reply) && reply.content.iter().any(|block| matches!(block, Content::ToolCall { .. }));
+                Some(!failed(reply) && reply.content.iter().any(|block| matches!(block, Content::ToolCall { .. })))
             }
-        }
+        };
     }
     false
 }

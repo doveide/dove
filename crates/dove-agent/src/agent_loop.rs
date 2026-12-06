@@ -61,7 +61,7 @@ use crate::{
             carry_cost, compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes, needs_compaction,
             pays_to_compact, plan_compaction, summary_max_tokens, summary_requests,
         },
-        context::{TURN_END, build_context, interrupted_turn},
+        context::{TURN_END, TURN_START, build_context, interrupted_turn},
         owner,
         title::{TITLE_PROMPT, parse_title, title_messages},
     },
@@ -1342,6 +1342,12 @@ impl Agent {
         }
     }
 
+    /// A turn starts, before its prompt is saved: one dove's closing cuts
+    /// off reads as such when the session reopens ([`interrupted_turn`]).
+    fn open_turn(&mut self) {
+        self.persist(EntryBody::Custom { custom_type: TURN_START.into(), data: Json::Null });
+    }
+
     // ===== what dove's closing cut off =====
 
     /// `Command::Resume`: the session goes on from where dove's closing
@@ -1493,6 +1499,7 @@ impl Agent {
                 text = format!("{}\n\n# Last run's report\n{}", text.trim_end(), last.trim());
             }
             self.kept_warm = None;
+            self.open_turn();
             self.add_user_input(input.clone());
         }
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
@@ -2334,9 +2341,11 @@ impl Agent {
                 // agent handed an assignment gets what it needs in that.
                 let first = self.child.is_none() && self.log.context().is_ok_and(|context| context.messages.is_empty());
                 let digest = first.then(|| crate::prompt::digest::digest(&self.cwd));
+                self.open_turn();
                 self.add_user_input_with(input, digest);
             },
-            // What the model reads of it is saved already ([`Self::go_on`]).
+            // The turn dove's closing cut off goes on: its start is saved,
+            // and what the model reads of it ([`Self::go_on`]).
             Opening::Resumed => {},
         }
         self.look = if asked { self.first_look() } else { None };

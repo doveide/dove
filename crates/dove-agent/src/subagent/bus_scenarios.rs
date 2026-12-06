@@ -19,7 +19,7 @@ use serde_json::json;
 
 use crate::{
     runtime::{Hooks, Overrides, RuntimeDeps, start_with},
-    session::{SessionStore, title::TITLE_PROMPT},
+    session::{EntryBody, SessionStore, title::TITLE_PROMPT},
     tools::{Tier, Tool, ToolCx, ToolOutput, ToolTier, task::TaskTool, util},
 };
 
@@ -1333,6 +1333,97 @@ fn a_session_ended_on_purpose_while_its_workers_run_reopens_idle_with_them_stopp
         assert!(listed.iter().all(|s| s.status == Status::Idle), "stopped, not interrupted: {listed:#?}");
         assert!(!notices(&second).iter().any(|text| text.starts_with("Interrupted")), "{:#?}", notices(&second));
     }
+}
+
+/// A chat saved by a dove from before Resume: its agents table has no
+/// `parent` column, every agent that ended unfinished is `interrupted` (the
+/// user's Stop wrote that too) or, where that dove crashed, `running`; and
+/// its transcript has no record of where a turn started or ended. Here the
+/// user had stopped the lead while it waited for its two workers. None of
+/// it reads as cut off by dove closing, and Resume starts nothing.
+#[test]
+fn a_chat_an_older_dove_saved_offers_nothing_to_resume() {
+    let dir = scratch();
+    let session = {
+        let sessions = SessionStore::open(&dir.join("agent")).unwrap();
+        sessions
+            .connection()
+            .execute_batch(
+                "CREATE TABLE flock_tasks (
+                    session_id TEXT NOT NULL, number INTEGER NOT NULL, title TEXT NOT NULL, detail TEXT,
+                    status TEXT NOT NULL, claimed_by TEXT, note TEXT, created_by TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, number)
+                );
+                CREATE TABLE flock_agents (
+                    session_id TEXT NOT NULL, name TEXT NOT NULL, agent TEXT NOT NULL, role TEXT, task TEXT NOT NULL,
+                    status TEXT NOT NULL, activity TEXT, files TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL,
+                    preamble TEXT, peers TEXT, PRIMARY KEY (session_id, name)
+                );",
+            )
+            .unwrap();
+        let id = sessions.create(&dir.join("project")).unwrap().id;
+        let at = crate::agent_loop::now_ms();
+        let reply = |content: Vec<Content>| {
+            Message::Assistant(AssistantMessage {
+                content,
+                api: Api::AnthropicMessages,
+                provider: "fake".into(),
+                model: "m1".into(),
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                response_id: None,
+                timestamp: at,
+            })
+        };
+        let result = |id: &str, tool: &str, words: &str, is_error: bool| {
+            Message::ToolResult(dove_llm::ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: tool.into(),
+                content: vec![text(words)],
+                is_error,
+                timestamp: at,
+            })
+        };
+        let call = |id: &str, name: &str, arguments: Json| Content::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+            thought_signature: None,
+        };
+        let tasks = json!({ "context": "", "tasks": [{ "name": "W1", "task": "dig one" }, { "name": "W2", "task": "dig two" }] });
+        let entries = [
+            EntryBody::ModelChange { model: "fake/m1".into() },
+            EntryBody::Message { message: Message::User(dove_llm::UserMessage { content: vec![text("go")], timestamp: at }) },
+            EntryBody::Message { message: reply(vec![call("t1", "task", tasks)]) },
+            EntryBody::Message { message: result("t1", "task", "Started @W1 and @W2.", false) },
+            EntryBody::Message { message: reply(vec![call("i1", "inbox", json!({ "wait_seconds": 60 }))]) },
+            // The user's Stop, as the call's result.
+            EntryBody::Message { message: result("i1", "inbox", "Stopped.", true) },
+        ];
+        for entry in entries {
+            sessions.append(&id, entry).unwrap();
+        }
+        sessions
+            .connection()
+            .execute(
+                "INSERT INTO flock_agents (session_id, name, agent, task, status, updated_at) VALUES \
+                 (?1, 'W1', 'worker', 'dig one', 'interrupted', ?2), (?1, 'W2', 'worker', 'dig two', 'running', ?2)",
+                rusqlite::params![&*id, at],
+            )
+            .unwrap();
+        Arc::<str>::from(&*id)
+    };
+
+    let mut second = Harness::open(dir.clone(), None, Some(session), dig(true), lead_tools);
+    assert_eq!(reopened(&mut second), Status::Idle);
+    assert!(!notices(&second).iter().any(|text| text.starts_with("Interrupted")), "{:#?}", notices(&second));
+    let listed = subagent_lists(&second).pop().expect("its workers are listed again");
+    assert!(listed.len() == 2 && listed.iter().all(|s| s.status == Status::Idle), "stopped, not interrupted: {listed:#?}");
+    second.send(Command::Resume);
+    second.until_status(Status::Idle);
+    assert!(second.requests().is_empty(), "Resume starts nothing");
+    assert_eq!(saved_statuses(&dir), ["stopped", "stopped"]);
 }
 
 /// The agent folder of `dir` as it is at this moment, in a folder of its
