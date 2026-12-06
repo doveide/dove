@@ -35,6 +35,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -363,15 +364,6 @@ struct FollowScroll {
     last: Instant,
 }
 
-/// The Diff of an agent whose tab is not the one on show.
-struct ParkedDiff {
-    /// A worker by name; `None` for the lead.
-    agent: Option<Arc<str>>,
-    surface: Entity<DiffSurface>,
-    review: Entity<ReviewThreads>,
-    _review: Vec<Subscription>,
-}
-
 /// What a popped-out view carries over.
 #[derive(Clone)]
 pub struct WatchState {
@@ -419,6 +411,10 @@ pub struct WatchPanel {
     /// The shown agent's steer box: the chat's composer, its attachments
     /// and voice.
     composer: Entity<Composer>,
+    /// Every agent's steer box, by worker name (`None`: the lead's), each
+    /// sending to its own agent: what was written or quoted for one agent
+    /// stays with it while another agent's tab shows.
+    composers: HashMap<Option<Arc<str>>, (Entity<Composer>, Subscription)>,
     /// The composer's placeholder says "Steer" (a turn is running).
     steering: Option<bool>,
     follow: Option<FollowScroll>,
@@ -430,10 +426,6 @@ pub struct WatchPanel {
     review: Option<Entity<ReviewThreads>>,
     _surface_subscriptions: Vec<Subscription>,
     _review_subscriptions: Vec<Subscription>,
-    /// The diffs of the agents whose tab was left: kept, so a comment sent
-    /// to one of them is still followed (its answer lands in its thread)
-    /// while another agent shows.
-    parked: Vec<ParkedDiff>,
     /// The edit's line (1-based) to open the diff to once its file is in
     /// the change: Following, the change set may hear of an edit after
     /// the view does.
@@ -474,17 +466,9 @@ impl WatchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (cwd, agent_name) = match &session {
-            Some(session) => (session.read(cx).cwd().to_path_buf(), session.read(cx).title()),
-            None => (deps.project.read(cx).root().to_path_buf(), SharedString::new_static("the agent")),
-        };
-        let look = SteerBox { lines: 4, scale: 1., framed: true, icon: None };
-        let composer = cx.new(|cx| Composer::steer_box(ComposerDeps { cwd, agent_name }, look, window, cx));
-        let mut subscriptions = vec![cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, window, cx| {
-            if let ComposerEvent::Submit { text, attachments, .. } = event {
-                this.submit(text.clone(), attachments.clone(), window, cx);
-            }
-        })];
+        let (composer, sends) = Self::composer_for(&deps, session.as_ref(), None, window, cx);
+        let composers = HashMap::from([(None, (composer.clone(), sends))]);
+        let mut subscriptions = Vec::new();
         if let Some(session) = &session {
             // The lead's changes move the agent strip, even with a worker shown.
             subscriptions.push(cx.observe_in(session, window, |this, _, window, cx| {
@@ -527,13 +511,13 @@ impl WatchPanel {
             synced: None,
             usage: None,
             composer,
+            composers,
             steering: None,
             follow: None,
             surface: None,
             review: None,
             _surface_subscriptions: Vec::new(),
             _review_subscriptions: Vec::new(),
-            parked: Vec::new(),
             reveal: None,
             activity_scroll: ScrollHandle::new(),
             centre_width: Rc::new(Cell::new(px(0.))),
@@ -541,6 +525,26 @@ impl WatchPanel {
             ticker: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The steer box of `agent` (a worker by name, `None`: the lead), and
+    /// what sends its message: to that agent, whichever tab shows when it
+    /// is sent.
+    fn composer_for(deps: &PaneDeps, session: Option<&Entity<AgentSession>>, agent: Option<Arc<str>>, window: &mut Window, cx: &mut Context<Self>) -> (Entity<Composer>, Subscription) {
+        let cwd = session.map_or_else(|| deps.project.read(cx).root().to_path_buf(), |session| session.read(cx).cwd().to_path_buf());
+        let agent_name = match (&agent, session) {
+            (Some(worker), _) => SharedString::from(worker.to_string()),
+            (None, Some(session)) => session.read(cx).title(),
+            (None, None) => SharedString::new_static("the agent"),
+        };
+        let look = SteerBox { lines: 4, scale: 1., framed: true, icon: None };
+        let composer = cx.new(|cx| Composer::steer_box(ComposerDeps { cwd, agent_name }, look, window, cx));
+        let sends = cx.subscribe_in(&composer, window, move |this, _, event: &ComposerEvent, window, cx| {
+            if let ComposerEvent::Submit { text, attachments, .. } = event {
+                this.submit(agent.clone(), text.clone(), attachments.clone(), window, cx);
+            }
+        });
+        (composer, sends)
     }
 
     /// The lead's session watched.
@@ -573,15 +577,17 @@ impl WatchPanel {
         self.usage = None;
         self.steering = None;
         self.follow = None;
-        if let (Some(surface), Some(review)) = (self.surface.take(), self.review.take()) {
-            self.parked.push(ParkedDiff {
-                agent: self.agent.clone(),
-                surface,
-                review,
-                _review: std::mem::take(&mut self._review_subscriptions),
-            });
-        }
+        // The diff is the shown agent's alone. Its review is not: comments
+        // sent from it are followed to their answers without this view.
+        self.surface = None;
+        self.review = None;
+        self._review_subscriptions.clear();
         self._surface_subscriptions.clear();
+        if !self.composers.contains_key(&agent) {
+            let composer = Self::composer_for(&self.deps, Some(&lead), agent.clone(), window, cx);
+            self.composers.insert(agent.clone(), composer);
+        }
+        self.composer = self.composers[&agent].0.clone();
         self.reveal = None;
         // The lead is observed from the start; a worker while it shows.
         self.shown_subscription = agent
@@ -697,18 +703,27 @@ impl WatchPanel {
         }
     }
 
-    /// Send what the composer gave: a steer while a turn runs, else a prompt.
-    fn submit(&mut self, text: String, attachments: Vec<Attachment>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Send what `agent`'s composer gave (a worker by name, `None`: the
+    /// lead): a steer while a turn runs, else a prompt.
+    fn submit(&mut self, agent: Option<Arc<str>>, text: String, attachments: Vec<Attachment>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else {
             self.composer.update(cx, |composer, cx| composer.restore(text, attachments, window, cx));
             return;
         };
-        match self.agent.clone() {
+        match agent {
             None => session.update(cx, |session, cx| session.steer(text, attachments, cx)),
             // A worker is written to through its lead: on the bus while
             // it runs, else the lead revives it with the message.
             Some(worker) => review::send_to_worker(&session, &worker, text, attachments, review::pass_on_request, cx),
         }
+    }
+
+    /// Whether the view goes to the agent's newest edit now: Following,
+    /// and nothing of the user's in the diff would be moved out of sight.
+    fn follows_now(&self, window: &Window, cx: &App) -> bool {
+        let writing = self.review.as_ref().is_some_and(|review| review.read(cx).is_writing(window, cx));
+        let selecting = self.surface.as_ref().is_some_and(|surface| surface.read(cx).span().is_some());
+        follows(self.following, self.mode == Mode::Diff, writing, selecting)
     }
 
     fn set_following(&mut self, following: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -767,45 +782,43 @@ impl WatchPanel {
         let Some(lead) = self.session.clone() else {
             return;
         };
-        let parked = self.parked.iter().position(|parked| parked.agent == self.agent).map(|ix| self.parked.swap_remove(ix));
-        let (surface, threads, review_subscriptions) = match parked {
-            Some(parked) => (parked.surface, parked.review, parked._review),
-            None => {
-                let who = match &self.agent {
-                    Some(name) => Who::Worker(name.clone()),
-                    None => Who::Lead,
-                };
-                let set = cx.new(|cx| ChangeSet::agent(lead.clone(), who.clone(), Span::Session, cx));
-                let root = self.deps.project.read(cx).root().to_path_buf();
-                let lookups = Lookups { root: root.clone(), workspace: self.deps.workspace.clone() };
-                let asked = self.agent.as_deref().map_or_else(|| lead.read(cx).title(), |worker| SharedString::from(worker.to_owned()));
-                let surface = cx.new(|cx| {
-                    let mut surface = DiffSurface::new(set.clone(), cx);
-                    surface.set_lookups(Some(lookups), cx);
-                    surface.set_asks(Some(asked), cx);
-                    surface
-                });
-                // The change's review, where the Changes view keeps it: a
-                // thread written here is there, and the other way round.
-                let store = review::agent_store(&lead, &who, cx);
-                let threads = cx.new(|cx| ReviewThreads::new(set, &surface, Some(store), root, cx));
-                let slots = threads.read(cx).host_slots(threads.downgrade());
-                surface.update(cx, |surface, cx| surface.set_host(Some(slots), cx));
-                let subscriptions = vec![
-                    cx.observe(&threads, |_, _, cx| cx.notify()),
-                    cx.subscribe_in(&threads, window, |this, _, event: &ReviewEvent, window, cx| match event.clone() {
-                        ReviewEvent::Notice(text) => crate::workspace::notify(window, cx, NoticeLevel::Info, text),
-                        ReviewEvent::Watch(session) => this.with_workspace(window, cx, move |workspace, window, cx| workspace.open_session(session, window, cx)),
-                    }),
-                ];
-                (surface, threads, subscriptions)
-            }
+        let who = match &self.agent {
+            Some(name) => Who::Worker(name.clone()),
+            None => Who::Lead,
         };
-        let set = surface.read(cx).change_set().clone();
-        self._review_subscriptions = review_subscriptions;
+        let set = cx.new(|cx| ChangeSet::agent(lead.clone(), who.clone(), Span::Session, cx));
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        let lookups = Lookups { root: root.clone(), workspace: self.deps.workspace.clone() };
+        // The agent by its name ("Flock"), as its thread cards have it.
+        let asked = self.agent.as_deref().map_or_else(|| SharedString::from(lead.read(cx).info().name.to_string()), |worker| SharedString::from(worker.to_owned()));
+        let surface = cx.new(|cx| {
+            let mut surface = DiffSurface::new(set.clone(), cx);
+            surface.set_lookups(Some(lookups), cx);
+            surface.set_asks(Some(asked), cx);
+            surface
+        });
+        // The change's review, where the Changes view keeps it: a thread
+        // written here is there, and the other way round.
+        let store = review::agent_store(&lead, &who, cx);
+        let threads = cx.new(|cx| ReviewThreads::new(set.clone(), &surface, Some(store), root, cx));
+        let slots = threads.read(cx).host_slots(threads.downgrade());
+        surface.update(cx, |surface, cx| surface.set_host(Some(slots), cx));
+        self._review_subscriptions = vec![
+            cx.observe(&threads, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&threads, window, |this, _, event: &ReviewEvent, window, cx| match event.clone() {
+                ReviewEvent::Notice(text) => crate::workspace::notify(window, cx, NoticeLevel::Info, text),
+                ReviewEvent::Watch(session) => this.with_workspace(window, cx, move |workspace, window, cx| workspace.open_session(session, window, cx)),
+            }),
+        ];
         self._surface_subscriptions = vec![
             cx.subscribe_in(&surface, window, Self::on_surface),
-            cx.subscribe(&set, |this, _, _: &ChangeSetEvent, cx| this.reveal_pending(cx)),
+            cx.subscribe_in(&set, window, |this, _, _: &ChangeSetEvent, window, cx| {
+                if this.follows_now(window, cx) {
+                    this.reveal_pending(cx);
+                } else {
+                    this.reveal = None;
+                }
+            }),
             // A file edited in the diff is looked at again when another
             // program may have written it.
             cx.subscribe(&self.deps.project, |this, _, event: &ProjectEvent, cx| {
@@ -1035,7 +1048,8 @@ impl WatchPanel {
             }
         }
 
-        if self.following
+        let follows = self.follows_now(window, cx);
+        if follows
             && let Some(current) = &self.current
             && let Some(ix) = self.tabs.iter().position(|tab| tab.path == current.path)
         {
@@ -1043,7 +1057,7 @@ impl WatchPanel {
         } else if let Some(ix) = self.active {
             self.prepare_tab(ix, window, cx);
         }
-        if self.following && current_changed {
+        if follows && current_changed {
             self.follow_current(window, cx);
         }
         cx.notify();
@@ -2421,6 +2435,14 @@ fn empty_state(icon: IconName, text: impl Into<SharedString>, t: &Tokens) -> Any
         .into_any_element()
 }
 
+/// Whether a view that is Following goes to the agent's newest edit. Not
+/// while the user writes a comment in the diff or has lines of it
+/// selected: the diff would scroll what they are on away under them. It
+/// follows again from the next edit after that.
+fn follows(following: bool, diff: bool, writing: bool, selecting: bool) -> bool {
+    following && !(diff && (writing || selecting))
+}
+
 /// What the composer says it does: steer the lead while its turn runs,
 /// ask it otherwise; a worker gets a message.
 fn composer_placeholder(lead: &str, worker: Option<&str>, working: bool) -> String {
@@ -2866,6 +2888,69 @@ mod tests {
     // plain tests.
     use std::prelude::rust_2024::test;
 
+    fn prompts(commands: &smol::channel::Receiver<dove_agents::Command>) -> Vec<String> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                dove_agents::Command::Prompt { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Lines asked about on a worker's tab, and the question typed under
+    /// them, are that worker's: with the lead's tab shown, Enter used to
+    /// send them to the lead, as its own question.
+    #[test]
+    fn a_question_for_a_worker_stays_on_its_tab_and_goes_to_it() {
+        let cx = gpui_test::TestAppContext::single();
+        let (session, commands) = crate::agents::tests::live_session();
+        let worker: Arc<str> = "Server".into();
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+            crate::agents::tests::install_store(cx);
+            let session = cx.new(|_| session);
+            let deps = PaneDeps { project: cx.new(crate::project::Project::none), workspace: WeakEntity::new_invalid() };
+            let worker = worker.clone();
+            cx.open_window(WindowOptions::default(), |window, cx| cx.new(|cx| WatchPanel::new(deps, session, Some(worker), window, cx))).unwrap()
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            window
+                .update(cx, |panel, window, cx| {
+                    let quote = Quote::of("src/net.rs", "let deadline = now + wait;\nloop {\n", 0..2, false, "rust").unwrap();
+                    panel.composer.update(cx, |composer, cx| {
+                        composer.attach_lines(quote, window, cx);
+                        composer.set_text("Is the deadline ever checked?".into(), window, cx);
+                    });
+                    // The lead's tab: its composer is empty, and Enter there sends nothing.
+                    panel.select_agent(None, window, cx);
+                    assert!(!panel.composer.read(cx).has_draft());
+                    panel.composer.update(cx, |composer, cx| composer.send(window, cx));
+                })
+                .unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(prompts(&commands), [] as [String; 0]);
+        cx.update(|cx| {
+            window
+                .update(cx, |panel, window, cx| {
+                    // Back on the worker's tab the question waits, lines and all.
+                    panel.select_agent(Some(worker.clone()), window, cx);
+                    assert!(panel.composer.read(cx).has_draft());
+                    panel.composer.update(cx, |composer, cx| composer.send(window, cx));
+                })
+                .unwrap()
+        });
+        cx.run_until_parked();
+        // A worker that is not running is written to through its lead.
+        let sent = prompts(&commands);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].starts_with("The user has a message for @Server"), "{}", sent[0]);
+        assert!(sent[0].contains("Is the deadline ever checked?\n\nLines 1-2 of `src/net.rs`:"), "{}", sent[0]);
+        assert!(sent[0].contains("let deadline = now + wait;\nloop {"), "{}", sent[0]);
+    }
+
     #[test]
     fn the_file_view_marks_what_the_agent_added_and_removed() {
         let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
@@ -2890,6 +2975,17 @@ mod tests {
         assert_eq!(locate("a\nb\n", "a\nb\n"), Some(0));
         assert_eq!(locate("x\ny\na\nb\n", "a\nb\n"), Some(2));
         assert_eq!(locate("x\n", "a\n"), None);
+    }
+
+    #[test]
+    fn following_leaves_what_the_user_is_on_in_the_diff_where_it_is() {
+        assert!(follows(true, true, false, false));
+        assert!(!follows(false, true, false, false));
+        // A comment being written, or lines selected, in the diff.
+        assert!(!follows(true, true, true, false));
+        assert!(!follows(true, true, false, true));
+        // The file view has neither: it follows.
+        assert!(follows(true, false, true, true));
     }
 
     #[test]

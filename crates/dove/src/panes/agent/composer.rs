@@ -451,6 +451,12 @@ impl Composer {
         cx.notify();
     }
 
+    /// Send what the composer holds, as Enter does.
+    #[cfg(test)]
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit(false, window, cx);
+    }
+
     /// Something is typed or attached: a draft its host keeps in view.
     pub fn has_draft(&self) -> bool {
         self.has_content()

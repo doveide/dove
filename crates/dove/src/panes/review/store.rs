@@ -20,7 +20,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use dove_review::Review;
@@ -58,15 +61,12 @@ pub(crate) struct Kept {
     bases: HashMap<String, Arc<str>>,
 }
 
-/// The name of the review of `who`'s change in a session. A lead's change
-/// and everyone's are one change, and one review, until a worker edits
-/// (`workers_edited`): the lead's review stays the lead's afterwards, and
-/// everyone's change, which then holds more, has a review of its own.
-pub(crate) fn agent_review_name(who: &Who, workers_edited: bool) -> &str {
+/// The name of the review of `who`'s change in a session: one per change,
+/// whatever else the session holds, and the same for good.
+pub(crate) fn agent_review_name(who: &Who) -> &str {
     match who {
+        Who::Everyone => "everyone",
         Who::Lead => "lead",
-        Who::Everyone if workers_edited => "everyone",
-        Who::Everyone => "lead",
         Who::Worker(name) => name,
     }
 }
@@ -99,21 +99,10 @@ impl Store {
         }
     }
 
-    /// Take the review saved as `older` when this one has none yet: a
-    /// review that was kept under another name before.
-    pub fn take_over(&self, older: &Self) -> io::Result<()> {
-        let (Self::Disk { dir, name }, Self::Disk { dir: older_dir, name: older_name }) = (self, older) else {
-            return Ok(());
-        };
-        let (to, from) = (Self::path(dir, name), Self::path(older_dir, older_name));
-        if to.exists() || !from.exists() {
-            return Ok(());
-        }
-        match fs::rename(Self::bases_path(older_dir, older_name), Self::bases_path(dir, name)) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
-        fs::rename(from, to)
+    /// Whether what was last written holds a thread. A file with none, or
+    /// one that can't be read, is as good as no file.
+    pub fn has_threads(&self) -> bool {
+        self.load().is_ok_and(|saved| !saved.review.threads().is_empty())
     }
 
     #[cfg(test)]
@@ -204,6 +193,10 @@ impl Store {
         }
         for entry in fs::read_dir(dir.join(BASES))? {
             let path = entry?.path();
+            // Only whole texts: one being written is its writer's.
+            if path.extension().is_none_or(|extension| extension != "txt") {
+                continue;
+            }
             let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
             if !named.contains(&stem) {
                 fs::remove_file(&path)?;
@@ -226,7 +219,10 @@ impl fmt::Display for Store {
 
 /// Write `bytes` to `path` whole: to a file beside it, then moved over it.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let partial = path.with_extension("partial");
+    // A name of this write's own: two reviews of a folder are written at a
+    // time, and may both store the same text.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let partial = path.with_extension(format!("partial-{}-{}", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     fs::write(&partial, bytes)?;
     fs::rename(&partial, path)
 }
@@ -312,14 +308,10 @@ mod tests {
     }
 
     #[test]
-    fn a_lead_and_everyone_share_a_review_until_a_worker_edits() {
-        let worker = Who::Worker("Worker".into());
-        assert_eq!(agent_review_name(&Who::Lead, false), "lead");
-        assert_eq!(agent_review_name(&Who::Everyone, false), "lead");
-        assert_eq!(agent_review_name(&Who::Lead, true), "lead");
-        assert_eq!(agent_review_name(&Who::Everyone, true), "everyone");
-        assert_eq!(agent_review_name(&worker, false), "Worker");
-        assert_eq!(agent_review_name(&worker, true), "Worker");
+    fn each_change_of_a_session_has_a_review_of_its_own_name() {
+        assert_eq!(agent_review_name(&Who::Lead), "lead");
+        assert_eq!(agent_review_name(&Who::Everyone), "everyone");
+        assert_eq!(agent_review_name(&Who::Worker("Worker".into())), "Worker");
     }
 
     #[test]
@@ -337,26 +329,19 @@ mod tests {
     }
 
     #[test]
-    fn a_review_saved_under_an_older_name_is_taken_over_once() {
-        let dir = scratch("older");
-        let (older, newer) = (Store::at(&dir, "s1-everyone"), Store::at(&dir, "s1-lead"));
-        // Nothing saved under either name: nothing to take.
-        newer.take_over(&older).unwrap();
-        assert!(newer.load().unwrap().review.threads().is_empty());
+    fn a_file_without_threads_is_as_good_as_none() {
+        let dir = scratch("empty");
+        let store = Store::at(&dir, "s1-everyone");
+        assert!(!store.has_threads());
+        store.save(&Review::new().to_json().unwrap(), &HashMap::new()).unwrap();
+        assert!(!store.has_threads());
         let text = "a\nb\nc\n";
-        let review = review(text);
-        let bases = HashMap::from([("src/a.rs".to_owned(), Arc::<str>::from(text))]);
-        older.save(&review.to_json().unwrap(), &bases).unwrap();
-        newer.take_over(&older).unwrap();
-        let back = newer.load().unwrap();
-        assert_eq!(back.review, review);
-        assert_eq!(back.bases, bases);
-        assert!(older.load().unwrap().review.threads().is_empty());
-        // A review of its own is never replaced.
-        let other = Store::at(&dir, "s1-other");
-        other.save(&Review::new().to_json().unwrap(), &HashMap::new()).unwrap();
-        newer.take_over(&other).unwrap();
-        assert_eq!(newer.load().unwrap().review, review);
+        store.save(&review(text).to_json().unwrap(), &HashMap::from([("src/a.rs".to_owned(), Arc::<str>::from(text))])).unwrap();
+        assert!(store.has_threads());
+        let kept = Store::in_memory();
+        assert!(!kept.has_threads());
+        kept.save(&review(text).to_json().unwrap(), &HashMap::new()).unwrap();
+        assert!(kept.has_threads());
         let _ = fs::remove_dir_all(&dir);
     }
 }

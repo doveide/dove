@@ -149,6 +149,9 @@ pub struct ChangesView {
     split: bool,
     /// The agent's change shown, when it was picked in the source menu.
     agent: Option<(WeakEntity<AgentSession>, Who)>,
+    /// While the pane shows a session's change as its lead's alone: the
+    /// session is watched for the first work it hands out.
+    _grows: Option<Subscription>,
     /// What the repository offers to compare, as last read.
     sources: sources::GitSources,
     loading_sources: Option<Task<()>>,
@@ -196,6 +199,7 @@ impl ChangesView {
             surface,
             split,
             agent: None,
+            _grows: None,
             sources: sources::GitSources::default(),
             loading_sources: None,
             form: None,
@@ -321,38 +325,34 @@ impl ChangesView {
         }
     }
 
-    /// Everyone's change of a session is its lead's change, and review,
-    /// until a worker edits: from then it has a review of its own, which
-    /// takes the place of the lead's here. The comments written until then
-    /// stay on the lead's change, and the user is told where.
-    fn follow_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(lead) = self.set.read(cx).agent_session().filter(|(_, who)| **who == Who::Everyone).map(|(session, _)| session.read(cx).info().name.clone()) else {
+    /// The session whose change this pane was opened on handed work to a
+    /// worker: its change is everyone's now. The pane shows that, unless
+    /// comments were written here: those stay in sight, and the user is
+    /// told where everyone's change is.
+    fn session_grew(&mut self, session: &Entity<AgentSession>, added: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let handed_out = session.read(cx).items().get(added).is_some_and(|items| crate::changes::session_who(items) == Who::Everyone);
+        if !handed_out {
             return;
+        }
+        self._grows = None;
+        let commented = {
+            let review = self.review.read(cx);
+            !review.review().threads().is_empty() || review.is_writing(window, cx)
         };
-        let store = Self::review_store(&self.deps, &self.set, None, cx);
-        let same = match (&store, self.review.read(cx).store()) {
-            (Some(now), Some(held)) => now.is(held),
-            _ => true,
-        };
-        if !same {
-            let left = self.review.read(cx).review().threads().len();
-            (self.review, self._review) = Self::review_for(&self.deps, &self.set, None, &self.surface, window, cx);
-            if left > 0 {
-                let comments = if left == 1 { "The comment written before stays".to_string() } else { format!("The {left} comments written before stay") };
-                let text = format!("A worker edited too: this is now {lead} and its workers' change. {comments} on {lead}'s own change: pick {lead}'s change in the menu above the diff.");
+        match sources::grown(commented) {
+            sources::Grown::ShowEveryone => self.show_agent(session.clone(), Who::Everyone, Span::Session, window, cx),
+            sources::Grown::Tell => {
+                let lead = session.read(cx).info().name.clone();
+                let text = format!("{lead} handed work to a worker. This is still {lead}'s own change, where your comments are; {lead} and its workers' change is in the menu above the diff.");
                 crate::workspace::notify(window, cx, NoticeLevel::Info, text);
             }
-            cx.notify();
         }
     }
 
     fn follow(deps: &PaneDeps, set: &Entity<ChangeSet>, surface: &Entity<DiffSurface>, window: &mut Window, cx: &mut Context<Self>) -> Vec<Subscription> {
         vec![
             cx.observe(set, |_, _, cx| cx.notify()),
-            cx.subscribe_in(set, window, |this, _, event: &ChangeSetEvent, window, cx| {
-                this.on_set(event, cx);
-                this.follow_review(window, cx);
-            }),
+            cx.subscribe(set, |this, _, event: &ChangeSetEvent, cx| this.on_set(event, cx)),
             cx.subscribe_in(surface, window, Self::on_surface),
             // A change of the working tree or the index is read again when
             // the repository moves; history does not move.
@@ -393,6 +393,32 @@ impl ChangesView {
         this
     }
 
+    /// The pane on everything `session` did: its lead's change, or
+    /// everyone's once it has handed work out ([`crate::changes::session_who`]).
+    pub fn session(deps: PaneDeps, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let who = crate::changes::session_who(session.read(cx).items());
+        let mut this = Self::agent(deps, session.clone(), who, Span::Session, window, cx);
+        this.grows_with(&session, window, cx);
+        this
+    }
+
+    /// Show everything `session` did in this pane ([`Self::session`]).
+    pub fn show_session(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        let who = crate::changes::session_who(session.read(cx).items());
+        self.show_agent(session.clone(), who, Span::Session, window, cx);
+        self.grows_with(&session, window, cx);
+    }
+
+    fn grows_with(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent.as_ref().is_some_and(|(_, who)| *who == Who::Lead) {
+            self._grows = Some(cx.subscribe_in(session, window, |this, session, event: &crate::agents::AgentSessionEvent, window, cx| {
+                if let crate::agents::AgentSessionEvent::ItemsAdded(added) = event {
+                    this.session_grew(session, added.clone(), window, cx);
+                }
+            }));
+        }
+    }
+
     /// Show the edits `span` of `who`'s change in `session` in this pane.
     pub fn show_agent(&mut self, session: Entity<AgentSession>, who: Who, span: Span, window: &mut Window, cx: &mut Context<Self>) {
         let set = cx.new(|cx| ChangeSet::agent(session.clone(), who.clone(), span, cx));
@@ -414,6 +440,7 @@ impl ChangesView {
         self.set = set;
         self.source = source;
         self.agent = None;
+        self._grows = None;
         self.tree.files_changed();
         if focused {
             self.surface.focus_handle(cx).focus(window, cx);

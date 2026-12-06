@@ -44,7 +44,7 @@ impl ReviewThreads {
         let keeps = self.set.read(cx).actions() == Actions::KeepUndo && !self.set.read(cx).files().is_empty();
         let part = self.set.read(cx).shows_part().then(|| self.set.read(cx).range()).flatten();
         // The latest message about threads still being answered.
-        let flight = self.flights(cx).last().map(|flight| (flight.agent.clone(), flight.threads.len(), flight.sending(), flight.working.unwrap_or(flight.sent), flight.working.is_some()));
+        let flight = self.doc.read(cx).flights.last().map(|flight| (flight.agent.clone(), flight.threads.len(), flight.sending(), flight.working.unwrap_or(flight.sent), flight.working.is_some()));
         let sending = counts.pending == 0 && flight.as_ref().is_some_and(|(_, _, sending, ..)| *sending);
         let following = counts.pending == 0 && part.is_none() && flight.is_some() && !sending;
 
@@ -179,8 +179,7 @@ impl ReviewThreads {
         if let Some(surface) = self.surface() {
             surface.update(cx, |surface, cx| surface.act_on_everything(Act::Keep, cx));
         }
-        self.review.change_kept();
-        self.save(cx);
+        self.edit(cx, |review| review.change_kept());
         cx.notify();
     }
 }

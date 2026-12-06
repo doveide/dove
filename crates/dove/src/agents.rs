@@ -2526,6 +2526,32 @@ pub(crate) mod tests {
         )
     }
 
+    /// Install a store that knows no agent and reads nothing from disk,
+    /// for what looks the global one up.
+    pub(crate) fn install_store(cx: &mut App) {
+        let store = cx.new(|_| AgentStore {
+            flock: None,
+            loading: false,
+            sessions: Vec::new(),
+            session_subscriptions: HashMap::new(),
+            mcp_servers: Vec::new(),
+            project: None,
+            mcp_task: None,
+            capture: CaptureTarget::new(),
+            panes: RefCell::new(Vec::new()),
+            _load: Task::ready(()),
+            _subscriptions: Vec::new(),
+        });
+        cx.set_global(GlobalAgentStore(store));
+    }
+
+    /// Apply `events` to the entity as the backend's batch: what it emits
+    /// reaches its subscribers.
+    pub(crate) fn feed(session: &Entity<AgentSession>, events: Vec<Event>, cx: &mut App) {
+        let mut batch = events;
+        session.update(cx, |session, cx| session.apply_batch(&mut batch, cx));
+    }
+
     /// Apply `events` as one batch and return what it would emit.
     pub(crate) fn apply(session: &mut AgentSession, events: Vec<Event>) -> Vec<AgentSessionEvent> {
         let mut batch = events;
@@ -2753,7 +2779,7 @@ pub(crate) mod tests {
 
     /// A session wired to a fake backend: the commands it sends come out
     /// of the returned receiver.
-    fn live_session() -> (AgentSession, smol::channel::Receiver<Command>) {
+    pub(crate) fn live_session() -> (AgentSession, smol::channel::Receiver<Command>) {
         let mut session = session();
         let (commands, sent) = smol::channel::unbounded();
         let (_, events) = smol::channel::unbounded();

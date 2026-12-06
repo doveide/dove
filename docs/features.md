@@ -552,19 +552,22 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Comments while you watch** — the Diff takes review comments as Changes does: the
     lane's + on a line, a drag down the lane, C, or Comment on a change's or a selection's
     bar opens a thread addressed to the agent shown, with the review bar under the diff
-    (Send, Send now, Keep) and the same keys. They are the change's own threads: one
-    written here is in Changes when that agent's change is opened there, and the other
-    way round, both views staying in step while both are open (a lead's change and
-    "Flock's change" of a run no worker has edited in are one review). The agent gets a
-    comment while it is still working (a steer; a worker on the bus), answers in the
-    thread, and its answer lands there even while another agent's tab shows.
+    (Send, Send now, Keep) and the same keys. They are the change's own threads, one
+    review whichever views show it: a comment written here is in Changes on that agent's
+    change as you write it, and the other way round; both can send in the same turn and
+    each thread gets its own answer. The agent gets a comment while it is still working (a
+    steer; a worker on the bus) and answers in the thread; the answer lands there whichever
+    agent's tab shows by then, with the view popped out, or closed. While you write a
+    comment in the diff, or have lines of it selected, Following leaves the diff where it
+    is; it goes to the agent's next edit once you are done.
   - **Ask about the lines you picked** — select lines of the diff (drag down the line
     numbers) and press Ask Flock on the selection's bar (Ctrl+I; the button names the agent
     shown): the lines go into that agent's composer as a chip ("client.rs L19-20"), and
     the composer takes the keys for your question. Sending delivers the question with the
     lines, their file and their numbers (`Lines 19-20 of src/client.rs:` and the code;
     removed lines as `Before the change, …`), to the agent that made the change, whichever
-    agent block has the focus.
+    agent block has the focus. Each agent's tab has its own composer: what you wrote or
+    quoted for one agent waits on its tab while you look at another's.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
@@ -868,8 +871,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Applying your own suggestion on a thread already sent tells the agent to drop it, and
   Undo sends it again. Keep (also Ctrl+Y) asks first while comments were never sent or
   answers never checked. Review all on an agent's Changes card and Review diff on the
-  dashboard open this view on that session's change; Show full on a work log's edit opens it
-  on that edit alone. The same diff surface is the watch view's Diff, the Git view's
+  dashboard open this view on that session's change: the agent's own (the one its watch
+  view shows, with the same comments) until it hands work to workers, then "Flock and its
+  workers' change", which has a review of its own beside each agent's in the menu above
+  the diff. A pane open on the agent's change when it first hands work out moves on to
+  everyone's, unless you commented there: then it stays and says where the other is. Show
+  full on a work log's edit opens it on that edit alone. The same diff surface is the watch view's Diff, the Git view's
   Changes and an isolated worker's Review diff.
 - **Flow board** (palette: Flow board) — the Flow view (the board and its card pane):
   the project's work as cards in Backlog / In

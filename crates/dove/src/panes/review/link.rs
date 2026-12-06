@@ -32,16 +32,16 @@
 //! change this is, becomes finding threads ([`ReviewerReport`]).
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use dove_agents::{AgentInfo, Attachment, Command, Item, MessageKind, Status, ToolStatus};
-use dove_review::{Agent, Author, Outgoing, ReviewerReport, ThreadId, ThreadState, parse_replies};
+use dove_review::{Agent, Author, Outgoing, Review, ReviewerReport, ThreadId, ThreadState, parse_replies};
 use gpui_kit::*;
 
-use super::{ReviewEvent, ReviewThreads, now};
+use super::{ReviewDoc, ReviewEvent, ReviewThreads, now};
 use crate::{
     agents::{AgentSession, AgentSessionEvent, AgentStore, is_running},
     changes::Who,
@@ -179,8 +179,8 @@ pub(super) struct Flight {
 }
 
 impl Flight {
-    /// What following the agent takes: what it does wakes the view `cx` is.
-    fn subscriptions(watch: &Entity<AgentSession>, worker: Option<&(Entity<AgentSession>, Arc<str>)>, cx: &mut Context<ReviewThreads>) -> Vec<Subscription> {
+    /// What following the agent takes: what it does wakes the review.
+    fn subscriptions(watch: &Entity<AgentSession>, worker: Option<&(Entity<AgentSession>, Arc<str>)>, cx: &mut Context<ReviewDoc>) -> Vec<Subscription> {
         let mut subscriptions = vec![cx.subscribe(watch, |this, _, _: &AgentSessionEvent, cx| this.follow_flights(cx))];
         if let Some((lead, _)) = worker {
             subscriptions.push(cx.subscribe(lead, |this, _, event: &AgentSessionEvent, cx| {
@@ -190,11 +190,6 @@ impl Flight {
             }));
         }
         subscriptions
-    }
-
-    /// Another view goes on following this flight: the one `cx` is.
-    pub(super) fn follow_from(&mut self, cx: &mut Context<ReviewThreads>) {
-        self._subscriptions = Self::subscriptions(&self.watch, self.worker.as_ref(), cx);
     }
 
     /// Whether the review bar still says the message is going out.
@@ -231,6 +226,13 @@ fn lowercase_first(text: &str) -> String {
     }
 }
 
+/// How many of each session's messages the user was told a reviewer's
+/// findings of.
+#[derive(Default)]
+struct FindingsTold(HashMap<EntityId, usize>);
+
+impl Global for FindingsTold {}
+
 /// What following a flight found this time.
 #[derive(Default)]
 struct Found {
@@ -240,43 +242,28 @@ struct Found {
     over: Option<Option<String>>,
 }
 
-impl ReviewThreads {
+impl ReviewDoc {
     /// How to reach `agent`.
     pub(super) fn route(&self, agent: &Agent, cx: &App) -> Option<Route> {
-        if let Some(session) = self.started_for(&agent.id, cx) {
-            return Some(Route::Session(session));
+        if let Some(session) = self.started.get(&agent.id) {
+            return Some(Route::Session(session.clone()));
         }
         if agent.id == NEW_SESSION || agent.id.starts_with("new:") {
             return AgentStore::read_global(cx).startable().cloned().map(Route::New);
         }
-        let mut sessions: Vec<Entity<AgentSession>> = self.set.read(cx).agent_session().map(|(session, _)| session.clone()).into_iter().collect();
-        sessions.extend(AgentStore::read_global(cx).sessions().iter().cloned());
-        for session in sessions {
+        // The session whose change this is, then every other one.
+        let of = |session: &Entity<AgentSession>| {
             let read = session.read(cx);
-            if agent_id(&session, &read.info().name, cx) == agent.id {
+            if agent_id(session, &read.info().name, cx) == agent.id {
                 return Some(Route::Session(session.clone()));
             }
-            if let Some(name) = worker_names(read).into_iter().find(|name| agent_id(&session, name, cx) == agent.id) {
-                return Some(Route::Worker { lead: session.clone(), name });
-            }
-        }
-        None
-    }
-
-    /// Whether `author` is one of Flock's agents, drawn with its logo: a
-    /// Flock session started for the review, Flock's lead, or any agent of
-    /// this change's session when that runs Flock (its lead and workers).
-    /// Cheap enough for every frame: no route is looked up.
-    pub(super) fn is_flock_agent(&self, author: &Author, cx: &App) -> bool {
-        let Author::Agent(agent) = author else { return false };
-        agent.id == NEW_SESSION
-            || agent.id.starts_with("new:")
-            || agent.name == dove_agents::native::NAME
-            || self.set.read(cx).agent_session().is_some_and(|(session, _)| is_flock(session.read(cx).info()))
+            worker_names(read).into_iter().find(|name| agent_id(session, name, cx) == agent.id).map(|name| Route::Worker { lead: session.clone(), name })
+        };
+        self.session.as_ref().and_then(of).or_else(|| AgentStore::read_global(cx).sessions().iter().find_map(of))
     }
 
     /// Whether a message to `agent` can go now, and if not, why.
-    pub(super) fn reachable(&self, agent: &Agent, cx: &App) -> Result<(), SharedString> {
+    pub fn reachable(&self, agent: &Agent, cx: &App) -> Result<(), SharedString> {
         match self.route(agent, cx) {
             None => Err(format!("{} can't be reached: its session is no longer open.", agent.name).into()),
             Some(Route::Session(session) | Route::Worker { lead: session, .. }) if !session.read(cx).is_live() => Err(format!("{}'s session has ended.", agent.name).into()),
@@ -287,7 +274,7 @@ impl ReviewThreads {
     /// Deliver `message`, `attachments` with it (a reply's). With `follow`,
     /// the agent's answers to its threads are read back into them. An
     /// error says why it could not go.
-    pub(super) fn deliver(&mut self, message: Outgoing, follow: bool, attachments: Vec<Attachment>, cx: &mut Context<Self>) -> Result<(), SharedString> {
+    pub fn deliver(&mut self, message: Outgoing, follow: bool, attachments: Vec<Attachment>, cx: &mut Context<Self>) -> Result<(), SharedString> {
         let name = message.to.name.clone();
         let route = self.route(&message.to, cx).ok_or_else(|| SharedString::from(format!("{name} can't be reached: its session is no longer open.")))?;
         let text = message.text.clone();
@@ -345,22 +332,30 @@ impl ReviewThreads {
                 cx.background_executor().timer(SENDING_AT_MOST).await;
                 let _ = this.update(cx, |_, cx| cx.notify());
             }));
+            self.hold_while_answering(cx);
             self.follow_flights(cx);
         }
         Ok(())
     }
 
-    /// The flight following thread `id`, if one does, in whichever view
-    /// sent its message.
-    pub(super) fn flight_of<'a>(&'a self, id: ThreadId, cx: &'a App) -> Option<&'a Flight> {
-        self.flights(cx).into_iter().rev().find(|flight| flight.threads.contains(&id))
+    /// The flight following thread `id`, if one does.
+    pub(super) fn flight_of(&self, id: ThreadId) -> Option<&Flight> {
+        self.flights.iter().rev().find(|flight| flight.threads.contains(&id))
+    }
+
+    /// Nothing waits for an answer on thread `id` any more.
+    pub fn unfollow(&mut self, id: ThreadId) {
+        for flight in &mut self.flights {
+            flight.threads.retain(|thread| *thread != id);
+        }
+        self.flights.retain(|flight| !flight.threads.is_empty());
     }
 
     /// The threads of `path` the agents are answering now: what an edit to
     /// that file names.
-    pub(super) fn answering(&self, path: &str, cx: &App) -> Vec<ThreadId> {
+    pub(super) fn answering(&self, path: &str) -> Vec<ThreadId> {
         let mut ids: Vec<ThreadId> = Vec::new();
-        for flight in self.flights(cx) {
+        for flight in &self.flights {
             for &id in &flight.threads {
                 let on_path = self.review.thread(id).is_some_and(|thread| thread.anchor.path == path && !thread.state.is_closed());
                 if on_path && !ids.contains(&id) {
@@ -383,13 +378,13 @@ impl ReviewThreads {
             let (agent, threads) = (self.flights[ix].agent.clone(), self.flights[ix].threads.clone());
             if found.started {
                 for &id in &threads {
-                    changed |= self.review.agent_started(id).is_ok();
+                    changed |= Arc::make_mut(&mut self.review).agent_started(id).is_ok();
                 }
             }
             for text in &found.texts {
                 let asked: Vec<ThreadId> = threads.iter().copied().filter(|id| !self.flights[ix].answered.contains(id)).collect();
                 for (id, body) in parse_replies(text, &asked) {
-                    if self.review.agent_replied(id, &agent, body, now(), &[]).is_ok() {
+                    if Arc::make_mut(&mut self.review).agent_replied(id, &agent, body, now(), &[]).is_ok() {
                         self.flights[ix].answered.insert(id);
                         changed = true;
                     }
@@ -403,9 +398,9 @@ impl ReviewThreads {
                     let state = self.review.thread(id).map(|thread| thread.state);
                     match (&last, state) {
                         (Some(last), Some(ThreadState::Open | ThreadState::Working | ThreadState::ToCheck)) => {
-                            changed |= self.review.agent_replied(id, &agent, last.clone(), now(), &[]).is_ok();
+                            changed |= Arc::make_mut(&mut self.review).agent_replied(id, &agent, last.clone(), now(), &[]).is_ok();
                         }
-                        (None, Some(ThreadState::Working)) => changed |= self.review.stop(id).is_ok(),
+                        (None, Some(ThreadState::Working)) => changed |= Arc::make_mut(&mut self.review).stop(id).is_ok(),
                         _ => {}
                     }
                 }
@@ -415,12 +410,12 @@ impl ReviewThreads {
         for ix in done.into_iter().rev() {
             self.flights.remove(ix);
         }
+        self.hold_while_answering(cx);
         if changed {
-            self.changed(None, cx);
+            self.touched(cx);
         } else {
             cx.notify();
         }
-        self.tick(cx);
     }
 
     /// Follow one flight: whether the agent started, the words it wrote
@@ -500,29 +495,41 @@ impl ReviewThreads {
 
     /// Stop the agent working on thread `id`: its turn is cancelled and
     /// the threads it was on are open again.
-    pub(super) fn stop_agent(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+    pub fn stop_agent(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         let Some(ix) = self.flights.iter().rposition(|flight| flight.threads.contains(&id)) else {
-            // Another view follows it: that one stops it, once this
-            // view's update is over (what it changes comes back here).
-            if let Some(follower) = self.follower_of(id, cx) {
-                cx.defer(move |cx| follower.update(cx, |follower, cx| follower.stop_agent(id, cx)));
-            }
             return;
         };
         let flight = self.flights.remove(ix);
         if flight.stoppable() {
             flight.watch.update(cx, |session, cx| session.cancel(cx));
         }
+        let review = Arc::make_mut(&mut self.review);
         for id in flight.threads {
-            let _ = self.review.stop(id);
+            let _ = review.stop(id);
         }
-        self.changed(None, cx);
+        self.hold_while_answering(cx);
+        self.touched(cx);
     }
+}
+
+impl ReviewThreads {
+    /// Whether `author` is one of Flock's agents, drawn with its logo: a
+    /// Flock session started for the review, Flock's lead, or any agent of
+    /// this change's session when that runs Flock (its lead and workers).
+    /// Cheap enough for every frame: no route is looked up.
+    pub(super) fn is_flock_agent(&self, author: &Author, cx: &App) -> bool {
+        let Author::Agent(agent) = author else { return false };
+        agent.id == NEW_SESSION
+            || agent.id.starts_with("new:")
+            || agent.name == dove_agents::native::NAME
+            || self.set.read(cx).agent_session().is_some_and(|(session, _)| is_flock(session.read(cx).info()))
+    }
+
 
     /// Whether the bar's clock runs: a message is out and its turn is not
     /// over, or a thread is being worked on.
     fn clock_runs(&self, cx: &App) -> bool {
-        !self.flights(cx).is_empty() || self.review.threads().iter().any(|thread| thread.state == ThreadState::Working)
+        !self.doc.read(cx).flights.is_empty() || self.review.threads().iter().any(|thread| thread.state == ThreadState::Working)
     }
 
     /// Keep the bar's timer going while an agent has a message: a repaint
@@ -587,7 +594,15 @@ impl ReviewThreads {
         }
         let mut imported = 0;
         for (reviewer, report) in reports {
-            let issues: Vec<dove_review::Issue> = report
+            // Already a thread (restored from the saved review, maybe since
+            // moved off its line): the same reviewer's words.
+            let seen = |review: &Review, known: &str, body: &str| {
+                review.threads().iter().any(|thread| {
+                    thread.anchor.path == known
+                        && thread.comments.first().is_some_and(|comment| comment.body == body && matches!(&comment.author, Author::Agent(agent) if agent.name == reviewer.name))
+                })
+            };
+            let found: Vec<(dove_review::Issue, String, String)> = report
                 .issues
                 .into_iter()
                 .filter_map(|mut issue| {
@@ -595,31 +610,35 @@ impl ReviewThreads {
                     let known = self.known_path(&path)?;
                     issue.path = issue.path.replacen(&path, &known, 1);
                     let body = if issue.fix.trim().is_empty() { issue.problem.trim().to_string() } else { format!("{}\n\n{}", issue.problem.trim(), issue.fix.trim()) };
-                    // Already a thread (restored from the saved review, maybe
-                    // since moved off its line): the same reviewer's words.
-                    let seen = self.review.threads().iter().any(|thread| {
-                        thread.anchor.path == known
-                            && thread.comments.first().is_some_and(|comment| {
-                                comment.body == body && matches!(&comment.author, Author::Agent(agent) if agent.name == reviewer.name)
-                            })
-                    });
-                    (!seen).then_some(issue)
+                    (!seen(&self.review, &known, &body)).then_some((issue, known, body))
                 })
                 .collect();
-            if issues.is_empty() {
+            if found.is_empty() {
                 continue;
             }
             let edit = self.edit_count(cx);
             let texts = self.texts_now(cx);
-            let first = self.review.next_id();
-            match self.review.import_findings(&issues, &reviewer, first, now(), edit, |path| texts.iter().find(|(known, _)| known == path).map(|(_, text)| &**text)) {
+            // Another view of this review may have read the same result a
+            // moment ago: what counts is what the review holds now.
+            let took = self.edit(cx, |review| {
+                let issues: Vec<dove_review::Issue> = found.into_iter().filter(|(_, known, body)| !seen(review, known, body)).map(|(issue, ..)| issue).collect();
+                let first = review.next_id();
+                review.import_findings(&issues, &reviewer, first, now(), edit, |path| texts.iter().find(|(known, _)| known == path).map(|(_, text)| &**text))
+            });
+            match took {
                 Ok(ids) => imported += ids.len(),
                 Err(refused) => log::warn!("review: findings of {} not imported: {refused}", reviewer.name),
             }
         }
         if imported > 0 {
-            let text = if imported == 1 { "A reviewer found 1 problem; it waits in the review.".to_string() } else { format!("A reviewer found {imported} problems; they wait in the review.") };
-            cx.emit(ReviewEvent::Notice(text.into()));
+            // Said once for the session's results so far, however many of
+            // its changes' reviews are open and took findings from them.
+            let (session, read) = (session.entity_id(), self.findings_read);
+            let told = cx.default_global::<FindingsTold>().0.insert(session, read);
+            if told.is_none_or(|told| told < read) {
+                let text = if imported == 1 { "A reviewer found 1 problem; it waits in the review.".to_string() } else { format!("A reviewer found {imported} problems; they wait in the review.") };
+                cx.emit(ReviewEvent::Notice(text.into()));
+            }
             self.changed(None, cx);
             let files: Vec<_> = self.ids.values().copied().collect();
             for file in files {
@@ -651,13 +670,13 @@ impl ReviewThreads {
                 };
                 Some((path.clone(), text))
             })
-            .chain(self.bases.iter().map(|(path, text)| (path.clone(), text.clone())))
+            .chain(self.doc.read(cx).bases().iter().map(|(path, text)| (path.clone(), text.clone())))
             .collect()
     }
 
     /// Show the agent a thread went to, in its block.
     pub(super) fn watch_agent(&mut self, agent: &Agent, cx: &mut Context<Self>) {
-        let session = match self.route(agent, cx) {
+        let session = match self.doc.read(cx).route(agent, cx) {
             Some(Route::Session(session)) | Some(Route::Worker { lead: session, .. }) => session,
             _ => return,
         };
