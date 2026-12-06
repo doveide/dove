@@ -129,8 +129,6 @@ const DOCKS: [DockPlacement; 3] = [DockPlacement::Left, DockPlacement::Right, Do
 /// A crumb click this soon after its popover closed (the press outside the
 /// popover closed it) closes rather than reopens it.
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
-/// Gap between the flight sheet and the flight bar.
-const SHEET_GAP: Pixels = px(8.);
 /// The empty window's one line, while no project is open.
 const NO_PROJECT: &str = concat!("No project open. Open a folder with + or ", crate::actions::secondary_name!(), "+O.");
 /// Where the path popover's card sits relative to the crumb pill: 14px further
@@ -4721,7 +4719,7 @@ impl Render for Workspace {
                     .absolute()
                     .left_0()
                     .right_0()
-                    .bottom(bar_top + SHEET_GAP)
+                    .bottom(bar_top + crate::chrome::flight_bar::SHEET_GAP)
                     .flex()
                     .justify_center()
                     .child(self.palette.clone()),

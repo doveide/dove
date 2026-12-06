@@ -494,8 +494,8 @@ impl Tokens {
             border: hexa(0xffffff12),
             border_strong: hexa(0xffffff21),
             // The design's glass: 70% (bar, flight sheet), 88% (popovers),
-            // 91% (settings sheet), over a backdrop blur. Solid raises these
-            // to near-opaque in `tokens_for`.
+            // 91% (settings sheet), over a backdrop blur. Where no blur is
+            // drawn `tokens_for` raises these to near-opaque.
             glass_bg: hex_alpha(0x26231f, 0.70),
             glass_border: hexa(0xffffff1c),
             shadow: hexa(0x00000080),
@@ -1068,14 +1068,22 @@ pub fn material(cx: &App) -> Material {
         .unwrap_or_default()
 }
 
+/// Whether the renderer draws `Styled::backdrop_blur`. Only DirectX does;
+/// Metal and Blade draw the element without it.
+const BACKDROP_BLUR_DRAWN: bool = cfg!(target_os = "windows");
+
 /// `id`'s tokens for `material`. A Solid window is opaque, with no blurred
-/// desktop behind it: panes become opaque, glass draws no backdrop blur (so
-/// it costs nothing) and keeps a near-opaque fill instead.
+/// desktop behind it: panes become opaque. Glass with no blur under it shows
+/// what is behind it sharp, so wherever none is drawn (Solid, which skips it
+/// so it costs nothing, and renderers that cannot draw it) glass keeps a
+/// near-opaque fill instead.
 fn tokens_for(id: ThemeId, material: Material) -> Tokens {
     let mut tokens = id.tokens();
     if !material.is_translucent() {
         tokens.window_bg.a = 1.;
         tokens.panel_bg.a = 1.;
+    }
+    if !material.is_translucent() || !BACKDROP_BLUR_DRAWN {
         tokens.glass_bg.a = 0.95;
         tokens.popover_bg.a = 0.96;
         tokens.sheet_bg.a = 0.97;

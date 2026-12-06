@@ -31,6 +31,12 @@ use crate::{
     theme::{Tokens, tokens},
 };
 
+/// Gap between the bar and a sheet rising out of it (the flight sheet, the
+/// Projects sheet).
+pub const SHEET_GAP: Pixels = px(8.);
+/// Space the bar and its sheets keep from the window's sides and top strip.
+const WINDOW_MARGIN: Pixels = px(12.);
+
 /// Shown in the input area while the flight sheet is closed.
 const PLACEHOLDER: &str = "Ask, run or open anything…";
 /// Height of a block chip.
@@ -474,7 +480,7 @@ impl RenderOnce for FlightBar {
         let highlight = t.glass_border.opacity(0.83);
         h_flex()
             .occlude()
-            .w(t.dock_bar_width)
+            .w(bar_width(window.viewport_size().width, &t))
             .h(t.dock_bar_height)
             .px(px(10.))
             .gap(px(4.))
@@ -745,6 +751,22 @@ fn render_chip(chip: &BlockChip, ctx: ChipContext, cx: &mut App) -> AnyElement {
             el.map_element(|el| el.pr(pad(shown)))
         })
         .into_any_element()
+}
+
+/// The bar's width in a window `window_width` wide: its design width,
+/// narrowed to keep [`WINDOW_MARGIN`] from either side.
+pub fn bar_width(window_width: Pixels, t: &Tokens) -> Pixels {
+    t.dock_bar_width.min(window_width - WINDOW_MARGIN * 2.).max(px(0.))
+}
+
+/// The size of a sheet rising out of the bar in a `viewport` window: its
+/// design size, narrowed like the bar and lowered to fit between the top
+/// strip and the bar, so no part of it leaves the window.
+pub fn sheet_size(viewport: Size<Pixels>, t: &Tokens) -> Size<Pixels> {
+    let width = t.sheet_width.min(viewport.width - WINDOW_MARGIN * 2.).max(px(0.));
+    let bar_top = t.dock_bar_bottom + t.dock_bar_height;
+    let room = viewport.height - bar_top - SHEET_GAP - t.top_strip_height - WINDOW_MARGIN;
+    size(width, t.sheet_max_height.min(room).max(px(0.)))
 }
 
 /// A keycap: `Ctrl`, `K`, or an arrow icon.
