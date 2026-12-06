@@ -18,11 +18,15 @@
 //! Flock flow keeps its [`FlowView`] (the flow and its run) from the
 //! backend's `Event::Flow`s.
 
+mod delivery;
 mod flow_view;
 
+pub use delivery::{Delivery, Sent};
 pub use flow_view::{FlowView, RunView, clock, usd};
 #[cfg(test)]
 pub use flow_view::Finished;
+
+use delivery::{Deliveries, Route};
 
 use std::{
     cell::RefCell,
@@ -537,7 +541,8 @@ pub enum AgentSessionEvent {
     Activity,
     /// The session started or stopped needing the user.
     NeedsYouChanged,
-    /// [`AgentSession::queue`] changed.
+    /// [`AgentSession::queue`] changed, or where a message sent while the
+    /// agent worked stands ([`AgentSession::deliveries`]).
     QueueChanged,
     /// A compaction started, finished or failed ([`AgentSession::compacting`],
     /// [`AgentSession::compactions`]).
@@ -649,6 +654,9 @@ pub struct AgentSession {
     /// Prompts waiting for the running turn (or compaction) to end, oldest
     /// first; the first is sent when the session goes idle.
     queue: Vec<QueuedPrompt>,
+    /// Messages handed to the agent while it worked, until it goes on from
+    /// them: steers in its loop, prompts out of the queue.
+    deliveries: Deliveries,
     /// A prompt was sent and the backend has not reported a status since:
     /// the next queued prompt waits for that turn.
     prompt_pending: bool,
@@ -803,6 +811,7 @@ impl AgentSession {
             tool_started: HashMap::new(),
             user_items: 0,
             queue: Vec::new(),
+            deliveries: Deliveries::default(),
             prompt_pending: false,
             compactions: Vec::new(),
             compacting: None,
@@ -914,6 +923,22 @@ impl AgentSession {
     /// Prompts waiting for the running turn to end, oldest first.
     pub fn queue(&self) -> &[QueuedPrompt] {
         &self.queue
+    }
+
+    /// Messages sent while the agent worked that its loop has not taken yet,
+    /// or took and has not answered yet, oldest first.
+    pub fn deliveries(&self) -> &[Sent] {
+        self.deliveries.list()
+    }
+
+    /// A steer waits for a tool call that runs (else for the reply being
+    /// written): the loop takes it when its step ends.
+    pub fn steer_waits_for_tool(&self) -> bool {
+        self.deliveries.list().iter().any(|sent| sent.state == Delivery::Steering)
+            && self.tool_started.keys().any(|id| {
+                let item = self.index.get(id).map(|&ix| &self.items[ix]);
+                matches!(item, Some(Item::Tool(call)) if call.status == ToolStatus::Running)
+            })
     }
 
     /// Finished compactions, oldest first.
@@ -1433,7 +1458,7 @@ impl AgentSession {
             self.queue.push(QueuedPrompt { text, attachments });
             self.outbox.push(AgentSessionEvent::QueueChanged);
         } else {
-            self.dispatch(text, attachments, false);
+            self.dispatch(text, attachments, Route::Prompt);
         }
     }
 
@@ -1445,12 +1470,12 @@ impl AgentSession {
             return;
         }
         if self.is_working() {
-            self.dispatch(text, attachments, true);
+            self.dispatch(text, attachments, Route::Steer);
         } else if self.is_busy() && self.is_live() {
             self.queue.insert(0, QueuedPrompt { text, attachments });
             self.outbox.push(AgentSessionEvent::QueueChanged);
         } else {
-            self.dispatch(text, attachments, false);
+            self.dispatch(text, attachments, Route::Prompt);
         }
     }
 
@@ -1461,11 +1486,12 @@ impl AgentSession {
         }
         let next = self.queue.remove(0);
         self.outbox.push(AgentSessionEvent::QueueChanged);
-        self.dispatch(next.text, next.attachments, false);
+        self.dispatch(next.text, next.attachments, Route::Queue);
     }
 
-    /// Send a prompt (or a steer) and show it as a user item.
-    fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, steer: bool) -> bool {
+    /// Send a prompt (or a steer) by `route` and show it as a user item.
+    fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, route: Route) -> bool {
+        let steer = route == Route::Steer;
         let command = if steer {
             Command::Steer {
                 text: text.clone(),
@@ -1485,6 +1511,10 @@ impl AgentSession {
         }
         self.user_items += 1;
         let id: ItemId = format!("user-{}", self.user_items).into();
+        self.deliveries.sent(route, id.clone(), &text, attachments.len());
+        if steer {
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        }
         let ix = self.push_item(Item::User { id, text, attachments });
         self.outbox.push(AgentSessionEvent::ItemsAdded(ix..ix + 1));
         true
@@ -1540,6 +1570,7 @@ impl AgentSession {
         self.index.retain(|_, item| *item < ix);
         let index = &self.index;
         self.tool_started.retain(|id, _| index.contains_key(id));
+        self.deliveries.retain(|sent| index.contains_key(&sent.item));
         // Compactions and workers' edits of the dropped turns go with them.
         self.compactions.retain(|compaction| compaction.at < ix);
         if let Some(compacting) = &mut self.compacting {
@@ -1600,7 +1631,12 @@ impl AgentSession {
         let mut total = Applied::default();
         let first_message = self.messages.len();
         for event in batch.drain(..) {
-            let applied = self.apply(event, added_from);
+            let shown = self.items.len();
+            let mut applied = self.apply(event, added_from);
+            // An item of the agent's own: it goes on from what was delivered.
+            if self.items.len() > shown && !matches!(self.items.last(), Some(Item::User { .. })) {
+                applied.queue |= self.deliveries.agent_went_on();
+            }
             added_from = added_from.min(self.items.len());
             total.activity |= applied.activity;
             total.status |= applied.status;
@@ -1672,10 +1708,12 @@ impl AgentSession {
                 if let Some(&ix) = self.index.get(item.id()) {
                     applied.activity = self.replace_item(ix, item, added_from);
                 } else if let Item::User { text, id, .. } = &item
-                    && let Some(ix) = self.echoed_user_item(text)
+                    && let Some((ix, waited)) = self.echoed_user_item(text)
                 {
-                    // The backend echoed a prompt dove already shows.
+                    // The backend echoed a prompt dove already shows: its
+                    // loop took the message into the conversation.
                     self.index.insert(id.clone(), ix);
+                    applied.queue = waited;
                 } else {
                     if let Item::Tool(call) = &item {
                         self.tool_started.insert(call.id.clone(), Instant::now());
@@ -1908,6 +1946,7 @@ impl AgentSession {
                     self.queue.clear();
                     applied.queue = true;
                 }
+                applied.queue |= self.deliveries.clear();
                 let failure = error.or_else(|| code.filter(|code| *code != 0).map(|code| format!("exited with code {code}")));
                 let status = match failure {
                     Some(message) => {
@@ -1930,12 +1969,21 @@ impl AgentSession {
         applied
     }
 
-    /// The latest user item, when it says `text` (a backend echoing a prompt).
-    fn echoed_user_item(&self, text: &str) -> Option<usize> {
+    /// The user item a backend echoes when its loop takes a message saying
+    /// `text` into the conversation, and whether that message waited: the
+    /// oldest one on its way (delivered with this), else the latest user
+    /// item when it says so.
+    fn echoed_user_item(&mut self, text: &str) -> Option<(usize, bool)> {
+        if let Some(item) = self.deliveries.delivered(text)
+            && let Some(&ix) = self.index.get(item)
+        {
+            return Some((ix, true));
+        }
         self.items
             .iter()
             .rposition(|item| matches!(item, Item::User { .. }))
             .filter(|&ix| matches!(&self.items[ix], Item::User { text: shown, .. } if shown.trim_end() == text.trim_end()))
+            .map(|ix| (ix, false))
     }
 
     /// Replace item `ix`; true when a tool started or ended.
@@ -1979,6 +2027,10 @@ impl AgentSession {
             || status == Status::NeedsYou;
         self.status = status;
         applied.status = true;
+        // The turn is over (or never started): nothing is on its way.
+        if !self.is_working() {
+            applied.queue = self.deliveries.clear();
+        }
         applied
     }
 }
@@ -3042,6 +3094,85 @@ pub(crate) mod tests {
         // Idle Ctrl+Enter is a plain prompt.
         session.steer_core("idle".into(), Vec::new());
         assert_eq!(sent_texts(&sent), ["prompt idle"]);
+    }
+
+    fn deliveries(session: &AgentSession) -> Vec<(&str, Delivery)> {
+        session.deliveries().iter().map(|sent| (sent.text.as_str(), sent.state)).collect()
+    }
+
+    fn user_texts(session: &AgentSession) -> Vec<&str> {
+        let user = |item: &Item| matches!(item, Item::User { .. });
+        session.items().iter().filter(|item| user(item)).map(text_of).collect()
+    }
+
+    #[test]
+    fn a_steer_is_steering_until_the_loop_takes_it_and_delivered_until_the_agent_goes_on() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.steer_core("and skip the tests".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["steer use pnpm", "steer and skip the tests"]);
+        assert!(std::mem::take(&mut session.outbox).contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Steering), ("and skip the tests", Delivery::Steering)]);
+        assert!(session.steer_waits_for_tool());
+
+        // The call's output, another call starting: both still wait.
+        let events = deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Running)), Event::ItemAdded(tool("t2", ToolStatus::Done))]);
+        assert!(!events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session).len(), 2);
+
+        // The call ends and the loop takes the first steer: its echo.
+        let events = deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Delivered), ("and skip the tests", Delivery::Steering)]);
+        assert!(!session.steer_waits_for_tool());
+        // Each steer shows once, though the echo was not of the latest.
+        assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+        assert_eq!(session.item_index("u2"), session.item_index("user-1"));
+
+        // The agent's next item: it goes on from the delivered one.
+        let events = deliver(&mut session, vec![Event::ItemAdded(assistant("a1", "pnpm it is"))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("and skip the tests", Delivery::Steering)]);
+
+        // The second is taken as the turn ends: nothing is on its way.
+        deliver(&mut session, vec![Event::ItemAdded(user("u3", "and skip the tests")), Event::Status(Status::Done)]);
+        assert!(session.deliveries().is_empty());
+        assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+    }
+
+    #[test]
+    fn a_queued_prompt_is_delivered_when_its_turn_takes_it_and_send_now_makes_it_a_steer() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.submit_core("then the tests".into(), Vec::new());
+        session.submit_core("no, the lints".into(), Vec::new());
+        // In the queue: nothing was handed to the agent.
+        assert!(session.deliveries().is_empty());
+
+        // Send now on the second: it is a steer in the running turn.
+        let queued = session.queue.remove(1);
+        session.steer_core(queued.text, queued.attachments);
+        assert_eq!(deliveries(&session), [("no, the lints", Delivery::Steering)]);
+        deliver(&mut session, vec![Event::ItemAdded(user("u1", "no, the lints"))]);
+        assert_eq!(deliveries(&session), [("no, the lints", Delivery::Delivered)]);
+
+        // The turn ends: the queued prompt goes, queued still until the
+        // loop has it.
+        deliver(&mut session, vec![Event::Status(Status::Done)]);
+        assert_eq!(sent_texts(&sent), ["steer no, the lints", "prompt then the tests"]);
+        assert_eq!(deliveries(&session), [("then the tests", Delivery::Queued)]);
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(user("u2", "then the tests"))]);
+        assert_eq!(deliveries(&session), [("then the tests", Delivery::Delivered)]);
+        deliver(&mut session, vec![Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        assert!(session.deliveries().is_empty());
+        assert_eq!(user_texts(&session), ["no, the lints", "then the tests"]);
+
+        // A session that ends takes what was on its way with it.
+        session.steer_core("still there?".into(), Vec::new());
+        assert_eq!(deliveries(&session), [("still there?", Delivery::Steering)]);
+        deliver(&mut session, vec![Event::Exited { code: Some(0), error: None }]);
+        assert!(session.deliveries().is_empty());
     }
 
     #[test]

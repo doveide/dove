@@ -11,13 +11,19 @@
 //! - The bar: the Ask / Edit / Auto approval mode, the model pill with its
 //!   context ring (hover for what fills it and "Compact now", Ctrl+Shift+K),
 //!   a "91% full · Compact now" chip from 85%, the key hint, paperclip, mic,
-//!   and send — or Stop while a turn runs. While compacting the pill spins.
-//! - Above the input: queued prompts (Send now / edit / remove) and the
-//!   approval dock (Enter takes the first allow, Esc denies). A guard's
-//!   pause docks there as Continue / Change approach / Stop; Change
-//!   approach opens a field for the new direction. An `ask` question
-//!   docks with its choices, ticks and Send when it takes several, and
-//!   "Other…", which opens a field for the user's own answer.
+//!   and send. While a turn runs Stop sits beside send, send is Queue
+//!   (what Enter does then) and the hint names the key that queues and the
+//!   key that steers as the keymap binds them ([`keys::send_keys`]). While
+//!   compacting the pill spins.
+//! - Above the input: the messages sent while the agent worked, each with
+//!   its state ([`Delivery`]): steers on their way (Steering, then
+//!   Delivered until the agent goes on) and queued prompts (Queued, with
+//!   Send now / edit / remove); then the approval dock (Enter takes the
+//!   first allow, Esc denies). A guard's pause docks there as Continue /
+//!   Change approach / Stop; Change approach opens a field for the new
+//!   direction. An `ask` question docks with its choices, ticks and Send
+//!   when it takes several, and "Other…", which opens a field for the
+//!   user's own answer.
 //! - Dictation: the mic or Ctrl+Space held; see [`voice`].
 //!
 //! Every other place that writes to an agent (a watch view's lead, the
@@ -57,11 +63,21 @@ use gpui_kit::*;
 
 use self::{
     attach::Paste as Pasted,
-    keys::{Key, KeyAction, KeyState},
+    keys::{Key, KeyAction, KeyState, SendKeys, SendKind},
     voice::Dictation,
 };
 use super::code_context::{self, Quote};
-use crate::{project::NoticeLevel, theme::Tokens, workspace::notify};
+use crate::{
+    agents::{Delivery, Sent},
+    project::NoticeLevel,
+    theme::Tokens,
+    workspace::notify,
+};
+
+/// The composer's key context.
+const COMPOSER_CONTEXT: &str = "DoveComposer";
+/// The key context of gpui-component's inputs, the prompt among them.
+const INPUT_CONTEXT: &str = "Input";
 
 /// How long the context card waits under the pointer before showing.
 const TIP_DELAY: Duration = Duration::from_millis(350);
@@ -233,6 +249,24 @@ struct ContextLabels {
     note: SharedString,
 }
 
+/// What the bar says about the prompt's keys, formatted when they are read.
+#[derive(Default)]
+struct KeyHints {
+    keys: SendKeys,
+    /// The keymap they were read from; `None` before the first reading.
+    version: Option<KeymapVersion>,
+    /// Read with the prompt's key contexts in the window (it had the
+    /// focus), not with the composer's alone.
+    exact: bool,
+    /// "Enter to send · Shift+Enter for a new line".
+    idle: SharedString,
+    /// While a turn runs: "Enter queues", "Ctrl+Enter steers", each with
+    /// its key's length in bytes.
+    busy: Vec<(SharedString, usize)>,
+    /// The Queue button's tooltip while a turn runs.
+    queue_tip: SharedString,
+}
+
 /// The context card's hover state.
 #[derive(Default)]
 struct Tip {
@@ -261,6 +295,15 @@ pub struct Composer {
     /// Enter and the Ctrl+Space release still arrive.
     focus: FocusHandle,
     empty: bool,
+    /// Messages handed to the agent while it worked, until it goes on from
+    /// them, oldest first.
+    sent: Vec<Sent>,
+    sent_labels: Vec<SharedString>,
+    /// A steer among them waits for a tool call that runs (else for the
+    /// reply being written).
+    steer_waits_for_tool: bool,
+    /// The prompt's keys, and what the bar says about them.
+    key_hints: KeyHints,
     busy: bool,
     /// Since when the context is being compacted.
     compacting: Option<Instant>,
@@ -367,6 +410,10 @@ impl Composer {
             empty: true,
             busy: false,
             compacting: None,
+            sent: Vec::new(),
+            sent_labels: Vec::new(),
+            steer_waits_for_tool: false,
+            key_hints: KeyHints::default(),
             mode: ApprovalMode::Write,
             modes_available: steer_box.is_none(),
             model: None,
@@ -462,7 +509,7 @@ impl Composer {
         self.has_content()
     }
 
-    /// A turn is running: send becomes Stop, Enter queues, Ctrl+Enter steers.
+    /// A turn is running: Stop shows, Enter queues, Ctrl+Enter steers.
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         if self.busy != busy {
             self.busy = busy;
@@ -483,8 +530,19 @@ impl Composer {
 
     pub fn set_queue(&mut self, queue: Vec<QueuedPrompt>, cx: &mut Context<Self>) {
         if self.queue != queue {
-            self.queue_labels = queue.iter().map(queue_label).collect();
+            self.queue_labels = queue.iter().map(|prompt| queue_label(&prompt.text, prompt.attachments.len())).collect();
             self.queue = queue;
+            cx.notify();
+        }
+    }
+
+    /// The messages handed to the agent while it worked, and whether a
+    /// steer among them waits for a tool call that runs.
+    pub fn set_sent(&mut self, sent: Vec<Sent>, waits_for_tool: bool, cx: &mut Context<Self>) {
+        if self.sent != sent || self.steer_waits_for_tool != waits_for_tool {
+            self.sent_labels = sent.iter().map(|sent| queue_label(&sent.text, sent.attachments)).collect();
+            self.sent = sent;
+            self.steer_waits_for_tool = waits_for_tool;
             cx.notify();
         }
     }
@@ -669,6 +727,48 @@ impl Composer {
 
     fn can_compact(&self) -> bool {
         self.compacting.is_none() && self.context.is_some()
+    }
+
+    /// What a send does now: what the send button shows.
+    fn send_kind(&self) -> SendKind {
+        keys::send_kind(KeyState { busy: self.busy, sends_now: self.steer_box.is_some(), ..KeyState::default() })
+    }
+
+    /// Read the prompt's keys from the keymap when it changed, and again
+    /// once the prompt has the focus: its key contexts are then the
+    /// window's own, where a binding of the block around it counts too.
+    fn sync_keys(&mut self, window: &Window, cx: &App) {
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let version = Some(keymap.version());
+        let focused = self.input.focus_handle(cx).is_focused(window);
+        if self.key_hints.version == version && (self.key_hints.exact || !focused) {
+            return;
+        }
+        let mut contexts = if focused { window.context_stack() } else { Vec::new() };
+        // Focused before its first frame, the prompt is not in the stack yet.
+        let exact = contexts.last().is_some_and(|context| context.contains(INPUT_CONTEXT));
+        if !exact {
+            contexts = [COMPOSER_CONTEXT, INPUT_CONTEXT]
+                .map(|name| {
+                    let mut context = KeyContext::default();
+                    context.add(name);
+                    context
+                })
+                .into();
+        }
+        let keys = keys::send_keys(&keymap, &contexts);
+        self.key_hints = KeyHints {
+            idle: keys::idle_hint(&keys),
+            busy: keys::busy_hint(&keys)
+                .into_iter()
+                .map(|(key, does)| (format!("{key} {does}").into(), key.len()))
+                .collect(),
+            queue_tip: keys::queue_tooltip(&keys, false),
+            keys,
+            version,
+            exact,
+        };
     }
 
     /// Act on `key`; false when it isn't the composer's to take.
@@ -1217,14 +1317,45 @@ fn selection_mention(path: &str, (first, last): (u32, u32)) -> String {
     }
 }
 
-/// A queued prompt's row text: its first line, or its attachment count.
-fn queue_label(prompt: &QueuedPrompt) -> SharedString {
-    match prompt.text.lines().map(str::trim).find(|line| !line.is_empty()) {
+/// A waiting message's row text: its first line, or its attachment count.
+fn queue_label(text: &str, attachments: usize) -> SharedString {
+    match text.lines().map(str::trim).find(|line| !line.is_empty()) {
         Some(line) => SharedString::from(line.to_string()),
-        None => match prompt.attachments.len() {
+        None => match attachments {
             1 => "1 attachment".into(),
             n => format!("{n} attachments").into(),
         },
+    }
+}
+
+/// A waiting message's state, as its row names it.
+fn state_name(state: Delivery) -> &'static str {
+    match state {
+        Delivery::Queued => "Queued",
+        Delivery::Steering => "Steering",
+        Delivery::Delivered => "Delivered",
+    }
+}
+
+/// What queued prompt `ix` waits for.
+fn queued_note(ix: usize, busy: bool, compacting: bool) -> &'static str {
+    match ix {
+        0 if compacting => "sends when compaction ends",
+        0 if busy => "sends when this answer ends",
+        0 => "sends next",
+        _ => "sends after the one above",
+    }
+}
+
+/// What a message handed to the agent waits for, or that it arrived.
+/// `waits_for_tool`: a tool call runs, which a steer waits for.
+fn sent_note(state: Delivery, waits_for_tool: bool) -> &'static str {
+    match state {
+        // Out of the queue, its turn starting.
+        Delivery::Queued => "sending",
+        Delivery::Steering if waits_for_tool => "goes in when the tool call ends",
+        Delivery::Steering => "goes in at the agent's next step",
+        Delivery::Delivered => "the agent has it",
     }
 }
 
@@ -1270,9 +1401,12 @@ mod tests {
     // Not `super::*`: the gpui glob brings its own `test` attribute.
     use std::path::Path;
 
-    use dove_agents::{Attachment, ContextBreakdown};
+    use dove_agents::ContextBreakdown;
 
-    use super::{ContextView, QueuedPrompt, context_labels, lines_label, queue_label, quote_tooltip, relative, selection_mention};
+    use super::{
+        ContextView, Delivery, context_labels, lines_label, queue_label, queued_note, quote_tooltip, relative, selection_mention,
+        sent_note, state_name,
+    };
 
     #[test]
     fn labels_selections_and_queued_prompts() {
@@ -1283,13 +1417,28 @@ mod tests {
         assert_eq!(quote_tooltip("src/gutter.rs", (7, 7), true), "src/gutter.rs, line 7 before the change");
         let cwd = Path::new("C:/code/dove");
         assert_eq!(relative(cwd, &cwd.join("crates").join("gutter.rs")), "crates/gutter.rs");
-        let prompt = |text: &str, files: usize| QueuedPrompt {
-            text: text.into(),
-            attachments: (0..files).map(|ix| Attachment::from_path(format!("{ix}.png"))).collect(),
-        };
-        assert_eq!(queue_label(&prompt("\n  also make the corners rounder\nand more", 0)), "also make the corners rounder");
-        assert_eq!(queue_label(&prompt("", 1)), "1 attachment");
-        assert_eq!(queue_label(&prompt(" ", 2)), "2 attachments");
+        assert_eq!(queue_label("\n  also make the corners rounder\nand more", 0), "also make the corners rounder");
+        assert_eq!(queue_label("", 1), "1 attachment");
+        assert_eq!(queue_label(" ", 2), "2 attachments");
+    }
+
+    #[test]
+    fn a_waiting_message_says_its_state_and_what_it_waits_for() {
+        assert_eq!(
+            [Delivery::Queued, Delivery::Steering, Delivery::Delivered].map(state_name),
+            ["Queued", "Steering", "Delivered"]
+        );
+        // In the queue: the first waits for the turn (or the compaction),
+        // the others for the one before.
+        assert_eq!(queued_note(0, true, false), "sends when this answer ends");
+        assert_eq!(queued_note(0, true, true), "sends when compaction ends");
+        assert_eq!(queued_note(0, false, false), "sends next");
+        assert_eq!(queued_note(1, true, false), "sends after the one above");
+        // Handed to the agent: a steer waits for the step that runs.
+        assert_eq!(sent_note(Delivery::Steering, true), "goes in when the tool call ends");
+        assert_eq!(sent_note(Delivery::Steering, false), "goes in at the agent's next step");
+        assert_eq!(sent_note(Delivery::Delivered, true), "the agent has it");
+        assert_eq!(sent_note(Delivery::Queued, false), "sending");
     }
 
     #[test]

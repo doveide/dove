@@ -374,9 +374,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     chat shows them.
   - **Queue and steer** — a prompt sent while a turn runs never interrupts it: it waits and
     runs as a turn of its own once the turn ends (after a stop or a failure it stays in the
-    conversation without running). *Send now* steers instead: the message is delivered at the
-    next step boundary, calls of the current batch that haven't started are skipped, and a
-    pending approval is declined.
+    conversation without running). Ctrl+Enter, or *Send now* on a queued prompt, steers
+    instead: the message is delivered at the next step boundary, calls of the current batch
+    that haven't started are skipped, and a pending approval is declined. While a turn runs
+    the composer says which is which: its hint names the two keys as the keymap binds them
+    ("Enter queues", "Ctrl+Enter steers"; ⌘⏎ on macOS), and the send button sits beside Stop
+    as Queue, which is what Enter does then, with the key that steers in its tooltip. Each
+    message sent meanwhile shows its state above the input: **Queued** (it waits for the turn
+    to end), **Steering** (it is in the turn and goes in when the tool call that runs ends,
+    or the reply being written) and **Delivered** once the agent's loop has taken it into the
+    conversation, until the agent goes on from it.
   - **One composer** — everywhere you write to an agent is the chat's composer: the watch
     view's agent (the lead, or a worker on its tab), the orchestration view's steer input
     (`@worker` offered as you type) and its

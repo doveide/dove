@@ -229,6 +229,7 @@ struct ComposerSync {
     busy: bool,
     compacting: bool,
     queue_len: Option<usize>,
+    sent_len: Option<usize>,
     approval: Option<(Arc<str>, Option<SharedString>)>,
     model: Option<ModelPill>,
     flow: Option<FlowPill>,
@@ -1120,7 +1121,7 @@ impl AgentPanel {
             return;
         };
         let library = crate::flow_triggers::FlowLibrary::global(cx);
-        let (busy, compacting, queue, approval, model, context, flow) = {
+        let (busy, compacting, queue, sent, waits_for_tool, approval, model, context, flow) = {
             let session = session.read(cx);
             // The pill shows the model's short id in mono ("opus-5-5") and its
             // provider's logo; until the agent names it, the one it was
@@ -1135,6 +1136,8 @@ impl AgentPanel {
                 session.is_busy(),
                 session.compacting().is_some(),
                 session.queue().to_vec(),
+                session.deliveries().to_vec(),
+                session.steer_waits_for_tool(),
                 session.approval().cloned().map(|approval| {
                     let guard = guard_label(session, &approval);
                     approval_view(approval, guard)
@@ -1158,6 +1161,10 @@ impl AgentPanel {
             if synced.queue_len != Some(queue.len()) || !queue.is_empty() {
                 synced.queue_len = Some(queue.len());
                 composer.set_queue(queue, cx);
+            }
+            if synced.sent_len != Some(sent.len()) || !sent.is_empty() {
+                synced.sent_len = Some(sent.len());
+                composer.set_sent(sent, waits_for_tool, cx);
             }
             let approval_key = approval.as_ref().map(|approval| (approval.id.clone(), approval.guard.clone()));
             if synced.approval != approval_key {
