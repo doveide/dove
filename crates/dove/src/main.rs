@@ -106,6 +106,10 @@ fn main() {
     if remote::run_daemon_if_asked() {
         return;
     }
+    // Before anything is started: a tool that can't load a DLL exits instead
+    // of putting Windows' "System Error" box on the screen. After the daemon
+    // has branched off, which keeps Windows' own mode for the terminals.
+    dove_agent::hard_errors::silence();
     // Opened from Finder or the Dock: the login shell's PATH and the rest,
     // before any thread starts (`shell_env`).
     #[cfg(target_os = "macos")]

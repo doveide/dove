@@ -78,6 +78,7 @@ markup5ever_rcdom = "0.3"
 
 # bash: kill the whole process tree (a Job Object on Windows, the process
 # group on Unix); decode legacy code-page output (Globalization, Console).
+# hard_errors: the process's error mode (Diagnostics_Debug).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
@@ -85,6 +86,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_Threading",
 ] }
 # computer: windows, capture, input and the clipboard (Win32), elements (UI

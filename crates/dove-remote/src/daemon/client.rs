@@ -347,9 +347,14 @@ fn daemon_command(exe: &Path, state_dir: &Path) -> Command {
 fn spawn_daemon(exe: &Path, state_dir: &Path) -> io::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     use windows::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_DEFAULT_ERROR_MODE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
+        DETACHED_PROCESS,
     };
-    let flags = DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_NO_WINDOW.0;
+    // The default error mode, not dove's quiet one (dove-agent's
+    // `hard_errors`): a program the user runs in a terminal that can't start
+    // says so in Windows' own dialog, as in any other terminal.
+    let flags =
+        DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_NO_WINDOW.0 | CREATE_DEFAULT_ERROR_MODE.0;
     // Leaving dove's job (a terminal's or an IDE's) lets the daemon outlive
     // it; jobs that forbid breakaway fail the spawn, so retry inside.
     daemon_command(exe, state_dir)
