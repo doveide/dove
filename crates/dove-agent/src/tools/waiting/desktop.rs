@@ -40,9 +40,9 @@ pub(crate) const WATCHES_WINDOWS: bool = dialog::WATCHED;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Shape {
     /// A dialog box (the class Windows gives message boxes, assertions,
-    /// task dialogs, common dialogs and most installers' wizards), or a
-    /// window with a title bar that keeps the one it belongs to disabled
-    /// while it is up.
+    /// task dialogs, common dialogs and many installers' wizards), a
+    /// dialog of Windows Installer, or a window with a title bar that
+    /// keeps the one it belongs to disabled while it is up.
     Dialog,
     /// Framed like a dialog: a title bar with neither a minimize nor a
     /// maximize box. A toolkit's own dialog is all this says of itself,
@@ -50,8 +50,9 @@ pub(crate) enum Shape {
     Framed,
 }
 
-/// The window class of a dialog box.
-const DIALOG_CLASS: &str = "#32770";
+/// The window classes of a dialog: Windows' dialog box, and the dialogs
+/// Windows Installer shows for a package (with a close box, or without).
+const DIALOG_CLASSES: [&str; 3] = ["#32770", "MsiDialogCloseClass", "MsiDialogNoCloseClass"];
 
 /// Window classes that are never a dialog, whatever their frame: tips,
 /// menus, consoles, input method windows.
@@ -65,7 +66,7 @@ pub(crate) fn shape(window: &TopWindow) -> Option<Shape> {
     if !window.shown || NEVER.contains(&window.class.as_str()) {
         return None;
     }
-    if window.class == DIALOG_CLASS || (window.modal && window.caption) {
+    if DIALOG_CLASSES.contains(&window.class.as_str()) || (window.modal && window.caption) {
         Some(Shape::Dialog)
     } else if window.caption && !window.sizes && !window.tool {
         Some(Shape::Framed)
@@ -396,6 +397,9 @@ mod tests {
         let table: &[(TopWindow, Option<Shape>, &str)] = &[
             (window("#32770"),                                            Some(Shape::Dialog), "a message box, an assertion, a task dialog"),
             (TopWindow { sizes: true, ..window("#32770") },               Some(Shape::Dialog), "an installer's wizard, which can be minimized"),
+            (TopWindow { sizes: true, ..window("MsiDialogCloseClass") },  Some(Shape::Dialog), "a page of a Windows Installer package"),
+            (window("MsiDialogNoCloseClass"),                             Some(Shape::Dialog), "the same, one that can't be closed"),
+            (TopWindow { shown: false, ..window("MsiHiddenWindow") },     None,                "Windows Installer's hidden window"),
             (TopWindow { caption: false, ..window("#32770") },            Some(Shape::Dialog), "a dialog box drawn without a title bar"),
             (TopWindow { modal: true, ..main.clone() },                   Some(Shape::Dialog), "a form shown modally: its owner is disabled"),
             (TopWindow { modal: true, ..window("SunAwtDialog") },         Some(Shape::Dialog), "a toolkit's modal dialog"),

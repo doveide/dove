@@ -323,8 +323,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Dialogs of a program an agent runs** (Windows) — the same waits watch the top-level
     windows of the program's processes, and a dialog ends the wait: a message box, the C
     runtime's assertion or `abort` box, a task dialog, a "save changes?" box, an installer's
-    wizard page. A window is one when it is a dialog box (window class `#32770`) or has a title
-    bar and keeps the window it belongs to disabled; it ends the wait once it has stood for a
+    wizard page. A window is one when it is a dialog box (window class `#32770`), a page of a
+    Windows Installer package, or a window with a title bar that keeps the window it belongs
+    to disabled; it ends the wait once it has stood for a
     second, has a button that can be pressed and shows no progress bar, whether or not the rest
     of the program still works (a message box over a render loop). A window only framed like a
     dialog (a title bar with neither a minimize nor a maximize box, which is all a toolkit's own
