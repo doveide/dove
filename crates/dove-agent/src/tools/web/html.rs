@@ -3,6 +3,9 @@
 //! paragraphs, lists, quotes, tables, code blocks (with their language) and
 //! links made absolute; scripts, styles, navigation, form controls and
 //! hidden parts are dropped.
+//!
+//! And, for the readers of error pages and overlays (`service`,
+//! `browser`), markup as the lines of text it shows ([`lines`]).
 
 use html5ever::{parse_document, tendril::TendrilSink};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
@@ -52,21 +55,26 @@ fn main_content(document: &Handle) -> (Handle, bool) {
     (find(document, &|node| tag(node) == Some("body")).unwrap_or_else(|| document.clone()), true)
 }
 
-fn tag(node: &Handle) -> Option<&str> {
+/// `html` parsed, a fragment as well as a whole page: its document node.
+pub(crate) fn parse(html: &str) -> Handle {
+    parse_document(RcDom::default(), Default::default()).one(html).document
+}
+
+pub(crate) fn tag(node: &Handle) -> Option<&str> {
     match &node.data {
         NodeData::Element { name, .. } => Some(&name.local),
         _ => None,
     }
 }
 
-fn attr(node: &Handle, key: &str) -> Option<String> {
+pub(crate) fn attr(node: &Handle, key: &str) -> Option<String> {
     match &node.data {
         NodeData::Element { attrs, .. } => attrs.borrow().iter().find(|a| &*a.name.local == key).map(|a| a.value.to_string()),
         _ => None,
     }
 }
 
-fn find(node: &Handle, matches: &dyn Fn(&Handle) -> bool) -> Option<Handle> {
+pub(crate) fn find(node: &Handle, matches: &dyn Fn(&Handle) -> bool) -> Option<Handle> {
     for child in node.children.borrow().iter() {
         if matches(child) {
             return Some(child.clone());
@@ -103,8 +111,62 @@ fn text_content(node: &Handle) -> String {
     text
 }
 
+/// Elements that start a line of their own in [`lines`].
+const BLOCKS: [&str; 37] = [
+    "address", "article", "aside", "blockquote", "body", "br", "dd", "details", "dialog", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "html", "li", "main", "nav",
+    "ol", "p", "pre", "section", "summary", "table", "tr", "ul",
+];
+
+/// The text below `node` as a reader sees it, line by line: every block (a
+/// heading, a paragraph, a table row, a line of a `<pre>`) is a line of
+/// its own with its whitespace collapsed. Scripts, styles, templates and
+/// drawings are left out, and so are blank lines.
+pub(crate) fn lines(node: &Handle) -> Vec<String> {
+    text_lines(node, false)
+}
+
+/// [`lines`] of markup whose own line breaks show (styled
+/// `white-space: pre-wrap`, which the markup alone doesn't say).
+pub(crate) fn pre_lines(node: &Handle) -> Vec<String> {
+    text_lines(node, true)
+}
+
+fn text_lines(node: &Handle, pre: bool) -> Vec<String> {
+    fn walk(node: &Handle, pre: bool, text: &mut String) {
+        for child in node.children.borrow().iter() {
+            match &child.data {
+                NodeData::Text { contents } if pre => text.push_str(&contents.borrow()),
+                // A line break in the source is a space on the page.
+                NodeData::Text { contents } => text.extend(contents.borrow().chars().map(|c| if c.is_whitespace() { ' ' } else { c })),
+                NodeData::Element { .. } => {
+                    let name = tag(child).unwrap_or_default();
+                    if matches!(name, "script" | "style" | "template" | "noscript" | "svg" | "head") {
+                        continue;
+                    }
+                    let block = BLOCKS.contains(&name);
+                    if block {
+                        text.push('\n');
+                    }
+                    walk(child, pre || name == "pre", text);
+                    if block {
+                        text.push('\n');
+                    } else if matches!(name, "td" | "th") {
+                        // Cells of a row stay apart.
+                        text.push(' ');
+                    }
+                }
+                _ => walk(child, pre, text),
+            }
+        }
+    }
+    let mut text = String::new();
+    walk(node, pre || tag(node) == Some("pre"), &mut text);
+    text.lines().map(collapse).filter(|line| !line.is_empty()).collect()
+}
+
 /// Whitespace runs as one space, trimmed.
-fn collapse(text: &str) -> String {
+pub(crate) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -548,5 +610,21 @@ mod tests {
         ));
         assert!(page.markdown.starts_with("word word"), "{}", page.markdown);
         assert!(page.markdown.ends_with("[Next](https://cdn.example.org/v2/page)\nx"), "{}", page.markdown);
+    }
+
+    #[test]
+    fn markup_reads_as_the_lines_of_text_it_shows() {
+        let page = parse(
+            "<title>T</title><style>p { color: red }</style><h1>Type  error\n at /</h1><p>one<br>two <b>bold</b>er</p>\
+             <table><tr><th>Key:</th><td>value</td></tr></table><pre>fn a() {\n    b &amp; c\n}</pre>\
+             <script>var no = 1</script><div><span>in</span><span>line</span></div>",
+        );
+        assert_eq!(lines(&page), ["Type error at /", "one", "two bolder", "Key: value", "fn a() {", "b & c", "}", "inline"]);
+        // A `<pre>` itself, and markup styled to keep its line breaks.
+        let pre = find(&page, &|node| tag(node) == Some("pre")).unwrap();
+        assert_eq!(lines(&pre), ["fn a() {", "b & c", "}"]);
+        let wrapped = parse("<div>Error: boom\n    at a (x.js:1:2)</div>");
+        assert_eq!(lines(&wrapped), ["Error: boom at a (x.js:1:2)"]);
+        assert_eq!(pre_lines(&wrapped), ["Error: boom", "at a (x.js:1:2)"]);
     }
 }

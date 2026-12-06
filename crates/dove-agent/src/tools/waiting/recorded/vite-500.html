@@ -1,0 +1,26 @@
+        <!DOCTYPE html>
+        <html lang="en">
+          <head>
+            <meta charset="UTF-8" />
+            <title>Error</title>
+            <script type="module">
+              const error = {"message":"connect ECONNREFUSED 127.0.0.1:5432","stack":"    at BasicMinimalPluginContext.transformIndexHtml (/app/vite.config.js:4:9)\n    at BasicMinimalPluginContext.\u003canonymous> (/app/node_modules/vite/dist/node/chunks/node.js:34638:27)","frame":"","plugin":"shop-data"}
+              try {
+                const { ErrorOverlay } = await import("/@vite/client")
+                document.body.appendChild(new ErrorOverlay(error))
+              } catch {
+                const h = (tag, text) => {
+                  const el = document.createElement(tag)
+                  el.textContent = text
+                  return el
+                }
+                document.body.appendChild(h('h1', 'Internal Server Error'))
+                document.body.appendChild(h('h2', error.message))
+                document.body.appendChild(h('pre', error.stack))
+                document.body.appendChild(h('p', '(Error overlay failed to load)'))
+              }
+            </script>
+          </head>
+          <body>
+          </body>
+        </html>

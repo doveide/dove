@@ -275,6 +275,159 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     `filter` runs matching tests only and `command` runs a command of the model's. In the IDE
     it builds the configuration selected in the run configuration menu and shows the run in
     the Build pane and its diagnostics in Problems (Stop stops the agent's run).
+  - **Programs that stop for a person** — `service` `start` and `wait`, and `bash`, end when
+    the program they wait on is waiting for someone, and the result says for what, so the agent
+    acts on it like on any failure instead of sitting out a timeout. Other waits don't look yet:
+    `build` (its builds, checks and test runs go through dove's own runners), `debug`, `browser`
+    and `computer`. A program's dialogs (Windows) and a web app that is up and broken are the
+    two entries after this one.
+    - *A question.* A program that printed a question (`Continue? [y/N]`, `Password:`, `Press
+      any key`, a last line ending in `?`, `:` or `>`) and is blocked reading the answer is a
+      prompt after a second without output or work. The result quotes the question and says to
+      answer it with `service send`, or to run the program again so that it doesn't ask; the
+      service's card reads `waiting for input`, the question its last line, until the answer is
+      sent. The read is seen on Windows as a read waiting on the pipe dove holds to the
+      program's stdin, on Linux in `/proc/<pid>/task/<tid>/syscall`, on macOS in the pipe's
+      state; on Linux and macOS a process stopped for the terminal counts too. Where it can't
+      be seen (a shell's `read` under Git Bash, Node everywhere) the same is said as a guess,
+      after five seconds without output or work, and only of a line that asks by its words: a
+      choice, a key to press, a password, or a line left unfinished on a question mark. A label
+      or a REPL's prompt (`Uploading: `, `sqlite> `) is no question there. Once an answer was
+      sent, only what the program prints after it is read for a question: the answered one
+      stays on screen, and what it prints next lands on its line (`Continue? [y/N]
+      Deploying...`, a pipe echoes no line end), without asking again. A choice with words
+      after it on its line is no question either.
+    - *A silence.* A program with no output and no work for a minute is reported as stalled
+      (`stalled` on its card), once per silence. Work is CPU time and new processes in the
+      program's own tree (on Linux and macOS its process group: a process that left the group
+      is not counted; where a process can't be asked, nothing is concluded). A program that
+      waits on another machine, a database or a lock does none, and looks the same as one that
+      is stuck. So a stall is news, not an error: the program is left running, `wait` again
+      keeps waiting, a wait that was given a `timeout` lasts that long whatever the silence,
+      and a service that passed its readiness check is never stalled (idle is what a server
+      is).
+    - *`bash`*, which has no stdin to answer on: a program that asks there reads the end of
+      its input, and when it fails for that the result names the question it asked. For an
+      agent that has `service`, a command found waiting on the terminal (Linux, macOS) is
+      stopped, its question quoted, and a command that looks like it asks, or that looks
+      stalled on a call that set no `timeout`, isn't held until the default one kills it: the
+      call ends saying so and the command keeps running as a service named after its program,
+      to `service wait` for, read or stop. Without `service` (a flow's Run command node, an
+      agent given `bash` alone) nobody could do that, and the command runs to its end or its
+      timeout as before. A test or build run kept as a service has passed nothing yet: it
+      comes back whole, not as its summary lines, and doesn't count as a passed check.
+    - An agent that can't get past a question asks the user with `ask`, quoting it: the
+      session shows as needing you, and the dock's toast and the system notification say the
+      question (for every `ask`: the question itself, where they used to show what its first
+      choice implies).
+  - **Dialogs of a program an agent runs** (Windows) — the same waits list the top-level
+    windows of the program's processes four times a second, whatever the program prints
+    meanwhile, and a dialog ends the wait: a message box, the C runtime's assertion or `abort`
+    box, a task dialog, a "save changes?" box, an installer's wizard page. A window is one when
+    it is a dialog box (window class `#32770`), a page of a Windows Installer package, or a
+    window with a title bar that keeps the window it belongs to disabled; it ends the wait once
+    it has stood for a second, has a button that can be pressed and shows no progress bar,
+    whether or not the rest of the program still works or prints (a message box over a render
+    loop, or over a server that keeps logging). A window only framed like a dialog (a title bar
+    with neither a minimize nor a maximize box, which is all a toolkit's own dialog says of
+    itself) counts on the same terms once the program has also been quiet and done no work for
+    a second. The program's own main window is not a dialog, whatever its frame: the window
+    that belongs to no other and was the program's only titled window when it came up (a
+    program whose main window is a dialog box with its own buttons and fields, a small fixed
+    window). Such a window ends a wait only when it is a dialog box that holds nothing but
+    labels and the standard answers (OK, Cancel, Yes, No, Retry, …: a program that is nothing
+    but its message box) or that shows a text to read and not to edit (an installer's licence
+    page). A splash screen, a tooltip, a console, a tool palette and anything hidden or
+    minimized never do. The result names the window by the id the `computer` tool takes and has
+    its title, its text (labels, group titles, text boxes such as a licence; never a password
+    box) and its buttons by name with the default one marked: read from the window's controls,
+    and through UI Automation where the window draws them itself (a task dialog, a toolkit).
+    With it comes a picture of that window alone, printed by the window itself, so it is right
+    where the window is covered or off-screen too; the model gets it and the chat shows it
+    under the call. The service's card reads `waiting for a click` and ends on a line with the
+    dialog's title, text and buttons. The result says to get the button that fits pressed, with
+    the `computer` tool where the agent has it (`{"op": "click", "window": …, "element": "<the
+    button's name>"}`, which presses it without the pointer or the focus; which button is the
+    agent's to decide, the default is only marked) and by the user where it hasn't, or to stop
+    the program, then to fix what the dialog reports and run again, and to `ask` the user when
+    only they can decide. A dialog is reported once for what it says: `service list`, `logs`
+    and a later `wait` say it is still up without ending on it again, and a dialog that came up
+    while nobody waited ends the next wait. A window already reported is reported again when
+    its buttons change (a wizard's next page), or when its text changed and still says the same
+    two seconds later, and five times at most while it is up: a text that keeps changing (a
+    countdown, a live value) ends no wait. A box shown again is news again. A read of a window
+    that didn't answer is never compared with one of a window that did. A report of a question
+    or a silence is kept apart, still once per silence. For an agent that has `service`, a
+    `bash` command that puts up a dialog keeps running as a service, whatever its `timeout`, so
+    the dialog can still be answered; without `service` (a flow's Run command node, an agent
+    given `bash` alone) it is stopped once the dialog has stood for ten seconds over a program
+    that printed nothing and did no work all the while, and the result has what the dialog
+    said. A dialog the program closes itself sooner (a UI test's own, a message box that times
+    out) lets it run on. Reading a window holds a wait for half a second at most, and
+    never past the wait's own end. A window that doesn't answer (its program is hung, or busy
+    for seconds at a time) is asked once, for a fifth of a second: its labels and buttons are
+    read all the same (Windows keeps them), the result says the window did not answer and to
+    stop the program, and no picture is taken. What can't be seen, and what is said instead:
+    - Windows' administrator prompt (User Account Control) is drawn by the system on a desktop
+      of its own, for whichever program asked: dove can't read it, answer it or tell whose it
+      is. A program waiting for it is reported as stalled, a minute in.
+    - A dialog of a program that runs as administrator when dove doesn't is read (title, text,
+      buttons), but Windows lets dove neither take its picture nor press its buttons; the result
+      says so, and to stop the program or `ask` the user.
+    - The "System Error" box Windows itself shows for a program that can't load a DLL is not a
+      window of the program, and is not looked at.
+    - A program whose only window is a dialog box with fields or buttons of its own that also
+      asks a question (an installer whose first page is neither a licence nor a plain question)
+      is taken for the program's main window: it is reported as stalled, a minute in.
+    - A window only framed like a dialog, of a program that keeps printing: the frame alone is
+      not enough, so it is not read.
+    - macOS and Linux: no window is looked at (macOS has no computer use yet, Linux no window
+      listing here). A program stopped at a dialog there is reported as stalled, a minute in.
+    - The `debug` tool's waits look for neither dialogs nor questions yet.
+  - **Web apps that are up and broken** — a port that answers and a page that loaded are not
+    yet an app that works, and the agent is told when it isn't. `service` `start` with
+    `ready_port` asks the server for `/` (one `GET`, on localhost) once the port answers and
+    says the first response in the line that says it is ready (`GET http://localhost:5173/ → 200
+    OK`; a redirect with where it goes, followed once when it stays on the same server), and so
+    does `restart`. A start readied by `ready_log`, or with no check, sends nothing, and
+    `ready_http: false` keeps a `ready_port` start from asking (a database, a custom TCP
+    server); `restart` takes it too, and keeps the start's otherwise. A 5xx fails the start,
+    though the service keeps running: the result has the status
+    and the readable part of the error page (the message out of the scripts of Vite's and
+    Next.js's error pages, the text of Express's, Django's and Flask's, a JSON error's message;
+    eight lines at most), and its card reads `serves 500`; its port answered, so like a ready
+    service it is never reported stalled. A 502, 503 or 504 is asked for again until the start's
+    timeout (a proxy whose upstream is still coming up, a server that answers 503 while it
+    starts), and fails the start only if it is still the answer then; a 500 fails it at once. A
+    4xx is said with what its body says and is no failure (an API with no page at `/`). Only an error's
+    body is read: a page that works is known by its status, though its body never ends (a
+    stream). A port that speaks something else is ready as before, decided from the bytes it
+    sends back: one that speaks TLS or only HTTP/2 is named as such; one that answers something
+    that isn't HTTP, or closes the connection, is ready with a note that names the request dove
+    made and `ready_http: false`; one that sends nothing is given up on a second after the
+    service last worked (a dev server compiling its first page is waited for, 20 s at most),
+    and is ready with a note that says how long the request went unanswered and names
+    `ready_http: false`. A
+    server that closes the connection without an answer and exits within half a second was
+    killed by its first request: the start says it exited right after that request, with its
+    last output.
+    Every result of a `browser` op on a page ends with what went wrong on it since the last
+    result, said once: uncaught exceptions with their place (one thrown again and again is said
+    once, with how often), the page itself or a script of it that failed to load or answered an
+    error status, a dev server's error overlay (Vite's, Next.js's, webpack-dev-server's: the
+    message, the file and the line it points at; waited for up to 0.8 s after a failure, told
+    once per page load) and a page left blank by a failure (no text and nothing that takes up
+    room, in the page or in its components' shadow trees). What went wrong before the tab moved
+    on is listed as the page before's. A failed op (a `wait` that timed out, a `click` on
+    nothing) carries them too. The same lines name each dialog the tool answered so the page
+    could go on (`alert`, `confirm`, `prompt`, `beforeunload`): its kind, its text and the
+    answer given, in order. `console` and `network` still list everything. Only a page of this
+    machine (a file, a blank tab dove opened, or served from localhost or a loopback address) is
+    asked what it shows and comes with the line that tells the agent to fix it: of any other
+    site the same lines are marked as the page's own words, with no instruction, after the
+    local page's. Whether a line is of a local page is decided when it happens, so what another
+    site did stays marked after the tab went on to localhost; a blank page that another page
+    opened is that page's.
   - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
     `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
     `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the
@@ -330,11 +483,25 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     chat shows them.
   - **Queue and steer** — a prompt sent while a turn runs never interrupts it: it waits and
     runs as a turn of its own once the turn ends (after a stop or a failure it stays in the
-    conversation without running). *Send now* steers instead: the message is delivered at the
-    next step boundary, calls of the current batch that haven't started are skipped, and a
-    pending approval is declined.
+    conversation without running). Ctrl+Enter, or *Send now* on a queued prompt, steers
+    instead: the message is delivered at the next step boundary, calls of the current batch
+    that haven't started are skipped, and a pending approval is declined. While a turn runs
+    the composer says which is which: its hint names the two keys as the keymap binds them
+    ("Enter queues", "Ctrl+Enter steers"; ⌘⏎ on macOS), and the send button sits beside Stop
+    as Queue, which is what Enter does then, with the key that steers in its tooltip. Each
+    message sent meanwhile shows its state above the input: **Queued** (it waits for the turn
+    to end), **Steering** (it is in the turn and goes in when the tool call that runs ends,
+    or the reply being written), **Delivered** once the agent's loop has taken it into a turn
+    that goes on, until an agent's own work goes on from it (a reply, its thinking, a tool
+    call; a notice such as a failed compaction does not count), and **Not read** when the
+    turn was stopped or failed first, also after the loop took it but before the agent
+    answered: the message stays in the conversation, and the agent reads it with your next
+    one. During a Flock flow's run a steer goes to the run's agents; with none of them
+    running it is Queued and starts the next run. The loop says which of these happened
+    (`Event::Deferred`), so no label is a guess.
   - **One composer** — everywhere you write to an agent is the chat's composer: the watch
-    view's lead, the orchestration view's steer input (`@worker` offered as you type) and its
+    view's agent (the lead, or a worker on its tab), the orchestration view's steer input
+    (`@worker` offered as you type) and its
     answers to a worker's question, the desktop dock's "Steer …" field and the field under a
     review thread. Each takes files by the paperclip, a drop or a paste, pasted images (as
     thumbnails), and dictation (the mic, or Ctrl+Space held), with the chat's keys; the
@@ -539,16 +706,38 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   one scroll, with Keep and Undo per change; a tab jumps to its file) or File (its current
   contents with the agent's caret and name flag), its live transcript
   (the chat's work logs, prose, diagrams and images) or an activity feed, its pending
-  approval, and a composer that steers the lead. A Flock run adds a tab per agent ("Flock
+  approval, and a composer that writes to the agent shown: it steers the lead, and on a
+  worker's tab ("Message Worker…") the worker gets the message on the bus while it runs,
+  or its lead revives it with the message (`task` with `resume`) once it finished. A Flock
+  run adds a tab per agent ("Flock
   (lead)", then the workers, running ones first, each with a status dot and its model);
   a worker's tab shows its own transcript and edits, loaded from the saved session when it
   finished before dove saw it. Clicking a row of the Flock card opens its agent's tab.
   Following moves to the agent's newest edit (Diff opens to its line); Pop out moves the view
   into a window of its own.
+  - **Comments while you watch** — the Diff takes review comments as Changes does: the
+    lane's + on a line, a drag down the lane, C, or Comment on a change's or a selection's
+    bar opens a thread addressed to the agent shown, with the review bar under the diff
+    (Send, Send now, Keep) and the same keys. They are the change's own threads, one
+    review whichever views show it: a comment written here is in Changes on that agent's
+    change as you write it, and the other way round; both can send in the same turn and
+    each thread gets its own answer. The agent gets a comment while it is still working (a
+    steer; a worker on the bus) and answers in the thread; the answer lands there whichever
+    agent's tab shows by then, with the view popped out, or closed. While you write a
+    comment in the diff, or have lines of it selected, Following leaves the diff where it
+    is; it goes to the agent's next edit once you are done.
+  - **Ask about the lines you picked** — select lines of the diff (drag down the line
+    numbers) and press Ask Flock on the selection's bar (Ctrl+I; the button names the agent
+    shown): the lines go into that agent's composer as a chip ("client.rs L19-20"), and
+    the composer takes the keys for your question. Sending delivers the question with the
+    lines, their file and their numbers (`Lines 19-20 of src/client.rs:` and the code;
+    removed lines as `Before the change, …`), to the agent that made the change, whichever
+    agent block has the focus. Each agent's tab has its own composer: what you wrote or
+    quoted for one agent waits on its tab while you look at another's.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
-  replay from `dove.db` and the chat goes on where it was (a turn dove closed during says it
-  was interrupted; its agents show as interrupted). The block's ⋯ menu ("Chat history",
+  replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
+  interrupted, see below). The block's ⋯ menu ("Chat history",
   also in the palette) and `/resume` typed in the composer (`/resume text` filters as you
   type, Enter opens the highlighted chat) list the project's earlier Flock chats, newest
   first: title (else the first prompt), last activity, model and message count, with a
@@ -561,6 +750,36 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   stays in the history. A restored or emptied block starts Flock at once, as a new
   block does, so the model pill and mode switch work before the first prompt; a reopened
   transcript's ages read from when its messages were sent.
+- **Interrupted sessions** — a session that was working when dove closed or crashed is not a
+  failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
+  in the Flock card, the Running agents popover, the Agents manager and the Orchestration
+  view, whose counts read "2 interrupted"; the desktop dock says "N interrupted · Resume in
+  Dove"; never "failed" or "done", and no failure notification). **Resume** is one action on the
+  session, offered in a line over its composer, on its row of the popover and in the manager's
+  details (on a worker's too, where it resumes the lead): the lead's turn goes on from its
+  saved transcript with nothing new asked, and every agent that was running goes on from its
+  own transcript with the assignment it had and the tasks it held, each bringing back the
+  agents it had started itself. An agent goes on as it was started: on the same model, with
+  the output it was asked for, and one that works in its own copy of the project in that
+  same copy, which stays as it was with every edit it had made (and still waits for your
+  review, where it did). An agent whose earlier edits can't be put back is not started
+  again: the chat says which one and where its change is. In a flow, Resume starts at the
+  agent that answers you: a command or an "Ask me first" before it ran when you sent the
+  prompt and doesn't run again; when that agent's own turn was over and nothing could go on
+  (an agent the flow started after it), the chat says the rest of the run was not resumed,
+  and nothing after that agent runs again. Sending a message instead takes the chat on by
+  hand: the lead is told which agents were cut off and can revive them, and Resume is not
+  offered again. What you stopped yourself (Stop, closing the block, Kill) stays stopped,
+  with agents still running or not; chats saved by a dove from before Resume never come
+  back interrupted, since it saved no record of what dove's closing cut off. While another
+  dove has the same chat open (a second dove started beside the first, `flock --resume`)
+  its agents are running there: the chat says so and offers no Resume here. A Resume that
+  can't start (no model is signed in) says why and stays on offer. Settings › Models & roles
+  › **Resume interrupted agents** (`resume_interrupted_agents` in `settings.json`, off by
+  default) resumes them without asking as soon as dove reopens their chat; a chat that dove
+  closed on again while it went on by itself (a crash it may have caused) waits for Resume
+  instead and says why, until a turn of it ends. A chat on a flow that runs without a lead
+  can't go on from where it stopped; it says so, and the prompt runs it again.
 - **Flock card** — while agents run, the chat shows a row per working agent (name, role,
   what it is doing, a status chip, how long it has run; nested agents indented), the
   finished ones on one line beside the latest agent message (a result reads as its first
@@ -671,6 +890,21 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Go to type definition** and **Go to implementation** (Go menu, right-click menu,
     palette): one place opens; several (a trait's implementations) list in the references
     popover.
+  - **The hover card**: resting the pointer on a name shows what the server says about it,
+    and on a squiggle the problem with its quick fixes and Explain. It opens only while
+    nothing else is open over the code: not with a menu, the references list, quick fixes,
+    rename, the breakpoint editor or a completion list (in the pane beside it either), nor
+    with the palette, Settings or another sheet or popover of the window's top strip and
+    dock open; one of them opening closes a card that is up. What is open and not on
+    screen (a list left in a tab that is no longer in front) holds nothing back. The
+    pane's popovers take the pointer: the code under them is not hovered, and the wheel
+    over them does not scroll it. The card stays while the pointer goes from the name
+    into the card, and closes when the pointer moves on, on a press or a turn of the
+    wheel outside the card, and on any key (text composed through an input method counts
+    as one); a key pressed while the card is still on its way cancels it. While the
+    debugger is paused, a card showing a variable's value stays through the keys that
+    step or continue (F10, F11, F5), so the value can be watched; a card with no value
+    closes on them like on any key.
   - **The registry** (`crates/dove-lsp/servers.toml`) is data, not code: each language's
     file globs and servers in order of preference; each server's program, arguments,
     version flag, root markers, initialization options, workspace settings and install
@@ -818,8 +1052,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Applying your own suggestion on a thread already sent tells the agent to drop it, and
   Undo sends it again. Keep (also Ctrl+Y) asks first while comments were never sent or
   answers never checked. Review all on an agent's Changes card and Review diff on the
-  dashboard open this view on that session's change; Show full on a work log's edit opens it
-  on that edit alone. The same diff surface is the watch view's Diff, the Git view's
+  dashboard open this view on that session's change: the agent's own (the one its watch
+  view shows, with the same comments) until it hands work to workers, then "Flock and its
+  workers' change", which has a review of its own beside each agent's in the menu above
+  the diff. A pane open on the agent's change when it first hands work out moves on to
+  everyone's, unless you commented there: then it stays and says where the other is. Show
+  full on a work log's edit opens it on that edit alone. The same diff surface is the watch view's Diff, the Git view's
   Changes and an isolated worker's Review diff.
 - **Flow board** (palette: Flow board) — the Flow view (the board and its card pane):
   the project's work as cards in Backlog / In

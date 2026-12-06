@@ -1,4 +1,4 @@
-# Release: dove for macOS and Linux
+# Release: dove for macOS, Linux and Windows
 
 ## macOS
 
@@ -36,20 +36,71 @@ The script downloads and verifies the AppImage builder and runtime, then writes
 matching `dove.debug` symbols. See [Install on Linux](../../README.md#install-on-linux) for
 launch and desktop integration instructions.
 
+## Windows
+
+On x64 Windows, with the MSVC toolchain the build needs anyway and
+[Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or newer (`winget install JRSoftware.InnoSetup`):
+
+```powershell
+tools\release\bundle-windows.ps1   # target\windows: the setup, .zip, .pdb.zip, SHA256SUMS
+```
+
+`bundle-windows.ps1` builds the release binary and compiles `windows/dove.iss` into
+`dove-<version>-x64-setup.exe`; `dove-<version>-x64.zip` is `dove.exe` alone and
+`dove-<version>-x64.pdb.zip` its `dove.pdb`. To repackage an existing build without rebuilding,
+pass `-Binary path\to\dove.exe`. What the setup does and why it installs for all users is at the
+top of `dove.iss`; its `AppId` is what lets a newer setup upgrade an older install, so it never
+changes.
+
+`windows\smoke-test.ps1` checks those files for real: `dove.exe` imports no C or C++ runtime DLL,
+the zipped `dove.exe` and `dove.pdb` give a crash log with source lines, the setup installs,
+upgrades over a running dove, follows its PATH and desktop tasks and uninstalls with nothing left,
+and `dove --version` typed in a terminal prints there. It installs into `C:\Program Files\dove`
+and removes it again, so it wants an elevated prompt and refuses to run on a machine where dove
+is installed. The release workflow runs it before it uploads anything.
+
+Without `WINDOWS_SIGNING_DLIB` nothing is signed, and SmartScreen warns whoever runs the setup.
+With it, `dove.exe`, the uninstaller and the setup are signed with
+[Azure Trusted Signing](https://learn.microsoft.com/azure/artifact-signing/) (now called
+Artifact Signing); the script's header has the variables. `windows\signing-client.ps1` fetches
+what they point at: Microsoft's signing client, a pinned version checked against its SHA-256, and
+the `metadata.json`. To set it up for releases:
+
+1. In Azure, create an Artifact Signing account, validate the identity that will show as the
+   publisher, and create a Public Trust certificate profile.
+2. Register an app in Microsoft Entra ID, create a client secret for it, and give it the
+   **Artifact Signing Certificate Profile Signer** role on the certificate profile.
+3. Add the six `AZURE_*` secrets below. The next tag's Windows job then fetches the signing
+   client, signs, and fails if signing fails. Only the two steps that sign see the secrets,
+   after the build.
+
 ## Cutting a release
 
-1. Set `version` in the workspace `Cargo.toml`, commit.
+1. Set `version` in the workspace `Cargo.toml` and run `cargo check`, so `Cargo.lock` carries the
+   new version too (every build here uses `--locked`). Commit both.
 2. `git tag v0.2.0 && git push origin v0.2.0`.
 
 The [release workflow](../../.github/workflows/release.yml) checks the tag against the workspace
-version, builds on macOS (Apple Silicon), Ubuntu 22.04 (x86-64), and Ubuntu 24.04 (ARM64), then
-publishes all packages and their checksums in one GitHub Release. For a stable tag, it also
+version, builds on macOS (Apple Silicon), Ubuntu 22.04 (x86-64), Ubuntu 24.04 (ARM64) and Windows
+Server 2022 (x64), then publishes all packages and their checksums in one GitHub Release: the
+macOS `.dmg`, `.zip` and `.dSYM.zip`, the Linux tarballs and AppImages, and the Windows setup,
+`.zip` and `.pdb.zip`. For a stable tag, it also
 writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
 [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
 is a pre-release and leaves the cask alone.
 
-Pull requests that change release tooling also build and smoke-test the x86-64 packages on
-Ubuntu 22.04. The packages are workflow artifacts only; pull requests do not publish releases.
+**Nothing is published unless every job passes**, the Windows smoke test included: a release
+without its Windows files is not wanted. That test starts the built dove and talks to it (its
+`--version`, the automation pipe, the crash log), so a change to those could pass CI and then
+fail at the tag, where a fix needs a new tag. The workflow's pull-request `paths` therefore list
+those parts of dove along with the build settings: a pull request that touches them runs the
+packaging and the smoke tests before it merges. When a smoke test comes to depend on something
+new, add its path there.
+
+Pull requests that change release tooling, or those paths, build and smoke-test the x86-64
+packages on Ubuntu 22.04 and the Windows packages on Windows Server 2022. The packages are
+workflow artifacts only (`release-linux-x86_64`, `release-windows`), there to download and try
+before a tag; pull requests do not publish releases and are never signed.
 
 ## Secrets
 
@@ -61,7 +112,13 @@ Ubuntu 22.04. The packages are workflow artifacts only; pull requests do not pub
 | `APPLE_NOTARY_KEY` | Base64 of an App Store Connect API key (`.p8`) for `notarytool`. |
 | `APPLE_NOTARY_KEY_ID` | That key's ID. |
 | `APPLE_NOTARY_ISSUER_ID` | The App Store Connect issuer ID. |
+| `AZURE_TENANT_ID` | The Entra ID tenant of the app that signs the Windows release. Unset: unsigned `dove.exe` and setup. |
+| `AZURE_CLIENT_ID` | That app's client ID. |
+| `AZURE_CLIENT_SECRET` | A client secret of that app. |
+| `AZURE_SIGNING_ENDPOINT` | The Artifact Signing account's regional endpoint, e.g. `https://eus.codesigning.azure.net`. |
+| `AZURE_SIGNING_ACCOUNT` | The Artifact Signing account's name. |
+| `AZURE_SIGNING_PROFILE` | The certificate profile's name. |
 
-The four Apple secrets go together. Ad-hoc releases open only after the user approves them
-(Homebrew installs clear the quarantine flag in the cask's `postflight`); notarized ones open
-normally, and the cask drops that step on its own.
+The four Apple secrets go together, and so do the six Azure ones. Ad-hoc releases open only after
+the user approves them (Homebrew installs clear the quarantine flag in the cask's `postflight`);
+notarized ones open normally, and the cask drops that step on its own.

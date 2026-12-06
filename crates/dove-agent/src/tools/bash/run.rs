@@ -1,4 +1,5 @@
-//! Runs one command to its end: exit, timeout or abort.
+//! Runs one command to its end: exit, timeout, abort, or the moment it
+//! stops for a person.
 
 use std::{
     io::Read,
@@ -13,7 +14,11 @@ use super::{
     sink::Sink,
     tree::{ProcessTree, Spawned},
 };
-use crate::tools::ToolCx;
+use crate::tools::{
+    ToolCx,
+    service::Running,
+    waiting::{Limits, Lookout, WaitReason},
+};
 
 /// How often the loop checks the deadline, the abort signal and the shell.
 const POLL: Duration = Duration::from_millis(20);
@@ -26,6 +31,9 @@ const DRAIN: Duration = Duration::from_millis(750);
 /// Output this recent at a timeout means the command was still working.
 const FLOWING: Duration = Duration::from_secs(3);
 const CHUNK: usize = 16 * 1024;
+/// How much of the end of the output is kept at hand, to read the last
+/// line of a command gone quiet.
+const RECENT: usize = 1024;
 
 pub(crate) enum End {
     Exited(ExitStatus),
@@ -36,7 +44,21 @@ pub(crate) enum End {
         quiet: Duration,
         any_output: bool,
     },
+    /// It stopped for a person. It was stopped for good, unless it runs
+    /// on ([`Ran::live`]).
+    Waiting(WaitReason),
     Aborted,
+}
+
+/// How a command is watched for a stop for a person, where somebody can
+/// take it over when it does (a session's `bash`, for an agent that has
+/// `service`).
+#[derive(Clone, Copy)]
+pub(crate) struct Watch {
+    pub limits: Limits,
+    /// A plain stall ends the call too. Not when the call named its own
+    /// timeout: its caller said how long to wait.
+    pub stall: bool,
 }
 
 pub(crate) struct Ran {
@@ -47,11 +69,27 @@ pub(crate) struct Ran {
     pub stopped: Option<Option<usize>>,
     /// What the command started in all (Windows only).
     pub spawned: Option<Spawned>,
+    /// The command itself, when it was left running ([`End::Waiting`]).
+    pub live: Option<Running>,
 }
 
 /// Spawns `command` (already prepared with [`super::tree::prepare`]) and
 /// feeds its merged output to `sink` and `cx.progress` until it ends.
-pub(crate) fn execute(mut command: Command, limit: Option<Duration>, cx: &ToolCx, sink: &mut Sink, program: &str) -> Result<Ran, String> {
+///
+/// Without `watch` that is its exit, `limit`, an abort or a dialog it puts
+/// up (Windows) and leaves up over an idle program for ten seconds, which
+/// nobody can answer once the call is over: the command is stopped. With
+/// it, a command found waiting for an answer nobody can give (its stdin
+/// is closed) is stopped; one that only looks that way, looks stalled or
+/// shows a dialog is left running and handed back ([`Ran::live`]).
+pub(crate) fn execute(
+    mut command: Command,
+    limit: Option<Duration>,
+    cx: &ToolCx,
+    sink: &mut Sink,
+    program: &str,
+    watch: Option<Watch>,
+) -> Result<Ran, String> {
     let mut child = command.spawn().map_err(|error| format!("Could not start {program}: {error}"))?;
     let tree = match ProcessTree::adopt(&child) {
         Ok(tree) => tree,
@@ -63,7 +101,20 @@ pub(crate) fn execute(mut command: Command, limit: Option<Duration>, cx: &ToolCx
     };
     let started = Instant::now();
     let rx = read_pipes(&mut child);
-    let mut output = Output { rx, decoders: [Decoder::default(), Decoder::default()], open: true, last: None };
+    let mut output = Output { rx, decoders: [Decoder::default(), Decoder::default()], open: true, last: None, recent: String::new() };
+    // A dialog is looked for wherever the command runs; a question or a
+    // silence ends the call only where somebody can take the command over
+    // (`watch`).
+    let keep = watch.is_some();
+    let stall = watch.is_some_and(|watch| watch.stall);
+    let lookout = Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits));
+    // Stopping is surer than keeping: a dialog has to stand for a while
+    // over an idle program first, so one the program closes itself goes.
+    let mut lookout = if keep { lookout } else { lookout.stopping() };
+    // Whether a silence may still end the wait: not once one was found
+    // and let pass.
+    let mut guessing = keep;
+    let mut kept = false;
 
     let end = loop {
         output.wait(POLL, cx, sink);
@@ -86,9 +137,45 @@ pub(crate) fn execute(mut command: Command, limit: Option<Duration>, cx: &ToolCx
                 break End::Aborted;
             }
         }
+        // A dialog first, on its own clock: it counts whatever the command
+        // prints. Nobody can press its button once this call is over: the
+        // command goes on as a service where there is one, else it is
+        // stopped, like a question nobody can answer.
+        let quiet = output.last.map_or(started.elapsed(), |last| last.elapsed());
+        if let Some(reason) = lookout.dialog(&tree, quiet, limit.map(|limit| started + limit)) {
+            reason.said();
+            if keep {
+                kept = true;
+            } else {
+                tree.kill();
+            }
+            break End::Waiting(reason);
+        }
+        if guessing
+            && lookout.due(quiet)
+            && let Some(reason) = lookout.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
+        {
+            match reason {
+                WaitReason::Prompt { reading: true, .. } if keep => {
+                    tree.kill();
+                    break End::Waiting(reason);
+                }
+                WaitReason::Stalled { .. } if !stall => {}
+                _ if keep => {
+                    kept = true;
+                    break End::Waiting(reason);
+                }
+                _ => guessing = false,
+            }
+        }
     };
     let elapsed = started.elapsed();
     let spawned = tree.spawned();
+    if kept {
+        output.finish(cx, sink);
+        let live = Running { child, tree, started, output: output.rx };
+        return Ok(Ran { end, elapsed, stopped: None, spawned, live: Some(live) });
+    }
 
     let mut stopped = None;
     if matches!(end, End::Exited(_)) {
@@ -110,7 +197,7 @@ pub(crate) fn execute(mut command: Command, limit: Option<Duration>, cx: &ToolCx
     output.drain(DRAIN, cx, sink);
     output.finish(cx, sink);
     reap(&mut child);
-    Ok(Ran { end, elapsed, stopped, spawned })
+    Ok(Ran { end, elapsed, stopped, spawned, live: None })
 }
 
 /// One reader thread per pipe; chunks arrive tagged with the pipe's index,
@@ -148,6 +235,8 @@ struct Output {
     open: bool,
     /// When output last arrived.
     last: Option<Instant>,
+    /// The end of the output, about [`RECENT`] bytes of it.
+    recent: String,
 }
 
 impl Output {
@@ -189,6 +278,14 @@ impl Output {
     fn deliver(&mut self, index: usize, bytes: &[u8], cx: &ToolCx, sink: &mut Sink) {
         self.last = Some(Instant::now());
         let text = self.decoders[index].push(bytes);
+        self.recent.push_str(&text);
+        if self.recent.len() > 2 * RECENT {
+            let mut cut = self.recent.len() - RECENT;
+            while !self.recent.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.recent.drain(..cut);
+        }
         emit(&text, cx, sink);
     }
 

@@ -5,6 +5,7 @@
 pub mod compaction;
 pub mod context;
 pub mod entries;
+pub(crate) mod owner;
 pub mod store;
 pub mod title;
 #[cfg(test)]

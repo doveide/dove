@@ -71,6 +71,11 @@ pub fn non_interactive_env() -> impl Iterator<Item = (&'static str, &'static str
 /// environment, and with the session's scratch folder (made here) as its
 /// temp folder: `TMPDIR`, `TMP`, `TEMP`, and `/tmp` in Git Bash. The caller
 /// adds the call's own environment, which wins.
+///
+/// Git Bash gets the folder in its line only, never in the environment it
+/// starts with: the first Git Bash process running takes `/tmp` for all of
+/// the user's from its own `TMP`, and a session's folder is gone when the
+/// session is, leaving every later one without a `/tmp`.
 pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratch>) -> Command {
     let scratch = scratch.filter(|scratch| scratch.ensure());
     let mut command = match scratch {
@@ -78,7 +83,7 @@ pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratc
         _ => shell.command(line),
     };
     command.envs(non_interactive_env());
-    if let Some(scratch) = scratch {
+    if let Some(scratch) = scratch.filter(|_| !shell.is_git_bash()) {
         command.envs(scratch.env());
     }
     command

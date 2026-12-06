@@ -761,7 +761,8 @@ impl ReviewThreads {
     fn working_line(&self, thread: &Thread, t: &Tokens, cx: &mut Context<Self>) -> Option<Div> {
         let id = thread.id;
         let agent = thread.addressed_to.clone()?;
-        let flight = self.flight_of(id);
+        let doc = self.doc.read(cx);
+        let flight = doc.flight_of(id);
         let activity = flight.and_then(|flight| flight.activity(cx)).unwrap_or_else(|| "working".to_string());
         let since = flight.and_then(|flight| flight.working);
         let stoppable = flight.is_some_and(|flight| flight.stoppable());

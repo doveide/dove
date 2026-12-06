@@ -63,7 +63,9 @@ use windows::{
 };
 
 use super::{
-    Node, Rect, TreeLimits, View, WindowInfo, downscale_rgb,
+    Node, Rect, TreeLimits, View, WindowInfo,
+    dialog::{self, Contents, Control, Part, Picture, TopWindow},
+    downscale_rgb,
     driving::{self, DriveGuard, Driving, HeadsUp, Target},
     find_by_name, fit_scale, format_windows, hotkey,
     keys::{self, Chord, Key},
@@ -99,12 +101,19 @@ pub(super) fn run(args: &Json, cx: &ToolCx, cleared: &Mutex<Option<isize>>) -> T
     result.unwrap_or_else(util::err)
 }
 
-/// Per-monitor DPI awareness on this thread for the op.
+/// A DPI awareness on this thread for the op: per-monitor, so that sizes
+/// are the screen's pixels.
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
 impl DpiScope {
     fn enter() -> Self {
         Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+
+    /// The awareness of window `h` itself: sizes as its program counts
+    /// them.
+    fn of(h: HWND) -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::GetWindowDpiAwarenessContext(h)) })
     }
 }
 
@@ -292,8 +301,8 @@ fn icon_png(h: HWND) -> Option<Vec<u8>> {
     }
 }
 
-/// The top-level windows, front to back.
-fn windows() -> Vec<WindowInfo> {
+/// Every top-level window's handle, front to back.
+fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
         let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
         list.push(h);
@@ -303,6 +312,12 @@ fn windows() -> Vec<WindowInfo> {
     unsafe {
         let _ = EnumWindows(Some(collect), LPARAM((&raw mut handles) as isize));
     }
+    handles
+}
+
+/// The top-level windows, front to back.
+fn windows() -> Vec<WindowInfo> {
+    let handles = top_level();
     let foreground = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) };
     let me = unsafe { GetCurrentProcessId() };
     let mut names: HashMap<u32, String> = HashMap::new();
@@ -490,73 +505,88 @@ fn focus_for_typing(uia: &Uia, window: &WindowInfo, element: Option<&str>, role:
 
 // ---- capture ----
 
+/// `bitmap` (`width`×`height`, selected into no DC) as top-down RGBA,
+/// opaque.
+unsafe fn bits(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let rows = unsafe { GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS) };
+    if rows != height {
+        return None;
+    }
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Some(pixels)
+}
+
+/// The pixels of `area` (screen pixels) of window `h`, whose window rect
+/// is `outer`, as the window prints itself: also where it is covered or
+/// off-screen. `None` when it doesn't print.
+fn print(h: HWND, outer: Rect, area: Rect) -> Option<(u32, u32, Vec<u8>)> {
+    if outer.is_empty() || area.is_empty() {
+        return None;
+    }
+    let pixels = unsafe {
+        let screen = GetDC(None);
+        let memory = CreateCompatibleDC(Some(screen));
+        let bitmap = CreateCompatibleBitmap(screen, outer.w, outer.h);
+        let previous = SelectObject(memory, bitmap.into());
+        let printed = PrintWindow(h, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
+        SelectObject(memory, previous);
+        let pixels = if printed { bits(memory, bitmap, outer.w, outer.h) } else { None };
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(memory);
+        ReleaseDC(None, screen);
+        pixels?
+    };
+    let (ox, oy) = ((area.x - outer.x).max(0) as usize, (area.y - outer.y).max(0) as usize);
+    let w = (area.w as usize).min(outer.w as usize - ox.min(outer.w as usize));
+    let h = (area.h as usize).min(outer.h as usize - oy.min(outer.h as usize));
+    let mut cropped = Vec::with_capacity(w * h * 4);
+    for row in oy..oy + h {
+        let start = (row * outer.w as usize + ox) * 4;
+        cropped.extend_from_slice(&pixels[start..start + w * 4]);
+    }
+    // A composed surface PrintWindow couldn't render is black.
+    (w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0])).then_some((w as u32, h as u32, cropped))
+}
+
 /// The pixels of `area` (screen pixels) as RGBA: printed from `window`
 /// (whose window rect is `outer`) when given, else copied from the screen.
 fn capture(window: Option<(HWND, Rect)>, area: Rect) -> Result<(u32, u32, Vec<u8>)> {
-    unsafe fn bits(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let rows = unsafe { GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS) };
-        if rows != height {
-            return None;
-        }
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        Some(pixels)
-    }
     if area.is_empty() {
         return Err("Nothing to capture: the area is empty.".into());
+    }
+    if let Some((h, outer)) = window
+        && let Some(printed) = print(h, outer, area)
+    {
+        return Ok(printed);
     }
     unsafe {
         let screen = GetDC(None);
         let memory = CreateCompatibleDC(Some(screen));
-        let result = (|| {
-            if let Some((h, outer)) = window {
-                let bitmap = CreateCompatibleBitmap(screen, outer.w, outer.h);
-                let previous = SelectObject(memory, bitmap.into());
-                let printed = PrintWindow(h, memory, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT)).as_bool();
-                SelectObject(memory, previous);
-                let pixels = if printed { bits(memory, bitmap, outer.w, outer.h) } else { None };
-                let _ = DeleteObject(bitmap.into());
-                if let Some(pixels) = pixels {
-                    let (ox, oy) = ((area.x - outer.x).max(0) as usize, (area.y - outer.y).max(0) as usize);
-                    let w = (area.w as usize).min(outer.w as usize - ox.min(outer.w as usize));
-                    let h = (area.h as usize).min(outer.h as usize - oy.min(outer.h as usize));
-                    let mut cropped = Vec::with_capacity(w * h * 4);
-                    for row in oy..oy + h {
-                        let start = (row * outer.w as usize + ox) * 4;
-                        cropped.extend_from_slice(&pixels[start..start + w * 4]);
-                    }
-                    // A composed surface PrintWindow couldn't render is black.
-                    if w > 0 && h > 0 && !cropped.as_chunks::<4>().0.iter().all(|p| p[..3] == [0, 0, 0]) {
-                        return Ok((w as u32, h as u32, cropped));
-                    }
-                }
-            }
-            let bitmap = CreateCompatibleBitmap(screen, area.w, area.h);
-            let previous = SelectObject(memory, bitmap.into());
-            let copied = BitBlt(memory, 0, 0, area.w, area.h, Some(screen), area.x, area.y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
-            SelectObject(memory, previous);
-            let pixels = copied.ok().and_then(|()| bits(memory, bitmap, area.w, area.h));
-            let _ = DeleteObject(bitmap.into());
-            pixels.map(|pixels| (area.w as u32, area.h as u32, pixels)).ok_or_else(|| "Can't read the screen.".to_owned())
-        })();
+        let bitmap = CreateCompatibleBitmap(screen, area.w, area.h);
+        let previous = SelectObject(memory, bitmap.into());
+        let copied = BitBlt(memory, 0, 0, area.w, area.h, Some(screen), area.x, area.y, ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0));
+        SelectObject(memory, previous);
+        let pixels = copied.ok().and_then(|()| bits(memory, bitmap, area.w, area.h));
+        let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory);
         ReleaseDC(None, screen);
-        result
+        pixels.map(|pixels| (area.w as u32, area.h as u32, pixels)).ok_or_else(|| "Can't read the screen.".to_owned())
     }
 }
 
@@ -1374,6 +1404,272 @@ fn describe_chord(chord: &Chord) -> String {
     if chord.repeat > 1 { format!("{chord_text}×{}", chord.repeat) } else { chord_text }
 }
 
+// ---- another program's dialogs ----
+
+/// The top-level windows of the processes `pids` (ascending), front to
+/// back. Costs a listing of the desktop's windows; nothing is asked of
+/// the programs themselves.
+pub(super) fn windows_of(pids: &[u32]) -> Vec<TopWindow> {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX},
+    };
+    top_level()
+        .into_iter()
+        .filter_map(|h| {
+            let pid = pid_of(h);
+            pids.binary_search(&pid).ok()?;
+            let (style, ex_style, owner, visible, minimized) = unsafe {
+                (
+                    GetWindowLongW(h, GWL_STYLE) as u32,
+                    GetWindowLongW(h, GWL_EXSTYLE) as u32,
+                    GetWindow(h, GW_OWNER).ok().filter(|owner| !owner.0.is_null()),
+                    IsWindowVisible(h).as_bool(),
+                    IsIconic(h).as_bool(),
+                )
+            };
+            let mut outer = RECT::default();
+            let sized = unsafe { GetWindowRect(h, &raw mut outer) }.is_ok() && !rect(outer).is_empty();
+            Some(TopWindow {
+                id: h.0 as isize,
+                pid,
+                class: class(h),
+                title: title(h),
+                shown: visible && !minimized && sized,
+                caption: style & WS_CAPTION.0 == WS_CAPTION.0,
+                sizes: style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0,
+                tool: ex_style & WS_EX_TOOLWINDOW.0 != 0,
+                owned: owner.is_some(),
+                modal: owner.is_some_and(|owner| !unsafe { IsWindowEnabled(owner) }.as_bool()),
+            })
+        })
+        .collect()
+}
+
+/// Whether window `id` is still up.
+pub(super) fn is_open(id: isize) -> bool {
+    let h = hwnd(id);
+    unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
+}
+
+/// Child controls read of one window at most.
+const MAX_CONTROLS: usize = 300;
+/// How long one question to a window may take. A window that lets it
+/// pass is asked nothing more.
+const ANSWER_MS: u32 = 200;
+
+/// Questions to another program's window, within one deadline for all of
+/// them and until the first that isn't answered: a program that is hung,
+/// or busy for seconds at a time, holds a read for [`ANSWER_MS`] once.
+struct Asking {
+    until: Instant,
+    /// The window didn't answer (or Windows knows it to be hung): it is
+    /// asked nothing more.
+    silent: bool,
+}
+
+impl Asking {
+    /// For a read of window `h` that ends by `until`. The first question
+    /// costs the window nothing, and tells whether it answers at all.
+    fn of(h: HWND, until: Instant) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, WM_NULL};
+        let mut asking = Self { until, silent: unsafe { IsHungAppWindow(h) }.as_bool() };
+        asking.send(h, WM_NULL, 0, 0);
+        asking
+    }
+
+    /// `message` sent to `h`: its answer; `None` when it wasn't asked or
+    /// didn't answer in time.
+    fn send(&mut self, h: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW},
+        };
+        let left = self.until.saturating_duration_since(Instant::now()).as_millis().min(u128::from(ANSWER_MS)) as u32;
+        if self.silent || left == 0 {
+            self.silent = true;
+            return None;
+        }
+        let mut answer = 0usize;
+        let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+        let answered = unsafe { SendMessageTimeoutW(h, message, WPARAM(wparam), LPARAM(lparam), flags, left, Some(&raw mut answer)) };
+        if answered.0 == 0 {
+            self.silent = true;
+            return None;
+        }
+        Some(answer)
+    }
+}
+
+/// The visible child controls of window `h`, in the window's own order.
+/// A label's or a button's text is what Windows itself keeps of it, read
+/// without asking the program; only a text box has to be asked.
+fn controls(h: HWND, asking: &mut Asking) -> Vec<Control> {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{EnumChildWindows, GetDlgCtrlID, WM_GETTEXT},
+    };
+    unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
+        list.push(h);
+        BOOL((list.len() < MAX_CONTROLS) as i32)
+    }
+    let mut children: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(collect), LPARAM((&raw mut children) as isize));
+    }
+    let mut buffer = vec![0u16; 4096];
+    children
+        .into_iter()
+        // Visible with every window above it: a wizard's other pages aren't.
+        .filter(|child| unsafe { IsWindowVisible(*child) }.as_bool())
+        .map(|child| {
+            let class = class(child);
+            let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
+            let len = match dialog::part(&class, style) {
+                Part::Button(_) | Part::Choice | Part::Text => unsafe { GetWindowTextW(child, &mut buffer) }.max(0) as usize,
+                Part::Box(_) => asking.send(child, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize).unwrap_or(0),
+                Part::Secret | Part::Progress | Part::Holder | Part::Other => 0,
+            };
+            Control {
+                class,
+                style,
+                id: unsafe { GetDlgCtrlID(child) },
+                text: String::from_utf16_lossy(&buffer[..len.min(buffer.len())]),
+                enabled: unsafe { IsWindowEnabled(child) }.as_bool(),
+            }
+        })
+        .collect()
+}
+
+/// UI Automation for reading a dialog while a wait looks at its program:
+/// an instance of its own, which gives a window half a second to answer
+/// where [`UIA`], the `computer` tool's, gives it five.
+static WATCHING: LazyLock<Result<Uia, String>> = LazyLock::new(|| unsafe {
+    CoIncrementMTAUsage().map_err(|error| format!("Can't start COM: {error}"))?;
+    let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+        .map_err(|error| format!("Can't start UI Automation: {error}"))?;
+    if let Ok(second) = automation.cast::<IUIAutomation2>() {
+        let _ = second.SetConnectionTimeout(500);
+        let _ = second.SetTransactionTimeout(500);
+    }
+    Ok(Uia { automation, elements: Mutex::default() })
+});
+
+/// What window `id` says and offers, read by `until`: from its child
+/// controls, and what those don't say (a task dialog draws its text
+/// itself, a toolkit's window everything) from its UI Automation tree.
+///
+/// A window that doesn't answer its first question, or any later one, is
+/// asked nothing more: its labels and buttons are read all the same (they
+/// are Windows' to say), and [`Contents::unanswered`] says the rest is
+/// missing. UI Automation is asked only of a window that answered every
+/// question, with half a second for each of its own.
+pub(super) fn read_dialog(id: isize, until: Instant) -> Option<Contents> {
+    use windows::Win32::UI::WindowsAndMessaging::{DC_HASDEFID, DM_GETDEFID};
+    let h = hwnd(id);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        return None;
+    }
+    let mut asking = Asking::of(h, until);
+    let controls = controls(h, &mut asking);
+    // Only a dialog box answers `DM_GETDEFID`; to another window the
+    // message number means something of its own.
+    let default = (class(h) == "#32770").then(|| asking.send(h, DM_GETDEFID, 0, 0)).flatten();
+    let default = default.filter(|answer| (answer >> 16) as u32 & 0xFFFF == DC_HASDEFID).map(|answer| (answer & 0xFFFF) as i32);
+    let mut contents = dialog::from_controls(&controls, default);
+    if !contents.complete() && !asking.silent && Instant::now() < until {
+        let _com = ComScope::enter();
+        let automated = WATCHING.as_ref().ok().and_then(|uia| {
+            let root = unsafe { uia.automation.ElementFromHandle(h) }.ok()?;
+            read_tree(uia, &root).ok()
+        });
+        if let Some(tree) = automated {
+            contents = contents.with(dialog::from_tree(&tree));
+        }
+    }
+    contents.unanswered = asking.silent;
+    Some(contents)
+}
+
+/// Window `id` alone as it prints itself, as a PNG; `None` when it
+/// doesn't print.
+pub(super) fn picture(id: isize) -> Option<Picture> {
+    let h = hwnd(id);
+    let outer = |h| {
+        let mut outer = RECT::default();
+        unsafe { GetWindowRect(h, &raw mut outer) }.ok().map(|()| rect(outer)).filter(|outer| !outer.is_empty())
+    };
+    // On screen: the window, and the frame drawn of it (a border for
+    // resizing isn't).
+    let (screen, visible) = {
+        let _dpi = DpiScope::enter();
+        (outer(h)?, frame(h))
+    };
+    // A window that isn't DPI aware prints itself at its own size, not
+    // at the size the screen shows it scaled to.
+    let _dpi = DpiScope::of(h);
+    let own = outer(h)?;
+    let scale = f64::from(own.w) / f64::from(screen.w);
+    let scaled = |pixels: i32| (f64::from(pixels) * scale).round() as i32;
+    let area = Rect {
+        x: own.x + scaled(visible.x - screen.x),
+        y: own.y + scaled(visible.y - screen.y),
+        w: scaled(visible.w),
+        h: scaled(visible.h),
+    };
+    let (w, ht, rgba) = print(h, own, area)?;
+    let (width, height, rgb) = downscale_rgb(w, ht, &rgba, fit_scale(w, ht));
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header().and_then(|mut writer| writer.write_image_data(&rgb)).ok()?;
+    Some(Picture { png: png.into(), width, height })
+}
+
+/// Whether process `pid` runs at a higher integrity level than this one:
+/// as administrator, when dove doesn't. Windows then lets its windows be
+/// listed and their text be read, but not printed or driven.
+pub(super) fn outranks(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel},
+        System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    /// The integrity level of `process`: 0x2000 medium, 0x3000 high.
+    unsafe fn level(process: HANDLE) -> Option<u32> {
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(process, TOKEN_QUERY, &raw mut token) == 0 {
+                return None;
+            }
+            // u64s, so that the label in it is aligned.
+            let mut buffer = [0u64; 16];
+            let mut len = 0u32;
+            let read = GetTokenInformation(token, TokenIntegrityLevel, buffer.as_mut_ptr().cast(), size_of_val(&buffer) as u32, &raw mut len);
+            CloseHandle(token);
+            if read == 0 {
+                return None;
+            }
+            let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+            let parts = u32::from(*GetSidSubAuthorityCount(sid));
+            (parts > 0).then(|| *GetSidSubAuthority(sid, parts - 1))
+        }
+    }
+    // SAFETY: handles opened and closed here; the buffer is as large as said.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let theirs = level(process);
+        CloseHandle(process);
+        matches!((theirs, level(GetCurrentProcess())), (Some(theirs), Some(ours)) if theirs > ours)
+    }
+}
+
 // ---- clipboard ----
 
 struct Clipboard;
@@ -1466,6 +1762,17 @@ mod tests {
 
     use super::*;
     use crate::tools::{Tool, computer::ComputerTool, testing::Harness};
+
+    /// A process outranks dove only at a higher integrity level, which
+    /// one dove started the usual way never has.
+    #[test]
+    fn a_process_at_this_integrity_level_does_not_outrank_dove() {
+        assert!(!outranks(std::process::id()));
+        assert!(!outranks(u32::MAX), "a process that can't be asked");
+        assert!(windows_of(&[]).is_empty());
+        let soon = Instant::now() + Duration::from_millis(100);
+        assert!(!is_open(0) && read_dialog(0, soon).is_none() && picture(0).is_none());
+    }
 
     /// A WinForms window of our own, small, in the primary screen's top
     /// right corner (notifications pop up in the bottom one): a notes box,

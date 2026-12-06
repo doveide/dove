@@ -111,6 +111,19 @@ pub fn init(cx: &mut App) {
     });
 }
 
+/// Whether `keystroke` continues or steps the program being debugged, by
+/// the keys bound now: F5, F10, F11 and Shift+F11 unless the keymap says
+/// otherwise.
+pub fn steps(keystroke: &Keystroke, window: &Window) -> bool {
+    let actions: [&dyn Action; 4] = [&StartDebugging, &StepOver, &StepInto, &StepOut];
+    actions.into_iter().any(|action| {
+        window
+            .bindings_for_action(action)
+            .iter()
+            .any(|binding| binding.match_keystrokes(std::slice::from_ref(keystroke)) == Some(false))
+    })
+}
+
 /// Run `f` on the workspace in the active window.
 fn with_active_workspace(cx: &mut App, f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static) {
     let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else {

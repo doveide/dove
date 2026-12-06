@@ -111,6 +111,14 @@ pub fn service_status(pid: u32, cx: &App) -> Option<FeedStatus> {
     global.tabs.read(cx).find(pid).map(|feed| feed.status())
 }
 
+/// What the agent service with process id `pid` waits for now, as its
+/// card's state: asked of the service, so a card drawn when it stopped for
+/// a person says so only while it still does.
+pub fn service_waits(pid: u32, cx: &App) -> Option<dove_agents::ServiceState> {
+    let global = cx.try_global::<ToolWatchGlobal>()?;
+    global.tabs.read(cx).find(pid).and_then(|feed| feed.waits())
+}
+
 /// What a Flock session started now gives the app to watch.
 pub fn watch(cx: &mut App) -> Watch {
     let browser = crate::browser_live::watch(cx);

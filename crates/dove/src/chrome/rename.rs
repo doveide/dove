@@ -18,6 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::{
+    chrome::floating::{self, Afloat},
     lsp::{self, LspDocument, RenameTarget},
     motion,
     project::NoticeLevel,
@@ -56,6 +57,7 @@ pub struct RenamePopover {
     anchor: Point<Pixels>,
     closed: bool,
     _input_events: Subscription,
+    afloat: Afloat,
 }
 
 impl EventEmitter<RenameEvent> for RenamePopover {}
@@ -93,6 +95,7 @@ impl RenamePopover {
             anchor,
             closed: false,
             _input_events: input_events,
+            afloat: floating::enter(floating::Kind::Rename, window, cx),
         }
     }
 
@@ -210,11 +213,6 @@ impl Render for RenamePopover {
 
 /// The popover anchored where it belongs, above the pane's content.
 pub fn overlay(popover: &Entity<RenamePopover>, cx: &App) -> impl IntoElement + use<> {
-    deferred(
-        anchored()
-            .position(popover.read(cx).anchor())
-            .snap_to_window_with_margin(px(8.))
-            .child(popover.clone()),
-    )
-    .with_priority(1)
+    let rename = popover.read(cx);
+    floating::layer(&rename.afloat, rename.anchor(), popover.clone())
 }

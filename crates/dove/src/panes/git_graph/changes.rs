@@ -194,7 +194,7 @@ impl ChangesPanel {
             // The flight bar's chip names the file at the top.
             SurfaceEvent::InView | SurfaceEvent::State => cx.notify(),
             // Comments are written in the Changes view, which keeps reviews.
-            SurfaceEvent::Selection | SurfaceEvent::Comment { .. } => {}
+            SurfaceEvent::Selection | SurfaceEvent::Comment { .. } | SurfaceEvent::Ask { .. } => {}
         }
     }
 

@@ -18,11 +18,15 @@
 //! Flock flow keeps its [`FlowView`] (the flow and its run) from the
 //! backend's `Event::Flow`s.
 
+mod delivery;
 mod flow_view;
 
+pub use delivery::{Delivery, Route, Sent};
 pub use flow_view::{FlowView, RunView, clock, usd};
 #[cfg(test)]
 pub use flow_view::Finished;
+
+use delivery::Deliveries;
 
 use std::{
     cell::RefCell,
@@ -39,6 +43,7 @@ use dove_agents::{
     AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer,
     GuardFiring, GuardSuggestion, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel,
     RunId, StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
+    auto_resume::AutoResumed,
     mcp::{self, McpServer},
 };
 use gpui_kit::*;
@@ -261,7 +266,7 @@ impl AgentStore {
     /// Start a Flock session in `cwd`. The session exists at once; one
     /// that can't start shows as `Status::Failed` with a notice.
     pub fn start(&mut self, agent: &AgentInfo, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<AgentSession> {
-        self.start_session(agent, cwd, None, None, cx)
+        self.start_session(agent, cwd, None, None, false, cx)
     }
 
     /// [`Self::start`], reopening the saved session `resume` (Flock's, by
@@ -273,7 +278,22 @@ impl AgentStore {
         resume: Option<Arc<str>>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        self.start_session(agent, cwd, resume, None, cx)
+        self.start_session(agent, cwd, resume, None, false, cx)
+    }
+
+    /// [`Self::start_resumed`] for a block dove reopens by itself (the chat
+    /// its saved layout names): with Settings › Models & roles › Resume
+    /// interrupted agents on, what dove's closing cut off goes on without
+    /// being asked.
+    pub fn start_restored(
+        &mut self,
+        agent: &AgentInfo,
+        cwd: PathBuf,
+        resume: Option<Arc<str>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let resumes_itself = resume.is_some() && crate::settings::Settings::load().resume_interrupted_agents;
+        self.start_session(agent, cwd, resume, None, resumes_itself, cx)
     }
 
     /// [`Self::start`] on the Flock flow `flow` rather than the one the
@@ -285,7 +305,7 @@ impl AgentStore {
         flow: FlowChoice,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        self.start_session(agent, cwd, None, Some(flow), cx)
+        self.start_session(agent, cwd, None, Some(flow), false, cx)
     }
 
     fn start_session(
@@ -294,10 +314,15 @@ impl AgentStore {
         cwd: PathBuf,
         resume: Option<Arc<str>>,
         flow: Option<FlowChoice>,
+        resumes_itself: bool,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
         let capture = self.capture.clone();
-        let session = cx.new(|cx| AgentSession::new(agent.clone(), cwd, resume, flow, capture, cx));
+        let session = cx.new(|cx| {
+            let mut session = AgentSession::new(agent.clone(), cwd, resume, flow, capture, cx);
+            session.resumes_itself = resumes_itself;
+            session
+        });
         let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
             match event {
                 AgentSessionEvent::Activity => {
@@ -335,7 +360,8 @@ impl AgentStore {
         session
     }
 
-    /// End `session` and drop it from the list. Its backend gets `Close`.
+    /// End `session` on purpose and drop it from the list: its backend
+    /// stops what runs, then closes (so nothing reopens as interrupted).
     pub fn close(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
         let id = session.entity_id();
         let before = self.sessions.len();
@@ -481,6 +507,11 @@ pub(crate) fn automation_state(cx: &App) -> serde_json::Value {
                 "cwd": session.cwd(),
                 "status": format!("{:?}", session.status()),
                 "busy": session.is_busy(),
+                "subagents": session
+                    .subagents()
+                    .iter()
+                    .map(|agent| serde_json::json!([agent.name, format!("{:?}", agent.status)]))
+                    .collect::<Vec<_>>(),
                 "flow": flow,
             })
         })
@@ -510,7 +541,8 @@ pub enum AgentSessionEvent {
     Activity,
     /// The session started or stopped needing the user.
     NeedsYouChanged,
-    /// [`AgentSession::queue`] changed.
+    /// [`AgentSession::queue`] changed, or where a message sent while the
+    /// agent worked stands ([`AgentSession::deliveries`]).
     QueueChanged,
     /// A compaction started, finished or failed ([`AgentSession::compacting`],
     /// [`AgentSession::compactions`]).
@@ -622,6 +654,9 @@ pub struct AgentSession {
     /// Prompts waiting for the running turn (or compaction) to end, oldest
     /// first; the first is sent when the session goes idle.
     queue: Vec<QueuedPrompt>,
+    /// Messages handed to the agent while it worked, until it goes on from
+    /// them: steers in its loop, prompts out of the queue.
+    deliveries: Deliveries,
     /// A prompt was sent and the backend has not reported a status since:
     /// the next queued prompt waits for that turn.
     prompt_pending: bool,
@@ -661,6 +696,17 @@ pub struct AgentSession {
     /// Guards drafted from the user's corrections, oldest first (where they
     /// stand now is the [`GuardLibrary`](crate::guards::GuardLibrary)'s).
     suggestions: Vec<GuardSuggestion>,
+    /// dove reopened this chat by itself and the user has interrupted
+    /// sessions resume by themselves: once it reports
+    /// [`Status::Interrupted`], it is resumed (once), unless the last time
+    /// it went on by itself was cut off too ([`Self::reopened`]).
+    resumes_itself: bool,
+    /// Where sessions dove resumed by itself are marked; `None` without an
+    /// agent directory.
+    auto_resume: Option<AutoResumed>,
+    /// This session is marked as resumed by itself: the end of its turn
+    /// clears that.
+    auto_resumed: bool,
     events_task: Option<Task<()>>,
 }
 
@@ -690,6 +736,7 @@ impl AgentSession {
         let mut this = Self::blank(info, cwd.clone());
         // Known before the backend says so: the block's saved layout names it.
         this.session_id = resume.clone();
+        this.auto_resume = dove_agents::native::agent_dir().map(|dir| AutoResumed::new(&dir));
         // `None` runs the flow the project resolves to (flow-design.md §2.4);
         // the chat's chip switches it later with `Command::SetFlow`.
         let options = StartOptions { cwd, model: None, resume, flow };
@@ -764,6 +811,7 @@ impl AgentSession {
             tool_started: HashMap::new(),
             user_items: 0,
             queue: Vec::new(),
+            deliveries: Deliveries::default(),
             prompt_pending: false,
             compactions: Vec::new(),
             compacting: None,
@@ -782,6 +830,9 @@ impl AgentSession {
             flow: None,
             guards: Vec::new(),
             suggestions: Vec::new(),
+            resumes_itself: false,
+            auto_resume: None,
+            auto_resumed: false,
             events_task: None,
         }
     }
@@ -872,6 +923,22 @@ impl AgentSession {
     /// Prompts waiting for the running turn to end, oldest first.
     pub fn queue(&self) -> &[QueuedPrompt] {
         &self.queue
+    }
+
+    /// Messages sent while the agent worked that its loop has not taken yet,
+    /// or took and has not answered yet, oldest first.
+    pub fn deliveries(&self) -> &[Sent] {
+        self.deliveries.list()
+    }
+
+    /// A steer waits for a tool call that runs (else for the reply being
+    /// written): the loop takes it when its step ends.
+    pub fn steer_waits_for_tool(&self) -> bool {
+        self.deliveries.list().iter().any(|sent| sent.state == Delivery::Steering)
+            && self.tool_started.keys().any(|id| {
+                let item = self.index.get(id).map(|&ix| &self.items[ix]);
+                matches!(item, Some(Item::Tool(call)) if call.status == ToolStatus::Running)
+            })
     }
 
     /// Finished compactions, oldest first.
@@ -1284,14 +1351,109 @@ impl AgentSession {
         self.pending_composer_text.take()
     }
 
+    /// What dove's closing cut off, while the session waits to be resumed;
+    /// `None` once it goes on.
+    pub fn interruption(&self) -> Option<Interruption> {
+        (self.status == Status::Interrupted && !self.prompt_pending && self.is_live()).then(|| Interruption {
+            agents: self.subagents.iter().filter(|agent| agent.status == Status::Interrupted).count(),
+        })
+    }
+
+    /// Go on from where dove's closing stopped the session: its own turn
+    /// and every agent under it, in one action.
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        self.resume_core();
+        self.flush(cx);
+    }
+
+    fn resume_core(&mut self) {
+        if self.interruption().is_some() && self.send_core(Command::Resume) {
+            // Until the backend answers, as after a prompt.
+            self.prompt_pending = true;
+            self.outbox.push(AgentSessionEvent::StatusChanged);
+        }
+    }
+
+    /// The first status of a reopened chat. With Resume interrupted agents
+    /// on, dove reopened it by itself and it is interrupted: it goes on by
+    /// itself, marked until a turn of it ends. Interrupted with that mark
+    /// still set, it was cut off again while it went on by itself, and
+    /// what it ran may be why: it waits for the user and says so, so a
+    /// crash doesn't repeat on every start.
+    fn reopened(&mut self) {
+        let resumes_itself = std::mem::take(&mut self.resumes_itself);
+        if self.status != Status::Interrupted {
+            return;
+        }
+        // (Whoever resumes it, the turn's end clears the mark.)
+        self.auto_resumed = match (&self.auto_resume, &self.session_id) {
+            (Some(marks), Some(id)) => marks.marked(id),
+            _ => false,
+        };
+        if !resumes_itself {
+            return;
+        }
+        if self.auto_resumed {
+            self.push_item(Item::Notice {
+                id: "auto-resume-held".into(),
+                level: ItemNoticeLevel::Warning,
+                text: "Not resumed by itself: dove closed again while this chat last went on by itself, and what it \
+                       ran may be why. Resume when you're ready."
+                    .into(),
+            });
+            return;
+        }
+        // Without its mark, nothing would stop a crash from repeating.
+        let (Some(marks), Some(id)) = (&self.auto_resume, &self.session_id) else { return };
+        if let Err(error) = marks.mark(id) {
+            log::warn!("can't mark session {id} as resumed by itself, so it isn't: {error}");
+            return;
+        }
+        self.auto_resumed = true;
+        self.resume_core();
+    }
+
+    /// A turn of the session ended: it is no longer going on by itself.
+    fn unmark_auto_resumed(&mut self) {
+        self.auto_resumed = false;
+        if let (Some(marks), Some(id)) = (&self.auto_resume, &self.session_id) {
+            marks.clear(id);
+        }
+    }
+
     /// Close the backend and stop listening to it.
     fn shut_down(&mut self, cx: &mut Context<Self>) {
         self.events_task = None;
-        if self.session.take().is_some() && !matches!(self.status, Status::Failed(_)) {
-            self.status = Status::Exited;
-            cx.emit(AgentSessionEvent::StatusChanged);
-            cx.notify();
+        self.close_core();
+        self.flush(cx);
+    }
+
+    /// The backend is ended on purpose ([`Self::end_core`]): nothing it had
+    /// will come back, so nothing waits for it (a block that stays open on
+    /// the closed session must not show a prompt as queued or a steer as on
+    /// its way).
+    fn close_core(&mut self) {
+        if !self.end_core() {
+            return;
         }
+        let waited = self.deliveries.clear();
+        if waited || !self.queue.is_empty() {
+            self.queue.clear();
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        }
+        if !matches!(self.status, Status::Failed(_)) {
+            self.status = Status::Exited;
+            self.outbox.push(AgentSessionEvent::StatusChanged);
+        }
+    }
+
+    /// End the backend on purpose: what runs is stopped first, so it is not
+    /// taken for work dove's closing cut off (dropping the session alone is
+    /// what dove quitting does). False when there was none.
+    fn end_core(&mut self) -> bool {
+        let Some(session) = self.session.take() else { return false };
+        let _ = session.send(Command::Cancel);
+        true
     }
 
     /// Emit what the outbox holds and redraw.
@@ -1312,7 +1474,7 @@ impl AgentSession {
             self.queue.push(QueuedPrompt { text, attachments });
             self.outbox.push(AgentSessionEvent::QueueChanged);
         } else {
-            self.dispatch(text, attachments, false);
+            self.dispatch(text, attachments, Route::Prompt);
         }
     }
 
@@ -1324,12 +1486,12 @@ impl AgentSession {
             return;
         }
         if self.is_working() {
-            self.dispatch(text, attachments, true);
+            self.dispatch(text, attachments, Route::Steer);
         } else if self.is_busy() && self.is_live() {
             self.queue.insert(0, QueuedPrompt { text, attachments });
             self.outbox.push(AgentSessionEvent::QueueChanged);
         } else {
-            self.dispatch(text, attachments, false);
+            self.dispatch(text, attachments, Route::Prompt);
         }
     }
 
@@ -1340,11 +1502,12 @@ impl AgentSession {
         }
         let next = self.queue.remove(0);
         self.outbox.push(AgentSessionEvent::QueueChanged);
-        self.dispatch(next.text, next.attachments, false);
+        self.dispatch(next.text, next.attachments, Route::Queue);
     }
 
-    /// Send a prompt (or a steer) and show it as a user item.
-    fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, steer: bool) -> bool {
+    /// Send a prompt (or a steer) by `route` and show it as a user item.
+    fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, route: Route) -> bool {
+        let steer = route == Route::Steer;
         let command = if steer {
             Command::Steer {
                 text: text.clone(),
@@ -1364,6 +1527,10 @@ impl AgentSession {
         }
         self.user_items += 1;
         let id: ItemId = format!("user-{}", self.user_items).into();
+        self.deliveries.sent(route, id.clone(), &text, attachments.len());
+        if steer {
+            self.outbox.push(AgentSessionEvent::QueueChanged);
+        }
         let ix = self.push_item(Item::User { id, text, attachments });
         self.outbox.push(AgentSessionEvent::ItemsAdded(ix..ix + 1));
         true
@@ -1419,6 +1586,7 @@ impl AgentSession {
         self.index.retain(|_, item| *item < ix);
         let index = &self.index;
         self.tool_started.retain(|id, _| index.contains_key(id));
+        self.deliveries.retain(|sent| index.contains_key(&sent.item));
         // Compactions and workers' edits of the dropped turns go with them.
         self.compactions.retain(|compaction| compaction.at < ix);
         if let Some(compacting) = &mut self.compacting {
@@ -1479,7 +1647,16 @@ impl AgentSession {
         let mut total = Applied::default();
         let first_message = self.messages.len();
         for event in batch.drain(..) {
-            let applied = self.apply(event, added_from);
+            let shown = self.items.len();
+            let mut applied = self.apply(event, added_from);
+            // An item of the agent's own work (not a notice, which the
+            // loop adds for a failed compaction or request, say): it goes
+            // on from what was delivered.
+            if self.items.len() > shown
+                && matches!(self.items.last(), Some(Item::Assistant { .. } | Item::Thinking { .. } | Item::Tool(_)))
+            {
+                applied.queue |= self.deliveries.agent_went_on();
+            }
             added_from = added_from.min(self.items.len());
             total.activity |= applied.activity;
             total.status |= applied.status;
@@ -1537,21 +1714,42 @@ impl AgentSession {
     fn apply(&mut self, event: Event, added_from: usize) -> Applied {
         let mut applied = Applied::default();
         match event {
-            Event::Status(status) => applied = self.set_status(status),
+            Event::Status(status) => {
+                let reopening = self.status == Status::Starting;
+                applied = self.set_status(status);
+                if reopening && self.status != Status::Starting {
+                    self.reopened();
+                } else if self.auto_resumed && matches!(self.status, Status::Idle | Status::Done | Status::Failed(_)) {
+                    // A turn of it ended: what it ran didn't take dove down.
+                    self.unmark_auto_resumed();
+                }
+            }
             Event::ItemAdded(item) => {
                 if let Some(&ix) = self.index.get(item.id()) {
                     applied.activity = self.replace_item(ix, item, added_from);
-                } else if let Item::User { text, id, .. } = &item
-                    && let Some(ix) = self.echoed_user_item(text)
-                {
-                    // The backend echoed a prompt dove already shows.
-                    self.index.insert(id.clone(), ix);
                 } else {
-                    if let Item::Tool(call) = &item {
-                        self.tool_started.insert(call.id.clone(), Instant::now());
-                        applied.activity = true;
+                    let echoed = match &item {
+                        Item::User { text, .. } => {
+                            let (shown, changed) = self.echoed_user_item(text);
+                            applied.queue = changed;
+                            shown
+                        }
+                        _ => None,
+                    };
+                    match echoed {
+                        // The backend echoed a prompt dove already shows:
+                        // its loop put the message into the conversation.
+                        Some(ix) => {
+                            self.index.insert(item.id().clone(), ix);
+                        }
+                        None => {
+                            if let Item::Tool(call) = &item {
+                                self.tool_started.insert(call.id.clone(), Instant::now());
+                                applied.activity = true;
+                            }
+                            self.push_item(item);
+                        }
                     }
-                    self.push_item(item);
                 }
             }
             Event::TextDelta { id, delta } => match self.index.get(&id) {
@@ -1646,7 +1844,15 @@ impl AgentSession {
             // A worker's own transcript (its approvals also reach this
             // session's approval desk, relayed): applied to the worker's
             // session once the batch is through.
-            Event::Worker { agent, event } => self.worker_inbox.push((agent, *event)),
+            Event::Worker { agent, event } => {
+                // An agent this one started goes on: a message passed on to
+                // them (a steer during a flow's run) has arrived.
+                if matches!(&*event, Event::ItemAdded(item) if !matches!(item, Item::User { .. })) {
+                    applied.queue = self.deliveries.a_worker_went_on();
+                }
+                self.worker_inbox.push((agent, *event));
+            }
+            Event::Deferred(deferred) => applied.queue = self.deliveries.deferred(&deferred),
             Event::WorkerTool { agent, call, held } => {
                 // The worker's transcript has the same call; this keeps its
                 // diff there even when the item arrives later. A replayed
@@ -1778,6 +1984,7 @@ impl AgentSession {
                     self.queue.clear();
                     applied.queue = true;
                 }
+                applied.queue |= self.deliveries.clear();
                 let failure = error.or_else(|| code.filter(|code| *code != 0).map(|code| format!("exited with code {code}")));
                 let status = match failure {
                     Some(message) => {
@@ -1800,12 +2007,20 @@ impl AgentSession {
         applied
     }
 
-    /// The latest user item, when it says `text` (a backend echoing a prompt).
-    fn echoed_user_item(&self, text: &str) -> Option<usize> {
-        self.items
-            .iter()
-            .rposition(|item| matches!(item, Item::User { .. }))
-            .filter(|&ix| matches!(&self.items[ix], Item::User { text: shown, .. } if shown.trim_end() == text.trim_end()))
+    /// The loop put a user message saying `text` into the conversation.
+    /// The item dove already shows it as, when it does: the oldest message
+    /// on its way that says so (delivered, or not read, with this), else
+    /// the latest user item when it says so. And whether what the composer
+    /// shows of the messages on their way changed.
+    fn echoed_user_item(&mut self, text: &str) -> (Option<usize>, bool) {
+        let (item, changed) = self.deliveries.echoed(text);
+        let shown = item.and_then(|item| self.index.get(item).copied()).or_else(|| {
+            self.items
+                .iter()
+                .rposition(|item| matches!(item, Item::User { .. }))
+                .filter(|&ix| matches!(&self.items[ix], Item::User { text: shown, .. } if shown.trim_end() == text.trim_end()))
+        });
+        (shown, changed)
     }
 
     /// Replace item `ix`; true when a tool started or ended.
@@ -1831,8 +2046,11 @@ impl AgentSession {
         let mut applied = Applied::default();
         // The backend answered the prompt sent last: its turn started (or
         // ended or failed already).
-        self.prompt_pending = false;
+        let answered = std::mem::take(&mut self.prompt_pending);
         if self.status == status {
+            // Said again (a Resume the backend couldn't start): what waited
+            // on its answer shows again.
+            applied.status = answered;
             return applied;
         }
         let was_working = self.is_working();
@@ -1846,6 +2064,12 @@ impl AgentSession {
             || status == Status::NeedsYou;
         self.status = status;
         applied.status = true;
+        // The turn is over (or never started): what the loop did not say
+        // it keeps is not on its way any more, and what a stopped or
+        // failed turn took but never answered was not read.
+        if !self.is_working() {
+            applied.queue = self.deliveries.turn_ended(matches!(self.status, Status::Idle | Status::Failed(_)));
+        }
         applied
     }
 }
@@ -1857,14 +2081,42 @@ pub fn is_running(status: &Status) -> bool {
 }
 
 /// The colour `design/NOTES.md` gives a status: clay while working, amber
-/// when it needs you, green when done, red when failed.
+/// when it needs you (an interrupted one waits for your Resume), green when
+/// done, red when failed.
 pub fn status_color(status: &Status, t: &Tokens) -> Hsla {
     match status {
         Status::Starting | Status::Working => t.accent,
-        Status::NeedsYou => t.warning,
+        Status::NeedsYou | Status::Interrupted => t.warning,
         Status::Done => t.status_done,
         Status::Failed(_) => t.danger,
         Status::Idle | Status::Exited => t.text_muted,
+    }
+}
+
+/// What dove's closing cut off in a session that waits to be resumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interruption {
+    /// How many of its agents were cut off with it.
+    pub agents: usize,
+}
+
+impl Interruption {
+    /// What happened, for the line that offers Resume.
+    pub fn line(self) -> String {
+        match self.agents {
+            0 => "Interrupted when dove closed".into(),
+            1 => "Interrupted when dove closed, with 1 agent at work".into(),
+            count => format!("Interrupted when dove closed, with {count} agents at work"),
+        }
+    }
+
+    /// What Resume does: one action for the session and its agents.
+    pub fn hint(self) -> String {
+        match self.agents {
+            0 => "Go on from where it stopped".into(),
+            1 => "Go on from where it stopped, with its agent".into(),
+            count => format!("Go on from where it stopped, with its {count} agents"),
+        }
     }
 }
 
@@ -2345,7 +2597,7 @@ fn describe(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use dove_agents::{ApprovalKind, ApprovalOption, InstallState, ToolCall, ToolKind};
+    use dove_agents::{ApprovalKind, ApprovalOption, Deferred, InstallState, ToolCall, ToolKind};
 
     use super::*;
     // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
@@ -2363,6 +2615,32 @@ pub(crate) mod tests {
             },
             PathBuf::from("."),
         )
+    }
+
+    /// Install a store that knows no agent and reads nothing from disk,
+    /// for what looks the global one up.
+    pub(crate) fn install_store(cx: &mut App) {
+        let store = cx.new(|_| AgentStore {
+            flock: None,
+            loading: false,
+            sessions: Vec::new(),
+            session_subscriptions: HashMap::new(),
+            mcp_servers: Vec::new(),
+            project: None,
+            mcp_task: None,
+            capture: CaptureTarget::new(),
+            panes: RefCell::new(Vec::new()),
+            _load: Task::ready(()),
+            _subscriptions: Vec::new(),
+        });
+        cx.set_global(GlobalAgentStore(store));
+    }
+
+    /// Apply `events` to the entity as the backend's batch: what it emits
+    /// reaches its subscribers.
+    pub(crate) fn feed(session: &Entity<AgentSession>, events: Vec<Event>, cx: &mut App) {
+        let mut batch = events;
+        session.update(cx, |session, cx| session.apply_batch(&mut batch, cx));
     }
 
     /// Apply `events` as one batch and return what it would emit.
@@ -2592,12 +2870,17 @@ pub(crate) mod tests {
 
     /// A session wired to a fake backend: the commands it sends come out
     /// of the returned receiver.
-    fn live_session() -> (AgentSession, smol::channel::Receiver<Command>) {
+    pub(crate) fn live_session() -> (AgentSession, smol::channel::Receiver<Command>) {
         let mut session = session();
         let (commands, sent) = smol::channel::unbounded();
         let (_, events) = smol::channel::unbounded();
         session.session = Some(dove_agents::Session::new(commands, events));
         (session, sent)
+    }
+
+    /// End `session`'s backend as closing its agent block does.
+    pub(crate) fn end(session: &Entity<AgentSession>, cx: &mut App) {
+        session.update(cx, |session, cx| session.shut_down(cx));
     }
 
     fn sent_texts(sent: &smol::channel::Receiver<Command>) -> Vec<String> {
@@ -2656,6 +2939,170 @@ pub(crate) mod tests {
         assert_eq!(shown, ["first", "second", "third"]);
     }
 
+    fn worker(name: &str, status: Status) -> Subagent {
+        Subagent {
+            id: name.into(),
+            name: name.into(),
+            task: "t".into(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: None,
+            node: None,
+        }
+    }
+
+    #[test]
+    fn an_interrupted_session_waits_for_one_resume() {
+        let (mut session, sent) = live_session();
+        let workers = vec![
+            worker("W1", Status::Interrupted),
+            worker("W2", Status::Interrupted),
+            worker("Old", Status::Done),
+        ];
+        deliver(&mut session, vec![Event::Subagents(workers), Event::Status(Status::Interrupted)]);
+        // Off (the default): nothing goes on until the user says so.
+        assert!(sent_texts(&sent).is_empty());
+        let cut = session.interruption().expect("it offers to resume");
+        assert_eq!(cut, Interruption { agents: 2 });
+        assert_eq!(cut.line(), "Interrupted when dove closed, with 2 agents at work");
+        assert_eq!(cut.hint(), "Go on from where it stopped, with its 2 agents");
+        assert!(!session.is_working(), "interrupted is not at work, nor failed");
+
+        // One command for the session and its workers; asked twice, it goes once.
+        session.resume_core();
+        session.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        assert_eq!(session.interruption(), None, "the offer is taken");
+        // A prompt typed before the backend answers waits its turn.
+        session.submit_core("and then this".into(), Vec::new());
+        assert!(sent_texts(&sent).is_empty());
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        assert_eq!(session.interruption(), None);
+
+        // Nothing to resume in a session that is not interrupted.
+        let (mut idle, sent) = live_session();
+        deliver(&mut idle, vec![Event::Status(Status::Idle)]);
+        idle.resume_core();
+        assert!(sent_texts(&sent).is_empty());
+        assert_eq!(Interruption { agents: 0 }.line(), "Interrupted when dove closed");
+        assert_eq!(Interruption { agents: 1 }.hint(), "Go on from where it stopped, with its agent");
+    }
+
+    #[test]
+    fn a_resume_the_backend_cannot_start_is_offered_again() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        session.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        assert!(session.is_busy() && session.interruption().is_none(), "it waits for the backend's answer");
+        session.outbox.clear();
+        // No model to run on: the backend says the session is interrupted still.
+        let emitted = deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert!(emitted.contains(&AgentSessionEvent::StatusChanged), "the chat draws the offer again");
+        assert!(!session.is_busy(), "prompts don't queue behind a Resume that never started");
+        assert_eq!(session.interruption(), Some(Interruption { agents: 0 }));
+        session.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"], "and Resume asks again");
+
+        // Set to resume by itself: it tried once, as the chat reopened, and
+        // then waits for the user like any other.
+        let marks = scratch_marks("refused");
+        let (mut session, sent) = reopened_by_dove(&marks);
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert!(sent_texts(&sent).is_empty(), "no second try by itself");
+        assert!(session.interruption().is_some());
+        let _ = std::fs::remove_dir_all(marks);
+    }
+
+    /// Marks of sessions dove resumed by itself, in a folder of the test's.
+    fn scratch_marks(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("dove-auto-resume-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Chat `s1` as dove reopens it by itself with Resume interrupted
+    /// agents on, its marks in `marks`.
+    fn reopened_by_dove(marks: &Path) -> (AgentSession, smol::channel::Receiver<Command>) {
+        let (mut session, sent) = live_session();
+        session.session_id = Some("s1".into());
+        session.auto_resume = Some(AutoResumed::new(marks));
+        session.resumes_itself = true;
+        (session, sent)
+    }
+
+    #[test]
+    fn a_chat_dove_reopened_resumes_by_itself_only_when_set_and_only_once() {
+        // Set: as soon as the reopened chat says it was interrupted.
+        let marks = scratch_marks("once");
+        let (mut session, sent) = reopened_by_dove(&marks);
+        deliver(&mut session, vec![Event::Status(Status::Starting)]);
+        assert!(sent_texts(&sent).is_empty());
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        assert_eq!(session.interruption(), None);
+
+        // A chat that reopened idle has nothing to go on with; what happens
+        // to it later is not dove's reopening any more.
+        let (mut session, sent) = reopened_by_dove(&marks);
+        session.session_id = Some("s2".into());
+        deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert!(sent_texts(&sent).is_empty());
+        assert!(session.interruption().is_some(), "it waits for the user instead");
+        let _ = std::fs::remove_dir_all(marks);
+    }
+
+    /// What a chat ran when it went on by itself may be what took dove
+    /// down. Cut off again before a turn of it ended, it doesn't go on by
+    /// itself on the next start: it waits for the user, and says why. Once
+    /// a turn of it ends, it does again.
+    #[test]
+    fn a_chat_cut_off_while_it_went_on_by_itself_waits_for_the_user_next_time() {
+        let marks = scratch_marks("crash");
+        let (mut first, sent) = reopened_by_dove(&marks);
+        deliver(&mut first, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        deliver(&mut first, vec![Event::Status(Status::Working)]);
+        // dove crashes mid-turn: nothing more arrives.
+        drop(first);
+
+        let (mut second, sent) = reopened_by_dove(&marks);
+        let emitted = deliver(&mut second, vec![Event::Status(Status::Interrupted)]);
+        assert!(sent_texts(&sent).is_empty(), "not resumed by itself again");
+        assert!(second.interruption().is_some(), "Resume is offered");
+        let said = second.items().iter().any(|item| {
+            matches!(item, Item::Notice { level: ItemNoticeLevel::Warning, text, .. } if text.starts_with("Not resumed by itself"))
+        });
+        assert!(said, "the chat says why: {:?}", second.items());
+        assert!(emitted.iter().any(|event| matches!(event, AgentSessionEvent::ItemsAdded(_))));
+        // The user resumes it, and this time its turn ends.
+        second.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        deliver(&mut second, vec![Event::Status(Status::Working), Event::Status(Status::Done)]);
+        drop(second);
+
+        let (mut third, sent) = reopened_by_dove(&marks);
+        deliver(&mut third, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"], "a turn of it ended since: it goes on by itself again");
+        let _ = std::fs::remove_dir_all(marks);
+    }
+
+    #[test]
+    fn ending_a_session_on_purpose_stops_it_before_it_closes() {
+        let (mut session, sent) = live_session();
+        assert!(session.end_core());
+        // Close alone is dove going away: what ran would reopen interrupted.
+        assert_eq!(sent_texts(&sent), ["Cancel", "Close"]);
+        assert!(!session.end_core(), "nothing left to end");
+    }
+
     #[test]
     fn send_now_steers_a_running_turn_and_edits_take_prompts_back() {
         let (mut session, sent) = live_session();
@@ -2686,6 +3133,326 @@ pub(crate) mod tests {
         // Idle Ctrl+Enter is a plain prompt.
         session.steer_core("idle".into(), Vec::new());
         assert_eq!(sent_texts(&sent), ["prompt idle"]);
+    }
+
+    fn deliveries(session: &AgentSession) -> Vec<(&str, Delivery)> {
+        session.deliveries().iter().map(|sent| (sent.text.as_str(), sent.state)).collect()
+    }
+
+    fn user_texts(session: &AgentSession) -> Vec<&str> {
+        let user = |item: &Item| matches!(item, Item::User { .. });
+        session.items().iter().filter(|item| user(item)).map(text_of).collect()
+    }
+
+    #[test]
+    fn a_steer_is_steering_until_the_loop_takes_it_and_delivered_until_the_agent_goes_on() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.steer_core("and skip the tests".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["steer use pnpm", "steer and skip the tests"]);
+        assert!(std::mem::take(&mut session.outbox).contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Steering), ("and skip the tests", Delivery::Steering)]);
+        assert!(session.steer_waits_for_tool());
+
+        // The call's output, another call starting: both still wait.
+        let events = deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Running)), Event::ItemAdded(tool("t2", ToolStatus::Done))]);
+        assert!(!events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session).len(), 2);
+
+        // The call ends and the loop takes the first steer: its echo.
+        let events = deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Delivered), ("and skip the tests", Delivery::Steering)]);
+        assert!(!session.steer_waits_for_tool());
+        // Each steer shows once, though the echo was not of the latest.
+        assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+        assert_eq!(session.item_index("u2"), session.item_index("user-1"));
+
+        // The agent's next item: it goes on from the delivered one.
+        let events = deliver(&mut session, vec![Event::ItemAdded(assistant("a1", "pnpm it is"))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("and skip the tests", Delivery::Steering)]);
+
+        // The second is taken as the turn ends: nothing is on its way.
+        deliver(&mut session, vec![Event::ItemAdded(user("u3", "and skip the tests")), Event::Status(Status::Done)]);
+        assert!(session.deliveries().is_empty());
+        assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+    }
+
+    #[test]
+    fn a_queued_prompt_is_delivered_when_its_turn_takes_it_and_send_now_makes_it_a_steer() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.submit_core("then the tests".into(), Vec::new());
+        session.submit_core("no, the lints".into(), Vec::new());
+        // In the queue: nothing was handed to the agent.
+        assert!(session.deliveries().is_empty());
+
+        // Send now on the second: it is a steer in the running turn.
+        let queued = session.queue.remove(1);
+        session.steer_core(queued.text, queued.attachments);
+        assert_eq!(deliveries(&session), [("no, the lints", Delivery::Steering)]);
+        deliver(&mut session, vec![Event::ItemAdded(user("u1", "no, the lints"))]);
+        assert_eq!(deliveries(&session), [("no, the lints", Delivery::Delivered)]);
+
+        // The turn ends: the queued prompt goes, queued still until the
+        // loop has it.
+        deliver(&mut session, vec![Event::Status(Status::Done)]);
+        assert_eq!(sent_texts(&sent), ["steer no, the lints", "prompt then the tests"]);
+        assert_eq!(deliveries(&session), [("then the tests", Delivery::Queued)]);
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(user("u2", "then the tests"))]);
+        assert_eq!(deliveries(&session), [("then the tests", Delivery::Delivered)]);
+        deliver(&mut session, vec![Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        assert!(session.deliveries().is_empty());
+        assert_eq!(user_texts(&session), ["no, the lints", "then the tests"]);
+
+        // A session that ends takes what was on its way with it.
+        session.steer_core("still there?".into(), Vec::new());
+        assert_eq!(deliveries(&session), [("still there?", Delivery::Steering)]);
+        deliver(&mut session, vec![Event::Exited { code: Some(0), error: None }]);
+        assert!(session.deliveries().is_empty());
+    }
+
+    #[test]
+    fn closing_a_session_leaves_nothing_queued_or_on_its_way() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.submit_core("later".into(), Vec::new());
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.outbox.clear();
+        assert_eq!((session.queue().len(), deliveries(&session)), (1, vec![("use pnpm", Delivery::Steering)]));
+        assert!(session.steer_waits_for_tool());
+
+        // Ended from the Agents manager while its block stays open: no
+        // event of the backend's comes after this.
+        session.close_core();
+        assert!(session.queue().is_empty(), "nothing will send it");
+        assert!(session.deliveries().is_empty(), "nothing will take it");
+        assert!(!session.steer_waits_for_tool());
+        assert_eq!(session.status(), &Status::Exited);
+        assert_eq!(std::mem::take(&mut session.outbox), [AgentSessionEvent::QueueChanged, AgentSessionEvent::StatusChanged]);
+        // Closed already: nothing more to say.
+        session.close_core();
+        assert!(session.outbox.is_empty());
+    }
+
+    #[test]
+    fn a_steer_the_stopped_turn_never_took_is_not_read_until_the_next_turn() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.send_core(Command::Cancel);
+        assert_eq!(sent_texts(&sent), ["steer use pnpm", "Cancel"]);
+
+        // The loop stops the call, says it did not read what waited, and
+        // keeps it in the conversation (its echo).
+        let events = deliver(
+            &mut session,
+            vec![
+                Event::ItemUpdated(tool("t1", ToolStatus::Failed)),
+                Event::Deferred(Deferred::Unread { messages: 1 }),
+                Event::ItemAdded(user("u2", "use pnpm")),
+            ],
+        );
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        // A worker it left winding down, then the turn's end: it still
+        // says so, and shows once.
+        deliver(&mut session, vec![worker_event("Worker", Event::ItemAdded(assistant("w1", "Stopping.")))]);
+        let events = deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        assert!(!events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        assert_eq!(user_texts(&session), ["use pnpm"]);
+
+        // The next message starts a turn, which reads both.
+        session.submit_core("go on".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["prompt go on"]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        let events = deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(user("u3", "go on"))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert!(session.deliveries().is_empty());
+        assert_eq!(user_texts(&session), ["use pnpm", "go on"]);
+    }
+
+    #[test]
+    fn a_steer_waiting_when_the_turn_fails_is_not_read_even_while_workers_keep_it_working() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.steer_core("and skip the tests".into(), Vec::new());
+        let failure = Item::Notice { id: "n1".into(), level: ItemNoticeLevel::Error, text: "The provider refused the request.".into() };
+        // The turn failed with both waiting; its workers still run, so the
+        // loop reports no status yet.
+        deliver(
+            &mut session,
+            vec![
+                Event::ItemAdded(failure),
+                Event::Deferred(Deferred::Unread { messages: 2 }),
+                Event::ItemAdded(user("u1", "use pnpm")),
+                Event::ItemAdded(user("u2", "and skip the tests")),
+            ],
+        );
+        assert!(session.is_working());
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread), ("and skip the tests", Delivery::Unread)]);
+        // The workers end, and the loop reports the failure.
+        deliver(&mut session, vec![Event::Status(Status::Failed("The provider refused the request.".into()))]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread), ("and skip the tests", Delivery::Unread)]);
+        assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+    }
+
+    #[test]
+    fn a_notice_does_not_read_a_message_for_the_agent() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.send_core(Command::Cancel);
+        deliver(
+            &mut session,
+            vec![
+                Event::ItemUpdated(tool("t1", ToolStatus::Failed)),
+                Event::Deferred(Deferred::Unread { messages: 1 }),
+                Event::ItemAdded(user("u2", "use pnpm")),
+                Event::Status(Status::Idle),
+            ],
+        );
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        // Compact now, and it fails: the loop's notice is no turn.
+        deliver(&mut session, vec![Event::Compaction(CompactionEvent::Failed { error: "the provider refused".into() })]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+    }
+
+    #[test]
+    fn a_steer_the_loop_took_is_not_read_when_the_turn_fails_or_stops_before_answering() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        // The loop takes the steer at the call's end, then the next request
+        // fails.
+        session.steer_core("use pnpm".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Delivered)]);
+        let failure = "The provider refused the request.";
+        deliver(
+            &mut session,
+            vec![
+                Event::ItemAdded(Item::Notice { id: "n1".into(), level: ItemNoticeLevel::Error, text: failure.into() }),
+                Event::Status(Status::Failed(failure.into())),
+            ],
+        );
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+
+        // Stopped after the loop took it, before the agent's first item.
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(user("u2", "use pnpm"))]);
+        session.send_core(Command::Cancel);
+        deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+
+        // A turn that ends on its own answered it.
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemAdded(user("u2", "use pnpm")), Event::Status(Status::Done)]);
+        assert!(session.deliveries().is_empty());
+    }
+
+    #[test]
+    fn a_steer_during_a_flow_run_goes_to_its_agents_or_waits_for_the_next_run() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        // Agents of the run are running: the loop passes the steer on to
+        // them and echoes it at once. It adds nothing of its own until the
+        // run's report; the first of them to do something goes on from it.
+        session.steer_core("use tokens that expire".into(), Vec::new());
+        deliver(&mut session, vec![Event::ItemAdded(user("u1", "use tokens that expire"))]);
+        assert_eq!(deliveries(&session), [("use tokens that expire", Delivery::Delivered)]);
+        deliver(&mut session, vec![worker_event("Build_lead1", Event::ItemUpdated(tool("t0", ToolStatus::Running)))]);
+        assert_eq!(deliveries(&session).len(), 1, "an item of theirs that changes says nothing");
+        let events = deliver(&mut session, vec![worker_event("Build_lead1", Event::ItemAdded(tool("t1", ToolStatus::Running)))]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert!(session.deliveries().is_empty());
+
+        // None of them is left to steer: the loop holds the next one for
+        // the next run, and says so. It is queued, not steering.
+        session.steer_core("and add a changelog".into(), Vec::new());
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Steering)]);
+        let events = deliver(&mut session, vec![Event::Deferred(Deferred::NextRun { text: "and add a changelog".into() })]);
+        assert!(events.contains(&AgentSessionEvent::QueueChanged));
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Queued)]);
+        assert_eq!(session.deliveries()[0].route, Route::Steer);
+        // The run's report and its end leave it waiting.
+        deliver(&mut session, vec![Event::ItemAdded(assistant("a1", "Both swarms are done.")), Event::Status(Status::Done)]);
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Queued)]);
+        // The next run starts with it.
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(user("u2", "and add a changelog"))]);
+        assert_eq!(deliveries(&session), [("and add a changelog", Delivery::Delivered)]);
+        assert_eq!(sent_texts(&sent), ["steer use tokens that expire", "steer and add a changelog"]);
+        assert_eq!(user_texts(&session), ["use tokens that expire", "and add a changelog"]);
+    }
+
+    #[test]
+    fn a_rewind_takes_the_rows_of_the_messages_it_takes_back() {
+        let (mut session, _sent) = live_session();
+        deliver(
+            &mut session,
+            vec![
+                Event::Status(Status::Idle),
+                Event::ItemAdded(user("u1", "one")),
+                Event::ItemAdded(assistant("a1", "1")),
+                Event::Status(Status::Working),
+            ],
+        );
+        // Two steers the stopped turn never took: both show as not read.
+        session.steer_core("two".into(), Vec::new());
+        session.steer_core("three".into(), Vec::new());
+        deliver(
+            &mut session,
+            vec![
+                Event::Deferred(Deferred::Unread { messages: 2 }),
+                Event::ItemAdded(user("u2", "two")),
+                Event::ItemAdded(user("u3", "three")),
+                Event::Status(Status::Idle),
+            ],
+        );
+        assert_eq!(deliveries(&session), [("two", Delivery::Unread), ("three", Delivery::Unread)]);
+
+        // Back to before "three": its row goes with it, the other stays.
+        deliver(&mut session, vec![Event::Rewound { user_index: 2, text: "three".into() }]);
+        assert_eq!(user_texts(&session), ["one", "two"]);
+        assert_eq!(deliveries(&session), [("two", Delivery::Unread)]);
+        // Back to before "two": nothing is left to show.
+        deliver(&mut session, vec![Event::Rewound { user_index: 1, text: "two".into() }]);
+        assert_eq!(user_texts(&session), ["one"]);
+        assert!(session.deliveries().is_empty());
+    }
+
+    #[test]
+    fn a_steer_waits_for_a_tool_call_only_while_one_runs() {
+        let (mut session, _sent) = live_session();
+        // A call runs and nothing is on its way: nothing waits for it.
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        assert!(!session.steer_waits_for_tool());
+        session.steer_core("use pnpm".into(), Vec::new());
+        assert!(session.steer_waits_for_tool());
+        // The call ends and the next has not started (the steer skips it):
+        // what the steer waits for is the loop's step, not a call.
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t1", ToolStatus::Done)), Event::ItemAdded(tool("t2", ToolStatus::Pending))]);
+        assert!(!session.steer_waits_for_tool());
+        deliver(&mut session, vec![Event::ItemUpdated(tool("t2", ToolStatus::Running))]);
+        assert!(session.steer_waits_for_tool());
+        // Taken: nothing waits any more, though the call still runs.
+        deliver(&mut session, vec![Event::ItemAdded(user("u1", "use pnpm"))]);
+        assert!(!session.steer_waits_for_tool());
+
+        // With no call at all (the reply is being written) it waits for
+        // the step as well.
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(assistant("a1", "Thinking about"))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Steering)]);
+        assert!(!session.steer_waits_for_tool());
     }
 
     #[test]

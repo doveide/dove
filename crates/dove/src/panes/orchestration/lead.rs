@@ -18,12 +18,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    LEAD_PANEL, Orchestration, avatar_of, dump, finished,
+    LEAD_PANEL, Orchestration, avatar_of, dump,
     model::{self, Step},
     phase_color, remove_later,
 };
 use crate::{
-    agents::{AgentSession, is_running},
+    agents::AgentSession,
     chrome::agent_stack::{agent_logo, context_bar, flock_logo, format_cost},
     motion,
     panes::{
@@ -393,24 +393,25 @@ impl LeadPanel {
         let subagents = session.subagents();
         let spans: Vec<_> = subagents.iter().filter_map(|agent| session.subagent_span(&agent.id)).collect();
         let start = spans.iter().map(|(start, _)| *start).min()?;
-        let running = subagents.iter().filter(|agent| is_running(&agent.status)).count();
+        let tally = model::tally(subagents);
+        let running = tally.running;
         let end = if running > 0 { Instant::now() } else { spans.iter().filter_map(|(_, end)| *end).max()? };
         let clock = model::clock_label(end.saturating_duration_since(start));
         let label = if running > 0 {
             if running == 1 { "Watching 1 worker".to_string() } else { format!("Watching {running} workers") }
         } else {
-            let failed = subagents.iter().filter(|agent| !finished(&agent.status)).count();
-            match failed {
-                0 => format!("All {} workers finished", subagents.len()),
-                n => format!("Workers finished · {n} failed"),
-            }
+            tally.settled()
         };
         Some(
             h_flex()
                 .flex_none()
                 .gap(px(6.))
                 .when(running > 0, |line| line.child(dots(t, cx)).child(div().w(px(6.))))
-                .when(running == 0, |line| {
+                // Cut off by dove's closing, they wait for Resume: not a finish.
+                .when(running == 0 && tally.interrupted > 0, |line| {
+                    line.child(Icon::new(IconName::CirclePause).size(px(13.)).text_color(t.warning))
+                })
+                .when(running == 0 && tally.interrupted == 0, |line| {
                     line.child(Icon::new(IconName::CircleCheck).size(px(13.)).text_color(t.status_done))
                 })
                 .child(div().text_size(px(12.5)).text_color(t.text_secondary).child(SharedString::from(label)))

@@ -8,7 +8,7 @@
 //! or the local network must say `local: true`, and that always asks the user.
 
 mod fetch;
-mod html;
+pub(crate) mod html;
 
 use std::sync::Arc;
 

@@ -24,6 +24,7 @@ mod tests;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
+    sync::Arc,
     time::Duration,
 };
 
@@ -37,11 +38,17 @@ pub(crate) use checks::outcome as check_outcome;
 
 use self::{
     render::{FAILED, PASSED, View},
-    run::{End, Ran},
-    sink::Sink,
+    run::{End, Ran, Watch},
+    sink::{Body, Captured, Sink},
     tree::Spawned,
 };
-use super::{Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, numbered, read::artifact_path, util};
+use super::{
+    Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, numbered,
+    read::artifact_path,
+    service::Services,
+    util,
+    waiting::{self, Reach, WaitReason},
+};
 
 /// Seconds a command may run when the call names no `timeout`. Two minutes
 /// covers most builds, test runs and installs, while a command stuck on a
@@ -61,6 +68,9 @@ const WALL_TIME_NOTICE: Duration = Duration::from_secs(1);
 /// of wall time), not a build whose compilers each work for a while.
 const SPAWN_NOTICE: u64 = 200;
 const SPAWN_NOTICE_CPU: Duration = Duration::from_millis(50);
+/// How the result of a command handed over as a service, still running,
+/// begins ([`compose`]); [`check_outcome`] reads no verdict into it.
+const STILL_RUNNING: &str = "[Still running after ";
 
 pub struct BashTool;
 
@@ -68,7 +78,7 @@ impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: description(shell()),
+            description: description(shell(), false),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -106,7 +116,46 @@ impl Tool for BashTool {
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
         match prepare(&args, cx) {
-            Ok(call) => call.run(cx),
+            Ok(call) => call.run(cx, None),
+            Err(message) => util::err(message),
+        }
+    }
+}
+
+/// [`BashTool`] for an agent that has the `service` tool. A command that
+/// goes silent and idle, on a call that set no timeout, isn't held until
+/// the default one kills it: the call ends, saying so, and the command
+/// runs on among the session's services, where the agent can wait for it,
+/// read it or stop it. A caller without `service` (a flow's Run command
+/// node, an agent given `bash` alone) could do none of that, and gets
+/// [`BashTool`]: the command runs to its end or its timeout.
+pub struct SessionBash {
+    services: Arc<Services>,
+}
+
+impl SessionBash {
+    /// The tool over `services` (the session's, shared by its agents).
+    pub fn new(services: Arc<Services>) -> Self {
+        Self { services }
+    }
+}
+
+impl Tool for SessionBash {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { description: description(shell(), true), ..BashTool.spec() }
+    }
+
+    fn tier(&self, args: &Json) -> ToolTier {
+        BashTool.tier(args)
+    }
+
+    fn tier_in(&self, args: &Json, cwd: &Path) -> ToolTier {
+        BashTool.tier_in(args, cwd)
+    }
+
+    fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
+        match prepare(&args, cx) {
+            Ok(call) => call.run(cx, Some(&self.services)),
             Err(message) => util::err(message),
         }
     }
@@ -121,6 +170,8 @@ struct Call {
     line: String,
     dir: PathBuf,
     timeout: Duration,
+    /// The call named it (it isn't the default).
+    timed: bool,
     /// Set when the requested timeout was changed.
     clamp_notice: Option<String>,
 }
@@ -145,7 +196,8 @@ fn prepare(args: &Json, cx: &ToolCx) -> Result<Call, String> {
             None => (cx.cwd.to_path_buf(), command),
         },
     };
-    Ok(Call { line: line.to_owned(), dir, timeout, clamp_notice })
+    let timed = !matches!(args.get("timeout"), None | Some(Json::Null));
+    Ok(Call { line: line.to_owned(), dir, timeout, timed, clamp_notice })
 }
 
 /// `raw` resolved against the session's directory; it must be a directory.
@@ -225,7 +277,10 @@ fn trim_number(value: f64) -> String {
 }
 
 impl Call {
-    fn run(self, cx: &ToolCx) -> ToolOutput {
+    /// Runs the command. With the session's `services`, it is watched for
+    /// a stop for a person, and one that stops on nothing anyone can see
+    /// is kept running as one of them ([`SessionBash`]).
+    fn run(self, cx: &ToolCx, services: Option<&Services>) -> ToolOutput {
         let shell = shell();
         if shell.is_git_bash() {
             shell::begin_measuring_startup();
@@ -253,14 +308,25 @@ impl Call {
         let program = shell.program.display().to_string();
         // Files the command makes or changes are the session's own (`write`).
         let running = cx.snapshots.command_started();
-        let ran = run::execute(process, Some(self.timeout), cx, &mut sink, &program);
+        let watch = services.map(|services| Watch { limits: services.limits(), stall: !self.timed });
+        let ran = run::execute(process, Some(self.timeout), cx, &mut sink, &program, watch);
         drop(running);
-        let ran = match ran {
+        let mut ran = match ran {
             Ok(ran) => ran,
             Err(message) => return util::err(message),
         };
         let mut captured = sink.finish();
-        let failed = !matches!(&ran.end, End::Exited(status) if status.success());
+        // Left running: it goes on as a service. (Should that fail, letting
+        // go of it here stops it.)
+        let kept = match (ran.live.take(), services, &ran.end) {
+            (Some(running), Some(services), End::Waiting(reason)) => {
+                services.adopt(&self.line, &self.dir, running, reason.clone(), printed(&captured), cx).ok()
+            }
+            _ => None,
+        };
+        // A silence is news about a command that runs on, not its failure.
+        let stalled_on = kept.is_some() && matches!(&ran.end, End::Waiting(WaitReason::Stalled { .. }));
+        let failed = !stalled_on && !matches!(&ran.end, End::Exited(status) if status.success());
         let check_footers = match (&instrumented, &status_file) {
             (Some((_, names)), Some(file)) => {
                 let status = std::fs::read_to_string(file).unwrap_or_default();
@@ -269,9 +335,11 @@ impl Call {
             },
             _ => Vec::new(),
         };
-        // A test or build run that passed, as the whole command, with no
-        // failure in its output: its summary lines; the log is saved.
-        let summary = (!failed && captured.lines >= checks::MIN_LINES && checks::is_whole_check(&self.line))
+        // A test or build run that exited passing, as the whole command,
+        // with no failure in its output: its summary lines; the log is
+        // saved. One still running (handed over) has passed nothing yet.
+        let exited = matches!(&ran.end, End::Exited(_));
+        let summary = (exited && !failed && captured.lines >= checks::MIN_LINES && checks::is_whole_check(&self.line))
             .then(|| checks::summary(&captured))
             .flatten();
         let summarized = summary.is_some();
@@ -308,8 +376,24 @@ impl Call {
         if let Some(count) = ran.stopped {
             notices.push(leftovers_notice(count));
         }
-        if let End::TimedOut { flowing, quiet, any_output } = ran.end {
-            notices.push(timeout_notice(flowing, quiet, any_output));
+        match &ran.end {
+            End::TimedOut { flowing, quiet, any_output } => {
+                notices.push(timeout_notice(*flowing, *quiet, *any_output));
+                if !flowing && let Some(question) = asked(&captured) {
+                    notices.push(waiting::unanswered_note(&question, false));
+                }
+            }
+            End::Waiting(reason) => {
+                let reach = kept.as_deref().map_or(Reach::Stopped, Reach::Kept);
+                notices.push(format!("{}\n{}", reason.says("It"), reason.next(reach)));
+            }
+            // A command that succeeded got whatever answer it needed.
+            End::Exited(status) => {
+                if !status.success() && let Some(question) = asked(&captured) {
+                    notices.push(waiting::unanswered_note(&question, true));
+                }
+            }
+            End::Aborted => {}
         }
         if !matches!(ran.end, End::Aborted)
             && let Some(note) = ran.spawned.and_then(|spawned| spawn_notice(spawned, ran.elapsed))
@@ -328,12 +412,16 @@ impl Call {
 
         let mut footers = footers(&view, &id, captured.artifact.is_some());
         footers.splice(0..0, check_footers);
-        let text = compose(&ran, self.timeout, &view.body, &notices, &footers);
-        ToolOutput {
+        let text = compose(&ran, kept.as_deref(), self.timeout, &view.body, &notices, &footers);
+        let mut output = ToolOutput {
             content: vec![util::text(text)],
             is_error: failed,
             details: ToolDetails { artifact: captured.artifact.clone(), ..ToolDetails::default() },
+        };
+        if let End::Waiting(reason) = &ran.end {
+            reason.show(cx, &mut output);
         }
+        output
     }
 }
 
@@ -347,9 +435,32 @@ fn artifact_id(call_id: &str) -> String {
     format!("bash-{}", if clean.is_empty() { "call" } else { &clean })
 }
 
-/// The result text: what happened first on a timeout, then the output,
-/// notices and exit status, then footers.
-fn compose(ran: &Ran, timeout: Duration, body: &str, notices: &[String], footers: &[String]) -> String {
+/// What the command printed, as far as it is kept in memory: all of it,
+/// or its end.
+fn printed(captured: &Captured) -> &str {
+    match &captured.body {
+        Body::Whole(text) | Body::Split { tail: text, .. } => text,
+    }
+}
+
+/// The question the command asked and got no answer to, read off the end
+/// of what it printed.
+fn asked(captured: &Captured) -> Option<String> {
+    /// As much of the end as a question and what followed it take.
+    const END: usize = 2048;
+    let printed = printed(captured);
+    let mut from = printed.len().saturating_sub(END);
+    while !printed.is_char_boundary(from) {
+        from += 1;
+    }
+    waiting::unanswered(&dove_build::ansi::strip(&printed[from..])).map(str::to_owned)
+}
+
+/// The result text: what happened first when the command didn't end by
+/// itself (a timeout, a stop for a person: `kept` names the service it
+/// then runs on as), then the output, notices and exit status, then
+/// footers.
+fn compose(ran: &Ran, kept: Option<&str>, timeout: Duration, body: &str, notices: &[String], footers: &[String]) -> String {
     let mut sections: Vec<String> = Vec::new();
     match &ran.end {
         End::Aborted => {
@@ -362,6 +473,14 @@ fn compose(ran: &Ran, timeout: Duration, body: &str, notices: &[String], footers
         }
         End::TimedOut { .. } => {
             let head = format!("[Stopped at the {} s timeout]", timeout.as_secs());
+            sections.push(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });
+        }
+        End::Waiting(reason) => {
+            let (after, why) = (format_duration(ran.elapsed), reason.brief());
+            let head = match kept {
+                Some(name) => format!("{STILL_RUNNING}{after}, as service `{name}`: {why}]"),
+                None => format!("[Stopped after {after}: {why}]"),
+            };
             sections.push(if body.is_empty() { format!("{head}\n(no output)") } else { format!("{head}\n{body}") });
         }
         End::Exited(status) => sections.push(if !body.is_empty() {
@@ -528,8 +647,32 @@ fn format_duration(duration: Duration) -> String {
     }
 }
 
-/// The tool description, for the shell commands will run in.
-fn description(shell: &Shell) -> String {
+/// What [`SessionBash`] adds to the description: a command gone silent on
+/// a call that set no timeout is kept, not killed.
+const KEPT: &str = " A command that prints nothing and does no work for a minute, on a call that set no `timeout`, isn't \
+                    held to the default one: the call ends saying so, and the command keeps running as a service to \
+                    `wait` for, read or `stop`. Give a command that is meant to sit silent (a `sleep`, a wait on \
+                    another machine) a `timeout`: it is then waited for that long.";
+/// And where a process can be seen stopped for the terminal (Unix).
+const STOPPED: &str = "; one found waiting on the terminal is stopped, its question quoted";
+
+/// What `bash` does about a command that puts up a dialog (Windows): in a
+/// session it is kept like a silent one, `timeout` or not (nobody can
+/// press the button once the call is over), outside one it is stopped,
+/// once the dialog has stood over an idle program for ten seconds.
+const DIALOG_KEPT: &str = " On Windows a command that puts up a dialog (a message box, an assertion) is kept the same way, \
+                           `timeout` or not: the call ends with the dialog's title, text and buttons and a picture of it, \
+                           and the command keeps running as a service whose dialog the `computer` tool can answer.";
+const DIALOG_STOPPED: &str = " On Windows a command that puts up a dialog (a message box, an assertion) and leaves it up for \
+                              ten seconds, doing nothing else, is stopped, and the result has the dialog's title, text and \
+                              buttons and a picture of it.";
+
+/// The tool description, for the shell commands will run in; `in_session`
+/// for [`SessionBash`].
+fn description(shell: &Shell, in_session: bool) -> String {
+    let kept = if in_session { KEPT } else { "" };
+    let stopped = if in_session && cfg!(unix) { STOPPED } else { "" };
+    let dialog = if !cfg!(windows) { "" } else if in_session { DIALOG_KEPT } else { DIALOG_STOPPED };
     let mut text = format!(
         "Run a command line in a shell and get back what it printed (stdout and stderr together, in order) and how it exited.\n\
          \n\
@@ -538,7 +681,7 @@ fn description(shell: &Shell) -> String {
          - `cwd`: folder to run in, relative to the session folder (the default). A command that starts with `cd <dir> &&` runs the rest in that folder the same way.\n\
          - `timeout`: seconds until the command and everything it started are killed; default {DEFAULT_TIMEOUT} ({} min), at most {MAX_TIMEOUT} ({} min). Larger values are lowered to the maximum.\n\
          \n\
-         Nothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that waits for an answer fails instead of hanging.\n\
+         Nothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that asks anyway reads the end of its input instead of an answer; when it fails for that, the result names the question{stopped}. Then run it again so that it doesn't ask, or start it with the `service` tool and answer with `send`.{kept}{dialog}\n\
          Processes left in the background (`&`, `nohup`) are stopped when the command finishes; start servers and watchers with the `service` tool.\n\
          Put scratch files in `$TMPDIR` (also `TMP` and `TEMP`): a folder of this session's own, deleted when it ends.\n\
          Long output is cut down to its start and end (mostly the end when the command fails), with colors and progress redraws removed and repeated lines merged; a test or build command that is the whole command line and passes comes back as its summary lines (counts, timing). The full output is then saved as `artifact://<id>`; open it with `read`. A test or build inside a longer line (a pipe, `&&`, `;`) gets a `[check: …]` line with its own exit status, and one run again on files unchanged since its last run says so.\n\
