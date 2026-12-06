@@ -768,6 +768,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **Go to type definition** and **Go to implementation** (Go menu, right-click menu,
     palette): one place opens; several (a trait's implementations) list in the references
     popover.
+  - **The hover card**: resting the pointer on a name shows what the server says about it,
+    and on a squiggle the problem with its quick fixes and Explain. It opens only while
+    nothing else is open: not with a menu, the references list, quick fixes, rename, a
+    completion list, or a sheet or popover of the window. It stays while the pointer goes
+    from the name into the card, and closes when the pointer moves on, on a press or a turn
+    of the wheel outside the card, and on any key.
   - **The registry** (`crates/dove-lsp/servers.toml`) is data, not code: each language's
     file globs and servers in order of preference; each server's program, arguments,
     version flag, root markers, initialization options, workspace settings and install

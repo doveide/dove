@@ -310,6 +310,8 @@ impl Render for ReferencesPopover {
             .id("references")
             .key_context("DoveReferences")
             .track_focus(&self.focus_handle)
+            // The code under the list is not under the pointer.
+            .occlude()
             .w(px(WIDTH))
             .p(px(6.))
             .gap(px(1.))

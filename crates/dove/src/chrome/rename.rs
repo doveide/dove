@@ -182,6 +182,8 @@ impl Render for RenamePopover {
         v_flex()
             .id("rename")
             .key_context("DoveRename")
+            // The code under the popover is not under the pointer.
+            .occlude()
             .w(px(WIDTH))
             .p(px(6.))
             .gap(px(4.))

@@ -351,6 +351,8 @@ impl Render for QuickFix {
             .id("quick-fix")
             .key_context("DoveQuickFix")
             .track_focus(&self.focus_handle)
+            // The code under the popover is not under the pointer.
+            .occlude()
             .w(px(WIDTH))
             .p(px(6.))
             .gap(px(1.))

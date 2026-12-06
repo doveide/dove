@@ -1156,7 +1156,7 @@ impl Workspace {
 
     /// Whether anything floats over the panes: a sheet, a popover, the dock
     /// menu, the nest, or the Projects sheet or host switcher.
-    fn overlay_open(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn overlay_open(&self, window: &Window, cx: &App) -> bool {
         self.palette.read(cx).is_open()
             || self.settings_sheet.read(cx).is_visible()
             || self.nest.read(cx).is_visible()
