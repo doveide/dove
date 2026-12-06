@@ -22,6 +22,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    chrome::floating::{self, Afloat},
     lsp::Reference,
     motion,
     theme::{Tokens, tokens},
@@ -77,6 +78,7 @@ pub struct ReferencesPopover {
     anchor: Point<Pixels>,
     closed: bool,
     _fetch: Task<()>,
+    afloat: Afloat,
 }
 
 impl EventEmitter<ReferencesEvent> for ReferencesPopover {}
@@ -127,6 +129,7 @@ impl ReferencesPopover {
             anchor,
             closed: false,
             _fetch: fetch,
+            afloat: floating::enter(floating::Kind::References, window, cx),
         }
     }
 
@@ -344,11 +347,6 @@ fn message(text: impl Into<SharedString>, t: &Tokens) -> AnyElement {
 
 /// The popover anchored where it belongs, above the pane's content.
 pub fn overlay(popover: &Entity<ReferencesPopover>, cx: &App) -> impl IntoElement + use<> {
-    deferred(
-        anchored()
-            .position(popover.read(cx).anchor())
-            .snap_to_window_with_margin(px(8.))
-            .child(popover.clone()),
-    )
-    .with_priority(1)
+    let list = popover.read(cx);
+    floating::layer(&list.afloat, list.anchor(), popover.clone())
 }

@@ -211,6 +211,11 @@ pub struct Settings {
     /// Whether saving a file first formats it with its language server.
     #[serde(deserialize_with = "lenient")]
     pub format_on_save: bool,
+    /// Whether agents that were working when dove closed (or crashed) go on
+    /// by themselves when it reopens their chat. Off: they show as
+    /// interrupted and wait for Resume.
+    #[serde(deserialize_with = "lenient")]
+    pub resume_interrupted_agents: bool,
     /// The run target and configuration picked for each project, by
     /// [`project_key`].
     #[serde(deserialize_with = "lenient")]
@@ -278,6 +283,7 @@ impl Default for Settings {
             recent_models: Vec::new(),
             open_problems_on_failure: true,
             format_on_save: false,
+            resume_interrupted_agents: false,
             run_configs: BTreeMap::new(),
             test_commands: BTreeMap::new(),
             first_run_done: false,

@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     changes::FileId,
-    chrome::hover_card::{HoverCard, HoverCardEvent},
+    chrome::hover_card::{HoverCard, HoverCardEvent, key_moves_on},
     lsp::{self, LspDocument},
     panes::language_for,
     workspace::Workspace,
@@ -103,6 +103,8 @@ pub(crate) struct Lookup {
     shown: Option<Name>,
     pending: Option<Pending>,
     uses: u64,
+    /// Hears every key, see [`Lookup::give_up_hover`].
+    _keys: Option<Subscription>,
 }
 
 impl Lookup {
@@ -133,6 +135,17 @@ impl Lookup {
         }
     }
 
+    /// Forget the name the pointer is on and what was asked about it and
+    /// has not come yet: the wait, the file being opened at its server,
+    /// the server's answer. No card comes of it.
+    fn give_up_hover(&mut self) {
+        self.asking = None;
+        self.target = None;
+        if matches!(self.pending, Some(Pending::Hover(_))) {
+            self.pending = None;
+        }
+    }
+
     /// Let go of file `id`: it was read again.
     pub fn forget(&mut self, id: FileId) {
         self.files.remove(&id);
@@ -158,7 +171,22 @@ impl DiffSurface {
     /// stop, with `None`).
     pub fn set_lookups(&mut self, lookups: Option<Lookups>, cx: &mut Context<Self>) {
         self.close_card(cx);
-        self.lookup = Lookup { host: lookups, ..Lookup::default() };
+        // A key gives up the hover the pane is waiting for, as it closes a
+        // card that is up (the card sees to that itself): none arrives
+        // after the key, over what the key was for.
+        let keys = lookups.is_some().then(|| {
+            let surface = cx.weak_entity();
+            cx.intercept_keystrokes(move |event, _, cx| {
+                if key_moves_on(&event.keystroke) {
+                    let _ = surface.update(cx, |this, _| {
+                        if this.lookup.shown.is_none() {
+                            this.lookup.give_up_hover();
+                        }
+                    });
+                }
+            })
+        });
+        self.lookup = Lookup { host: lookups, _keys: keys, ..Lookup::default() };
     }
 
     /// The pointer is at `position` of the viewport (or off the rows): ask
@@ -244,7 +272,7 @@ impl DiffSurface {
                 Some(doc) => {
                     let doc = Rc::new(doc);
                     let place = self.set.read(cx).file(id).map_or_else(|| path.to_string_lossy().into_owned(), |file| file.display.to_string());
-                    let card = cx.new(|cx| HoverCard::placed(place, language_for(&path), rope.clone(), Some(doc.clone()), host.workspace.clone(), cx));
+                    let card = cx.new(|cx| HoverCard::placed(place, language_for(&path), rope.clone(), Some(doc.clone()), host.workspace.clone(), window, cx));
                     let events = cx.subscribe_in(&card, window, move |this, _, event: &HoverCardEvent, window, cx| match event {
                         HoverCardEvent::Dismissed => {
                             this.lookup.shown = None;
@@ -344,11 +372,7 @@ impl DiffSurface {
     /// Take the hover card down and forget what the pointer was on: the
     /// rows moved, or something else has the pointer's attention.
     pub(crate) fn close_card(&mut self, cx: &mut Context<Self>) {
-        self.lookup.asking = None;
-        self.lookup.target = None;
-        if matches!(self.lookup.pending, Some(Pending::Hover(_))) {
-            self.lookup.pending = None;
-        }
+        self.lookup.give_up_hover();
         if let Some(card) = self.lookup.card() {
             card.update(cx, |card, cx| card.hide(cx));
         }
@@ -428,5 +452,32 @@ impl DiffSurface {
                 });
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
+    // plain tests.
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    #[test]
+    fn giving_up_a_hover_drops_what_was_asked_and_not_a_definition_on_its_way() {
+        let name = Name { file: FileId::for_test(1), line: 27, range: 4..14 };
+        // The pointer rests on a name of a file no card exists for yet:
+        // the wait runs, then the file is opened at its server.
+        let mut lookup = Lookup { target: Some(name.clone()), asking: Some(Task::ready(())), pending: Some(Pending::Hover(name.clone())), ..Lookup::default() };
+        lookup.give_up_hover();
+        assert!(lookup.target.is_none() && lookup.asking.is_none() && lookup.pending.is_none());
+
+        // F12 asked for a definition in a file that is being opened: that
+        // is not a hover, and still goes there.
+        let caret = Caret { file: FileId::for_test(1), side: Side::New, line: 27, offset: 6 };
+        let mut lookup = Lookup { target: Some(name), asking: Some(Task::ready(())), pending: Some(Pending::Definition(caret)), ..Lookup::default() };
+        lookup.give_up_hover();
+        assert!(lookup.target.is_none() && lookup.asking.is_none());
+        assert!(matches!(lookup.pending, Some(Pending::Definition(_))));
     }
 }

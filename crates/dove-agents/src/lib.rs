@@ -5,7 +5,10 @@
 //! - [`native`]: Flock's runtime (`dove-agent`): sessions, credentials,
 //!   the model catalog and MCP sign-in.
 //! - [`mcp`]: MCP servers configured in other tools' config files.
+//! - [`auto_resume`]: sessions dove resumed by itself, until a turn of
+//!   theirs ends.
 
+pub mod auto_resume;
 pub mod mcp;
 pub mod native;
 

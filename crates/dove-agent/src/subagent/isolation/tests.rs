@@ -418,3 +418,70 @@ fn the_default_merge_lives_in_config_json() {
     let config: serde_json::Value = serde_json::from_str(&fs::read_to_string(agent_dir.join("config.json")).unwrap()).unwrap();
     assert_eq!(config, json!({ "thinking": "low", "isolation": { "other": 1, "merge": "review" } }));
 }
+
+/// dove closed or crashed under a worker: nothing finished its copy. Brought
+/// back, it goes on in that copy, with the edits it had made.
+#[test]
+fn a_worker_cut_off_goes_on_in_the_copy_it_left() {
+    let plain = Scratch::new();
+    plain.write("a.txt", "one\n");
+    for scratch in [Scratch::repo(), plain] {
+        let first = Isolation::create(&scratch.project(), &scratch.worktrees(), "w1").unwrap();
+        edit(&first, "new.txt", "half done\n");
+        let copy = first.map.copy.clone();
+        drop(first);
+
+        let again = Isolation::reopen(&scratch.project(), &scratch.worktrees(), "w1").unwrap();
+        assert_eq!(again.map.copy, copy, "the same copy");
+        assert_eq!(fs::read_to_string(copy.join("new.txt")).unwrap(), "half done\n", "its edits are as it left them");
+        assert!(!scratch.project().join("new.txt").exists(), "and none of the lead's tree yet");
+        edit(&again, "more.txt", "the rest\n");
+        let merged = again.finish(MergeMode::Patch, true);
+        assert!(matches!(merged, Merged::Clean { .. }), "{merged:?}");
+        assert_eq!((scratch.read("new.txt"), scratch.read("more.txt")), ("half done\n".to_owned(), "the rest\n".to_owned()));
+        let left: Vec<_> = fs::read_dir(scratch.worktrees()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+/// A worker that failed or was stopped left its change as a patch. Revived,
+/// a new copy gets the change back; where the tree moved under it, the
+/// worker doesn't go on and the patch stays.
+#[test]
+fn a_saved_change_is_put_back_in_a_new_copy_or_stays_a_patch() {
+    let scratch = Scratch::repo();
+    let first = Isolation::create(&scratch.project(), &scratch.worktrees(), "w1").unwrap();
+    edit(&first, "a.txt", "one\nTWO\nthree\nfour\nfive\nsix\nseven\n");
+    edit(&first, "new.txt", "added\n");
+    let copy = first.map.copy.clone();
+    let Merged::Unmerged { patch: Some(patch) } = first.finish(MergeMode::Patch, false) else { panic!("its change is saved") };
+    assert!(!copy.exists(), "a worker that failed keeps no copy");
+
+    let again = Isolation::reopen(&scratch.project(), &scratch.worktrees(), "w1").unwrap();
+    assert_eq!(fs::read_to_string(copy.join("a.txt")).unwrap(), "one\nTWO\nthree\nfour\nfive\nsix\nseven\n");
+    assert_eq!(fs::read_to_string(copy.join("new.txt")).unwrap(), "added\n");
+    assert_eq!(scratch.read("a.txt"), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", "the lead's tree is untouched");
+    assert!(matches!(again.finish(MergeMode::Patch, false), Merged::Unmerged { patch: Some(_) }));
+
+    // The lead rewrote the same file meanwhile.
+    scratch.write("a.txt", "something else\n");
+    let error = Isolation::reopen(&scratch.project(), &scratch.worktrees(), "w1").map(|_| ()).unwrap_err();
+    assert!(error.contains(&patch.display().to_string()), "it says where the change is: {error}");
+    assert!(patch.exists() && !copy.exists(), "the patch stays, no half-made copy does");
+    assert_eq!(scratch.read("a.txt"), "something else\n");
+}
+
+/// A copy nothing describes (left by a dove that kept no record) is the
+/// only place its edits are: never taken over, never cleared.
+#[test]
+fn a_copy_without_its_record_is_left_alone() {
+    let scratch = Scratch::repo();
+    let first = Isolation::create(&scratch.project(), &scratch.worktrees(), "w1").unwrap();
+    edit(&first, "new.txt", "only here\n");
+    fs::remove_file(scratch.worktrees().join("w1.live")).unwrap();
+
+    let error = Isolation::reopen(&scratch.project(), &scratch.worktrees(), "w1").map(|_| ()).unwrap_err();
+    assert!(error.contains("no record") && error.contains(&first.map.copy.display().to_string()), "{error}");
+    assert_eq!(fs::read_to_string(first.map.copy.join("new.txt")).unwrap(), "only here\n");
+    first.remove();
+}

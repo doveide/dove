@@ -718,6 +718,7 @@ pub fn activity_label(session: &AgentSession) -> &'static str {
         Status::Idle => "idle",
         Status::NeedsYou => "needs you",
         Status::Done => "done",
+        Status::Interrupted => "interrupted",
         Status::Failed(_) => "failed",
         Status::Exited => "exited",
         Status::Working => {
@@ -754,6 +755,10 @@ pub fn activity_line(session: &AgentSession) -> SharedString {
     }
     if let Status::Failed(reason) = session.status() {
         return clip_line(reason);
+    }
+    // What happened, and that it waits for Resume: not its last words.
+    if let Some(cut) = session.interruption() {
+        return cut.line().into();
     }
     match session.items().last() {
         Some(Item::Tool(call)) => clip_line(&call.title),
@@ -850,6 +855,28 @@ pub fn status_pill(label: &'static str, color: Hsla, t: &Tokens) -> Div {
                 .text_color(color)
                 .child(label),
         )
+}
+
+/// The button an interrupted session shows instead of its status pill:
+/// "Resume", which goes on with the session and every agent under it.
+/// Amber and filled, like Review: the session waits on the user.
+pub fn resume_pill(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
+    let hover = t.warning.opacity(0.88);
+    h_flex()
+        .id(id)
+        .relative()
+        .flex_none()
+        .px(px(10.))
+        .py(px(3.))
+        .rounded(px(8.))
+        .bg(t.warning)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .text_size(t.status_size)
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .text_color(t.on_primary)
+        .child("Resume")
 }
 
 /// A 4px bar of how much of the context window is used, eased to its value.

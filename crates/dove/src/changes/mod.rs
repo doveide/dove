@@ -51,7 +51,7 @@ pub use dove_diff::Generated;
 pub use edits::UndoPlan;
 // How a view names what to open.
 pub use git::GitCompare;
-pub use agent::{Span, Who, edit_number};
+pub use agent::{Span, Who, edit_number, session_who};
 pub use parts::{Act, Discarded, Part};
 
 /// A file of a change set. The same file keeps its id for as long as the set
@@ -59,6 +59,14 @@ pub use parts::{Act, Discarded, Part};
 /// change and returns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileId(u64);
+
+impl FileId {
+    /// An id for tests of what only carries one.
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u64) -> Self {
+        Self(id)
+    }
+}
 
 /// How a file changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

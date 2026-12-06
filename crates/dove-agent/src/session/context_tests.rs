@@ -127,18 +127,48 @@ fn model_and_effort_follow_their_changes() {
 #[test]
 fn interrupted_turns() {
     let calls = || message(assistant_with(vec![tool_call("c", "bash", json!({}))], StopReason::ToolUse, Usage::default()));
+    let started = || EntryBody::Custom { custom_type: TURN_START.into(), data: json!(null) };
     let interrupted = |bodies: Vec<EntryBody>| interrupted_turn(&chain(bodies));
-    assert!(interrupted(vec![message(user("hi")), EntryBody::ModelChange { model: "a/b".into() }]));
-    assert!(interrupted(vec![message(user("hi")), calls()]));
-    assert!(interrupted(vec![message(user("hi")), calls(), message(tool_result("c", "out"))]));
-    assert!(interrupted(vec![message(user("hi")), message(assistant("done")), message(user("more"))]));
+    assert!(interrupted(vec![started(), message(user("hi")), EntryBody::ModelChange { model: "a/b".into() }]));
+    assert!(interrupted(vec![started(), message(user("hi")), calls()]));
+    assert!(interrupted(vec![started(), message(user("hi")), calls(), message(tool_result("c", "out"))]));
+    assert!(interrupted(vec![started(), message(user("hi")), message(assistant("done")), started(), message(user("more"))]));
 
     assert!(!interrupted(vec![]));
-    assert!(!interrupted(vec![message(user("hi")), message(assistant("done")), EntryBody::ModelChange { model: "a/b".into() }]));
+    assert!(!interrupted(vec![started(), message(user("hi")), message(assistant("done")), EntryBody::ModelChange { model: "a/b".into() }]));
     let aborted = message(assistant_with(vec![tool_call("c", "bash", json!({}))], StopReason::Aborted, Usage::default()));
-    assert!(!interrupted(vec![message(user("hi")), aborted, message(tool_result("c", "aborted"))]));
+    assert!(!interrupted(vec![started(), message(user("hi")), aborted, message(tool_result("c", "aborted"))]));
     let failed = message(assistant_with(vec![text_block("half")], StopReason::Error, Usage::default()));
-    assert!(!interrupted(vec![message(user("hi")), failed]));
+    assert!(!interrupted(vec![started(), message(user("hi")), failed]));
+    // Started, and nothing of it saved yet.
+    assert!(!interrupted(vec![message(user("hi")), message(assistant("done")), started()]));
+
+    // A turn that ended on purpose says so where its messages can't: stopped
+    // while a call ran, or done on a reply that only made calls.
+    let ended = || EntryBody::Custom { custom_type: TURN_END.into(), data: json!(null) };
+    assert!(!interrupted(vec![started(), message(user("hi")), calls(), message(tool_result("c", "stopped")), ended()]));
+    assert!(!interrupted(vec![started(), message(user("hi")), ended(), EntryBody::ModelChange { model: "a/b".into() }]));
+    // What came after it is a turn of its own; dove's other records and a
+    // note the model reads don't end one.
+    assert!(interrupted(vec![started(), message(user("hi")), calls(), message(tool_result("c", "out")), ended(), started(), message(user("more"))]));
+    let image = EntryBody::Custom { custom_type: "dove_image".into(), data: json!({}) };
+    let note = EntryBody::CustomMessage { custom_type: "dove_resumed".into(), content: "go on".into() };
+    assert!(interrupted(vec![started(), message(user("hi")), calls(), message(tool_result("c", "out")), image, note]));
+}
+
+/// An older dove saved no record of a turn's start or end: its transcript
+/// reads cut off where the user stopped a call or a turn ended on calls,
+/// and that is no proof dove's closing cut it.
+#[test]
+fn a_turn_an_older_dove_saved_never_reads_as_cut_off() {
+    let calls = || message(assistant_with(vec![tool_call("c", "bash", json!({}))], StopReason::ToolUse, Usage::default()));
+    let interrupted = |bodies: Vec<EntryBody>| interrupted_turn(&chain(bodies));
+    assert!(!interrupted(vec![message(user("hi")), calls()]));
+    assert!(!interrupted(vec![message(user("hi")), calls(), message(tool_result("c", "out"))]));
+    assert!(!interrupted(vec![message(user("hi")), message(assistant("done")), message(user("more"))]));
+    // Its later turns, from this dove on, do.
+    let started = EntryBody::Custom { custom_type: TURN_START.into(), data: json!(null) };
+    assert!(interrupted(vec![message(user("hi")), calls(), started, message(user("more")), calls()]));
 }
 
 #[test]

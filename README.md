@@ -171,7 +171,8 @@ budget.
 ### 03 · Watch any agent work
 
 Double-click an agent to watch it: its assignment, every file it changed as a live diff, its
-transcript and its messages. Follow it as it moves, or steer it with a message of your own.
+transcript and its messages. Follow it as it moves, or steer it with a message of your own:
+comment on a line of its diff like in a pull request, or select lines and ask it about them.
 
 <p align="center"><img src="assets/readme/watch.webp" alt="The watch view: an agent's diffs appearing as it writes them, beside its transcript."></p>
 
