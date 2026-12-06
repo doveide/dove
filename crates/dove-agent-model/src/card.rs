@@ -187,6 +187,11 @@ pub enum ServiceState {
     Running,
     /// Still running after the wait, not ready.
     NotReady,
+    /// Running, and waiting for a person: for what, in a word or two
+    /// (`input`). The last line of its log is what it asks.
+    Waiting { on: String },
+    /// Running, with no output and no work for a long time.
+    Stalled,
     Exited { code: Option<i32> },
     Stopped,
 }

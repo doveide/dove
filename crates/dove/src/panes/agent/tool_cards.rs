@@ -750,7 +750,9 @@ fn service_head(card: &ServiceCard, live: Option<FeedStatus>, t: &Tokens) -> Hea
         (Some(FeedStatus::Exited { .. }), _) => Pill::neutral("exited"),
         (_, ServiceState::Starting) => Pill::tone("starting", t.accent),
         // Gone with its chat.
-        (None, ServiceState::Ready | ServiceState::Running | ServiceState::NotReady) => Pill::neutral("ended"),
+        (None, ServiceState::Ready | ServiceState::Running | ServiceState::NotReady | ServiceState::Waiting { .. } | ServiceState::Stalled) => {
+            Pill::neutral("ended")
+        }
         (_, ServiceState::Ready) => {
             let mut label = "ready".to_owned();
             if let Some(port) = card.port {
@@ -763,6 +765,9 @@ fn service_head(card: &ServiceCard, live: Option<FeedStatus>, t: &Tokens) -> Hea
         }
         (_, ServiceState::Running) => Pill::tone("running", t.git_added),
         (_, ServiceState::NotReady) => Pill::tone("not ready", t.warning),
+        // It stopped for a person: the last line of its log is what it asks.
+        (_, ServiceState::Waiting { on }) => Pill::tone(format!("waiting for {on}"), t.warning),
+        (_, ServiceState::Stalled) => Pill::tone("stalled", t.warning),
         (_, ServiceState::Exited { code: Some(code) }) if *code != 0 => Pill::tone(format!("exited {code}"), t.danger),
         (_, ServiceState::Exited { .. }) => Pill::neutral("exited"),
         (_, ServiceState::Stopped) => Pill::neutral("stopped"),
@@ -1225,6 +1230,33 @@ mod tests {
         assert_eq!(head.subtitle, SharedString::from("counter · node server.js"));
         let gone = service_head(&card, None, &t);
         assert_eq!(gone.pill.map(|pill| pill.label), Some("ended".into()), "its chat ended, and so did it");
+    }
+
+    /// A service that stopped for a person says so while it runs: it is
+    /// not "running", and once it ended, how it ended is what counts.
+    #[test]
+    fn a_service_waiting_for_someone_says_what_for() {
+        let t = Tokens::dusk();
+        let card = |state| ServiceCard {
+            name: "deploy".into(),
+            command: "./deploy.sh".into(),
+            cwd: "C:/p".into(),
+            pid: 1,
+            state,
+            port: None,
+            ready_in: None,
+            log: vec!["Continue? [y/N]".into()],
+            started_at: 0,
+            ran_for: None,
+        };
+        let label = |state, live| service_head(&card(state), live, &t).pill.map(|pill| pill.label);
+        let running = Some(FeedStatus::Running { up: Duration::from_secs(9) });
+        let asked = ServiceState::Waiting { on: "input".into() };
+        assert_eq!(label(asked.clone(), running), Some("waiting for input".into()));
+        assert_eq!(label(ServiceState::Stalled, running), Some("stalled".into()));
+        let exited = Some(FeedStatus::Exited { code: Some(0), after: Duration::from_secs(12) });
+        assert_eq!(label(asked.clone(), exited), Some("exited".into()), "answered since, and done");
+        assert_eq!(label(asked, None), Some("ended".into()));
     }
 
     #[test]

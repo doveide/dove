@@ -1,0 +1,372 @@
+//! Is the program a wait is on waiting for a person, and for what?
+//!
+//! A wait on a process dove started (`service` start and wait, a `bash`
+//! command) sees output, a port answering and the exit. A program that has
+//! stopped for a person shows none of the three: it is alive and silent.
+//! So each of those waits keeps a [`Lookout`] and asks it as it goes; the
+//! [`WaitReason`] it returns ends the wait, and its words go into the
+//! tool's result and card.
+//!
+//! The seam, for a surface this module doesn't look at yet (the windows of
+//! the tree, the page a server serves):
+//! - a [`Detector`] answers from [`Seen`]: the tree's processes, the stdin
+//!   dove holds, how long the program has been quiet and idle, the end of
+//!   its output;
+//! - it is listed in [`detectors`], before [`CommandLine`], whose stall is
+//!   the answer when nothing more specific explains the silence;
+//! - a new kind of reason is a variant of [`WaitReason`], with its words in
+//!   [`WaitReason::says`], [`WaitReason::next`] and [`WaitReason::brief`]
+//!   and its card state in [`WaitReason::card`].
+//!
+//! When a silent program counts as waiting is [`Limits`]; tests pass short
+//! ones (`Services::with_limits`).
+
+mod command_line;
+mod input;
+
+use std::time::{Duration, Instant};
+
+use dove_agent_model::ServiceState;
+
+pub(crate) use self::{
+    command_line::{CommandLine, unanswered},
+    input::Stdin,
+};
+use super::{
+    bash::tree::{Census, ProcessTree},
+    service::duration,
+};
+
+/// Why a wait ended on a program that is still running: it waits for
+/// someone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    /// A command-line program asked a question and waits for the answer.
+    Prompt {
+        /// The line that asks.
+        question: String,
+        /// A process of it was seen blocked reading its input. `false`: it
+        /// only looks that way (the question, then no output and no work).
+        reading: bool,
+    },
+    /// Nothing to see for a long time: no output for `quiet`, and no work.
+    Stalled {
+        quiet: Duration,
+        /// A process of it is blocked reading its input, with no question
+        /// on screen.
+        reading: bool,
+    },
+}
+
+/// Who could answer a waiting program, which decides what the agent is
+/// told to do about it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Reach<'a> {
+    /// The service of this name: `service send` writes to its stdin.
+    Service(&'a str),
+    /// A `bash` command, stopped: its stdin was closed all along.
+    Stopped,
+    /// A `bash` command that keeps running as the service of this name,
+    /// its stdin closed.
+    Kept(&'a str),
+}
+
+/// How a program is kept from asking, in the words of every result that
+/// tells the agent to.
+const NO_QUESTION: &str = "run it again so that it doesn't ask (a flag such as --yes, a setting, the answer piped in: \
+                           `echo y | …`)";
+
+/// What `bash` says of a command that asked `question` and got no answer:
+/// it `ended` having read the end of its input, or it ran out of time.
+pub(crate) fn unanswered_note(question: &str, ended: bool) -> String {
+    if ended {
+        format!(
+            "It asked `{question}` and nobody answered: this command's stdin is closed, so a program that reads the \
+             answer gets the end of its input. If the answer matters, {NO_QUESTION}, or start it with the `service` \
+             tool and answer with `send`."
+        )
+    } else {
+        format!(
+            "Its last words were a question, `{question}`: it was likely waiting for an answer, which nobody can give \
+             here (this command's stdin is closed). To get past it, {NO_QUESTION}, or start it with the `service` tool \
+             and answer with `send`."
+        )
+    }
+}
+
+impl WaitReason {
+    /// The reason in a few words, for the head of a result: `it is
+    /// waiting for an answer`.
+    pub fn brief(&self) -> &'static str {
+        match self {
+            WaitReason::Prompt { reading: true, .. } => "it is waiting for an answer",
+            WaitReason::Prompt { reading: false, .. } => "it looks like it is waiting for an answer",
+            WaitReason::Stalled { .. } => "it looks stalled",
+        }
+    }
+
+    /// What `subject` (`` `web` ``, `It`) is waiting for, as a sentence or
+    /// two the agent reads in the tool's result.
+    pub fn says(&self, subject: &str) -> String {
+        match self {
+            WaitReason::Prompt { question, reading: true } => format!("{subject} is waiting for an answer. It asks: {question}"),
+            WaitReason::Prompt { question, reading: false } => format!(
+                "{subject} looks like it is waiting for an answer: it has printed nothing and done no work since it \
+                 asked: {question}"
+            ),
+            WaitReason::Stalled { quiet, reading } => {
+                let reads = if *reading { " It is reading its input, with no question on screen." } else { "" };
+                format!(
+                    "{subject} looks stalled: no output for {}, and it is doing no work (no CPU time, no new \
+                     process).{reads}",
+                    duration(*quiet)
+                )
+            }
+        }
+    }
+
+    /// How the agent gets past it, given who can `reach` the program.
+    pub(crate) fn next(&self, reach: Reach<'_>) -> String {
+        const ASK: &str = "If only the user can answer, `ask` them, quoting the question.";
+        match (self, reach) {
+            (WaitReason::Prompt { reading, .. }, Reach::Service(name)) => {
+                let slow = if *reading { "" } else { " If it is only slow, `wait` again: this is reported once." };
+                format!(
+                    "Answer it with {{\"op\": \"send\", \"name\": \"{name}\", \"input\": \"…\"}}, or `stop` it and {NO_QUESTION}. \
+                     {ASK}{slow}"
+                )
+            }
+            (WaitReason::Prompt { .. }, Reach::Stopped) => format!(
+                "Nobody can answer here: this command's stdin is closed, so it was stopped. To get past the question, \
+                 {NO_QUESTION}, or start it with the `service` tool and answer with `send`. {ASK}"
+            ),
+            (WaitReason::Prompt { .. }, Reach::Kept(name)) => format!(
+                "Nobody can answer here: this command's stdin is closed. It keeps running as service `{name}`: `service \
+                 stop` it and {NO_QUESTION}, or start it with the `service` tool and answer with `send`; if it is only \
+                 slow, `service wait` for it. {ASK}"
+            ),
+            (WaitReason::Stalled { reading, .. }, Reach::Service(name)) => {
+                let send = if *reading { format!(" If it waits for input, `send` it to `{name}`.") } else { String::new() };
+                format!(
+                    "It is still running. If it waits on something slow or is meant to sit silent, `wait` again: a \
+                     silence is reported once. Otherwise read its `logs`, `stop` it, fix what it is stuck on and start \
+                     it again.{send}"
+                )
+            }
+            (WaitReason::Stalled { .. }, Reach::Stopped) => "It was stopped. Fix what it was stuck on and run it again; \
+                 start something that is meant to sit silent with the `service` tool."
+                .to_owned(),
+            (WaitReason::Stalled { .. }, Reach::Kept(name)) => format!(
+                "It keeps running as service `{name}`: `service wait` to keep waiting for it, `service logs` to read \
+                 it, `service stop` to end it. If it is stuck, stop it, fix the cause and run it again."
+            ),
+        }
+    }
+
+    /// The state a service's card shows for it.
+    pub fn card(&self) -> ServiceState {
+        match self {
+            WaitReason::Prompt { .. } => ServiceState::Waiting { on: "input".into() },
+            WaitReason::Stalled { .. } => ServiceState::Stalled,
+        }
+    }
+}
+
+/// When a silent program counts as waiting for someone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// How often a quiet program is looked at; four times less often once
+    /// it has been quiet for a while.
+    pub look: Duration,
+    /// A question last on screen, a process blocked reading the answer,
+    /// and no output or work for this long: a prompt. A program prints
+    /// its prompt and reads at once, so a second of all three rules out a
+    /// line that only precedes more output.
+    pub prompt: Duration,
+    /// The same without having seen the read (a shell's `read` on Windows,
+    /// Node everywhere): the question and the stillness are all there is,
+    /// so it takes longer.
+    pub guess: Duration,
+    /// No output and no work for this long: stalled. A minute is the
+    /// silence `service` already remarks on, and half of what `bash` and
+    /// `service wait` wait by default, so the report comes before their
+    /// timeout would. Work that prints nothing (a compiler, a linker) uses
+    /// CPU time and is never stalled; what sits silent without using any
+    /// (a lock, a peer that doesn't answer) is reported once and left
+    /// running.
+    pub stalled: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            look: Duration::from_millis(250),
+            prompt: Duration::from_secs(1),
+            guess: Duration::from_secs(5),
+            stalled: Duration::from_secs(60),
+        }
+    }
+}
+
+/// One moment of a program some wait is on: what a [`Detector`] decides
+/// from.
+pub(crate) struct Seen<'a> {
+    /// The processes running in its tree (none where they can't be
+    /// listed).
+    pub pids: &'a [u32],
+    /// One of them is stopped by a signal (Unix), as a process is that
+    /// reads the terminal from the background.
+    pub stopped: bool,
+    /// The pipe dove holds to its stdin; `None` when its stdin is closed
+    /// (a `bash` command).
+    pub stdin: Option<&'a Stdin>,
+    /// Since it last printed.
+    pub quiet: Duration,
+    /// For how long it has done no work (CPU time, processes started);
+    /// `None` where that can't be measured.
+    pub idle: Option<Duration>,
+    /// The end of its output without colors: its last line, with no line
+    /// end when the program hasn't ended the line.
+    pub tail: &'a str,
+    pub limits: &'a Limits,
+}
+
+/// One way a program waits for a person, looked for while a wait is quiet.
+pub(crate) trait Detector: Send {
+    /// The reason to end the wait, when `seen` shows the program waiting.
+    /// Called every [`Limits::look`]: anything costly belongs behind a
+    /// cheap check of `seen`.
+    fn detect(&mut self, seen: &Seen<'_>) -> Option<WaitReason>;
+}
+
+/// The detectors of one wait, asked in this order; the first reason ends
+/// it. A new surface goes before [`CommandLine`].
+fn detectors() -> Vec<Box<dyn Detector>> {
+    vec![Box::new(CommandLine)]
+}
+
+/// One wait's eye on its program: asked on every turn of the wait's loop,
+/// it looks every [`Limits::look`] while the program is quiet.
+pub(crate) struct Lookout {
+    limits: Limits,
+    detectors: Vec<Box<dyn Detector>>,
+    next: Instant,
+    /// The tree at the last look.
+    last: Option<(Census, Instant)>,
+    /// Since when the tree has done no work, as far as the looks saw.
+    idle_since: Option<Instant>,
+}
+
+impl Lookout {
+    pub fn new(limits: Limits) -> Self {
+        Self { limits, detectors: detectors(), next: Instant::now(), last: None, idle_since: None }
+    }
+
+    /// Whether to [`look`](Self::look) now at a program `quiet` for that
+    /// long. Costs nothing; output starts the measuring over.
+    pub fn due(&mut self, quiet: Duration) -> bool {
+        let now = Instant::now();
+        if quiet < self.limits.look {
+            self.last = None;
+            self.idle_since = None;
+            self.next = now;
+            return false;
+        }
+        if now < self.next {
+            return false;
+        }
+        let pace = if quiet < self.limits.look * 8 { self.limits.look } else { self.limits.look * 4 };
+        self.next = now + pace;
+        true
+    }
+
+    /// Look at the program: `Some` ends the wait.
+    pub fn look(&mut self, tree: &ProcessTree, stdin: Option<&Stdin>, quiet: Duration, tail: &str) -> Option<WaitReason> {
+        let now = Instant::now();
+        let census = tree.census();
+        self.idle_since = match (&census, &self.last) {
+            (Some(census), Some((before, at))) if !census.worked_since(before, now.duration_since(*at)) => self.idle_since,
+            // The first look, or it worked since the last one.
+            (Some(_), _) => Some(now),
+            (None, _) => None,
+        };
+        self.last = census.map(|census| (census, now));
+        let (pids, stopped) = self.last.as_ref().map_or((&[][..], false), |(census, _)| (&census.pids[..], census.stopped));
+        let seen = Seen {
+            pids,
+            stopped,
+            stdin,
+            quiet,
+            idle: self.idle_since.map(|since| now.duration_since(since)),
+            tail,
+            limits: &self.limits,
+        };
+        self.detectors.iter_mut().find_map(|detector| detector.detect(&seen))
+    }
+}
+
+/// What the tools' tests of waiting programs share.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::{
+        io::{BufRead, Write},
+        time::Duration,
+    };
+
+    use super::Limits;
+    use crate::tools::testing::Harness;
+
+    /// Limits a test doesn't have to sit through.
+    pub(crate) const FAST: Limits = Limits {
+        look: Duration::from_millis(50),
+        prompt: Duration::from_millis(300),
+        guess: Duration::from_millis(1200),
+        stalled: Duration::from_millis(2500),
+    };
+
+    /// [`FAST`] for a test that starts a program slow to start (this test
+    /// binary): a stall is never reported.
+    pub(crate) const FAST_PROMPTS: Limits = Limits { stalled: Duration::from_secs(3600), ..FAST };
+
+    /// A bash command line that prints a question and then computes for
+    /// five seconds without reading anything, and prints `worked`.
+    pub(crate) const WORKS: &str =
+        "printf 'Continue? [y/N] '; end=$((SECONDS+5)); while [ $SECONDS -lt $end ]; do :; done; echo; echo worked";
+
+    /// A bash command line that prints `one moment`, then nothing, and
+    /// does nothing, for two minutes.
+    pub(crate) const SLEEPS: &str = "echo one moment; sleep 120";
+
+    /// A program that asks: this test binary run again as [`child`]. It
+    /// prints `Continue? [y/N] `, reads a line from its stdin, prints
+    /// `answer: <line>` and exits with 0; at the end of input instead, it
+    /// prints `no answer` and exits with 3. Returns the harness whose
+    /// commands run it, and its bash command line.
+    pub(crate) fn asks() -> (Harness, String) {
+        let mut harness = Harness::new();
+        harness.env.push(("DOVE_WAITING_CHILD".to_owned(), "ask".to_owned()));
+        let exe = std::env::current_exe().unwrap().display().to_string().replace('\\', "/");
+        (harness, format!("'{exe}' tools::waiting::testing::child --exact --nocapture"))
+    }
+
+    #[test]
+    fn child() {
+        if std::env::var_os("DOVE_WAITING_CHILD").is_none() {
+            return;
+        }
+        let say = |text: &str| {
+            let mut out = std::io::stdout();
+            out.write_all(text.as_bytes()).unwrap();
+            out.flush().unwrap();
+        };
+        say("Continue? [y/N] ");
+        let mut line = String::new();
+        let read = std::io::stdin().lock().read_line(&mut line).unwrap();
+        if read == 0 {
+            say("\nno answer\n");
+            std::process::exit(3);
+        }
+        say(&format!("answer: {}\n", line.trim()));
+        std::process::exit(0);
+    }
+}

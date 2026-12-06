@@ -8,7 +8,7 @@ use std::{
 use serde_json::json;
 
 use super::{
-    BashTool, DEFAULT_TIMEOUT, MAX_TIMEOUT, Shell, ShellKind,
+    BashTool, DEFAULT_TIMEOUT, MAX_TIMEOUT, SessionBash, Shell, ShellKind,
     cd::leading_cd,
     critical::reason,
     decode::Decoder,
@@ -20,7 +20,13 @@ use super::{
     spawn_notice, timeout_notice,
     tree::Spawned,
 };
-use crate::tools::{Scratch, Tool, ToolCx, testing::Harness, util};
+use crate::tools::{
+    Scratch, Tool, ToolCx,
+    service::{ServiceTool, Services},
+    testing::Harness,
+    util,
+    waiting::testing::{FAST, SLEEPS, WORKS, asks},
+};
 
 fn is_bash() -> bool {
     shell().kind == ShellKind::Bash
@@ -834,11 +840,15 @@ fn a_project_package_missing_outside_the_project_says_where_to_run() {
 
 #[test]
 fn descriptions_follow_the_shell() {
-    let git_bash = description(&Shell { program: PathBuf::from("C:/Program Files/Git/bin/bash.exe"), kind: ShellKind::Bash });
-    let powershell = description(&Shell {
-        program: PathBuf::from("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"),
-        kind: ShellKind::PowerShell,
-    });
+    let bash_exe = Shell { program: PathBuf::from("C:/Program Files/Git/bin/bash.exe"), kind: ShellKind::Bash };
+    let git_bash = description(&bash_exe, false);
+    let powershell = description(
+        &Shell { program: PathBuf::from("C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"), kind: ShellKind::PowerShell },
+        false,
+    );
+    // Only a session can keep a command that went silent.
+    let kept = "keeps running as a service";
+    assert!(!git_bash.contains(kept) && description(&bash_exe, true).contains(kept));
     assert!(powershell.contains("$env:NAME") && powershell.contains("`&&` and `||` do not exist"));
     assert!(!powershell.contains("MSYS_NO_PATHCONV"));
     if cfg!(windows) {
@@ -1111,4 +1121,133 @@ fn project_reasons_name_the_folder_and_resolve_relative_paths() {
     assert_eq!(reason("rm -rf .".to_owned(), Some("sub")), format!("Asks first: removes . (the folder the command runs in: {sub}){LOSS}"));
     assert_eq!(reason("cd sub && rm -rf .".to_owned(), None), format!("Asks first: removes . (the folder the command runs in: {sub}){LOSS}"));
     assert_eq!(reason(format!("rm -rf {root}"), Some("sub")), format!("Asks first: removes {root} (the project folder){LOSS}"));
+}
+
+// --- commands that stop for a person ---------------------------------------
+
+/// Done-when 2 of #113 in `bash`, whose stdin is closed: the program that
+/// asks reads the end of its input and goes on. The result names the
+/// question and says how to get past it.
+#[test]
+fn a_question_nobody_could_answer_is_named_in_the_result() {
+    if !is_bash() {
+        return;
+    }
+    let (harness, ask) = asks();
+    let started = Instant::now();
+    let output = harness.run(&BashTool, json!({ "command": ask, "timeout": 120 }));
+    let text = harness.text(&output);
+    assert!(started.elapsed() < Duration::from_secs(60), "it ended at once: {:?}\n{text}", started.elapsed());
+    assert!(output.is_error && text.contains("no answer"), "its own failure: {text}");
+    assert!(text.contains("It asked `Continue? [y/N]` and nobody answered: this command's stdin is closed"), "{text}");
+    assert!(text.contains("run it again so that it doesn't ask") && text.contains("start it with the `service` tool and answer with `send`"), "{text}");
+    // No question, no note.
+    let plain = harness.text(&harness.run(&BashTool, json!({ "command": "echo done" })));
+    assert!(!plain.contains("nobody answered"), "{plain}");
+}
+
+/// A command that prints nothing and does nothing isn't held until its
+/// timeout kills it: in a session the call ends at the stall threshold,
+/// and the command runs on as a service.
+#[test]
+fn a_stalled_command_ends_the_call_and_runs_on_as_a_service() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, FAST);
+    let started = Instant::now();
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": SLEEPS, "timeout": 300 }));
+    let text = harness.text(&output);
+    assert!(started.elapsed() < Duration::from_secs(60), "ended at the threshold, not on the timeout: {:?}\n{text}", started.elapsed());
+    assert!(output.is_error, "{text}");
+    let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap_or_else(|| panic!("{text}")).to_owned();
+    assert!(text.starts_with("[Still running after ") && text.contains(&format!(", as service `{name}`: it looks stalled]\n")), "{text}");
+    assert!(text.contains("one moment"), "what it printed so far: {text}");
+    assert!(text.contains("It looks stalled: no output for "), "{text}");
+    assert!(text.contains(&format!("It keeps running as service `{name}`: `service wait` to keep waiting for it")), "{text}");
+
+    // It does run on: `service` has it, with what it printed, already
+    // known to be stalled, and stops it.
+    let service = ServiceTool::new(services);
+    let listed = harness.text(&harness.run(&service, json!({ "op": "list" })));
+    assert!(listed.starts_with(&format!("{name}: running")) && listed.contains("\nIt looks stalled: no output for "), "{listed}");
+    let waited = harness.text(&harness.run(&service, json!({ "op": "wait", "name": name, "timeout": 4 })));
+    assert!(waited.starts_with(&format!("`{name}` is still running after 4s.")), "said once, then waited for: {waited}");
+    let logs = harness.text(&harness.run(&service, json!({ "op": "logs", "name": name })));
+    assert!(logs.contains("one moment"), "{logs}");
+    let stopped = harness.text(&harness.run(&service, json!({ "op": "stop", "name": name })));
+    assert!(stopped.starts_with(&format!("{name}: stopped")), "{stopped}");
+}
+
+/// A command whose last words read like a question, and then nothing: it
+/// may be waiting for an answer nobody can give here. That is a guess, so
+/// it isn't stopped: the call ends and the command runs on as a service.
+#[test]
+fn a_command_that_looks_like_it_asks_ends_the_call_and_runs_on_as_a_service() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, FAST);
+    let command = "printf 'Press any key to continue . . . '; sleep 120";
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": command, "timeout": 300 }));
+    let text = harness.text(&output);
+    assert!(output.is_error, "{text}");
+    assert!(text.starts_with("[Still running after ") && text.contains(", as service `printf`: it looks like it is waiting for an answer]\n"), "{text}");
+    assert!(text.contains("since it asked: Press any key to continue . . .\nNobody can answer here: this command's stdin is closed."), "{text}");
+    assert!(text.contains("It keeps running as service `printf`: `service stop` it and run it again so that it doesn't ask"), "{text}");
+    let service = ServiceTool::new(services);
+    let stopped = harness.text(&harness.run(&service, json!({ "op": "stop", "name": "printf" })));
+    assert!(stopped.starts_with("printf: stopped"), "{stopped}");
+}
+
+/// Without a session there is nowhere to keep a command: one that goes
+/// silent runs to its timeout, as it always did.
+#[test]
+fn outside_a_session_a_silent_command_runs_to_its_timeout() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let output = harness.run(&BashTool, json!({ "command": "echo started; sleep 60", "timeout": 3 }));
+    let text = harness.text(&output);
+    assert!(text.starts_with("[Stopped at the 3 s timeout]\n") && text.contains("started"), "{text}");
+}
+
+/// The same question on screen, but the program computes and reads
+/// nothing: quiet, and neither waiting nor stalled. It runs to its end.
+#[test]
+fn a_quiet_command_that_is_working_runs_to_its_end() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, FAST);
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": WORKS, "timeout": 120 }));
+    let text = harness.text(&output);
+    assert!(!output.is_error && text.contains("worked"), "{text}");
+    assert!(!text.contains("[Still running") && !text.contains("[Stopped"), "{text}");
+    let listed = harness.text(&harness.run(&ServiceTool::new(services), json!({ "op": "list" })));
+    assert_eq!(listed, "No services.");
+}
+
+/// A process that reads the terminal from the background is stopped by a
+/// signal (here the shell stops itself the same way): it waits for an
+/// answer nobody can give, so the command is ended, its question quoted.
+#[cfg(unix)]
+#[test]
+fn a_command_stopped_for_the_terminal_is_ended_with_its_question() {
+    let harness = Harness::new();
+    let started = Instant::now();
+    let output = harness.run(&BashTool, json!({ "command": "printf 'Password: '; kill -STOP $$; echo never", "timeout": 120 }));
+    let text = harness.text(&output);
+    assert!(started.elapsed() < Duration::from_secs(60), "ended on the question, not on the timeout: {:?}\n{text}", started.elapsed());
+    assert!(output.is_error, "{text}");
+    assert!(text.starts_with("[Stopped after ") && text.contains(": it is waiting for an answer]\nPassword:"), "{text}");
+    assert!(
+        text.contains("It is waiting for an answer. It asks: Password:\nNobody can answer here: this command's stdin is closed, so it was stopped."),
+        "{text}"
+    );
+    assert!(!text.contains("never"), "{text}");
 }

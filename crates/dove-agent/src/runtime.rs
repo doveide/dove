@@ -231,8 +231,8 @@ impl Shared {
         true
     }
 
-    /// A fresh set of the builtin (or test) tools, with `service` over the
-    /// session's services and `build` and `browser` watched by the app;
+    /// A fresh set of the builtin (or test) tools, with `service` and `bash`
+    /// over the session's services and `build` and `browser` watched by the app;
     /// `task` is each agent's own ([`Self::agent_tools`]).
     pub fn local_tools(&self) -> Vec<Arc<dyn Tool>> {
         let mut tools = match &self.hooks.tools {
@@ -242,6 +242,11 @@ impl Shared {
         for tool in &mut tools {
             match tool.spec().name.as_str() {
                 "service" => *tool = Arc::new(crate::tools::service::ServiceTool::new(self.services.clone())),
+                // A test's own `bash` stays; the builtin one hands a command gone
+                // silent to the session's services.
+                "bash" if self.hooks.tools.is_none() => {
+                    *tool = Arc::new(crate::tools::bash::SessionBash::new(self.services.clone()));
+                }
                 // A test's own `build` stays (its fake answers); the builtin one is watched.
                 "build" if self.hooks.tools.is_none() => {
                     *tool = Arc::new(crate::tools::build::BuildTool::new(self.watch.builds.clone()))
