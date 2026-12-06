@@ -345,19 +345,25 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     With it comes a picture of that window alone, printed by the window itself, so it is right
     where the window is covered or off-screen too; the model gets it and the chat shows it
     under the call. The service's card reads `waiting for a click` and ends on a line with the
-    dialog's title, text and buttons. The result says to press the button that fits with the
-    `computer` tool (`{"op": "click", "window": …, "element": "<the button's name>"}`, which
-    presses it without the pointer or the focus; which button is the agent's to decide, the
-    default is only marked) or to stop the program, then to fix what the dialog reports and run
-    again, and to `ask` the user when only they can decide. A dialog is reported once for what
-    it says: `service list`, `logs` and a later `wait` say it is still up without ending on it
-    again, a dialog that came up while nobody waited ends the next wait, and one whose window
-    says something else later (a wizard's next page, the same box shown again) is reported
-    again; a report of a question or a silence is kept apart, still once per silence. For an
-    agent that has `service`, a `bash` command that puts up a dialog keeps running as a
-    service, whatever its `timeout`, so the dialog can still be answered; without `service` (a
-    flow's Run command node, an agent given `bash` alone) it is stopped, and the result has
-    what the dialog said. Reading a window holds a wait for half a second at most, and
+    dialog's title, text and buttons. The result says to get the button that fits pressed, with
+    the `computer` tool where the agent has it (`{"op": "click", "window": …, "element": "<the
+    button's name>"}`, which presses it without the pointer or the focus; which button is the
+    agent's to decide, the default is only marked) and by the user where it hasn't, or to stop
+    the program, then to fix what the dialog reports and run again, and to `ask` the user when
+    only they can decide. A dialog is reported once for what it says: `service list`, `logs`
+    and a later `wait` say it is still up without ending on it again, and a dialog that came up
+    while nobody waited ends the next wait. A window already reported is reported again when
+    its buttons change (a wizard's next page), or when its text changed and still says the same
+    two seconds later, and five times at most while it is up: a text that keeps changing (a
+    countdown, a live value) ends no wait. A box shown again is news again. A read of a window
+    that didn't answer is never compared with one of a window that did. A report of a question
+    or a silence is kept apart, still once per silence. For an agent that has `service`, a
+    `bash` command that puts up a dialog keeps running as a service, whatever its `timeout`, so
+    the dialog can still be answered; without `service` (a flow's Run command node, an agent
+    given `bash` alone) it is stopped once the dialog has stood for ten seconds over a program
+    that printed nothing and did no work all the while, and the result has what the dialog
+    said. A dialog the program closes itself sooner (a UI test's own, a message box that times
+    out) lets it run on. Reading a window holds a wait for half a second at most, and
     never past the wait's own end. A window that doesn't answer (its program is hung, or busy
     for seconds at a time) is asked once, for a fifth of a second: its labels and buttons are
     read all the same (Windows keeps them), the result says the window did not answer and to

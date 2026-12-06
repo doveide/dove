@@ -658,12 +658,14 @@ const STOPPED: &str = "; one found waiting on the terminal is stopped, its quest
 
 /// What `bash` does about a command that puts up a dialog (Windows): in a
 /// session it is kept like a silent one, `timeout` or not (nobody can
-/// press the button once the call is over), outside one it is stopped.
+/// press the button once the call is over), outside one it is stopped,
+/// once the dialog has stood over an idle program for ten seconds.
 const DIALOG_KEPT: &str = " On Windows a command that puts up a dialog (a message box, an assertion) is kept the same way, \
                            `timeout` or not: the call ends with the dialog's title, text and buttons and a picture of it, \
                            and the command keeps running as a service whose dialog the `computer` tool can answer.";
-const DIALOG_STOPPED: &str = " On Windows a command that puts up a dialog (a message box, an assertion) is stopped, and the \
-                              result has the dialog's title, text and buttons and a picture of it.";
+const DIALOG_STOPPED: &str = " On Windows a command that puts up a dialog (a message box, an assertion) and leaves it up for \
+                              ten seconds, doing nothing else, is stopped, and the result has the dialog's title, text and \
+                              buttons and a picture of it.";
 
 /// The tool description, for the shell commands will run in; `in_session`
 /// for [`SessionBash`].

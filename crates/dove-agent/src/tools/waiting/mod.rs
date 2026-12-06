@@ -29,15 +29,19 @@ mod desktop;
 mod desktop_tests;
 mod input;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use dove_agent_model::ServiceState;
 
 pub(crate) use self::{
     command_line::{CommandLine, unanswered},
-    desktop::{Desktop, WATCHES_WINDOWS},
+    desktop::WATCHES_WINDOWS,
     input::Stdin,
 };
+use self::desktop::{Desk, Desktop, MEMORY, Memory, Screen};
 use super::{
     bash::tree::{Census, ProcessTree},
     computer::{Button, Picture},
@@ -295,31 +299,73 @@ pub(crate) struct Lookout {
     /// Its eye on the program's windows, and when it next lists them.
     desktop: Desktop,
     windows: Instant,
+    /// The tree at the last listing of its windows, and since when it has
+    /// done no work and printed nothing, as far as those listings saw.
+    work: Option<(Census, Instant, Instant)>,
 }
 
 impl Lookout {
     pub fn new(limits: Limits) -> Self {
         let now = Instant::now();
-        Self { limits, detectors: detectors(), next: now, last: None, idle_since: None, desktop: Desktop::default(), windows: now }
+        Self {
+            limits,
+            detectors: detectors(),
+            next: now,
+            last: None,
+            idle_since: None,
+            desktop: Desktop::default(),
+            windows: now,
+            work: None,
+        }
+    }
+
+    /// This lookout for a wait that stops its program on a dialog, as
+    /// nobody could answer it once the wait is over: a dialog counts only
+    /// once it has stood for [`desktop::STOP_AFTER`] over a program that
+    /// did no work and printed nothing all the while.
+    pub fn stopping(self) -> Self {
+        Self { desktop: Desktop::sure(), ..self }
     }
 
     /// The dialog the program shows, when one asks and is news: asked on
     /// every turn of the wait's loop, before anything else and whatever
     /// the program prints, it lists the program's windows every
-    /// [`Limits::look`]. Reading a window ends by `until` (the wait's
-    /// deadline) at the latest. The caller that tells the agent says so
+    /// [`Limits::look`]; `quiet` is how long the program has printed
+    /// nothing. Reading a window ends by `until` (the wait's deadline) at
+    /// the latest. The caller that tells the agent says so
     /// ([`WaitReason::said`]): until then the dialog stays news.
-    pub fn dialog(&mut self, tree: &ProcessTree, until: Option<Instant>) -> Option<WaitReason> {
+    pub fn dialog(&mut self, tree: &ProcessTree, quiet: Duration, until: Option<Instant>) -> Option<WaitReason> {
         let now = Instant::now();
         if !WATCHES_WINDOWS || now < self.windows {
             return None;
         }
         self.windows = now + self.limits.look;
-        let pids = tree.census()?.pids;
-        // Only what the looks at a quiet program measured: a program that
-        // prints is at work.
-        let idle = self.idle_since.map(|since| now.duration_since(since));
-        self.desktop.look(&pids, idle, &self.limits, until)
+        let census = tree.census()?;
+        self.dialog_at(&Screen, &MEMORY, census, quiet, now, until)
+    }
+
+    /// [`Self::dialog`] with the tree as `census` found it at `now`, on
+    /// `desk`. Work is measured here, at every listing: the looks at a
+    /// quiet program stop once one is reported or let pass, and what they
+    /// last saw would make a program at work look idle.
+    fn dialog_at(
+        &mut self,
+        desk: &dyn Desk,
+        memory: &Mutex<Memory>,
+        census: Census,
+        quiet: Duration,
+        now: Instant,
+        until: Option<Instant>,
+    ) -> Option<WaitReason> {
+        let still_since = match self.work.take() {
+            Some((before, at, since)) if quiet >= self.limits.look && !census.worked_since(&before, now.duration_since(at)) => since,
+            // The first listing, or it printed or worked since the last one.
+            _ => now,
+        };
+        let idle = Some(now.duration_since(still_since));
+        let found = self.desktop.look_at(desk, memory, now, &census.pids, idle, &self.limits, until);
+        self.work = Some((census, now, still_since));
+        found
     }
 
     /// Whether to [`look`](Self::look) now at a program `quiet` for that

@@ -152,12 +152,33 @@ pub(crate) fn decide(facts: &Facts<'_>, limits: &Limits) -> Verdict {
     }
 }
 
-/// What a dialog said when the agent was told of it.
+/// What a dialog says: its title, text and buttons, and whether its
+/// window answered the read (`hung` when it didn't).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Said {
     title: String,
     text: String,
     buttons: Vec<Button>,
+    hung: bool,
+}
+
+impl Said {
+    fn is(&self, title: &str, contents: &Contents) -> bool {
+        self.title == title && self.text == contents.text && self.buttons == contents.buttons && self.hung == contents.unanswered
+    }
+}
+
+/// A dialog the agent was told of, and what became of it since.
+struct Told {
+    /// What it said when the agent was last told.
+    said: Said,
+    /// It still shows that, as far as the last read that could tell saw.
+    shows: bool,
+    /// What the last read found it saying instead: news when the next
+    /// read finds the same (a text that keeps changing never is).
+    changed: Option<Said>,
+    /// How many times the agent was told of this window.
+    times: u32,
 }
 
 /// What the waits remember of windows from one to the next, and from a
@@ -167,14 +188,43 @@ struct Said {
 /// day).
 #[derive(Default)]
 pub(crate) struct Memory {
-    /// The dialogs the agent was told of, with what each said then: a
-    /// window that says something else now is news again.
-    said: HashMap<isize, Said>,
+    /// The dialogs the agent was told of: a window that says something
+    /// else now may be news again.
+    told: HashMap<isize, Told>,
     /// The windows found to be their program's own main window.
     mains: HashSet<isize>,
 }
 
-static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
+impl Memory {
+    /// Whether window `id`, read as `title` and `contents` and found to
+    /// ask, is news. One the agent wasn't told of is. One it was is news
+    /// again when its buttons changed, or when what it says changed and
+    /// the read before found it saying the same; [`TOLD`] times at most.
+    /// A read of a window that didn't answer and one of a window that did
+    /// are never compared: a text box reads empty in one, and the default
+    /// button is unknown.
+    fn news(&mut self, id: isize, title: &str, contents: &Contents, asks: bool) -> bool {
+        let Some(told) = self.told.get_mut(&id) else { return asks };
+        if told.said.hung != contents.unanswered {
+            return false;
+        }
+        if told.said.is(title, contents) {
+            told.shows = true;
+            told.changed = None;
+            return false;
+        }
+        told.shows = false;
+        let still = told.changed.as_ref().is_some_and(|changed| changed.is(title, contents));
+        let news = asks && told.times < TOLD && (still || told.said.buttons != contents.buttons);
+        if !still {
+            let read = Said { title: title.to_owned(), text: contents.text.clone(), buttons: contents.buttons.clone(), hung: contents.unanswered };
+            told.changed = Some(read);
+        }
+        news
+    }
+}
+
+pub(super) static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
 
 fn locked(memory: &Mutex<Memory>) -> std::sync::MutexGuard<'_, Memory> {
     memory.lock().unwrap_or_else(PoisonError::into_inner)
@@ -182,17 +232,21 @@ fn locked(memory: &Mutex<Memory>) -> std::sync::MutexGuard<'_, Memory> {
 
 /// The agent was told `reason`: a dialog is remembered with what it said.
 fn remember(memory: &Mutex<Memory>, reason: &WaitReason) {
-    if let WaitReason::Dialog { window, title, text, buttons, .. } = reason {
-        let said = Said { title: title.clone(), text: text.clone(), buttons: buttons.clone() };
-        locked(memory).said.insert(*window, said);
-    }
+    let WaitReason::Dialog { window, title, text, buttons, hung, .. } = reason else { return };
+    let said = Said { title: title.clone(), text: text.clone(), buttons: buttons.clone(), hung: *hung };
+    let mut memory = locked(memory);
+    let times = memory.told.get(window).map_or(0, |told| told.times) + 1;
+    memory.told.insert(*window, Told { said, shows: true, changed: None, times });
 }
 
 /// Whether the dialog of `reason` is still what its window, `open` or
 /// not, was last known to show.
 fn held(memory: &Mutex<Memory>, reason: &WaitReason, open: impl Fn(isize) -> bool) -> bool {
-    let WaitReason::Dialog { window, title, text, buttons, .. } = reason else { return true };
-    let same = locked(memory).said.get(window).is_some_and(|said| said.title == *title && said.text == *text && said.buttons == *buttons);
+    let WaitReason::Dialog { window, title, text, buttons, hung, .. } = reason else { return true };
+    let same = locked(memory).told.get(window).is_some_and(|told| {
+        let said = &told.said;
+        told.shows && said.title == *title && said.text == *text && said.buttons == *buttons && said.hung == *hung
+    });
     same && open(*window)
 }
 
@@ -207,7 +261,7 @@ pub(crate) trait Desk {
 }
 
 /// The real desktop.
-struct Screen;
+pub(super) struct Screen;
 
 impl Desk for Screen {
     fn windows(&self, pids: &[u32]) -> Vec<TopWindow> {
@@ -246,6 +300,23 @@ struct Standing {
 const REREAD: u32 = 30;
 const REREAD_SAID: u32 = 4;
 
+/// How many times the agent is told of one window at most, while it is
+/// up: a dialog that keeps saying something new (a value it shows, a
+/// countdown slower than the reads) doesn't end every wait.
+const TOLD: u32 = 5;
+
+/// How long after a told window was found saying something else it is
+/// read again: news if it still says that then. Longer than a second, so
+/// that a value it shows or a countdown, which changes every second or
+/// faster, never holds still.
+const HOLD: Duration = Duration::from_secs(2);
+
+/// How long a dialog stands, its program doing no work all the while,
+/// before a command nobody can take over is stopped for it: long enough
+/// for a dialog the program closes itself (a UI test's own, a message box
+/// that times out) to go.
+pub(crate) const STOP_AFTER: Duration = Duration::from_secs(10);
+
 /// One wait's eye on its program's windows.
 #[derive(Default)]
 pub(crate) struct Desktop {
@@ -253,18 +324,24 @@ pub(crate) struct Desktop {
     standing: HashMap<isize, Standing>,
     /// Every titled window of the program this wait has seen.
     known: HashSet<isize>,
+    /// Where a dialog stops the program: it counts only once it has stood
+    /// this long and the program has done no work for as long.
+    sure: Option<Duration>,
 }
 
 impl Desktop {
-    /// The first dialog of the processes `pids` that asks and is news.
-    /// The caller says so when it tells the agent ([`WaitReason::said`]);
-    /// until then the dialog stays news.
-    pub fn look(&mut self, pids: &[u32], idle: Option<Duration>, limits: &Limits, until: Option<Instant>) -> Option<WaitReason> {
-        self.look_at(&Screen, &MEMORY, Instant::now(), pids, idle, limits, until)
+    /// An eye for a wait that stops the program on a dialog: one counts
+    /// after [`STOP_AFTER`] of standing over an idle program.
+    pub fn sure() -> Self {
+        Self { sure: Some(STOP_AFTER), ..Self::default() }
     }
 
+    /// The first dialog of the processes `pids` that asks and is news,
+    /// the program having done no work for `idle` (`None`: not known).
+    /// The caller says so when it tells the agent ([`WaitReason::said`]);
+    /// until then the dialog stays news.
     #[allow(clippy::too_many_arguments)] // The facts of one look, and where they come from.
-    fn look_at(
+    pub(super) fn look_at(
         &mut self,
         desk: &dyn Desk,
         memory: &Mutex<Memory>,
@@ -277,7 +354,7 @@ impl Desktop {
         let windows = desk.windows(pids);
         {
             let mut memory = locked(memory);
-            memory.said.retain(|id, _| desk.open(*id));
+            memory.told.retain(|id, _| desk.open(*id));
             memory.mains.retain(|id| desk.open(*id));
         }
         let titled: Vec<isize> = windows.iter().filter(|window| window.shown && window.caption).map(|window| window.id).collect();
@@ -285,6 +362,11 @@ impl Desktop {
         let first = if self.known.is_empty() && titled.len() == 1 { titled.first().copied() } else { None };
         self.known.extend(&titled);
         self.standing.retain(|id, _| windows.iter().any(|window| window.id == *id && window.shown));
+        let decided = match self.sure {
+            Some(sure) => Limits { prompt: limits.prompt.max(sure), ..*limits },
+            None => *limits,
+        };
+        let idle_enough = self.sure.is_none_or(|sure| idle.is_some_and(|idle| idle >= sure));
         for window in &windows {
             let Some(shape) = shape(window) else { continue };
             let main = {
@@ -297,15 +379,19 @@ impl Desktop {
             let standing = self.standing.entry(window.id).or_insert(Standing { since: now, wait: limits.prompt });
             let stood = now.duration_since(standing.since);
             let facts = Facts { shape, main, stood, idle, contents: None };
-            if stood < standing.wait || decide(&facts, limits) != Verdict::Read {
+            if stood < standing.wait || !idle_enough || decide(&facts, &decided) != Verdict::Read {
                 continue;
             }
             let deadline = until.map_or(now + READ, |until| until.min(now + READ));
             let Some(contents) = desk.read(window.id, deadline) else { continue };
-            let asks = decide(&Facts { contents: Some(&contents), ..facts }, limits) == Verdict::Asks;
-            let said = locked(memory).said.get(&window.id).cloned();
-            let same = said.as_ref().is_some_and(|said| said.title == window.title && said.text == contents.text && said.buttons == contents.buttons);
-            if asks && !same {
+            let asks = decide(&Facts { contents: Some(&contents), ..facts }, &decided) == Verdict::Asks;
+            let (news, told, changed) = {
+                let mut memory = locked(memory);
+                let news = memory.news(window.id, &window.title, &contents, asks);
+                let told = memory.told.get(&window.id);
+                (news, told.is_some(), told.is_some_and(|told| told.changed.is_some()))
+            };
+            if news {
                 // A window that doesn't answer can't draw itself either.
                 let picture = if contents.unanswered { None } else { desk.picture(window.id) };
                 return Some(WaitReason::Dialog {
@@ -318,12 +404,11 @@ impl Desktop {
                     hung: contents.unanswered,
                 });
             }
-            if said.is_some() && !same {
-                // What the agent was told is no longer what it shows.
-                locked(memory).said.remove(&window.id);
-            }
-            let most = limits.prompt * if said.is_some() { REREAD_SAID } else { REREAD };
-            *standing = Standing { since: now, wait: (standing.wait * 2).min(most) };
+            // A told window that says something else is read again soon,
+            // to see whether that holds.
+            let most = limits.prompt * if told { REREAD_SAID } else { REREAD };
+            let wait = if changed { HOLD } else { (standing.wait * 2).min(most) };
+            *standing = Standing { since: now, wait };
         }
         None
     }
@@ -458,6 +543,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
+    use crate::tools::{bash::tree::Census, waiting::Lookout};
 
     const LIMITS: Limits =
         Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
@@ -588,6 +674,9 @@ mod tests {
         reads: Cell<usize>,
         pictures: Cell<usize>,
         deadline: Cell<Option<Instant>>,
+        /// What a window shows at the next read, and this read's after
+        /// it: a window that is read one way, then the other.
+        swap: RefCell<Option<Contents>>,
     }
 
     impl Fake {
@@ -610,7 +699,13 @@ mod tests {
         fn read(&self, id: isize, until: Instant) -> Option<Contents> {
             self.reads.set(self.reads.get() + 1);
             self.deadline.set(Some(until));
-            self.contents.borrow().get(&id).cloned()
+            let found = self.contents.borrow().get(&id).cloned();
+            if let Some(other) = self.swap.borrow_mut().as_mut()
+                && let Some(contents) = self.contents.borrow_mut().get_mut(&id)
+            {
+                std::mem::swap(contents, other);
+            }
+            found
         }
 
         fn picture(&self, _: isize) -> Option<Picture> {
@@ -703,10 +798,10 @@ mod tests {
             assert_eq!(looks.at(&mut next, ms), None, "{ms}");
         }
 
-        // The page turns in the same window: news, and what was said is
-        // no longer held.
+        // The page turns in the same window: news once it still says so
+        // at the next read, and what was said is no longer held.
         looks.desk.show(dialog.clone(), Contents { text: "Page 2".into(), ..contents.clone() });
-        let turned = (23_250..=28_000).step_by(250).find_map(|ms| looks.at(&mut next, ms));
+        let turned = (23_250..=30_000).step_by(250).find_map(|ms| looks.at(&mut next, ms));
         assert_eq!(text_of(&turned), Some("Page 2"));
         remember(&looks.memory, turned.as_ref().unwrap());
         assert!(!looks.held(&reason) && looks.held(turned.as_ref().unwrap()));
@@ -714,15 +809,15 @@ mod tests {
         // The page turns to one that asks nothing (the install runs):
         // what was said goes, and nothing is news.
         looks.desk.show(dialog.clone(), Contents { busy: true, ..contents.clone() });
-        assert_eq!((28_250..=34_000).step_by(250).find_map(|ms| looks.at(&mut next, ms)), None);
+        assert_eq!((30_250..=36_000).step_by(250).find_map(|ms| looks.at(&mut next, ms)), None);
         assert!(!looks.held(turned.as_ref().unwrap()));
 
         // Hidden, it is forgotten; shown again with the same handle and
         // the first page's words, it is news again.
         looks.desk.close(7);
-        assert_eq!(looks.at(&mut next, 34_250), None);
+        assert_eq!(looks.at(&mut next, 36_250), None);
         looks.desk.show(dialog, contents);
-        let again = (34_500..=37_000).step_by(250).find_map(|ms| looks.at(&mut next, ms));
+        let again = (36_500..=39_000).step_by(250).find_map(|ms| looks.at(&mut next, ms));
         assert_eq!(text_of(&again), Some("Page 1"));
     }
 
@@ -816,6 +911,127 @@ mod tests {
             eye.look_at(&looks.desk, &looks.memory, looks.start + Duration::from_millis(ms), &[1], None, &LIMITS, Some(soon));
         }
         assert_eq!(looks.desk.deadline.get(), Some(soon));
+    }
+
+    /// A dialog whose text keeps changing (a countdown, a live value) is
+    /// not news at every read: a window the agent was told of is news
+    /// again when its buttons change, or when what it says changed and
+    /// then held still for a read; and [`TOLD`] times at most.
+    #[test]
+    fn a_dialog_whose_text_keeps_changing_does_not_end_every_wait() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::default();
+        let (dialog, contents) = message_box(7, "Retrying in 120 s…", &["Retry now", "Cancel"]);
+        looks.desk.show(dialog.clone(), contents.clone());
+        let found = (0..=2_000).step_by(250).find_map(|ms| looks.at(&mut desktop, ms));
+        remember(&looks.memory, found.as_ref().unwrap());
+        // Its label changes every second, for two minutes: never news.
+        for ms in (2_250..=120_000).step_by(250) {
+            looks.desk.show(dialog.clone(), Contents { text: format!("Retrying in {} s…", 120 - ms / 1_000), ..contents.clone() });
+            assert_eq!(looks.at(&mut desktop, ms), None, "{ms}");
+        }
+        assert!(!looks.held(found.as_ref().unwrap()), "it no longer says what it said");
+        // Its buttons change: news at the next read.
+        let cancel = Contents { buttons: vec![button("Cancel", false)], ..contents.clone() };
+        looks.desk.show(dialog.clone(), Contents { text: "Retrying…".into(), ..cancel.clone() });
+        let changed = (120_250..=125_000).step_by(250).find_map(|ms| looks.at(&mut desktop, ms));
+        assert_eq!(text_of(&changed), Some("Retrying…"));
+        remember(&looks.memory, changed.as_ref().unwrap());
+        // What it says changes once and stays: news once it held for a read.
+        looks.desk.show(dialog.clone(), Contents { text: "Could not connect.".into(), ..cancel.clone() });
+        let still = (125_250..=134_000).step_by(250).find_map(|ms| looks.at(&mut desktop, ms));
+        assert_eq!(text_of(&still), Some("Could not connect."));
+        remember(&looks.memory, still.as_ref().unwrap());
+        assert!(looks.held(still.as_ref().unwrap()));
+        // A text that changes every ten seconds holds for a read each
+        // time: reported until the window was told of [`TOLD`] times.
+        let mut told = 3;
+        for ms in (134_250..=434_000).step_by(250) {
+            looks.desk.show(dialog.clone(), Contents { text: format!("Attempt {} failed.", ms / 10_000), ..cancel.clone() });
+            if let Some(reason) = looks.at(&mut desktop, ms) {
+                remember(&looks.memory, &reason);
+                told += 1;
+            }
+        }
+        assert_eq!(told, TOLD, "one window is reported {TOLD} times at most");
+    }
+
+    /// A window that answers one read and not the next isn't news each
+    /// time: what a read without its answers gives (no text box's text,
+    /// no default button) is never compared with what one with them said.
+    #[test]
+    fn a_window_that_answers_only_now_and_then_is_not_news_each_time() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::default();
+        let (dialog, contents) = message_box(4, "Licence:\nAll rights reserved.", &["I Agree", "Cancel"]);
+        looks.desk.show(dialog, contents.clone());
+        let found = (0..=2_000).step_by(250).find_map(|ms| looks.at(&mut desktop, ms)).unwrap();
+        remember(&looks.memory, &found);
+        // From now on each read finds it the other way: busy, then not.
+        *looks.desk.swap.borrow_mut() = Some(Contents { text: "Licence:".into(), unanswered: true, ..contents });
+        let reads = looks.desk.reads.get();
+        for ms in (2_250..=120_000).step_by(250) {
+            assert_eq!(looks.at(&mut desktop, ms), None, "{ms}");
+        }
+        assert!(looks.desk.reads.get() - reads > 20, "read all along");
+        assert!(looks.held(&found), "it still shows what it said");
+    }
+
+    /// A program once seen idle that then works for minutes, printing
+    /// nothing: its window only framed like a dialog is its own business,
+    /// though the looks at a quiet program stopped long ago (a silence
+    /// reported or let pass) and last saw it idle. Its work is measured
+    /// at every listing of its windows.
+    #[test]
+    fn a_program_at_work_is_not_idle_because_the_looks_at_it_stopped() {
+        let looks = Looks::new();
+        let mut lookout = Lookout::new(LIMITS);
+        // What the last look at the quiet program saw: idle since the start.
+        lookout.idle_since = Some(looks.start);
+        let census = |cpu: u64| Census { pids: vec![1], cpu: Duration::from_millis(cpu), started: Some(1), stopped: false };
+        let at = |lookout: &mut Lookout, ms: u64, cpu: u64, quiet: u64| {
+            let now = looks.start + Duration::from_millis(ms);
+            lookout.dialog_at(&looks.desk, &looks.memory, census(cpu), Duration::from_millis(quiet), now, None)
+        };
+        looks.desk.show(TopWindow { id: 1, sizes: true, ..window("MyMain") }, Contents::default());
+        assert_eq!(at(&mut lookout, 0, 0, 60_000), None);
+        let framed = TopWindow { id: 3, ..window("Qt6QWindowIcon") };
+        looks.desk.show(framed, Contents { text: "Rendering…".into(), buttons: vec![button("Hide", false)], ..Contents::default() });
+        // Half a core busy for a minute, printing nothing.
+        for ms in (250..=60_000).step_by(250) {
+            assert_eq!(at(&mut lookout, ms, ms / 2, 60_000 + ms), None, "{ms}");
+        }
+        // Idle, but printing.
+        for ms in (60_250..=70_000).step_by(250) {
+            assert_eq!(at(&mut lookout, ms, 30_000, 0), None, "{ms}");
+        }
+        assert_eq!(looks.desk.reads.get(), 0, "a framed window of a program at work is not read");
+        // Idle and silent: read a second later, and it asks.
+        let found = (70_250..=72_000).step_by(250).find_map(|ms| at(&mut lookout, ms, 30_000, ms - 70_000));
+        assert_eq!(text_of(&found), Some("Rendering…"));
+    }
+
+    /// Where a dialog gets the program stopped (nobody can take it over),
+    /// it has to stand for [`STOP_AFTER`] over a program that does no
+    /// work all the while; one over a program at work never counts.
+    #[test]
+    fn a_dialog_that_stops_the_program_has_stood_ten_seconds_over_an_idle_one() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::sure();
+        let (alert, contents) = message_box(4, "Disk full.", &["OK"]);
+        looks.desk.show(alert, contents);
+        let at = |desktop: &mut Desktop, ms: u64, idle: u64| {
+            let now = looks.start + Duration::from_millis(ms);
+            desktop.look_at(&looks.desk, &looks.memory, now, &[1], Some(Duration::from_millis(idle)), &LIMITS, None)
+        };
+        for ms in (0..=30_000).step_by(250) {
+            assert_eq!(at(&mut desktop, ms, 0), None, "the program works: {ms}");
+        }
+        for ms in (30_250..40_000).step_by(250) {
+            assert_eq!(at(&mut desktop, ms, ms - 30_000), None, "idle for less than ten seconds: {ms}");
+        }
+        assert_eq!(looks.desk.reads.get(), 0);
+        assert_eq!(text_of(&at(&mut desktop, 40_000, 10_000)), Some("Disk full."));
     }
 
     #[test]

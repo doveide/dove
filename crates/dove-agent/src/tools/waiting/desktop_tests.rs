@@ -22,7 +22,7 @@ use windows::{
             WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
         },
     },
-    core::w,
+    core::{HSTRING, w},
 };
 
 use super::testing::{FAST, FAST_PROMPTS};
@@ -51,6 +51,10 @@ const TEXT: u16 = 20;
 /// - `slow`: the same, and its thread answers only every three seconds;
 /// - `wizard`: a dialog with two pages in one window: `I Agree` on the
 ///   first turns it into the second, whose `Install` ends it;
+/// - `closes`: the message box, which the program closes itself (as
+///   Cancel) after [`delay`], as a UI test does with its own modal
+///   dialog, or a message box with a timeout;
+/// - `ticks`: the message box, whose text counts down every second;
 /// - `window`: prints `starting` and shows its main window, for good;
 /// - `window-dialog`: its main window, and two seconds later the message
 ///   box, which belongs to it and keeps it disabled;
@@ -90,6 +94,8 @@ const PLAIN: u8 = 0;
 const HUNG: u8 = 1;
 const SLOW: u8 = 2;
 const WIZARD: u8 = 3;
+const CLOSES: u8 = 4;
+const TICKS: u8 = 5;
 static MODE: AtomicU8 = AtomicU8::new(PLAIN);
 static PAGE: AtomicU8 = AtomicU8::new(0);
 
@@ -149,17 +155,26 @@ unsafe extern "system" fn dialog_proc(h: HWND, message: u32, wparam: WPARAM, _: 
                 match MODE.load(Ordering::Relaxed) {
                     HUNG => drop(SetTimer(Some(h), 7, 100, None)),
                     SLOW => drop(SetTimer(Some(h), 7, 100, None)),
+                    CLOSES => drop(SetTimer(Some(h), 7, delay(), None)),
+                    TICKS => drop(SetTimer(Some(h), 7, 1000, None)),
                     _ => {}
                 }
                 1
             }
             WM_TIMER => {
-                if MODE.load(Ordering::Relaxed) == HUNG {
-                    loop {
+                match MODE.load(Ordering::Relaxed) {
+                    HUNG => loop {
                         std::thread::sleep(Duration::from_secs(3600));
+                    },
+                    CLOSES => {
+                        let _ = EndDialog(h, CANCEL as isize);
                     }
+                    TICKS => {
+                        let left = 120 - u32::from(PAGE.fetch_add(1, Ordering::Relaxed)) - 1;
+                        let _ = SetDlgItemTextW(h, i32::from(TEXT), &HSTRING::from(format!("Retrying in {left} s…")));
+                    }
+                    _ => std::thread::sleep(Duration::from_secs(3)),
                 }
-                std::thread::sleep(Duration::from_secs(3));
                 1
             }
             WM_COMMAND => {
@@ -337,6 +352,14 @@ fn child() {
         }
         Some("wizard") => {
             MODE.store(WIZARD, Ordering::Relaxed);
+            finish(ask(None))
+        }
+        Some("closes") => {
+            MODE.store(CLOSES, Ordering::Relaxed);
+            finish(ask(None))
+        }
+        Some("ticks") => {
+            MODE.store(TICKS, Ordering::Relaxed);
             finish(ask(None))
         }
         Some("window") => main_window(0),
@@ -734,4 +757,38 @@ fn outside_a_session_a_command_that_shows_a_dialog_is_stopped_with_what_it_said(
     let window = assert_dialog(&h, &output, "It");
     assert!(text.contains("The command was stopped, and the dialog went with it."), "{text}");
     assert!(!crate::tools::computer::dialog::open(window as isize), "the dialog is gone with the command");
+}
+
+/// A dialog the program closes itself after a few seconds (a UI test's
+/// own modal, a message box that times out) doesn't get the command
+/// stopped where nobody could take it over: only one that stands over
+/// an idle program for ten seconds does.
+#[test]
+fn outside_a_session_a_dialog_the_program_closes_itself_lets_it_finish() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("closes", &[("DOVE_DESKTOP_DELAY", "4000")]);
+    let output = h.run(&BashTool, json!({ "command": shows, "timeout": 60 }));
+    let text = h.text(&output);
+    assert!(!output.is_error && text.contains("pressed: Cancel"), "it ran to its end: {text}");
+    assert!(!text.contains("showing a dialog"), "{text}");
+}
+
+/// A dialog whose text changes every second (a countdown) is reported
+/// once: the waits after that one wait.
+#[test]
+fn a_dialog_whose_text_keeps_changing_is_reported_once() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("ticks", &[]);
+    let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+    let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "ready_log": "^pressed:", "timeout": 30 }));
+    assert!(h.text(&started).contains("It is showing a dialog and waits for someone to answer it."), "{}", h.text(&started));
+    let waited = h.run(&tool, json!({ "op": "wait", "name": "app", "timeout": 15 }));
+    let text = h.text(&waited);
+    assert!(!waited.is_error && text.starts_with("`app` is still running after 15s."), "not reported again: {text}");
+    assert!(waited.details.images.is_empty(), "{text}");
+    h.run(&tool, json!({ "op": "stop", "name": "app" }));
 }

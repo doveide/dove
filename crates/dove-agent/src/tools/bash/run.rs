@@ -17,7 +17,7 @@ use super::{
 use crate::tools::{
     ToolCx,
     service::Running,
-    waiting::{Limits, Lookout, WATCHES_WINDOWS, WaitReason},
+    waiting::{Limits, Lookout, WaitReason},
 };
 
 /// How often the loop checks the deadline, the abort signal and the shell.
@@ -77,11 +77,11 @@ pub(crate) struct Ran {
 /// feeds its merged output to `sink` and `cx.progress` until it ends.
 ///
 /// Without `watch` that is its exit, `limit`, an abort or a dialog it puts
-/// up (Windows), which nobody can answer once the call is over: the
-/// command is stopped. With it, a command found waiting for an answer
-/// nobody can give (its stdin is closed) is stopped; one that only looks
-/// that way, looks stalled or shows a dialog is left running and handed
-/// back ([`Ran::live`]).
+/// up (Windows) and leaves up over an idle program for ten seconds, which
+/// nobody can answer once the call is over: the command is stopped. With
+/// it, a command found waiting for an answer nobody can give (its stdin
+/// is closed) is stopped; one that only looks that way, looks stalled or
+/// shows a dialog is left running and handed back ([`Ran::live`]).
 pub(crate) fn execute(
     mut command: Command,
     limit: Option<Duration>,
@@ -107,11 +107,13 @@ pub(crate) fn execute(
     // (`watch`).
     let keep = watch.is_some();
     let stall = watch.is_some_and(|watch| watch.stall);
-    let mut lookout = Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits));
+    let lookout = Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits));
+    // Stopping is surer than keeping: a dialog has to stand for a while
+    // over an idle program first, so one the program closes itself goes.
+    let mut lookout = if keep { lookout } else { lookout.stopping() };
     // Whether a silence may still end the wait: not once one was found
-    // and let pass. Without `watch` the command line is looked at only to
-    // know when the program is idle, which a dialog's frame counts by.
-    let mut guessing = keep || WATCHES_WINDOWS;
+    // and let pass.
+    let mut guessing = keep;
     let mut kept = false;
 
     let end = loop {
@@ -139,7 +141,8 @@ pub(crate) fn execute(
         // prints. Nobody can press its button once this call is over: the
         // command goes on as a service where there is one, else it is
         // stopped, like a question nobody can answer.
-        if let Some(reason) = lookout.dialog(&tree, limit.map(|limit| started + limit)) {
+        let quiet = output.last.map_or(started.elapsed(), |last| last.elapsed());
+        if let Some(reason) = lookout.dialog(&tree, quiet, limit.map(|limit| started + limit)) {
             reason.said();
             if keep {
                 kept = true;
@@ -148,7 +151,6 @@ pub(crate) fn execute(
             }
             break End::Waiting(reason);
         }
-        let quiet = output.last.map_or(started.elapsed(), |last| last.elapsed());
         if guessing
             && lookout.due(quiet)
             && let Some(reason) = lookout.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))

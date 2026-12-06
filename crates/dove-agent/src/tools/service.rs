@@ -396,7 +396,8 @@ impl Service {
             return None;
         }
         // No lock is held while a window is read, and no pipe.
-        if let Some(reason) = lookout.dialog(&self.tree, Some(deadline)) {
+        let quiet = self.lock().last_output.unwrap_or(self.started).elapsed();
+        if let Some(reason) = lookout.dialog(&self.tree, quiet, Some(deadline)) {
             reason.said();
             self.lock().dialog = Some(reason.clone());
             return Some(reason);
