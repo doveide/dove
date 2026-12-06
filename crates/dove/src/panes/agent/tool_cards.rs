@@ -777,6 +777,7 @@ fn service_head(card: &ServiceCard, live: Option<FeedStatus>, t: &Tokens) -> Hea
         (None, ServiceState::Ready | ServiceState::Running | ServiceState::NotReady | ServiceState::Waiting { .. } | ServiceState::Stalled) => {
             Pill::neutral("ended")
         }
+        (None, ServiceState::ServesError { .. }) => Pill::neutral("ended"),
         (_, ServiceState::Ready) => {
             let mut label = "ready".to_owned();
             if let Some(port) = card.port {
@@ -792,6 +793,8 @@ fn service_head(card: &ServiceCard, live: Option<FeedStatus>, t: &Tokens) -> Hea
         // It stopped for a person: the last line of its log is what it asks.
         (_, ServiceState::Waiting { on }) => Pill::tone(format!("waiting for {on}"), t.warning),
         (_, ServiceState::Stalled) => Pill::tone("stalled", t.warning),
+        // It runs, and its first page is an error.
+        (_, ServiceState::ServesError { status }) => Pill::tone(format!("serves {status}"), t.danger),
         (_, ServiceState::Exited { code: Some(code) }) if *code != 0 => Pill::tone(format!("exited {code}"), t.danger),
         (_, ServiceState::Exited { .. }) => Pill::neutral("exited"),
         (_, ServiceState::Stopped) => Pill::neutral("stopped"),
@@ -1292,6 +1295,28 @@ mod tests {
         assert_eq!(now(ServiceState::Ready, running, None), ServiceState::Ready);
         assert_eq!(now(ServiceState::Starting, running, Some(asked.clone())), ServiceState::Starting, "its start is still under way");
         assert_eq!(now(asked.clone(), exited, None), asked, "an ended service's card is the feed's to label");
+    }
+
+    /// A server that is up and serves an error says so on its card.
+    #[test]
+    fn a_service_that_serves_an_error_says_its_status() {
+        let t = Tokens::dusk();
+        let card = ServiceCard {
+            name: "web".into(),
+            command: "node server.js".into(),
+            cwd: "C:/p".into(),
+            pid: 1,
+            state: ServiceState::ServesError { status: 500 },
+            port: Some(3000),
+            ready_in: None,
+            log: vec!["listening on 3000".into()],
+            started_at: 0,
+            ran_for: None,
+        };
+        let label = |live| service_head(&card, live, &t).pill.map(|pill| pill.label);
+        assert_eq!(label(Some(FeedStatus::Running { up: Duration::from_secs(2) })), Some("serves 500".into()));
+        assert_eq!(label(Some(FeedStatus::Stopped { after: Duration::from_secs(9) })), Some("stopped".into()));
+        assert_eq!(label(None), Some("ended".into()));
     }
 
     #[test]

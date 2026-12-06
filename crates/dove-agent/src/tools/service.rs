@@ -36,9 +36,12 @@ use serde_json::json;
 
 use super::{
     Scratch, Tier, Tool, ToolCx, ToolOutput, ToolTier,
-    bash::{session_command, shell, tree::ProcessTree},
+    bash::{
+        session_command, shell,
+        tree::{Census, ProcessTree},
+    },
     util,
-    waiting::{Limits, Lookout, Reach, Stdin, WaitReason},
+    waiting::{FirstPage, Limits, Lookout, Reach, Stdin, WaitReason, first_page},
 };
 
 /// Output lines kept per service (older ones stay in its log file).
@@ -59,6 +62,10 @@ const MAX_WAIT_SECS: u64 = 600;
 const SETTLE: Duration = Duration::from_secs(2);
 const POLL: Duration = Duration::from_millis(100);
 const PORT_POLL: Duration = Duration::from_millis(250);
+/// How long a server whose port closed the first request's connection
+/// without a word is given to exit, before the port counts as ready: the
+/// request may have killed it.
+const HUNG_UP: Duration = Duration::from_millis(500);
 /// Output lines a service's card shows.
 const CARD_LINES: usize = 6;
 const CARD_LINE_CHARS: usize = 200;
@@ -83,7 +90,10 @@ whatever else it prints meanwhile. The result has the dialog's title, text and b
 button that fits pressed (with the computer tool, if you have it, else by the user), or stop the service, and fix what \
 it reports. Windows' administrator prompt \
 is not a window of the service: one waiting for it is reported as stalled, as is a program stopped at a dialog on \
-macOS and Linux, where no window is looked at.";
+macOS and Linux, where no window is looked at.\n\
+With `ready_port`, start also asks the server for `/` once the port answers and says its first response (`GET \
+http://localhost:5173/ → 200 OK`). A 5xx fails the start with the error page's message, though the service keeps \
+running: read it, fix the cause, restart.";
 
 /// The embedding app's view of services (dove's terminal tabs).
 pub trait ServiceWatch: Send + Sync {
@@ -567,6 +577,31 @@ impl Service {
         self.ended_state().or_else(waiting).unwrap_or(ServiceState::Running)
     }
 
+    /// Whether it worked (CPU time, a new process, output) since the
+    /// returned closure was last asked; `false` when first asked.
+    fn worked(&self) -> impl FnMut() -> bool + '_ {
+        let mut last: Option<(Option<Census>, Instant, u64)> = None;
+        move || {
+            let (census, now, printed) = (self.tree.census(), Instant::now(), self.lock().printed);
+            let worked = last.as_ref().is_some_and(|(before, at, had)| {
+                let busy = census.as_ref().zip(before.as_ref()).is_some_and(|(census, before)| census.worked_since(before, now.duration_since(*at)));
+                printed != *had || busy
+            });
+            last = Some((census, now, printed));
+            worked
+        }
+    }
+
+    /// Whether it ends within `limit`.
+    fn ends_within(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.lock();
+        while state.exit.is_none() && Instant::now() < deadline {
+            state = self.changed.wait_timeout(state, POLL).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        state.exit.is_some()
+    }
+
     /// What it was found waiting for and still is, else [`quiet_note`]
     /// for it: a line after its status line, or nothing.
     fn quiet_line(&self) -> String {
@@ -959,7 +994,19 @@ fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) ->
     let waited = duration(started.elapsed());
     match watched {
         Watched::Matched(line) => Readiness::Ready(format!("log matched after {waited}: {line}")),
-        Watched::PortAnswered(port) => Readiness::Ready(format!("port {port} answered after {waited}")),
+        // A port that answers is not a page that works: its first response
+        // is part of the answer, and a 5xx fails the start.
+        Watched::PortAnswered(port) => {
+            let answered = format!("port {port} answered after {waited}");
+            match first_page(port, deadline, &mut service.worked(), &|| cx.abort.is_aborted()) {
+                FirstPage::Error(reason) => Readiness::Waiting(reason),
+                FirstPage::Answered(said) => Readiness::Ready(format!("{answered}; {said}")),
+                // A request that kills the server (an exception nothing
+                // catches) looks like this for the moment it takes to die.
+                FirstPage::HungUp if service.ends_within(HUNG_UP) => Readiness::Exited,
+                FirstPage::HungUp | FirstPage::Unknown => Readiness::Ready(answered),
+            }
+        }
         Watched::Exited => Readiness::Exited,
         Watched::Deadline if check => Readiness::TimedOut,
         Watched::Deadline => Readiness::Settled,
@@ -1289,7 +1336,9 @@ impl ServiceTool {
         (cx.card)(service.card(ServiceState::Starting, None));
         let timeout = timeout_secs(args, DEFAULT_READY_SECS);
         let readiness = wait_ready(&service, Duration::from_secs(timeout), !names_timeout(args), cx);
-        if matches!(readiness, Readiness::Ready(_)) {
+        // A port that answers with an error page passed the check too: a
+        // server sits idle between requests, whatever it serves.
+        if matches!(readiness, Readiness::Ready(_) | Readiness::Waiting(WaitReason::ServesError { .. })) {
             service.lock().ready = true;
         }
         let waited = service.started.elapsed();
@@ -1710,17 +1759,178 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        // The service is `sleep`; a thread here opens the port a moment later.
+        // The service is `sleep`; a thread here opens the port a moment
+        // later, and never takes a connection: a port that says nothing.
+        let (opened, at) = mpsc::channel();
         let opener = thread::spawn(move || {
             thread::sleep(Duration::from_millis(700));
             let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            opened.send(Instant::now()).unwrap();
             thread::sleep(Duration::from_secs(3));
             drop(listener);
         });
         let out = h.run(&tool, json!({"op": "start", "name": "srv", "command": "sleep 30", "ready_port": port, "timeout": 10}));
-        assert!(!out.is_error, "{}", h.text(&out));
-        assert!(h.text(&out).contains(&format!("port {port} answered")), "{}", h.text(&out));
+        let waited = at.recv().unwrap().elapsed();
+        let text = h.text(&out);
+        assert!(!out.is_error, "{text}");
+        let headline = text.lines().next().unwrap();
+        assert!(headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "as before: {text}");
+        assert!(!text.contains("GET "), "nothing is said of a page it didn't serve: {text}");
+        assert!(waited < Duration::from_millis(2500), "a second of silence, then it is left alone: {waited:?}");
         opener.join().unwrap();
+    }
+
+    /// A server in this process whose port opens 500 ms from now, as a
+    /// service's would a moment after its start (the service itself is
+    /// `sleep`): each connection gets `answer` once it sent a request.
+    /// The port, and when it opened.
+    fn opens_soon(answer: Vec<u8>) -> (u16, mpsc::Receiver<Instant>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let (opened, at) = mpsc::channel();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            let _ = opened.send(Instant::now());
+            for mut stream in listener.incoming().flatten() {
+                let answer = answer.clone();
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut request = String::new();
+                    // The check that the port answers connects and says nothing.
+                    if reader.read_line(&mut request).unwrap_or_default() == 0 {
+                        return;
+                    }
+                    while reader.read_line(&mut String::new()).is_ok_and(|read| read > 2) {}
+                    let _ = stream.write_all(&answer);
+                });
+            }
+        });
+        (port, at)
+    }
+
+    fn http(status: &str, kind: &str, body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+    }
+
+    /// Done-when case 3 of #113, on the server's side: the port answers,
+    /// and the page is the framework's error page.
+    #[test]
+    fn a_server_whose_first_page_is_an_error_fails_the_start_with_its_message() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let page = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n\
+                    <pre>ReferenceError: db is not defined<br> &nbsp; &nbsp;at /app/server.js:7:3<br> &nbsp; &nbsp;at \
+                    Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)</pre>\n</body>\n</html>\n";
+        let (port, _opened) = opens_soon(http("500 Internal Server Error", "text/html; charset=utf-8", page));
+        let out = h.run(&tool, json!({"op": "start", "name": "web", "command": "sleep 30", "ready_port": port, "timeout": 10}));
+        let text = h.text(&out);
+        assert!(out.is_error, "a start that serves an error failed: {text}");
+        let pid = tool.services.get("web").unwrap().pid;
+        assert!(
+            text.starts_with(&format!(
+                "Started `web` (pid {pid}), but it is not ready. It answers on its port with an error: GET \
+                 http://localhost:{port}/ → 500 Internal Server Error\n\
+                 ReferenceError: db is not defined\n\
+                 at /app/server.js:7:3\n\
+                 at Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)\n\
+                 The start failed, though `web` keeps running: read the error"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("<pre>") && !text.contains("DOCTYPE"), "the message, not the markup: {text}");
+        assert!(text.contains(&format!("\nweb: running · pid {pid} · up ")), "it keeps running: {text}");
+        assert_eq!(card_of(&out).state, ServiceState::ServesError { status: 500 });
+        // The agent fixes the cause and restarts; here it only stops it.
+        let stopped = h.run(&tool, json!({"op": "stop", "name": "web"}));
+        assert!(h.text(&stopped).starts_with("web: stopped"), "{}", h.text(&stopped));
+    }
+
+    #[test]
+    fn a_server_that_answers_says_its_first_response_in_the_line_that_says_it_is_ready() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let (port, _opened) = opens_soon(http("200 OK", "text/html", "<h1>Corner Shop</h1>"));
+        let out = h.run(&tool, json!({"op": "start", "name": "web", "command": "sleep 30", "ready_port": port, "timeout": 10}));
+        let text = h.text(&out);
+        assert!(!out.is_error, "{text}");
+        let headline = text.lines().next().unwrap();
+        assert!(headline.contains(&format!("ready, port {port} answered after ")), "{text}");
+        assert!(headline.ends_with(&format!("s; GET http://localhost:{port}/ → 200 OK.")), "{text}");
+        assert!(!text.contains("Corner Shop"), "a page that works is not quoted: {text}");
+        assert_eq!(card_of(&out).state, ServiceState::Ready);
+        // No page at `/` (an API): said with what the body says, and ready.
+        let (port, _opened) = opens_soon(http("404 Not Found", "application/json", r#"{"detail":"Not Found"}"#));
+        let out = h.run(&tool, json!({"op": "start", "name": "api", "command": "sleep 30", "ready_port": port, "timeout": 10}));
+        let text = h.text(&out);
+        assert!(!out.is_error, "{text}");
+        assert!(text.lines().next().unwrap().ends_with(&format!("s; GET http://localhost:{port}/ → 404 Not Found (Not Found).")), "{text}");
+        assert_eq!(card_of(&out).state, ServiceState::Ready);
+    }
+
+    /// A port that speaks something else than HTTP (a database's greeting
+    /// here) is ready as before, and as fast: what it sent decides.
+    #[test]
+    fn a_port_that_does_not_speak_http_is_ready_as_before() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let (port, opened) = opens_soon(b"-ERR unknown command 'GET', with args beginning with: '/' 'HTTP/1.1'\r\n".to_vec());
+        let out = h.run(&tool, json!({"op": "start", "name": "cache", "command": "sleep 30", "ready_port": port, "timeout": 10}));
+        let waited = opened.recv().unwrap().elapsed();
+        let text = h.text(&out);
+        assert!(!out.is_error, "{text}");
+        let headline = text.lines().next().unwrap();
+        assert!(headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "{text}");
+        assert!(!text.contains("GET ") && !text.contains("ERR"), "{text}");
+        assert_eq!(card_of(&out).state, ServiceState::Ready);
+        assert!(waited < Duration::from_millis(1000), "decided from its bytes, without waiting: {waited:?}");
+    }
+
+    /// A server the first request kills (an exception nothing catches):
+    /// its port answered, the connection closed without a response, and
+    /// the service is gone. The start says that, not that it is ready.
+    #[test]
+    fn a_server_that_the_first_request_kills_did_not_start() {
+        use std::io::{BufRead, BufReader};
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::new(None));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        // The service waits for this file and dies of it; the server here
+        // writes it when a request comes, and lets go of the connection a
+        // moment later, as the dying process would.
+        let killed = h.path("killed");
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(500));
+            let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+            for stream in listener.incoming().flatten() {
+                if BufReader::new(&stream).read_line(&mut String::new()).unwrap_or_default() > 0 {
+                    std::fs::write(&killed, "").unwrap();
+                    thread::sleep(Duration::from_millis(700));
+                }
+            }
+        });
+        let command = "while [ ! -e killed ]; do sleep 0.05; done; echo 'TypeError: products is not iterable' >&2; exit 1";
+        let out = h.run(&tool, json!({"op": "start", "name": "web", "command": command, "ready_port": port, "timeout": 10}));
+        let text = h.text(&out);
+        assert!(out.is_error && text.starts_with("`web` exited (code 1) before it was ready."), "{text}");
+        assert!(text.contains("TypeError: products is not iterable"), "its last words: {text}");
+        assert_eq!(card_of(&out).state, ServiceState::Exited { code: Some(1) });
     }
 
     #[test]

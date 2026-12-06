@@ -192,6 +192,9 @@ pub enum ServiceState {
     Waiting { on: String },
     /// Running, with no output and no work for a long time.
     Stalled,
+    /// Running and answering its port, with an error: the status of the
+    /// first page it served (a 5xx).
+    ServesError { status: u16 },
     Exited { code: Option<i32> },
     Stopped,
 }

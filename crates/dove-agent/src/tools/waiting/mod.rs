@@ -10,7 +10,7 @@
 //! The command line is looked at ([`CommandLine`]) and, on Windows, the
 //! program's windows ([`Desktop`], on a clock of its own whatever the
 //! program prints: [`Lookout::dialog`]). The seam, for a surface this
-//! module doesn't look at yet (the page a server serves):
+//! module doesn't look at yet:
 //! - a [`Detector`] answers from [`Seen`]: the tree's processes, the stdin
 //!   dove holds, how long the program has been quiet and idle, the end of
 //!   its output;
@@ -20,6 +20,10 @@
 //!   [`WaitReason::says`], [`WaitReason::next`] and [`WaitReason::brief`]
 //!   and its card state in [`WaitReason::card`].
 //!
+//! One reason comes from no detector, because it is looked for once: when
+//! a service's port answers, `service start` asks for its first page
+//! ([`first_page`]), and a 5xx there is [`WaitReason::ServesError`].
+//!
 //! When a silent program counts as waiting is [`Limits`]; tests pass short
 //! ones (`Services::with_limits`).
 
@@ -28,6 +32,7 @@ mod desktop;
 #[cfg(all(test, windows))]
 mod desktop_tests;
 mod input;
+mod served;
 
 use std::{
     sync::Mutex,
@@ -40,6 +45,7 @@ pub(crate) use self::{
     command_line::{CommandLine, unanswered},
     desktop::WATCHES_WINDOWS,
     input::Stdin,
+    served::{FirstPage, first_page},
 };
 use self::desktop::{Desk, Desktop, MEMORY, Memory, Screen};
 use super::{
@@ -86,6 +92,16 @@ pub enum WaitReason {
         /// The window did not answer when it was read: the text and the
         /// buttons are what Windows itself knows of it.
         hung: bool,
+    },
+    /// A server answers its port, and the first page it serves is an
+    /// error (a 5xx): it runs, and what it was started for doesn't work.
+    ServesError {
+        /// `GET http://localhost:5173/ → 500 Internal Server Error`, after
+        /// the redirect that led there, if one did.
+        response: String,
+        status: u16,
+        /// The readable part of the error page; empty when it has none.
+        excerpt: String,
     },
 }
 
@@ -134,6 +150,7 @@ impl WaitReason {
             WaitReason::Prompt { reading: false, .. } => "it looks like it is waiting for an answer",
             WaitReason::Stalled { .. } => "it looks stalled",
             WaitReason::Dialog { .. } => desktop::brief(),
+            WaitReason::ServesError { .. } => "it serves an error",
         }
     }
 
@@ -156,6 +173,10 @@ impl WaitReason {
                 )
             }
             WaitReason::Dialog { .. } => desktop::says(self, subject),
+            WaitReason::ServesError { response, excerpt, .. } => {
+                let page = if excerpt.is_empty() { String::new() } else { format!("\n{excerpt}") };
+                format!("{subject} answers on its port with an error: {response}{page}")
+            }
         }
     }
 
@@ -196,6 +217,17 @@ impl WaitReason {
                  that is meant to sit silent: give `bash` a `timeout`, and it is waited for that long."
             ),
             (WaitReason::Dialog { .. }, reach) => desktop::next(self, reach),
+            (WaitReason::ServesError { .. }, reach) => {
+                let fix = match reach {
+                    Reach::Service(name) | Reach::Kept(name) => format!(
+                        "The start failed, though `{name}` keeps running: read the error (its `logs` have the server's \
+                         side of it), fix the cause, then `restart` it, or load the page again if the server rebuilds by \
+                         itself."
+                    ),
+                    Reach::Stopped => "Read the error, fix the cause and run it again.".to_owned(),
+                };
+                format!("{fix} `ask` the user only when the fix is theirs to decide.")
+            }
         }
     }
 
@@ -205,6 +237,7 @@ impl WaitReason {
             WaitReason::Prompt { .. } => ServiceState::Waiting { on: "input".into() },
             WaitReason::Stalled { .. } => ServiceState::Stalled,
             WaitReason::Dialog { .. } => desktop::card(),
+            WaitReason::ServesError { status, .. } => ServiceState::ServesError { status: *status },
         }
     }
 }
