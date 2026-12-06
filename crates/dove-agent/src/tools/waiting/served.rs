@@ -43,8 +43,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// at most.
 const REST: Duration = Duration::from_secs(3);
 /// A proxy answers 502, 503 or 504 while what it fronts is still coming
-/// up: such an answer is asked for again, every [`RETRY`], for this long.
-const UPSTREAM: Duration = Duration::from_secs(3);
+/// up, and a server may answer 503 while it starts: such an answer is
+/// asked for again, every [`RETRY`], until the start's own deadline.
 const RETRY: Duration = Duration::from_millis(300);
 /// A response's head longer than this is no response.
 const MAX_HEAD: usize = 32 * 1024;
@@ -425,15 +425,17 @@ fn report(responses: &[Response]) -> FirstPage {
 /// The first page of the server on localhost's `port`, which just began
 /// to answer: one `GET /`, and one more after a redirect to the same
 /// server. Waits for an answer while `working` says the service is busy,
-/// at most until `deadline` or `aborted`.
+/// at most until `deadline` or `aborted`; a 502, 503 or 504 is asked for
+/// again until then.
 pub(crate) fn first_page(port: u16, deadline: Instant, working: &mut dyn FnMut() -> bool, aborted: &dyn Fn() -> bool) -> FirstPage {
     let mut responses: Vec<Response> = Vec::new();
     let mut path = "/".to_owned();
-    let upstream = (Instant::now() + UPSTREAM).min(deadline);
     loop {
         match get(port, &path, deadline, working, aborted) {
-            // What it fronts may still be coming up: ask again.
-            Ok(response) if matches!(response.status, 502..=504) && Instant::now() + RETRY < upstream && !aborted() => {
+            // What it fronts, or the server itself, may still be coming up:
+            // ask again. One that still answers so at the deadline is the
+            // answer.
+            Ok(response) if matches!(response.status, 502..=504) && Instant::now() + RETRY < deadline && !aborted() => {
                 std::thread::sleep(RETRY);
             }
             Ok(response) => {
@@ -867,20 +869,29 @@ mod tests {
         assert!(took >= REST && took < Duration::from_secs(9), "{took:?}");
     }
 
-    /// A proxy's 502/503/504 while what it fronts comes up is asked for
-    /// again before it counts; one that stays is the answer.
+    /// A 502/503/504 while the server comes up is asked for again until
+    /// the start's deadline, however long that is; one that stays is the
+    /// answer then. A 500 is the answer at once.
     #[test]
-    fn a_gateway_error_is_asked_for_again_for_a_moment() {
+    fn a_gateway_error_is_asked_for_again_until_the_deadline() {
         let unavailable = once(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n");
-        let (port, requests) = serve(vec![unavailable.clone(), unavailable.clone(), once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]);
-        let (page, _) = ask(port, &mut || false);
+        // The second 503 comes more than three seconds after the first.
+        let slow = (unavailable.0.clone(), Duration::from_millis(3200));
+        let (port, requests) = serve(vec![slow, unavailable.clone(), once(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")]);
+        let (page, _) = ask(port, &mut || true);
         assert_eq!(page, FirstPage::Answered(format!("GET http://localhost:{port}/ → 200 OK")));
         assert_eq!(requests.try_iter().count(), 3);
         let (port, _requests) = serve(vec![unavailable; 40]);
-        let (page, took) = ask(port, &mut || false);
+        let asked = Instant::now();
+        let page = first_page(port, asked + Duration::from_millis(1500), &mut || false, &|| false);
+        let took = asked.elapsed();
         let FirstPage::Error(WaitReason::ServesError { status, .. }) = page else { panic!("{page:?}") };
         assert_eq!(status, 503);
-        assert!(took >= UPSTREAM - RETRY * 2, "{took:?}");
+        assert!(took >= Duration::from_millis(1500) - RETRY * 2 && took < Duration::from_secs(5), "{took:?}");
+        let (port, requests) = serve(vec![once(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"), once(b"HTTP/1.1 200 OK\r\n\r\n")]);
+        let (page, _) = ask(port, &mut || false);
+        assert!(matches!(page, FirstPage::Error(WaitReason::ServesError { status: 500, .. })), "{page:?}");
+        assert_eq!(requests.try_iter().count(), 1, "a 500 is not asked for again");
     }
 
     /// A server that listens on IPv6 only (`localhost` as Node resolves it

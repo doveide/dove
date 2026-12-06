@@ -395,9 +395,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     and the readable part of the error page (the message out of the scripts of Vite's and
     Next.js's error pages, the text of Express's, Django's and Flask's, a JSON error's message;
     eight lines at most), and its card reads `serves 500`; its port answered, so like a ready
-    service it is never reported stalled. A 502, 503 or 504 is asked for again
-    for up to three seconds first (a proxy whose upstream is still coming up). A 4xx is said
-    with what its body says and is no failure (an API with no page at `/`). Only an error's
+    service it is never reported stalled. A 502, 503 or 504 is asked for again until the start's
+    timeout (a proxy whose upstream is still coming up, a server that answers 503 while it
+    starts), and fails the start only if it is still the answer then; a 500 fails it at once. A
+    4xx is said with what its body says and is no failure (an API with no page at `/`). Only an error's
     body is read: a page that works is known by its status, though its body never ends (a
     stream). A port that speaks something else is ready as before, decided from the bytes it
     sends back: one that speaks TLS or only HTTP/2 is named as such; one that answers something
