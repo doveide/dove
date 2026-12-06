@@ -8,7 +8,7 @@
 //! listed (macOS has no computer use yet, Linux no window listing).
 //! [`WATCHED`] says which it is.
 
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::Instant};
 
 #[cfg(any(windows, test))]
 use super::Node;
@@ -34,6 +34,8 @@ pub(crate) struct TopWindow {
     pub sizes: bool,
     /// A floating tool window, kept off the taskbar.
     pub tool: bool,
+    /// It belongs to another window, which it stays in front of.
+    pub owned: bool,
     /// The window it belongs to is disabled while it is up: it is modal.
     pub modal: bool,
 }
@@ -70,6 +72,16 @@ pub(crate) struct Contents {
     pub buttons: Vec<Button>,
     /// It shows a progress bar: it is working, not asking.
     pub busy: bool,
+    /// It has the shape of a message box: labels, and buttons that each
+    /// give one of the standard answers (OK, Cancel, Yes, No, Retry, …),
+    /// with nothing to type into, tick or pick from.
+    pub plain: bool,
+    /// It shows a text to read and not to edit, as an installer's page
+    /// shows its licence.
+    pub licence: bool,
+    /// The window did not answer when asked: this is what could be read
+    /// without it (labels and buttons, kept by Windows itself).
+    pub unanswered: bool,
 }
 
 #[cfg(any(windows, test))]
@@ -113,22 +125,25 @@ pub(crate) fn windows_of(pids: &[u32]) -> Vec<TopWindow> {
     }
 }
 
-/// What window `id` says and offers; `None` when it can't be read (it is
-/// gone, or this platform reads no windows).
-pub(crate) fn read(id: isize) -> Option<Contents> {
+/// What window `id` says and offers, read by `until` at the latest;
+/// `None` when it can't be read (it is gone, or this platform reads no
+/// windows). A window that doesn't answer is read as far as Windows
+/// itself knows it, and says so ([`Contents::unanswered`]).
+pub(crate) fn read(id: isize, until: Instant) -> Option<Contents> {
     #[cfg(windows)]
     {
-        super::win::read_dialog(id)
+        super::win::read_dialog(id, until)
     }
     #[cfg(not(windows))]
     {
-        let _ = id;
+        let _ = (id, until);
         None
     }
 }
 
 /// Window `id` alone, as it draws itself: also where it is covered or
-/// off-screen. `None` when it can't be captured.
+/// off-screen. `None` when it can't be captured. Asked of a window that
+/// answers only: the window itself does the drawing.
 pub(crate) fn picture(id: isize) -> Option<Picture> {
     #[cfg(windows)]
     {
@@ -170,25 +185,6 @@ pub(crate) fn outranks(pid: u32) -> bool {
     }
 }
 
-/// For how long Windows has been showing its administrator prompt (User
-/// Account Control) in this session; `None` when it shows none. The
-/// prompt is the system's: that it is up, and since when, is all that can
-/// be known of it.
-pub(crate) fn admin_prompt() -> Option<Duration> {
-    #[cfg(windows)]
-    {
-        super::win::process_age(ADMIN_PROMPT)
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-/// The program that draws Windows' administrator prompt.
-#[cfg(windows)]
-const ADMIN_PROMPT: &str = "consent.exe";
-
 /// Most text kept of one control, and of a window in all.
 #[cfg(any(windows, test))]
 const PIECE_CHARS: usize = 1200;
@@ -221,17 +217,26 @@ pub(crate) enum Part {
     Button(bool),
     /// A check box or a radio button: a choice, named by its label.
     Choice,
-    /// Text to read: a label, a group's title, a text box (a licence).
+    /// A label, or a group's title. Windows keeps its text itself.
     Text,
+    /// A text box, whose text only the control can say; `true` when it
+    /// is there to be read and not typed into (a licence).
+    Box(bool),
     /// A text box for a password: never read.
     Secret,
     Progress,
+    /// Something that only holds other controls (a page of a wizard, the
+    /// surface a task dialog draws on).
+    Holder,
     Other,
 }
 
 /// Which [`Part`] a control of window class `class` and `style` is.
 #[cfg(any(windows, test))]
 pub(crate) fn part(class: &str, style: u32) -> Part {
+    /// `ES_PASSWORD`, `ES_READONLY`.
+    const PASSWORD: u32 = 0x20;
+    const READ_ONLY: u32 = 0x800;
     let class = class.to_ascii_lowercase();
     // A framework's wrapper names the Win32 class inside dots.
     let is = |name: &str| class == name || class.contains(&format!(".{name}."));
@@ -247,16 +252,22 @@ pub(crate) fn part(class: &str, style: u32) -> Part {
     if is("static") || is("syslink") {
         Part::Text
     } else if is("edit") {
-        // `ES_PASSWORD`.
-        if style & 0x20 != 0 { Part::Secret } else { Part::Text }
+        if style & PASSWORD != 0 { Part::Secret } else { Part::Box(style & READ_ONLY != 0) }
     } else if class.starts_with("richedit") || class.contains(".richedit") {
-        Part::Text
+        Part::Box(style & READ_ONLY != 0)
     } else if is("msctls_progress32") {
         Part::Progress
+    } else if class == "#32770" || class == "directuihwnd" || class == "ctrlnotifysink" {
+        Part::Holder
     } else {
         Part::Other
     }
 }
+
+/// The ids Windows gives the buttons of a message box, which a dialog
+/// returns as its answer: `IDOK` to `IDCONTINUE`.
+#[cfg(any(windows, test))]
+const ANSWERS: std::ops::RangeInclusive<i32> = 1..=11;
 
 /// A control's label as it reads: without the `&` that marks its access
 /// key, on one line.
@@ -324,31 +335,44 @@ impl Reading {
     }
 }
 
-/// What a window with the child `controls` says and offers; `default_id`
-/// is the control id its dialog names as the default button. Where that
-/// names no button (a message box with OK alone gives its button another
-/// id), the buttons' styles say which it is.
+/// What a window with the child `controls` (every visible one) says and
+/// offers; `default_id` is the control id its dialog names as the default
+/// button. Where that names no button (a message box with OK alone gives
+/// its button another id), the buttons' styles say which it is.
 #[cfg(any(windows, test))]
 pub(crate) fn from_controls(controls: &[Control], default_id: Option<i32>) -> Contents {
     let pressable = |control: &Control| control.enabled && matches!(part(&control.class, control.style), Part::Button(_));
     let default_id = default_id.filter(|id| controls.iter().any(|control| control.id == *id && pressable(control)));
     let mut reading = Reading::default();
+    // A message box until something says otherwise.
+    let mut plain = true;
     for control in controls {
         match part(&control.class, control.style) {
-            Part::Button(styled) if control.enabled => {
-                reading.button(&control.text, default_id.map_or(styled, |id| id == control.id));
+            Part::Button(styled) => {
+                plain &= ANSWERS.contains(&control.id);
+                if control.enabled {
+                    reading.button(&control.text, default_id.map_or(styled, |id| id == control.id));
+                }
             }
             Part::Choice => {
+                plain = false;
                 let name = label(&control.text);
                 if !name.is_empty() {
                     reading.text(&format!("( ) {name}"));
                 }
             }
             Part::Text => reading.text(&control.text),
+            Part::Box(read_only) => {
+                plain = false;
+                reading.contents.licence |= read_only && !control.text.trim().is_empty();
+                reading.text(&control.text);
+            }
             Part::Progress => reading.contents.busy = true,
-            Part::Button(_) | Part::Secret | Part::Other => {}
+            Part::Holder => {}
+            Part::Secret | Part::Other => plain = false,
         }
     }
+    reading.contents.plain = plain && !reading.contents.buttons.is_empty();
     reading.done()
 }
 
@@ -418,16 +442,18 @@ mod tests {
         assert_eq!(part("Button", 0x5000_0007), Part::Text, "a group box");
         assert_eq!(part("Static", 0x5000_0000), Part::Text);
         assert_eq!(part("SysLink", 0), Part::Text);
-        assert_eq!(part("Edit", 0x0080), Part::Text);
+        assert_eq!(part("Edit", 0x0080), Part::Box(false));
+        assert_eq!(part("Edit", 0x0804), Part::Box(true), "read-only, many lines: a licence");
         assert_eq!(part("Edit", 0x00A0), Part::Secret);
-        assert_eq!(part("RICHEDIT50W", 0), Part::Text);
-        assert_eq!(part("RichEdit20A", 0), Part::Text);
+        assert_eq!(part("RICHEDIT50W", 0), Part::Box(false));
+        assert_eq!(part("RichEdit20A", 0x5021_0844), Part::Box(true));
         assert_eq!(part("msctls_progress32", 0), Part::Progress);
         assert_eq!(part("WindowsForms10.BUTTON.app.0.141b42a_r6_ad1", 0), Part::Button(false));
         assert_eq!(part("WindowsForms10.STATIC.app.0.141b42a_r6_ad1", 0), Part::Text);
         assert_eq!(part("WindowsForms10.msctls_progress32.app.0.141b42a_r6_ad1", 0), Part::Progress);
+        assert_eq!(part("#32770", 0), Part::Holder, "a wizard's page inside its window");
+        assert_eq!(part("DirectUIHWND", 0), Part::Holder, "what a task dialog draws on");
         assert_eq!(part("SysListView32", 0), Part::Other);
-        assert_eq!(part("DirectUIHWND", 0), Part::Other);
         assert_eq!(part("ButtonBar", 0), Part::Other);
     }
 
@@ -444,7 +470,7 @@ mod tests {
         let contents = from_controls(&controls, Some(7));
         assert_eq!(contents.text, "Save changes to scene.dat?\nThey are lost otherwise.");
         assert_eq!(names(&contents), [("Yes", false), ("No", true), ("Cancel", false)]);
-        assert!(!contents.busy);
+        assert!(!contents.busy && contents.plain && !contents.licence && !contents.unanswered);
         // Without the dialog's word, the style says which is the default.
         assert_eq!(names(&from_controls(&controls, None)), [("Yes", false), ("No", true), ("Cancel", false)]);
         // The dialog's word wins over a stale style.
@@ -457,6 +483,26 @@ mod tests {
         greyed.enabled = false;
         let wizard = [greyed, control("Button", 0x5001_0000, 2, "Cancel")];
         assert_eq!(names(&from_controls(&wizard, Some(1))), [("Cancel", false)], "a default that can't be pressed is none");
+    }
+
+    /// What tells a message box from a program whose own window is a
+    /// dialog box: only labels, and only buttons that give an answer.
+    #[test]
+    fn the_shape_of_a_message_box_is_labels_and_standard_answers() {
+        let labels = control("Static", 0, 65535, "Disk full.");
+        let plain = |controls: &[Control]| from_controls(controls, None).plain;
+        assert!(plain(&[labels.clone(), control("Button", 1, 1, "OK")]));
+        assert!(plain(&[labels.clone(), control("Button", 0, 4, "&Retry"), control("Button", 0, 2, "Cancel"), control("Button", 0, 9, "Help")]));
+        // A task dialog: its answers are buttons, its text is drawn on a surface of its own.
+        assert!(plain(&[control("DirectUIHWND", 0, 0, ""), control("CtrlNotifySink", 0, 0, ""), control("Button", 0, 6, "&Yes"), control("Button", 0, 7, "&No")]));
+        // A wizard's page inside its window, with Back, Next and Cancel.
+        assert!(plain(&[control("#32770", 0, 0, ""), labels.clone(), control("Button", 0, 3, "< &Back"), control("Button", 1, 1, "&Next >"), control("Button", 0, 2, "Cancel")]));
+        assert!(!plain(std::slice::from_ref(&labels)), "nothing to press");
+        assert!(!plain(&[labels.clone(), control("Button", 0, 1000, "&Add")]), "a button of the program's own");
+        assert!(!plain(&[labels.clone(), control("Button", 1, 1, "OK"), control("Edit", 0x80, 1001, "")]), "something to type into");
+        assert!(!plain(&[labels.clone(), control("Button", 1, 1, "OK"), control("Button", 3, 1002, "Remember")]), "something to tick");
+        assert!(!plain(&[labels.clone(), control("Button", 1, 1, "OK"), control("SysListView32", 0, 1003, "")]), "something to pick from");
+        assert!(!plain(&[labels, control("Button", 1, 1, "OK"), control("Edit", 0xA0, 1004, "")]), "a password to give");
     }
 
     #[test]
@@ -485,6 +531,9 @@ mod tests {
         assert_eq!(lines[2], "( ) I accept the terms & conditions");
         assert_eq!(lines[3], "Options");
         assert!(!contents.text.contains("hunter2"), "a password box is never read");
+        assert!(contents.licence && !contents.plain, "a text to read, and more than a message box has");
+        let typed = [control("Button", 1, 1, "OK"), control("Edit", 0x80, 5, "C:\\Program Files\\App")];
+        assert!(!from_controls(&typed, None).licence, "a text box to type into is no licence");
     }
 
     #[test]
@@ -561,22 +610,22 @@ mod tests {
         let contents = from_tree(&tree);
         assert_eq!(contents.text, "The server refused the upload.\nError 403\nline one\nline two\n(x) Remember my choice");
         assert_eq!(names(&contents), [("Try again", true), ("Cancel", false)], "the title bar's buttons are the frame's");
-        assert!(!contents.busy);
+        assert!(!contents.busy && !contents.plain, "a message box is told by its controls");
         let working = node("Window", "Setup", vec![node("ProgressBar", "", vec![]), node("Button", "Cancel", vec![])]);
         assert!(from_tree(&working).busy);
 
         // A task dialog: its buttons are controls, its text is drawn. The
         // tree fills in what the controls don't say, and no more.
         let button = |name: &str, default| Button { name: name.into(), default };
-        let controls = Contents { text: String::new(), buttons: vec![button("Yes", false), button("No", false)], busy: false };
-        let tree = Contents { text: "Save changes?".into(), buttons: vec![button("Yes", false), button("No", true), button("Close", false)], busy: false };
+        let controls = Contents { buttons: vec![button("Yes", false), button("No", false)], plain: true, ..Contents::default() };
+        let tree = Contents { text: "Save changes?".into(), buttons: vec![button("Yes", false), button("No", true), button("Close", false)], ..Contents::default() };
         assert!(!controls.complete());
         let read = controls.with(tree.clone());
         assert_eq!((read.text.as_str(), names(&read)), ("Save changes?", vec![("Yes", false), ("No", true)]));
-        assert!(read.complete());
+        assert!(read.complete() && read.plain, "its shape is its controls'");
         let none = Contents::default().with(tree.clone());
         assert_eq!(none, tree, "a window without controls is all its tree's");
-        let whole = Contents { text: "Kept".into(), buttons: vec![button("OK", true)], busy: false };
+        let whole = Contents { text: "Kept".into(), buttons: vec![button("OK", true)], ..Contents::default() };
         assert_eq!(whole.clone().with(Contents { busy: true, ..tree }), Contents { busy: true, ..whole });
     }
 }

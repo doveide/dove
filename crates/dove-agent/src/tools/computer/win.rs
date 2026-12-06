@@ -1439,6 +1439,7 @@ pub(super) fn windows_of(pids: &[u32]) -> Vec<TopWindow> {
                 caption: style & WS_CAPTION.0 == WS_CAPTION.0,
                 sizes: style & (WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) != 0,
                 tool: ex_style & WS_EX_TOOLWINDOW.0 != 0,
+                owned: owner.is_some(),
                 modal: owner.is_some_and(|owner| !unsafe { IsWindowEnabled(owner) }.as_bool()),
             })
         })
@@ -1453,111 +1454,143 @@ pub(super) fn is_open(id: isize) -> bool {
 
 /// Child controls read of one window at most.
 const MAX_CONTROLS: usize = 300;
-/// How long a control may take to say its text: a hung program doesn't
-/// hold the wait that looks at it.
-const CONTROL_MS: u32 = 200;
+/// How long one question to a window may take. A window that lets it
+/// pass is asked nothing more.
+const ANSWER_MS: u32 = 200;
 
-/// The visible child controls of window `h` a reader cares for, in the
-/// window's own order, each with its text.
-fn controls(h: HWND) -> Vec<Control> {
-    use windows::Win32::{
-        Foundation::WPARAM,
-        UI::{
-            Input::KeyboardAndMouse::IsWindowEnabled,
-            WindowsAndMessaging::{EnumChildWindows, GetDlgCtrlID, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, WM_GETTEXT},
-        },
+/// Questions to another program's window, within one deadline for all of
+/// them and until the first that isn't answered: a program that is hung,
+/// or busy for seconds at a time, holds a read for [`ANSWER_MS`] once.
+struct Asking {
+    until: Instant,
+    /// The window didn't answer (or Windows knows it to be hung): it is
+    /// asked nothing more.
+    silent: bool,
+}
+
+impl Asking {
+    /// For a read of window `h` that ends by `until`. The first question
+    /// costs the window nothing, and tells whether it answers at all.
+    fn of(h: HWND, until: Instant) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, WM_NULL};
+        let mut asking = Self { until, silent: unsafe { IsHungAppWindow(h) }.as_bool() };
+        asking.send(h, WM_NULL, 0, 0);
+        asking
+    }
+
+    /// `message` sent to `h`: its answer; `None` when it wasn't asked or
+    /// didn't answer in time.
+    fn send(&mut self, h: HWND, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
+        use windows::Win32::{
+            Foundation::WPARAM,
+            UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW},
+        };
+        let left = self.until.saturating_duration_since(Instant::now()).as_millis().min(u128::from(ANSWER_MS)) as u32;
+        if self.silent || left == 0 {
+            self.silent = true;
+            return None;
+        }
+        let mut answer = 0usize;
+        let flags = SMTO_ABORTIFHUNG | SMTO_BLOCK;
+        let answered = unsafe { SendMessageTimeoutW(h, message, WPARAM(wparam), LPARAM(lparam), flags, left, Some(&raw mut answer)) };
+        if answered.0 == 0 {
+            self.silent = true;
+            return None;
+        }
+        Some(answer)
+    }
+}
+
+/// The visible child controls of window `h`, in the window's own order.
+/// A label's or a button's text is what Windows itself keeps of it, read
+/// without asking the program; only a text box has to be asked.
+fn controls(h: HWND, asking: &mut Asking) -> Vec<Control> {
+    use windows::Win32::UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        WindowsAndMessaging::{EnumChildWindows, GetDlgCtrlID, WM_GETTEXT},
     };
     unsafe extern "system" fn collect(h: HWND, data: LPARAM) -> BOOL {
         let list = unsafe { &mut *(data.0 as *mut Vec<HWND>) };
         list.push(h);
         BOOL((list.len() < MAX_CONTROLS) as i32)
     }
-    /// What the control itself says (a text box holds no window text),
-    /// else its window text.
-    fn text(h: HWND) -> String {
-        let mut buffer = vec![0u16; 4096];
-        let mut len = 0usize;
-        let answered = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_GETTEXT,
-                WPARAM(buffer.len()),
-                LPARAM(buffer.as_mut_ptr() as isize),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                CONTROL_MS,
-                Some(&raw mut len),
-            )
-        };
-        if answered.0 != 0 && len > 0 {
-            return String::from_utf16_lossy(&buffer[..len.min(buffer.len())]);
-        }
-        text_of(|buffer| unsafe { GetWindowTextW(h, buffer) })
-    }
     let mut children: Vec<HWND> = Vec::new();
     unsafe {
         let _ = EnumChildWindows(Some(h), Some(collect), LPARAM((&raw mut children) as isize));
     }
+    let mut buffer = vec![0u16; 4096];
     children
         .into_iter()
         // Visible with every window above it: a wizard's other pages aren't.
         .filter(|child| unsafe { IsWindowVisible(*child) }.as_bool())
-        .filter_map(|child| {
+        .map(|child| {
             let class = class(child);
             let style = unsafe { GetWindowLongW(child, GWL_STYLE) } as u32;
-            let part = dialog::part(&class, style);
-            let text = match part {
-                Part::Button(_) | Part::Choice | Part::Text => text(child),
-                Part::Progress => String::new(),
-                Part::Secret | Part::Other => return None,
+            let len = match dialog::part(&class, style) {
+                Part::Button(_) | Part::Choice | Part::Text => unsafe { GetWindowTextW(child, &mut buffer) }.max(0) as usize,
+                Part::Box(_) => asking.send(child, WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize).unwrap_or(0),
+                Part::Secret | Part::Progress | Part::Holder | Part::Other => 0,
             };
-            Some(Control {
+            Control {
                 class,
                 style,
                 id: unsafe { GetDlgCtrlID(child) },
-                text,
+                text: String::from_utf16_lossy(&buffer[..len.min(buffer.len())]),
                 enabled: unsafe { IsWindowEnabled(child) }.as_bool(),
-            })
+            }
         })
         .collect()
 }
 
-/// The control id dialog box `h` names as its default button.
-fn default_button(h: HWND) -> Option<i32> {
-    use windows::Win32::{
-        Foundation::WPARAM,
-        UI::WindowsAndMessaging::{DC_HASDEFID, DM_GETDEFID, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW},
-    };
-    let mut answer = 0usize;
-    let answered = unsafe {
-        SendMessageTimeoutW(h, DM_GETDEFID, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_BLOCK, CONTROL_MS, Some(&raw mut answer))
-    };
-    (answered.0 != 0 && (answer >> 16) as u32 & 0xFFFF == DC_HASDEFID).then_some((answer & 0xFFFF) as i32)
-}
+/// UI Automation for reading a dialog while a wait looks at its program:
+/// an instance of its own, which gives a window half a second to answer
+/// where [`UIA`], the `computer` tool's, gives it five.
+static WATCHING: LazyLock<Result<Uia, String>> = LazyLock::new(|| unsafe {
+    CoIncrementMTAUsage().map_err(|error| format!("Can't start COM: {error}"))?;
+    let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+        .map_err(|error| format!("Can't start UI Automation: {error}"))?;
+    if let Ok(second) = automation.cast::<IUIAutomation2>() {
+        let _ = second.SetConnectionTimeout(500);
+        let _ = second.SetTransactionTimeout(500);
+    }
+    Ok(Uia { automation, elements: Mutex::default() })
+});
 
-/// What window `id` says and offers: from its child controls, and what
-/// those don't say (a task dialog draws its text itself, a toolkit's
-/// window everything) from its UI Automation tree.
-pub(super) fn read_dialog(id: isize) -> Option<Contents> {
+/// What window `id` says and offers, read by `until`: from its child
+/// controls, and what those don't say (a task dialog draws its text
+/// itself, a toolkit's window everything) from its UI Automation tree.
+///
+/// A window that doesn't answer its first question, or any later one, is
+/// asked nothing more: its labels and buttons are read all the same (they
+/// are Windows' to say), and [`Contents::unanswered`] says the rest is
+/// missing. UI Automation is asked only of a window that answered every
+/// question, with half a second for each of its own.
+pub(super) fn read_dialog(id: isize, until: Instant) -> Option<Contents> {
+    use windows::Win32::UI::WindowsAndMessaging::{DC_HASDEFID, DM_GETDEFID};
     let h = hwnd(id);
     if !unsafe { IsWindow(Some(h)) }.as_bool() {
         return None;
     }
+    let mut asking = Asking::of(h, until);
+    let controls = controls(h, &mut asking);
     // Only a dialog box answers `DM_GETDEFID`; to another window the
     // message number means something of its own.
-    let default = if class(h) == "#32770" { default_button(h) } else { None };
-    let contents = dialog::from_controls(&controls(h), default);
-    if contents.complete() {
-        return Some(contents);
+    let default = (class(h) == "#32770").then(|| asking.send(h, DM_GETDEFID, 0, 0)).flatten();
+    let default = default.filter(|answer| (answer >> 16) as u32 & 0xFFFF == DC_HASDEFID).map(|answer| (answer & 0xFFFF) as i32);
+    let mut contents = dialog::from_controls(&controls, default);
+    if !contents.complete() && !asking.silent && Instant::now() < until {
+        let _com = ComScope::enter();
+        let automated = WATCHING.as_ref().ok().and_then(|uia| {
+            let root = unsafe { uia.automation.ElementFromHandle(h) }.ok()?;
+            read_tree(uia, &root).ok()
+        });
+        if let Some(tree) = automated {
+            contents = contents.with(dialog::from_tree(&tree));
+        }
     }
-    let _com = ComScope::enter();
-    let automated = uia().ok().and_then(|uia| {
-        let root = unsafe { uia.automation.ElementFromHandle(h) }.ok()?;
-        read_tree(uia, &root).ok()
-    });
-    Some(match automated {
-        Some(tree) => contents.with(dialog::from_tree(&tree)),
-        None => contents,
-    })
+    contents.unanswered = asking.silent;
+    Some(contents)
 }
 
 /// Window `id` alone as it prints itself, as a PNG; `None` when it
@@ -1635,85 +1668,6 @@ pub(super) fn outranks(pid: u32) -> bool {
         CloseHandle(process);
         matches!((theirs, level(GetCurrentProcess())), (Some(theirs), Some(ours)) if theirs > ours)
     }
-}
-
-/// For how long the youngest process named `name` in this session has
-/// run; `None` when there is none. Read from the system's list of
-/// processes, which names the system's own too: those can't be opened
-/// from here to be asked.
-pub(super) fn process_age(name: &str) -> Option<Duration> {
-    #[link(name = "ntdll", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(class: u32, info: *mut std::ffi::c_void, length: u32, returned: *mut u32) -> i32;
-    }
-    /// `SYSTEM_PROCESS_INFORMATION`, as far as its session.
-    #[repr(C)]
-    struct Process {
-        next: u32,
-        threads: u32,
-        reserved: [u64; 3],
-        /// 100 ns since 1601, as are the two after it.
-        created: i64,
-        user: i64,
-        kernel: i64,
-        name_bytes: u16,
-        name_room: u16,
-        name: *const u16,
-        priority: i32,
-        pid: usize,
-        parent: usize,
-        handles: u32,
-        session: u32,
-    }
-    const PROCESSES: u32 = 5;
-    const TOO_SMALL: i32 = 0xC000_0004u32 as i32;
-    /// From 1601 to 1970, in 100 ns.
-    const TO_UNIX: i64 = 116_444_736_000_000_000;
-
-    // u64s, so that the entries are aligned.
-    let mut buffer = vec![0u64; 64 * 1024];
-    let mut written = 0u32;
-    for _ in 0..6 {
-        let room = (buffer.len() * 8) as u32;
-        let mut needed = 0u32;
-        let status = unsafe { NtQuerySystemInformation(PROCESSES, buffer.as_mut_ptr().cast(), room, &raw mut needed) };
-        if status >= 0 {
-            written = needed.min(room);
-            break;
-        }
-        if status != TOO_SMALL {
-            return None;
-        }
-        // Processes start in between: more than it asked for.
-        buffer = vec![0u64; (needed as usize + 64 * 1024).div_ceil(8)];
-    }
-    let (base, me) = (buffer.as_ptr().cast::<u8>(), unsafe { GetCurrentProcessId() } as usize);
-    let mut session = None;
-    let mut found: Vec<(u32, i64)> = Vec::new();
-    let mut at = 0usize;
-    while at + size_of::<Process>() <= written as usize {
-        // SAFETY: within what the system wrote, at an offset it gave.
-        let process = unsafe { &*base.add(at).cast::<Process>() };
-        if process.pid == me {
-            session = Some(process.session);
-        }
-        if !process.name.is_null() {
-            // SAFETY: the name lies in the same buffer, as long as said.
-            let image = unsafe { std::slice::from_raw_parts(process.name, usize::from(process.name_bytes) / 2) };
-            if String::from_utf16_lossy(image).eq_ignore_ascii_case(name) {
-                found.push((process.session, process.created));
-            }
-        }
-        if process.next == 0 {
-            break;
-        }
-        at += process.next as usize;
-    }
-    let session = session?;
-    let created = found.into_iter().filter(|(theirs, _)| *theirs == session).map(|(_, created)| created).max()?;
-    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    let now = i64::try_from(now.as_nanos() / 100).ok()? + TO_UNIX;
-    Some(Duration::from_nanos(u64::try_from(now.saturating_sub(created).max(0)).ok()?.saturating_mul(100)))
 }
 
 // ---- clipboard ----
@@ -1809,22 +1763,6 @@ mod tests {
     use super::*;
     use crate::tools::{Tool, computer::ComputerTool, testing::Harness};
 
-    /// The system's list of processes names this one, with its age: how
-    /// Windows' administrator prompt, a process of the system's, is found.
-    #[test]
-    fn a_process_of_this_session_is_found_by_name_with_its_age() {
-        let began = Instant::now();
-        let exe = std::env::current_exe().unwrap();
-        let name = exe.file_name().unwrap().to_str().unwrap();
-        let age = process_age(name).expect("this process is listed");
-        assert!(age < Duration::from_secs(3600), "the youngest process of this name is this test run's: {age:?}");
-        thread::sleep(Duration::from_millis(300));
-        // Tests run this binary again as their children, each younger still.
-        assert!(process_age(&name.to_uppercase()).is_some(), "names compare without case");
-        assert_eq!(process_age("dove-no-such-program.exe"), None);
-        assert!(began.elapsed() < Duration::from_secs(5), "three listings: {:?}", began.elapsed());
-    }
-
     /// A process outranks dove only at a higher integrity level, which
     /// one dove started the usual way never has.
     #[test]
@@ -1832,7 +1770,8 @@ mod tests {
         assert!(!outranks(std::process::id()));
         assert!(!outranks(u32::MAX), "a process that can't be asked");
         assert!(windows_of(&[]).is_empty());
-        assert!(!is_open(0) && read_dialog(0).is_none() && picture(0).is_none());
+        let soon = Instant::now() + Duration::from_millis(100);
+        assert!(!is_open(0) && read_dialog(0, soon).is_none() && picture(0).is_none());
     }
 
     /// A WinForms window of our own, small, in the primary screen's top

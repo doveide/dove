@@ -17,7 +17,7 @@ use super::{
 use crate::tools::{
     ToolCx,
     service::Running,
-    waiting::{Limits, Lookout, WaitReason},
+    waiting::{Limits, Lookout, WATCHES_WINDOWS, WaitReason},
 };
 
 /// How often the loop checks the deadline, the abort signal and the shell.
@@ -102,11 +102,16 @@ pub(crate) fn execute(
     let started = Instant::now();
     let rx = read_pipes(&mut child);
     let mut output = Output { rx, decoders: [Decoder::default(), Decoder::default()], open: true, last: None, recent: String::new() };
-    // A dialog is looked for wherever the command runs; the rest only where
-    // somebody can take the command over (`watch`).
+    // A dialog is looked for wherever the command runs; a question or a
+    // silence ends the call only where somebody can take the command over
+    // (`watch`).
     let keep = watch.is_some();
     let stall = watch.is_some_and(|watch| watch.stall);
-    let mut lookout = Some(Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits)));
+    let mut lookout = Lookout::new(watch.map_or_else(Limits::default, |watch| watch.limits));
+    // Whether a silence may still end the wait: not once one was found
+    // and let pass. Without `watch` the command line is looked at only to
+    // know when the program is idle, which a dialog's frame counts by.
+    let mut guessing = keep || WATCHES_WINDOWS;
     let mut kept = false;
 
     let end = loop {
@@ -130,10 +135,23 @@ pub(crate) fn execute(
                 break End::Aborted;
             }
         }
+        // A dialog first, on its own clock: it counts whatever the command
+        // prints. Nobody can press its button once this call is over: the
+        // command goes on as a service where there is one, else it is
+        // stopped, like a question nobody can answer.
+        if let Some(reason) = lookout.dialog(&tree, limit.map(|limit| started + limit)) {
+            reason.said();
+            if keep {
+                kept = true;
+            } else {
+                tree.kill();
+            }
+            break End::Waiting(reason);
+        }
         let quiet = output.last.map_or(started.elapsed(), |last| last.elapsed());
-        if let Some(watching) = &mut lookout
-            && watching.due(quiet)
-            && let Some(reason) = watching.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
+        if guessing
+            && lookout.due(quiet)
+            && let Some(reason) = lookout.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
         {
             match reason {
                 WaitReason::Prompt { reading: true, .. } if keep => {
@@ -145,13 +163,7 @@ pub(crate) fn execute(
                     kept = true;
                     break End::Waiting(reason);
                 }
-                // A dialog is no guess, and nobody can press its button once
-                // this call is over: stopped, like a question nobody can answer.
-                WaitReason::Dialog { .. } => {
-                    tree.kill();
-                    break End::Waiting(reason);
-                }
-                _ => lookout = None,
+                _ => guessing = false,
             }
         }
     };

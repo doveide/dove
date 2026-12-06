@@ -8,8 +8,9 @@
 //! tool's result and card.
 //!
 //! The command line is looked at ([`CommandLine`]) and, on Windows, the
-//! program's windows ([`Desktop`]). The seam, for a surface this module
-//! doesn't look at yet (the page a server serves):
+//! program's windows ([`Desktop`], on a clock of its own whatever the
+//! program prints: [`Lookout::dialog`]). The seam, for a surface this
+//! module doesn't look at yet (the page a server serves):
 //! - a [`Detector`] answers from [`Seen`]: the tree's processes, the stdin
 //!   dove holds, how long the program has been quiet and idle, the end of
 //!   its output;
@@ -78,12 +79,10 @@ pub enum WaitReason {
         /// administrator): Windows lets dove read the dialog, but not
         /// picture it or press its buttons.
         guarded: bool,
+        /// The window did not answer when it was read: the text and the
+        /// buttons are what Windows itself knows of it.
+        hung: bool,
     },
-    /// Windows shows its administrator prompt (User Account Control),
-    /// up for `asked`, and the program went still as it came up: it
-    /// looks like the program asked to run something as administrator.
-    /// The prompt is the system's: it can't be read or answered.
-    Elevation { asked: Duration },
 }
 
 /// Who could answer a waiting program, which decides what the agent is
@@ -130,7 +129,7 @@ impl WaitReason {
             WaitReason::Prompt { reading: true, .. } => "it is waiting for an answer",
             WaitReason::Prompt { reading: false, .. } => "it looks like it is waiting for an answer",
             WaitReason::Stalled { .. } => "it looks stalled",
-            WaitReason::Dialog { .. } | WaitReason::Elevation { .. } => desktop::brief(self),
+            WaitReason::Dialog { .. } => desktop::brief(),
         }
     }
 
@@ -152,7 +151,7 @@ impl WaitReason {
                     duration(*quiet)
                 )
             }
-            WaitReason::Dialog { .. } | WaitReason::Elevation { .. } => desktop::says(self, subject),
+            WaitReason::Dialog { .. } => desktop::says(self, subject),
         }
     }
 
@@ -192,7 +191,7 @@ impl WaitReason {
                  it, `service stop` to end it. If it is stuck, stop it, fix the cause and run it again. A command \
                  that is meant to sit silent: give `bash` a `timeout`, and it is waited for that long."
             ),
-            (WaitReason::Dialog { .. } | WaitReason::Elevation { .. }, reach) => desktop::next(self, reach),
+            (WaitReason::Dialog { .. }, reach) => desktop::next(self, reach),
         }
     }
 
@@ -201,7 +200,7 @@ impl WaitReason {
         match self {
             WaitReason::Prompt { .. } => ServiceState::Waiting { on: "input".into() },
             WaitReason::Stalled { .. } => ServiceState::Stalled,
-            WaitReason::Dialog { .. } | WaitReason::Elevation { .. } => desktop::card(self),
+            WaitReason::Dialog { .. } => desktop::card(),
         }
     }
 }
@@ -280,7 +279,7 @@ pub(crate) trait Detector: Send {
 /// The detectors of one wait, asked in this order; the first reason ends
 /// it. A new surface goes before [`CommandLine`].
 fn detectors() -> Vec<Box<dyn Detector>> {
-    vec![Box::new(Desktop::default()), Box::new(CommandLine)]
+    vec![Box::new(CommandLine)]
 }
 
 /// One wait's eye on its program: asked on every turn of the wait's loop,
@@ -293,11 +292,34 @@ pub(crate) struct Lookout {
     last: Option<(Census, Instant)>,
     /// Since when the tree has done no work, as far as the looks saw.
     idle_since: Option<Instant>,
+    /// Its eye on the program's windows, and when it next lists them.
+    desktop: Desktop,
+    windows: Instant,
 }
 
 impl Lookout {
     pub fn new(limits: Limits) -> Self {
-        Self { limits, detectors: detectors(), next: Instant::now(), last: None, idle_since: None }
+        let now = Instant::now();
+        Self { limits, detectors: detectors(), next: now, last: None, idle_since: None, desktop: Desktop::default(), windows: now }
+    }
+
+    /// The dialog the program shows, when one asks and is news: asked on
+    /// every turn of the wait's loop, before anything else and whatever
+    /// the program prints, it lists the program's windows every
+    /// [`Limits::look`]. Reading a window ends by `until` (the wait's
+    /// deadline) at the latest. The caller that tells the agent says so
+    /// ([`WaitReason::said`]): until then the dialog stays news.
+    pub fn dialog(&mut self, tree: &ProcessTree, until: Option<Instant>) -> Option<WaitReason> {
+        let now = Instant::now();
+        if !WATCHES_WINDOWS || now < self.windows {
+            return None;
+        }
+        self.windows = now + self.limits.look;
+        let pids = tree.census()?.pids;
+        // Only what the looks at a quiet program measured: a program that
+        // prints is at work.
+        let idle = self.idle_since.map(|since| now.duration_since(since));
+        self.desktop.look(&pids, idle, &self.limits, until)
     }
 
     /// Whether to [`look`](Self::look) now at a program `quiet` for that

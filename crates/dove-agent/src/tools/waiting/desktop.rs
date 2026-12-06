@@ -1,22 +1,24 @@
 //! The desktop's way of waiting for a person: a dialog. A message box, an
-//! assertion, a "save changes?" box, an installer's page; and Windows' own
-//! administrator prompt, for a program that asks to run something
-//! elevated.
+//! assertion, a "save changes?" box, an installer's page.
 //!
-//! [`decide`] is the decision about one window, over facts alone, and
-//! [`elevating`] the one about the administrator prompt; [`Desktop`]
-//! gathers the facts. Listing a program's windows is cheap and done at
-//! every look; a window is read (its controls asked for their text, or
-//! its UI Automation tree) only once it is shaped like a dialog and has
-//! stood for a while.
+//! [`shape`], [`is_main`] and [`decide`] are the decision about one
+//! window, over facts alone; [`Desktop`] gathers the facts and keeps the
+//! books: since when each window has stood, which is the program's own
+//! main window, what was already said ([`Memory`]). Listing a program's
+//! windows is cheap and done on a clock of its own, whatever the program
+//! prints ([`super::Lookout::dialog`]); a window is read (its controls,
+//! or its UI Automation tree) only once it is shaped like a dialog and
+//! has stood for a while, and a read takes [`READ`] at most.
 //!
 //! Windows only ([`dialog::WATCHED`]): elsewhere no window is listed, and
 //! a program stopped at a dialog is reported as stalled, a minute in.
+//! Windows' administrator prompt is not a window of the program, nor one
+//! that can be listed: a program waiting for it is reported as stalled.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        Mutex, PoisonError,
+        LazyLock, Mutex, PoisonError,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -24,17 +26,23 @@ use std::{
 
 use dove_agent_model::{ImageSource, ServiceState};
 
-use super::{Detector, Limits, Reach, Seen, WaitReason};
+use super::{Limits, Reach, WaitReason};
 use crate::tools::{
     ToolCx, ToolOutput,
-    computer::dialog::{self, Contents, TopWindow},
-    image_output,
-    service::duration,
-    util,
+    computer::{
+        Button, Picture,
+        dialog::{self, Contents, TopWindow},
+    },
+    image_output, util,
 };
 
 /// Whether a program's windows are looked at on this platform.
 pub(crate) const WATCHES_WINDOWS: bool = dialog::WATCHED;
+
+/// The longest reading one window may hold a wait: its controls are
+/// asked for their text one after the other until this has passed or one
+/// of them doesn't answer. A wait's deadline, when sooner, ends it too.
+pub(crate) const READ: Duration = Duration::from_millis(500);
 
 /// What a top-level window is shaped like.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,9 +58,12 @@ pub(crate) enum Shape {
     Framed,
 }
 
-/// The window classes of a dialog: Windows' dialog box, and the dialogs
-/// Windows Installer shows for a package (with a close box, or without).
-const DIALOG_CLASSES: [&str; 3] = ["#32770", "MsiDialogCloseClass", "MsiDialogNoCloseClass"];
+/// The window class of a dialog box.
+const DIALOG_CLASS: &str = "#32770";
+
+/// The dialogs Windows Installer shows for a package (with a close box,
+/// or without): pages of an installer, never a program's own window.
+const INSTALLER_CLASSES: [&str; 2] = ["MsiDialogCloseClass", "MsiDialogNoCloseClass"];
 
 /// Window classes that are never a dialog, whatever their frame: tips,
 /// menus, consoles, input method windows.
@@ -60,19 +71,43 @@ const NEVER: [&str; 7] =
     ["tooltips_class32", "#32768", "ConsoleWindowClass", "PseudoConsoleWindow", "CASCADIA_HOSTING_WINDOW_CLASS", "IME", "MSCTFIME UI"];
 
 /// What `window` is shaped like; `None` for one that is no dialog: a
-/// program's main window, a splash screen, a tooltip, a console, a tool
-/// palette, anything hidden or minimized.
+/// program's ordinary main window, a splash screen, a tooltip, a console,
+/// a tool palette, anything hidden or minimized.
 pub(crate) fn shape(window: &TopWindow) -> Option<Shape> {
-    if !window.shown || NEVER.contains(&window.class.as_str()) {
+    let class = window.class.as_str();
+    if !window.shown || NEVER.contains(&class) {
         return None;
     }
-    if DIALOG_CLASSES.contains(&window.class.as_str()) || (window.modal && window.caption) {
+    if class == DIALOG_CLASS || INSTALLER_CLASSES.contains(&class) || (window.modal && window.caption) {
         Some(Shape::Dialog)
     } else if window.caption && !window.sizes && !window.tool {
         Some(Shape::Framed)
     } else {
         None
     }
+}
+
+/// Whether `window` is the program itself rather than a dialog of it,
+/// whatever its shape: it belongs to no other window and was `first`,
+/// the program's only titled window when it came up. A program whose
+/// main window is a dialog box shows one of these. An installer's page
+/// never is: the installer is its pages.
+pub(crate) fn is_main(window: &TopWindow, first: bool) -> bool {
+    first && !window.owned && !INSTALLER_CLASSES.contains(&window.class.as_str())
+}
+
+/// What is known of a window when it is decided on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Facts<'a> {
+    pub shape: Shape,
+    /// It is the program's own main window ([`is_main`]).
+    pub main: bool,
+    /// For how long it has stood (or since it was last read).
+    pub stood: Duration,
+    /// For how long its program has done no work; `None`: not known.
+    pub idle: Option<Duration>,
+    /// What it says and offers, once read.
+    pub contents: Option<&'a Contents>,
 }
 
 /// What to make of a window.
@@ -86,171 +121,226 @@ pub(crate) enum Verdict {
     Asks,
 }
 
-/// Whether a window of `shape` waits for a person: it has `stood` for
-/// that long, its program has done no work for `idle` (`None`: not
-/// measurable), and `contents` is what it says and offers, once read.
+/// Whether a window waits for a person.
 ///
 /// - A dialog that has stood for [`Limits::prompt`] is read. It asks when
 ///   it has a button to press and shows no progress bar: a dialog is the
 ///   program saying so itself, so whether the rest of the program still
-///   works (a render thread, a server) doesn't matter.
+///   works or prints (a render thread, a server) doesn't matter.
 /// - A window only framed like one is read once the program has also
 ///   done no work for [`Limits::prompt`], and asks on the same terms: a
 ///   small window of a program at work is its own business.
+/// - The program's own main window is the program, not a question, even
+///   when it is a dialog box with buttons. It asks only when it has the
+///   shape of a message box (a program that is nothing but its
+///   `MessageBox`) or shows a licence to read (an installer's page); one
+///   that is only framed like a dialog is never read.
 /// - A progress bar is a program working, however still it sits: when it
 ///   hangs there, that is a stall.
-pub(crate) fn decide(shape: Shape, stood: Duration, idle: Option<Duration>, contents: Option<&Contents>, limits: &Limits) -> Verdict {
-    let settled = stood >= limits.prompt
-        && match shape {
+pub(crate) fn decide(facts: &Facts<'_>, limits: &Limits) -> Verdict {
+    let settled = facts.stood >= limits.prompt
+        && match facts.shape {
             Shape::Dialog => true,
-            Shape::Framed => idle.is_some_and(|idle| idle >= limits.prompt),
+            Shape::Framed => !facts.main && facts.idle.is_some_and(|idle| idle >= limits.prompt),
         };
-    match contents {
+    match facts.contents {
         _ if !settled => Verdict::No,
         None => Verdict::Read,
-        Some(contents) if !contents.buttons.is_empty() && !contents.busy => Verdict::Asks,
-        Some(_) => Verdict::No,
+        Some(contents) if contents.buttons.is_empty() || contents.busy => Verdict::No,
+        Some(contents) if facts.main && !contents.plain && !contents.licence => Verdict::No,
+        Some(_) => Verdict::Asks,
     }
 }
 
-/// How much later than a program stops working Windows' administrator
-/// prompt may come up and still be taken for the program's: Windows
-/// starts the prompt as a process of its own, which takes a moment.
-const PROMPT_LAG: Duration = Duration::from_secs(5);
-/// How much earlier: a look sees that work stopped up to a look late.
-const PROMPT_LEAD: Duration = Duration::from_millis(1500);
-
-/// How long a program has neither printed nor worked; `None` where work
-/// can't be measured.
-fn still(quiet: Duration, idle: Option<Duration>) -> Option<Duration> {
-    idle.map(|idle| idle.min(quiet))
+/// What a dialog said when the agent was told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Said {
+    title: String,
+    text: String,
+    buttons: Vec<Button>,
 }
 
-/// Whether to ask if Windows shows its administrator prompt, which costs
-/// a listing of every process: only for a program that just went still.
-/// One still for longer was either asked about already or stopped for
-/// something else.
-pub(crate) fn may_elevate(quiet: Duration, idle: Option<Duration>, limits: &Limits) -> bool {
-    still(quiet, idle).is_some_and(|still| still >= limits.prompt && still <= limits.prompt + PROMPT_LAG * 2)
+/// What the waits remember of windows from one to the next, and from a
+/// `bash` command to the service it goes on as: a dialog is news once,
+/// and a program's main window stays its main window. Both are forgotten
+/// when the window is no longer shown (its handle may name another one
+/// day).
+#[derive(Default)]
+pub(crate) struct Memory {
+    /// The dialogs the agent was told of, with what each said then: a
+    /// window that says something else now is news again.
+    said: HashMap<isize, Said>,
+    /// The windows found to be their program's own main window.
+    mains: HashSet<isize>,
 }
 
-/// Whether the administrator prompt Windows has shown for `prompt` looks
-/// like this program's: the program went still as the prompt came up.
-/// That is all there is to go by. The prompt is drawn by the system on a
-/// desktop of its own, for whichever program asked: neither its text nor
-/// who it is for can be read.
-pub(crate) fn elevating(prompt: Duration, quiet: Duration, idle: Option<Duration>, limits: &Limits) -> bool {
-    still(quiet, idle).is_some_and(|still| {
-        still >= limits.prompt && prompt >= limits.prompt && prompt <= still + PROMPT_LEAD && still <= prompt + PROMPT_LAG
-    })
+static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
+
+fn locked(memory: &Mutex<Memory>) -> std::sync::MutexGuard<'_, Memory> {
+    memory.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The dialogs reported, each with its process, by whichever wait saw it
-/// first: a dialog is news once, also to the wait after that one and to
-/// the service a `bash` command goes on as.
-static REPORTED: Mutex<Vec<(isize, u32)>> = Mutex::new(Vec::new());
-
-fn reported(window: &TopWindow) -> bool {
-    REPORTED.lock().unwrap_or_else(PoisonError::into_inner).contains(&(window.id, window.pid))
+/// The agent was told `reason`: a dialog is remembered with what it said.
+fn remember(memory: &Mutex<Memory>, reason: &WaitReason) {
+    if let WaitReason::Dialog { window, title, text, buttons, .. } = reason {
+        let said = Said { title: title.clone(), text: text.clone(), buttons: buttons.clone() };
+        locked(memory).said.insert(*window, said);
+    }
 }
 
-fn report(window: &TopWindow) {
-    let mut reported = REPORTED.lock().unwrap_or_else(PoisonError::into_inner);
-    // Windows that closed since: their handles may name others one day.
-    reported.retain(|(id, _)| dialog::open(*id));
-    reported.push((window.id, window.pid));
+/// Whether the dialog of `reason` is still what its window, `open` or
+/// not, was last known to show.
+fn held(memory: &Mutex<Memory>, reason: &WaitReason, open: impl Fn(isize) -> bool) -> bool {
+    let WaitReason::Dialog { window, title, text, buttons, .. } = reason else { return true };
+    let same = locked(memory).said.get(window).is_some_and(|said| said.title == *title && said.text == *text && said.buttons == *buttons);
+    same && open(*window)
+}
+
+/// Where windows are listed and read: the desktop ([`Screen`]), or a
+/// test's own.
+pub(crate) trait Desk {
+    fn windows(&self, pids: &[u32]) -> Vec<TopWindow>;
+    fn read(&self, id: isize, until: Instant) -> Option<Contents>;
+    fn picture(&self, id: isize) -> Option<Picture>;
+    fn open(&self, id: isize) -> bool;
+    fn outranks(&self, pid: u32) -> bool;
+}
+
+/// The real desktop.
+struct Screen;
+
+impl Desk for Screen {
+    fn windows(&self, pids: &[u32]) -> Vec<TopWindow> {
+        dialog::windows_of(pids)
+    }
+
+    fn read(&self, id: isize, until: Instant) -> Option<Contents> {
+        dialog::read(id, until)
+    }
+
+    fn picture(&self, id: isize) -> Option<Picture> {
+        dialog::picture(id)
+    }
+
+    fn open(&self, id: isize) -> bool {
+        dialog::open(id)
+    }
+
+    fn outranks(&self, pid: u32) -> bool {
+        dialog::outranks(pid)
+    }
 }
 
 /// A window being watched.
 struct Standing {
-    /// Since when it has stood, or was last read and found not asking.
+    /// Since when it has stood, or was last read and found not to be
+    /// news.
     since: Instant,
     /// How long it stands before it is read (again): longer each time.
     wait: Duration,
 }
 
-/// The desktop's detector: a dialog of the program, else Windows'
-/// administrator prompt.
+/// A window found not to ask is read again after this many times
+/// [`Limits::prompt`] at most; one the agent was told of, which may turn
+/// its page, after [`REREAD_SAID`] times.
+const REREAD: u32 = 30;
+const REREAD_SAID: u32 = 4;
+
+/// One wait's eye on its program's windows.
 #[derive(Default)]
 pub(crate) struct Desktop {
     /// The windows shaped like a dialog that this wait has seen.
     standing: HashMap<isize, Standing>,
-    /// The administrator prompt was reported: once per wait.
-    elevation: bool,
+    /// Every titled window of the program this wait has seen.
+    known: HashSet<isize>,
 }
 
-/// A window found not to ask is read again after this many times
-/// [`Limits::prompt`] at most.
-const REREAD: u32 = 30;
-
 impl Desktop {
-    /// The first dialog of the program that asks.
-    fn dialog(&mut self, seen: &Seen<'_>) -> Option<WaitReason> {
-        let windows = dialog::windows_of(seen.pids);
-        let now = Instant::now();
-        self.standing.retain(|id, _| windows.iter().any(|window| window.id == *id));
+    /// The first dialog of the processes `pids` that asks and is news.
+    /// The caller says so when it tells the agent ([`WaitReason::said`]);
+    /// until then the dialog stays news.
+    pub fn look(&mut self, pids: &[u32], idle: Option<Duration>, limits: &Limits, until: Option<Instant>) -> Option<WaitReason> {
+        self.look_at(&Screen, &MEMORY, Instant::now(), pids, idle, limits, until)
+    }
+
+    #[allow(clippy::too_many_arguments)] // The facts of one look, and where they come from.
+    fn look_at(
+        &mut self,
+        desk: &dyn Desk,
+        memory: &Mutex<Memory>,
+        now: Instant,
+        pids: &[u32],
+        idle: Option<Duration>,
+        limits: &Limits,
+        until: Option<Instant>,
+    ) -> Option<WaitReason> {
+        let windows = desk.windows(pids);
+        {
+            let mut memory = locked(memory);
+            memory.said.retain(|id, _| desk.open(*id));
+            memory.mains.retain(|id| desk.open(*id));
+        }
+        let titled: Vec<isize> = windows.iter().filter(|window| window.shown && window.caption).map(|window| window.id).collect();
+        // The program's first titled window, alone: the program itself.
+        let first = if self.known.is_empty() && titled.len() == 1 { titled.first().copied() } else { None };
+        self.known.extend(&titled);
+        self.standing.retain(|id, _| windows.iter().any(|window| window.id == *id && window.shown));
         for window in &windows {
             let Some(shape) = shape(window) else { continue };
-            let standing = self.standing.entry(window.id).or_insert(Standing { since: now, wait: seen.limits.prompt });
+            let main = {
+                let mut memory = locked(memory);
+                if is_main(window, first == Some(window.id)) {
+                    memory.mains.insert(window.id);
+                }
+                memory.mains.contains(&window.id)
+            };
+            let standing = self.standing.entry(window.id).or_insert(Standing { since: now, wait: limits.prompt });
             let stood = now.duration_since(standing.since);
-            if stood < standing.wait || reported(window) || decide(shape, stood, seen.idle, None, seen.limits) != Verdict::Read {
+            let facts = Facts { shape, main, stood, idle, contents: None };
+            if stood < standing.wait || decide(&facts, limits) != Verdict::Read {
                 continue;
             }
-            let Some(contents) = dialog::read(window.id) else { continue };
-            if decide(shape, stood, seen.idle, Some(&contents), seen.limits) == Verdict::Asks {
-                report(window);
+            let deadline = until.map_or(now + READ, |until| until.min(now + READ));
+            let Some(contents) = desk.read(window.id, deadline) else { continue };
+            let asks = decide(&Facts { contents: Some(&contents), ..facts }, limits) == Verdict::Asks;
+            let said = locked(memory).said.get(&window.id).cloned();
+            let same = said.as_ref().is_some_and(|said| said.title == window.title && said.text == contents.text && said.buttons == contents.buttons);
+            if asks && !same {
+                // A window that doesn't answer can't draw itself either.
+                let picture = if contents.unanswered { None } else { desk.picture(window.id) };
                 return Some(WaitReason::Dialog {
                     window: window.id,
                     title: window.title.clone(),
                     text: contents.text,
                     buttons: contents.buttons,
-                    picture: dialog::picture(window.id),
-                    guarded: dialog::outranks(window.pid),
+                    picture,
+                    guarded: desk.outranks(window.pid),
+                    hung: contents.unanswered,
                 });
             }
-            *standing = Standing { since: now, wait: (standing.wait * 2).min(seen.limits.prompt * REREAD) };
+            if said.is_some() && !same {
+                // What the agent was told is no longer what it shows.
+                locked(memory).said.remove(&window.id);
+            }
+            let most = limits.prompt * if said.is_some() { REREAD_SAID } else { REREAD };
+            *standing = Standing { since: now, wait: (standing.wait * 2).min(most) };
         }
         None
-    }
-
-    /// Windows' administrator prompt, when it looks like the program's.
-    fn elevation(&mut self, seen: &Seen<'_>) -> Option<WaitReason> {
-        if self.elevation || !may_elevate(seen.quiet, seen.idle, seen.limits) {
-            return None;
-        }
-        let prompt = dialog::admin_prompt()?;
-        elevating(prompt, seen.quiet, seen.idle, seen.limits).then(|| {
-            self.elevation = true;
-            WaitReason::Elevation { asked: prompt }
-        })
-    }
-}
-
-impl Detector for Desktop {
-    fn detect(&mut self, seen: &Seen<'_>) -> Option<WaitReason> {
-        if !dialog::WATCHED || seen.pids.is_empty() {
-            return None;
-        }
-        self.dialog(seen).or_else(|| self.elevation(seen))
     }
 }
 
 impl WaitReason {
-    /// Whether what a wait found the program waiting for is still there to
-    /// see: a dialog while its window is up; the rest until the program
-    /// prints again.
-    pub(crate) fn holds(&self) -> bool {
-        match self {
-            WaitReason::Dialog { window, .. } => dialog::open(*window),
-            _ => true,
-        }
+    /// The agent is being told this: a dialog is remembered, so that it
+    /// is news once, to this wait and the ones after it.
+    pub(crate) fn said(&self) {
+        remember(&MEMORY, self);
     }
 
-    /// Whether this is news to an agent already told that the program
-    /// waits: a dialog is, whatever was said before it; each is reported
-    /// once.
-    pub(crate) fn news(&self) -> bool {
-        matches!(self, WaitReason::Dialog { .. })
+    /// Whether what a wait found the program waiting for is still there to
+    /// see: a dialog while its window is up and says what it said; the
+    /// rest until the program prints again.
+    pub(crate) fn holds(&self) -> bool {
+        held(&MEMORY, self, dialog::open)
     }
 
     /// Adds what the reason has to show to the result of the tool whose
@@ -288,104 +378,96 @@ impl WaitReason {
     }
 }
 
-/// [`WaitReason::brief`] of the desktop's reasons.
-pub(super) fn brief(reason: &WaitReason) -> &'static str {
-    match reason {
-        WaitReason::Elevation { .. } => "it looks like it is waiting for an administrator prompt",
-        _ => "it is showing a dialog",
-    }
+/// [`WaitReason::brief`] of a dialog.
+pub(super) fn brief() -> &'static str {
+    "it is showing a dialog"
 }
 
-/// [`WaitReason::card`] of the desktop's reasons: `waiting for a click`,
-/// `waiting for an administrator`.
-pub(super) fn card(reason: &WaitReason) -> ServiceState {
-    let on = if matches!(reason, WaitReason::Elevation { .. }) { "an administrator" } else { "a click" };
-    ServiceState::Waiting { on: on.into() }
+/// [`WaitReason::card`] of a dialog: `waiting for a click`.
+pub(super) fn card() -> ServiceState {
+    ServiceState::Waiting { on: "a click".into() }
 }
 
-/// [`WaitReason::says`] of the desktop's reasons.
+/// [`WaitReason::says`] of a dialog.
 pub(super) fn says(reason: &WaitReason, subject: &str) -> String {
-    match reason {
-        WaitReason::Dialog { window, title, text, buttons, guarded, .. } => {
-            let text = if text.is_empty() {
-                "  (no text could be read from it)".to_owned()
-            } else {
-                text.lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
-            };
-            let buttons: Vec<String> =
-                buttons.iter().map(|button| format!("{}{}", button.name, if button.default { " (the default)" } else { "" })).collect();
-            let guarded = if *guarded {
-                "\nIts program runs as administrator, which dove does not: Windows lets dove read this dialog, but not take \
-                 its picture or press its buttons."
-            } else {
-                ""
-            };
-            format!(
-                "{subject} is showing a dialog and waits for someone to answer it. Window {window}, titled \"{title}\", \
-                 says:\n{text}\nIts buttons: {}.{guarded}",
-                buttons.join(", ")
-            )
-        }
-        WaitReason::Elevation { asked } => format!(
-            "{subject} looks like it is waiting for Windows' administrator prompt (User Account Control): the prompt came \
-             up {} ago, as it went still. The prompt is Windows' own, on a desktop of its own: what it says and which \
-             program it is for can't be read from here, and it can't be answered from here.",
-            duration(*asked)
-        ),
-        _ => String::new(),
-    }
+    let WaitReason::Dialog { window, title, text, buttons, guarded, hung, .. } = reason else { return String::new() };
+    let text = if text.is_empty() {
+        "  (no text could be read from it)".to_owned()
+    } else {
+        text.lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
+    };
+    let buttons: Vec<String> =
+        buttons.iter().map(|button| format!("{}{}", button.name, if button.default { " (the default)" } else { "" })).collect();
+    let hung = if *hung {
+        "\nThe window did not answer when asked (its program is busy or hung): this is what could be read without it, and no \
+         picture of it could be taken."
+    } else {
+        ""
+    };
+    let guarded = if *guarded {
+        "\nIts program runs as administrator, which dove does not: Windows lets dove read this dialog, but not take its \
+         picture or press its buttons."
+    } else {
+        ""
+    };
+    format!(
+        "{subject} is showing a dialog and waits for someone to answer it. Window {window}, titled \"{title}\", says:\n{text}\nIts \
+         buttons: {}.{hung}{guarded}",
+        buttons.join(", ")
+    )
 }
 
-/// [`WaitReason::next`] of the desktop's reasons.
+/// [`WaitReason::next`] of a dialog. The buttons are named by the
+/// result; which one fits is the agent's to decide (the default is only
+/// what Enter would press).
 pub(super) fn next(reason: &WaitReason, reach: Reach<'_>) -> String {
     const ASK: &str = "If only the user can decide, `ask` them, quoting the dialog.";
-    const UNELEVATED: &str = "do the step without administrator rights where that works (a per-user install, a folder of \
-                              your own, a flag)";
-    const APPROVE: &str = "Only a person at this computer can approve it: if the step has to run as administrator, `ask` \
-                           the user to approve the prompt, or to run that step themselves.";
-    match (reason, reach) {
-        (WaitReason::Dialog { window, buttons, guarded, .. }, Reach::Service(name) | Reach::Kept(name)) => {
-            let button = buttons.iter().find(|button| button.default).or(buttons.first()).map_or("OK", |button| &button.name);
-            let (stop, wait) = if matches!(reach, Reach::Service(_)) { (format!("`stop` `{name}`"), "`wait`") } else { ("`service stop` it".to_owned(), "`service wait`") };
-            let kept = if matches!(reach, Reach::Kept(_)) { format!(" It keeps running as service `{name}`.") } else { String::new() };
-            let past = if *guarded {
-                format!("{stop} (nothing here can press its buttons), or `ask` the user to answer the dialog")
-            } else {
-                format!(
-                    "press one of its buttons with the `computer` tool ({{\"op\": \"click\", \"window\": {window}, \"element\": \
-                     \"{button}\"}}) or {stop}"
-                )
-            };
-            let ask = if *guarded { String::new() } else { format!(" {ASK}") };
-            format!(
-                "It says why the program stopped: read it.{kept} To get past it, {past}; then fix what it reports and run \
-                 it again.{ask} If the dialog is the program working as it should, {wait} again: a dialog is reported once."
-            )
+    let WaitReason::Dialog { window, guarded, hung, .. } = reason else { return String::new() };
+    let name = match reach {
+        Reach::Service(name) | Reach::Kept(name) => name,
+        Reach::Stopped => {
+            return format!(
+                "It says why the program stopped: read it. The command was stopped, and the dialog went with it. Fix what it \
+                 reports and run it again; a program that needs a button pressed to go on, start with the `service` tool: it \
+                 keeps running there, and the `computer` tool can press the button. {ASK}"
+            );
         }
-        (WaitReason::Dialog { .. }, Reach::Stopped) => format!(
-            "It says why the program stopped: read it. The command was stopped, and the dialog went with it. Fix what it \
-             reports and run it again; a program that needs a button pressed to go on, start with the `service` tool: it \
-             keeps running there, and the `computer` tool can press the button. {ASK}"
-        ),
-        (WaitReason::Elevation { .. }, Reach::Service(name)) => format!(
-            "`stop` `{name}` and {UNELEVATED}. {APPROVE} If it is only slow, `wait` again: this is reported once."
-        ),
-        (WaitReason::Elevation { .. }, Reach::Stopped) => format!("It was stopped. Run it again and {UNELEVATED}. {APPROVE}"),
-        (WaitReason::Elevation { .. }, Reach::Kept(name)) => format!(
-            "It keeps running as service `{name}`: `service stop` it and {UNELEVATED}. {APPROVE} If it is only slow, \
-             `service wait` for it."
-        ),
-        _ => String::new(),
-    }
+    };
+    let service = matches!(reach, Reach::Service(_));
+    let (stop, wait) = if service { (format!("`stop` `{name}`"), "`wait`") } else { ("`service stop` it".to_owned(), "`service wait`") };
+    let kept = if service { String::new() } else { format!(" It keeps running as service `{name}`.") };
+    let past = if *hung {
+        format!("{stop} (a window that doesn't answer can't be pressed)")
+    } else if *guarded {
+        format!("{stop} (nothing here can press its buttons), or `ask` the user to answer the dialog")
+    } else {
+        format!(
+            "press the button that fits with the `computer` tool ({{\"op\": \"click\", \"window\": {window}, \"element\": \"<the \
+             button's name>\"}}) or {stop}"
+        )
+    };
+    let ask = if *hung || *guarded { String::new() } else { format!(" {ASK}") };
+    format!(
+        "It says why the program stopped: read it.{kept} To get past it, {past}; then fix what it reports and run it again.{ask} \
+         If the dialog is the program working as it should, {wait} again: a dialog is reported once."
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+
     use super::*;
-    use crate::tools::computer::Button;
+
+    const LIMITS: Limits =
+        Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
 
     fn window(class: &str) -> TopWindow {
-        TopWindow { id: 1, pid: 1, class: class.into(), title: "t".into(), shown: true, caption: true, sizes: false, tool: false, modal: false }
+        TopWindow { id: 1, pid: 1, class: class.into(), title: "t".into(), shown: true, caption: true, ..TopWindow::default() }
+    }
+
+    fn button(name: &str, default: bool) -> Button {
+        Button { name: name.into(), default }
     }
 
     /// Which window is shaped like a dialog.
@@ -401,112 +483,353 @@ mod tests {
             (window("MsiDialogNoCloseClass"),                             Some(Shape::Dialog), "the same, one that can't be closed"),
             (TopWindow { shown: false, ..window("MsiHiddenWindow") },     None,                "Windows Installer's hidden window"),
             (TopWindow { caption: false, ..window("#32770") },            Some(Shape::Dialog), "a dialog box drawn without a title bar"),
-            (TopWindow { modal: true, ..main.clone() },                   Some(Shape::Dialog), "a form shown modally: its owner is disabled"),
-            (TopWindow { modal: true, ..window("SunAwtDialog") },         Some(Shape::Dialog), "a toolkit's modal dialog"),
+            (TopWindow { owned: true, modal: true, ..main.clone() },      Some(Shape::Dialog), "a form shown modally: its owner is disabled"),
+            (TopWindow { owned: true, modal: true, ..window("SunAwtDialog") }, Some(Shape::Dialog), "a toolkit's modal dialog"),
             (window("Qt6QWindowIcon"),                                    Some(Shape::Framed), "a toolkit's dialog without an owner"),
+            (TopWindow { owned: true, ..window("Qt6QWindowIcon") },       Some(Shape::Framed), "one that belongs to a window it leaves enabled"),
             (main.clone(),                                                None,                "a program's main window"),
+            (TopWindow { owned: true, ..main.clone() },                   None,                "a second window of the program's, with all its boxes"),
             (TopWindow { title: String::new(), ..main.clone() },          None,                "an untitled main window"),
             (splash.clone(),                                              None,                "a splash screen"),
-            (TopWindow { modal: true, ..splash },                         None,                "a popup of a disabled window, without a title bar"),
-            (TopWindow { caption: false, modal: true, ..window("tooltips_class32") }, None,    "a tooltip"),
-            (TopWindow { modal: true, ..window("tooltips_class32") },     None,                "a tooltip, whatever its frame"),
+            (TopWindow { owned: true, modal: true, ..splash },            None,                "a popup of a disabled window, without a title bar"),
+            (TopWindow { caption: false, owned: true, modal: true, ..window("tooltips_class32") }, None, "a tooltip"),
+            (TopWindow { owned: true, modal: true, ..window("tooltips_class32") }, None,       "a tooltip, whatever its frame"),
             (window("#32768"),                                            None,                "a menu"),
             (TopWindow { sizes: true, ..window("ConsoleWindowClass") },   None,                "a console"),
             (window("PseudoConsoleWindow"),                               None,                "a hidden console's window"),
             (window("IME"),                                               None,                "an input method's window"),
             (TopWindow { tool: true, ..window("MyAppPalette") },          None,                "a tool palette"),
             (TopWindow { shown: false, ..window("#32770") },              None,                "a dialog box that is hidden or minimized"),
-            (TopWindow { shown: false, modal: true, ..main },             None,                "a hidden window"),
+            (TopWindow { shown: false, owned: true, modal: true, ..main }, None,               "a hidden window"),
         ];
         for (window, expected, why) in table {
             assert_eq!(shape(window), *expected, "{why}: {window:?}");
         }
     }
 
-    /// The decision table: `(shape, stood ms, idle ms, contents, what)`.
+    /// Which window is the program itself.
+    #[test]
+    fn a_programs_own_window_is_its_first_and_belongs_to_no_other() {
+        #[rustfmt::skip]
+        let table: &[(TopWindow, bool, bool, &str)] = &[
+            (window("#32770"),                                   true,  true,  "a program whose main window is a dialog box"),
+            (window("MyFixedWindow"),                            true,  true,  "a small fixed window that is the whole program"),
+            (window("#32770"),                                   false, false, "a message box with no owner, beside the main window"),
+            (TopWindow { owned: true, ..window("#32770") },      true,  false, "a dialog of a window that isn't shown: still a dialog"),
+            (TopWindow { owned: true, modal: true, ..window("#32770") }, false, false, "a message box over the main window"),
+            (window("MsiDialogCloseClass"),                      true,  false, "an installer's first page: the installer is its pages"),
+        ];
+        for (window, first, expected, why) in table {
+            assert_eq!(is_main(window, *first), *expected, "{why}");
+        }
+    }
+
+    /// The decision table: `(shape, main, stood ms, idle ms, contents, what)`.
     #[test]
     fn a_window_waits_for_a_person_only_on_these_facts() {
-        let limits =
-            Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
-        let button = |name: &str| Button { name: name.into(), default: false };
-        let asks = Contents { text: "Save changes?".into(), buttons: vec![button("Yes"), button("No")], busy: false };
-        let silent = Contents { text: String::new(), buttons: vec![button("OK")], busy: false };
-        let working = Contents { text: "Copying files…".into(), buttons: vec![button("Cancel")], busy: true };
-        let notice = Contents { text: "Please wait…".into(), buttons: Vec::new(), busy: false };
+        let said = |text: &str, buttons: &[&str]| Contents { text: text.into(), buttons: buttons.iter().map(|name| button(name, false)).collect(), ..Contents::default() };
+        let asks = Contents { plain: true, ..said("Save changes?", &["Yes", "No"]) };
+        let silent = Contents { plain: true, ..said("", &["OK"]) };
+        let working = Contents { busy: true, ..said("Copying files…", &["Cancel"]) };
+        let notice = said("Please wait…", &[]);
+        let app = said("Items: 3", &["Add", "Remove"]);
+        let licence = Contents { licence: true, ..said("All rights reserved.", &["I Agree", "Cancel"]) };
+        let unanswered = Contents { plain: true, unanswered: true, ..said("Disk full.", &["OK"]) };
         use Shape::{Dialog, Framed};
         use Verdict::{Asks, No, Read};
         #[rustfmt::skip]
-        let table: &[(Shape, u64, Option<u64>, Option<&Contents>, Verdict, &str)] = &[
+        let table: &[(Shape, bool, u64, Option<u64>, Option<&Contents>, Verdict, &str)] = &[
             // A dialog box, or a modal window.
-            (Dialog, 0,      Some(0),      None,           No,   "just up: it may be gone again at once"),
-            (Dialog, 900,    Some(900),    None,           No,   "not yet a second"),
-            (Dialog, 1_000,  Some(1_000),  None,           Read, "it has stood for a second: worth reading"),
-            (Dialog, 1_000,  Some(0),      None,           Read, "the rest of the program is busy: a dialog is read all the same"),
-            (Dialog, 1_000,  None,         None,           Read, "work can't be measured: the same"),
-            (Dialog, 1_000,  Some(1_000),  Some(&asks),    Asks, "text and buttons"),
-            (Dialog, 1_000,  Some(0),      Some(&asks),    Asks, "a message box over a program that keeps rendering"),
-            (Dialog, 1_000,  None,         Some(&asks),    Asks, "work can't be measured"),
-            (Dialog, 1_000,  Some(1_000),  Some(&silent),  Asks, "a button and no text is still a button to press"),
-            (Dialog, 60_000, Some(60_000), Some(&working), No,   "a progress bar: working, however long (a stall, if it hangs)"),
-            (Dialog, 60_000, Some(60_000), Some(&notice),  No,   "nothing to press: it asks nothing"),
-            (Dialog, 900,    Some(900),    Some(&asks),    No,   "read too early is still too early"),
+            (Dialog, false, 0,      Some(0),      None,              No,   "just up: it may be gone again at once"),
+            (Dialog, false, 900,    Some(900),    None,              No,   "not yet a second"),
+            (Dialog, false, 1_000,  Some(1_000),  None,              Read, "it has stood for a second: worth reading"),
+            (Dialog, false, 1_000,  Some(0),      None,              Read, "the rest of the program is busy: a dialog is read all the same"),
+            (Dialog, false, 1_000,  None,         None,              Read, "it prints without pause, so its work isn't measured: the same"),
+            (Dialog, false, 1_000,  Some(1_000),  Some(&asks),       Asks, "text and buttons"),
+            (Dialog, false, 1_000,  Some(0),      Some(&asks),       Asks, "a message box over a program that keeps rendering"),
+            (Dialog, false, 1_000,  None,         Some(&asks),       Asks, "a message box over a program that keeps printing"),
+            (Dialog, false, 1_000,  Some(1_000),  Some(&silent),     Asks, "a button and no text is still a button to press"),
+            (Dialog, false, 1_000,  Some(1_000),  Some(&app),        Asks, "a dialog of the program's own, over its main window"),
+            (Dialog, false, 1_000,  Some(1_000),  Some(&unanswered), Asks, "a dialog of a program that hangs: what Windows knows of it is enough"),
+            (Dialog, false, 60_000, Some(60_000), Some(&working),    No,   "a progress bar: working, however long (a stall, if it hangs)"),
+            (Dialog, false, 60_000, Some(60_000), Some(&notice),     No,   "nothing to press: it asks nothing"),
+            (Dialog, false, 900,    Some(900),    Some(&asks),       No,   "read too early is still too early"),
+            // The program's own main window, when that is a dialog box.
+            (Dialog, true,  1_000,  Some(1_000),  None,              Read, "what it holds says whether it is a message box"),
+            (Dialog, true,  60_000, Some(60_000), Some(&app),        No,   "a program that is a dialog box, showing itself"),
+            (Dialog, true,  1_000,  Some(1_000),  Some(&asks),       Asks, "a program that is nothing but its message box"),
+            (Dialog, true,  1_000,  Some(1_000),  Some(&licence),    Asks, "an installer's first page, with its licence"),
+            (Dialog, true,  60_000, Some(60_000), Some(&working),    No,   "an installer at work"),
             // A window only framed like a dialog.
-            (Framed, 1_000,  Some(1_000),  None,           Read, "stood for a second, and the program does nothing"),
-            (Framed, 60_000, Some(900),    None,           No,   "the program worked a moment ago: its window is its own business"),
-            (Framed, 60_000, Some(0),      None,           No,   "a small window of a program at work"),
-            (Framed, 60_000, None,         None,           No,   "work can't be measured: the frame alone is not enough"),
-            (Framed, 900,    Some(60_000), None,           No,   "idle, but the window just came up"),
-            (Framed, 1_000,  Some(1_000),  Some(&asks),    Asks, "a toolkit's message box"),
-            (Framed, 1_000,  Some(1_000),  Some(&notice),  No,   "a small window without a button: an about box, a status window"),
-            (Framed, 1_000,  Some(1_000),  Some(&working), No,   "a progress window"),
-            (Framed, 1_000,  Some(0),      Some(&asks),    No,   "the program went back to work while it was read"),
+            (Framed, false, 1_000,  Some(1_000),  None,              Read, "stood for a second, and the program does nothing"),
+            (Framed, false, 60_000, Some(900),    None,              No,   "the program worked a moment ago: its window is its own business"),
+            (Framed, false, 60_000, Some(0),      None,              No,   "a small window of a program at work"),
+            (Framed, false, 60_000, None,         None,              No,   "work can't be measured: the frame alone is not enough"),
+            (Framed, false, 900,    Some(60_000), None,              No,   "idle, but the window just came up"),
+            (Framed, false, 1_000,  Some(1_000),  Some(&app),        Asks, "a toolkit's dialog beside the main window"),
+            (Framed, false, 1_000,  Some(1_000),  Some(&notice),     No,   "a small window without a button: an about box, a status window"),
+            (Framed, false, 1_000,  Some(1_000),  Some(&working),    No,   "a progress window"),
+            (Framed, false, 1_000,  Some(0),      Some(&asks),       No,   "the program went back to work while it was read"),
+            (Framed, true,  60_000, Some(60_000), None,              No,   "a small fixed window that is the whole program: never read"),
+            (Framed, true,  60_000, Some(60_000), Some(&asks),       No,   "and never a dialog, whatever it holds"),
         ];
-        for &(shape, stood, idle, contents, expected, why) in table {
-            let verdict = decide(shape, Duration::from_millis(stood), idle.map(Duration::from_millis), contents, &limits);
-            assert_eq!(verdict, expected, "{why}");
+        for &(shape, main, stood, idle, contents, expected, why) in table {
+            let facts = Facts { shape, main, stood: Duration::from_millis(stood), idle: idle.map(Duration::from_millis), contents };
+            assert_eq!(decide(&facts, &LIMITS), expected, "{why}");
         }
     }
 
-    /// `(prompt up for ms, quiet ms, idle ms, asked about, taken for the
-    /// program's)`.
-    #[test]
-    fn the_administrator_prompt_is_taken_for_the_programs_only_when_both_began_together() {
-        let limits =
-            Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
-        #[rustfmt::skip]
-        let table: &[(u64, u64, Option<u64>, bool, bool, &str)] = &[
-            (1_500,   2_000,   Some(2_000),   true,  true,  "it went still, the prompt came up half a second later"),
-            (1_000,   5_500,   Some(5_500),   true,  true,  "a slow machine: the prompt took four and a half seconds"),
-            (2_000,   90_000,  Some(1_200),   true,  true,  "silent all along, but it worked until the prompt came up"),
-            (2_000,   1_200,   Some(90_000),  true,  true,  "idle all along, but it printed as it asked"),
-            (2_400,   1_000,   Some(1_000),   true,  true,  "the look saw the work stop a second late"),
-            (800,     1_500,   Some(1_500),   true,  false, "the prompt is not a second old: wait for the next look"),
-            (500,     700,     Some(700),     false, false, "not still for a second yet"),
-            (1_000,   7_000,   Some(7_000),   true,  false, "it had been still for six seconds when the prompt came up: someone else's"),
-            (30_000,  12_000,  Some(12_000),  false, false, "still for too long to ask: said already, or not this"),
-            (30_000,  2_000,   Some(2_000),   true,  false, "the prompt was up long before it went still: someone else's"),
-            (1_500,   2_000,   Some(0),       false, false, "it is working: whoever the prompt is for, it isn't waiting"),
-            (1_500,   2_000,   None,          false, false, "work can't be measured: silence alone says nothing"),
-        ];
-        for &(prompt, quiet, idle, asked, expected, why) in table {
-            let (prompt, quiet, idle) = (Duration::from_millis(prompt), Duration::from_millis(quiet), idle.map(Duration::from_millis));
-            assert_eq!(may_elevate(quiet, idle, &limits), asked, "asked: {why}");
-            assert_eq!(elevating(prompt, quiet, idle, &limits), expected, "{why}");
+    /// A desktop of a test's own: the windows it lists, what each says,
+    /// and how often it was asked.
+    #[derive(Default)]
+    struct Fake {
+        windows: RefCell<Vec<TopWindow>>,
+        contents: RefCell<HashMap<isize, Contents>>,
+        reads: Cell<usize>,
+        pictures: Cell<usize>,
+        deadline: Cell<Option<Instant>>,
+    }
+
+    impl Fake {
+        fn show(&self, window: TopWindow, contents: Contents) {
+            self.contents.borrow_mut().insert(window.id, contents);
+            self.windows.borrow_mut().retain(|other| other.id != window.id);
+            self.windows.borrow_mut().push(window);
+        }
+
+        fn close(&self, id: isize) {
+            self.windows.borrow_mut().retain(|window| window.id != id);
         }
     }
 
+    impl Desk for Fake {
+        fn windows(&self, _: &[u32]) -> Vec<TopWindow> {
+            self.windows.borrow().clone()
+        }
+
+        fn read(&self, id: isize, until: Instant) -> Option<Contents> {
+            self.reads.set(self.reads.get() + 1);
+            self.deadline.set(Some(until));
+            self.contents.borrow().get(&id).cloned()
+        }
+
+        fn picture(&self, _: isize) -> Option<Picture> {
+            self.pictures.set(self.pictures.get() + 1);
+            None
+        }
+
+        fn open(&self, id: isize) -> bool {
+            self.windows.borrow().iter().any(|window| window.id == id && window.shown)
+        }
+
+        fn outranks(&self, _: u32) -> bool {
+            false
+        }
+    }
+
+    /// One program's waits on a fake desktop, at times counted from a
+    /// start.
+    struct Looks {
+        desk: Fake,
+        memory: Mutex<Memory>,
+        start: Instant,
+    }
+
+    impl Looks {
+        fn new() -> Self {
+            Self { desk: Fake::default(), memory: Mutex::default(), start: Instant::now() }
+        }
+
+        /// A look by `desktop` at `ms`, the program idle all along.
+        fn at(&self, desktop: &mut Desktop, ms: u64) -> Option<WaitReason> {
+            let now = self.start + Duration::from_millis(ms);
+            desktop.look_at(&self.desk, &self.memory, now, &[1], Some(Duration::from_millis(ms)), &LIMITS, None)
+        }
+
+        fn held(&self, reason: &WaitReason) -> bool {
+            held(&self.memory, reason, |id| self.desk.open(id))
+        }
+    }
+
+    fn message_box(id: isize, text: &str, buttons: &[&str]) -> (TopWindow, Contents) {
+        let contents = Contents { text: text.into(), buttons: buttons.iter().map(|name| button(name, false)).collect(), plain: true, ..Contents::default() };
+        (TopWindow { id, title: "Setup".into(), ..window("#32770") }, contents)
+    }
+
+    fn text_of(reason: &Option<WaitReason>) -> Option<&str> {
+        match reason {
+            Some(WaitReason::Dialog { text, .. }) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// A dialog is read once it has stood, is news until the agent is
+    /// told, then read less and less often, and forgotten when it closes.
     #[test]
-    fn the_desktops_reasons_say_what_is_shown_and_how_to_go_on() {
-        let button = |name: &str, default| Button { name: name.into(), default };
-        let dialog = |guarded| WaitReason::Dialog {
+    fn a_dialog_is_news_until_it_is_said_and_again_when_it_says_something_else() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::default();
+        let (dialog, contents) = message_box(7, "Page 1", &["Next", "Cancel"]);
+        looks.desk.show(dialog.clone(), contents.clone());
+        assert_eq!(looks.at(&mut desktop, 0), None);
+        assert_eq!(looks.at(&mut desktop, 750), None);
+        assert_eq!(looks.desk.reads.get(), 0, "not read before it has stood for a second");
+        let found = looks.at(&mut desktop, 1_000);
+        assert_eq!(text_of(&found), Some("Page 1"));
+        assert_eq!((looks.desk.reads.get(), looks.desk.pictures.get()), (1, 1));
+        assert_eq!(looks.desk.deadline.get(), Some(looks.start + Duration::from_millis(1_000) + READ), "a read has its deadline");
+        // Nobody was told (the wait dropped it): it is still news.
+        assert!(!looks.held(found.as_ref().unwrap()));
+        let found = looks.at(&mut desktop, 1_250);
+        assert_eq!(text_of(&found), Some("Page 1"));
+        let reason = found.unwrap();
+        remember(&looks.memory, &reason);
+        assert!(looks.held(&reason));
+
+        // Told: not news, and read again after 2 s, then every 4 s.
+        let reads = looks.desk.reads.get();
+        for ms in [1_500, 2_000, 3_000] {
+            assert_eq!(looks.at(&mut desktop, ms), None, "{ms}");
+        }
+        assert_eq!(looks.desk.reads.get(), reads + 1, "read once in those: after the second it stands before the first read");
+        for ms in (3_250..=20_000).step_by(250) {
+            assert_eq!(looks.at(&mut desktop, ms), None, "{ms}");
+        }
+        let later = looks.desk.reads.get() - reads;
+        assert!((4..=6).contains(&later), "a told dialog is read every four seconds at most: {later} reads in 18 s");
+        // The next wait has its own eye, and the same memory.
+        let mut next = Desktop::default();
+        for ms in [20_000, 21_000, 23_000] {
+            assert_eq!(looks.at(&mut next, ms), None, "{ms}");
+        }
+
+        // The page turns in the same window: news, and what was said is
+        // no longer held.
+        looks.desk.show(dialog.clone(), Contents { text: "Page 2".into(), ..contents.clone() });
+        let turned = (23_250..=28_000).step_by(250).find_map(|ms| looks.at(&mut next, ms));
+        assert_eq!(text_of(&turned), Some("Page 2"));
+        remember(&looks.memory, turned.as_ref().unwrap());
+        assert!(!looks.held(&reason) && looks.held(turned.as_ref().unwrap()));
+
+        // The page turns to one that asks nothing (the install runs):
+        // what was said goes, and nothing is news.
+        looks.desk.show(dialog.clone(), Contents { busy: true, ..contents.clone() });
+        assert_eq!((28_250..=34_000).step_by(250).find_map(|ms| looks.at(&mut next, ms)), None);
+        assert!(!looks.held(turned.as_ref().unwrap()));
+
+        // Hidden, it is forgotten; shown again with the same handle and
+        // the first page's words, it is news again.
+        looks.desk.close(7);
+        assert_eq!(looks.at(&mut next, 34_250), None);
+        looks.desk.show(dialog, contents);
+        let again = (34_500..=37_000).step_by(250).find_map(|ms| looks.at(&mut next, ms));
+        assert_eq!(text_of(&again), Some("Page 1"));
+    }
+
+    /// A window that asks nothing is read less and less often; one that
+    /// is only framed like a dialog not at all while the program works.
+    #[test]
+    fn a_window_that_asks_nothing_is_read_less_and_less_often() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::default();
+        looks.desk.show(TopWindow { id: 1, sizes: true, ..window("MyMain") }, Contents::default());
+        looks.at(&mut desktop, 0);
+        let (progress, contents) = message_box(2, "Copying…", &["Cancel"]);
+        looks.desk.show(progress, Contents { busy: true, ..contents });
+        for ms in (250..=120_000).step_by(250) {
+            assert_eq!(looks.at(&mut desktop, ms), None, "{ms}");
+        }
+        // After 1, 2, 4, 8 and 16 s, then every 30 s.
+        assert_eq!(looks.desk.reads.get(), 7, "seven reads in two minutes");
+        looks.desk.close(2);
+
+        let framed = TopWindow { id: 3, ..window("Qt6QWindowIcon") };
+        looks.desk.show(framed, Contents { text: "About".into(), buttons: vec![button("OK", false)], ..Contents::default() });
+        let reads = looks.desk.reads.get();
+        let busy = |desktop: &mut Desktop, ms| {
+            desktop.look_at(&looks.desk, &looks.memory, looks.start + Duration::from_millis(ms), &[1], Some(Duration::ZERO), &LIMITS, None)
+        };
+        for ms in (120_250..=125_000).step_by(250) {
+            assert_eq!(busy(&mut desktop, ms), None);
+        }
+        assert_eq!(looks.desk.reads.get(), reads, "a framed window of a program at work is not read");
+        assert!(looks.at(&mut desktop, 125_250).is_some(), "once the program is idle, it is, and it asks");
+    }
+
+    /// The program's own main window stays its main window, for this wait
+    /// and the next: a dialog box with the program's own buttons isn't
+    /// reported, the message box it puts up is.
+    #[test]
+    fn the_programs_own_window_is_remembered_as_such() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::default();
+        let app = TopWindow { id: 1, title: "Items".into(), ..window("#32770") };
+        let own = Contents { text: "Items: 0".into(), buttons: vec![button("Add", true), button("Remove", false)], ..Contents::default() };
+        looks.desk.show(app.clone(), own.clone());
+        for ms in (0..=5_000).step_by(250) {
+            assert_eq!(looks.at(&mut desktop, ms), None, "{ms}");
+        }
+        // A message box with no owner, beside it.
+        let (alert, contents) = message_box(2, "Disk full.", &["OK"]);
+        looks.desk.show(alert, contents);
+        let found = (5_250..=7_000).step_by(250).find_map(|ms| looks.at(&mut desktop, ms));
+        assert_eq!(text_of(&found), Some("Disk full."));
+        remember(&looks.memory, found.as_ref().unwrap());
+        // The next wait finds both up at its first look.
+        let mut next = Desktop::default();
+        for ms in (7_250..=12_000).step_by(250) {
+            assert_eq!(looks.at(&mut next, ms), None, "{ms}");
+        }
+        // A program that is nothing but its message box: reported.
+        let alone = Looks::new();
+        let (alert, contents) = message_box(5, "Could not start.", &["OK"]);
+        alone.desk.show(alert, contents);
+        let found = (0..=2_000).step_by(250).find_map(|ms| alone.at(&mut Desktop::default(), ms));
+        assert_eq!(found, None, "a fresh eye each time never sees it stand");
+        let mut eye = Desktop::default();
+        assert_eq!(text_of(&(0..=2_000).step_by(250).find_map(|ms| alone.at(&mut eye, ms))), Some("Could not start."));
+        // A small fixed window that is the whole program: never read.
+        let fixed = Looks::new();
+        let mut eye = Desktop::default();
+        fixed.desk.show(TopWindow { id: 9, ..window("MyFixedWindow") }, own);
+        for ms in (0..=10_000).step_by(250) {
+            assert_eq!(fixed.at(&mut eye, ms), None);
+        }
+        assert_eq!(fixed.desk.reads.get(), 0);
+    }
+
+    /// A window that doesn't answer: reported with what was read of it,
+    /// and not asked for a picture.
+    #[test]
+    fn a_window_that_does_not_answer_is_reported_without_a_picture() {
+        let looks = Looks::new();
+        let mut desktop = Desktop::default();
+        let (alert, contents) = message_box(4, "Disk full.", &["OK"]);
+        looks.desk.show(alert, Contents { unanswered: true, ..contents });
+        let found = (0..=2_000).step_by(250).find_map(|ms| looks.at(&mut desktop, ms));
+        assert!(matches!(found, Some(WaitReason::Dialog { hung: true, picture: None, .. })), "{found:?}");
+        assert_eq!(looks.desk.pictures.get(), 0);
+        // A read ends with the wait, when that is sooner than its own limit.
+        let soon = looks.start + Duration::from_millis(2_100);
+        let mut eye = Desktop::default();
+        for ms in [0, 2_000] {
+            eye.look_at(&looks.desk, &looks.memory, looks.start + Duration::from_millis(ms), &[1], None, &LIMITS, Some(soon));
+        }
+        assert_eq!(looks.desk.deadline.get(), Some(soon));
+    }
+
+    #[test]
+    fn a_dialog_says_what_it_shows_and_how_to_go_on() {
+        let dialog = |guarded, hung| WaitReason::Dialog {
             window: 1312646,
             title: "Renderer error".into(),
             text: "Could not load shader 'water.frag'.\nThe renderer cannot start.".into(),
             buttons: vec![button("Retry", false), button("Cancel", true)],
             picture: None,
             guarded,
+            hung,
         };
-        let shown = dialog(false);
+        let shown = dialog(false, false);
         assert_eq!(shown.brief(), "it is showing a dialog");
         assert_eq!(
             shown.says("`game`"),
@@ -520,13 +843,14 @@ mod tests {
         );
         let short = shown.card_line(60).unwrap();
         assert!(short.chars().count() <= 60 && short.ends_with("… [Retry] [Cancel]"), "{short}");
-        assert!(shown.news() && !WaitReason::Stalled { quiet: Duration::ZERO, reading: false }.news());
 
-        // The default button is the one to name; a service is stopped by its name.
+        // The buttons are named by what the dialog says; none is chosen:
+        // the default of "Delete everything?" is whatever Enter does.
         let next = shown.next(Reach::Service("game"));
-        let press = "To get past it, press one of its buttons with the `computer` tool ({\"op\": \"click\", \"window\": 1312646, \
-                     \"element\": \"Cancel\"}) or `stop` `game`; then fix what it reports and run it again.";
+        let press = "To get past it, press the button that fits with the `computer` tool ({\"op\": \"click\", \"window\": 1312646, \
+                     \"element\": \"<the button's name>\"}) or `stop` `game`; then fix what it reports and run it again.";
         assert!(next.starts_with("It says why the program stopped: read it. To get past it, press") && next.contains(press), "{next}");
+        assert!(!next.contains("Cancel") && !next.contains("Retry"), "{next}");
         assert!(next.contains("If only the user can decide, `ask` them, quoting the dialog."), "{next}");
         assert!(next.ends_with("`wait` again: a dialog is reported once."), "{next}");
         let kept = shown.next(Reach::Kept("game"));
@@ -536,7 +860,7 @@ mod tests {
         assert!(stopped.contains("The command was stopped, and the dialog went with it.") && !stopped.contains("\"op\""), "{stopped}");
 
         // A dialog of a program that runs as administrator: read, and out of reach.
-        let guarded = dialog(true);
+        let guarded = dialog(true, false);
         assert!(guarded.says("It").ends_with(
             "Its buttons: Retry, Cancel (the default).\nIts program runs as administrator, which dove does not: Windows lets dove \
              read this dialog, but not take its picture or press its buttons."
@@ -545,27 +869,22 @@ mod tests {
         assert!(next.contains("To get past it, `stop` `game` (nothing here can press its buttons), or `ask` the user to answer the dialog;"), "{next}");
         assert!(!next.contains("`computer`"), "{next}");
 
+        // One whose program doesn't answer.
+        let hung = dialog(false, true);
+        assert!(hung.says("It").ends_with(
+            "Its buttons: Retry, Cancel (the default).\nThe window did not answer when asked (its program is busy or hung): this is \
+             what could be read without it, and no picture of it could be taken."
+        ));
+        let next = hung.next(Reach::Service("game"));
+        assert!(next.contains("To get past it, `stop` `game` (a window that doesn't answer can't be pressed); then fix"), "{next}");
+        assert!(!next.contains("`computer`"), "{next}");
+
         // Nothing read of it, nothing titled: still a window and its buttons.
-        let bare = WaitReason::Dialog { window: 7, title: String::new(), text: String::new(), buttons: vec![button("OK", false)], picture: None, guarded: false };
+        let bare = WaitReason::Dialog { window: 7, title: String::new(), text: String::new(), buttons: vec![button("OK", false)], picture: None, guarded: false, hung: false };
         assert!(bare.says("It").contains("Window 7, titled \"\", says:\n  (no text could be read from it)\nIts buttons: OK."));
         assert_eq!(bare.card_line(200).as_deref(), Some("Dialog: [OK]"));
-        assert!(bare.next(Reach::Service("app")).contains("\"element\": \"OK\""));
-
-        let elevation = WaitReason::Elevation { asked: Duration::from_millis(2500) };
-        assert_eq!(elevation.brief(), "it looks like it is waiting for an administrator prompt");
-        assert_eq!(
-            elevation.says("`setup`"),
-            "`setup` looks like it is waiting for Windows' administrator prompt (User Account Control): the prompt came up 2.5s ago, \
-             as it went still. The prompt is Windows' own, on a desktop of its own: what it says and which program it is for can't \
-             be read from here, and it can't be answered from here."
-        );
-        assert_eq!(elevation.card(), ServiceState::Waiting { on: "an administrator".into() });
-        assert_eq!(elevation.card_line(200), None);
-        assert!(!elevation.news() && elevation.holds());
-        let next = elevation.next(Reach::Service("setup"));
-        assert!(next.starts_with("`stop` `setup` and do the step without administrator rights where that works"), "{next}");
-        assert!(next.contains("`ask` the user to approve the prompt") && next.ends_with("`wait` again: this is reported once."), "{next}");
-        assert!(elevation.next(Reach::Kept("setup")).starts_with("It keeps running as service `setup`: `service stop` it and do the step"));
-        assert!(elevation.next(Reach::Stopped).starts_with("It was stopped. Run it again and do the step without administrator rights"));
+        // What isn't a dialog holds until the program prints, and shows nothing.
+        let stalled = WaitReason::Stalled { quiet: Duration::ZERO, reading: false };
+        assert!(stalled.holds() && stalled.card_line(200).is_none());
     }
 }

@@ -38,7 +38,7 @@ use super::{
     Scratch, Tier, Tool, ToolCx, ToolOutput, ToolTier,
     bash::{session_command, shell, tree::ProcessTree},
     util,
-    waiting::{Limits, Lookout, Reach, Stdin, WATCHES_WINDOWS, WaitReason},
+    waiting::{Limits, Lookout, Reach, Stdin, WaitReason},
 };
 
 /// Output lines kept per service (older ones stay in its log file).
@@ -78,11 +78,11 @@ start and wait also end when the service stops for a person: it asked a question
 result quotes it: answer with send, or restart it so that it doesn't ask), or it has printed nothing and done no \
 work for a minute (stalled; reported once per silence, wait again to keep waiting). Treat either like a failure: \
 read what it says, get past it, fix the cause.\n\
-On Windows they end the same way when a window of the service asks: a message box, an assertion, an installer's page. \
-The result has the dialog's title, text and buttons and a picture of it: press a button with the computer tool, or \
-stop the service, and fix what it reports. Windows' administrator prompt can't be read or answered: a service that \
-seems to wait for one is reported as such. On macOS and Linux no window is looked at; a program stopped at a dialog \
-there is reported as stalled.";
+On Windows they end the same way when the service shows a dialog: a message box, an assertion, an installer's page, \
+whatever else it prints meanwhile. The result has the dialog's title, text and buttons and a picture of it: press the \
+button that fits with the computer tool, or stop the service, and fix what it reports. Windows' administrator prompt \
+is not a window of the service: one waiting for it is reported as stalled, as is a program stopped at a dialog on \
+macOS and Linux, where no window is looked at.";
 
 /// The embedding app's view of services (dove's terminal tabs).
 pub trait ServiceWatch: Send + Sync {
@@ -158,7 +158,8 @@ impl ServiceFeed {
     }
 
     /// What it was last found waiting for and still is (it runs, and has
-    /// neither printed nor been sent anything since), as a card's state.
+    /// neither printed nor been sent anything since, or the dialog it was
+    /// found showing is still up and says the same), as a card's state.
     pub fn waits(&self) -> Option<ServiceState> {
         self.0.lock().waiting().map(WaitReason::card)
     }
@@ -266,6 +267,9 @@ struct State {
     /// Its readiness check passed: from then on, sitting idle is what it
     /// is for (a server between requests), never a stall.
     ready: bool,
+    /// The dialog it was last said to show: held for as long as its
+    /// window is up and says the same, whatever the service prints.
+    dialog: Option<WaitReason>,
     /// Ended by `stop` (or `restart`).
     stopped: bool,
 }
@@ -316,10 +320,14 @@ impl State {
     }
 
     /// What it was last found waiting for, while that still holds: it
-    /// runs, has printed nothing since, and a dialog it showed is still up.
+    /// runs, and a dialog it showed is still up and says the same, or it
+    /// has printed nothing since a question or a silence.
     fn waiting(&self) -> Option<&WaitReason> {
-        let (reason, printed) = self.told.as_ref()?;
-        (self.exit.is_none() && *printed == self.printed && reason.holds()).then_some(reason)
+        if self.exit.is_some() {
+            return None;
+        }
+        let told = || self.told.as_ref().filter(|(_, printed)| *printed == self.printed).map(|(reason, _)| reason);
+        self.dialog.as_ref().filter(|dialog| dialog.holds()).or_else(told)
     }
 }
 
@@ -376,16 +384,26 @@ impl Service {
     }
 
     /// What the service is waiting for, when `lookout` finds it waiting
-    /// for someone: asked on every turn of a wait's loop. A silence is
-    /// reported once; the wait after that one waits, except for a dialog
-    /// that comes up later, which is news of its own. With `stall` false a
+    /// for someone: asked on every turn of a wait's loop, which ends at
+    /// `deadline`. A dialog is reported once, whatever the service prints
+    /// and whatever was said of it before; a question or a silence once
+    /// per silence: the wait after that one waits. With `stall` false a
     /// plain stall is no reason (the wait was told how long to last); a
     /// service that passed its readiness check never stalls.
-    fn waits(&self, lookout: &mut Lookout, stall: bool) -> Option<WaitReason> {
+    fn waits(&self, lookout: &mut Lookout, deadline: Instant, stall: bool) -> Option<WaitReason> {
+        if !self.running() {
+            return None;
+        }
+        // No lock is held while a window is read, and no pipe.
+        if let Some(reason) = lookout.dialog(&self.tree, Some(deadline)) {
+            reason.said();
+            self.lock().dialog = Some(reason.clone());
+            return Some(reason);
+        }
         let state = self.lock();
         let quiet = state.last_output.unwrap_or(self.started).elapsed();
-        let told = state.waiting().is_some();
-        if state.exit.is_some() || (told && !WATCHES_WINDOWS) || !lookout.due(quiet) {
+        // Said already, and it still holds: nothing more to look for.
+        if state.exit.is_some() || state.waiting().is_some() || !lookout.due(quiet) {
             return None;
         }
         let (tail, printed) = (state.tail(), state.printed);
@@ -395,7 +413,7 @@ impl Service {
         let stdin = self.stdin.try_lock().ok();
         let reason = lookout.look(&self.tree, stdin.as_deref().and_then(Option::as_ref), quiet, &tail)?;
         drop(stdin);
-        if (!stall && matches!(reason, WaitReason::Stalled { .. })) || (told && !reason.news()) {
+        if !stall && matches!(reason, WaitReason::Stalled { .. }) {
             return None;
         }
         let mut state = self.lock();
@@ -890,7 +908,11 @@ impl Services {
         service.output(0, Some(printed.as_bytes()));
         let mut state = service.lock();
         state.last_output = Instant::now().checked_sub(quiet);
-        state.told = Some((reason, state.printed));
+        if matches!(reason, WaitReason::Dialog { .. }) {
+            state.dialog = Some(reason);
+        } else {
+            state.told = Some((reason, state.printed));
+        }
         drop(state);
         let follower = service.clone();
         let reader = thread::Builder::new()
@@ -1012,7 +1034,7 @@ fn watch(
         if Instant::now() >= deadline {
             return Watched::Deadline;
         }
-        if let Some(reason) = service.waits(&mut lookout, stall) {
+        if let Some(reason) = service.waits(&mut lookout, deadline, stall) {
             return Watched::Waiting(reason);
         }
         let state = service.lock();
@@ -1287,8 +1309,9 @@ impl ServiceTool {
                 let checked = service.spec.port.is_some() || service.spec.ready_log.is_some();
                 let unready = if checked { ", but it is not ready" } else { "" };
                 let next = reason.next(Reach::Service(name));
-                // A question is in the way of its start; a silence may not be.
-                let asked = matches!(reason, WaitReason::Prompt { .. });
+                // A question or a dialog is in the way of its start; a
+                // silence may not be.
+                let asked = !matches!(reason, WaitReason::Stalled { .. });
                 (format!("{verb} `{name}` (pid {}){unready}. {}\n{next}", service.pid, reason.says("It")), asked)
             }
             Readiness::Aborted => (format!("Stopped waiting for `{name}`; it is still running."), true),

@@ -5,6 +5,7 @@
 
 use std::{
     io::Write,
+    sync::atomic::{AtomicU8, Ordering},
     time::{Duration, Instant},
 };
 
@@ -15,9 +16,9 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::WindowsAndMessaging::{
-            CreateWindowExW, DLGTEMPLATE, DefWindowProcW, DialogBoxIndirectParamW, DispatchMessageW, EndDialog, GetMessageW, KillTimer,
-            MSG, PostQuitMessage, RegisterClassW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, TranslateMessage,
-            WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INITDIALOG, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
+            CreateWindowExW, DLGTEMPLATE, DefWindowProcW, DialogBoxIndirectParamW, DispatchMessageW, EndDialog, GetMessageW, HMENU,
+            KillTimer, MSG, PostQuitMessage, RegisterClassW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetDlgItemTextW, SetTimer,
+            SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INITDIALOG, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
             WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
         },
     },
@@ -36,26 +37,44 @@ use crate::tools::{
 /// Where the child's windows go: far off every screen.
 const OFF_SCREEN: i32 = -30_000;
 const TITLE: &str = "dove test: scene.dat";
-/// The dialog's two buttons, by the id it ends with.
+/// The message box's two buttons, by the id it ends with (the ids Windows
+/// gives a message box's Retry and Cancel).
 const RETRY: u16 = 4;
 const CANCEL: u16 = 2;
+/// The id of a dialog's text.
+const TEXT: u16 = 20;
 
 /// A desktop program: this test binary run again as [`child`], as `kind`:
-/// - `dialog`: prints `starting` and shows a dialog box, as a program
+/// - `dialog`: prints `starting` and shows a message box, as a program
 ///   does that calls `MessageBox` on start;
+/// - `hung`: the same, and its thread stops for good once the box is up;
+/// - `slow`: the same, and its thread answers only every three seconds;
+/// - `wizard`: a dialog with two pages in one window: `I Agree` on the
+///   first turns it into the second, whose `Install` ends it;
 /// - `window`: prints `starting` and shows its main window, for good;
-/// - `window-dialog`: its main window, and two seconds later (or after
-///   `DOVE_DESKTOP_DELAY` milliseconds) a dialog box that belongs to it and
-///   keeps it disabled.
+/// - `window-dialog`: its main window, and two seconds later the message
+///   box, which belongs to it and keeps it disabled;
+/// - `dialog-app`: a program whose main window is a dialog box (a text, a
+///   text box, `Add` and `Remove`), and two seconds later the message box
+///   over it;
+/// - `framed`: its main window, and two seconds later a second window of
+///   its own class with a title bar, no minimize or maximize box, a text
+///   and a `Dismiss` button (`Close` is the title bar's).
 ///
-/// The dialog is titled [`TITLE`], says `Could not load scene.dat.` and
-/// `Try again?`, and has the buttons Retry (the default) and Cancel; the
-/// program prints `pressed: <button>` and exits with 0 when one is
-/// pressed. Returns the harness whose commands run it, and its bash
+/// `DOVE_DESKTOP_DELAY` is the two seconds, in milliseconds;
+/// `DOVE_DESKTOP_PRINT` has a second thread print `tick` that often;
+/// with `DOVE_DESKTOP_STAY` a `dialog-app` runs on, silent, once its
+/// message box is answered.
+///
+/// The message box is titled [`TITLE`], says `Could not load scene.dat.`
+/// and `Try again?`, and has the buttons Retry (the default) and Cancel;
+/// the program prints `pressed: <button>` and exits with 0 when a button
+/// ends it. Returns the harness whose commands run it, and its bash
 /// command line.
-fn shows(kind: &str) -> (Harness, String) {
+fn shows(kind: &str, env: &[(&str, &str)]) -> (Harness, String) {
     let mut harness = Harness::new();
     harness.env.push(("DOVE_DESKTOP_CHILD".to_owned(), kind.to_owned()));
+    harness.env.extend(env.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())));
     let exe = std::env::current_exe().unwrap().display().to_string().replace('\\', "/");
     (harness, format!("'{exe}' tools::waiting::desktop_tests::child --exact --nocapture"))
 }
@@ -66,16 +85,25 @@ fn say(text: &str) {
     out.flush().unwrap();
 }
 
-/// A dialog template in memory: a caption, a text and the two buttons.
-fn template() -> Vec<u32> {
+/// What the dialog's thread does once the dialog is up.
+const PLAIN: u8 = 0;
+const HUNG: u8 = 1;
+const SLOW: u8 = 2;
+const WIZARD: u8 = 3;
+static MODE: AtomicU8 = AtomicU8::new(PLAIN);
+static PAGE: AtomicU8 = AtomicU8::new(0);
+
+/// A dialog template in memory: a caption, a text, a text box when
+/// `edit`, and `buttons` (id, label, whether it is the default).
+fn template(title: &str, text: &str, edit: bool, buttons: &[(u16, &str, bool)]) -> Vec<u32> {
     fn long(words: &mut Vec<u16>, value: u32) {
         words.extend([value as u16, (value >> 16) as u16]);
     }
-    fn text(words: &mut Vec<u16>, text: &str) {
+    fn string(words: &mut Vec<u16>, text: &str) {
         words.extend(text.encode_utf16().chain([0]));
     }
     /// One control: `class` is the atom of a system class (`0x80` button,
-    /// `0x82` static).
+    /// `0x81` edit, `0x82` static).
     fn item(words: &mut Vec<u16>, style: u32, at: [u16; 4], id: u16, class: u16, label: &str) {
         if words.len() % 2 == 1 {
             words.push(0);
@@ -84,7 +112,7 @@ fn template() -> Vec<u32> {
         long(words, 0);
         words.extend(at);
         words.extend([id, 0xFFFF, class]);
-        text(words, label);
+        string(words, label);
         words.push(0);
     }
     const DS_MODALFRAME: u32 = 0x80;
@@ -92,27 +120,56 @@ fn template() -> Vec<u32> {
     let mut words = Vec::new();
     long(&mut words, WS_POPUP.0 | WS_CAPTION.0 | WS_SYSMENU.0 | DS_MODALFRAME);
     long(&mut words, WS_EX_NOACTIVATE.0);
-    // Three controls; the dialog's place and size, in dialog units.
-    words.extend([3, 0, 0, 220, 70]);
+    // The controls; the dialog's place and size, in dialog units.
+    words.extend([1 + u16::from(edit) + buttons.len() as u16, 0, 0, 220, 70]);
     // No menu, the dialog class.
     words.extend([0, 0]);
-    text(&mut words, TITLE);
-    item(&mut words, 0, [10, 10, 200, 24], 0xFFFF, 0x82, "Could not load scene.dat.\r\nTry again?");
-    item(&mut words, WS_TABSTOP.0 | BS_DEFPUSHBUTTON, [100, 46, 50, 14], RETRY, 0x80, "&Retry");
-    item(&mut words, WS_TABSTOP.0, [160, 46, 50, 14], CANCEL, 0x80, "Cancel");
+    string(&mut words, title);
+    item(&mut words, 0, [10, 10, 200, 24], TEXT, 0x82, text);
+    if edit {
+        item(&mut words, WS_TABSTOP.0, [10, 30, 80, 12], 21, 0x81, "");
+    }
+    for (n, (id, label, default)) in buttons.iter().enumerate() {
+        let style = WS_TABSTOP.0 | if *default { BS_DEFPUSHBUTTON } else { 0 };
+        item(&mut words, style, [100 + 60 * n as u16, 46, 50, 14], *id, 0x80, label);
+    }
     // The template is read as 32-bit words.
     words.chunks(2).map(|pair| u32::from(pair[0]) | u32::from(pair.get(1).copied().unwrap_or(0)) << 16).collect()
+}
+
+fn off_screen(h: HWND) {
+    let _ = unsafe { SetWindowPos(h, None, OFF_SCREEN, OFF_SCREEN, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
 unsafe extern "system" fn dialog_proc(h: HWND, message: u32, wparam: WPARAM, _: LPARAM) -> isize {
     unsafe {
         match message {
             WM_INITDIALOG => {
-                let _ = SetWindowPos(h, None, OFF_SCREEN, OFF_SCREEN, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                off_screen(h);
+                match MODE.load(Ordering::Relaxed) {
+                    HUNG => drop(SetTimer(Some(h), 7, 100, None)),
+                    SLOW => drop(SetTimer(Some(h), 7, 100, None)),
+                    _ => {}
+                }
+                1
+            }
+            WM_TIMER => {
+                if MODE.load(Ordering::Relaxed) == HUNG {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(3600));
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
                 1
             }
             WM_COMMAND => {
-                let _ = EndDialog(h, (wparam.0 & 0xFFFF) as isize);
+                let id = (wparam.0 & 0xFFFF) as u16;
+                if MODE.load(Ordering::Relaxed) == WIZARD && id == 1 && PAGE.swap(1, Ordering::Relaxed) == 0 {
+                    let _ = SetDlgItemTextW(h, i32::from(TEXT), w!("Choose what to install: page 2 of 2."));
+                    let _ = SetDlgItemTextW(h, 1, w!("&Install"));
+                    return 1;
+                }
+                let _ = EndDialog(h, id as isize);
                 1
             }
             WM_CLOSE => {
@@ -124,13 +181,56 @@ unsafe extern "system" fn dialog_proc(h: HWND, message: u32, wparam: WPARAM, _: 
     }
 }
 
-/// Shows the dialog box (over `owner`, when given) until a button ends it,
-/// then says which and exits.
-fn ask(owner: Option<HWND>) -> ! {
-    let template = template();
-    let pressed = unsafe { DialogBoxIndirectParamW(None, template.as_ptr().cast::<DLGTEMPLATE>(), owner, Some(dialog_proc), LPARAM(0)) };
-    say(&format!("pressed: {}\n", if pressed == RETRY as isize { "Retry" } else { "Cancel" }));
+/// Shows the message box (over `owner`, when given) until a button ends
+/// it: which one.
+fn ask(owner: Option<HWND>) -> u16 {
+    let template = if MODE.load(Ordering::Relaxed) == WIZARD {
+        template("dove test: setup", "Do you accept the licence? Page 1 of 2.", false, &[(1, "I &Agree", true), (CANCEL, "Cancel", false)])
+    } else {
+        template(TITLE, "Could not load scene.dat.\r\nTry again?", false, &[(RETRY, "&Retry", true), (CANCEL, "Cancel", false)])
+    };
+    (unsafe { DialogBoxIndirectParamW(None, template.as_ptr().cast::<DLGTEMPLATE>(), owner, Some(dialog_proc), LPARAM(0)) }) as u16
+}
+
+/// Says which button ended the message box, and exits.
+fn finish(pressed: u16) -> ! {
+    let name = match pressed {
+        RETRY => "Retry",
+        1 => "Install",
+        _ => "Cancel",
+    };
+    say(&format!("pressed: {name}\n"));
     std::process::exit(0);
+}
+
+fn delay() -> u32 {
+    std::env::var("DOVE_DESKTOP_DELAY").ok().and_then(|delay| delay.parse().ok()).unwrap_or(2000)
+}
+
+/// The main window of a program that is a dialog box.
+unsafe extern "system" fn app_proc(h: HWND, message: u32, wparam: WPARAM, _: LPARAM) -> isize {
+    unsafe {
+        match message {
+            WM_INITDIALOG => {
+                off_screen(h);
+                SetTimer(Some(h), 1, delay(), None);
+                1
+            }
+            WM_TIMER => {
+                let _ = KillTimer(Some(h), wparam.0);
+                let pressed = ask(Some(h));
+                if std::env::var_os("DOVE_DESKTOP_STAY").is_none() {
+                    finish(pressed);
+                }
+                1
+            }
+            WM_CLOSE => {
+                let _ = EndDialog(h, 0);
+                1
+            }
+            _ => 0,
+        }
+    }
 }
 
 unsafe extern "system" fn window_proc(h: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -138,7 +238,11 @@ unsafe extern "system" fn window_proc(h: HWND, message: u32, wparam: WPARAM, lpa
         match message {
             WM_TIMER => {
                 let _ = KillTimer(Some(h), wparam.0);
-                ask(Some(h));
+                if wparam.0 == 1 {
+                    finish(ask(Some(h)));
+                }
+                framed_window();
+                LRESULT(0)
             }
             WM_DESTROY => {
                 PostQuitMessage(0);
@@ -149,10 +253,36 @@ unsafe extern "system" fn window_proc(h: HWND, message: u32, wparam: WPARAM, lpa
     }
 }
 
-/// Shows a main window off-screen and runs its messages; with
-/// `then_asks`, the dialog box comes up over it two seconds later (or
-/// after `DOVE_DESKTOP_DELAY` milliseconds).
-fn main_window(then_asks: bool) -> ! {
+unsafe extern "system" fn framed_proc(h: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_COMMAND {
+        say("pressed: Dismiss\n");
+        std::process::exit(0);
+    }
+    unsafe { DefWindowProcW(h, message, wparam, lparam) }
+}
+
+/// A window framed like a dialog, of a class of this program's own: a
+/// title bar without minimize or maximize box, a text and a button.
+fn framed_window() {
+    unsafe {
+        let class = w!("DoveDesktopTestFramed");
+        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(framed_proc), lpszClassName: class, ..Default::default() });
+        let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        let window =
+            CreateWindowExW(WS_EX_NOACTIVATE, class, w!("dove test: licence"), style, OFF_SCREEN, OFF_SCREEN, 360, 160, None, None, None, None)
+                .unwrap();
+        let child = WS_CHILD | WS_VISIBLE;
+        CreateWindowExW(Default::default(), w!("Static"), w!("The licence key is missing."), child, 10, 10, 320, 24, Some(window), None, None, None)
+            .unwrap();
+        let id = Some(HMENU(8 as *mut _));
+        CreateWindowExW(Default::default(), w!("Button"), w!("&Dismiss"), child | WS_TABSTOP, 240, 80, 90, 28, Some(window), id, None, None).unwrap();
+    }
+}
+
+/// Shows a main window off-screen and runs its messages; `then` is the
+/// timer that goes off after [`delay`]: 1 the message box over it, 2 the
+/// framed window beside it, 0 none.
+fn main_window(then: usize) -> ! {
     unsafe {
         let class = w!("DoveDesktopTestWindow");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(window_proc), lpszClassName: class, ..Default::default() });
@@ -171,9 +301,8 @@ fn main_window(then_asks: bool) -> ! {
             None,
         )
         .unwrap();
-        if then_asks {
-            let delay = std::env::var("DOVE_DESKTOP_DELAY").ok().and_then(|delay| delay.parse().ok()).unwrap_or(2000);
-            SetTimer(Some(window), 1, delay, None);
+        if then != 0 {
+            SetTimer(Some(window), then, delay(), None);
         }
         let mut message = MSG::default();
         while GetMessageW(&raw mut message, None, 0, 0).as_bool() {
@@ -188,16 +317,50 @@ fn main_window(then_asks: bool) -> ! {
 fn child() {
     let Some(kind) = std::env::var_os("DOVE_DESKTOP_CHILD") else { return };
     say("starting\n");
+    if let Some(every) = std::env::var("DOVE_DESKTOP_PRINT").ok().and_then(|every| every.parse().ok()) {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(every));
+                say("tick\n");
+            }
+        });
+    }
     match kind.to_str() {
-        Some("dialog") => ask(None),
-        Some("window") => main_window(false),
-        Some("window-dialog") => main_window(true),
+        Some("dialog") => finish(ask(None)),
+        Some("hung") => {
+            MODE.store(HUNG, Ordering::Relaxed);
+            finish(ask(None))
+        }
+        Some("slow") => {
+            MODE.store(SLOW, Ordering::Relaxed);
+            finish(ask(None))
+        }
+        Some("wizard") => {
+            MODE.store(WIZARD, Ordering::Relaxed);
+            finish(ask(None))
+        }
+        Some("window") => main_window(0),
+        Some("window-dialog") => main_window(1),
+        Some("framed") => main_window(2),
+        Some("dialog-app") => {
+            let template = template("dove test: items", "Items: 0", true, &[(100, "&Add", true), (101, "Remove", false)]);
+            unsafe { DialogBoxIndirectParamW(None, template.as_ptr().cast::<DLGTEMPLATE>(), None, Some(app_proc), LPARAM(0)) };
+            std::process::exit(0);
+        }
         other => panic!("no such child: {other:?}"),
     }
 }
 
-fn bash() -> bool {
-    shell().kind == ShellKind::Bash
+/// Whether these tests can run: they start their program through Git
+/// Bash. Without it they are skipped, and say so; on CI, whose Windows
+/// runners have it, that is a failure.
+fn runs() -> bool {
+    if shell().kind == ShellKind::Bash {
+        return true;
+    }
+    assert!(std::env::var_os("CI").is_none(), "CI's Windows runners have Git Bash: this test must run there");
+    eprintln!("skipped: this test starts its program through Git Bash, and the shell here is {}", shell().program.display());
+    false
 }
 
 fn card_of(output: &ToolOutput) -> &ServiceCard {
@@ -213,23 +376,39 @@ fn window_of(text: &str) -> i64 {
     rest.split(',').next().unwrap().parse().unwrap_or_else(|_| panic!("no window id: {text}"))
 }
 
-/// The dialog as every result says it, and how the picture of it comes
-/// with the result: an image for the model, shown in the chat.
-fn assert_dialog(h: &Harness, output: &ToolOutput, subject: &str) -> i64 {
+/// A dialog as every result says it (`said`: its title, the lines of
+/// its text, its buttons), and how its picture comes with the result: an
+/// image for the model, shown in the chat. Its window.
+fn assert_said(h: &Harness, output: &ToolOutput, subject: &str, (title, lines, buttons): (&str, &[&str], &str), pictured: bool) -> i64 {
     let text = h.text(output);
     let window = window_of(&text);
+    let lines: String = lines.iter().map(|line| format!("  {line}\n")).collect();
     let said = format!(
-        "{subject} is showing a dialog and waits for someone to answer it. Window {window}, titled \"{TITLE}\", says:\n  Could \
-         not load scene.dat.\n  Try again?\nIts buttons: Retry (the default), Cancel.\n"
+        "{subject} is showing a dialog and waits for someone to answer it. Window {window}, titled \"{title}\", says:\n{lines}Its \
+         buttons: {buttons}.\n"
     );
     assert!(text.contains(&said), "{text}");
     let images = output.content.iter().filter(|content| matches!(content, Content::Image { .. })).count();
-    assert_eq!((images, output.details.images.len()), (1, 1), "the dialog's picture: {text}");
-    let shown = &output.details.images[0];
-    assert!(shown.width > 100 && shown.height > 50, "{shown:?}");
-    assert_eq!(shown.caption.as_deref(), Some(&*format!("The dialog “{TITLE}”")));
-    assert!(shown.path.is_file(), "{shown:?}");
+    assert_eq!((images, output.details.images.len()), (usize::from(pictured), usize::from(pictured)), "the dialog's picture: {text}");
+    if pictured {
+        let shown = &output.details.images[0];
+        assert!(shown.width > 100 && shown.height > 50, "{shown:?}");
+        assert_eq!(shown.caption.as_deref(), Some(&*format!("The dialog “{title}”")));
+        assert!(shown.path.is_file(), "{shown:?}");
+    }
     window
+}
+
+/// The message box.
+const BOX: (&str, &[&str], &str) = (TITLE, &["Could not load scene.dat.", "Try again?"], "Retry (the default), Cancel");
+
+fn assert_dialog(h: &Harness, output: &ToolOutput, subject: &str) -> i64 {
+    assert_said(h, output, subject, BOX, true)
+}
+
+fn press(h: &Harness, window: i64, button: &str) {
+    let pressed = h.run(&ComputerTool::new(), json!({ "op": "click", "window": window, "element": button }));
+    assert!(!pressed.is_error && h.text(&pressed).starts_with(&format!("Invoked Button \"{button}\"")), "{}", h.text(&pressed));
 }
 
 /// Done-when 1 of #113: a desktop program that puts up a dialog on start.
@@ -239,10 +418,10 @@ fn assert_dialog(h: &Harness, output: &ToolOutput, subject: &str) -> i64 {
 /// finish.
 #[test]
 fn start_ends_on_a_dialog_and_pressing_its_button_lets_the_service_finish() {
-    if !bash() {
+    if !runs() {
         return;
     }
-    let (h, shows) = shows("dialog");
+    let (h, shows) = shows("dialog", &[]);
     let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
     let began = Instant::now();
     let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "ready_log": "^pressed:", "timeout": 120 }));
@@ -251,8 +430,9 @@ fn start_ends_on_a_dialog_and_pressing_its_button_lets_the_service_finish() {
     assert!(started.is_error, "{text}");
     assert!(text.starts_with("Started `app` (pid ") && text.contains("), but it is not ready. It is showing a dialog"), "{text}");
     let window = assert_dialog(&h, &started, "It");
-    let press = format!("press one of its buttons with the `computer` tool ({{\"op\": \"click\", \"window\": {window}, \"element\": \"Retry\"}})");
-    assert!(text.contains(&press) && text.contains("or `stop` `app`"), "{text}");
+    // The buttons are named, none is chosen for the agent.
+    let press_it = format!("with the `computer` tool ({{\"op\": \"click\", \"window\": {window}, \"element\": \"<the button's name>\"}})");
+    assert!(text.contains(&press_it) && text.contains("or `stop` `app`") && !text.contains("\"element\": \"Retry\""), "{text}");
     let card = card_of(&started);
     assert_eq!(card.state, ServiceState::Waiting { on: "a click".into() });
     let line = format!("Dialog “{TITLE}”: Could not load scene.dat. Try again? [Retry] [Cancel]");
@@ -268,10 +448,9 @@ fn start_ends_on_a_dialog_and_pressing_its_button_lets_the_service_finish() {
     assert!(text.contains("\nIt is showing a dialog") && again.details.images.is_empty(), "{text}");
     assert_eq!(card_of(&again).state, ServiceState::Waiting { on: "a click".into() });
 
-    // What the result says to do: the named button, pressed through the
-    // `computer` tool (by its pattern: no pointer, no focus).
-    let pressed = h.run(&ComputerTool::new(), json!({ "op": "click", "window": window, "element": "Retry" }));
-    assert!(!pressed.is_error && h.text(&pressed).starts_with("Invoked Button \"Retry\""), "{}", h.text(&pressed));
+    // What the result says to do: a button, pressed by its name through
+    // the `computer` tool (by its pattern: no pointer, no focus).
+    press(&h, window, "Retry");
     let ended = h.run(&tool, json!({ "op": "wait", "name": "app", "timeout": 20 }));
     let text = h.text(&ended);
     assert!(!ended.is_error && text.starts_with("`app` exited with code 0."), "{text}");
@@ -284,10 +463,10 @@ fn start_ends_on_a_dialog_and_pressing_its_button_lets_the_service_finish() {
 /// desktop program does: no wait ends on that window.
 #[test]
 fn a_program_showing_its_main_window_is_not_waiting_for_anyone() {
-    if !bash() {
+    if !runs() {
         return;
     }
-    let (h, shows) = shows("window");
+    let (h, shows) = shows("window", &[]);
     let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
     let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows }));
     let text = h.text(&started);
@@ -306,10 +485,10 @@ fn a_program_showing_its_main_window_is_not_waiting_for_anyone() {
 /// not reported, before the dialog or with it.
 #[test]
 fn a_dialog_that_came_up_between_waits_ends_the_next_one_once() {
-    if !bash() {
+    if !runs() {
         return;
     }
-    let (h, shows) = shows("window-dialog");
+    let (h, shows) = shows("window-dialog", &[]);
     let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
     let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "timeout": 1 }));
     let text = h.text(&started);
@@ -335,16 +514,16 @@ fn a_dialog_that_came_up_between_waits_ends_the_next_one_once() {
 /// eye on its windows: the dialog it puts up later ends the next wait.
 #[test]
 fn a_dialog_ends_the_wait_on_a_program_already_reported_stalled() {
-    if !bash() {
+    if !runs() {
         return;
     }
-    let (mut h, shows) = shows("window-dialog");
     // Long after the stall threshold, however slow the machine.
-    h.env.push(("DOVE_DESKTOP_DELAY".to_owned(), "10000".to_owned()));
+    let (h, shows) = shows("window-dialog", &[("DOVE_DESKTOP_DELAY", "10000")]);
     let tool = ServiceTool::new(Services::with_limits(None, FAST));
     let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "timeout": 1 }));
     assert!(!started.is_error, "{}", h.text(&started));
-    let stalled = h.run(&tool, json!({ "op": "wait", "name": "app", "until": "^pressed:", "timeout": 120 }));
+    // No `timeout`: a wait given one lasts that long whatever the silence.
+    let stalled = h.run(&tool, json!({ "op": "wait", "name": "app", "until": "^pressed:" }));
     let text = h.text(&stalled);
     assert!(!stalled.is_error && text.starts_with("`app` looks stalled: no output for "), "{text}");
     assert_eq!(card_of(&stalled).state, ServiceState::Stalled);
@@ -363,15 +542,155 @@ fn a_dialog_ends_the_wait_on_a_program_already_reported_stalled() {
     h.run(&tool, json!({ "op": "stop", "name": "app" }));
 }
 
+/// A program that never stops printing (a render loop, a server logging
+/// each request) is looked at all the same: its windows are listed on a
+/// clock of their own, whatever it prints.
+#[test]
+fn a_dialog_ends_the_wait_on_a_program_that_prints_without_pause() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("dialog", &[("DOVE_DESKTOP_PRINT", "100")]);
+    let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+    let began = Instant::now();
+    let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "ready_log": "^pressed:", "timeout": 30 }));
+    let text = h.text(&started);
+    assert!(began.elapsed() < Duration::from_secs(25), "ended on the dialog, not on the timeout: {:?}\n{text}", began.elapsed());
+    assert_dialog(&h, &started, "It");
+    assert!(text.contains("\ntick\n"), "it was printing: {text}");
+    h.run(&tool, json!({ "op": "stop", "name": "app" }));
+}
+
+/// A dialog whose program stopped answering: the wait still ends, in
+/// time, with what can be read without asking the program (its title,
+/// its labels, its buttons), no picture, and a note that it doesn't
+/// answer.
+#[test]
+fn a_dialog_that_does_not_answer_still_ends_the_wait_in_time() {
+    if !runs() {
+        return;
+    }
+    for kind in ["hung", "slow"] {
+        let (h, shows) = shows(kind, &[]);
+        let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+        let began = Instant::now();
+        let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "ready_log": "^pressed:", "timeout": 30 }));
+        let text = h.text(&started);
+        assert!(began.elapsed() < Duration::from_secs(12), "{kind}: ended on the dialog, promptly: {:?}\n{text}", began.elapsed());
+        assert_said(&h, &started, "It", BOX, false);
+        assert!(text.contains("\nThe window did not answer when asked (its program is busy or hung)"), "{kind}: {text}");
+        assert!(text.contains("`stop` `app` (a window that doesn't answer can't be pressed)"), "{kind}: {text}");
+        let stopped = Instant::now();
+        h.run(&tool, json!({ "op": "stop", "name": "app" }));
+        assert!(stopped.elapsed() < Duration::from_secs(5), "{kind}: {:?}", stopped.elapsed());
+    }
+}
+
+/// Output that arrives while a dialog is being read doesn't lose the
+/// dialog: here the read is slow (the window doesn't answer) and the
+/// program prints three times a second.
+#[test]
+fn output_during_the_look_does_not_lose_the_dialog() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("hung", &[("DOVE_DESKTOP_PRINT", "300")]);
+    let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+    let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "ready_log": "^pressed:", "timeout": 20 }));
+    let text = h.text(&started);
+    assert!(text.contains("It is showing a dialog and waits for someone to answer it."), "{text}");
+    assert_said(&h, &started, "It", BOX, false);
+    let listed = h.text(&h.run(&tool, json!({ "op": "list" })));
+    assert!(listed.contains("\nIt is showing a dialog"), "it is held, though the program prints: {listed}");
+    h.run(&tool, json!({ "op": "stop", "name": "app" }));
+}
+
+/// A wizard changes its page inside one window: the second page is news
+/// of its own, and the first is no longer what the service waits on.
+#[test]
+fn a_page_that_changes_in_one_window_is_reported_again() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("wizard", &[]);
+    let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+    let started = h.run(&tool, json!({ "op": "start", "name": "setup", "command": shows, "ready_log": "^pressed:", "timeout": 60 }));
+    let first = ("dove test: setup", &["Do you accept the licence? Page 1 of 2."][..], "I Agree (the default), Cancel");
+    let window = assert_said(&h, &started, "It", first, true);
+    press(&h, window, "I Agree");
+    let began = Instant::now();
+    let waited = h.run(&tool, json!({ "op": "wait", "name": "setup", "until": "^pressed:", "timeout": 30 }));
+    let text = h.text(&waited);
+    assert!(began.elapsed() < Duration::from_secs(25), "ended on the second page, not on the timeout: {:?}\n{text}", began.elapsed());
+    let second = ("dove test: setup", &["Choose what to install: page 2 of 2."][..], "Install (the default), Cancel");
+    assert_eq!(assert_said(&h, &waited, "`setup`", second, true), window, "the same window");
+    let line = "Dialog “dove test: setup”: Choose what to install: page 2 of 2. [Install] [Cancel]";
+    assert_eq!(card_of(&waited).log.last().map(String::as_str), Some(line), "the card quotes the page that is up");
+    press(&h, window, "Install");
+    let ended = h.text(&h.run(&tool, json!({ "op": "wait", "name": "setup", "timeout": 20 })));
+    assert!(ended.starts_with("`setup` exited with code 0.") && ended.contains("pressed: Install"), "{ended}");
+}
+
+/// A program whose main window is a dialog box is not waiting for anyone
+/// by showing it: it is reported stalled when it sits idle, like any
+/// program. The message box it puts up later is a dialog; and once that
+/// is answered, the silence that was reported is not reported again.
+#[test]
+fn a_program_that_is_a_dialog_box_is_not_a_dialog_but_its_message_box_is() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("dialog-app", &[("DOVE_DESKTOP_DELAY", "10000"), ("DOVE_DESKTOP_STAY", "1")]);
+    let tool = ServiceTool::new(Services::with_limits(None, FAST));
+    let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "timeout": 1 }));
+    let text = h.text(&started);
+    assert!(!started.is_error && text.contains("no readiness check"), "{text}");
+    // No `timeout`: a wait given one lasts that long whatever the silence.
+    let stalled = h.run(&tool, json!({ "op": "wait", "name": "app", "until": "^pressed:" }));
+    let text = h.text(&stalled);
+    assert!(!stalled.is_error && text.starts_with("`app` looks stalled: no output for "), "its own window is no dialog: {text}");
+    assert!(!text.contains("dialog") && stalled.details.images.is_empty(), "{text}");
+    let waited = h.run(&tool, json!({ "op": "wait", "name": "app", "until": "^pressed:", "timeout": 120 }));
+    let text = h.text(&waited);
+    assert!(waited.is_error && text.starts_with("`app` is showing a dialog and waits for someone to answer it."), "{text}");
+    let window = assert_dialog(&h, &waited, "`app`");
+    assert!(!text.contains("dove test: items"), "the message box, not the program's own window: {text}");
+    press(&h, window, "Cancel");
+    let after = h.run(&tool, json!({ "op": "wait", "name": "app", "timeout": 5 }));
+    let text = h.text(&after);
+    assert!(!after.is_error && text.starts_with("`app` is still running after 5s."), "the same silence is not news twice: {text}");
+    assert!(!text.contains("is showing a dialog") && text.contains("\nIt looks stalled"), "{text}");
+    assert_eq!(card_of(&after).state, ServiceState::Stalled);
+    h.run(&tool, json!({ "op": "stop", "name": "app" }));
+}
+
+/// A window of a class of the program's own, framed like a dialog and
+/// beside the program's main window: read once the program is idle, and
+/// reported with its text and its button.
+#[test]
+fn a_window_framed_like_a_dialog_beside_the_main_window_is_one() {
+    if !runs() {
+        return;
+    }
+    let (h, shows) = shows("framed", &[]);
+    let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+    let started = h.run(&tool, json!({ "op": "start", "name": "app", "command": shows, "ready_log": "^pressed:", "timeout": 60 }));
+    let framed = ("dove test: licence", &["The licence key is missing."][..], "Dismiss");
+    let window = assert_said(&h, &started, "It", framed, true);
+    press(&h, window, "Dismiss");
+    let ended = h.text(&h.run(&tool, json!({ "op": "wait", "name": "app", "timeout": 20 })));
+    assert!(ended.starts_with("`app` exited with code 0.") && ended.contains("pressed: Dismiss"), "{ended}");
+}
+
 /// The same program run by `bash` in a session: the call ends on the
 /// dialog, with its picture, and the command runs on as a service whose
 /// dialog can still be answered, and is not reported a second time.
 #[test]
 fn a_command_that_shows_a_dialog_ends_the_call_and_runs_on_as_a_service() {
-    if !bash() {
+    if !runs() {
         return;
     }
-    let (h, shows) = shows("dialog");
+    let (h, shows) = shows("dialog", &[]);
     let services = Services::with_limits(None, FAST_PROMPTS);
     let began = Instant::now();
     let output = h.run(&SessionBash::new(services.clone()), json!({ "command": shows, "timeout": 300 }));
@@ -382,15 +701,14 @@ fn a_command_that_shows_a_dialog_ends_the_call_and_runs_on_as_a_service() {
     assert!(text.starts_with("[Still running after ") && text.contains(&format!(", as service `{name}`: it is showing a dialog]\n")), "{text}");
     assert!(text.contains("starting"), "what it printed so far: {text}");
     let window = assert_dialog(&h, &output, "It");
-    assert!(text.contains(&format!("It keeps running as service `{name}`. To get past it, press one of its buttons")), "{text}");
+    assert!(text.contains(&format!("It keeps running as service `{name}`. To get past it, press the button that fits")), "{text}");
 
     let service = ServiceTool::new(services);
     let waited = h.run(&service, json!({ "op": "wait", "name": name, "timeout": 2 }));
     let text = h.text(&waited);
     assert!(text.starts_with(&format!("`{name}` is still running after 2s.")), "said once, then waited for: {text}");
     assert!(text.contains("\nIt is showing a dialog"), "{text}");
-    let pressed = h.run(&ComputerTool::new(), json!({ "op": "click", "window": window, "element": "Cancel" }));
-    assert!(!pressed.is_error, "{}", h.text(&pressed));
+    press(&h, window, "Cancel");
     let ended = h.text(&h.run(&service, json!({ "op": "wait", "name": name, "timeout": 20 })));
     assert!(ended.starts_with(&format!("`{name}` exited with code 0.")) && ended.contains("pressed: Cancel"), "{ended}");
 }
@@ -400,10 +718,10 @@ fn a_command_that_shows_a_dialog_ends_the_call_and_runs_on_as_a_service() {
 /// result has what its dialog said.
 #[test]
 fn outside_a_session_a_command_that_shows_a_dialog_is_stopped_with_what_it_said() {
-    if !bash() {
+    if !runs() {
         return;
     }
-    let (h, shows) = shows("dialog");
+    let (h, shows) = shows("dialog", &[]);
     let began = Instant::now();
     let output = h.run(&BashTool, json!({ "command": shows, "timeout": 300 }));
     let text = h.text(&output);

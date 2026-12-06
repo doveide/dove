@@ -320,47 +320,61 @@ A reference of what dove does, block by block. The [README](../README.md) has th
       session shows as needing you, and the dock's toast and the system notification say the
       question (for every `ask`: the question itself, where they used to show what its first
       choice implies).
-  - **Dialogs of a program an agent runs** (Windows) — the same waits watch the top-level
-    windows of the program's processes, and a dialog ends the wait: a message box, the C
-    runtime's assertion or `abort` box, a task dialog, a "save changes?" box, an installer's
-    wizard page. A window is one when it is a dialog box (window class `#32770`), a page of a
-    Windows Installer package, or a window with a title bar that keeps the window it belongs
-    to disabled; it ends the wait once it has stood for a
-    second, has a button that can be pressed and shows no progress bar, whether or not the rest
-    of the program still works (a message box over a render loop). A window only framed like a
-    dialog (a title bar with neither a minimize nor a maximize box, which is all a toolkit's own
-    dialog says of itself) counts on the same terms once the program has also done no work for a
-    second. A program's main window, a splash screen, a tooltip, a console, a tool palette and
-    anything hidden or minimized never do. The result names the window by the id the `computer`
-    tool takes and has its title, its text (labels, group titles, text boxes such as a licence;
-    never a password box) and its buttons by name with the default one marked: read from the
-    window's controls, and through UI Automation where the window draws them itself (a task
-    dialog, a toolkit). With it comes a picture of that window alone, printed by the window
-    itself, so it is right where the window is covered or off-screen too; the model gets it and
-    the chat shows it under the call. The service's card reads `waiting for a click` and ends on
-    a line with the dialog's title, text and buttons. The result says to press a named button
-    with the `computer` tool (`{"op": "click", "window": …, "element": "OK"}`, which presses it
-    without the pointer or the focus) or to stop the program, then to fix what the dialog
-    reports and run again, and to `ask` the user when only they can decide. A dialog is reported
-    once: `service list`, `logs` and a later `wait` say it is still up without ending on it
-    again, and one that came up while nobody waited ends the next wait. For an agent that has
-    `service`, a `bash` command that puts up a dialog keeps running as a service, whatever its
-    `timeout`, so the dialog can still be answered; without `service` (a flow's Run command
-    node, an agent given `bash` alone) it is stopped, and the result has what the dialog said.
-    What can't be seen, and what is said instead:
-    - Windows' administrator prompt (User Account Control) is drawn by the system on a desktop of
-      its own, for whichever program asked: dove can't read it, answer it or tell whose it is. A
-      program that goes still just as that prompt comes up is reported as looking like it waits
-      for it (`waiting for an administrator` on its card): a guess, said as one, with the advice
-      to do the step without administrator rights or to `ask` the user. Without that
-      coincidence it is reported as stalled, a minute in.
+  - **Dialogs of a program an agent runs** (Windows) — the same waits list the top-level
+    windows of the program's processes four times a second, whatever the program prints
+    meanwhile, and a dialog ends the wait: a message box, the C runtime's assertion or `abort`
+    box, a task dialog, a "save changes?" box, an installer's wizard page. A window is one when
+    it is a dialog box (window class `#32770`), a page of a Windows Installer package, or a
+    window with a title bar that keeps the window it belongs to disabled; it ends the wait once
+    it has stood for a second, has a button that can be pressed and shows no progress bar,
+    whether or not the rest of the program still works or prints (a message box over a render
+    loop, or over a server that keeps logging). A window only framed like a dialog (a title bar
+    with neither a minimize nor a maximize box, which is all a toolkit's own dialog says of
+    itself) counts on the same terms once the program has also been quiet and done no work for
+    a second. The program's own main window is not a dialog, whatever its frame: the window
+    that belongs to no other and was the program's only titled window when it came up (a
+    program whose main window is a dialog box with its own buttons and fields, a small fixed
+    window). Such a window ends a wait only when it is a dialog box that holds nothing but
+    labels and the standard answers (OK, Cancel, Yes, No, Retry, …: a program that is nothing
+    but its message box) or that shows a text to read and not to edit (an installer's licence
+    page). A splash screen, a tooltip, a console, a tool palette and anything hidden or
+    minimized never do. The result names the window by the id the `computer` tool takes and has
+    its title, its text (labels, group titles, text boxes such as a licence; never a password
+    box) and its buttons by name with the default one marked: read from the window's controls,
+    and through UI Automation where the window draws them itself (a task dialog, a toolkit).
+    With it comes a picture of that window alone, printed by the window itself, so it is right
+    where the window is covered or off-screen too; the model gets it and the chat shows it
+    under the call. The service's card reads `waiting for a click` and ends on a line with the
+    dialog's title, text and buttons. The result says to press the button that fits with the
+    `computer` tool (`{"op": "click", "window": …, "element": "<the button's name>"}`, which
+    presses it without the pointer or the focus; which button is the agent's to decide, the
+    default is only marked) or to stop the program, then to fix what the dialog reports and run
+    again, and to `ask` the user when only they can decide. A dialog is reported once for what
+    it says: `service list`, `logs` and a later `wait` say it is still up without ending on it
+    again, a dialog that came up while nobody waited ends the next wait, and one whose window
+    says something else later (a wizard's next page, the same box shown again) is reported
+    again; a report of a question or a silence is kept apart, still once per silence. For an
+    agent that has `service`, a `bash` command that puts up a dialog keeps running as a
+    service, whatever its `timeout`, so the dialog can still be answered; without `service` (a
+    flow's Run command node, an agent given `bash` alone) it is stopped, and the result has
+    what the dialog said. Reading a window holds a wait for half a second at most, and
+    never past the wait's own end. A window that doesn't answer (its program is hung, or busy
+    for seconds at a time) is asked once, for a fifth of a second: its labels and buttons are
+    read all the same (Windows keeps them), the result says the window did not answer and to
+    stop the program, and no picture is taken. What can't be seen, and what is said instead:
+    - Windows' administrator prompt (User Account Control) is drawn by the system on a desktop
+      of its own, for whichever program asked: dove can't read it, answer it or tell whose it
+      is. A program waiting for it is reported as stalled, a minute in.
     - A dialog of a program that runs as administrator when dove doesn't is read (title, text,
       buttons), but Windows lets dove neither take its picture nor press its buttons; the result
       says so, and to stop the program or `ask` the user.
     - The "System Error" box Windows itself shows for a program that can't load a DLL is not a
       window of the program, and is not looked at.
-    - A program that never stops printing while its dialog is up: a wait looks at a program once
-      it has been quiet for a moment.
+    - A program whose only window is a dialog box with fields or buttons of its own that also
+      asks a question (an installer whose first page is neither a licence nor a plain question)
+      is taken for the program's main window: it is reported as stalled, a minute in.
+    - A window only framed like a dialog, of a program that keeps printing: the frame alone is
+      not enough, so it is not read.
     - macOS and Linux: no window is looked at (macOS has no computer use yet, Linux no window
       listing here). A program stopped at a dialog there is reported as stalled, a minute in.
     - The `debug` tool's waits look for neither dialogs nor questions yet.
