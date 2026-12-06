@@ -1649,8 +1649,12 @@ impl AgentSession {
         for event in batch.drain(..) {
             let shown = self.items.len();
             let mut applied = self.apply(event, added_from);
-            // An item of the agent's own: it goes on from what was delivered.
-            if self.items.len() > shown && !matches!(self.items.last(), Some(Item::User { .. })) {
+            // An item of the agent's own work (not a notice, which the
+            // loop adds for a failed compaction or request, say): it goes
+            // on from what was delivered.
+            if self.items.len() > shown
+                && matches!(self.items.last(), Some(Item::Assistant { .. } | Item::Thinking { .. } | Item::Tool(_)))
+            {
                 applied.queue |= self.deliveries.agent_went_on();
             }
             added_from = added_from.min(self.items.len());
@@ -3294,6 +3298,27 @@ pub(crate) mod tests {
         deliver(&mut session, vec![Event::Status(Status::Failed("The provider refused the request.".into()))]);
         assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread), ("and skip the tests", Delivery::Unread)]);
         assert_eq!(user_texts(&session), ["use pnpm", "and skip the tests"]);
+    }
+
+    #[test]
+    fn a_notice_does_not_read_a_message_for_the_agent() {
+        let (mut session, _sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Working), Event::ItemAdded(tool("t1", ToolStatus::Running))]);
+        session.steer_core("use pnpm".into(), Vec::new());
+        session.send_core(Command::Cancel);
+        deliver(
+            &mut session,
+            vec![
+                Event::ItemUpdated(tool("t1", ToolStatus::Failed)),
+                Event::Deferred(Deferred::Unread { messages: 1 }),
+                Event::ItemAdded(user("u2", "use pnpm")),
+                Event::Status(Status::Idle),
+            ],
+        );
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
+        // Compact now, and it fails: the loop's notice is no turn.
+        deliver(&mut session, vec![Event::Compaction(CompactionEvent::Failed { error: "the provider refused".into() })]);
+        assert_eq!(deliveries(&session), [("use pnpm", Delivery::Unread)]);
     }
 
     #[test]

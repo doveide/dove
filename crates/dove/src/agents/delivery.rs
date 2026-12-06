@@ -142,12 +142,13 @@ impl Deliveries {
         (item, changed)
     }
 
-    /// The session's agent added an item of its own: it goes on from what
-    /// was delivered, the turn a prompt out of the queue started is under
-    /// way (a flow may have reworded the prompt, so no echo matched it),
-    /// and the model has read what it had not. None needs showing any
-    /// more; a steer stays until the loop takes it, and a message it holds
-    /// for the next run until that starts. True when that dropped any.
+    /// The session's agent added an item of its own work (a reply, its
+    /// thinking, a tool call; not a notice): it goes on from what was
+    /// delivered, the turn a prompt out of the queue started is under way
+    /// (a flow may have reworded the prompt, so no echo matched it), and
+    /// the model has read what it had not. None needs showing any more; a
+    /// steer stays until the loop takes it, and a message it holds for the
+    /// next run until that starts. True when that dropped any.
     pub fn agent_went_on(&mut self) -> bool {
         self.retain(|sent| sent.state == Delivery::Steering || sent.held())
     }
