@@ -1028,3 +1028,47 @@ fn a_run_without_a_lead_that_was_closed_on_purpose_reopens_idle() {
     });
     assert!(listed.is_some_and(|list| list.len() == 2 && list.iter().all(|agent| agent.status == Status::Idle)), "its agents are stopped");
 }
+
+/// `bash` keeps a command gone silent as a service only for an agent that
+/// has `service` to wait for it with. The reviewer has `bash` alone: its
+/// command runs to its end.
+#[test]
+fn only_an_agent_with_the_service_tool_gets_a_silent_command_kept_as_a_service() {
+    use crate::tools::{testing, waiting::testing::FAST};
+    if crate::tools::bash::shell().kind != crate::tools::bash::ShellKind::Bash {
+        return;
+    }
+    let dir = scratch();
+    let agent_dir = dir.join("agent");
+    let deps = RuntimeDeps {
+        providers: Arc::new(Providers::default()),
+        catalog: Arc::new(Catalog::from_models(vec![model()])),
+        creds: Arc::new(FakeCreds),
+        sessions: Arc::new(SessionStore::open(&agent_dir).unwrap()),
+        mcp: None,
+        agent_dir,
+        overrides: Overrides::default(),
+    };
+    let options = StartOptions { cwd: dir.join("project"), model: None, resume: None, flow: None };
+    let shared = super::prepare(deps, &options, Hooks { wait_limits: FAST, ..Hooks::default() }).unwrap().0;
+    let flow = shared.flow();
+    let reviewer = flow.child_named(flow.entry.as_ref(), "reviewer").expect("the built-in flow has a reviewer").path.clone();
+    let tool = |tools: Vec<Arc<dyn crate::tools::Tool>>, name: &str| tools.into_iter().find(|tool| tool.spec().name == name);
+    let lead = shared.agent_tools(&flow, flow.entry.as_ref(), 0);
+    let helper = shared.agent_tools(&flow, Some(&reviewer), 1);
+    assert!(tool(helper.clone(), "service").is_none(), "the reviewer has no `service`");
+    let harness = testing::Harness::new();
+    let silent = json!({ "command": "echo one moment; sleep 4; echo ok" });
+
+    let output = harness.run(&*tool(helper, "bash").unwrap(), silent.clone());
+    let text = harness.text(&output);
+    assert!(!output.is_error && text.contains("ok") && !text.contains("service"), "{text}");
+    assert!(shared.services.running_note().is_none(), "nothing was left running");
+
+    let output = harness.run(&*tool(lead, "bash").unwrap(), silent);
+    let text = harness.text(&output);
+    assert!(text.contains("as service `echo`: it looks stalled]"), "{text}");
+    shared.services.stop_all();
+    drop(shared);
+    let _ = std::fs::remove_dir_all(&dir);
+}

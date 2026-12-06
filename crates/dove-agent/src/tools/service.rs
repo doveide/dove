@@ -152,6 +152,12 @@ impl ServiceFeed {
         }
     }
 
+    /// What it was last found waiting for and still is (it runs, and has
+    /// neither printed nor been sent anything since), as a card's state.
+    pub fn waits(&self) -> Option<ServiceState> {
+        self.0.lock().waiting().map(WaitReason::card)
+    }
+
     /// Kill it and everything it started; blocks (up to a few seconds)
     /// until it ended.
     pub fn stop(&self) {
@@ -249,6 +255,13 @@ struct State {
     /// What a wait last found it waiting for, and how much it had printed
     /// then: said once, and true until it prints or is sent something.
     told: Option<(WaitReason, u64)>,
+    /// How much it had printed when it was last sent something. Until it
+    /// prints again, the question on screen is the one that was answered
+    /// (a pipe echoes nothing), not one it waits on.
+    answered: Option<u64>,
+    /// Its readiness check passed: from then on, sitting idle is what it
+    /// is for (a server between requests), never a stall.
+    ready: bool,
     /// Ended by `stop` (or `restart`).
     stopped: bool,
 }
@@ -319,26 +332,37 @@ impl Service {
         let Some(pipe) = stdin.as_ref() else {
             return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the service's stdin is closed"));
         };
-        // What it waited for may be answered now: the next wait looks again.
-        self.lock().told = None;
+        // What it waited for is answered now, as far as anyone can tell.
+        let mut state = self.lock();
+        state.told = None;
+        state.answered = Some(state.printed);
+        drop(state);
         pipe.write_all(bytes)
     }
 
     /// What the service is waiting for, when `lookout` finds it waiting
     /// for someone: asked on every turn of a wait's loop. A silence is
-    /// reported once; the wait after that one waits.
-    fn waits(&self, lookout: &mut Lookout) -> Option<WaitReason> {
+    /// reported once; the wait after that one waits. With `stall` false a
+    /// plain stall is no reason (the wait was told how long to last); a
+    /// service that passed its readiness check never stalls.
+    fn waits(&self, lookout: &mut Lookout, stall: bool) -> Option<WaitReason> {
         let state = self.lock();
         let quiet = state.last_output.unwrap_or(self.started).elapsed();
         if state.exit.is_some() || state.told.as_ref().is_some_and(|(_, printed)| *printed == state.printed) || !lookout.due(quiet) {
             return None;
         }
-        let (tail, printed) = (state.tail(), state.printed);
+        // The question it was sent an answer to is no question any more.
+        let answered = state.answered == Some(state.printed);
+        let (tail, printed) = (if answered { String::new() } else { state.tail() }, state.printed);
+        let stall = stall && !state.ready;
         drop(state);
         // A `send` under way holds the pipe: look without it.
         let stdin = self.stdin.try_lock().ok();
         let reason = lookout.look(&self.tree, stdin.as_deref().and_then(Option::as_ref), quiet, &tail)?;
         drop(stdin);
+        if !stall && matches!(reason, WaitReason::Stalled { .. }) {
+            return None;
+        }
         let mut state = self.lock();
         // It printed while it was looked at: not waiting.
         (state.printed == printed).then(|| {
@@ -484,10 +508,16 @@ impl Service {
     /// for it: a line after its status line, or nothing.
     fn quiet_line(&self) -> String {
         let state = self.lock();
-        if let Some(reason) = state.waiting() {
-            return format!("\n{}", reason.says("It"));
-        }
         let since = state.last_output.unwrap_or(self.started);
+        match state.waiting() {
+            // Its silence has gone on since it was found.
+            Some(WaitReason::Stalled { reading, .. }) => {
+                let now = WaitReason::Stalled { quiet: since.elapsed(), reading: *reading };
+                return format!("\n{}", now.says("It"));
+            }
+            Some(reason) => return format!("\n{}", reason.says("It")),
+            None => {}
+        }
         let running = state.exit.is_none();
         drop(state);
         let checked = self.spec.port.is_some() || self.spec.ready_log.is_some();
@@ -756,7 +786,12 @@ fn supervise(service: &Arc<Service>, mut child: Child, readers: Vec<thread::Join
             waiter.ended(code);
         })
         .map(drop)
-        .map_err(|error| format!("Failed to watch the service: {error}"))
+        .map_err(|error| {
+            // Nobody will wait for it: it must not run on unwatched, its
+            // output's readers keeping the service alive.
+            service.tree.kill();
+            format!("Failed to watch the service: {error}")
+        })
 }
 
 /// A command `bash` started that is still running, with what it takes to
@@ -768,17 +803,24 @@ pub(crate) struct Running {
     /// What its pipes deliver from here on: the stream (0 stdout, 1
     /// stderr) and the bytes.
     pub output: mpsc::Receiver<(usize, Vec<u8>)>,
-    /// Why `bash` stopped waiting for it.
-    pub reason: WaitReason,
 }
 
 impl Services {
     /// Take over `command`, which `bash` started in `cwd` and stopped
     /// waiting for: it runs on as a service, named after its program, so
-    /// the agent can wait for it, read it or stop it. `printed` is its
-    /// output so far; its stdin stays closed. Returns the service's name.
-    pub(crate) fn adopt(&self, command: &str, cwd: &Path, running: Running, printed: &str, cx: &ToolCx) -> Result<String, String> {
-        let Running { child, tree, started, output, reason } = running;
+    /// the agent can wait for it, read it or stop it. `reason` is why
+    /// `bash` stopped waiting and `printed` its output so far; its stdin
+    /// stays closed. Returns the service's name.
+    pub(crate) fn adopt(
+        &self,
+        command: &str,
+        cwd: &Path,
+        running: Running,
+        reason: WaitReason,
+        printed: &str,
+        cx: &ToolCx,
+    ) -> Result<String, String> {
+        let Running { child, tree, started, output } = running;
         let spec = Spec {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
@@ -841,12 +883,12 @@ enum Readiness {
 
 /// Wait until `service` is ready (or ended, or `timeout` passed), streaming
 /// its new lines to `progress`.
-fn wait_ready(service: &Service, timeout: Duration, cx: &ToolCx) -> Readiness {
+fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) -> Readiness {
     let ready_log = service.spec.ready_log.as_deref().and_then(|pattern| Regex::new(pattern).ok());
     let check = ready_log.is_some() || service.spec.port.is_some();
     let started = Instant::now();
     let deadline = started + if check { timeout } else { SETTLE.min(timeout) };
-    let watched = watch(service, 0, ready_log.as_ref(), service.spec.port, deadline, ServiceState::Starting, cx);
+    let watched = watch(service, 0, ready_log.as_ref(), service.spec.port, deadline, stall, ServiceState::Starting, cx);
     let waited = duration(started.elapsed());
     match watched {
         Watched::Matched(line) => Readiness::Ready(format!("log matched after {waited}: {line}")),
@@ -874,13 +916,15 @@ enum Watched {
 /// Follow `service`'s output from line `from` until a line matches `until`,
 /// `port` answers, it ends, it stops for a person, `deadline` passes or the
 /// call is aborted, streaming its new lines to `progress` (with its card,
-/// in `shown`).
+/// in `shown`). `stall`: a plain stall ends it too (the call named no
+/// deadline of its own).
 fn watch(
     service: &Service,
     from: u64,
     until: Option<&Regex>,
     port: Option<u16>,
     deadline: Instant,
+    stall: bool,
     shown: ServiceState,
     cx: &ToolCx,
 ) -> Watched {
@@ -925,7 +969,7 @@ fn watch(
         if Instant::now() >= deadline {
             return Watched::Deadline;
         }
-        if let Some(reason) = service.waits(&mut lookout) {
+        if let Some(reason) = service.waits(&mut lookout, stall) {
             return Watched::Waiting(reason);
         }
         let state = service.lock();
@@ -1177,7 +1221,10 @@ impl ServiceTool {
         }
         (cx.card)(service.card(ServiceState::Starting, None));
         let timeout = timeout_secs(args, DEFAULT_READY_SECS);
-        let readiness = wait_ready(&service, Duration::from_secs(timeout), cx);
+        let readiness = wait_ready(&service, Duration::from_secs(timeout), !names_timeout(args), cx);
+        if matches!(readiness, Readiness::Ready(_)) {
+            service.lock().ready = true;
+        }
         let waited = service.started.elapsed();
         let (headline, is_error) = match &readiness {
             Readiness::Ready(how) => (format!("{verb} `{name}` (pid {}): ready, {how}.", service.pid), false),
@@ -1197,7 +1244,9 @@ impl ServiceTool {
                 let checked = service.spec.port.is_some() || service.spec.ready_log.is_some();
                 let unready = if checked { ", but it is not ready" } else { "" };
                 let next = reason.next(Reach::Service(name));
-                (format!("{verb} `{name}` (pid {}){unready}. {}\n{next}", service.pid, reason.says("It")), true)
+                // A question is in the way of its start; a silence may not be.
+                let asked = matches!(reason, WaitReason::Prompt { .. });
+                (format!("{verb} `{name}` (pid {}){unready}. {}\n{next}", service.pid, reason.says("It")), asked)
             }
             Readiness::Aborted => (format!("Stopped waiting for `{name}`; it is still running."), true),
         };
@@ -1259,7 +1308,7 @@ impl ServiceTool {
         let from = service.lock().read_mark;
         let started = Instant::now();
         let deadline = started + Duration::from_secs(timeout);
-        let watched = watch(&service, from, until.as_ref(), None, deadline, ServiceState::Running, cx);
+        let watched = watch(&service, from, until.as_ref(), None, deadline, !names_timeout(args), ServiceState::Running, cx);
         let waited = duration(started.elapsed());
         let unmatched = if until.is_some() { " with no line matching `until`" } else { "" };
         let mut waiting = false;
@@ -1364,6 +1413,11 @@ fn timeout_secs(args: &Json, default: u64) -> u64 {
         .map_or(default, |secs| (secs.ceil() as u64).clamp(1, MAX_WAIT_SECS))
 }
 
+/// Whether the call says itself how long to wait.
+fn names_timeout(args: &Json) -> bool {
+    util::num_arg(args, "timeout").is_some_and(|secs| secs.is_finite() && secs > 0.0)
+}
+
 fn model_line(command: &str) -> &str {
     command.trim().lines().next().unwrap_or_default()
 }
@@ -1376,7 +1430,7 @@ mod tests {
     use crate::tools::{
         bash::ShellKind,
         testing::Harness,
-        waiting::testing::{FAST, FAST_PROMPTS, SLEEPS, WORKS, asks},
+        waiting::testing::{FAST, FAST_PROMPTS, SLEEPS, WORKS, asks, asks_twice},
     };
 
     fn bash() -> bool {
@@ -1824,13 +1878,19 @@ mod tests {
         let tool = ServiceTool::new(Services::with_limits(None, FAST));
         let started = h.run(&tool, json!({ "op": "start", "name": "nap", "command": SLEEPS }));
         assert!(!started.is_error && h.text(&started).contains("no readiness check"), "{}", h.text(&started));
+        // A wait that says how long to wait is not cut short by a silence.
+        let timed = h.run(&tool, json!({ "op": "wait", "name": "nap", "timeout": 4 }));
+        let text = h.text(&timed);
+        assert!(text.starts_with("`nap` is still running after 4s.") && !text.contains("stalled"), "{text}");
+        assert_eq!(card_of(&timed).state, ServiceState::Running);
         let began = Instant::now();
-        let waited = h.run(&tool, json!({ "op": "wait", "name": "nap", "timeout": 120 }));
+        let waited = h.run(&tool, json!({ "op": "wait", "name": "nap" }));
         let text = h.text(&waited);
         assert!(began.elapsed() < Duration::from_secs(60), "ended at the threshold, not on the timeout: {:?}\n{text}", began.elapsed());
         assert!(!waited.is_error, "a stall is news, not a failed call: {text}");
         assert!(text.starts_with("`nap` looks stalled: no output for "), "{text}");
-        assert!(text.contains("it is doing no work (no CPU time, no new process).\nIt is still running."), "{text}");
+        assert!(text.contains("no work on this machine since (no CPU time, no new process). It may be waiting on something elsewhere"), "{text}");
+        assert!(text.contains("or be stuck.\nIt is still running."), "{text}");
         assert!(text.contains("`wait` again: a silence is reported once"), "{text}");
         assert_eq!(card_of(&waited).state, ServiceState::Stalled);
         let service = tool.services.get("nap").unwrap();
@@ -1840,5 +1900,66 @@ mod tests {
         let text = h.text(&again);
         assert!(text.starts_with("`nap` is still running after 4s.") && text.contains("\nIt looks stalled: no output for "), "{text}");
         service.stop();
+    }
+    /// An answer was sent, and the program works on without a word: the
+    /// question is still the last thing on screen (a pipe echoes nothing),
+    /// but it was answered, so it is not what the program waits for.
+    #[test]
+    fn an_answered_question_is_not_reported_again_while_the_program_works_on_silently() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+        let command = "printf 'Continue? [y/N] '; read answer; sleep 6; echo; echo \"done: $answer\"";
+        let started = h.run(&tool, json!({ "op": "start", "name": "deploy", "command": command, "ready_log": "^done", "timeout": 120 }));
+        let text = h.text(&started);
+        assert!(started.is_error && text.contains("waiting for an answer") && text.contains("Continue? [y/N]"), "{text}");
+        let sent = h.run(&tool, json!({ "op": "send", "name": "deploy", "input": "y" }));
+        assert!(!sent.is_error, "{}", h.text(&sent));
+        let waited = h.run(&tool, json!({ "op": "wait", "name": "deploy", "until": "^done", "timeout": 60 }));
+        let text = h.text(&waited);
+        assert!(!waited.is_error && text.starts_with("`deploy` printed a line matching `until`"), "{text}");
+        assert!(text.contains("done: y") && !text.contains("waiting for an answer"), "{text}");
+    }
+
+    /// A server that passed its readiness check and then has nothing to
+    /// do is idle, which is what a server is: never stalled.
+    #[test]
+    fn a_service_that_passed_its_readiness_check_is_never_stalled() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::with_limits(None, FAST));
+        let command = "echo listening; sleep 7; echo closing";
+        let started = h.run(&tool, json!({ "op": "start", "name": "web", "command": command, "ready_log": "^listening" }));
+        assert!(!started.is_error && h.text(&started).contains("ready, log matched"), "{}", h.text(&started));
+        let waited = h.run(&tool, json!({ "op": "wait", "name": "web" }));
+        let text = h.text(&waited);
+        assert!(text.starts_with("`web` exited with code 0.") && text.contains("closing") && !text.contains("stalled"), "{text}");
+        assert_eq!(card_of(&waited).state, ServiceState::Exited { code: Some(0) });
+    }
+
+    /// A program that asks again right after it took the answer, reading
+    /// a byte at a time (Go's `fmt.Scanln`): the second read is seen like
+    /// the first, though the bytes sent for the first are still counted.
+    #[test]
+    fn a_second_question_right_after_the_answer_is_seen_being_read() {
+        if !bash() {
+            return;
+        }
+        let (h, ask) = asks_twice();
+        let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+        let started = h.run(&tool, json!({ "op": "start", "name": "setup", "command": ask, "ready_log": "^answers:", "timeout": 120 }));
+        let text = h.text(&started);
+        assert!(text.contains("It is waiting for an answer. It asks: First? [y/N]\n"), "{text}");
+        let sent = h.run(&tool, json!({ "op": "send", "name": "setup", "input": "y" }));
+        assert!(h.text(&sent).contains("First? [y/N] ok"), "{}", h.text(&sent));
+        let waited = h.run(&tool, json!({ "op": "wait", "name": "setup", "until": "^answers:", "timeout": 120 }));
+        let text = h.text(&waited);
+        assert!(text.starts_with("`setup` is waiting for an answer. It asks: Second? [y/N]\n"), "{text}");
+        let sent = h.run(&tool, json!({ "op": "send", "name": "setup", "input": "n", "timeout": 20 }));
+        assert!(h.text(&sent).contains("answers: y n"), "{}", h.text(&sent));
     }
 }

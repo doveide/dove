@@ -400,6 +400,37 @@ fn commands_keep_scratch_files_in_the_sessions_own_folder() {
 /// the folder is exported in the command line instead. (Seen as `bash.exe:
 /// warning: could not find /tmp, please create!` in commands that ran
 /// while a session's first one, or anything after it, was still running.)
+#[cfg(windows)]
+#[test]
+fn a_git_bash_started_for_a_session_leaves_tmp_to_the_others() {
+    // A copy of Git Bash's runtime is an installation of its own, with
+    // nothing running in it: the command below is its first process.
+    let harness = Harness::new();
+    let Some(root) = shell().program.ancestors().find(|dir| dir.join("usr/bin/msys-2.0.dll").is_file()) else { return };
+    let copy = harness.root.join("git");
+    std::fs::create_dir_all(copy.join("usr/bin")).unwrap();
+    std::fs::create_dir_all(copy.join("etc")).unwrap();
+    for file in ["usr/bin/bash.exe", "usr/bin/msys-2.0.dll", "usr/bin/sleep.exe", "usr/bin/cygpath.exe", "etc/fstab"] {
+        if std::fs::copy(root.join(file), copy.join(file)).is_err() {
+            return;
+        }
+    }
+    let bash = Shell { program: copy.join("usr/bin/bash.exe"), kind: ShellKind::Bash };
+    let scratch = Scratch::new(&harness.root, "session-1");
+    let mut first = super::session_command(&bash, "echo up; sleep 30", Some(&scratch));
+    first.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut first = first.spawn().unwrap();
+    let mut up = [0u8; 2];
+    std::io::Read::read_exact(first.stdout.as_mut().unwrap(), &mut up).unwrap();
+    // Another Git Bash of the user, meanwhile: its `/tmp`.
+    let other = std::process::Command::new(&bash.program).args(["-c", "cygpath -m /tmp"]).output().unwrap();
+    let _ = first.kill();
+    let _ = first.wait();
+    let tmp = String::from_utf8_lossy(&other.stdout).trim().to_lowercase();
+    let scratch = scratch.dir().to_string_lossy().replace('\\', "/").to_lowercase();
+    assert!(!tmp.is_empty() && !tmp.starts_with(&scratch), "the session's folder {scratch} became every Git Bash's /tmp: {tmp}");
+}
+
 #[test]
 fn git_bash_never_starts_with_the_scratch_folder_as_its_temp_folder() {
     let harness = Harness::new();
@@ -1157,10 +1188,10 @@ fn a_stalled_command_ends_the_call_and_runs_on_as_a_service() {
     let harness = Harness::new();
     let services = Services::with_limits(None, FAST);
     let started = Instant::now();
-    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": SLEEPS, "timeout": 300 }));
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": SLEEPS }));
     let text = harness.text(&output);
     assert!(started.elapsed() < Duration::from_secs(60), "ended at the threshold, not on the timeout: {:?}\n{text}", started.elapsed());
-    assert!(output.is_error, "{text}");
+    assert!(!output.is_error, "a silence is news, not a failed call: {text}");
     let name = text.split("as service `").nth(1).and_then(|rest| rest.split('`').next()).unwrap_or_else(|| panic!("{text}")).to_owned();
     assert!(text.starts_with("[Still running after ") && text.contains(&format!(", as service `{name}`: it looks stalled]\n")), "{text}");
     assert!(text.contains("one moment"), "what it printed so far: {text}");
@@ -1202,6 +1233,68 @@ fn a_command_that_looks_like_it_asks_ends_the_call_and_runs_on_as_a_service() {
     assert!(stopped.starts_with("printf: stopped"), "{stopped}");
 }
 
+/// A call that says how long to wait is waited for that long: a command
+/// that sits silent and idle on the way (waiting on another machine, a
+/// lock, a `sleep`) is not handed over, and ends as it would have.
+#[test]
+fn a_command_given_its_own_timeout_is_waited_for_that_long() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let services = Services::with_limits(None, FAST);
+    let output = harness.run(&SessionBash::new(services.clone()), json!({ "command": "echo one moment; sleep 5; echo ok", "timeout": 60 }));
+    let text = harness.text(&output);
+    assert!(!output.is_error && text.contains("ok") && !text.contains("service") && !text.contains("stalled"), "{text}");
+    assert_eq!(harness.text(&harness.run(&ServiceTool::new(services), json!({ "op": "list" }))), "No services.");
+}
+
+/// A command that succeeded asked nothing, whatever its output ends in:
+/// a page without a line end, a total, a question from a file, a prompt
+/// string, a line that quotes a choice. One that failed is told of the
+/// question it asked in so many words, and only of that.
+#[test]
+fn only_a_failed_command_that_asked_in_so_many_words_is_told_so() {
+    if !is_bash() {
+        return;
+    }
+    let harness = Harness::new();
+    let run = |command: &str| {
+        let output = harness.run(&BashTool, json!({ "command": command }));
+        (output.is_error, harness.text(&output))
+    };
+    for command in [
+        "printf '<html>\\n</html>'",
+        "printf 'total:'",
+        "printf 'Is it done?'",
+        "printf 'sqlite> '",
+        "printf 'docs/features.md:12: answer [y/N] to go on\\n'",
+        "printf 'Continue? [y/N] '",
+    ] {
+        let (failed, text) = run(command);
+        assert!(!failed && !text.contains("asked") && !text.contains("question"), "{command}: {text}");
+    }
+    for command in ["printf 'total:'; exit 1", "printf 'Is it done?'; exit 1", "printf 'Project name: '; exit 1"] {
+        let (failed, text) = run(command);
+        assert!(failed && !text.contains("asked") && !text.contains("question"), "{command}: {text}");
+    }
+    let (failed, text) = run("printf '\\033[1mContinue? [y/N]\\033[0m '; exit 1");
+    assert!(failed && text.contains("It asked `Continue? [y/N]` and nobody answered"), "{text}");
+}
+
+/// What the model is told `bash` does with a command that waits: only
+/// what this platform and this caller can get.
+#[test]
+fn the_description_promises_only_what_this_bash_does() {
+    let (plain, session) = (super::description(shell(), false), super::description(shell(), true));
+    let kept = "the command keeps running as a service";
+    let stopped = "one found waiting on the terminal is stopped";
+    assert!(!plain.contains(kept) && !plain.contains(stopped), "{plain}");
+    assert!(session.contains(kept), "{session}");
+    assert_eq!(session.contains(stopped), cfg!(unix), "{session}");
+    assert!(plain.contains("the result names the question") && session.contains("the result names the question"));
+}
+
 /// Without a session there is nowhere to keep a command: one that goes
 /// silent runs to its timeout, as it always did.
 #[test]
@@ -1240,7 +1333,8 @@ fn a_quiet_command_that_is_working_runs_to_its_end() {
 fn a_command_stopped_for_the_terminal_is_ended_with_its_question() {
     let harness = Harness::new();
     let started = Instant::now();
-    let output = harness.run(&BashTool, json!({ "command": "printf 'Password: '; kill -STOP $$; echo never", "timeout": 120 }));
+    let bash = SessionBash::new(Services::new(None));
+    let output = harness.run(&bash, json!({ "command": "printf 'Password: '; kill -STOP $$; echo never", "timeout": 120 }));
     let text = harness.text(&output);
     assert!(started.elapsed() < Duration::from_secs(60), "ended on the question, not on the timeout: {:?}\n{text}", started.elapsed());
     assert!(output.is_error, "{text}");

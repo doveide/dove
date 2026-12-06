@@ -48,7 +48,9 @@ pub struct Census {
     /// The processes running in it, in ascending order.
     pub pids: Vec<u32>,
     /// CPU time (user and kernel): on Windows of every process the tree
-    /// ever held, on Unix of those running now.
+    /// ever held, on Unix of those running now. On Unix the tree is the
+    /// command's process group: what a process does after it left the
+    /// group (a daemon that started a session of its own) is not counted.
     pub cpu: std::time::Duration,
     /// Processes started in all, where the platform counts them (Windows).
     pub started: Option<u64>,
@@ -266,13 +268,21 @@ mod imp {
     /// The command's process group.
     pub struct ProcessTree {
         pgid: libc::pid_t,
+        /// The group's members as last listed, to list them again without
+        /// reading every process on the machine.
+        #[cfg(target_os = "linux")]
+        known: std::sync::Mutex<Known>,
     }
 
     impl ProcessTree {
         /// Takes over `child`, which must lead its own process group.
         pub fn adopt(child: &Child) -> io::Result<Self> {
             let pgid = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
-            Ok(ProcessTree { pgid })
+            Ok(ProcessTree {
+                pgid,
+                #[cfg(target_os = "linux")]
+                known: std::sync::Mutex::default(),
+            })
         }
 
         /// Kills every process in the group.
@@ -301,12 +311,79 @@ mod imp {
         }
 
         /// The group's processes now and the CPU time they have used;
-        /// `None` where the platform can't list them.
+        /// `None` where the platform can't list them, or can't ask one of
+        /// them what it used.
+        #[cfg(not(target_os = "linux"))]
         pub fn census(&self) -> Option<super::Census> {
             census(self.pgid)
         }
 
+        /// The group's processes now and the CPU time they have used. A
+        /// wait asks several times a second: between two readings of all
+        /// of `/proc`, [`RESCAN`] apart, only the members known and what
+        /// they started since are read.
+        #[cfg(target_os = "linux")]
+        pub fn census(&self) -> Option<super::Census> {
+            let mut known = self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let fresh = known.scanned.is_some_and(|at| at.elapsed() < RESCAN);
+            let members = if fresh && *LISTS_CHILDREN {
+                followed(&known.pids, self.pgid)
+            } else {
+                known.scanned = Some(std::time::Instant::now());
+                members(self.pgid)?
+            };
+            known.pids = members.iter().map(|member| member.pid).collect();
+            Some(census_of(&members))
+        }
+
         pub(super) fn release(&mut self) {}
+    }
+
+    /// The members of a group as last listed, and when all of `/proc` was
+    /// last read for them.
+    #[cfg(target_os = "linux")]
+    #[derive(Default)]
+    struct Known {
+        pids: Vec<u32>,
+        scanned: Option<std::time::Instant>,
+    }
+
+    /// How long a group's members are followed from the ones known before
+    /// all of `/proc` is read again, for a member no known one started (a
+    /// process whose parent has gone).
+    #[cfg(target_os = "linux")]
+    const RESCAN: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Whether this kernel lists a thread's children
+    /// (`/proc/<pid>/task/<tid>/children`, `CONFIG_PROC_CHILDREN`). Without
+    /// it a group can only be listed by reading every process.
+    #[cfg(target_os = "linux")]
+    static LISTS_CHILDREN: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::path::Path::new("/proc/thread-self/children").exists());
+
+    /// The live members of group `pgid` among `known` and everything they
+    /// started, however deep.
+    #[cfg(target_os = "linux")]
+    fn followed(known: &[u32], pgid: libc::pid_t) -> Vec<Member> {
+        let mut members = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue = known.to_vec();
+        while let Some(pid) = queue.pop() {
+            if !seen.insert(pid) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
+            // A child that left the group took its own children with it.
+            let Some(member) = member(pid, &stat, pgid) else { continue };
+            members.push(member);
+            let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else { continue };
+            for thread in threads.flatten() {
+                if let Ok(children) = std::fs::read_to_string(thread.path().join("children")) {
+                    queue.extend(children.split_whitespace().filter_map(|child| child.parse::<u32>().ok()));
+                }
+            }
+        }
+        members
     }
 
     /// A live (not zombie) member of a process group.
@@ -357,19 +434,18 @@ mod imp {
     }
 
     #[cfg(target_os = "linux")]
-    fn census(pgid: libc::pid_t) -> Option<super::Census> {
-        let members = members(pgid)?;
+    fn census_of(members: &[Member]) -> super::Census {
         // SAFETY: `sysconf` only reads a system constant.
         let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|&ticks| ticks > 0).unwrap_or(100);
         let ticks = members.iter().fold(0u64, |sum, member| sum.saturating_add(member.ticks));
         let mut pids: Vec<u32> = members.iter().map(|member| member.pid).collect();
         pids.sort_unstable();
-        Some(super::Census {
+        super::Census {
             pids,
             cpu: std::time::Duration::from_millis(ticks.saturating_mul(1000) / per_second),
             started: None,
             stopped: members.iter().any(|member| member.stopped),
-        })
+        }
     }
 
     /// The members of process group `pgid`, zombies included, from
@@ -407,15 +483,16 @@ mod imp {
     }
 
     /// The CPU time `pid` has used, user and kernel, in Mach time units;
-    /// 0 when it can't be read.
+    /// `None` when it can't be read (the process is another user's, as a
+    /// child under `sudo` is, or it is gone).
     #[cfg(target_os = "macos")]
-    fn cpu_units(pid: libc::pid_t) -> u64 {
+    fn cpu_units(pid: libc::pid_t) -> Option<u64> {
         // SAFETY: plain data, filled in by `proc_pidinfo`.
         let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-        let Ok(size) = libc::c_int::try_from(std::mem::size_of_val(&info)) else { return 0 };
+        let size = libc::c_int::try_from(std::mem::size_of_val(&info)).ok()?;
         // SAFETY: `info` holds `size` bytes.
         let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size) };
-        if filled == size { info.pti_total_user.saturating_add(info.pti_total_system) } else { 0 }
+        (filled == size).then(|| info.pti_total_user.saturating_add(info.pti_total_system))
     }
 
     /// Mach time units as a duration: nanoseconds on Intel, 125/3 ns on
@@ -450,7 +527,15 @@ mod imp {
         for pid in listed(pgid)? {
             let Some(status) = status(pid).filter(|&status| status != libc::SZOMB) else { continue };
             census.stopped |= status == libc::SSTOP;
-            units = units.saturating_add(cpu_units(pid));
+            let used = match cpu_units(pid) {
+                Some(used) => used,
+                // It ended just now.
+                None if self::status(pid).is_none_or(|status| status == libc::SZOMB) => continue,
+                // A member that can't be asked may be the one working:
+                // what the group does is not known.
+                None => return None,
+            };
+            units = units.saturating_add(used);
             if let Ok(pid) = u32::try_from(pid) {
                 census.pids.push(pid);
             }
@@ -508,5 +593,46 @@ mod tests {
         assert!(census(&[10, 12], 500, 2).worked_since(&before, second), "another process");
         assert!(census(&[10, 11], 500, 3).worked_since(&before, second), "one came and went in between");
         assert!(census(&[10], 100, 2).worked_since(&before, second), "the CPU time of the one that left went with it");
+    }
+
+    /// A wait looks at its tree several times a second, so on Linux most
+    /// looks read only the members known and what they started: a process
+    /// started between two looks is in the next one, one that ended is not.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_census_follows_what_the_tree_starts_and_ends() {
+        use std::{
+            os::unix::process::CommandExt,
+            process::{Command, Stdio},
+            time::Instant,
+        };
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 1; sleep 30 & sleep 30 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let tree = super::ProcessTree::adopt(&child).unwrap();
+        let until = |what: &str, done: &dyn Fn(&Census) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                let census = tree.census().expect("the group can be listed here");
+                if done(&census) {
+                    return census;
+                }
+                assert!(Instant::now() < deadline, "{what}: {census:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let leader = child.id();
+        let first = until("the shell and its first sleep", &|census| census.pids.len() == 2 && census.pids.contains(&leader));
+        let later = until("the shell and the two sleeps it started next", &|census| census.pids.len() == 3);
+        assert!(later.pids.contains(&leader), "{later:?}");
+        let ended = first.pids.iter().filter(|pid| !later.pids.contains(pid)).count();
+        assert_eq!(ended, 1, "the first sleep ended: {first:?}, then {later:?}");
+        tree.kill();
+        let _ = child.wait();
     }
 }

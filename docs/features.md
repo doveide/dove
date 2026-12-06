@@ -275,31 +275,46 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     `filter` runs matching tests only and `command` runs a command of the model's. In the IDE
     it builds the configuration selected in the run configuration menu and shows the run in
     the Build pane and its diagnostics in Problems (Stop stops the agent's run).
-  - **Programs that stop for a person** — a wait on a program an agent started (`service`
-    `start` and `wait`, a `bash` command) ends when the program is waiting for someone, and the
-    result says for what, so the agent acts on it like on any failure instead of sitting out a
-    timeout. On the command line (a program's windows and a server's pages are not looked at
-    yet): a program that printed a question (`Continue? [y/N]`, `Password:`, `Press any key`, a
-    last line ending in `?`, `:` or `>`) and is blocked reading the answer is a prompt after a
-    second without output or work. The result quotes the question and says to answer it with
-    `service send`, or to run the program again so that it doesn't ask; the service's card reads
-    `waiting for input`, the question its last line. The read is seen on Windows as a read
-    waiting on the pipe dove holds to the program's stdin, on Linux in
-    `/proc/<pid>/task/<tid>/syscall`, on macOS in the pipe's state; on Linux and macOS a
-    process stopped for the terminal counts too. Where it can't be seen (a shell's `read` under
-    Git Bash, Node everywhere) the same is said as a guess, after five seconds without output
-    or work, and only of a line left unfinished or one that asks in so many words. A program
-    that is quiet but working (it uses CPU time or starts processes) is neither. One with no
-    output and no work for a minute is reported as stalled (`stalled` on its card), once per
-    silence, and left running: `wait` again keeps waiting. `bash` has no stdin to answer on: a
-    program that asks there reads the end of its input, and the result names the question it
-    asked; one found waiting on the terminal is stopped, its question quoted. In a session, a
-    `bash` command that looks stalled, or that looks like it asks, isn't held until its timeout
-    kills it: the call ends saying so and the command keeps running as a service named after
-    its program, to `service wait` for, read or stop. An agent that can't get past a question
-    asks the user with `ask`, quoting it: the session shows as needing you, and the dock's toast
-    and the system notification say the question (for every `ask`: the question itself, where
-    they used to show what its first choice implies).
+  - **Programs that stop for a person** — `service` `start` and `wait`, and `bash`, end when
+    the program they wait on is waiting for someone, and the result says for what, so the agent
+    acts on it like on any failure instead of sitting out a timeout. Other waits don't look yet:
+    `build` (its builds, checks and test runs go through dove's own runners), `debug`, `browser`
+    and `computer`; nor are a program's windows or a server's pages looked at.
+    - *A question.* A program that printed a question (`Continue? [y/N]`, `Password:`, `Press
+      any key`, a last line ending in `?`, `:` or `>`) and is blocked reading the answer is a
+      prompt after a second without output or work. The result quotes the question and says to
+      answer it with `service send`, or to run the program again so that it doesn't ask; the
+      service's card reads `waiting for input`, the question its last line, until the answer is
+      sent. The read is seen on Windows as a read waiting on the pipe dove holds to the
+      program's stdin, on Linux in `/proc/<pid>/task/<tid>/syscall`, on macOS in the pipe's
+      state; on Linux and macOS a process stopped for the terminal counts too. Where it can't
+      be seen (a shell's `read` under Git Bash, Node everywhere) the same is said as a guess,
+      after five seconds without output or work, and only of a line that asks by its words: a
+      choice, a key to press, a password, or a line left unfinished on a question mark. A label
+      or a REPL's prompt (`Uploading: `, `sqlite> `) is no question there. Once an answer was
+      sent, the question on screen is not asked about again until the program prints.
+    - *A silence.* A program with no output and no work for a minute is reported as stalled
+      (`stalled` on its card), once per silence. Work is CPU time and new processes in the
+      program's own tree (on Linux and macOS its process group: a process that left the group
+      is not counted; where a process can't be asked, nothing is concluded). A program that
+      waits on another machine, a database or a lock does none, and looks the same as one that
+      is stuck. So a stall is news, not an error: the program is left running, `wait` again
+      keeps waiting, a wait that was given a `timeout` lasts that long whatever the silence,
+      and a service that passed its readiness check is never stalled (idle is what a server
+      is).
+    - *`bash`*, which has no stdin to answer on: a program that asks there reads the end of
+      its input, and when it fails for that the result names the question it asked. For an
+      agent that has `service`, a command found waiting on the terminal (Linux, macOS) is
+      stopped, its question quoted, and a command that looks like it asks, or that looks
+      stalled on a call that set no `timeout`, isn't held until the default one kills it: the
+      call ends saying so and the command keeps running as a service named after its program,
+      to `service wait` for, read or stop. Without `service` (a flow's Run command node, an
+      agent given `bash` alone) nobody could do that, and the command runs to its end or its
+      timeout as before.
+    - An agent that can't get past a question asks the user with `ask`, quoting it: the
+      session shows as needing you, and the dock's toast and the system notification say the
+      question (for every `ask`: the question itself, where they used to show what its first
+      choice implies).
   - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
     `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
     `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the

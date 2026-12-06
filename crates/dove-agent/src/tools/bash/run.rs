@@ -16,6 +16,7 @@ use super::{
 };
 use crate::tools::{
     ToolCx,
+    service::Running,
     waiting::{Limits, Lookout, WaitReason},
 };
 
@@ -49,13 +50,15 @@ pub(crate) enum End {
     Aborted,
 }
 
-/// A command left running.
-pub(crate) struct Live {
-    pub child: Child,
-    pub tree: ProcessTree,
-    pub started: Instant,
-    /// What its pipes deliver from here on, tagged with the pipe's index.
-    pub output: Receiver<(usize, Vec<u8>)>,
+/// How a command is watched for a stop for a person, where somebody can
+/// take it over when it does (a session's `bash`, for an agent that has
+/// `service`).
+#[derive(Clone, Copy)]
+pub(crate) struct Watch {
+    pub limits: Limits,
+    /// A plain stall ends the call too. Not when the call named its own
+    /// timeout: its caller said how long to wait.
+    pub stall: bool,
 }
 
 pub(crate) struct Ran {
@@ -67,24 +70,24 @@ pub(crate) struct Ran {
     /// What the command started in all (Windows only).
     pub spawned: Option<Spawned>,
     /// The command itself, when it was left running ([`End::Waiting`]).
-    pub live: Option<Live>,
+    pub live: Option<Running>,
 }
 
 /// Spawns `command` (already prepared with [`super::tree::prepare`]) and
 /// feeds its merged output to `sink` and `cx.progress` until it ends.
 ///
-/// A command found waiting for an answer nobody can give (its stdin is
-/// closed) is stopped. One that only looks that way, or looks stalled, may
-/// be fine: with `keep` it is left running and handed back ([`Ran::live`]);
-/// without, nothing is made of it and it runs to its end or `limit`.
+/// Without `watch` that is its exit, `limit` or an abort, nothing else.
+/// With it, a command found waiting for an answer nobody can give (its
+/// stdin is closed) is stopped; one that only looks that way, or looks
+/// stalled, may be fine, and is left running and handed back
+/// ([`Ran::live`]).
 pub(crate) fn execute(
     mut command: Command,
     limit: Option<Duration>,
     cx: &ToolCx,
     sink: &mut Sink,
     program: &str,
-    limits: Limits,
-    keep: bool,
+    watch: Option<Watch>,
 ) -> Result<Ran, String> {
     let mut child = command.spawn().map_err(|error| format!("Could not start {program}: {error}"))?;
     let tree = match ProcessTree::adopt(&child) {
@@ -98,7 +101,7 @@ pub(crate) fn execute(
     let started = Instant::now();
     let rx = read_pipes(&mut child);
     let mut output = Output { rx, decoders: [Decoder::default(), Decoder::default()], open: true, last: None, recent: String::new() };
-    let mut lookout = Some(Lookout::new(limits));
+    let mut lookout = watch.map(|watch| (Lookout::new(watch.limits), watch.stall));
     let mut kept = false;
 
     let end = loop {
@@ -123,7 +126,7 @@ pub(crate) fn execute(
             }
         }
         let quiet = output.last.map_or(started.elapsed(), |last| last.elapsed());
-        if let Some(watching) = &mut lookout
+        if let Some((watching, stall)) = &mut lookout
             && watching.due(quiet)
             && let Some(reason) = watching.look(&tree, None, quiet, &dove_build::ansi::strip(&output.recent))
         {
@@ -132,11 +135,11 @@ pub(crate) fn execute(
                     tree.kill();
                     break End::Waiting(reason);
                 }
-                _ if keep => {
+                WaitReason::Stalled { .. } if !*stall => {}
+                _ => {
                     kept = true;
                     break End::Waiting(reason);
                 }
-                _ => lookout = None,
             }
         }
     };
@@ -144,7 +147,7 @@ pub(crate) fn execute(
     let spawned = tree.spawned();
     if kept {
         output.finish(cx, sink);
-        let live = Live { child, tree, started, output: output.rx };
+        let live = Running { child, tree, started, output: output.rx };
         return Ok(Ran { end, elapsed, stopped: None, spawned, live: Some(live) });
     }
 

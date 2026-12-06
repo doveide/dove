@@ -4253,7 +4253,7 @@ impl Agent {
         }
         self.approvals_requested += 1;
         let round = self.approvals_requested;
-        let ids: Vec<Arc<str>> = (0..questions.len()).map(|at| format!("ask-{round}-{at}").into()).collect();
+        let ids: Vec<Arc<str>> = (0..questions.len()).map(|at| format!("{}{round}-{at}", dove_agent_model::Approval::ASK_ID).into()).collect();
         for (question, id) in questions.iter().zip(&ids) {
             (self.emit)(Event::ApprovalRequested(question.approval(id.clone())));
         }

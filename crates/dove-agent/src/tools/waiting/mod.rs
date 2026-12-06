@@ -117,8 +117,9 @@ impl WaitReason {
             WaitReason::Stalled { quiet, reading } => {
                 let reads = if *reading { " It is reading its input, with no question on screen." } else { "" };
                 format!(
-                    "{subject} looks stalled: no output for {}, and it is doing no work (no CPU time, no new \
-                     process).{reads}",
+                    "{subject} looks stalled: no output for {}, and no work on this machine since (no CPU time, no new \
+                     process). It may be waiting on something elsewhere (a server, a database, another machine) or on a \
+                     lock, or be stuck.{reads}",
                     duration(*quiet)
                 )
             }
@@ -148,9 +149,9 @@ impl WaitReason {
             (WaitReason::Stalled { reading, .. }, Reach::Service(name)) => {
                 let send = if *reading { format!(" If it waits for input, `send` it to `{name}`.") } else { String::new() };
                 format!(
-                    "It is still running. If it waits on something slow or is meant to sit silent, `wait` again: a \
-                     silence is reported once. Otherwise read its `logs`, `stop` it, fix what it is stuck on and start \
-                     it again.{send}"
+                    "It is still running. If what it waits on is slow, or it is meant to sit silent, `wait` again: a \
+                     silence is reported once, and a `wait` given a `timeout` lasts that long whatever the silence. \
+                     If it is stuck, read its `logs`, `stop` it, fix the cause and start it again.{send}"
                 )
             }
             (WaitReason::Stalled { .. }, Reach::Stopped) => "It was stopped. Fix what it was stuck on and run it again; \
@@ -158,7 +159,8 @@ impl WaitReason {
                 .to_owned(),
             (WaitReason::Stalled { .. }, Reach::Kept(name)) => format!(
                 "It keeps running as service `{name}`: `service wait` to keep waiting for it, `service logs` to read \
-                 it, `service stop` to end it. If it is stuck, stop it, fix the cause and run it again."
+                 it, `service stop` to end it. If it is stuck, stop it, fix the cause and run it again. A command \
+                 that is meant to sit silent: give `bash` a `timeout`, and it is waited for that long."
             ),
         }
     }
@@ -190,10 +192,12 @@ pub struct Limits {
     /// No output and no work for this long: stalled. A minute is the
     /// silence `service` already remarks on, and half of what `bash` and
     /// `service wait` wait by default, so the report comes before their
-    /// timeout would. Work that prints nothing (a compiler, a linker) uses
-    /// CPU time and is never stalled; what sits silent without using any
-    /// (a lock, a peer that doesn't answer) is reported once and left
-    /// running.
+    /// timeout would. Work is CPU time and new processes in the program's
+    /// own tree: a compiler or a linker that prints nothing is never
+    /// stalled, while a program that waits on another machine, a database
+    /// or a lock looks exactly like one that is stuck. So a stall is news,
+    /// said once, never an error and never a reason to stop the program,
+    /// and a wait that was given its own timeout is not ended by it.
     pub stalled: Duration,
 }
 
@@ -222,8 +226,9 @@ pub(crate) struct Seen<'a> {
     pub stdin: Option<&'a Stdin>,
     /// Since it last printed.
     pub quiet: Duration,
-    /// For how long it has done no work (CPU time, processes started);
-    /// `None` where that can't be measured.
+    /// For how long it has done no work (CPU time, processes started) in
+    /// its own tree; `None` where that can't be measured (the processes
+    /// can't be listed, or one of them can't be asked).
     pub idle: Option<Duration>,
     /// The end of its output without colors: its last line, with no line
     /// end when the program hasn't ended the line.
@@ -343,22 +348,61 @@ pub(crate) mod testing {
     /// prints `no answer` and exits with 3. Returns the harness whose
     /// commands run it, and its bash command line.
     pub(crate) fn asks() -> (Harness, String) {
+        asking("ask")
+    }
+
+    /// A program that asks twice, the way Go's `fmt.Scanln` reads: a byte
+    /// per read. It prints `First? [y/N] `, reads a line, prints `ok` and
+    /// at once `Second? [y/N] `, reads a line, prints `answers: <first>
+    /// <second>` and exits with 0.
+    pub(crate) fn asks_twice() -> (Harness, String) {
+        asking("twice")
+    }
+
+    fn asking(how: &str) -> (Harness, String) {
         let mut harness = Harness::new();
-        harness.env.push(("DOVE_WAITING_CHILD".to_owned(), "ask".to_owned()));
+        harness.env.push(("DOVE_WAITING_CHILD".to_owned(), how.to_owned()));
         let exe = std::env::current_exe().unwrap().display().to_string().replace('\\', "/");
         (harness, format!("'{exe}' tools::waiting::testing::child --exact --nocapture"))
     }
 
+    /// A line of stdin, read unbuffered, a byte per read.
+    fn line_by_bytes() -> String {
+        use std::io::Read;
+        #[cfg(windows)]
+        let owned = {
+            use std::os::windows::io::AsHandle;
+            std::io::stdin().as_handle().try_clone_to_owned()
+        };
+        #[cfg(unix)]
+        let owned = {
+            use std::os::fd::AsFd;
+            std::io::stdin().as_fd().try_clone_to_owned()
+        };
+        let mut input = std::fs::File::from(owned.unwrap());
+        let (mut line, mut byte) = (Vec::new(), [0u8; 1]);
+        while input.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {
+            line.push(byte[0]);
+        }
+        String::from_utf8_lossy(&line).trim().to_owned()
+    }
+
     #[test]
     fn child() {
-        if std::env::var_os("DOVE_WAITING_CHILD").is_none() {
-            return;
-        }
+        let Ok(how) = std::env::var("DOVE_WAITING_CHILD") else { return };
         let say = |text: &str| {
             let mut out = std::io::stdout();
             out.write_all(text.as_bytes()).unwrap();
             out.flush().unwrap();
         };
+        if how == "twice" {
+            say("First? [y/N] ");
+            let first = line_by_bytes();
+            say("ok\nSecond? [y/N] ");
+            let second = line_by_bytes();
+            say(&format!("answers: {first} {second}\n"));
+            std::process::exit(0);
+        }
         say("Continue? [y/N] ");
         let mut line = String::new();
         let read = std::io::stdin().lock().read_line(&mut line).unwrap();

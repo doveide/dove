@@ -302,6 +302,18 @@ pub struct Approval {
     pub options: Vec<ApprovalOption>,
 }
 
+impl Approval {
+    /// What the id of an `ask` question starts with: a question the agent
+    /// put to the user, as told from the approval of a call, a guard's
+    /// pause or a budget's offer, which offer choices too.
+    pub const ASK_ID: &str = "ask-";
+
+    /// Whether `id` is an `ask` question's.
+    pub fn is_ask(id: &str) -> bool {
+        id.starts_with(Self::ASK_ID)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ApprovalOption {
     pub id: Arc<str>,

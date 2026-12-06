@@ -33,6 +33,11 @@ static MAY_ASK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?x) (?: [?:] \s* (?: [\[(] [^\[\]()]{0,40} [\])] )? | (?:^|[^-=]) > ) \s* $").expect("prompt pattern")
 });
 
+/// A line that ends in a question mark (and a default in brackets after
+/// it).
+static MARKED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?x) \? \s* (?: [\[(] [^\[\]()]{0,40} [\])] )? \s* $").expect("question mark pattern"));
+
 /// The last line of a program's output, read as a question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Question<'a> {
@@ -40,9 +45,21 @@ pub(crate) struct Question<'a> {
     /// It asks in so many words ([`ASKS`]); otherwise it only ends like a
     /// prompt.
     pub sure: bool,
+    /// It ends in a question mark.
+    pub marked: bool,
     /// The program left the line unfinished, as one does before reading
     /// the answer.
     pub open: bool,
+}
+
+impl Question<'_> {
+    /// It reads as a question by its words alone, with nobody seen reading
+    /// the answer: it asks in so many words, or was left unfinished on a
+    /// question mark. A colon or a `>` left open is how any label or REPL
+    /// ends (`Uploading: `, `sqlite> `) and asks nothing by itself.
+    fn asks(&self) -> bool {
+        self.sure || (self.open && self.marked)
+    }
 }
 
 /// `tail`, the end of a program's output (colors removed), when its last
@@ -54,7 +71,7 @@ pub(crate) fn question(tail: &str) -> Option<Question<'_>> {
         return None;
     }
     let sure = ASKS.is_match(text);
-    (sure || MAY_ASK.is_match(text)).then_some(Question { text, sure, open })
+    (sure || MAY_ASK.is_match(text)).then_some(Question { text, sure, marked: MARKED.is_match(text), open })
 }
 
 /// How far back from the end of its output a program's unanswered
@@ -63,13 +80,15 @@ const UNANSWERED_LINES: usize = 8;
 
 /// The question a program asked last and went on without an answer to (it
 /// read the end of its input, or ran out of time), from `tail`, the end
-/// of its output: the last line, when it was left open or asks in so many
-/// words; else a line shortly before with a choice to make, up to the end
+/// of its output (colors removed): the last line, when it asks in so many
+/// words (the shape of a prompt alone is how any output may end: a page
+/// with no line end, `total:`); else a line shortly before with a choice
+/// to make, up to the end
 /// of the choice (`Continue? [y/N] Traceback (most recent call last):`
 /// asked `Continue? [y/N]`, and so did the `input("Continue? [y/N] ")` a
 /// traceback quotes).
 pub(crate) fn unanswered(tail: &str) -> Option<&str> {
-    let last = question(tail).filter(|question| question.open || question.sure).map(|question| question.text);
+    let last = question(tail).filter(|question| question.sure).map(|question| question.text);
     let earlier = || tail.lines().rev().take(UNANSWERED_LINES).find(|line| choice(line).is_some());
     let line = last.or_else(earlier)?;
     let asked = choice(line).map_or(line, |(start, end)| &line[start..end]).trim();
@@ -106,18 +125,21 @@ pub(crate) struct Facts<'a> {
 ///
 /// - A question last on screen and a process blocked reading: a prompt,
 ///   after [`Limits::prompt`] without output or work.
-/// - A question and no reader seen: a prompt only on stronger text (the
-///   line left open, or one that asks in so many words) and after
-///   [`Limits::guess`] of measured stillness, so that a line ending in a
-///   colon before a long computation or download is none.
-/// - No output and no work for [`Limits::stalled`]: stalled.
+/// - A question and no reader seen: a prompt only when the text asks by
+///   itself ([`Question::asks`]) and after [`Limits::guess`] of measured
+///   stillness, so that a line ending in a colon before a long computation
+///   or download is none.
+/// - No output and no work for [`Limits::stalled`]: stalled. "No work" is
+///   no CPU time and no new process in the program's own tree: one that
+///   waits on another machine, a database or a lock looks the same, so a
+///   stall is news for whoever waits, never a verdict.
 pub(crate) fn decide(facts: &Facts<'_>, limits: &Limits) -> Option<WaitReason> {
     let still = |limit: Duration, unmeasured: bool| facts.quiet >= limit && facts.idle.map_or(unmeasured, |idle| idle >= limit);
     if let Some(question) = question(facts.tail) {
         let prompt = if facts.reading {
             still(limits.prompt, true)
         } else {
-            (question.open || question.sure) && still(limits.guess, false)
+            question.asks() && still(limits.guess, false)
         };
         if prompt {
             return Some(WaitReason::Prompt { question: question.text.to_owned(), reading: facts.reading });
@@ -179,6 +201,14 @@ mod tests {
         assert_eq!(asks("Port [8080]: "), Some(("Port [8080]:", false, true)));
         assert_eq!(asks("Which one?\n"), Some(("Which one?", false, false)));
         assert_eq!(asks(">>> "), Some((">>>", false, true)));
+        // Which of them ask by their words alone, nobody seen reading.
+        let alone = |tail: &str| question(tail).is_some_and(|question| question.asks());
+        for tail in ["Continue? [y/N] ", "Overwrite (y/n)\r\n", "Password: ", "Ok to proceed? (y) ", "Really delete? "] {
+            assert!(alone(tail), "{tail:?}");
+        }
+        for tail in ["Project name: ", "Port [8080]: ", "Uploading: ", "Which one?\n", ">>> ", "sqlite> "] {
+            assert!(!alone(tail), "{tail:?}");
+        }
         assert_eq!(asks("sqlite> "), Some(("sqlite>", false, true)));
         // Not questions.
         for tail in [
@@ -219,9 +249,12 @@ mod tests {
             unanswered("Are you sure you want to continue connecting (yes/no/[fingerprint])? Host key verification failed.\n"),
             Some("Are you sure you want to continue connecting (yes/no/[fingerprint])?")
         );
-        // A prompt shape alone, once the line ended, is a log line.
-        assert_eq!(unanswered("Summary:\n"), None);
-        assert_eq!(unanswered("test result: ok. 3 passed\n"), None);
+        assert_eq!(unanswered("Password: "), Some("Password:"));
+        // A prompt shape alone is the end of any output: a page with no
+        // line end, a total, a file that ends in a question, a REPL.
+        for tail in ["Summary:\n", "test result: ok. 3 passed\n", "<html>\n</html>", "total:", "Is it done?", "sqlite> ", "Project name: "] {
+            assert_eq!(unanswered(tail), None, "{tail:?}");
+        }
         // Too far back to be what it stopped on.
         let far = format!("Continue? [y/N] yes\n{}", "line\n".repeat(UNANSWERED_LINES));
         assert_eq!(unanswered(&far), None);
@@ -241,6 +274,10 @@ mod tests {
         let pressed = "Press any key to continue . . .\n";
         let log = "   Compiling dove v0.1.0\n";
         let colon = "Downloading model:\n";
+        let upload = "Uploading: ";
+        let repl = "sqlite> ";
+        let marked = "Ok to proceed? ";
+        let secret = "Password: ";
         #[rustfmt::skip]
         let table: &[(&str, bool, u64, Option<u64>, u8, &str)] = &[
             // A question, and a process reading the answer.
@@ -258,7 +295,11 @@ mod tests {
             (open,    false, 60_000, Some(900),    NO,      "quiet but working is no prompt"),
             (open,    false, 60_000, Some(0),      NO,      "quiet but working is no prompt, however long"),
             (open,    false, 60_000, None,         NO,      "without the read or a measure of work, the text alone is not enough"),
-            (shaped,  false, 5_000,  Some(5_000),  PROMPT,  "prompt-shaped and left open"),
+            (shaped,  false, 5_000,  Some(5_000),  NO,      "a colon left open is no question without a reader"),
+            (upload,  false, 30_000, Some(30_000), NO,      "`printf 'Uploading: '; curl -s …`: a label before slow work"),
+            (repl,    false, 30_000, Some(30_000), NO,      "a `>` left open, nobody seen reading"),
+            (marked,  false, 5_000,  Some(5_000),  PROMPT,  "a question mark left open asks"),
+            (secret,  false, 5_000,  Some(5_000),  PROMPT,  "a password asked for"),
             (pressed, false, 5_000,  Some(5_000),  PROMPT,  "asks in so many words, though the line ended"),
             (ended,   false, 30_000, Some(30_000), NO,      "a line that ends in `?`, ended, nobody reading: a log line"),
             (colon,   false, 30_000, Some(30_000), NO,      "`Downloading model:` before a slow download is no prompt"),
@@ -312,12 +353,13 @@ mod tests {
         let stalled = WaitReason::Stalled { quiet: Duration::from_secs(75), reading: false };
         assert_eq!(
             stalled.says("`web`"),
-            "`web` looks stalled: no output for 1m15s, and it is doing no work (no CPU time, no new process)."
+            "`web` looks stalled: no output for 1m15s, and no work on this machine since (no CPU time, no new process). \
+             It may be waiting on something elsewhere (a server, a database, another machine) or on a lock, or be stuck."
         );
-        assert!(stalled.next(Reach::Service("web")).starts_with("It is still running. If it waits on something slow or is meant to sit silent, `wait` again"));
+        assert!(stalled.next(Reach::Service("web")).starts_with("It is still running. If what it waits on is slow, or it is meant to sit silent, `wait` again"));
         assert!(stalled.next(Reach::Kept("web")).starts_with("It keeps running as service `web`: `service wait` to keep waiting for it"));
         let reading = WaitReason::Stalled { quiet: Duration::from_secs(75), reading: true };
-        assert!(reading.says("It").ends_with("It is reading its input, with no question on screen."));
+        assert!(reading.says("It").ends_with("or be stuck. It is reading its input, with no question on screen."));
         assert!(reading.next(Reach::Service("web")).ends_with("If it waits for input, `send` it to `web`."));
     }
 }
