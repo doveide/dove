@@ -31,6 +31,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request supersedes its run; a tag's run always finishes.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   macos:
     if: github.event_name == 'push'
@@ -152,6 +157,8 @@ jobs:
             target/linux/dove-*-linux-${{ matrix.arch }}.AppImage
           compression-level: 0
           if-no-files-found: error
+          # A pull request's packages are kept a week; a tag's, the repository's default (0).
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
 
   windows:
     name: Windows x64
@@ -205,6 +212,8 @@ jobs:
             target/windows/dove-*-x64.pdb.zip
           compression-level: 0
           if-no-files-found: error
+          # A pull request's packages are kept a week; a tag's, the repository's default (0).
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
 
   publish:
     if: github.event_name == 'push'
