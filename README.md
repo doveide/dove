@@ -40,6 +40,7 @@ provider. Free and open source.
 ## Contents
 
 - [Install on macOS](#install-on-macos)
+- [Install on Windows](#install-on-windows)
 - [Install on Linux](#install-on-linux)
 - [Build and run](#build-and-run)
 - [What it does](#what-it-does)
@@ -77,6 +78,34 @@ Settings › Privacy & Security**, or run `xattr -dr com.apple.quarantine /Appli
 Then open a folder from a terminal with `dove .` (`dove --help` for more). Homebrew puts the
 `dove` command on your PATH; with the `.dmg`, choose **dove › Install "dove" Command…** once. It
 hands the folder to the running dove, or starts dove and gives the terminal back.
+
+## Install on Windows
+
+Windows 10 (1703 or newer) and Windows 11, on 64-bit Intel and AMD processors. Download
+`dove-<version>-x64-setup.exe` from [Releases](https://github.com/doveide/dove/releases) and run
+it. It installs dove for all users in `C:\Program Files\dove` with a Start menu entry, and offers
+two extras: `dove` on the PATH (on unless you untick it) and a desktop icon. A newer setup
+upgrades the install in place and closes dove first if it is running. To remove dove, uninstall it
+under **Settings › Apps › Installed apps**.
+
+- **"Windows protected your PC".** The setup is not signed yet, so SmartScreen stops it the first
+  time: choose **More info**, then **Run anyway**. To check the download first, compare
+  `Get-FileHash dove-<version>-x64-setup.exe` with `SHA256SUMS` on the release page.
+- **Why it asks for administrator rights.** dove itself runs as administrator, which its profiler
+  needs to record. A program like that has to sit where only an administrator can replace it, so
+  the setup installs for all users and has no per-user mode.
+- **Without a window.** From an administrator prompt,
+  `dove-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` installs or upgrades
+  silently, with the same choices as last time. `/MERGETASKS="desktopicon"` adds the desktop icon
+  and `/MERGETASKS="!addtopath"` keeps dove off the PATH.
+  `"C:\Program Files\dove\unins000.exe" /VERYSILENT` uninstalls.
+
+`dove-<version>-x64.zip` is `dove.exe` alone, for running it without installing: it needs no
+runtime and no other file. `dove-<version>-x64.pdb.zip` holds its debug symbols; with `dove.pdb`
+beside `dove.exe`, crash logs name source lines. There is no build for Windows on Arm yet.
+
+Then open a folder from a terminal with `dove .` (`dove --help` for more). It hands the folder to
+the running dove, or starts dove and gives the terminal back.
 
 ## Install on Linux
 
@@ -131,8 +160,9 @@ cargo build --release
 target/release/dove.exe C:/path/to/project
 ```
 
-`dove.exe` has no installer and needs no runtime: copy it (and `dove.pdb`, for readable crash
-reports) anywhere. On first launch dove shows what it found on your machine; pick a provider under
+`dove.exe` needs no runtime: copy it (and `dove.pdb`, for readable crash reports) anywhere, or
+pack it into the installer with [`tools/release/bundle-windows.ps1`](tools/release/README.md#windows).
+On first launch dove shows what it found on your machine; pick a provider under
 **Settings › Providers** (Ctrl+,) to give Flock a model. Environment variables such as
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
 

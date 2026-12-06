@@ -1,5 +1,7 @@
 # Push a tag vX.Y.Z (matching the workspace version) to publish dove for Apple
-# Silicon and Linux. Secrets and the signing setup: tools/release/README.md.
+# Silicon, Linux and Windows x64. Pull requests that touch the release tooling
+# build and smoke-test the Linux x86-64 and the Windows packages; they publish
+# nothing. Secrets and the signing setup: tools/release/README.md.
 name: Release
 
 on:
@@ -135,9 +137,63 @@ jobs:
           compression-level: 0
           if-no-files-found: error
 
+  windows:
+    name: Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # Only a release is signed: a pull request's build never sees the secrets.
+      AZURE_TENANT_ID: ${{ github.event_name == 'push' && secrets.AZURE_TENANT_ID || '' }}
+      AZURE_CLIENT_ID: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID || '' }}
+      AZURE_CLIENT_SECRET: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_SECRET || '' }}
+      AZURE_SIGNING_ENDPOINT: ${{ github.event_name == 'push' && secrets.AZURE_SIGNING_ENDPOINT || '' }}
+      AZURE_SIGNING_ACCOUNT: ${{ github.event_name == 'push' && secrets.AZURE_SIGNING_ACCOUNT || '' }}
+      AZURE_SIGNING_PROFILE: ${{ github.event_name == 'push' && secrets.AZURE_SIGNING_PROFILE || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Azure Trusted Signing
+        if: env.AZURE_CLIENT_ID != ''
+        run: |
+          $client = Join-Path $env:RUNNER_TEMP 'signing-client'
+          Invoke-WebRequest https://www.nuget.org/api/v2/package/Microsoft.ArtifactSigning.Client/1.0.151 -OutFile "$client.zip"
+          Expand-Archive "$client.zip" $client
+          $metadata = Join-Path $env:RUNNER_TEMP 'signing-metadata.json'
+          @{
+            Endpoint = $env:AZURE_SIGNING_ENDPOINT
+            CodeSigningAccountName = $env:AZURE_SIGNING_ACCOUNT
+            CertificateProfileName = $env:AZURE_SIGNING_PROFILE
+            # Sign in with AZURE_TENANT_ID, AZURE_CLIENT_ID and AZURE_CLIENT_SECRET, nothing else.
+            ExcludeCredentials = @(
+              'ManagedIdentityCredential', 'WorkloadIdentityCredential', 'SharedTokenCacheCredential',
+              'VisualStudioCredential', 'VisualStudioCodeCredential', 'AzureCliCredential',
+              'AzurePowerShellCredential', 'AzureDeveloperCliCredential', 'InteractiveBrowserCredential'
+            )
+          } | ConvertTo-Json | Set-Content $metadata
+          "WINDOWS_SIGNING_DLIB=$client\bin\x64\Azure.CodeSigning.Dlib.dll" >>$env:GITHUB_ENV
+          "WINDOWS_SIGNING_METADATA=$metadata" >>$env:GITHUB_ENV
+
+      - name: Build the setup and the zips
+        run: tools/release/bundle-windows.ps1
+
+      - name: Smoke-test them - install, upgrade, uninstall
+        run: tools/release/windows/smoke-test.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            target/windows/dove-*-x64-setup.exe
+            target/windows/dove-*-x64.zip
+            target/windows/dove-*-x64.pdb.zip
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push'
-    needs: [macos, linux]
+    needs: [macos, linux, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
