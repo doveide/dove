@@ -261,7 +261,7 @@ impl AgentStore {
     /// Start a Flock session in `cwd`. The session exists at once; one
     /// that can't start shows as `Status::Failed` with a notice.
     pub fn start(&mut self, agent: &AgentInfo, cwd: PathBuf, cx: &mut Context<Self>) -> Entity<AgentSession> {
-        self.start_session(agent, cwd, None, None, cx)
+        self.start_session(agent, cwd, None, None, false, cx)
     }
 
     /// [`Self::start`], reopening the saved session `resume` (Flock's, by
@@ -273,7 +273,22 @@ impl AgentStore {
         resume: Option<Arc<str>>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        self.start_session(agent, cwd, resume, None, cx)
+        self.start_session(agent, cwd, resume, None, false, cx)
+    }
+
+    /// [`Self::start_resumed`] for a block dove reopens by itself (the chat
+    /// its saved layout names): with Settings › Models & roles › Resume
+    /// interrupted agents on, what dove's closing cut off goes on without
+    /// being asked.
+    pub fn start_restored(
+        &mut self,
+        agent: &AgentInfo,
+        cwd: PathBuf,
+        resume: Option<Arc<str>>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentSession> {
+        let resumes_itself = resume.is_some() && crate::settings::Settings::load().resume_interrupted_agents;
+        self.start_session(agent, cwd, resume, None, resumes_itself, cx)
     }
 
     /// [`Self::start`] on the Flock flow `flow` rather than the one the
@@ -285,7 +300,7 @@ impl AgentStore {
         flow: FlowChoice,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        self.start_session(agent, cwd, None, Some(flow), cx)
+        self.start_session(agent, cwd, None, Some(flow), false, cx)
     }
 
     fn start_session(
@@ -294,10 +309,15 @@ impl AgentStore {
         cwd: PathBuf,
         resume: Option<Arc<str>>,
         flow: Option<FlowChoice>,
+        resumes_itself: bool,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
         let capture = self.capture.clone();
-        let session = cx.new(|cx| AgentSession::new(agent.clone(), cwd, resume, flow, capture, cx));
+        let session = cx.new(|cx| {
+            let mut session = AgentSession::new(agent.clone(), cwd, resume, flow, capture, cx);
+            session.resumes_itself = resumes_itself;
+            session
+        });
         let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
             match event {
                 AgentSessionEvent::Activity => {
@@ -335,7 +355,8 @@ impl AgentStore {
         session
     }
 
-    /// End `session` and drop it from the list. Its backend gets `Close`.
+    /// End `session` on purpose and drop it from the list: its backend
+    /// stops what runs, then closes (so nothing reopens as interrupted).
     pub fn close(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) {
         let id = session.entity_id();
         let before = self.sessions.len();
@@ -481,6 +502,11 @@ pub(crate) fn automation_state(cx: &App) -> serde_json::Value {
                 "cwd": session.cwd(),
                 "status": format!("{:?}", session.status()),
                 "busy": session.is_busy(),
+                "subagents": session
+                    .subagents()
+                    .iter()
+                    .map(|agent| serde_json::json!([agent.name, format!("{:?}", agent.status)]))
+                    .collect::<Vec<_>>(),
                 "flow": flow,
             })
         })
@@ -661,6 +687,10 @@ pub struct AgentSession {
     /// Guards drafted from the user's corrections, oldest first (where they
     /// stand now is the [`GuardLibrary`](crate::guards::GuardLibrary)'s).
     suggestions: Vec<GuardSuggestion>,
+    /// dove reopened this chat by itself and the user has interrupted
+    /// sessions resume by themselves: once it reports
+    /// [`Status::Interrupted`], it is resumed (once).
+    resumes_itself: bool,
     events_task: Option<Task<()>>,
 }
 
@@ -782,6 +812,7 @@ impl AgentSession {
             flow: None,
             guards: Vec::new(),
             suggestions: Vec::new(),
+            resumes_itself: false,
             events_task: None,
         }
     }
@@ -1284,14 +1315,46 @@ impl AgentSession {
         self.pending_composer_text.take()
     }
 
+    /// What dove's closing cut off, while the session waits to be resumed;
+    /// `None` once it goes on.
+    pub fn interruption(&self) -> Option<Interruption> {
+        (self.status == Status::Interrupted && !self.prompt_pending && self.is_live()).then(|| Interruption {
+            agents: self.subagents.iter().filter(|agent| agent.status == Status::Interrupted).count(),
+        })
+    }
+
+    /// Go on from where dove's closing stopped the session: its own turn
+    /// and every agent under it, in one action.
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        self.resume_core();
+        self.flush(cx);
+    }
+
+    fn resume_core(&mut self) {
+        if self.interruption().is_some() && self.send_core(Command::Resume) {
+            // Until the backend answers, as after a prompt.
+            self.prompt_pending = true;
+            self.outbox.push(AgentSessionEvent::StatusChanged);
+        }
+    }
+
     /// Close the backend and stop listening to it.
     fn shut_down(&mut self, cx: &mut Context<Self>) {
         self.events_task = None;
-        if self.session.take().is_some() && !matches!(self.status, Status::Failed(_)) {
+        if self.end_core() && !matches!(self.status, Status::Failed(_)) {
             self.status = Status::Exited;
             cx.emit(AgentSessionEvent::StatusChanged);
             cx.notify();
         }
+    }
+
+    /// End the backend on purpose: what runs is stopped first, so it is not
+    /// taken for work dove's closing cut off (dropping the session alone is
+    /// what dove quitting does). False when there was none.
+    fn end_core(&mut self) -> bool {
+        let Some(session) = self.session.take() else { return false };
+        let _ = session.send(Command::Cancel);
+        true
     }
 
     /// Emit what the outbox holds and redraw.
@@ -1537,7 +1600,17 @@ impl AgentSession {
     fn apply(&mut self, event: Event, added_from: usize) -> Applied {
         let mut applied = Applied::default();
         match event {
-            Event::Status(status) => applied = self.set_status(status),
+            Event::Status(status) => {
+                applied = self.set_status(status);
+                // A chat dove reopened by itself goes on by itself when the
+                // user set it so: once, as it reopens.
+                if self.status != Status::Starting
+                    && std::mem::take(&mut self.resumes_itself)
+                    && self.status == Status::Interrupted
+                {
+                    self.resume_core();
+                }
+            }
             Event::ItemAdded(item) => {
                 if let Some(&ix) = self.index.get(item.id()) {
                     applied.activity = self.replace_item(ix, item, added_from);
@@ -1857,14 +1930,42 @@ pub fn is_running(status: &Status) -> bool {
 }
 
 /// The colour `design/NOTES.md` gives a status: clay while working, amber
-/// when it needs you, green when done, red when failed.
+/// when it needs you (an interrupted one waits for your Resume), green when
+/// done, red when failed.
 pub fn status_color(status: &Status, t: &Tokens) -> Hsla {
     match status {
         Status::Starting | Status::Working => t.accent,
-        Status::NeedsYou => t.warning,
+        Status::NeedsYou | Status::Interrupted => t.warning,
         Status::Done => t.status_done,
         Status::Failed(_) => t.danger,
         Status::Idle | Status::Exited => t.text_muted,
+    }
+}
+
+/// What dove's closing cut off in a session that waits to be resumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interruption {
+    /// How many of its agents were cut off with it.
+    pub agents: usize,
+}
+
+impl Interruption {
+    /// What happened, for the line that offers Resume.
+    pub fn line(self) -> String {
+        match self.agents {
+            0 => "Interrupted when dove closed".into(),
+            1 => "Interrupted when dove closed, with 1 agent at work".into(),
+            count => format!("Interrupted when dove closed, with {count} agents at work"),
+        }
+    }
+
+    /// What Resume does: one action for the session and its agents.
+    pub fn hint(self) -> String {
+        match self.agents {
+            0 => "Go on from where it stopped".into(),
+            1 => "Go on from where it stopped, with its agent".into(),
+            count => format!("Go on from where it stopped, with its {count} agents"),
+        }
     }
 }
 
@@ -2654,6 +2755,89 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(shown, ["first", "second", "third"]);
+    }
+
+    fn worker(name: &str, status: Status) -> Subagent {
+        Subagent {
+            id: name.into(),
+            name: name.into(),
+            task: "t".into(),
+            status,
+            usage: Usage::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: None,
+            node: None,
+        }
+    }
+
+    #[test]
+    fn an_interrupted_session_waits_for_one_resume() {
+        let (mut session, sent) = live_session();
+        let workers = vec![
+            worker("W1", Status::Interrupted),
+            worker("W2", Status::Interrupted),
+            worker("Old", Status::Done),
+        ];
+        deliver(&mut session, vec![Event::Subagents(workers), Event::Status(Status::Interrupted)]);
+        // Off (the default): nothing goes on until the user says so.
+        assert!(sent_texts(&sent).is_empty());
+        let cut = session.interruption().expect("it offers to resume");
+        assert_eq!(cut, Interruption { agents: 2 });
+        assert_eq!(cut.line(), "Interrupted when dove closed, with 2 agents at work");
+        assert_eq!(cut.hint(), "Go on from where it stopped, with its 2 agents");
+        assert!(!session.is_working(), "interrupted is not at work, nor failed");
+
+        // One command for the session and its workers; asked twice, it goes once.
+        session.resume_core();
+        session.resume_core();
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        assert_eq!(session.interruption(), None, "the offer is taken");
+        // A prompt typed before the backend answers waits its turn.
+        session.submit_core("and then this".into(), Vec::new());
+        assert!(sent_texts(&sent).is_empty());
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        assert_eq!(session.interruption(), None);
+
+        // Nothing to resume in a session that is not interrupted.
+        let (mut idle, sent) = live_session();
+        deliver(&mut idle, vec![Event::Status(Status::Idle)]);
+        idle.resume_core();
+        assert!(sent_texts(&sent).is_empty());
+        assert_eq!(Interruption { agents: 0 }.line(), "Interrupted when dove closed");
+        assert_eq!(Interruption { agents: 1 }.hint(), "Go on from where it stopped, with its agent");
+    }
+
+    #[test]
+    fn a_chat_dove_reopened_resumes_by_itself_only_when_set_and_only_once() {
+        // Set: as soon as the reopened chat says it was interrupted.
+        let (mut session, sent) = live_session();
+        session.resumes_itself = true;
+        deliver(&mut session, vec![Event::Status(Status::Starting)]);
+        assert!(sent_texts(&sent).is_empty());
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert_eq!(sent_texts(&sent), ["Resume"]);
+        assert_eq!(session.interruption(), None);
+
+        // A chat that reopened idle has nothing to go on with; what happens
+        // to it later is not dove's reopening any more.
+        let (mut session, sent) = live_session();
+        session.resumes_itself = true;
+        deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        deliver(&mut session, vec![Event::Status(Status::Interrupted)]);
+        assert!(sent_texts(&sent).is_empty());
+        assert!(session.interruption().is_some(), "it waits for the user instead");
+    }
+
+    #[test]
+    fn ending_a_session_on_purpose_stops_it_before_it_closes() {
+        let (mut session, sent) = live_session();
+        assert!(session.end_core());
+        // Close alone is dove going away: what ran would reopen interrupted.
+        assert_eq!(sent_texts(&sent), ["Cancel", "Close"]);
+        assert!(!session.end_core(), "nothing left to end");
     }
 
     #[test]

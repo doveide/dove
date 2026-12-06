@@ -20,8 +20,8 @@ const LINE_MAX: usize = 120;
 pub enum Phase {
     /// Starting or at work.
     Running,
-    /// Blocked: on you (an approval) or on other agents (`wait_agents`,
-    /// `inbox`, `ask_agent`).
+    /// Blocked: on you (an approval, or a Resume after dove's closing cut
+    /// it off) or on other agents (`wait_agents`, `inbox`, `ask_agent`).
     Waiting,
     /// Finished, failed or stopped.
     Done,
@@ -44,6 +44,8 @@ pub enum WorkerChip {
     Done,
     Failed,
     Stopped,
+    /// dove closed while it worked: it goes on when its lead is resumed.
+    Interrupted,
 }
 
 impl WorkerChip {
@@ -61,6 +63,7 @@ impl WorkerChip {
             Self::Done => "done",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
         }
     }
 
@@ -69,7 +72,7 @@ impl WorkerChip {
     pub fn color(self, t: &Tokens) -> Hsla {
         match self {
             Self::Starting | Self::Working | Self::Editing | Self::Running | Self::Reading => t.accent,
-            Self::Tests | Self::Review => t.warning,
+            Self::Tests | Self::Review | Self::Interrupted => t.warning,
             Self::Done => t.status_done,
             Self::Failed => t.danger,
             Self::Waiting | Self::Stopped => t.text_muted,
@@ -215,6 +218,8 @@ fn state(agent: &Subagent) -> (Phase, WorkerChip) {
         Status::Starting => (Phase::Running, WorkerChip::Starting),
         Status::NeedsYou => (Phase::Waiting, WorkerChip::Review),
         Status::Done => (Phase::Done, WorkerChip::Done),
+        // Not finished: it stays listed until it goes on.
+        Status::Interrupted => (Phase::Waiting, WorkerChip::Interrupted),
         Status::Failed(_) => (Phase::Done, WorkerChip::Failed),
         Status::Idle | Status::Exited => (Phase::Done, WorkerChip::Stopped),
         Status::Working => match agent.activity.as_deref().map(Call::parse) {
@@ -294,6 +299,7 @@ fn line(agent: &Subagent, chip: WorkerChip, messages: &[FlockMessage]) -> String
             return result.map_or_else(|| "done".into(), clip);
         }
         Status::Idle | Status::Exited => return "stopped".into(),
+        Status::Interrupted => return "interrupted · resumes with its lead".into(),
         Status::Starting => return "starting…".into(),
         Status::NeedsYou | Status::Working => {}
     }

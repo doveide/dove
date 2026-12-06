@@ -206,7 +206,9 @@ fn session_state(session: &AgentSession) -> AgentState {
 fn status_state(status: &Status) -> AgentState {
     match status {
         Status::Starting => AgentState::Starting,
-        Status::Idle => AgentState::Idle,
+        // Interrupted is no failure: the row is idle, and its line says
+        // what happened and that it waits for Resume.
+        Status::Idle | Status::Interrupted => AgentState::Idle,
         Status::Working => AgentState::Working,
         Status::NeedsYou => AgentState::NeedsYou,
         Status::Done => AgentState::Done,

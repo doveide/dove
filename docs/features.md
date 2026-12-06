@@ -547,8 +547,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   into a window of its own.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
-  replay from `dove.db` and the chat goes on where it was (a turn dove closed during says it
-  was interrupted; its agents show as interrupted). The block's ⋯ menu ("Chat history",
+  replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
+  interrupted, see below). The block's ⋯ menu ("Chat history",
   also in the palette) and `/resume` typed in the composer (`/resume text` filters as you
   type, Enter opens the highlighted chat) list the project's earlier Flock chats, newest
   first: title (else the first prompt), last activity, model and message count, with a
@@ -561,6 +561,21 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   stays in the history. A restored or emptied block starts Flock at once, as a new
   block does, so the model pill and mode switch work before the first prompt; a reopened
   transcript's ages read from when its messages were sent.
+- **Interrupted sessions** — a session that was working when dove closed or crashed is not a
+  failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
+  in the Flock card, the Running agents popover, the Agents manager and the Orchestration
+  view; never "failed", and no failure notification). **Resume** is one action on the
+  session, offered in a line over its composer, on its row of the popover and in the manager's
+  details (on a worker's too, where it resumes the lead): the lead's turn goes on from its
+  saved transcript with nothing new asked, and every agent that was running goes on from its
+  own transcript with the assignment it had and the tasks it held, each bringing back the
+  agents it had started itself. Sending a message instead takes the chat on by hand: the
+  lead is told which agents were cut off and can revive them, and Resume is not offered
+  again. What you stopped yourself (Stop, closing the block, Kill) stays stopped. Settings ›
+  Models & roles › **Resume interrupted agents** (`resume_interrupted_agents` in
+  `settings.json`, off by default) resumes them without asking as soon as dove reopens their
+  chat. A chat on a flow that runs without a lead can't go on from where it stopped; it says
+  so, and the prompt runs it again.
 - **Flock card** — while agents run, the chat shows a row per working agent (name, role,
   what it is doing, a status chip, how long it has run; nested agents indented), the
   finished ones on one line beside the latest agent message (a result reads as its first

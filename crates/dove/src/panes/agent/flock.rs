@@ -133,6 +133,8 @@ pub(crate) enum Chip {
     /// Needs you: a Review pill.
     Review,
     Failed,
+    /// dove closed while it worked: it goes on when the session is resumed.
+    Interrupted,
     Done,
 }
 
@@ -169,6 +171,7 @@ fn chip(agent: &Subagent) -> Chip {
     match &agent.status {
         Status::NeedsYou => Chip::Review,
         Status::Failed(_) => Chip::Failed,
+        Status::Interrupted => Chip::Interrupted,
         Status::Done | Status::Idle | Status::Exited => Chip::Done,
         Status::Starting | Status::Working => {
             let activity = agent.activity.as_deref().map(first_line).unwrap_or_default();
@@ -183,7 +186,7 @@ fn chip(agent: &Subagent) -> Chip {
     }
 }
 
-/// Finished: done, idle or exited (failed ones keep a row).
+/// Finished: done, idle or exited (failed and interrupted ones keep a row).
 fn finished(status: &Status) -> bool {
     matches!(status, Status::Done | Status::Idle | Status::Exited)
 }
@@ -539,7 +542,9 @@ impl AgentPanel {
         let (live, rows, spans, done, board, message, messages, elapsed, total) = {
             let session = session.read(cx);
             let subagents = session.subagents();
-            let live = running_workers(subagents) > 0;
+            // Agents dove's closing cut off are not finished: the card stays
+            // open on them until they go on.
+            let live = running_workers(subagents) > 0 || subagents.iter().any(|agent| agent.status == Status::Interrupted);
             let rows = rows(subagents, !live && self.flock.expanded);
             let spans: HashMap<Arc<str>, (Instant, Option<Instant>)> = subagents
                 .iter()
@@ -682,9 +687,16 @@ impl AgentPanel {
                 .into_any_element();
         }
 
-        let working = total - done.len() - rows.iter().filter(|(row, motion)| row.chip == Chip::Failed && !is_leaving(*motion)).count();
-        let failed = rows.iter().filter(|(row, motion)| row.chip == Chip::Failed && !is_leaving(*motion)).count();
-        let mut subtitle = vec![format!("{working} working")];
+        let count = |chip: Chip| rows.iter().filter(|(row, motion)| row.chip == chip && !is_leaving(*motion)).count();
+        let (failed, interrupted) = (count(Chip::Failed), count(Chip::Interrupted));
+        let working = total - done.len() - failed - interrupted;
+        let mut subtitle = Vec::new();
+        if working > 0 || interrupted == 0 {
+            subtitle.push(format!("{working} working"));
+        }
+        if interrupted > 0 {
+            subtitle.push(format!("{interrupted} interrupted"));
+        }
         if !done.is_empty() {
             subtitle.push(format!("{} done", done.len()));
         }
@@ -1193,7 +1205,8 @@ fn message_text(message: Option<&MessageLine>, t: &Tokens) -> AnyElement {
 }
 
 /// The chip of a row's status: working (clay), tests (amber), waiting
-/// (blue), a Review pill when it needs you, failed (red), done (green).
+/// (blue), a Review pill when it needs you, failed (red), interrupted
+/// (amber: it waits for Resume), done (green).
 fn status_chip(chip: Chip, t: &Tokens) -> Div {
     let (label, color, dot) = match chip {
         Chip::Working => ("working", t.accent, true),
@@ -1201,6 +1214,7 @@ fn status_chip(chip: Chip, t: &Tokens) -> Div {
         Chip::Waiting => ("waiting", t.link, true),
         Chip::Review => ("Review", t.warning, false),
         Chip::Failed => ("failed", t.danger, true),
+        Chip::Interrupted => ("interrupted", t.warning, true),
         Chip::Done => ("done", t.status_done, true),
     };
     h_flex()

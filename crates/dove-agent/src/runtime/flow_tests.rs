@@ -659,3 +659,87 @@ fn many_agents_near_the_limit_overshoot_it_by_at_most_one_request() {
     });
     assert!(cost.is_some_and(|cost| cost <= 6.0 + REQUEST_USD + 1e-9), "{cost:?}");
 }
+
+/// The team flow's Researcher (`Mid`) starts a Helper (`Sub`) of its own
+/// and both wait. Back after dove closed, `Sub` hands in, and `Mid` hands in
+/// once it has read that.
+fn nested(ctx: &Context) -> (Vec<Content>, StopReason) {
+    let users = user_texts(ctx);
+    let back = users.iter().any(|user| user.starts_with("dove closed while you were working"));
+    let done = results(ctx);
+    let read = |words: &str| users.iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
+    match me(ctx).as_str() {
+        "Flock" if done.is_empty() => {
+            tool("task", json!({ "context": "", "tasks": [{ "agent": "researcher", "task": "dig", "name": "Mid" }] }))
+        },
+        "Sub" if back => tool("yield", json!({ "result": "Sub went on" })),
+        "Mid" if back && read("Sub went on") => tool("yield", json!({ "result": "Mid went on, with Sub's part" })),
+        "Mid" if !done.iter().any(|(tool, _, _)| tool == "task") => {
+            tool("task", json!({ "context": "", "tasks": [{ "task": "dig deeper", "name": "Sub" }] }))
+        },
+        "Mid" | "Sub" => tool("inbox", json!({ "wait_seconds": 60 })),
+        _ => say("ok"),
+    }
+}
+
+/// One Resume on the session brings back the whole tree, in a user's flow
+/// too: the lead starts its own agent again, and that agent the one it had
+/// started itself, whose result goes to it as before.
+#[test]
+fn a_resumed_agent_brings_back_the_agent_it_had_started() {
+    let dir = scratch();
+    let path = team_flow(&dir, 2);
+    let mut first = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, nested);
+    first.until_idle();
+    first.prompt("go");
+    first.until("both wait", |event| {
+        matches!(event, Event::Subagents(list) if list.len() == 2
+            && list.iter().all(|agent| agent.activity.as_deref().is_some_and(|activity| activity.starts_with("inbox"))))
+    });
+    // Each call is saved right after it shows; then its wait starts.
+    std::thread::sleep(Duration::from_millis(300));
+    let session = first
+        .seen
+        .iter()
+        .find_map(|event| match event {
+            Event::SessionId(id) => Some(id.clone()),
+            _ => None,
+        })
+        .expect("the session has an id");
+    // dove goes away mid-run; its profile stays.
+    first.dir = std::env::temp_dir().join("dove-flow-nonexistent");
+    drop(first);
+
+    let mut second = Harness::start(dir, None, Some(session), nested);
+    second.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
+    assert!(matches!(second.seen.last(), Some(Event::Status(Status::Interrupted))), "{:?}", second.seen.last());
+    let listed = second
+        .seen
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Subagents(list) => Some(list.clone()),
+            _ => None,
+        })
+        .expect("its agents are listed again");
+    let sub = listed.iter().find(|agent| &*agent.id == "Sub").expect("Sub is listed");
+    assert_eq!((&sub.status, sub.parent.as_deref()), (&Status::Interrupted, Some("Mid")), "under the agent that started it");
+
+    second.send(Command::Resume);
+    second.until("the end", |event| matches!(event, Event::Status(Status::Done)));
+    // The lead is told of its own agent only; Mid of the one it had started.
+    let lead = second.requests_of("Flock");
+    let note = user_texts(&lead[0]).into_iter().find(|user| user.contains("reason=\"resumed\"")).expect("the lead is told");
+    assert!(note.contains("@Mid goes on") && !note.contains("@Sub"), "{note}");
+    let mid = second.requests_of("Mid");
+    let told = user_texts(&mid[0]).pop().unwrap();
+    assert!(told.contains("@Sub goes on too, from where you had started it"), "{told}");
+    assert_eq!(second.requests_of("Sub").len(), 1, "started again once, by Mid");
+    // Sub's result went to Mid, and Mid's to the lead.
+    let read = |ctx: &Context, words: &str| {
+        user_texts(ctx).iter().any(|user| user.contains(words)) || results(ctx).iter().any(|(_, text, _)| text.contains(words))
+    };
+    assert!(read(mid.last().unwrap(), "Sub went on"), "Mid read Sub's result");
+    assert!(read(lead.last().unwrap(), "Mid went on, with Sub's part"), "the lead read Mid's result");
+    assert!(!lead.iter().any(|ctx| read(ctx, "from=\"Sub\"")), "Sub's result is none of the lead's");
+}

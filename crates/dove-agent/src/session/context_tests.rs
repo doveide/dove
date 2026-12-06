@@ -139,6 +139,18 @@ fn interrupted_turns() {
     assert!(!interrupted(vec![message(user("hi")), aborted, message(tool_result("c", "aborted"))]));
     let failed = message(assistant_with(vec![text_block("half")], StopReason::Error, Usage::default()));
     assert!(!interrupted(vec![message(user("hi")), failed]));
+
+    // A turn that ended on purpose says so where its messages can't: stopped
+    // while a call ran, or done on a reply that only made calls.
+    let ended = || EntryBody::Custom { custom_type: TURN_END.into(), data: json!(null) };
+    assert!(!interrupted(vec![message(user("hi")), calls(), message(tool_result("c", "stopped")), ended()]));
+    assert!(!interrupted(vec![message(user("hi")), ended(), EntryBody::ModelChange { model: "a/b".into() }]));
+    // What came after it is a turn of its own; dove's other records and a
+    // note the model reads don't end one.
+    assert!(interrupted(vec![message(user("hi")), calls(), message(tool_result("c", "out")), ended(), message(user("more"))]));
+    let image = EntryBody::Custom { custom_type: "dove_image".into(), data: json!({}) };
+    let note = EntryBody::CustomMessage { custom_type: "dove_resumed".into(), content: "go on".into() };
+    assert!(interrupted(vec![message(user("hi")), calls(), message(tool_result("c", "out")), image, note]));
 }
 
 #[test]

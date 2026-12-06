@@ -159,11 +159,21 @@ fn replayable(messages: Vec<Message>) -> Vec<Message> {
     kept
 }
 
+/// dove's record ([`EntryBody::Custom`]) that a turn ended on purpose
+/// where its messages alone would read as cut off: it was stopped, it
+/// failed, or it finished on a reply that made calls.
+pub const TURN_END: &str = "dove_turn_end";
+
 /// Whether the branch ends in a turn that was cut off (dove closed while
-/// it ran): an unanswered prompt, or tool calls whose next step never came.
+/// it ran): an unanswered prompt, or tool calls whose next step never came,
+/// with no [`TURN_END`] after them.
 pub fn interrupted_turn(branch: &[Entry]) -> bool {
     for entry in branch.iter().rev() {
-        let EntryBody::Message { message } = &entry.body else { continue };
+        let message = match &entry.body {
+            EntryBody::Custom { custom_type, .. } if custom_type == TURN_END => return false,
+            EntryBody::Message { message } => message,
+            _ => continue,
+        };
         match message {
             Message::User(_) => return true,
             Message::ToolResult(_) => {}

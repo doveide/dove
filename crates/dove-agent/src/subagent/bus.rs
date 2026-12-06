@@ -218,7 +218,9 @@ pub(crate) struct SavedAgent {
     pub agent: String,
     pub role: Option<String>,
     pub task: String,
-    /// `running`, `done`, `failed` or `interrupted`.
+    /// `running`, `done`, `failed`, `stopped` (on purpose: the user, its
+    /// lead or its parent's end) or `interrupted` (dove closed or crashed
+    /// while it ran: what `Command::Resume` brings back).
     pub status: String,
     /// Its last tool call's title.
     pub activity: Option<String>,
@@ -229,6 +231,9 @@ pub(crate) struct SavedAgent {
     pub preamble: Option<String>,
     /// The peers its prompt block named when it started, likewise.
     pub peers: Option<String>,
+    /// The agent that started it; `None`: the lead (and rows saved before
+    /// parents were kept).
+    pub parent: Option<String>,
 }
 
 /// How an agent left the run.
@@ -237,7 +242,9 @@ pub(crate) enum End {
     /// It yielded.
     Done,
     Failed,
-    /// Stopped before finishing (cancel, crash, its parent ended).
+    /// Stopped before finishing: on purpose (`stopped`) when it was told to
+    /// ([`Member::stop_descendants`], [`Member::stopping`]), else cut off
+    /// with the session (`interrupted`).
     Stopped,
 }
 
@@ -306,6 +313,7 @@ CREATE TABLE IF NOT EXISTS flock_agents (
     updated_at INTEGER NOT NULL,
     preamble   TEXT,
     peers      TEXT,
+    parent     TEXT,
     PRIMARY KEY (session_id, name)
 );
 
@@ -346,7 +354,7 @@ enum Mark {
 /// before its newer columns gets them in place.
 fn create_schema(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
-    for column in ["preamble", "peers"] {
+    for column in ["preamble", "peers", "parent"] {
         let present = db.prepare("SELECT 1 FROM pragma_table_info('flock_agents') WHERE name = ?1")?.exists([column])?;
         if !present {
             db.execute_batch(&format!("ALTER TABLE flock_agents ADD COLUMN {column} TEXT"))?;
@@ -526,13 +534,14 @@ impl Store {
 
     // ----- agents and their transcripts -----
 
-    /// An agent of the run started (or was revived): `running`.
-    fn agent_started(&self, session: &str, name: &str, agent: &str, role: Option<&str>, task: &str, at: i64) -> anyhow::Result<()> {
+    /// An agent of the run started (or was revived) under `parent` (`None`:
+    /// the lead): `running`.
+    fn agent_started(&self, session: &str, name: &str, agent: &str, role: Option<&str>, task: &str, parent: Option<&str>, at: i64) -> anyhow::Result<()> {
         self.db().execute(
-            "INSERT INTO flock_agents (session_id, name, agent, role, task, status, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6) \
-             ON CONFLICT (session_id, name) DO UPDATE SET agent = ?3, role = ?4, task = ?5, status = 'running', updated_at = ?6",
-            params![session, name, agent, role, task, at],
+            "INSERT INTO flock_agents (session_id, name, agent, role, task, status, updated_at, parent) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7) \
+             ON CONFLICT (session_id, name) DO UPDATE SET agent = ?3, role = ?4, task = ?5, status = 'running', updated_at = ?6, parent = ?7",
+            params![session, name, agent, role, task, at, parent],
         )?;
         Ok(())
     }
@@ -580,7 +589,7 @@ impl Store {
     fn saved_agents(&self, session: &str) -> anyhow::Result<Vec<SavedAgent>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT name, agent, role, task, status, activity, files, preamble, peers FROM flock_agents \
+            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent FROM flock_agents \
              WHERE session_id = ?1 ORDER BY updated_at",
         )?;
         let rows = statement.query_map([session], |row| {
@@ -594,6 +603,7 @@ impl Store {
                 files: row.get::<_, String>(6)?.lines().map(str::to_owned).collect(),
                 preamble: row.get(7)?,
                 peers: row.get(8)?,
+                parent: row.get(9)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -604,6 +614,17 @@ impl Store {
     fn interrupt_running(&self, session: &str, at: i64) -> anyhow::Result<()> {
         self.db().execute(
             "UPDATE flock_agents SET status = 'interrupted', updated_at = ?2 WHERE session_id = ?1 AND status = 'running'",
+            params![session, at],
+        )?;
+        Ok(())
+    }
+
+    /// Every `interrupted` agent of `session` is `stopped`: they went on
+    /// (each is `running` again once it starts), or the user went on
+    /// without them.
+    fn settle_interrupted(&self, session: &str, at: i64) -> anyhow::Result<()> {
+        self.db().execute(
+            "UPDATE flock_agents SET status = 'stopped', updated_at = ?2 WHERE session_id = ?1 AND status = 'interrupted'",
             params![session, at],
         )?;
         Ok(())
@@ -862,6 +883,10 @@ struct Seat {
     /// The Flock flow node it is a copy of (`None`: the conductor, or a
     /// session outside flows).
     node: Option<NodePath>,
+    /// Told to stop on purpose (the user's Stop, its lead's, its parent's
+    /// end): it ends `stopped`. Else an end before it finished is the
+    /// session's (dove closing): `interrupted`.
+    told_to_stop: bool,
     /// A teammate's agent (Live Share): mail goes to its relay.
     proxy: Option<Proxy>,
 }
@@ -874,8 +899,10 @@ struct Run {
     emit: Emit,
     /// Team channels (`#ui`) and their members.
     channels: BTreeMap<String, BTreeSet<u64>>,
-    /// What a resumed run found interrupted, and Live Share notices, for
-    /// the lead's next briefing.
+    /// What a resumed run found interrupted, for the lead's next briefing
+    /// (dropped when `Command::Resume` takes those agents up instead).
+    recovered: Option<String>,
+    /// Live Share notices, for the lead's next briefing.
     notice: Option<String>,
     /// Who may message whom (a user's Flock flow); `None`: anyone.
     talk: Option<Arc<TalkPolicy>>,
@@ -973,14 +1000,25 @@ impl Hub {
         }
         let resumed = session.is_some();
         let session = session.map_or_else(|| format!("run-{}", uuid::Uuid::now_v7()), str::to_owned);
-        let notice = if resumed { recover(&store, &session) } else { None };
-        let run = Run { session, store, emit, channels: BTreeMap::new(), notice, talk: None, flow_run: None, team: false, adopt: false };
+        let recovered = if resumed { recover(&store, &session) } else { None };
+        let run = Run {
+            session,
+            store,
+            emit,
+            channels: BTreeMap::new(),
+            recovered,
+            notice: None,
+            talk: None,
+            flow_run: None,
+            team: false,
+            adopt: false,
+        };
         // A team run waiting for a store takes this one: ids must be common.
         for team in st.runs.values_mut().filter(|run| run.adopt) {
             team.store = run.store.clone();
             team.adopt = false;
         }
-        if run.notice.is_some() {
+        if run.recovered.is_some() {
             emit_board(&run);
         }
         st.runs.insert(key, run);
@@ -1038,6 +1076,7 @@ impl Hub {
             seat.pending.clear();
             let name = seat.name.clone();
             let parent = seat.parent;
+            let told_to_stop = seat.told_to_stop;
             // The parent re-checks what it is waiting on (it may be idle
             // with nothing left running).
             if let Some(notify) = parent.and_then(|parent| st.seats.get(&parent)).and_then(|seat| seat.notify.clone()) {
@@ -1051,7 +1090,7 @@ impl Hub {
                     let number = parse_task_ref(&task.id).unwrap_or_default();
                     let note = match end {
                         End::Done => format!("Released: @{name} finished without marking it done."),
-                        End::Failed | End::Stopped => format!("interrupted: @{name} stopped before finishing"),
+                        End::Failed | End::Stopped => interrupted_note(&name),
                     };
                     if let Err(error) = store.set_task(session, number, TaskState::Open, None, Some(&note), now_ms()) {
                         log::warn!("flock: can't release {}: {error:#}", task.id);
@@ -1061,6 +1100,7 @@ impl Hub {
                 let status = match end {
                     End::Done => "done",
                     End::Failed => "failed",
+                    End::Stopped if told_to_stop => "stopped",
                     End::Stopped => "interrupted",
                 };
                 if let Err(error) = store.agent_ended(session, &name, status, now_ms()) {
@@ -1134,6 +1174,7 @@ impl Hub {
             store,
             emit: Arc::new(|_| {}),
             channels: BTreeMap::new(),
+            recovered: None,
             notice: None,
             talk: None,
             flow_run: None,
@@ -1265,6 +1306,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         waiting: 0,
         mail: 0,
         urgent: 0,
+        told_to_stop: false,
         node: None,
         proxy: None,
     }
@@ -1282,6 +1324,11 @@ fn status_name(seat: &Seat) -> &'static str {
     }
 }
 
+/// The note on a task whose holder `name` stopped before finishing it.
+fn interrupted_note(name: &str) -> String {
+    format!("interrupted: @{name} stopped before finishing")
+}
+
 /// A resumed run: agents the restart cut off are `interrupted`, and tasks
 /// still claimed (nobody is live yet) go back on the board. The notice for
 /// the lead's first briefing, when anything was interrupted.
@@ -1296,7 +1343,7 @@ fn recover(store: &Store, session: &str) -> Option<String> {
             continue;
         }
         let holder = task.claimed_by.as_deref().unwrap_or("?");
-        let note = format!("interrupted: @{holder} stopped before finishing");
+        let note = interrupted_note(holder);
         let number = parse_task_ref(&task.id).unwrap_or_default();
         match store.set_task(session, number, TaskState::Open, None, Some(&note), at) {
             Ok(()) => freed.push(format!("{} \"{}\" (was @{holder})", task.id, task.title)),
@@ -1843,12 +1890,96 @@ impl Member {
 
     /// This agent started (or was revived) on `task` as `agent`.
     pub fn record_start(&self, agent: &str, role: Option<&str>, task: &str) {
-        if let Err(error) =
-            self.with_run(|run| run.store.agent_started(&run.session, &self.name, agent, role, task, now_ms()))
-        {
+        let recorded = (|| {
+            let st = self.hub.lock();
+            let (_, run) = st.run_of(self.key)?;
+            // The lead's own agents have no parent to name.
+            let parent = st
+                .seat(self.key)
+                .and_then(|seat| seat.parent)
+                .and_then(|parent| st.seat(parent))
+                .filter(|parent| parent.parent.is_some())
+                .map(|parent| parent.name.clone());
+            run.store.agent_started(&run.session, &self.name, agent, role, task, parent.as_deref(), now_ms()).map_err(db_error)
+        })();
+        if let Err(error) = recorded {
             log::warn!("flock: can't record @{}: {error}", self.name);
         }
         self.hub.touch();
+    }
+
+    /// Every live agent below this one is told to stop on purpose (the
+    /// user's Stop, this agent's own end): each ends `stopped`, where an
+    /// agent cut off with the session ends `interrupted`.
+    pub fn stop_descendants(&self) {
+        let mut st = self.hub.lock();
+        let below: Vec<u64> = st.seats.keys().copied().filter(|key| st.live(*key) && st.descends_from(*key, self.key)).collect();
+        for key in below {
+            if let Some(seat) = st.seats.get_mut(&key) {
+                seat.told_to_stop = true;
+            }
+        }
+    }
+
+    /// This agent was told to stop on purpose (the user stopped its turn).
+    pub fn stopping(&self) {
+        if let Some(seat) = self.hub.lock().seats.get_mut(&self.key) {
+            seat.told_to_stop = true;
+        }
+    }
+
+    /// Whether it was told to stop on purpose ([`Self::stop_descendants`],
+    /// [`Self::stopping`]); else what ends it is the session's end.
+    pub fn told_to_stop(&self) -> bool {
+        self.hub.lock().seats.get(&self.key).is_some_and(|seat| seat.told_to_stop)
+    }
+
+    /// `Command::Resume` takes up what dove's closing cut off: the run's
+    /// `interrupted` agents, oldest change first. They are `stopped` from
+    /// here on (each is `running` again once it starts), and the briefing
+    /// that listed them for the lead to revive is dropped.
+    pub fn take_interrupted(&self) -> Vec<SavedAgent> {
+        let cut = self.saved_agents().into_iter().filter(|agent| agent.status == "interrupted").collect();
+        self.settle_interrupted();
+        let mut st = self.hub.lock();
+        if let Some(run) = st.seats.get(&self.key).map(|seat| seat.run)
+            && let Some(run) = st.runs.get_mut(&run)
+        {
+            run.recovered = None;
+        }
+        cut
+    }
+
+    /// The run's `interrupted` agents are `stopped`: the user went on
+    /// without them, so a later restart doesn't offer them again.
+    pub fn settle_interrupted(&self) {
+        if let Err(error) = self.with_run(|run| run.store.settle_interrupted(&run.session, now_ms())) {
+            log::warn!("flock: can't settle the interrupted agents: {error}");
+        }
+    }
+
+    /// This agent goes on after dove's closing cut it off: the tasks it
+    /// held then (opened again by [`recover`]) are its own again.
+    pub fn reclaim(&self) {
+        let reclaimed = self.with_run(|run| {
+            let freed = interrupted_note(&self.name);
+            let mut any = false;
+            for task in run.store.tasks(&run.session)? {
+                if task.status == TaskState::Open && task.note.as_deref() == Some(freed.as_str()) {
+                    let number = parse_task_ref(&task.id).unwrap_or_default();
+                    let note = format!("@{} went on with it when dove reopened", self.name);
+                    run.store.set_task(&run.session, number, TaskState::Claimed, Some(&self.name), Some(&note), now_ms())?;
+                    any = true;
+                }
+            }
+            if any {
+                emit_board(run);
+            }
+            Ok(())
+        });
+        if let Err(error) = reclaimed {
+            log::warn!("flock: can't give @{} its tasks back: {error}", self.name);
+        }
     }
 
     /// The preamble it runs with, kept so that a revival runs with the same.
@@ -1991,12 +2122,16 @@ impl Member {
         }
     }
 
-    /// What a resumed run found interrupted; the lead's, once.
+    /// What a resumed run found interrupted, then Live Share's notices;
+    /// the lead's, once.
     fn take_notice(&self) -> Option<String> {
         let mut st = self.hub.lock();
-        let seat = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?;
-        let run = seat.run;
-        st.runs.get_mut(&run)?.notice.take()
+        let run = st.seats.get(&self.key).filter(|seat| seat.parent.is_none())?.run;
+        let run = st.runs.get_mut(&run)?;
+        match (run.recovered.take(), run.notice.take()) {
+            (Some(recovered), Some(notice)) => Some(format!("{recovered}\n{notice}")),
+            (recovered, notice) => recovered.or(notice),
+        }
     }
 
     fn mail_briefing(&self) -> Option<String> {

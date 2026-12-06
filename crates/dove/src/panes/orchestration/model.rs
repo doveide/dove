@@ -24,6 +24,8 @@ pub(crate) enum Phase {
     /// `ask_agent`).
     Waiting,
     Starting,
+    /// dove closed while it worked: it goes on when its session is resumed.
+    Interrupted,
     Failed,
     Done,
 }
@@ -37,6 +39,7 @@ impl Phase {
             Phase::Tests => "tests",
             Phase::Waiting => "waiting",
             Phase::Starting => "starting",
+            Phase::Interrupted => "interrupted",
             Phase::Failed => "failed",
             Phase::Done => "done",
         }
@@ -44,7 +47,7 @@ impl Phase {
 
     /// Still at it (its bar or span runs on).
     pub fn running(self) -> bool {
-        !matches!(self, Phase::Failed | Phase::Done)
+        !matches!(self, Phase::Interrupted | Phase::Failed | Phase::Done)
     }
 }
 
@@ -53,6 +56,7 @@ pub(crate) fn phase(agent: &Subagent) -> Phase {
     match &agent.status {
         Status::NeedsYou => Phase::NeedsYou,
         Status::Failed(_) => Phase::Failed,
+        Status::Interrupted => Phase::Interrupted,
         Status::Done | Status::Idle | Status::Exited => Phase::Done,
         Status::Starting => Phase::Starting,
         Status::Working => {
@@ -153,7 +157,7 @@ pub(crate) fn progress(agent: &Subagent, board: &[BoardTask]) -> Progress {
         return Progress::Fraction(score / total as f32);
     }
     match phase {
-        Phase::Waiting | Phase::Starting | Phase::Failed => Progress::Fraction(0.),
+        Phase::Waiting | Phase::Starting | Phase::Interrupted | Phase::Failed => Progress::Fraction(0.),
         _ => Progress::Busy,
     }
 }

@@ -913,7 +913,8 @@ fn a_stopped_worker_is_revived_after_a_restart_with_its_own_history() {
     drop(first);
 
     let mut second = Harness::open(dir, None, Some(session.to_string().into()), revival, lead_tools);
-    second.until_status(Status::Idle);
+    // The digger is offered for Resume; the user types instead.
+    second.until_status(Status::Interrupted);
     second.send(Command::Prompt { text: "continue".into(), attachments: Vec::new() });
     second.until_status(Status::Done);
     let lead = second.requests().into_iter().find(|ctx| me(ctx).starts_with("Flock")).unwrap();
@@ -1126,4 +1127,190 @@ fn a_helpers_request_starts_with_its_leads_static_and_project_blocks() {
     let (last, listed) = helper.tools.split_last().expect("the helper's tools");
     assert_eq!(last.name, "yield");
     assert_eq!(lead.tools[..], listed[..], "the lead's tool list, byte for byte");
+}
+
+/// A lead that hands two digs out, then (`lead_waits`) waits for mail in the
+/// same turn; its workers wait for mail too. Back after dove closed, a
+/// worker hands in what it remembers.
+fn dig(lead_waits: bool) -> impl Fn(&Context) -> (Vec<Content>, StopReason) + Send + Sync + 'static {
+    move |ctx| {
+        let users = user_texts(ctx);
+        match me(ctx).as_str() {
+            name @ ("W1" | "W2") if users.last().is_some_and(|u| u.starts_with("dove closed while you were working")) => {
+                let remembered = users.first().is_some_and(|u| u.starts_with("Your assignment:\n\ndig "));
+                tool("yield", json!({ "result": format!("{name} went on; remembers its assignment: {remembered}") }))
+            },
+            "W1" | "W2" => tool("inbox", json!({ "wait_seconds": 60 })),
+            _ if !ran(ctx, "task") => {
+                tool("task", json!({ "context": "", "tasks": [{ "name": "W1", "task": "dig one" }, { "name": "W2", "task": "dig two" }] }))
+            },
+            _ if lead_waits && !ran(ctx, "inbox") => tool("inbox", json!({ "wait_seconds": 60 })),
+            _ => say("ok"),
+        }
+    }
+}
+
+/// A session of [`dig`] with both workers waiting (and the lead, when it
+/// does), and its id.
+fn digging(dir: &std::path::Path, lead_waits: bool) -> (Harness, Arc<str>) {
+    let mut h = Harness::start(dir.to_path_buf(), None, dig(lead_waits), lead_tools);
+    h.owns_dir = false;
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until("both workers wait", |e| {
+        matches!(e, Event::Subagents(list) if list.len() == 2
+            && list.iter().all(|s| s.activity.as_deref().is_some_and(|a| a.starts_with("inbox"))))
+    });
+    // The lead's second request: its wait for mail, or the end of its turn.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.requests().iter().filter(|ctx| me(ctx).starts_with("Flock")).count() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Each call is saved right after it shows; then its wait starts.
+    std::thread::sleep(Duration::from_millis(300));
+    let session = h.sessions.list_recent(&dir.join("project"), 1).unwrap()[0].id.to_string().into();
+    (h, session)
+}
+
+fn notices(h: &Harness) -> Vec<String> {
+    h.seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::ItemAdded(Item::Notice { text, .. }) => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The status a reopened session settles in: the first after `Starting`.
+fn reopened(h: &mut Harness) -> Status {
+    match h.until("the reopened session's status", |e| matches!(e, Event::Status(status) if *status != Status::Starting)) {
+        Event::Status(status) => status,
+        _ => unreachable!(),
+    }
+}
+
+/// dove closes while a lead and its two workers are mid-run. Reopened, the
+/// session and both workers are interrupted, not failed; one `Resume` on the
+/// session brings all three back from their saved transcripts and they finish.
+#[test]
+fn a_session_dove_closed_on_is_interrupted_and_one_resume_brings_the_lead_and_its_workers_back() {
+    let dir = scratch();
+    let (first, session) = digging(&dir, true);
+    // dove goes away mid-run: nobody stopped anything.
+    drop(first);
+
+    let mut second = Harness::open(dir.clone(), None, Some(session.clone()), dig(true), lead_tools);
+    second.owns_dir = false;
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    let listed = subagent_lists(&second).pop().expect("its workers are listed again");
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|s| s.status == Status::Interrupted), "interrupted, not failed: {listed:#?}");
+    let said = notices(&second).join("\n");
+    // (The session closed in order, so the lead's own call has its result.)
+    assert!(said.contains("Interrupted: dove closed while this turn ran and @W"), "{said}");
+    assert!(said.contains("were working. Resume goes on from where it stopped, with its 2 agents"), "{said}");
+    assert!(second.requests().is_empty(), "nothing goes on before the user says so");
+
+    second.send(Command::Resume);
+    second.until_status(Status::Done);
+    // Each worker went on from its own transcript, with the assignment it had.
+    for (name, task) in [("W1", "dig one"), ("W2", "dig two")] {
+        let requests = second.requests_of(name);
+        assert_eq!(requests.len(), 1, "{name} was started once");
+        let users = user_texts(&requests[0]);
+        assert_eq!(users[0], format!("Your assignment:\n\n{task}"), "its saved transcript came back");
+        assert!(ran(&requests[0], "inbox"), "the call dove's closing cut is part of it");
+        let last = users.last().unwrap();
+        assert!(last.starts_with("dove closed while you were working") && last.ends_with(task), "{last}");
+    }
+    // The lead's turn went on where it stopped: no new prompt, a note of what happened.
+    let lead = second.requests().into_iter().find(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let users = user_texts(&lead);
+    assert_eq!(users.iter().filter(|u| !u.starts_with('<')).collect::<Vec<_>>(), ["go"], "nothing new was asked: {users:#?}");
+    let note = users.iter().find(|u| u.contains("reason=\"resumed\"")).expect("the lead is told it goes on");
+    assert!(note.contains("Go on with your turn from where it stopped."), "{note}");
+    assert!(note.contains("@W1") && note.contains("@W2") && note.contains("go on from where dove's closing stopped them"), "{note}");
+    // The call dove's closing cut has a failed result, so the request is whole.
+    let (_, cut, failed) = results(&lead).into_iter().find(|(tool, _, _)| tool == "inbox").unwrap();
+    assert!(failed, "{cut}");
+    // Both results reached it.
+    let last = second.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let read = seen_text(&last);
+    assert!(read.contains("W1 went on; remembers its assignment: true") && read.contains("W2 went on; remembers its assignment: true"), "{read}");
+    let ended = subagent_lists(&second).pop().unwrap();
+    assert!(ended.iter().all(|s| s.status == Status::Done), "{ended:#?}");
+    drop(second);
+
+    // Nothing is left to resume.
+    let mut third = Harness::open(dir, None, Some(session), dig(true), lead_tools);
+    assert_eq!(reopened(&mut third), Status::Idle);
+    assert!(!notices(&third).iter().any(|text| text.starts_with("Interrupted")));
+}
+
+/// The lead had handed the work out and its turn was over: only its workers
+/// were cut off. Resume starts them again and their results wake it.
+#[test]
+fn workers_cut_off_while_their_lead_waited_resume_and_wake_it() {
+    let dir = scratch();
+    let (first, session) = digging(&dir, false);
+    drop(first);
+
+    let mut second = Harness::open(dir, None, Some(session), dig(false), lead_tools);
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    let said = notices(&second).join("\n");
+    assert!(said.contains("Interrupted: dove closed while @W") && said.contains("Resume starts them again from where they stopped"), "{said}");
+    second.send(Command::Resume);
+    second.until_status(Status::Done);
+    assert_eq!((second.requests_of("W1").len(), second.requests_of("W2").len()), (1, 1));
+    let lead = second.requests().into_iter().rfind(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    let read = seen_text(&lead);
+    assert!(read.contains("reason=\"resumed\"") && !read.contains("Go on with your turn"), "its own turn had ended: {read}");
+    assert!(read.contains("W1 went on") && read.contains("W2 went on"), "{read}");
+}
+
+/// What the user stopped stays stopped: Stop, then closing the session on
+/// purpose, is not an interruption, and nothing offers to resume it.
+#[test]
+fn a_session_the_user_stopped_reopens_idle_with_its_workers_stopped() {
+    let dir = scratch();
+    let (mut first, session) = digging(&dir, true);
+    first.send(Command::Cancel);
+    first.until_status(Status::Idle);
+    drop(first);
+
+    let mut second = Harness::open(dir, None, Some(session), dig(true), lead_tools);
+    assert_eq!(reopened(&mut second), Status::Idle);
+    let listed = subagent_lists(&second).pop().unwrap();
+    assert!(listed.iter().all(|s| s.status == Status::Idle), "stopped, not interrupted: {listed:#?}");
+    assert!(!notices(&second).iter().any(|text| text.starts_with("Interrupted")), "{:#?}", notices(&second));
+    second.send(Command::Resume);
+    second.send(Command::Prompt { text: "anything left?".into(), attachments: Vec::new() });
+    second.until_status(Status::Done);
+    assert!(second.requests_of("W1").is_empty() && second.requests_of("W2").is_empty(), "Resume had nothing to bring back");
+}
+
+/// The user answers an interrupted session with a message of their own
+/// instead: the lead is told what was cut off (and can revive it), and a
+/// later restart doesn't offer it again.
+#[test]
+fn going_on_by_hand_lets_the_interrupted_agents_go() {
+    let dir = scratch();
+    let (first, session) = digging(&dir, true);
+    drop(first);
+
+    let mut second = Harness::open(dir.clone(), None, Some(session.clone()), dig(true), lead_tools);
+    second.owns_dir = false;
+    assert_eq!(reopened(&mut second), Status::Interrupted);
+    second.send(Command::Prompt { text: "never mind, what did you find?".into(), attachments: Vec::new() });
+    second.until_status(Status::Done);
+    let lead = second.requests().into_iter().find(|ctx| me(ctx).starts_with("Flock")).unwrap();
+    assert!(user_texts(&lead).iter().any(|u| u.contains("Interrupted agents")), "the lead can still revive them itself");
+    let listed = subagent_lists(&second).pop().unwrap();
+    assert!(listed.iter().all(|s| s.status == Status::Idle), "{listed:#?}");
+    assert!(second.requests_of("W1").is_empty() && second.requests_of("W2").is_empty());
+    drop(second);
+
+    let mut third = Harness::open(dir, None, Some(session), dig(true), lead_tools);
+    assert_eq!(reopened(&mut third), Status::Idle);
 }

@@ -123,6 +123,7 @@ impl WorkersPanel {
                         Some(on) => format!("blocked by {on}"),
                         None => "waiting on other agents".into(),
                     },
+                    Phase::Interrupted => "interrupted · resumes with its lead".into(),
                     Phase::Failed => match &agent.status {
                         dove_agents::Status::Failed(reason) => model::first_line(reason).to_string(),
                         _ => "failed".into(),
@@ -298,7 +299,7 @@ impl WorkersPanel {
                 Phase::Working | Phase::Tests | Phase::NeedsYou => (t.accent.opacity(0.533), false),
                 Phase::Done => (t.status_done.opacity(0.667), false),
                 Phase::Failed => (t.danger.opacity(0.5), true),
-                Phase::Waiting | Phase::Starting => (t.border_strong, true),
+                Phase::Waiting | Phase::Starting | Phase::Interrupted => (t.border_strong, true),
             };
             edges.push(Edge { from: right, to: judge_in, color, dashed });
         }

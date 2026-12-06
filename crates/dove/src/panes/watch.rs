@@ -145,7 +145,7 @@ impl TabState {
             Status::NeedsYou => TabState::NeedsYou,
             Status::Done => TabState::Done,
             Status::Failed(_) => TabState::Failed,
-            Status::Idle | Status::Exited => TabState::Idle,
+            Status::Idle | Status::Exited | Status::Interrupted => TabState::Idle,
         }
     }
 

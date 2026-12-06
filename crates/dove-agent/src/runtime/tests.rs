@@ -606,12 +606,13 @@ fn resuming_a_cut_off_turn_closes_its_calls() {
         start_with(deps, StartOptions { cwd, model: None, resume: Some(id.clone()), flow: None }, Hooks::default()).unwrap();
     let events = session.events();
     let mut seen = Vec::new();
-    while !matches!(seen.last(), Some(Event::Status(Status::Idle))) {
+    // It comes back interrupted (not idle, not failed), and says what Resume does.
+    while !matches!(seen.last(), Some(Event::Status(Status::Interrupted))) {
         seen.push(smol::block_on(events.recv()).unwrap());
     }
     assert!(
         seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::Notice { level: NoticeLevel::Warning, text, .. })
-            if text.contains("`bash`"))),
+            if text.contains("(`bash` never finished). Resume goes on from where it stopped"))),
         "{seen:#?}"
     );
     let last = store.branch(&id).unwrap().pop().unwrap();

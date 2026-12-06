@@ -41,7 +41,8 @@ impl AgentState {
             Status::NeedsYou => AgentState::NeedsYou,
             Status::Done => AgentState::Done,
             Status::Failed(_) => AgentState::Failed,
-            Status::Idle | Status::Exited => AgentState::Idle,
+            // Interrupted is no failure: its line says what happened.
+            Status::Idle | Status::Exited | Status::Interrupted => AgentState::Idle,
         }
     }
 
