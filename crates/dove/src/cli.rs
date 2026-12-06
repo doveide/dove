@@ -9,7 +9,8 @@
 //!   `/usr/local/bin/dove` from the dove menu ([`install_command`]). It
 //!   starts the app through LaunchServices (`open -a`), as the Dock does.
 //! - Linux: the binary detaches itself into its own process group.
-//! - Windows: release builds are GUI programs, which shells don't wait for.
+//! - Windows: release builds are GUI programs, which shells don't wait for
+//!   and which start with nowhere to print ([`attach_console`]).
 
 use std::path::Path;
 
@@ -39,6 +40,56 @@ pub fn detach(args: &Args, cwd: &Path) -> bool {
     {
         let _ = (args, cwd);
         false
+    }
+}
+
+/// Point what dove prints before it exits (`--version`, `--help`, a folder
+/// that is none) at the terminal it was started from. A Windows release
+/// build is a GUI program: started from a prompt it has no standard output
+/// or error, and its words would go nowhere. A stream that is redirected
+/// (`dove --version > file`, a pipe) stays where it points. Only for a launch
+/// that prints and ends: a dove that stayed attached would close with the
+/// terminal.
+pub fn attach_console() {
+    #[cfg(windows)]
+    win::attach_console();
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+
+    // Declared here rather than through the `windows` crate: its
+    // `Win32_System_Console` feature would rebuild `windows` and everything on it.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process: u32) -> i32;
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
+    }
+
+    pub fn attach_console() {
+        // Null without a console, INVALID_HANDLE_VALUE on an error.
+        let absent = |handle: *mut c_void| handle.is_null() || handle as isize == -1;
+        // SAFETY: the three take and return plain values, and a handle put
+        // back is one this process already held.
+        unsafe {
+            let (out, err) = (GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE));
+            if (absent(out) || absent(err)) && AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+                // Attaching points every standard handle at the console: a
+                // redirected one goes back.
+                if !absent(out) {
+                    SetStdHandle(STD_OUTPUT_HANDLE, out);
+                }
+                if !absent(err) {
+                    SetStdHandle(STD_ERROR_HANDLE, err);
+                }
+            }
+        }
     }
 }
 

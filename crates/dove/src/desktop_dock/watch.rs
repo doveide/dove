@@ -207,6 +207,8 @@ fn status_state(status: &Status) -> AgentState {
     match status {
         Status::Starting => AgentState::Starting,
         Status::Idle => AgentState::Idle,
+        // No failure and not finished: it waits for Resume.
+        Status::Interrupted => AgentState::Interrupted,
         Status::Working => AgentState::Working,
         Status::NeedsYou => AgentState::NeedsYou,
         Status::Done => AgentState::Done,
@@ -251,4 +253,22 @@ fn relative_path(path: &std::path::Path, cwd: &std::path::Path) -> SharedString 
         .to_string_lossy()
         .replace('\\', "/")
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+    use crate::agents::tests::{apply, session};
+
+    #[test]
+    fn an_interrupted_session_is_interrupted_in_the_dock_never_failed_or_done() {
+        assert_eq!(status_state(&Status::Interrupted), AgentState::Interrupted);
+        let mut interrupted = session();
+        apply(&mut interrupted, vec![dove_agents::Event::Status(Status::Interrupted)]);
+        assert_eq!(session_state(&interrupted), AgentState::Interrupted);
+        assert!(!AgentState::Interrupted.is_running());
+        assert_eq!(status_state(&Status::Failed("x".into())), AgentState::Failed);
+    }
 }

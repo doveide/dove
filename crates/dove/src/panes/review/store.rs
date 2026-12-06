@@ -3,9 +3,11 @@
 //! A git comparison keeps its review beside the repository, in
 //! `<git dir>/dove-review/`, one review per thing compared (the working
 //! tree, a commit, a branch against its base); an agent's change keeps it
-//! in dove's own folder, beside its sessions, by the session's id (a session
-//! with no saved id keeps it in memory while dove runs: nothing could find
-//! it after a restart). The review itself is `dove-review`'s saved form
+//! in dove's own folder, beside its sessions, by the session's id and the
+//! agent whose change it is ([`agent_review_name`]; a session with no saved
+//! id keeps it in memory while dove runs: nothing could find it after a
+//! restart). Every view of that change (the Changes pane, the watch view)
+//! names the same store. The review itself is `dove-review`'s saved form
 //! ([`Review::to_json`]).
 //!
 //! Beside it is what each file's new side held when its threads were last
@@ -18,10 +20,15 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt, fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use dove_review::Review;
+
+use crate::changes::Who;
 
 /// The folder of the saved texts, each named by a hash of its content.
 const BASES: &str = "bases";
@@ -54,6 +61,16 @@ pub(crate) struct Kept {
     bases: HashMap<String, Arc<str>>,
 }
 
+/// The name of the review of `who`'s change in a session: one per change,
+/// whatever else the session holds, and the same for good.
+pub(crate) fn agent_review_name(who: &Who) -> &str {
+    match who {
+        Who::Everyone => "everyone",
+        Who::Lead => "lead",
+        Who::Worker(name) => name,
+    }
+}
+
 impl Store {
     /// The review of a git comparison named `what`, in the repository at
     /// `root`. `None` when `root` is not a repository.
@@ -70,6 +87,22 @@ impl Store {
     /// A review kept in memory, empty until it is first saved.
     pub fn in_memory() -> Self {
         Self::Memory(Arc::default())
+    }
+
+    /// Whether `other` is the same review: every view that shows it shows
+    /// the same threads.
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Disk { dir, name }, Self::Disk { dir: other_dir, name: other_name }) => dir == other_dir && name == other_name,
+            (Self::Memory(slot), Self::Memory(other)) => Arc::ptr_eq(slot, other),
+            _ => false,
+        }
+    }
+
+    /// Whether what was last written holds a thread. A file with none, or
+    /// one that can't be read, is as good as no file.
+    pub fn has_threads(&self) -> bool {
+        self.load().is_ok_and(|saved| !saved.review.threads().is_empty())
     }
 
     #[cfg(test)]
@@ -160,6 +193,10 @@ impl Store {
         }
         for entry in fs::read_dir(dir.join(BASES))? {
             let path = entry?.path();
+            // Only whole texts: one being written is its writer's.
+            if path.extension().is_none_or(|extension| extension != "txt") {
+                continue;
+            }
             let stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
             if !named.contains(&stem) {
                 fs::remove_file(&path)?;
@@ -182,7 +219,10 @@ impl fmt::Display for Store {
 
 /// Write `bytes` to `path` whole: to a file beside it, then moved over it.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let partial = path.with_extension("partial");
+    // A name of this write's own: two reviews of a folder are written at a
+    // time, and may both store the same text.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let partial = path.with_extension(format!("partial-{}-{}", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     fs::write(&partial, bytes)?;
     fs::rename(&partial, path)
 }
@@ -264,6 +304,44 @@ mod tests {
         two.save(&json, &moved).unwrap();
         assert_eq!(count(), 1);
         assert_eq!(one.load().unwrap().bases, moved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_change_of_a_session_has_a_review_of_its_own_name() {
+        assert_eq!(agent_review_name(&Who::Lead), "lead");
+        assert_eq!(agent_review_name(&Who::Everyone), "everyone");
+        assert_eq!(agent_review_name(&Who::Worker("Worker".into())), "Worker");
+    }
+
+    #[test]
+    fn the_same_file_is_the_same_review() {
+        let dir = scratch("same");
+        let config = dir.join("config");
+        let lead = Store::beside_sessions(&config, "s1", "lead");
+        assert!(lead.is(&Store::beside_sessions(&config, "s1", "lead")));
+        assert!(!lead.is(&Store::beside_sessions(&config, "s1", "Worker")));
+        assert!(!lead.is(&Store::beside_sessions(&config, "s2", "lead")));
+        let kept = Store::in_memory();
+        assert!(kept.is(&kept.clone()));
+        assert!(!kept.is(&Store::in_memory()));
+        assert!(!kept.is(&lead));
+    }
+
+    #[test]
+    fn a_file_without_threads_is_as_good_as_none() {
+        let dir = scratch("empty");
+        let store = Store::at(&dir, "s1-everyone");
+        assert!(!store.has_threads());
+        store.save(&Review::new().to_json().unwrap(), &HashMap::new()).unwrap();
+        assert!(!store.has_threads());
+        let text = "a\nb\nc\n";
+        store.save(&review(text).to_json().unwrap(), &HashMap::from([("src/a.rs".to_owned(), Arc::<str>::from(text))])).unwrap();
+        assert!(store.has_threads());
+        let kept = Store::in_memory();
+        assert!(!kept.has_threads());
+        kept.save(&review(text).to_json().unwrap(), &HashMap::new()).unwrap();
+        assert!(kept.has_threads());
         let _ = fs::remove_dir_all(&dir);
     }
 }

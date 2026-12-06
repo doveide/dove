@@ -5,9 +5,14 @@
 //! finishes and Esc cancels. Hold Ctrl+Space to talk; Ctrl+Shift+K
 //! (Cmd+Shift+K on macOS) compacts. A steer box has no queue: Enter, like
 //! Ctrl+Enter, steers a running turn.
+//!
+//! What the composer says about those keys ([`SendKeys`], [`busy_hint`],
+//! [`idle_hint`]) names the keys the keymap binds to the prompt's Enter
+//! now, not the ones dove ships with.
 
 use dove_agents::{ApprovalKind, ApprovalOption};
-use gpui_kit::Keystroke;
+use gpui_kit::component::{input::Enter, kbd::Kbd};
+use gpui_kit::{Action, AsKeystroke as _, KeyContext, Keymap, Keystroke, SharedString};
 
 /// A key the composer acts on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +100,100 @@ pub(super) fn is_push_to_talk(keystroke: &Keystroke) -> bool {
 pub(super) fn is_compact(keystroke: &Keystroke) -> bool {
     let compact = Keystroke::parse(crate::actions::secondary!("shift-k")).expect("a valid keystroke");
     keystroke.key.eq_ignore_ascii_case("k") && keystroke.modifiers == compact.modifiers
+}
+
+/// What a send from the composer does now, which its send button shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendKind {
+    /// It starts a turn.
+    Send,
+    /// It waits for the running turn (or the compaction) to end.
+    Queue,
+    /// It goes into the running turn.
+    Steer,
+}
+
+/// What Enter does with a message typed in `state`.
+pub(super) fn send_kind(state: KeyState) -> SendKind {
+    let typed = KeyState { has_content: true, dictating: false, ..state };
+    match key_action(Key::Enter, typed) {
+        KeyAction::Submit { steer: true } => SendKind::Steer,
+        _ if state.busy => SendKind::Queue,
+        _ => SendKind::Send,
+    }
+}
+
+/// A key as the keymap binds it: how hints name it ("Ctrl+Enter", "⌘⏎"
+/// on macOS) and its first keystroke, for a tooltip's keycaps.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BoundKey {
+    pub label: SharedString,
+    pub keystroke: Keystroke,
+}
+
+/// The prompt's keys as the keymap binds them now; `None` for one that no
+/// key reaches.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct SendKeys {
+    /// Sends; queues while a turn runs.
+    pub send: Option<BoundKey>,
+    /// Steers the running turn.
+    pub steer: Option<BoundKey>,
+    /// Starts a new line.
+    pub newline: Option<BoundKey>,
+}
+
+/// The keys of the prompt's Enter, read from `keymap` for a field whose key
+/// contexts (outermost first) are `contexts`.
+pub(super) fn send_keys(keymap: &Keymap, contexts: &[KeyContext]) -> SendKeys {
+    let key = |secondary, shift| bound_key(keymap, contexts, &Enter { secondary, shift });
+    SendKeys { send: key(false, false), steer: key(true, false), newline: key(false, true) }
+}
+
+/// The key that runs `action` in `contexts`: its binding added last whose
+/// keys no other binding takes there (GPUI's rule for what a key runs, so a
+/// preset's or a user's binding over dove's is the one named).
+fn bound_key(keymap: &Keymap, contexts: &[KeyContext], action: &dyn Action) -> Option<BoundKey> {
+    let binding = keymap.bindings_for_action(action).rev().find(|binding| {
+        let (winners, _) = keymap.bindings_for_input(binding.keystrokes(), contexts);
+        winners.first().is_some_and(|winner| winner.action().partial_eq(action))
+    })?;
+    let keystrokes = binding.keystrokes();
+    let label = keystrokes.iter().map(|keystroke| Kbd::format(keystroke.as_keystroke())).collect::<Vec<_>>().join(" ");
+    Some(BoundKey { label: label.into(), keystroke: keystrokes.first()?.as_keystroke().clone() })
+}
+
+/// The bar's hint while a turn runs, a key and what it does at a time:
+/// "Enter queues", "Ctrl+Enter steers". Without a key that steers, the
+/// queued prompt's own button is what does.
+pub(super) fn busy_hint(keys: &SendKeys) -> Vec<(SharedString, &'static str)> {
+    let mut hint = Vec::with_capacity(2);
+    if let Some(send) = &keys.send {
+        hint.push((send.label.clone(), "queues"));
+    }
+    match &keys.steer {
+        Some(steer) => hint.push((steer.label.clone(), "steers")),
+        None => hint.push(("Send now".into(), "steers")),
+    }
+    hint
+}
+
+/// The bar's hint while the agent is idle: "Enter to send · Shift+Enter
+/// for a new line".
+pub(super) fn idle_hint(keys: &SendKeys) -> SharedString {
+    let send = keys.send.as_ref().map(|key| format!("{} to send", key.label));
+    let newline = keys.newline.as_ref().map(|key| format!("{} for a new line", key.label));
+    send.into_iter().chain(newline).collect::<Vec<_>>().join(" · ").into()
+}
+
+/// The queue button's tooltip: what it does, and the key that steers
+/// instead.
+pub(super) fn queue_tooltip(keys: &SendKeys, compacting: bool) -> SharedString {
+    let queue = if compacting { "Queue for when compaction ends" } else { "Queue for when this answer ends" };
+    match &keys.steer {
+        Some(steer) if !compacting => format!("{queue} · {} steers it in now", steer.label).into(),
+        _ => queue.into(),
+    }
 }
 
 #[cfg(test)]
@@ -198,5 +297,97 @@ mod tests {
         assert!(is_compact(&key(crate::actions::secondary!("shift-k"))));
         assert!(!is_compact(&key(crate::actions::secondary!("k"))));
         assert!(!is_compact(&key("alt-shift-k")));
+    }
+
+    #[test]
+    fn the_send_button_follows_what_enter_does() {
+        assert_eq!(send_kind(idle()), SendKind::Send);
+        assert_eq!(send_kind(busy()), SendKind::Queue);
+        // Before anything is typed, and while dictating, it is the same.
+        assert_eq!(send_kind(KeyState { busy: true, ..KeyState::default() }), SendKind::Queue);
+        assert_eq!(send_kind(KeyState { dictating: true, ..busy() }), SendKind::Queue);
+        // A steer box has no queue.
+        assert_eq!(send_kind(KeyState { sends_now: true, ..busy() }), SendKind::Steer);
+        assert_eq!(send_kind(KeyState { sends_now: true, ..idle() }), SendKind::Send);
+    }
+
+    /// The input's own Enter bindings, as gpui-component binds them.
+    fn input_bindings() -> Vec<gpui_kit::KeyBinding> {
+        use gpui_kit::KeyBinding;
+        vec![
+            KeyBinding::new("enter", Enter { secondary: false, shift: false }, Some("Input")),
+            KeyBinding::new("shift-enter", Enter { secondary: false, shift: true }, Some("Input")),
+            KeyBinding::new(crate::actions::secondary!("enter"), Enter { secondary: true, shift: false }, Some("Input")),
+        ]
+    }
+
+    /// The prompt's key contexts in an agent block.
+    fn prompt() -> Vec<KeyContext> {
+        ["DoveAgent", "DoveComposer", "Input"].map(|context| KeyContext::parse(context).expect("a key context")).to_vec()
+    }
+
+    fn labels(keys: &SendKeys) -> [Option<&str>; 3] {
+        [&keys.send, &keys.steer, &keys.newline].map(|key| key.as_ref().map(|key| key.label.as_ref()))
+    }
+
+    /// "Ctrl+Enter" here, "⌘⏎" on macOS.
+    fn named(keys: &'static str) -> String {
+        Kbd::format(&Keystroke::parse(keys).expect("a valid keystroke"))
+    }
+
+    #[test]
+    fn names_the_keys_the_keymap_binds() {
+        let mut bindings = crate::actions::default_bindings();
+        bindings.extend(input_bindings());
+        let keys = send_keys(&Keymap::new(bindings), &prompt());
+        let (enter, steer, newline) = (named("enter"), named(crate::actions::secondary!("enter")), named("shift-enter"));
+        assert_eq!(labels(&keys), [Some(&*enter), Some(&*steer), Some(&*newline)]);
+        let pressed = Keystroke::parse(crate::actions::secondary!("enter")).ok();
+        assert_eq!(keys.steer.as_ref().map(|key| &key.keystroke), pressed.as_ref());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!((&*enter, &*steer, &*newline), ("Enter", "Ctrl+Enter", "Shift+Enter"));
+        #[cfg(target_os = "macos")]
+        assert_eq!((&*enter, &*steer, &*newline), ("⏎", "⌘⏎", "⇧⏎"));
+        let said: Vec<String> = busy_hint(&keys).iter().map(|(key, does)| format!("{key} {does}")).collect();
+        assert_eq!(said, [format!("{enter} queues"), format!("{steer} steers")]);
+        assert_eq!(idle_hint(&keys), format!("{enter} to send · {newline} for a new line"));
+        assert_eq!(queue_tooltip(&keys, false), format!("Queue for when this answer ends · {steer} steers it in now"));
+        assert_eq!(queue_tooltip(&keys, true), "Queue for when compaction ends");
+    }
+
+    #[test]
+    fn names_a_key_bound_over_doves() {
+        use gpui_kit::KeyBinding;
+        // A later binding moves the steer to Alt+Enter in the composer:
+        // that is the key named there.
+        let mut bindings = input_bindings();
+        bindings.push(KeyBinding::new("alt-enter", Enter { secondary: true, shift: false }, Some("DoveComposer > Input")));
+        let keymap = Keymap::new(bindings);
+        assert_eq!(labels(&send_keys(&keymap, &prompt()))[1], Some(&*named("alt-enter")));
+        // In a field outside the composer that binding does not apply.
+        let elsewhere = [KeyContext::parse("Input").expect("a key context")];
+        assert_eq!(labels(&send_keys(&keymap, &elsewhere))[1], Some(&*named(crate::actions::secondary!("enter"))));
+    }
+
+    #[test]
+    fn a_key_taken_by_another_binding_is_not_named() {
+        use gpui_kit::{KeyBinding, NoAction};
+        // Something else takes the steer's key in the composer: no key
+        // steers, and the hint points at the queued prompt's button.
+        let mut bindings = input_bindings();
+        bindings.push(KeyBinding::new(crate::actions::secondary!("enter"), crate::actions::CommitStaged, Some("DoveComposer > Input")));
+        let keys = send_keys(&Keymap::new(bindings), &prompt());
+        assert_eq!(labels(&keys), [Some(&*named("enter")), None, Some(&*named("shift-enter"))]);
+        let said: Vec<String> = busy_hint(&keys).iter().map(|(key, does)| format!("{key} {does}")).collect();
+        assert_eq!(said, [format!("{} queues", named("enter")), "Send now steers".to_string()]);
+        assert_eq!(queue_tooltip(&keys, false), "Queue for when this answer ends");
+        // Unbound altogether (a keymap's `null`): the same.
+        let mut bindings = input_bindings();
+        bindings.push(KeyBinding::new(crate::actions::secondary!("enter"), NoAction, Some("Input")));
+        let keys = send_keys(&Keymap::new(bindings), &prompt());
+        assert_eq!(labels(&keys)[1], None);
+        // No keymap at all names nothing.
+        assert_eq!(send_keys(&Keymap::default(), &prompt()), SendKeys::default());
+        assert_eq!(idle_hint(&SendKeys::default()), "");
     }
 }

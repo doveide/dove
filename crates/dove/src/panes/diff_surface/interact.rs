@@ -563,10 +563,17 @@ impl DiffSurface {
                 }
             }))
         });
+        let ask = self.asks.clone().map(|name| {
+            bar_button("diff-selection-ask", IconName::BotMessageSquare, format!("Ask {name}"), Some(concat!(crate::actions::secondary_name!(), " I")), false, &t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.ask_about_selection(cx);
+            }))
+        });
         let bar = glass_bar("diff-selection-bar", &t)
             .child(div().px(px(8.)).text_size(px(11.5)).text_color(t.text_muted).child(label))
             .children(acts)
             .children(comment)
+            .children(ask)
             .child(
                 bar_button("diff-selection-copy", IconName::Copy, "Copy", Some(concat!(crate::actions::secondary_name!(), " C")), false, &t)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_selection(cx))),

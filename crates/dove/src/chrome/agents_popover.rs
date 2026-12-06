@@ -1,7 +1,9 @@
 //! The running-agents popover (design/dove-running-agents-ivory.png, frame
 //! 16919): the glass list that rises from the dock's agent stack with every
 //! session in the store's order, its status (or a Review button when it
-//! needs you), what it last did, its cost, time and context. A lead's
+//! needs you, or Resume when dove's closing interrupted it: one action for
+//! the session and its workers), what it last did, its cost, time and
+//! context. A lead's
 //! workers follow it as rows of their own (see [`super::workers`]): running,
 //! then waiting, then done, nested under the agent that started them;
 //! finished ones fade, and fold into "N finished" once the lead is idle.
@@ -31,7 +33,7 @@ use crate::{
     chrome::{
         agent_stack::{
             activity_label, activity_line, agent_logo, context_bar, ease_out_cubic, format_cost, format_elapsed,
-            format_tokens, session_color, status_pill, total_tokens, worker_logo,
+            format_tokens, resume_pill, session_color, status_pill, total_tokens, worker_logo,
         },
         flight_bar::key_chip,
         workers::{self, Phase, WorkerChip, WorkerRow},
@@ -140,6 +142,9 @@ struct RowData {
     elapsed: Option<SharedString>,
     context: Option<f32>,
     needs_you: bool,
+    /// The session waits to be resumed: Resume instead of its pill (a
+    /// lead's row only: its workers go on with it).
+    resume: bool,
     indent: f32,
     /// A finished worker: drawn faded.
     done: bool,
@@ -525,6 +530,16 @@ impl AgentsPopover {
                     cx.stop_propagation();
                     this.activate(AgentsPopoverEvent::OpenSession(session.clone()), cx);
                 }))
+                .into_any_element()
+        } else if row.resume {
+            let session = row.session.clone();
+            resume_pill(("agents-popover-resume", key), t)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    session.update(cx, |session, cx| session.resume(cx));
+                    cx.notify();
+                }))
+                .child(crate::panes::agent::guard_probe("popover-resume"))
                 .into_any_element()
         } else {
             self.pill(key, row.label, row.status_color, now, fade, t)
@@ -1047,6 +1062,7 @@ fn lead_row(entity: &Entity<AgentSession>, running: usize, now: Instant, t: &Tok
         )),
         context: session.usage().context_used,
         needs_you,
+        resume: session.interruption().is_some(),
         indent: 0.,
         done: false,
     }
@@ -1079,6 +1095,7 @@ fn worker_row(entity: &Entity<AgentSession>, row: WorkerRow, now: Instant, t: &T
         elapsed,
         context: worker.usage.context_used,
         needs_you: row.chip == WorkerChip::Review,
+        resume: false,
         indent: row.depth.saturating_sub(1) as f32 * INDENT,
         done: row.phase == Phase::Done,
     }

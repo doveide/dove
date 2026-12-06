@@ -464,11 +464,12 @@ pub(crate) fn remove_later<P: gpui_kit::component::dock::Panel>(
 }
 
 /// The colour a worker's phase is drawn in: clay at work, amber when it
-/// needs you or runs tests, muted while waiting, green done, red failed.
+/// needs you (a Resume too) or runs tests, muted while waiting, green done,
+/// red failed.
 pub(crate) fn phase_color(phase: Phase, t: &Tokens) -> Hsla {
     match phase {
         Phase::Working | Phase::Starting => t.accent,
-        Phase::NeedsYou | Phase::Tests => t.warning,
+        Phase::NeedsYou | Phase::Tests | Phase::Interrupted => t.warning,
         Phase::Waiting => t.text_muted,
         Phase::Done => t.status_done,
         Phase::Failed => t.danger,

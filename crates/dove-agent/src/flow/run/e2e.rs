@@ -17,8 +17,8 @@ use std::{
 };
 
 use dove_agent_model::{
-    Command, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, Pulse, RunOutcome, Session, StartOptions,
-    Status, TriggerPayload,
+    Command, Deferred, Event, FlowChoice, FlowEvent, Item, NodeState, NoticeLevel, Pulse, RunOutcome, Session,
+    StartOptions, Status, TriggerPayload,
 };
 use dove_llm::{
     Api, AssistantMessage, AuthKind, Catalog, Compat, Content, Context, CredentialSource, ErrorClass, Json, Message,
@@ -148,6 +148,9 @@ struct Setup {
     saved: Option<dove_flow::Flow>,
     mcp: bool,
     config: Option<Json>,
+    /// The session's real tools instead of the fakes, with these limits on
+    /// a silent command.
+    real_tools: Option<crate::tools::waiting::Limits>,
 }
 
 impl Setup {
@@ -160,6 +163,7 @@ impl Setup {
             saved: None,
             mcp: true,
             config: None,
+            real_tools: None,
         }
     }
 }
@@ -212,7 +216,7 @@ impl Harness {
         providers.register(provider.clone());
         let (bash, build) = (Arc::new(Mutex::default()), Arc::new(Mutex::default()));
         let (bash_calls, build_calls, bash_answer, build_answer) = (bash.clone(), build.clone(), setup.bash, setup.build);
-        let hooks = Hooks {
+        let fakes = Hooks {
             tools: Some(Box::new(move || {
                 vec![
                     Arc::new(FakeTool { name: "bash", answer: bash_answer.clone(), calls: bash_calls.clone() }) as Arc<dyn Tool>,
@@ -221,6 +225,10 @@ impl Harness {
                 ]
             })),
             ..Hooks::default()
+        };
+        let hooks = match setup.real_tools {
+            Some(wait_limits) => Hooks { wait_limits, ..Hooks::default() },
+            None => fakes,
         };
         let server = setup.mcp.then(HttpServer::start);
         let mcp = server.as_ref().map(|server| {
@@ -717,6 +725,40 @@ fn no_model(_: &Context) -> (Vec<Content>, StopReason) {
     answer("Summary.")
 }
 
+/// A Run command node runs headless: nobody there could wait for a
+/// command kept as a service, or stop it. So a command that sits silent
+/// (a `sleep`, a wait on a deployment) runs to its end, and the node is
+/// done when it is.
+#[test]
+fn a_run_command_node_waits_for_a_silent_command() {
+    let flow = small_flow(
+        "Silent step",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Wait for it", "command": "sleep 4; echo deployed" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([wire("w1", "runsNext", ("p", "then"), ("c", "run")), wire("w2", "runsNext", ("c", "then"), ("r", "report"))]),
+    );
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), no_model);
+    setup.real_tools = Some(crate::tools::waiting::testing::FAST);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("go");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let states: Vec<NodeState> = h
+        .flow()
+        .into_iter()
+        .filter_map(|event| match event {
+            FlowEvent::Node { node, state, .. } if &*node == "c" => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(states.last(), Some(&NodeState::Done), "{states:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn ask_me_first_takes_approved_and_declined() {
     let flow = small_flow(
@@ -927,6 +969,61 @@ fn a_follow_up_starts_a_new_run_with_the_last_report() {
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0], "echo first");
     assert!(commands[1].starts_with("echo second\n\n# Last run's report\nSummary of: ran echo first"), "{commands:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A message sent while a run goes that has no agent to steer waits for
+/// the run to end and starts the next one. The loop says so when it takes
+/// the message (a UI shows it as queued, not as steering), and shows it as
+/// the user's only when that run starts.
+#[test]
+fn a_message_during_a_run_with_no_agent_to_steer_waits_for_the_next_run_and_the_loop_says_so() {
+    use std::sync::atomic::AtomicBool;
+
+    let flow = small_flow(
+        "Held for the next run",
+        json!([
+            { "id": "p", "at": [0, 0], "kind": "onPrompt" },
+            { "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Run", "command": "echo {task}" },
+            report_node("r", "always", json!([])),
+        ]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("c", "run")),
+            wire("w2", "runsNext", ("c", "then"), ("r", "report")),
+            wire("w3", "results", ("c", "output"), ("r", "results")),
+        ]),
+    );
+    let dir = flows_dir();
+    // The first run's summary waits for the test: the run is not over, and
+    // none of its agents runs.
+    let (summarizing, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (at_summary, go) = (summarizing.clone(), release.clone());
+    let mut h = Harness::start(Setup::new(FlowChoice::File(write_flow(&dir, &flow)), move |_: &Context| {
+        if !at_summary.swap(true, Ordering::SeqCst) {
+            while !go.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        answer("Summary.")
+    }));
+    h.prompt("first");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !summarizing.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the first run never reached its summary");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.send(Command::Steer { text: "second".into(), attachments: Vec::new() });
+    let held = h.until("the loop to say what it does with the message", |event| matches!(event, Event::Deferred(_)));
+    assert!(matches!(&held, Event::Deferred(Deferred::NextRun { text }) if text == "second"), "{held:?}");
+    let shown = |h: &Harness| h.seen.iter().any(|event| matches!(event, Event::ItemAdded(Item::User { text, .. }) if text == "second"));
+    assert!(!shown(&h), "it is not in the conversation while it waits");
+
+    release.store(true, Ordering::SeqCst);
+    h.until_finished(2);
+    let commands: Vec<String> = h.bash.lock().unwrap().iter().map(|(args, _)| args["command"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(commands.len(), 2);
+    assert!(commands[1].starts_with("echo second"), "{commands:?}");
+    assert!(shown(&h), "the run it started shows it");
     let _ = std::fs::remove_dir_all(dir);
 }
 
