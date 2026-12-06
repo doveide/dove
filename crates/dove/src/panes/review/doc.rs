@@ -125,9 +125,18 @@ impl EventEmitter<DocEvent> for ReviewDoc {}
 impl ReviewDoc {
     /// The review kept in `store`: the one already in use, else read from
     /// it. Without a store (a pull request's pane, whose review is
-    /// GitHub's) it is the caller's alone and never written.
+    /// GitHub's) it is the caller's alone and never written. A review in
+    /// use whose session has ended (its chat was closed, then opened
+    /// again from history) takes the caller's.
     pub fn open(store: Option<Store>, session: Option<Entity<AgentSession>>, root: PathBuf, cx: &mut App) -> Entity<Self> {
         if let Some(doc) = store.as_ref().and_then(|store| Self::live(store, cx)) {
+            if session.is_some() {
+                doc.update(cx, |doc, cx| {
+                    if doc.session.as_ref().is_none_or(|held| !held.read(cx).is_live()) {
+                        doc.session = session;
+                    }
+                });
+            }
             return doc;
         }
         let doc = cx.new(|cx| {

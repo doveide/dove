@@ -10,7 +10,7 @@ use gpui_test::TestAppContext;
 
 use super::*;
 use crate::{
-    agents::tests::{feed, live_session},
+    agents::tests::{end, feed, live_session},
     changes::{Who, edits::tests::edit},
 };
 
@@ -392,4 +392,29 @@ fn a_view_of_an_earlier_edit_leaves_the_threads_where_they_are() {
         assert_eq!(whole.read(cx).review().threads(), before.as_slice());
         assert_eq!(whole.read(cx).doc().read(cx).base("src/a.rs").map(|base| &**base), Some(now_text));
     });
+}
+
+/// The chat is reopened from history after its agent block was closed: a
+/// new session with the old one's id, while a view of the review is still
+/// open on the old one. The review kept the ended session, and every Send
+/// said it had ended.
+#[test]
+fn a_review_opened_for_a_reopened_chat_sends_to_its_live_session() {
+    let cx = TestAppContext::single();
+    let (closed, _closed_commands) = setup(&cx);
+    let store = Store::in_memory();
+    cx.update(|cx| feed(&closed, vec![Event::SessionId("s1".into())], cx));
+    let (_old_view, _old_diff) = cx.update(|cx| view(&closed, &store, cx));
+    cx.run_until_parked();
+    cx.update(|cx| end(&closed, cx));
+    let (reopened, commands) = live_session();
+    let reopened = cx.update(|cx| cx.new(|_| reopened));
+    cx.update(|cx| feed(&reopened, vec![Event::SessionId("s1".into())], cx));
+    let (changes, _diff) = cx.update(|cx| view(&reopened, &store, cx));
+    cx.run_until_parked();
+    let id = cx.update(|cx| comment(&changes, "Check the deadline.", cx));
+    cx.update(|cx| send(&changes, id, cx));
+    cx.run_until_parked();
+    let sent = sent(&commands);
+    assert!(sent.iter().any(|command| command.starts_with("prompt ") && command.contains("Check the deadline.")), "{sent:?}");
 }

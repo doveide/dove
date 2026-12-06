@@ -2787,6 +2787,11 @@ pub(crate) mod tests {
         (session, sent)
     }
 
+    /// End `session`'s backend as closing its agent block does.
+    pub(crate) fn end(session: &Entity<AgentSession>, cx: &mut App) {
+        session.update(cx, |session, cx| session.shut_down(cx));
+    }
+
     fn sent_texts(sent: &smol::channel::Receiver<Command>) -> Vec<String> {
         std::iter::from_fn(|| sent.try_recv().ok())
             .map(|command| match command {
