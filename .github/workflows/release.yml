@@ -27,6 +27,9 @@ on:
       - 'crates/dove/src/automation/**'
       - 'crates/dove/src/projects/instance.rs'
       - 'crates/dove-home/**'
+      # How dove answers the Restart Manager, which the setup and the uninstaller
+      # close it with: GPUI's WM_QUERYENDSESSION / WM_ENDSESSION handling.
+      - 'vendor/gpui-pre-windows/**'
 
 permissions:
   contents: read
