@@ -21,7 +21,10 @@
 //! and the diff is by file hashes: a file both sides changed conflicts.
 //!
 //! A kept copy is described by `<worker>.json` beside it, so a later process
-//! can merge or discard it.
+//! can merge or discard it. A copy an agent is working in is described the
+//! same way by `<worker>.live`: when dove closes or crashes under the agent
+//! the copy stays, and the agent goes on in it when it is brought back
+//! ([`Isolation::reopen`]).
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -305,13 +308,91 @@ impl Isolation {
         for _ in inside.components() {
             given_main.pop();
         }
-        Ok(Isolation {
+        let isolation = Isolation {
             cwd: copy.join(inside),
             map: PathMap { given: (given_main != main).then_some(given_main), main, copy },
             patch_path,
             kind,
             name: name.to_owned(),
-        })
+        };
+        isolation.record();
+        Ok(isolation)
+    }
+
+    /// The copy `name` worked in before, for it to go on in
+    /// (`task` + `resume`, `Command::Resume`). The copy it left is taken as
+    /// it is: dove closed or crashed under it, or its change is kept for
+    /// the user. Without one, a new copy gets the change it had saved
+    /// (`<name>.patch`: it failed or was stopped). A copy is never removed
+    /// here, and where its earlier work can't be put back it doesn't go on:
+    /// the error says where that work is.
+    pub fn reopen(cwd: &Path, dir: &Path, name: &str) -> Result<Isolation, String> {
+        let dir_key = canonical_key(dir);
+        let copy = dir_key.join(name);
+        let patch = dir_key.join(format!("{name}.patch"));
+        for sidecar in [patch.with_extension("live"), patch.with_extension("json")] {
+            let Ok(bytes) = fs::read(&sidecar) else { continue };
+            match serde_json::from_slice::<Isolation>(&bytes) {
+                Ok(isolation) if isolation.map.copy.is_dir() => {
+                    // Being worked in again: not a change waiting for the user.
+                    isolation.record();
+                    let _ = fs::remove_file(patch.with_extension("json"));
+                    return Ok(isolation);
+                },
+                Ok(_) => {},
+                Err(error) => log::warn!("{} is unreadable: {error}", sidecar.display()),
+            }
+        }
+        if copy.exists() {
+            return Err(format!(
+                "its copy of the project at {} has no record of where it started, so it can't go on there. Its edits are in that folder.",
+                copy.display()
+            ));
+        }
+        let saved = fs::metadata(&patch).is_ok_and(|file| file.len() > 0);
+        let isolation = Self::create(cwd, dir, name)?;
+        if saved && let Err(error) = isolation.apply_saved() {
+            // The new copy holds nothing of its work; the patch stays.
+            isolation.remove();
+            return Err(format!(
+                "the change it had saved can't be put back in a new copy of the project ({error}). That change is the patch {}.",
+                patch.display()
+            ));
+        }
+        Ok(isolation)
+    }
+
+    /// Its saved patch, applied to its (new) copy.
+    fn apply_saved(&self) -> Result<(), String> {
+        match self.kind {
+            Kind::Git { .. } => {
+                git(&self.map.copy, &["apply", "--binary", "--whitespace=nowarn", &self.patch_path.to_string_lossy()]).map(|_| ())
+            },
+            // Its patch is against the lead's tree as it was read then, for
+            // a person: nothing applies it.
+            Kind::Copy { .. } => Err("outside a git repository a saved change isn't applied again".to_owned()),
+        }
+    }
+
+    /// `<worker>.live` beside the copy while an agent works in it: what
+    /// [`Self::reopen`] needs to go on there after dove closed or crashed.
+    fn record(&self) {
+        let sidecar = self.patch_path.with_extension("live");
+        let saved = serde_json::to_vec_pretty(self)
+            .map_err(|error| error.to_string())
+            .and_then(|json| fs::write(&sidecar, json).map_err(|error| error.to_string()));
+        if let Err(error) = saved {
+            log::warn!("can't save {}: {error}", sidecar.display());
+        }
+    }
+
+    /// dove is closing under the agent: its copy stays as it is, with its
+    /// record, for it to go on in. What its result says of that.
+    pub fn left(self) -> String {
+        format!(
+            "Isolated: dove closed before it finished, so nothing was merged. Its copy of the project stays at {}; it goes on there when resumed.",
+            self.map.copy.display()
+        )
     }
 
     pub fn cwd(&self) -> &Path {
@@ -399,7 +480,9 @@ impl Isolation {
     fn keep(&self) -> Result<(), String> {
         let sidecar = self.patch_path.with_extension("json");
         let json = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
-        fs::write(&sidecar, json).map_err(|error| format!("can't save {}: {error}", sidecar.display()))
+        fs::write(&sidecar, json).map_err(|error| format!("can't save {}: {error}", sidecar.display()))?;
+        let _ = fs::remove_file(self.patch_path.with_extension("live"));
+        Ok(())
     }
 
     /// Write `patch`, the whole change, to the patch file and make sure the
@@ -579,6 +662,7 @@ impl Isolation {
             log::warn!("can't remove the worker copy {}: {error}", self.map.copy.display());
         }
         let _ = fs::remove_file(self.patch_path.with_extension("json"));
+        let _ = fs::remove_file(self.patch_path.with_extension("live"));
     }
 }
 

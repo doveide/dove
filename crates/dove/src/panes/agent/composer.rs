@@ -60,6 +60,7 @@ use self::{
     keys::{Key, KeyAction, KeyState},
     voice::Dictation,
 };
+use super::code_context::{self, Quote};
 use crate::{project::NoticeLevel, theme::Tokens, workspace::notify};
 
 /// How long the context card waits under the pointer before showing.
@@ -216,6 +217,7 @@ struct Chip {
 enum ChipSource {
     Pinned(usize),
     Attached(usize),
+    Quoted(usize),
 }
 
 /// The context card's text, formatted when the context changes.
@@ -281,6 +283,8 @@ pub struct Composer {
     /// The options ticked in the docked `ask` question that takes several.
     picked: Vec<Arc<str>>,
     attachments: Vec<Attachment>,
+    /// Lines picked in a diff, sent under the text ([`Self::attach_lines`]).
+    quotes: Vec<Quote>,
     pinned: Vec<PinnedChip>,
     /// Offered chips the user removed; they stay hidden while offered.
     dismissed: Vec<PinnedChip>,
@@ -375,6 +379,7 @@ impl Composer {
             direction: None,
             picked: Vec::new(),
             attachments: Vec::new(),
+            quotes: Vec::new(),
             pinned: Vec::new(),
             dismissed: Vec::new(),
             chips: Vec::new(),
@@ -432,6 +437,24 @@ impl Composer {
         let typed = self.input.read(cx).value();
         let text = if typed.trim().is_empty() { text } else { format!("{text}\n{typed}") };
         self.set_text(text, window, cx);
+    }
+
+    /// Attach lines picked in a diff (Ask about the selection): a chip the
+    /// send carries as the lines themselves, with their file and numbers.
+    /// The prompt takes the keys, for the question about them.
+    pub(crate) fn attach_lines(&mut self, quote: Quote, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quotes.contains(&quote) {
+            self.quotes.push(quote);
+            self.rebuild_chips();
+        }
+        self.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Send what the composer holds, as Enter does.
+    #[cfg(test)]
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit(false, window, cx);
     }
 
     /// Something is typed or attached: a draft its host keeps in view.
@@ -641,7 +664,7 @@ impl Composer {
     // Keys and sending.
 
     fn has_content(&self) -> bool {
-        !self.empty || !self.attachments.is_empty()
+        !self.empty || !self.attachments.is_empty() || !self.quotes.is_empty()
     }
 
     fn can_compact(&self) -> bool {
@@ -704,6 +727,7 @@ impl Composer {
             }
             text.push_str(&mentions.join("\n"));
         }
+        let text = code_context::with_quotes(text, &std::mem::take(&mut self.quotes));
         self.input.update(cx, |input, cx| input.clean(window, cx));
         self.empty = true;
         self.mention_matches.clear();
@@ -868,7 +892,7 @@ impl Composer {
 
     fn rebuild_chips(&mut self) {
         let cwd = &self.deps.cwd;
-        let mut chips = Vec::with_capacity(self.pinned.len() + self.attachments.len());
+        let mut chips = Vec::with_capacity(self.pinned.len() + self.attachments.len() + self.quotes.len());
         let pinned = self
             .pinned
             .iter()
@@ -895,6 +919,20 @@ impl Composer {
                 group: format!("composer-chip-{n}").into(),
             });
         }
+        for (ix, quote) in self.quotes.iter().enumerate() {
+            let Quote { excerpt, before } = quote;
+            let path = PathBuf::from(&excerpt.path);
+            let lines = (excerpt.first as u32, excerpt.last as u32);
+            chips.push(Chip {
+                source: ChipSource::Quoted(ix),
+                name: path.file_name().map_or_else(|| excerpt.path.clone(), |name| name.to_string_lossy().into_owned()).into(),
+                lines: Some(lines_label(lines)),
+                image: None,
+                tooltip: quote_tooltip(&excerpt.path, lines, *before).into(),
+                path,
+                group: format!("composer-chip-{}", chips.len()).into(),
+            });
+        }
         self.chips = chips;
     }
 
@@ -908,6 +946,11 @@ impl Composer {
             ChipSource::Attached(ix) => {
                 if ix < self.attachments.len() {
                     self.attachments.remove(ix);
+                }
+            }
+            ChipSource::Quoted(ix) => {
+                if ix < self.quotes.len() {
+                    self.quotes.remove(ix);
                 }
             }
         }
@@ -1157,6 +1200,14 @@ fn lines_label((first, last): (u32, u32)) -> SharedString {
     if first == last { format!("L{first}") } else { format!("L{first}-{last}") }.into()
 }
 
+/// What a chip of quoted lines says under the pointer: "src/gutter.rs,
+/// lines 36-46", and for lines a change removed, that they are from before
+/// it.
+fn quote_tooltip(path: &str, (first, last): (u32, u32), before: bool) -> String {
+    let lines = if first == last { format!("line {first}") } else { format!("lines {first}-{last}") };
+    if before { format!("{path}, {lines} before the change") } else { format!("{path}, {lines}") }
+}
+
 /// How a pinned selection is named in the sent text: "`src/gutter.rs:36-46`".
 fn selection_mention(path: &str, (first, last): (u32, u32)) -> String {
     if first == last {
@@ -1221,13 +1272,15 @@ mod tests {
 
     use dove_agents::{Attachment, ContextBreakdown};
 
-    use super::{ContextView, QueuedPrompt, context_labels, lines_label, queue_label, relative, selection_mention};
+    use super::{ContextView, QueuedPrompt, context_labels, lines_label, queue_label, quote_tooltip, relative, selection_mention};
 
     #[test]
     fn labels_selections_and_queued_prompts() {
         assert_eq!(lines_label((36, 46)), "L36-46");
         assert_eq!(lines_label((7, 7)), "L7");
         assert_eq!(selection_mention("src/gutter.rs", (36, 46)), "`src/gutter.rs:36-46`");
+        assert_eq!(quote_tooltip("src/gutter.rs", (36, 46), false), "src/gutter.rs, lines 36-46");
+        assert_eq!(quote_tooltip("src/gutter.rs", (7, 7), true), "src/gutter.rs, line 7 before the change");
         let cwd = Path::new("C:/code/dove");
         assert_eq!(relative(cwd, &cwd.join("crates").join("gutter.rs")), "crates/gutter.rs");
         let prompt = |text: &str, files: usize| QueuedPrompt {

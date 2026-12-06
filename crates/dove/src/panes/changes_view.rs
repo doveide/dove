@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     PaneDeps,
-    diff_surface::{DiffSurface, FilterFiles, KeepEverything, Lookups, Mode, SurfaceEvent, count_label},
+    diff_surface::{DiffSurface, FilterFiles, Lookups, Mode, SurfaceEvent, count_label},
     panel_state,
     problems::tile,
     pull_requests::review::{PrEvent, PrReview},
@@ -137,29 +137,6 @@ impl gpui_kit::private::schemars::JsonSchema for OpenChanges {
     }
 }
 
-/// The reviews of agent sessions without a saved id, kept in memory while
-/// each session lives, so closing the Changes pane and opening the change
-/// again brings its review back.
-#[derive(Default)]
-struct UnsavedReviews(Vec<(WeakEntity<AgentSession>, String, Store)>);
-
-impl Global for UnsavedReviews {}
-
-impl UnsavedReviews {
-    /// The review of `who`'s change in `session`, made the first time.
-    fn store(session: &Entity<AgentSession>, who: String, cx: &mut App) -> Store {
-        let kept = &mut cx.default_global::<Self>().0;
-        kept.retain(|(session, ..)| session.upgrade().is_some());
-        let id = session.entity_id();
-        if let Some((.., store)) = kept.iter().find(|(session, name, _)| session.entity_id() == id && *name == who) {
-            return store.clone();
-        }
-        let store = Store::in_memory();
-        kept.push((session.downgrade(), who, store.clone()));
-        store
-    }
-}
-
 pub struct ChangesView {
     deps: PaneDeps,
     focus_handle: FocusHandle,
@@ -172,6 +149,9 @@ pub struct ChangesView {
     split: bool,
     /// The agent's change shown, when it was picked in the source menu.
     agent: Option<(WeakEntity<AgentSession>, Who)>,
+    /// While the pane shows a session's change as its lead's alone: the
+    /// session is watched for the first work it hands out.
+    _grows: Option<Subscription>,
     /// What the repository offers to compare, as last read.
     sources: sources::GitSources,
     loading_sources: Option<Task<()>>,
@@ -219,6 +199,7 @@ impl ChangesView {
             surface,
             split,
             agent: None,
+            _grows: None,
             sources: sources::GitSources::default(),
             loading_sources: None,
             form: None,
@@ -305,17 +286,7 @@ impl ChangesView {
             return Store::beside_repository(&root, &open.source.review_name());
         }
         let (session, who) = set.read(cx).agent_session().map(|(session, who)| (session.clone(), who.clone()))?;
-        let who = match who {
-            Who::Everyone => "everyone".to_string(),
-            Who::Lead => "lead".to_string(),
-            Who::Worker(name) => name.to_string(),
-        };
-        match session.read(cx).session_id().map(|id| id.to_string()) {
-            Some(id) => Some(Store::beside_sessions(&crate::settings::config_dir(), &id, &who)),
-            // A session without a saved id cannot be found again after a
-            // restart; its review is kept in memory as long as it lives.
-            None => Some(UnsavedReviews::store(&session, who, cx)),
-        }
+        Some(review::agent_store(&session, &who, cx))
     }
 
     /// The rows of `set` in the layout last picked, with names looked up
@@ -351,6 +322,30 @@ impl ChangesView {
         stored.changes_split = split;
         if let Err(err) = stored.save() {
             log::warn!("could not save the diff layout: {err:#}");
+        }
+    }
+
+    /// The session whose change this pane was opened on handed work to a
+    /// worker: its change is everyone's now. The pane shows that, unless
+    /// comments were written here: those stay in sight, and the user is
+    /// told where everyone's change is.
+    fn session_grew(&mut self, session: &Entity<AgentSession>, added: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let handed_out = session.read(cx).items().get(added).is_some_and(|items| crate::changes::session_who(items) == Who::Everyone);
+        if !handed_out {
+            return;
+        }
+        self._grows = None;
+        let commented = {
+            let review = self.review.read(cx);
+            !review.review().threads().is_empty() || review.is_writing(window, cx)
+        };
+        match sources::grown(commented) {
+            sources::Grown::ShowEveryone => self.show_agent(session.clone(), Who::Everyone, Span::Session, window, cx),
+            sources::Grown::Tell => {
+                let lead = session.read(cx).info().name.clone();
+                let text = format!("{lead} handed work to a worker. This is still {lead}'s own change, where your comments are; {lead} and its workers' change is in the menu above the diff.");
+                crate::workspace::notify(window, cx, NoticeLevel::Info, text);
+            }
         }
     }
 
@@ -398,6 +393,32 @@ impl ChangesView {
         this
     }
 
+    /// The pane on everything `session` did: its lead's change, or
+    /// everyone's once it has handed work out ([`crate::changes::session_who`]).
+    pub fn session(deps: PaneDeps, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let who = crate::changes::session_who(session.read(cx).items());
+        let mut this = Self::agent(deps, session.clone(), who, Span::Session, window, cx);
+        this.grows_with(&session, window, cx);
+        this
+    }
+
+    /// Show everything `session` did in this pane ([`Self::session`]).
+    pub fn show_session(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        let who = crate::changes::session_who(session.read(cx).items());
+        self.show_agent(session.clone(), who, Span::Session, window, cx);
+        self.grows_with(&session, window, cx);
+    }
+
+    fn grows_with(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent.as_ref().is_some_and(|(_, who)| *who == Who::Lead) {
+            self._grows = Some(cx.subscribe_in(session, window, |this, session, event: &crate::agents::AgentSessionEvent, window, cx| {
+                if let crate::agents::AgentSessionEvent::ItemsAdded(added) = event {
+                    this.session_grew(session, added.clone(), window, cx);
+                }
+            }));
+        }
+    }
+
     /// Show the edits `span` of `who`'s change in `session` in this pane.
     pub fn show_agent(&mut self, session: Entity<AgentSession>, who: Who, span: Span, window: &mut Window, cx: &mut Context<Self>) {
         let set = cx.new(|cx| ChangeSet::agent(session.clone(), who.clone(), span, cx));
@@ -419,6 +440,7 @@ impl ChangesView {
         self.set = set;
         self.source = source;
         self.agent = None;
+        self._grows = None;
         self.tree.files_changed();
         if focused {
             self.surface.focus_handle(cx).focus(window, cx);
@@ -442,8 +464,9 @@ impl ChangesView {
                 cx.notify();
             }
             SurfaceEvent::InView => cx.notify(),
-            // Nothing in the pane's own chrome shows the selection yet.
-            SurfaceEvent::Selection => {}
+            // Nothing in the pane's own chrome shows the selection yet, and
+            // only a view of one agent's work offers to ask it.
+            SurfaceEvent::Selection | SurfaceEvent::Ask { .. } => {}
             // What a save in a file pane runs: the repository is looked at
             // again, and a save that was asked for builds and tests.
             SurfaceEvent::Saved { path, asked } => {
@@ -587,33 +610,17 @@ impl Render for ChangesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let files = (!self.tree.hidden).then(|| self.files_panel(window, cx));
-        let bar = if self.pr.is_some() { div().into_any_element() } else { self.review.update(cx, |review, cx| review.bar(cx)).into_any_element() };
+        let bar = if self.pr.is_some() { div().into_any_element() } else { self.review.update(cx, |review, cx| review.bar(false, cx)).into_any_element() };
         h_flex()
             .id("dove-changes")
-            .key_context(review::REVIEW_CONTEXT)
+            .map(|pane| ReviewThreads::keys(&self.review, pane))
             .track_focus(&self.focus_handle)
             .size_full()
             .items_start()
             .font_family(t.ui_font.clone())
             .text_color(t.text)
             .on_action(cx.listener(|this, _: &FilterFiles, window, cx| this.focus_filter(window, cx)))
-            // Ctrl Y keeps through the review, which asks first when
-            // comments were never sent or answers never checked.
-            .capture_action(cx.listener(|this, _: &KeepEverything, window, cx| {
-                if this.set.read(cx).actions() == Actions::KeepUndo {
-                    cx.stop_propagation();
-                    this.review.update(cx, |review, cx| review.keep(window, cx));
-                }
-            }))
             .on_action(cx.listener(|this, _: &review::CommentHere, window, cx| this.comment_here(window, cx)))
-            .on_action(cx.listener(|this, _: &review::NextThread, _, cx| this.review.update(cx, |threads, cx| threads.step(true, cx))))
-            .on_action(cx.listener(|this, _: &review::PreviousThread, _, cx| this.review.update(cx, |threads, cx| threads.step(false, cx))))
-            .on_action(cx.listener(|this, _: &review::ToggleResolved, _, cx| this.review.update(cx, |threads, cx| threads.toggle_resolved_here(cx))))
-            .on_action(cx.listener(|this, _: &review::ApplySuggestion, window, cx| this.review.update(cx, |threads, cx| threads.apply_here(window, cx))))
-            .on_action(cx.listener(|this, _: &review::EditThread, window, cx| this.review.update(cx, |threads, cx| threads.edit_here(window, cx))))
-            .on_action(cx.listener(|this, _: &review::Suggest, window, cx| this.review.update(cx, |threads, cx| threads.suggest_here(window, cx))))
-            .on_action(cx.listener(|this, _: &review::CloseComposer, window, cx| this.review.update(cx, |threads, cx| threads.close_composer_here(window, cx))))
-            .on_action(cx.listener(|this, _: &review::SendReview, window, cx| this.review.update(cx, |threads, cx| threads.send_review_here(window, cx))))
             // The files panel's edge is dragged across the whole pane.
             .on_drag_move::<tree::ResizeTree>(cx.listener(|this, event: &DragMoveEvent<tree::ResizeTree>, _, cx| {
                 this.resize_tree(event.event.position.x - event.bounds.origin.x, cx);

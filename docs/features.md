@@ -334,7 +334,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     next step boundary, calls of the current batch that haven't started are skipped, and a
     pending approval is declined.
   - **One composer** — everywhere you write to an agent is the chat's composer: the watch
-    view's lead, the orchestration view's steer input (`@worker` offered as you type) and its
+    view's agent (the lead, or a worker on its tab), the orchestration view's steer input
+    (`@worker` offered as you type) and its
     answers to a worker's question, the desktop dock's "Steer …" field and the field under a
     review thread. Each takes files by the paperclip, a drop or a paste, pasted images (as
     thumbnails), and dictation (the mic, or Ctrl+Space held), with the chat's keys; the
@@ -539,16 +540,38 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   one scroll, with Keep and Undo per change; a tab jumps to its file) or File (its current
   contents with the agent's caret and name flag), its live transcript
   (the chat's work logs, prose, diagrams and images) or an activity feed, its pending
-  approval, and a composer that steers the lead. A Flock run adds a tab per agent ("Flock
+  approval, and a composer that writes to the agent shown: it steers the lead, and on a
+  worker's tab ("Message Worker…") the worker gets the message on the bus while it runs,
+  or its lead revives it with the message (`task` with `resume`) once it finished. A Flock
+  run adds a tab per agent ("Flock
   (lead)", then the workers, running ones first, each with a status dot and its model);
   a worker's tab shows its own transcript and edits, loaded from the saved session when it
   finished before dove saw it. Clicking a row of the Flock card opens its agent's tab.
   Following moves to the agent's newest edit (Diff opens to its line); Pop out moves the view
   into a window of its own.
+  - **Comments while you watch** — the Diff takes review comments as Changes does: the
+    lane's + on a line, a drag down the lane, C, or Comment on a change's or a selection's
+    bar opens a thread addressed to the agent shown, with the review bar under the diff
+    (Send, Send now, Keep) and the same keys. They are the change's own threads, one
+    review whichever views show it: a comment written here is in Changes on that agent's
+    change as you write it, and the other way round; both can send in the same turn and
+    each thread gets its own answer. The agent gets a comment while it is still working (a
+    steer; a worker on the bus) and answers in the thread; the answer lands there whichever
+    agent's tab shows by then, with the view popped out, or closed. While you write a
+    comment in the diff, or have lines of it selected, Following leaves the diff where it
+    is; it goes to the agent's next edit once you are done.
+  - **Ask about the lines you picked** — select lines of the diff (drag down the line
+    numbers) and press Ask Flock on the selection's bar (Ctrl+I; the button names the agent
+    shown): the lines go into that agent's composer as a chip ("client.rs L19-20"), and
+    the composer takes the keys for your question. Sending delivers the question with the
+    lines, their file and their numbers (`Lines 19-20 of src/client.rs:` and the code;
+    removed lines as `Before the change, …`), to the agent that made the change, whichever
+    agent block has the focus. Each agent's tab has its own composer: what you wrote or
+    quoted for one agent waits on its tab while you look at another's.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
-  replay from `dove.db` and the chat goes on where it was (a turn dove closed during says it
-  was interrupted; its agents show as interrupted). The block's ⋯ menu ("Chat history",
+  replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
+  interrupted, see below). The block's ⋯ menu ("Chat history",
   also in the palette) and `/resume` typed in the composer (`/resume text` filters as you
   type, Enter opens the highlighted chat) list the project's earlier Flock chats, newest
   first: title (else the first prompt), last activity, model and message count, with a
@@ -561,6 +584,36 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   stays in the history. A restored or emptied block starts Flock at once, as a new
   block does, so the model pill and mode switch work before the first prompt; a reopened
   transcript's ages read from when its messages were sent.
+- **Interrupted sessions** — a session that was working when dove closed or crashed is not a
+  failure: reopened, it and the agents it had started show as **interrupted** (an amber pill
+  in the Flock card, the Running agents popover, the Agents manager and the Orchestration
+  view, whose counts read "2 interrupted"; the desktop dock says "N interrupted · Resume in
+  Dove"; never "failed" or "done", and no failure notification). **Resume** is one action on the
+  session, offered in a line over its composer, on its row of the popover and in the manager's
+  details (on a worker's too, where it resumes the lead): the lead's turn goes on from its
+  saved transcript with nothing new asked, and every agent that was running goes on from its
+  own transcript with the assignment it had and the tasks it held, each bringing back the
+  agents it had started itself. An agent goes on as it was started: on the same model, with
+  the output it was asked for, and one that works in its own copy of the project in that
+  same copy, which stays as it was with every edit it had made (and still waits for your
+  review, where it did). An agent whose earlier edits can't be put back is not started
+  again: the chat says which one and where its change is. In a flow, Resume starts at the
+  agent that answers you: a command or an "Ask me first" before it ran when you sent the
+  prompt and doesn't run again; when that agent's own turn was over and nothing could go on
+  (an agent the flow started after it), the chat says the rest of the run was not resumed,
+  and nothing after that agent runs again. Sending a message instead takes the chat on by
+  hand: the lead is told which agents were cut off and can revive them, and Resume is not
+  offered again. What you stopped yourself (Stop, closing the block, Kill) stays stopped,
+  with agents still running or not; chats saved by a dove from before Resume never come
+  back interrupted, since it saved no record of what dove's closing cut off. While another
+  dove has the same chat open (a second dove started beside the first, `flock --resume`)
+  its agents are running there: the chat says so and offers no Resume here. A Resume that
+  can't start (no model is signed in) says why and stays on offer. Settings › Models & roles
+  › **Resume interrupted agents** (`resume_interrupted_agents` in `settings.json`, off by
+  default) resumes them without asking as soon as dove reopens their chat; a chat that dove
+  closed on again while it went on by itself (a crash it may have caused) waits for Resume
+  instead and says why, until a turn of it ends. A chat on a flow that runs without a lead
+  can't go on from where it stopped; it says so, and the prompt runs it again.
 - **Flock card** — while agents run, the chat shows a row per working agent (name, role,
   what it is doing, a status chip, how long it has run; nested agents indented), the
   finished ones on one line beside the latest agent message (a result reads as its first
@@ -818,8 +871,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Applying your own suggestion on a thread already sent tells the agent to drop it, and
   Undo sends it again. Keep (also Ctrl+Y) asks first while comments were never sent or
   answers never checked. Review all on an agent's Changes card and Review diff on the
-  dashboard open this view on that session's change; Show full on a work log's edit opens it
-  on that edit alone. The same diff surface is the watch view's Diff, the Git view's
+  dashboard open this view on that session's change: the agent's own (the one its watch
+  view shows, with the same comments) until it hands work to workers, then "Flock and its
+  workers' change", which has a review of its own beside each agent's in the menu above
+  the diff. A pane open on the agent's change when it first hands work out moves on to
+  everyone's, unless you commented there: then it stays and says where the other is. Show
+  full on a work log's edit opens it on that edit alone. The same diff surface is the watch view's Diff, the Git view's
   Changes and an isolated worker's Review diff.
 - **Flow board** (palette: Flow board) — the Flow view (the board and its card pane):
   the project's work as cards in Backlog / In
