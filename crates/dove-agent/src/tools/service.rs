@@ -1010,6 +1010,7 @@ fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) ->
         // is part of the answer, and a 5xx fails the start.
         Watched::PortAnswered(port) => {
             let answered = format!("port {port} answered after {waited}");
+            let asked = Instant::now();
             match first_page(port, deadline, &mut service.worked(), &|| cx.abort.is_aborted()) {
                 FirstPage::Error(reason) => Readiness::Waiting(reason),
                 FirstPage::Answered(said) => Readiness::Ready(format!("{answered}; {said}")),
@@ -1024,7 +1025,13 @@ fn wait_ready(service: &Service, timeout: Duration, stall: bool, cx: &ToolCx) ->
                 FirstPage::NotHttp => {
                     Readiness::Ready(format!("{answered}; its answer to dove's `GET /` was not HTTP ({SKIP_REQUEST})"))
                 }
-                FirstPage::Silent => Readiness::Ready(answered),
+                // Given up on: a port that is no web server, or one busy
+                // for long. The wait for it is said, with how to skip it.
+                FirstPage::Silent => Readiness::Ready(format!(
+                    "{answered}; it sent nothing back to dove's `GET /` (sent to see its first page) in {}, so that \
+                     page was not checked ({SKIP_REQUEST})",
+                    duration(asked.elapsed())
+                )),
             }
         }
         Watched::Exited => Readiness::Exited { asked: None },
@@ -1802,8 +1809,11 @@ mod tests {
         let text = h.text(&out);
         assert!(!out.is_error, "{text}");
         let headline = text.lines().next().unwrap();
-        assert!(headline.contains(&format!("ready, port {port} answered after ")) && headline.ends_with("s."), "as before: {text}");
-        assert!(!text.contains("GET "), "nothing is said of a page it didn't serve: {text}");
+        assert!(headline.contains(&format!("ready, port {port} answered after ")), "{text}");
+        // The request it got and how long it was waited for are said, with
+        // how to start without it.
+        assert!(headline.contains("s; it sent nothing back to dove's `GET /` (sent to see its first page) in "), "{text}");
+        assert!(headline.ends_with("s, so that page was not checked (`ready_http: false` skips that request)."), "{text}");
         assert!(waited >= Duration::from_secs(1), "the second of silence was waited out: {waited:?}");
         opener.join().unwrap();
     }

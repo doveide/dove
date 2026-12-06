@@ -405,7 +405,7 @@ pub(crate) enum FirstPage {
     HungUp,
     /// It answered with something that is not HTTP.
     NotHttp,
-    /// It said nothing for as long as it was waited for: nothing to add.
+    /// It said nothing for as long as it was waited for.
     Silent,
 }
 

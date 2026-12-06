@@ -405,7 +405,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     sends back: one that speaks TLS or only HTTP/2 is named as such; one that answers something
     that isn't HTTP, or closes the connection, is ready with a note that names the request dove
     made and `ready_http: false`; one that sends nothing is given up on a second after the
-    service last worked (a dev server compiling its first page is waited for, 20 s at most). A
+    service last worked (a dev server compiling its first page is waited for, 20 s at most),
+    and is ready with a note that says how long the request went unanswered and names
+    `ready_http: false`. A
     server that closes the connection without an answer and exits within half a second was
     killed by its first request: the start says it exited right after that request, with its
     last output.
