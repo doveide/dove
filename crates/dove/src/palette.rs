@@ -34,7 +34,7 @@ use gpui_kit::*;
 
 use crate::{
     actions::{self, CommandSpec, binding_chips},
-    chrome::{agent_stack::flock_tile, flight_bar::{bounds_probe, key_chip}},
+    chrome::{agent_stack::flock_tile, flight_bar::{bounds_probe, key_chip, sheet_size}},
     fuzzy,
     lsp::{self, LspDocument, Symbol},
     motion::{self, Pace},
@@ -976,7 +976,7 @@ impl Palette {
 }
 
 impl Render for Palette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.phase == Phase::Closed {
             return Empty.into_any_element();
         }
@@ -988,11 +988,12 @@ impl Render for Palette {
             SpringPlayback::Running
         };
 
+        let size = sheet_size(window.viewport_size(), &t);
         let sheet = v_flex()
             .id("dove-flight-sheet")
             .relative()
-            .w(t.sheet_width)
-            .h(t.sheet_max_height)
+            .w(size.width)
+            .h(size.height)
             .pt(px(10.))
             .px(px(10.))
             .pb(px(8.))

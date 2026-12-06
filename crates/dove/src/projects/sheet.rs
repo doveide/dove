@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     actions::{CommandList, CommandPalette, FileFinder},
-    chrome::flight_bar::{bounds_probe, key_chip},
+    chrome::flight_bar::{SHEET_GAP, bounds_probe, key_chip, sheet_size},
     motion::{self, Pace},
     theme::{Tokens, tokens},
 };
@@ -39,8 +39,6 @@ use crate::{
 pub const KEY_CONTEXT: &str = "DoveProjectsSheet";
 /// How far below its resting place the sheet starts rising from.
 const RISE: Pixels = px(16.);
-/// Gap between the sheet and the flight bar.
-const SHEET_GAP: Pixels = px(8.);
 const SPRING_EPSILON: f32 = 0.01;
 /// The rows' height and the sheet's 2px gap under each.
 const ROW: f32 = 44.;
@@ -976,7 +974,7 @@ pub fn progress_bar(fraction: f32, color: Hsla, width: f32, t: &Tokens) -> Div {
 }
 
 impl Render for ProjectSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.phase == Phase::Closed {
             return Empty.into_any_element();
         }
@@ -988,11 +986,12 @@ impl Render for ProjectSheet {
             SpringPlayback::Running
         };
         let rows: Vec<AnyElement> = (0..self.rows.len()).map(|ix| self.render_row(ix, open, cx)).collect();
+        let size = sheet_size(window.viewport_size(), &t);
         let sheet = v_flex()
             .id("dove-projects-sheet")
             .relative()
-            .w(t.sheet_width)
-            .h(t.sheet_max_height)
+            .w(size.width)
+            .h(size.height)
             .pt(px(10.))
             .px(px(10.))
             .pb(px(8.))
