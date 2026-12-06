@@ -334,7 +334,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     next step boundary, calls of the current batch that haven't started are skipped, and a
     pending approval is declined.
   - **One composer** — everywhere you write to an agent is the chat's composer: the watch
-    view's lead, the orchestration view's steer input (`@worker` offered as you type) and its
+    view's agent (the lead, or a worker on its tab), the orchestration view's steer input
+    (`@worker` offered as you type) and its
     answers to a worker's question, the desktop dock's "Steer …" field and the field under a
     review thread. Each takes files by the paperclip, a drop or a paste, pasted images (as
     thumbnails), and dictation (the mic, or Ctrl+Space held), with the chat's keys; the
@@ -539,12 +540,31 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   one scroll, with Keep and Undo per change; a tab jumps to its file) or File (its current
   contents with the agent's caret and name flag), its live transcript
   (the chat's work logs, prose, diagrams and images) or an activity feed, its pending
-  approval, and a composer that steers the lead. A Flock run adds a tab per agent ("Flock
+  approval, and a composer that writes to the agent shown: it steers the lead, and on a
+  worker's tab ("Message Worker…") the worker gets the message on the bus while it runs,
+  or its lead revives it with the message (`task` with `resume`) once it finished. A Flock
+  run adds a tab per agent ("Flock
   (lead)", then the workers, running ones first, each with a status dot and its model);
   a worker's tab shows its own transcript and edits, loaded from the saved session when it
   finished before dove saw it. Clicking a row of the Flock card opens its agent's tab.
   Following moves to the agent's newest edit (Diff opens to its line); Pop out moves the view
   into a window of its own.
+  - **Comments while you watch** — the Diff takes review comments as Changes does: the
+    lane's + on a line, a drag down the lane, C, or Comment on a change's or a selection's
+    bar opens a thread addressed to the agent shown, with the review bar under the diff
+    (Send, Send now, Keep) and the same keys. They are the change's own threads: one
+    written here is in Changes when that agent's change is opened there, and the other
+    way round, both views staying in step while both are open (a lead's change and
+    "Flock's change" of a run no worker has edited in are one review). The agent gets a
+    comment while it is still working (a steer; a worker on the bus), answers in the
+    thread, and its answer lands there even while another agent's tab shows.
+  - **Ask about the lines you picked** — select lines of the diff (drag down the line
+    numbers) and press Ask Flock on the selection's bar (Ctrl+I; the button names the agent
+    shown): the lines go into that agent's composer as a chip ("client.rs L19-20"), and
+    the composer takes the keys for your question. Sending delivers the question with the
+    lines, their file and their numbers (`Lines 19-20 of src/client.rs:` and the code;
+    removed lines as `Before the change, …`), to the agent that made the change, whichever
+    agent block has the focus.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back

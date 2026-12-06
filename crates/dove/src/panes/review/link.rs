@@ -44,6 +44,7 @@ use gpui_kit::*;
 use super::{ReviewEvent, ReviewThreads, now};
 use crate::{
     agents::{AgentSession, AgentSessionEvent, AgentStore, is_running},
+    changes::Who,
     chrome::agent_stack::is_flock,
 };
 
@@ -76,6 +77,18 @@ fn worker_names(session: &AgentSession) -> Vec<Arc<str>> {
     names
 }
 
+/// Whose a comment on a file of `who`'s change is, by name: the agent
+/// whose change it is; for everyone's change the worker that edited the
+/// file last (`edited_by`: the agents that edited it, in order), else the
+/// lead.
+pub(crate) fn author_of<'a>(who: &'a Who, edited_by: &'a [Arc<str>], lead: &'a str) -> &'a str {
+    match who {
+        Who::Worker(name) => name,
+        Who::Lead => lead,
+        Who::Everyone => edited_by.iter().rev().find(|agent| ***agent != *lead).map_or(lead, |agent| &**agent),
+    }
+}
+
 /// How a message reaches an agent.
 #[derive(Clone)]
 pub(super) enum Route {
@@ -94,6 +107,35 @@ pub(crate) fn revive_request(worker: &str, review: &str) -> String {
         "The user reviewed @{worker}'s change. Send the review back to @{worker}: call `task` with `resume: \"{worker}\"` and the \
          review below, word for word, as its task. Don't fix it yourself.\n\n{review}"
     )
+}
+
+/// What the lead of a Flock run is asked when the worker a message is for
+/// has finished: revive it with the message.
+pub(crate) fn pass_on_request(worker: &str, message: &str) -> String {
+    format!(
+        "The user has a message for @{worker} about its change. Pass it on to @{worker}: call `task` with `resume: \"{worker}\"` and \
+         the message below, word for word, as its task. Don't answer it yourself.\n\n{message}"
+    )
+}
+
+/// Send `text` to Flock worker `worker` through its `lead`: posted to it on
+/// the bus as the lead while it runs (it reads it at its next step); once
+/// it has finished, the lead is asked to revive it (`revive` words that
+/// request from the worker's name and the text).
+pub(crate) fn send_to_worker(lead: &Entity<AgentSession>, worker: &Arc<str>, text: String, attachments: Vec<Attachment>, revive: fn(&str, &str) -> String, cx: &mut App) {
+    let running = lead.read(cx).subagents().iter().any(|agent| *agent.name == **worker && is_running(&agent.status));
+    lead.update(cx, |lead, cx| {
+        if running {
+            lead.command(Command::Message { to: worker.clone(), text, attachments }, cx);
+        } else {
+            let ask = revive(worker, &text);
+            if lead.is_working() {
+                lead.steer(ask, attachments, cx);
+            } else {
+                lead.prompt(ask, attachments, cx);
+            }
+        }
+    });
 }
 
 /// What a finished Flock agent posted: the output inside its report,
@@ -137,6 +179,24 @@ pub(super) struct Flight {
 }
 
 impl Flight {
+    /// What following the agent takes: what it does wakes the view `cx` is.
+    fn subscriptions(watch: &Entity<AgentSession>, worker: Option<&(Entity<AgentSession>, Arc<str>)>, cx: &mut Context<ReviewThreads>) -> Vec<Subscription> {
+        let mut subscriptions = vec![cx.subscribe(watch, |this, _, _: &AgentSessionEvent, cx| this.follow_flights(cx))];
+        if let Some((lead, _)) = worker {
+            subscriptions.push(cx.subscribe(lead, |this, _, event: &AgentSessionEvent, cx| {
+                if matches!(event, AgentSessionEvent::Message(_) | AgentSessionEvent::StatusChanged) {
+                    this.follow_flights(cx);
+                }
+            }));
+        }
+        subscriptions
+    }
+
+    /// Another view goes on following this flight: the one `cx` is.
+    pub(super) fn follow_from(&mut self, cx: &mut Context<ReviewThreads>) {
+        self._subscriptions = Self::subscriptions(&self.watch, self.worker.as_ref(), cx);
+    }
+
     /// Whether the review bar still says the message is going out.
     pub fn sending(&self) -> bool {
         !self.acknowledged && self.sent.elapsed() < SENDING_AT_MOST
@@ -183,8 +243,8 @@ struct Found {
 impl ReviewThreads {
     /// How to reach `agent`.
     pub(super) fn route(&self, agent: &Agent, cx: &App) -> Option<Route> {
-        if let Some(session) = self.started.get(&agent.id) {
-            return Some(Route::Session(session.clone()));
+        if let Some(session) = self.started_for(&agent.id, cx) {
+            return Some(Route::Session(session));
         }
         if agent.id == NEW_SESSION || agent.id.starts_with("new:") {
             return AgentStore::read_global(cx).startable().cloned().map(Route::New);
@@ -246,26 +306,10 @@ impl ReviewThreads {
                 (session, None, Some(text.trim_end().to_string()))
             }
             Route::Worker { lead, name: worker } => {
-                let (live, running) = {
-                    let read = lead.read(cx);
-                    let running = read.subagents().iter().any(|agent| *agent.name == *worker && is_running(&agent.status));
-                    (read.is_live(), running)
-                };
-                if !live {
+                if !lead.read(cx).is_live() {
                     return Err(format!("The session {worker} ran in has ended.").into());
                 }
-                lead.update(cx, |lead, cx| {
-                    if running {
-                        lead.command(Command::Message { to: worker.clone(), text: text.clone(), attachments }, cx);
-                    } else {
-                        let ask = revive_request(&worker, &text);
-                        if lead.is_working() {
-                            lead.steer(ask, attachments, cx);
-                        } else {
-                            lead.prompt(ask, attachments, cx);
-                        }
-                    }
-                });
+                send_to_worker(&lead, &worker, text.clone(), attachments, revive_request, cx);
                 let watch = lead.update(cx, |lead, cx| lead.watch_worker(&worker, cx));
                 (watch, Some((lead, worker)), None)
             }
@@ -277,14 +321,7 @@ impl ReviewThreads {
             }
         };
         if follow && !message.threads.is_empty() {
-            let mut subscriptions = vec![cx.subscribe(&watch, |this, _, _: &AgentSessionEvent, cx| this.follow_flights(cx))];
-            if let Some((lead, _)) = &worker {
-                subscriptions.push(cx.subscribe(lead, |this, _, event: &AgentSessionEvent, cx| {
-                    if matches!(event, AgentSessionEvent::Message(_) | AgentSessionEvent::StatusChanged) {
-                        this.follow_flights(cx);
-                    }
-                }));
-            }
+            let subscriptions = Flight::subscriptions(&watch, worker.as_ref(), cx);
             let messages = worker.as_ref().map_or(0, |(lead, _)| lead.read(cx).messages().len());
             self.flights.push(Flight {
                 agent: message.to.clone(),
@@ -313,16 +350,17 @@ impl ReviewThreads {
         Ok(())
     }
 
-    /// The flight following thread `id`, if one does.
-    pub(super) fn flight_of(&self, id: ThreadId) -> Option<&Flight> {
-        self.flights.iter().rev().find(|flight| flight.threads.contains(&id))
+    /// The flight following thread `id`, if one does, in whichever view
+    /// sent its message.
+    pub(super) fn flight_of<'a>(&'a self, id: ThreadId, cx: &'a App) -> Option<&'a Flight> {
+        self.flights(cx).into_iter().rev().find(|flight| flight.threads.contains(&id))
     }
 
     /// The threads of `path` the agents are answering now: what an edit to
     /// that file names.
-    pub(super) fn answering(&self, path: &str) -> Vec<ThreadId> {
+    pub(super) fn answering(&self, path: &str, cx: &App) -> Vec<ThreadId> {
         let mut ids: Vec<ThreadId> = Vec::new();
-        for flight in &self.flights {
+        for flight in self.flights(cx) {
             for &id in &flight.threads {
                 let on_path = self.review.thread(id).is_some_and(|thread| thread.anchor.path == path && !thread.state.is_closed());
                 if on_path && !ids.contains(&id) {
@@ -464,6 +502,11 @@ impl ReviewThreads {
     /// the threads it was on are open again.
     pub(super) fn stop_agent(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         let Some(ix) = self.flights.iter().rposition(|flight| flight.threads.contains(&id)) else {
+            // Another view follows it: that one stops it, once this
+            // view's update is over (what it changes comes back here).
+            if let Some(follower) = self.follower_of(id, cx) {
+                cx.defer(move |cx| follower.update(cx, |follower, cx| follower.stop_agent(id, cx)));
+            }
             return;
         };
         let flight = self.flights.remove(ix);
@@ -478,14 +521,14 @@ impl ReviewThreads {
 
     /// Whether the bar's clock runs: a message is out and its turn is not
     /// over, or a thread is being worked on.
-    fn clock_runs(&self) -> bool {
-        !self.flights.is_empty() || self.review.threads().iter().any(|thread| thread.state == ThreadState::Working)
+    fn clock_runs(&self, cx: &App) -> bool {
+        !self.flights(cx).is_empty() || self.review.threads().iter().any(|thread| thread.state == ThreadState::Working)
     }
 
     /// Keep the bar's timer going while an agent has a message: a repaint
     /// a second, and none once its turn is over.
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        if !self.clock_runs() {
+    pub(super) fn tick(&mut self, cx: &mut Context<Self>) {
+        if !self.clock_runs(cx) {
             self.ticker = None;
             return;
         }
@@ -497,7 +540,7 @@ impl ReviewThreads {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let Ok(runs) = this.update(cx, |this, cx| {
                     cx.notify();
-                    this.clock_runs()
+                    this.clock_runs(cx)
                 }) else {
                     return;
                 };
@@ -641,5 +684,28 @@ mod tests {
         let ask = revive_request("Worker", review);
         assert!(ask.contains("`task` with `resume: \"Worker\"`"), "{ask}");
         assert!(ask.ends_with(&format!("\n\n{review}")), "{ask}");
+    }
+
+    #[test]
+    fn a_comment_goes_to_the_agent_that_made_the_change() {
+        let (worker, other): (Arc<str>, Arc<str>) = ("Worker".into(), "Tester".into());
+        let lead: Arc<str> = "Flock".into();
+        // One agent's change: that agent, whoever else edited the file.
+        let edited = [lead.clone(), worker.clone()];
+        assert_eq!(author_of(&Who::Worker(other.clone()), &edited, "Flock"), "Tester");
+        assert_eq!(author_of(&Who::Lead, &edited, "Flock"), "Flock");
+        // Everyone's: the worker that edited the file last, else the lead.
+        assert_eq!(author_of(&Who::Everyone, &edited, "Flock"), "Worker");
+        assert_eq!(author_of(&Who::Everyone, &[worker.clone(), other.clone(), lead.clone()], "Flock"), "Tester");
+        assert_eq!(author_of(&Who::Everyone, std::slice::from_ref(&lead), "Flock"), "Flock");
+        assert_eq!(author_of(&Who::Everyone, &[], "Flock"), "Flock");
+    }
+
+    #[test]
+    fn a_finished_worker_is_revived_with_a_message_word_for_word() {
+        let message = "Why a clamp?\n\nLines 3-4 of `src/lib.rs`:\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n";
+        let ask = pass_on_request("Worker", message);
+        assert!(ask.contains("`task` with `resume: \"Worker\"`"), "{ask}");
+        assert!(ask.ends_with(&format!("\n\n{message}")), "{ask}");
     }
 }

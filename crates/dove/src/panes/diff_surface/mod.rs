@@ -131,6 +131,9 @@ pub enum SurfaceEvent {
     /// drag down it), or Comment was asked for on a change or on the
     /// selected lines.
     Comment { file: FileId, side: Side, lines: Range<usize> },
+    /// Ask the agent the host named ([`DiffSurface::set_asks`]) about these
+    /// lines: Ask was pressed on the selected lines.
+    Ask { file: FileId, side: Side, lines: Range<usize> },
 }
 
 /// What a host draws inside the surface. The surface makes the room and
@@ -512,6 +515,9 @@ pub struct DiffSurface {
     /// Lines the host is commenting on: their lane and numbers are tinted
     /// as picked lines are.
     pub(crate) commenting: Option<(FileId, Side, Range<usize>)>,
+    /// Who a line selection's bar offers to ask about its lines ("Flock"):
+    /// the agent whose change the host shows.
+    pub(crate) asks: Option<SharedString>,
     /// A line to bring on screen once its file's rows are read, and the
     /// host's row under it that must show too.
     reveal: Option<(FileId, Side, usize, Option<u64>)>,
@@ -613,6 +619,7 @@ impl DiffSurface {
             host: None,
             host_heights: HashMap::new(),
             commenting: None,
+            asks: None,
             reveal: None,
             show_host: None,
             empty_slot: None,
@@ -700,6 +707,26 @@ impl DiffSurface {
     /// does not know what else there is to compare, its host does.
     pub fn set_empty_slot(&mut self, slot: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>>) {
         self.empty_slot = slot;
+    }
+
+    /// Offer to ask the agent called `name` about selected lines (`None`:
+    /// no such offer). The host hears [`SurfaceEvent::Ask`].
+    pub fn set_asks(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.asks != name {
+            self.asks = name;
+            cx.notify();
+        }
+    }
+
+    /// Ask about the selected lines, when the host offers that.
+    pub(crate) fn ask_about_selection(&mut self, cx: &mut Context<Self>) {
+        if self.asks.is_none() {
+            return cx.propagate();
+        }
+        if let Some((file, side, lines)) = self.picked_lines() {
+            self.set_selection(None, cx);
+            cx.emit(SurfaceEvent::Ask { file, side, lines });
+        }
     }
 
     /// Put the host's rows and lane marks in the surface.
@@ -1947,6 +1974,7 @@ pub fn register(cx: &mut App) {
         KeyBinding::new(secondary!("y"), KeepEverything, context),
         KeyBinding::new("e", EditHere, context),
         KeyBinding::new("enter", EditHere, context),
+        KeyBinding::new(secondary!("i"), crate::actions::AskAgentAboutSelection, context),
         KeyBinding::new("escape", FinishEdit, Some(edit::EDIT_CONTEXT)),
         KeyBinding::new(secondary!("s"), SaveEdit, Some(edit::EDIT_CONTEXT)),
         // The editor's go to definition, as in a file pane.
@@ -2016,6 +2044,7 @@ impl Render for DiffSurface {
             .on_action(cx.listener(|this, _: &StageHere, _, cx| this.act_here(Act::Stage, cx)))
             .on_action(cx.listener(|this, _: &KeepEverything, _, cx| this.act_on_everything(Act::Keep, cx)))
             .on_action(cx.listener(|this, _: &EditHere, window, cx| this.edit_here(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::AskAgentAboutSelection, _, cx| this.ask_about_selection(cx)))
             .relative()
             .size_full()
             .overflow_hidden()

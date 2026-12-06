@@ -3,9 +3,11 @@
 //! A git comparison keeps its review beside the repository, in
 //! `<git dir>/dove-review/`, one review per thing compared (the working
 //! tree, a commit, a branch against its base); an agent's change keeps it
-//! in dove's own folder, beside its sessions, by the session's id (a session
-//! with no saved id keeps it in memory while dove runs: nothing could find
-//! it after a restart). The review itself is `dove-review`'s saved form
+//! in dove's own folder, beside its sessions, by the session's id and the
+//! agent whose change it is ([`agent_review_name`]; a session with no saved
+//! id keeps it in memory while dove runs: nothing could find it after a
+//! restart). Every view of that change (the Changes pane, the watch view)
+//! names the same store. The review itself is `dove-review`'s saved form
 //! ([`Review::to_json`]).
 //!
 //! Beside it is what each file's new side held when its threads were last
@@ -22,6 +24,8 @@ use std::{
 };
 
 use dove_review::Review;
+
+use crate::changes::Who;
 
 /// The folder of the saved texts, each named by a hash of its content.
 const BASES: &str = "bases";
@@ -54,6 +58,19 @@ pub(crate) struct Kept {
     bases: HashMap<String, Arc<str>>,
 }
 
+/// The name of the review of `who`'s change in a session. A lead's change
+/// and everyone's are one change, and one review, until a worker edits
+/// (`workers_edited`): the lead's review stays the lead's afterwards, and
+/// everyone's change, which then holds more, has a review of its own.
+pub(crate) fn agent_review_name(who: &Who, workers_edited: bool) -> &str {
+    match who {
+        Who::Lead => "lead",
+        Who::Everyone if workers_edited => "everyone",
+        Who::Everyone => "lead",
+        Who::Worker(name) => name,
+    }
+}
+
 impl Store {
     /// The review of a git comparison named `what`, in the repository at
     /// `root`. `None` when `root` is not a repository.
@@ -70,6 +87,33 @@ impl Store {
     /// A review kept in memory, empty until it is first saved.
     pub fn in_memory() -> Self {
         Self::Memory(Arc::default())
+    }
+
+    /// Whether `other` is the same review: every view that shows it shows
+    /// the same threads.
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Disk { dir, name }, Self::Disk { dir: other_dir, name: other_name }) => dir == other_dir && name == other_name,
+            (Self::Memory(slot), Self::Memory(other)) => Arc::ptr_eq(slot, other),
+            _ => false,
+        }
+    }
+
+    /// Take the review saved as `older` when this one has none yet: a
+    /// review that was kept under another name before.
+    pub fn take_over(&self, older: &Self) -> io::Result<()> {
+        let (Self::Disk { dir, name }, Self::Disk { dir: older_dir, name: older_name }) = (self, older) else {
+            return Ok(());
+        };
+        let (to, from) = (Self::path(dir, name), Self::path(older_dir, older_name));
+        if to.exists() || !from.exists() {
+            return Ok(());
+        }
+        match fs::rename(Self::bases_path(older_dir, older_name), Self::bases_path(dir, name)) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+        fs::rename(from, to)
     }
 
     #[cfg(test)]
@@ -264,6 +308,55 @@ mod tests {
         two.save(&json, &moved).unwrap();
         assert_eq!(count(), 1);
         assert_eq!(one.load().unwrap().bases, moved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lead_and_everyone_share_a_review_until_a_worker_edits() {
+        let worker = Who::Worker("Worker".into());
+        assert_eq!(agent_review_name(&Who::Lead, false), "lead");
+        assert_eq!(agent_review_name(&Who::Everyone, false), "lead");
+        assert_eq!(agent_review_name(&Who::Lead, true), "lead");
+        assert_eq!(agent_review_name(&Who::Everyone, true), "everyone");
+        assert_eq!(agent_review_name(&worker, false), "Worker");
+        assert_eq!(agent_review_name(&worker, true), "Worker");
+    }
+
+    #[test]
+    fn the_same_file_is_the_same_review() {
+        let dir = scratch("same");
+        let config = dir.join("config");
+        let lead = Store::beside_sessions(&config, "s1", "lead");
+        assert!(lead.is(&Store::beside_sessions(&config, "s1", "lead")));
+        assert!(!lead.is(&Store::beside_sessions(&config, "s1", "Worker")));
+        assert!(!lead.is(&Store::beside_sessions(&config, "s2", "lead")));
+        let kept = Store::in_memory();
+        assert!(kept.is(&kept.clone()));
+        assert!(!kept.is(&Store::in_memory()));
+        assert!(!kept.is(&lead));
+    }
+
+    #[test]
+    fn a_review_saved_under_an_older_name_is_taken_over_once() {
+        let dir = scratch("older");
+        let (older, newer) = (Store::at(&dir, "s1-everyone"), Store::at(&dir, "s1-lead"));
+        // Nothing saved under either name: nothing to take.
+        newer.take_over(&older).unwrap();
+        assert!(newer.load().unwrap().review.threads().is_empty());
+        let text = "a\nb\nc\n";
+        let review = review(text);
+        let bases = HashMap::from([("src/a.rs".to_owned(), Arc::<str>::from(text))]);
+        older.save(&review.to_json().unwrap(), &bases).unwrap();
+        newer.take_over(&older).unwrap();
+        let back = newer.load().unwrap();
+        assert_eq!(back.review, review);
+        assert_eq!(back.bases, bases);
+        assert!(older.load().unwrap().review.threads().is_empty());
+        // A review of its own is never replaced.
+        let other = Store::at(&dir, "s1-other");
+        other.save(&Review::new().to_json().unwrap(), &HashMap::new()).unwrap();
+        newer.take_over(&other).unwrap();
+        assert_eq!(newer.load().unwrap().review, review);
         let _ = fs::remove_dir_all(&dir);
     }
 }

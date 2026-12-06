@@ -21,8 +21,10 @@
 //!
 //! A git comparison's review lives beside its repository, an agent's
 //! change's beside dove's sessions, or in memory for a session with no saved
-//! id ([`store`]); each is read when the pane opens the change and written a
-//! moment after each change to a thread (at once if the pane closes first).
+//! id ([`store`]); each is read when a view opens the change and written a
+//! moment after each change to a thread (at once if the view closes first).
+//! An agent's change shown twice, in the Changes pane and in the watch view,
+//! is one review in both ([`peers`]).
 //!
 //! # The agents
 //!
@@ -40,6 +42,7 @@ mod card;
 mod lanes;
 mod link;
 mod list;
+mod peers;
 mod store;
 
 use std::{
@@ -62,16 +65,18 @@ use gpui_kit::*;
 use crate::{
     actions::secondary,
     agents::{AgentSession, AgentStore},
-    changes::{ChangeSet, ChangeSetEvent, FileId, FileStatus, SideText, Span, Who},
+    changes::{Actions, ChangeSet, ChangeSetEvent, FileId, FileStatus, SideText, Span},
     chrome::confirm::Confirm,
     motion,
     panes::{
         agent::composer::{Composer as AgentComposer, ComposerDeps, ComposerEvent, SteerBox},
-        diff_surface::{DiffSurface, HostLine, HostSlots, LaneCell},
+        diff_surface::{DiffSurface, HostLine, HostSlots, KeepEverything, LaneCell},
     },
 };
 pub(crate) use card::{SPLIT_CODE, Tone, UNIFIED_CODE, action, badge};
 use lanes::{LaneIndex, marker_line};
+pub(crate) use link::{pass_on_request, send_to_worker};
+pub(crate) use peers::agent_store;
 pub(crate) use store::Store;
 
 /// The review's keys: they work anywhere in the Changes pane.
@@ -189,8 +194,11 @@ pub(crate) enum ApplyCheck {
     Unavailable(SharedString),
 }
 
-/// The threads of the change a Changes pane shows.
+/// The threads of the change a view shows: the Changes pane, or an agent's
+/// watch view.
 pub(crate) struct ReviewThreads {
+    /// This entity, to tell it from the other views of its review.
+    me: EntityId,
     set: Entity<ChangeSet>,
     surface: WeakEntity<DiffSurface>,
     review: Review,
@@ -281,16 +289,18 @@ impl ReviewThreads {
     pub fn new(set: Entity<ChangeSet>, surface: &Entity<DiffSurface>, store: Option<Store>, root: PathBuf, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
             cx.subscribe(&set, Self::on_set),
-            cx.on_release(|this: &mut Self, _| {
+            cx.on_release(|this: &mut Self, cx| {
                 if this.unsaved
                     && let Some((store, json, bases)) = this.snapshot()
                     && let Err(err) = store.save(&json, &bases)
                 {
                     log::warn!("review: could not save: {store}: {err}");
                 }
+                this.hand_over(cx);
             }),
         ];
         let mut this = Self {
+            me: cx.entity_id(),
             set,
             surface: surface.downgrade(),
             review: Review::new(),
@@ -326,6 +336,7 @@ impl ReviewThreads {
             _subscriptions: subscriptions,
         };
         this.index_files(cx);
+        this.join(cx);
         // Reviewer findings are read once the saved review is in: threads
         // made before it would keep it from being restored.
         this.load(cx);
@@ -349,6 +360,11 @@ impl ReviewThreads {
 
     pub fn review(&self) -> &Review {
         &self.review
+    }
+
+    /// Where this review is kept.
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
     }
 
     /// How many threads `path` has, and whether one of them waits for the
@@ -376,12 +392,17 @@ impl ReviewThreads {
     }
 
     /// Read the saved review, off the UI thread, then follow the reviewers.
+    /// A review another view has open is taken from it as it is now.
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store.clone() else {
             self.loaded = true;
             self.follow_findings(cx);
             return;
         };
+        if self.adopt_live(cx) {
+            self.follow_findings(cx);
+            return;
+        }
         let read = cx.background_executor().spawn(async move { store.load() });
         self.loading = Some(cx.spawn(async move |this, cx| {
             let saved = read.await;
@@ -460,7 +481,7 @@ impl ReviewThreads {
             let _ = this.update(cx, |this, cx| {
                 // An edit while an agent answers threads on the file names
                 // them; an agent's edit keeps the number it has in the change.
-                let names = this.answering(&path);
+                let names = this.answering(&path, cx);
                 let edit = this.set.read(cx).last_edit_of(file).map(|edit| u32::try_from(edit).unwrap_or(u32::MAX));
                 this.rebase(Some(file), &path, text, &names, edit, cx);
             });
@@ -578,11 +599,13 @@ impl ReviewThreads {
         *self.rows.borrow_mut() = rows;
     }
 
-    /// Write the review a moment from now.
+    /// Write the review a moment from now; the other views of it have it
+    /// at once.
     fn save(&mut self, cx: &mut Context<Self>) {
         if !self.loaded || self.store.is_none() {
             return;
         }
+        self.share(cx);
         self.unsaved = true;
         self.saving = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_PAUSE).await;
@@ -615,16 +638,9 @@ impl ReviewThreads {
         let set = self.set.read(cx);
         if let Some((session, who)) = set.agent_session() {
             let lead = session.read(cx).info().name.to_string();
-            let name = match who {
-                Who::Worker(name) => name.to_string(),
-                Who::Lead => lead,
-                Who::Everyone => path
-                    .and_then(|path| self.ids.get(path))
-                    .and_then(|&file| set.file(file))
-                    .and_then(|file| file.agents.iter().rev().find(|agent| ***agent != *lead).map(|agent| agent.to_string()))
-                    .unwrap_or(lead),
-            };
-            return Agent::new(link::agent_id(session, &name, cx), name);
+            let edited_by = path.and_then(|path| self.ids.get(path)).and_then(|&file| set.file(file)).map(|file| file.agents.as_slice()).unwrap_or_default();
+            let name = link::author_of(who, edited_by, &lead);
+            return Agent::new(link::agent_id(session, name, cx), name);
         }
         Agent::new(link::NEW_SESSION, dove_agents::native::NAME)
     }
@@ -767,6 +783,7 @@ impl ReviewThreads {
             _ => {}
         });
         self.composer = Some(Composer { thread: id, body: body.clone(), suggestion: None, shown: Instant::now(), _subscriptions: vec![subscription] });
+        self.claim_composer(id, cx);
         if let Some(text) = suggestion_text {
             self.open_suggestion(id, text, false, window, cx);
         }
@@ -942,7 +959,7 @@ impl ReviewThreads {
         // The thread keeps the words; the files go to the agent with them.
         let said = if text.is_empty() { attachment_note(&attachments) } else { text.clone() };
         // An answer is still awaited: the words join it.
-        let awaited = self.flight_of(id).is_some();
+        let awaited = self.flight_of(id, cx).is_some();
         match self.review.reply(id, said, now()) {
             Ok(sent) => {
                 self.replies.remove(&id);
@@ -1162,10 +1179,7 @@ impl ReviewThreads {
         if let Some(steer) = applied.steer.clone() {
             // The comment went out and the agent has not started on it:
             // it is told to drop it, and nothing waits for its answer.
-            for flight in &mut self.flights {
-                flight.threads.retain(|thread| *thread != id);
-            }
-            self.flights.retain(|flight| !flight.threads.is_empty());
+            self.unfollow(id, cx);
             if let Err(why) = self.deliver(steer, false, Vec::new(), cx) {
                 self.notice(why, cx);
             }
@@ -1393,6 +1407,47 @@ impl ReviewThreads {
 
     pub fn close_composer_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_composer(window, cx);
+    }
+
+    /// `C`: comment on the selected lines, the line under the pointer, or
+    /// the change the keys are on.
+    pub fn comment_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(surface) = self.surface() else {
+            return;
+        };
+        let Some((file, side, lines)) = surface.read(cx).comment_target() else {
+            return;
+        };
+        surface.update(cx, |surface, cx| surface.set_selection(None, cx));
+        self.comment_on(file, side, lines, window, cx);
+    }
+
+    /// The review's keys on `host`, the element around the diff `this` is
+    /// drawn on: every view of a review answers them the same way. `C` is
+    /// the host's ([`CommentHere`]): a pull request's view takes it too.
+    pub fn keys<E: InteractiveElement>(this: &Entity<Self>, host: E) -> E {
+        fn run<A: 'static>(this: &Entity<ReviewThreads>, act: fn(&mut ReviewThreads, &mut Window, &mut Context<ReviewThreads>)) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+            let this = this.clone();
+            move |_, window, cx| this.update(cx, |this, cx| act(this, window, cx))
+        }
+        let keeps = this.clone();
+        host.key_context(REVIEW_CONTEXT)
+            // Ctrl Y keeps through the review, which asks first when
+            // comments were never sent or answers never checked.
+            .capture_action(move |_: &KeepEverything, window, cx| {
+                if keeps.read(cx).set.read(cx).actions() == Actions::KeepUndo {
+                    cx.stop_propagation();
+                    keeps.update(cx, |review, cx| review.keep(window, cx));
+                }
+            })
+            .on_action(run::<NextThread>(this, |this, _, cx| this.step(true, cx)))
+            .on_action(run::<PreviousThread>(this, |this, _, cx| this.step(false, cx)))
+            .on_action(run::<ToggleResolved>(this, |this, _, cx| this.toggle_resolved_here(cx)))
+            .on_action(run::<ApplySuggestion>(this, Self::apply_here))
+            .on_action(run::<EditThread>(this, Self::edit_here))
+            .on_action(run::<Suggest>(this, Self::suggest_here))
+            .on_action(run::<CloseComposer>(this, Self::close_composer_here))
+            .on_action(run::<SendReview>(this, Self::send_review_here))
     }
 
     /// The Threads list's filter.
