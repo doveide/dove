@@ -17,9 +17,9 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DLGTEMPLATE, DefWindowProcW, DialogBoxIndirectParamW, DispatchMessageW, EndDialog, GetMessageW, HMENU,
-            KillTimer, MSG, PostQuitMessage, RegisterClassW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetDlgItemTextW, SetTimer,
-            SetWindowPos, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INITDIALOG, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
-            WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+            KillTimer, MSG, PostQuitMessage, RegisterClassW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetDlgItemTextW,
+            SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_INITDIALOG, WM_TIMER, WNDCLASSW,
+            WS_CAPTION, WS_CHILD, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
         },
     },
     core::{HSTRING, w},
@@ -152,6 +152,10 @@ unsafe extern "system" fn dialog_proc(h: HWND, message: u32, wparam: WPARAM, _: 
         match message {
             WM_INITDIALOG => {
                 off_screen(h);
+                // Shown now, not when the dialog's loop first finds no
+                // message: a thread that hangs on its first timer would
+                // otherwise never show it.
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                 match MODE.load(Ordering::Relaxed) {
                     HUNG => drop(SetTimer(Some(h), 7, 100, None)),
                     SLOW => drop(SetTimer(Some(h), 7, 100, None)),
