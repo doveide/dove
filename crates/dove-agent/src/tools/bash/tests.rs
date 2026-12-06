@@ -388,6 +388,36 @@ fn commands_keep_scratch_files_in_the_sessions_own_folder() {
     assert!(!dir.exists(), "the folder goes with the session");
 }
 
+/// The first Git Bash process running decides what `/tmp` is for every
+/// Git Bash of the user, from the `TMP` it starts with. A session's scratch
+/// folder is deleted with the session, so Git Bash must not start with it:
+/// the folder is exported in the command line instead. (Seen as `bash.exe:
+/// warning: could not find /tmp, please create!` in commands that ran
+/// while a session's first one, or anything after it, was still running.)
+#[test]
+fn git_bash_never_starts_with_the_scratch_folder_as_its_temp_folder() {
+    let harness = Harness::new();
+    let scratch = Scratch::new(&harness.root, "session-1");
+    let started_with = |shell: &Shell| -> Vec<String> {
+        let command = super::session_command(shell, "echo hi", Some(&scratch));
+        let mut names: Vec<String> = command.get_envs().map(|(name, _)| name.to_string_lossy().into_owned()).collect();
+        names.retain(|name| ["TMPDIR", "TMP", "TEMP"].contains(&name.as_str()));
+        names.sort();
+        names
+    };
+    let bash = Shell { program: PathBuf::from("C:/Program Files/Git/bin/bash.exe"), kind: ShellKind::Bash };
+    let powershell = Shell { program: PathBuf::from("powershell.exe"), kind: ShellKind::PowerShell };
+    assert_eq!(started_with(&powershell), ["TEMP", "TMP", "TMPDIR"]);
+    if bash.is_git_bash() {
+        assert_eq!(started_with(&bash), [""; 0]);
+        let command = super::session_command(&bash, "echo hi", Some(&scratch));
+        let line = command.get_args().last().unwrap().to_string_lossy().into_owned();
+        assert!(line.starts_with("export TMPDIR='") && line.ends_with("; echo hi"), "{line}");
+    } else {
+        assert_eq!(started_with(&bash), ["TEMP", "TMP", "TMPDIR"]);
+    }
+}
+
 #[test]
 fn bad_arguments_get_named() {
     let harness = Harness::new();
