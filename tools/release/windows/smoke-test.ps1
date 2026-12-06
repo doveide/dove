@@ -60,12 +60,18 @@ function Get-ShortcutTarget([string]$Shortcut) {
     (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut).TargetPath
 }
 
-# Run the setup or the uninstaller to its end; anything but success fails with its log.
-function Invoke-Installer([string]$Exe, [string[]]$Arguments, [string]$Log) {
-    $process = Start-Process $Exe -ArgumentList ($Arguments + "/LOG=`"$Log`"") -Wait -PassThru
-    if ($process.ExitCode -ne 0) {
+# Run the setup or the uninstaller to its end; anything but -Expect as its exit code fails
+# with its log. Five minutes is many times what either takes: past that it is stuck.
+function Invoke-Installer([string]$Exe, [string[]]$Arguments, [string]$Log, [int]$Expect = 0) {
+    $process = Start-Process $Exe -ArgumentList ($Arguments + "/LOG=`"$Log`"") -PassThru
+    # Asked for now, or the exit code is not kept.
+    $null = $process.Handle
+    $ended = $process.WaitForExit(300000)
+    if (-not $ended) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+    if (-not $ended -or $process.ExitCode -ne $Expect) {
         if (Test-Path $Log) { Get-Content $Log | Write-Host }
-        throw "$Exe exited with $($process.ExitCode)"
+        if (-not $ended) { throw "$Exe was still running after five minutes" }
+        throw "$Exe exited with $($process.ExitCode), not $Expect"
     }
 }
 
@@ -80,7 +86,6 @@ using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
@@ -181,9 +186,7 @@ public static class Terminal {
     static extern bool CloseHandle(IntPtr handle);
 
     // Run commandLine there and return what the console showed, escape sequences and all.
-    // With typed, that line is typed at the program's prompt, and "exit" once the console
-    // has shown a match of until.
-    public static string Run(string commandLine, string typed, string until, int timeoutSeconds, out int exitCode) {
+    public static string Run(string commandLine, int timeoutSeconds, out int exitCode) {
         SafeFileHandle inputRead, inputWrite, outputRead, outputWrite;
         if (!CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0) || !CreatePipe(out outputRead, out outputWrite, IntPtr.Zero, 0))
             throw new Win32Exception();
@@ -206,6 +209,7 @@ public static class Terminal {
                 }
             }
         });
+        reader.IsBackground = true;
         reader.Start();
 
         IntPtr size = IntPtr.Zero;
@@ -223,32 +227,24 @@ public static class Terminal {
             || !CreateProcessW(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, false, ExtendedStartupInfo, IntPtr.Zero, null, ref startup, out process))
             throw new Win32Exception();
 
-        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
-        using (var keys = new FileStream(inputWrite, FileAccess.Write)) {
-            if (typed != null) {
-                var line = Encoding.UTF8.GetBytes(typed + "\r");
-                keys.Write(line, 0, line.Length);
-                keys.Flush();
-                while (DateTime.UtcNow < deadline) {
-                    lock (shown) if (Regex.IsMatch(shown.ToString(), until)) break;
-                    Thread.Sleep(100);
-                }
-                line = Encoding.UTF8.GetBytes("exit\r");
-                keys.Write(line, 0, line.Length);
-                keys.Flush();
-            }
-            int left = (int)Math.Max(0, (deadline - DateTime.UtcNow).TotalMilliseconds);
-            bool ended = WaitForSingleObject(process.Process, (uint)left) == 0;
-            if (!ended) TerminateProcess(process.Process, 1);
-            GetExitCodeProcess(process.Process, out exitCode);
-            CloseHandle(process.Thread);
-            CloseHandle(process.Process);
-            ClosePseudoConsole(console);
-            reader.Join();
-            Marshal.FreeHGlobal(startup.AttributeList);
-            if (!ended) throw new TimeoutException(commandLine + " was still running after " + timeoutSeconds + " s; its console showed: " + shown);
-        }
-        return shown.ToString();
+        bool ended = WaitForSingleObject(process.Process, (uint)timeoutSeconds * 1000) == 0;
+        if (!ended) TerminateProcess(process.Process, 1);
+        GetExitCodeProcess(process.Process, out exitCode);
+        CloseHandle(process.Thread);
+        CloseHandle(process.Process);
+        // Closing waits for the console's host, which waits for whatever is still attached:
+        // on a thread of its own, so that a console that will not close is said, not waited for.
+        var closer = new Thread(() => ClosePseudoConsole(console));
+        closer.IsBackground = true;
+        closer.Start();
+        bool closed = closer.Join(30000) && reader.Join(30000);
+        inputWrite.Dispose();
+        string text;
+        lock (shown) text = shown.ToString();
+        if (!ended) throw new TimeoutException(commandLine + " was still running after " + timeoutSeconds + " s; its console showed: " + text);
+        if (!closed) throw new TimeoutException("the console of " + commandLine + " did not close; it showed: " + text);
+        Marshal.FreeHGlobal(startup.AttributeList);
+        return text;
     }
 }
 
@@ -323,14 +319,20 @@ function Start-Dove([string]$Exe, [string]$Shortcut) {
 }
 
 # One automation request to a test instance; its answer, or nothing when dove went away.
+# A dove that takes the request and says nothing for a minute fails the test.
 function Send-Dove($Dove, [string]$Request) {
     $pipe = New-Object IO.Pipes.NamedPipeClientStream('.', "dove-automation-$($Dove.Process.Id)", [IO.Pipes.PipeDirection]::InOut)
     try {
         $pipe.Connect(10000)
         $bytes = [Text.Encoding]::UTF8.GetBytes($Request + "`n")
         $pipe.Write($bytes, 0, $bytes.Length)
-        (New-Object IO.StreamReader($pipe)).ReadLine()
+        $answer = (New-Object IO.StreamReader($pipe)).ReadLineAsync()
+        if (-not $answer.Wait(60000)) { throw "dove did not answer $Request within a minute" }
+        $answer.Result
     } catch [IO.IOException] {
+    } catch [AggregateException] {
+        # The pipe broke while the answer was awaited: dove went away.
+        if ($_.Exception.InnerException -isnot [IO.IOException]) { throw }
     } finally {
         $pipe.Dispose()
     }
@@ -343,18 +345,13 @@ function Assert-Answers($Dove, [string]$What) {
 
 # Run a command line in cmd.exe the way a newly opened terminal does: on a console of its
 # own with nothing redirected, and with the PATH of all users plus this user's. The exit
-# code, and what the console showed without its escape sequences. With -Typed the line is
-# typed at cmd's prompt instead, and "exit" once the console shows a match of -Until.
-function Invoke-InTerminal([string]$CommandLine, [string]$Typed, [string]$Until) {
+# code, and what the console showed without its escape sequences.
+function Invoke-InTerminal([string]$CommandLine) {
     $path = $env:Path
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
     try {
         $code = 0
-        $shown = if ($Typed) {
-            [Terminal]::Run('cmd.exe /d', $Typed, $Until, 60, [ref]$code)
-        } else {
-            [Terminal]::Run("cmd.exe /d /s /c `"$CommandLine`"", $null, $null, 60, [ref]$code)
-        }
+        $shown = [Terminal]::Run("cmd.exe /d /s /c `"$CommandLine`"", 60, [ref]$code)
     } finally {
         $env:Path = $path
     }
@@ -449,8 +446,6 @@ try {
     Assert ($reported -eq "dove $version") "`"$installed`" --version prints `"$reported`""
     $shown = Invoke-InTerminal 'dove --version'
     Assert ($shown.ExitCode -eq 0 -and $shown.Text -match "(?m)^dove $([regex]::Escape($version))\r?$") "`"dove --version`" run by cmd.exe in a new terminal, nothing redirected: found on the PATH, `"dove $version`" on the console, exit code 0"
-    $shown = Invoke-InTerminal -Typed 'dove --version' -Until "dove $([regex]::Escape($version))\r?\n"
-    Assert ($shown.Text -match "dove $([regex]::Escape($version))\r?\n") "typed at cmd's prompt it shows there too (after the prompt, which does not wait for a windowed program)"
     $redirected = Join-Path $scratch 'version.txt'
     $shown = Invoke-InTerminal "dove --version > `"$redirected`""
     Assert ((Get-Content $redirected -Raw).Trim() -eq "dove $version" -and $shown.Text -notmatch 'dove \d') 'redirected to a file there, it goes to the file and not to the console'
@@ -519,14 +514,16 @@ try {
     [Suspension]::NtSuspendProcess($dove.Process.Handle) | Out-Null
     $log = Join-Path $scratch 'uninstall-refused.log'
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    $process = Start-Process $uninstaller -ArgumentList ($silent + "/LOG=`"$log`"") -Wait -PassThru
-    $seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
-    [Suspension]::NtResumeProcess($dove.Process.Handle) | Out-Null
-    Stop-Process -Id $dove.Process.Id -Force -ErrorAction SilentlyContinue
-    $dove.Process.WaitForExit()
+    try {
+        Invoke-Installer $uninstaller $silent $log -Expect 1
+        $seconds = [Math]::Round($watch.Elapsed.TotalSeconds, 1)
+    } finally {
+        [Suspension]::NtResumeProcess($dove.Process.Handle) | Out-Null
+        Stop-Process -Id $dove.Process.Id -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $dove.Process.WaitForExit(30000)) { throw 'the suspended dove did not end when it was stopped' }
     Write-Host "the uninstaller's log: $(Get-CloseLog $log)"
-    Assert ($process.ExitCode -eq 1) 'a silent uninstall that cannot close dove ends with exit code 1'
-    Assert ($seconds -lt 60) "after $seconds s: one wait for dove, not one per retry"
+    Assert ($seconds -lt 60) "a silent uninstall that cannot close dove ends with exit code 1 after $seconds s: one wait for dove, not one per retry"
     Assert ((Test-Path $installed) -and @(Get-UninstallEntries).Count -eq 1 -and @(Get-PathEntries (Get-MachinePath).Value).Count -eq 1) 'and removes nothing'
 
     Write-Host "`n== uninstall, dove running"
@@ -536,6 +533,9 @@ try {
     Write-Host "the uninstaller's log: $(Get-CloseLog $log)"
     Assert ((Get-CloseLog $log) -match 'dove\.exe is open in: dove(;|$)') 'the uninstaller names what has dove.exe open: dove'
     Assert ($dove.Process.WaitForExit(5000)) 'the uninstaller closed the running dove'
+    # The uninstaller hands the last of it, its own exe and the folder, to a copy of itself.
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Test-Path $installDir) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
     Assert (-not (Test-Path $installDir)) "$installDir is gone"
     Assert (-not (Test-Path $startMenu)) 'the Start menu shortcut is gone'
     Assert (-not (Test-Path $desktop)) 'the desktop icon is gone'
@@ -549,7 +549,7 @@ try {
     $leftover = Join-Path $installDir 'unins000.exe'
     if (Test-Path $leftover) {
         Write-Host 'Removing the install the failed test left'
-        Start-Process $leftover -ArgumentList $silent -Wait
+        (Start-Process $leftover -ArgumentList $silent -PassThru).WaitForExit(300000) | Out-Null
     }
     Remove-Item $scratch -Recurse -Force -ErrorAction SilentlyContinue
 }

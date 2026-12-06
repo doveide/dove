@@ -191,6 +191,9 @@ jobs:
         run: tools/release/bundle-windows.ps1 -Binary target/release/dove.exe
 
       - name: Smoke-test them - install, upgrade, uninstall
+        # It takes about a minute. Every wait in it has its own limit; this one is for
+        # the machine: a stuck step ends with its log instead of holding the job.
+        timeout-minutes: 15
         run: tools/release/windows/smoke-test.ps1
 
       - uses: actions/upload-artifact@v4
