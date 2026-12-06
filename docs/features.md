@@ -292,7 +292,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
       after five seconds without output or work, and only of a line that asks by its words: a
       choice, a key to press, a password, or a line left unfinished on a question mark. A label
       or a REPL's prompt (`Uploading: `, `sqlite> `) is no question there. Once an answer was
-      sent, the question on screen is not asked about again until the program prints.
+      sent, only what the program prints after it is read for a question: the answered one
+      stays on screen, and what it prints next lands on its line (`Continue? [y/N]
+      Deploying...`, a pipe echoes no line end), without asking again. A choice with words
+      after it on its line is no question either.
     - *A silence.* A program with no output and no work for a minute is reported as stalled
       (`stalled` on its card), once per silence. Work is CPU time and new processes in the
       program's own tree (on Linux and macOS its process group: a process that left the group

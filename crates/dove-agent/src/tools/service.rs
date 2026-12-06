@@ -255,10 +255,9 @@ struct State {
     /// What a wait last found it waiting for, and how much it had printed
     /// then: said once, and true until it prints or is sent something.
     told: Option<(WaitReason, u64)>,
-    /// How much it had printed when it was last sent something. Until it
-    /// prints again, the question on screen is the one that was answered
-    /// (a pipe echoes nothing), not one it waits on.
-    answered: Option<u64>,
+    /// What it printed since it was last sent something, as a wait judges
+    /// it; `None` until then.
+    heard: Option<Heard>,
     /// Its readiness check passed: from then on, sitting idle is what it
     /// is for (a server between requests), never a stall.
     ready: bool,
@@ -272,13 +271,7 @@ impl State {
     }
 
     fn push_line(&mut self, line: &str) {
-        // A bare `\r` rewrites the line (progress bars): keep what follows
-        // the last one.
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let line = line.rsplit('\r').next().unwrap_or(line);
-        let plain = dove_build::ansi::strip(line);
-        let (cut, _) = util::truncate_chars(&plain, MAX_LINE);
-        self.lines.push_back(cut.into_owned());
+        self.lines.push_back(clean_line(line));
         if self.lines.len() > MAX_LINES {
             self.lines.pop_front();
             self.first += 1;
@@ -295,19 +288,26 @@ impl State {
             .map(|(ix, line)| (self.first + ix as u64, line.as_str()))
     }
 
-    /// The line the stream that printed last left unfinished, as a prompt
-    /// is, without colors.
-    fn open_line(&self) -> Option<String> {
-        let open = self.partial[self.last_stream].trim_end_matches('\r');
+    /// The line the stream that printed last left unfinished, from byte
+    /// `from` of it, as a prompt is, without colors.
+    fn open_line(&self, from: usize) -> Option<String> {
+        let open = self.partial[self.last_stream][from..].trim_end_matches('\r');
         let open = dove_build::ansi::strip(open.rsplit('\r').next().unwrap_or(open));
         (!open.trim().is_empty()).then(|| open.into_owned())
     }
 
-    /// The end of the output: the unfinished line, else the last line with
-    /// its line end.
+    /// The end of the output a wait judges: the unfinished line, else the
+    /// last line with its line end. Once it was sent something, only what
+    /// it printed since: the question that was answered is no question it
+    /// waits on, though it is still on screen (a pipe echoes nothing, not
+    /// even the line end) and what it prints next goes on its line.
     fn tail(&self) -> String {
-        let last = || self.lines.iter().rev().find(|line| !line.trim().is_empty());
-        self.open_line().unwrap_or_else(|| last().map_or_else(String::new, |line| format!("{line}\n")))
+        let Some(heard) = &self.heard else {
+            let last = || self.lines.iter().rev().find(|line| !line.trim().is_empty());
+            return self.open_line(0).unwrap_or_else(|| last().map_or_else(String::new, |line| format!("{line}\n")));
+        };
+        self.open_line(heard.open[self.last_stream])
+            .unwrap_or_else(|| heard.line.as_ref().map_or_else(String::new, |line| format!("{line}\n")))
     }
 
     /// What it was last found waiting for, while that still holds: it
@@ -316,6 +316,36 @@ impl State {
         let (reason, printed) = self.told.as_ref()?;
         (self.exit.is_none() && *printed == self.printed).then_some(reason)
     }
+}
+
+/// What a service printed since it was last sent something.
+struct Heard {
+    /// How much of each stream's unfinished line it had printed by then
+    /// (bytes of `State::partial`); 0 once that line ended.
+    open: [usize; 2],
+    /// The last line it finished since with anything on it, without what
+    /// it printed before.
+    line: Option<String>,
+}
+
+impl Heard {
+    /// Stream `stream` finished `line`, its unfinished line and the rest.
+    fn finished(&mut self, stream: usize, line: &str) {
+        let since = clean_line(&line[std::mem::take(&mut self.open[stream])..]);
+        if !since.trim().is_empty() {
+            self.line = Some(since);
+        }
+    }
+}
+
+/// A line of output as it is kept: a bare `\r` rewrites the line (progress
+/// bars), so what follows the last one, without colors, cut to
+/// [`MAX_LINE`].
+fn clean_line(line: &str) -> String {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let line = line.rsplit('\r').next().unwrap_or(line);
+    let plain = dove_build::ansi::strip(line);
+    util::truncate_chars(&plain, MAX_LINE).0.into_owned()
 }
 
 impl Service {
@@ -335,7 +365,7 @@ impl Service {
         // What it waited for is answered now, as far as anyone can tell.
         let mut state = self.lock();
         state.told = None;
-        state.answered = Some(state.printed);
+        state.heard = Some(Heard { open: [state.partial[0].len(), state.partial[1].len()], line: None });
         drop(state);
         pipe.write_all(bytes)
     }
@@ -351,9 +381,7 @@ impl Service {
         if state.exit.is_some() || state.told.as_ref().is_some_and(|(_, printed)| *printed == state.printed) || !lookout.due(quiet) {
             return None;
         }
-        // The question it was sent an answer to is no question any more.
-        let answered = state.answered == Some(state.printed);
-        let (tail, printed) = (if answered { String::new() } else { state.tail() }, state.printed);
+        let (tail, printed) = (state.tail(), state.printed);
         let stall = stall && !state.ready;
         drop(state);
         // A `send` under way holds the pipe: look without it.
@@ -393,6 +421,9 @@ impl Service {
                 partial.push_str(&text);
                 let mut rest = partial.as_str();
                 while let Some(end) = rest.find('\n') {
+                    if let Some(heard) = state.heard.as_mut() {
+                        heard.finished(stream, &rest[..end]);
+                    }
                     state.push_line(&rest[..end]);
                     rest = &rest[end + 1..];
                 }
@@ -400,6 +431,9 @@ impl Service {
             }
             None => {
                 let partial = std::mem::take(&mut state.partial[stream]);
+                if let Some(heard) = state.heard.as_mut() {
+                    heard.finished(stream, &partial);
+                }
                 if !partial.is_empty() {
                     state.push_line(&partial);
                 }
@@ -460,7 +494,7 @@ impl Service {
     /// one too: a question is one), when it started.
     fn card(&self, state: ServiceState, ready_in: Option<Duration>) -> ToolCard {
         let lines = self.lock();
-        let open = lines.open_line();
+        let open = lines.open_line(0);
         let mut log: Vec<String> = open
             .iter()
             .chain(lines.lines.iter().rev())
@@ -1921,6 +1955,31 @@ mod tests {
         let text = h.text(&waited);
         assert!(!waited.is_error && text.starts_with("`deploy` printed a line matching `until`"), "{text}");
         assert!(text.contains("done: y") && !text.contains("waiting for an answer"), "{text}");
+    }
+
+    /// An answer was sent and the program goes on printing: a pipe echoes
+    /// no line end, so what it prints lands on the question's line
+    /// (`Continue? [y/N] Deploying...`). Then it works on silently: the
+    /// question on that line was answered, and is not reported again.
+    #[test]
+    fn output_after_the_answer_on_the_questions_line_is_no_question() {
+        if !bash() {
+            return;
+        }
+        let h = Harness::new();
+        let tool = ServiceTool::new(Services::with_limits(None, FAST_PROMPTS));
+        for (name, question) in [("deploy", "Continue? [y/N] "), ("press", "Press Enter to deploy. ")] {
+            let command = format!("printf '{question}'; read answer; printf 'Deploying...'; sleep 6; echo; echo \"done: $answer\"");
+            let started = h.run(&tool, json!({ "op": "start", "name": name, "command": command, "ready_log": "^done", "timeout": 120 }));
+            let text = h.text(&started);
+            assert!(started.is_error && text.contains("waiting for an answer") && text.contains(question.trim()), "{text}");
+            let sent = h.run(&tool, json!({ "op": "send", "name": name, "input": "y" }));
+            assert!(!sent.is_error, "{}", h.text(&sent));
+            let waited = h.run(&tool, json!({ "op": "wait", "name": name, "until": "^done", "timeout": 60 }));
+            let text = h.text(&waited);
+            assert!(!waited.is_error && text.starts_with(&format!("`{name}` printed a line matching `until`")), "{text}");
+            assert!(text.contains("done: y") && !text.contains("waiting for an answer"), "{text}");
+        }
     }
 
     /// A server that passed its readiness check and then has nothing to

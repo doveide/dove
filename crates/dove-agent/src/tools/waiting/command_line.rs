@@ -27,6 +27,14 @@ static ASKS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("question pattern")
 });
 
+/// What may follow a choice on a line that still asks it: blanks,
+/// punctuation and defaults in brackets (`(yes/no/[fingerprint])? `,
+/// `[y/N] (default: N) `), no words. Words after the choice were printed
+/// after the answer: a pipe echoes no line end, so the program goes on on
+/// the question's line (`Continue? [y/N] Deploying...`).
+static AFTER_CHOICE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[^\p{L}\p{N}\[(]|\[[^\[\]]*\]|\([^()]*\))*$").expect("after a choice pattern"));
+
 /// A line that ends the way a prompt does: `?` or `:` (and a default in
 /// brackets after it), or a `>` that is no arrow.
 static MAY_ASK: LazyLock<Regex> = LazyLock::new(|| {
@@ -42,8 +50,8 @@ static MARKED: LazyLock<Regex> =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Question<'a> {
     pub text: &'a str,
-    /// It asks in so many words ([`ASKS`]); otherwise it only ends like a
-    /// prompt.
+    /// It asks in so many words ([`ASKS`], a choice with no words after
+    /// it); otherwise it only ends like a prompt.
     pub sure: bool,
     /// It ends in a question mark.
     pub marked: bool,
@@ -70,8 +78,15 @@ pub(crate) fn question(tail: &str) -> Option<Question<'_>> {
     if text.chars().count() > MAX_QUESTION {
         return None;
     }
-    let sure = ASKS.is_match(text);
+    let sure = asks_in_words(text);
     (sure || MAY_ASK.is_match(text)).then_some(Question { text, sure, marked: MARKED.is_match(text), open })
+}
+
+/// Whether `line` asks in so many words: a key to press, a secret to type,
+/// or a choice that nothing worded follows ([`AFTER_CHOICE`]).
+fn asks_in_words(line: &str) -> bool {
+    ASKS.captures_iter(line)
+        .any(|found| found.name("choice").is_none_or(|choice| AFTER_CHOICE.is_match(&line[choice.end()..])))
 }
 
 /// How far back from the end of its output a program's unanswered
@@ -229,6 +244,11 @@ mod tests {
         }
         // A question, then something else: the something else is the last line.
         assert_eq!(asks("Continue? [y/N] \nno answer\n"), None);
+        // Output after the answer, on the question's line (a pipe echoes no
+        // line end): the choice is behind it. Defaults after it are not.
+        assert_eq!(asks("Continue? [y/N] Deploying..."), None);
+        assert_eq!(asks("Continue? [y/N] y\n"), None);
+        assert_eq!(asks("Continue? [y/N] (default: N) "), Some(("Continue? [y/N] (default: N)", true, true)));
         // Too long to be one.
         assert_eq!(asks(&format!("{}: ", "x".repeat(MAX_QUESTION))), None);
     }
@@ -278,6 +298,7 @@ mod tests {
         let repl = "sqlite> ";
         let marked = "Ok to proceed? ";
         let secret = "Password: ";
+        let answered = "Continue? [y/N] Deploying...";
         #[rustfmt::skip]
         let table: &[(&str, bool, u64, Option<u64>, u8, &str)] = &[
             // A question, and a process reading the answer.
@@ -305,6 +326,8 @@ mod tests {
             (colon,   false, 30_000, Some(30_000), NO,      "`Downloading model:` before a slow download is no prompt"),
             // No question.
             (log,     true,  30_000, Some(30_000), NO,      "reading with nothing asked is not a prompt"),
+            (answered, false, 30_000, Some(30_000), NO,    "output after the answer, on the question's line: no question"),
+            (answered, true,  30_000, Some(30_000), NO,    "the same, a process reading: still no question on screen"),
             (log,     false, 60_000, Some(60_000), STALLED, "a minute of no output and no work"),
             (log,     true,  60_000, Some(60_000), STALLED, "the same, reading: stalled, and said to be reading"),
             (log,     false, 59_000, Some(59_000), NO,      "not yet a minute"),
@@ -314,6 +337,7 @@ mod tests {
             ("",      false, 60_000, Some(60_000), STALLED, "never printed anything"),
             (colon,   false, 60_000, Some(60_000), STALLED, "no prompt, but after a minute of nothing it is a stall"),
             (ended,   false, 60_000, Some(60_000), STALLED, "the same"),
+            (answered, false, 60_000, Some(60_000), STALLED, "after a minute of nothing it is a stall"),
         ];
         for &(tail, reading, quiet, idle, what, why) in table {
             let facts = Facts { quiet: Duration::from_millis(quiet), idle: idle.map(Duration::from_millis), tail, reading };
