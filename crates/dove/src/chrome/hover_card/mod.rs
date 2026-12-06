@@ -169,6 +169,10 @@ pub struct HoverCard {
     hover: Option<Shown>,
     problem: Option<Problem>,
     debug: Option<DebugValue>,
+    /// The hover has had its value read from the paused debugger: it is
+    /// read again at each pause, and stays so while the program runs
+    /// between two of them.
+    watched: bool,
     /// Paused, and the selected frame, when the value was read.
     debug_key: Option<(bool, Option<i64>)>,
     _debug_task: Option<Task<()>>,
@@ -184,6 +188,13 @@ pub struct HoverCard {
 }
 
 impl EventEmitter<HoverCardEvent> for HoverCard {}
+
+/// Whether `keystroke` going down is one a hover gives way to, shown or
+/// still on its way: any key, but a modifier alone. For what waits for a
+/// hover itself (the Changes pane asks the server before it has a card).
+pub fn key_moves_on(keystroke: &Keystroke) -> bool {
+    gate::key_closes(gate::Key { key: &keystroke.key, steps: false }, false)
+}
 
 impl HoverCard {
     pub fn new(request: HoverCardRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -208,6 +219,7 @@ impl HoverCard {
             hover: None,
             problem: None,
             debug: None,
+            watched: false,
             debug_key: None,
             _debug_task: None,
             generation: 0,
@@ -240,6 +252,7 @@ impl HoverCard {
             hover: None,
             problem: None,
             debug: None,
+            watched: false,
             debug_key: None,
             _debug_task: None,
             list: None,
@@ -307,26 +320,10 @@ impl HoverCard {
     /// before the server is asked, its answer): the key was for something
     /// else, which a card arriving after it would cover.
     fn key_went_down(&mut self, keystroke: &Keystroke, window: &Window, cx: &mut Context<Self>) {
-        let watching = self.watches_debugger();
-        let key = gate::Key { key: &keystroke.key, steps: watching && debugger::steps(keystroke, window) };
-        if !gate::key_closes(key, watching) {
-            return;
+        let key = gate::Key { key: &keystroke.key, steps: self.watched && debugger::steps(keystroke, window) };
+        if gate::key_closes(key, self.watched) {
+            self.dismiss(cx);
         }
-        match &self.host {
-            Host::Editor(_) => self.dismiss(cx),
-            Host::Placed(_) => {
-                // Shown or not: the host may be waiting for the server,
-                // and gives that up.
-                self.hide(cx);
-                cx.emit(HoverCardEvent::Dismissed);
-            }
-        }
-    }
-
-    /// Whether the card follows the program being debugged: it shows a
-    /// variable's value, or a name whose value it shows at each pause.
-    fn watches_debugger(&self) -> bool {
-        self.debug.is_some() || (self.hover.is_some() && self.debug_key.is_some())
     }
 
     /// On a [`Self::placed`] card: take it down. The host knows, so nothing
@@ -335,6 +332,7 @@ impl HoverCard {
         if self.placed.take().is_some() {
             self.hover = None;
             self.debug = None;
+            self.watched = false;
             self._debug_task = None;
             cx.notify();
         }
@@ -371,6 +369,8 @@ impl HoverCard {
         };
         if list_open != self.list.is_some() {
             self.list = list_open.then(|| floating::enter(floating::Kind::EditorList, window, cx));
+            // Drawn again: the card is what marks the list on screen.
+            cx.notify();
         }
         let under_pointer = {
             let editor = editor.read(cx);
@@ -423,6 +423,7 @@ impl HoverCard {
 
     fn set_hover(&mut self, state: Option<HoverPopoverState>, window: &mut Window, cx: &mut Context<Self>) {
         self.debug = None;
+        self.watched = false;
         self._debug_task = None;
         let Some(state) = state else {
             self.hover = None;
@@ -581,6 +582,10 @@ impl HoverCard {
             return;
         }
         self.debug_key = key;
+        if key.is_none() {
+            // The session is over: there is no value to wait for.
+            self.watched = false;
+        }
         if self.hover.is_some() {
             self.evaluate_in_debugger(cx);
             cx.notify();
@@ -645,6 +650,7 @@ impl HoverCard {
             let (value_text, hex) = split_value(&first_line);
             let _ = this.update(cx, |this, cx| {
                 if this.hover.as_ref().is_some_and(|shown| shown.range == range) {
+                    this.watched = true;
                     this.debug = Some(DebugValue {
                         range,
                         name: expression,
@@ -677,6 +683,7 @@ impl HoverCard {
                 if self.placed.take().is_some() {
                     self.hover = None;
                     self.debug = None;
+                    self.watched = false;
                     self._debug_task = None;
                     cx.emit(HoverCardEvent::Dismissed);
                     cx.notify();
@@ -1371,6 +1378,11 @@ impl HoverCard {
 
 impl Render for HoverCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(list) = self.list.as_ref() {
+            // The editor's own list is open: no card, and the mark that
+            // says the list is on screen with this pane.
+            return floating::mark(list).into_any_element();
+        }
         let Some(trigger) = self.trigger().filter(|_| self.is_visible()) else {
             return Empty.into_any_element();
         };
@@ -2017,24 +2029,6 @@ mod tests {
         assert!(!cx.update(|cx| under_pointer(window, cx)));
     }
 
-    /// Another pane of the same window: its editor and its card.
-    fn pane_beside(window: WindowHandle<EditorState>, cx: &mut App) -> (Entity<EditorState>, Entity<HoverCard>) {
-        AnyWindowHandle::from(window)
-            .update(cx, |_, window, cx| {
-                let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
-                let request = HoverCardRequest {
-                    editor: editor.clone(),
-                    place: "src/main.c".into(),
-                    language: "c",
-                    doc: None,
-                    workspace: WeakEntity::new_invalid(),
-                };
-                let card = cx.new(|cx| HoverCard::new(request, window, cx));
-                (editor, card)
-            })
-            .expect("the window is open")
-    }
-
     fn press(key: &'static str, window: WindowHandle<EditorState>, cx: &mut App) {
         AnyWindowHandle::from(window)
             .update(cx, |_, window, cx| window.dispatch_keystroke(Keystroke::parse(key).expect("a key"), cx))
@@ -2088,46 +2082,129 @@ mod tests {
         assert!(!cx.update(|cx| under_pointer(window, cx)));
     }
 
+    /// Two files side by side, as two panes draw them: each its editor
+    /// and the editor's card. `left_in_front` is whether the left one's tab
+    /// is the one shown in its place.
+    struct SideBySide {
+        left: (Entity<EditorState>, Entity<HoverCard>),
+        right: (Entity<EditorState>, Entity<HoverCard>),
+        left_in_front: bool,
+    }
+
+    impl Render for SideBySide {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let pane = |(editor, card): &(Entity<EditorState>, Entity<HoverCard>)| {
+                div().w_1_2().h_full().child(Editor::new(editor).h_full()).child(card.clone())
+            };
+            div()
+                .size_full()
+                .flex()
+                .when(self.left_in_front, |panes| panes.child(pane(&self.left)))
+                .child(pane(&self.right))
+        }
+    }
+
+    fn side_by_side(cx: &mut App) -> WindowHandle<SideBySide> {
+        gpui_kit::init(cx);
+        crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            let mut pane = |place: &str| {
+                let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
+                let request = HoverCardRequest {
+                    editor: editor.clone(),
+                    place: place.into(),
+                    language: "c",
+                    doc: None,
+                    workspace: WeakEntity::new_invalid(),
+                };
+                let card = cx.new(|cx| HoverCard::new(request, window, cx));
+                (editor, card)
+            };
+            let (left, right) = (pane("src/device.c"), pane("src/main.c"));
+            cx.new(|_| SideBySide { left, right, left_in_front: true })
+        })
+        .expect("the test platform opens windows")
+    }
+
     #[test]
-    fn the_card_stays_away_while_an_editors_own_list_is_open() {
+    fn the_card_stays_away_while_an_editors_own_list_is_on_screen() {
         let cx = gpui_test::TestAppContext::single();
-        let (window, card) = cx.update(editor_and_card);
-        let (beside, card_beside) = cx.update(|cx| pane_beside(window, cx));
-        let rest_beside = |cx: &mut App| {
+        let window = cx.update(side_by_side);
+        let ((left, card_left), (right, card_right)) = cx.update(|cx| {
+            let panes = window.read(cx).expect("the window is open");
+            (panes.left.clone(), panes.right.clone())
+        });
+        let rest = |editor: &Entity<EditorState>, cx: &mut App| {
             let range = lsp::Position::new(0, 7)..lsp::Position::new(0, 11);
             let problem = DiagnosticEntry { range: 7..11, diagnostic: Diagnostic::new(range, "Unknown type name 'BOOL'") };
-            beside.update(cx, |editor, cx| editor.present_diagnostic(problem, cx));
+            editor.update(cx, |editor, cx| editor.present_diagnostic(problem, cx));
+        };
+        let draw = |cx: &mut App| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .expect("the window is open")
         };
         let fix = CodeActionItem {
             provider_id: "test".into(),
             action: lsp::CodeAction { title: "Include <windows.h>".into(), ..Default::default() },
         };
-        cx.update(|cx| {
-            window
-                .update(cx, |editor, _, cx| editor.present_code_actions(vec![fix], cx))
-                .expect("the window is open")
-        });
+        cx.update(|cx| left.update(cx, |editor, cx| editor.present_code_actions(vec![fix], cx)));
         cx.run_until_parked();
         // Over its own editor, and over the pane beside it: the list
-        // hangs where its line is.
-        cx.update(|cx| rest_on_the_problem(window, cx));
-        cx.update(rest_beside);
-        cx.run_until_parked();
-        assert!(!cx.update(|cx| card.read(cx).is_visible()));
-        assert!(!cx.update(|cx| under_pointer(window, cx)));
-        assert!(!cx.update(|cx| card_beside.read(cx).is_visible()), "the pane beside");
+        // hangs where its line is. However long it has been open.
+        for _ in 0..3 {
+            cx.update(draw);
+            cx.update(|cx| rest(&left, cx));
+            cx.update(|cx| rest(&right, cx));
+            cx.run_until_parked();
+            assert!(!cx.update(|cx| card_left.read(cx).is_visible()));
+            assert!(!cx.update(|cx| left.read(cx).diagnostic_popover().is_some()), "the editor forgets it too");
+            assert!(!cx.update(|cx| card_right.read(cx).is_visible()), "the pane beside");
+        }
 
+        // Another file is opened over the left one: its editor keeps its
+        // list (it lost the focus with the list open), and nobody sees it.
         cx.update(|cx| {
             window
-                .update(cx, |editor, _, cx| editor.dismiss_lsp_overlays(cx))
+                .update(cx, |panes, _, cx| {
+                    panes.left_in_front = false;
+                    cx.notify();
+                })
+                .expect("the window is open")
+        });
+        cx.update(draw);
+        cx.update(draw);
+        assert!(cx.update(|cx| left.read(cx).code_action_menu_state().open), "the list is still open");
+        cx.update(|cx| rest(&right, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| card_right.read(cx).is_visible()));
+        cx.update(|cx| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| window.dispatch_keystroke(Keystroke::parse("escape").expect("a key"), cx))
                 .expect("the window is open")
         });
         cx.run_until_parked();
-        cx.update(|cx| rest_on_the_problem(window, cx));
-        cx.update(rest_beside);
+
+        // Back in front and closed: both cards open again.
+        cx.update(|cx| {
+            window
+                .update(cx, |panes, _, cx| {
+                    panes.left_in_front = true;
+                    panes.left.0.update(cx, |editor, cx| editor.dismiss_lsp_overlays(cx));
+                    cx.notify();
+                })
+                .expect("the window is open")
+        });
+        cx.update(draw);
         cx.run_until_parked();
-        assert!(cx.update(|cx| card.read(cx).is_visible()));
-        assert!(cx.update(|cx| card_beside.read(cx).is_visible()));
+        cx.update(|cx| rest(&left, cx));
+        cx.update(|cx| rest(&right, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| card_left.read(cx).is_visible()));
+        assert!(cx.update(|cx| card_right.read(cx).is_visible()));
     }
 
     /// What the server says of `BOOL`.
@@ -2240,9 +2317,13 @@ mod tests {
                 .update(cx, |editor, _, cx| editor.present_hover(7..11, hover_of_bool(), cx))
                 .expect("the window is open");
         };
+        // The paused debugger answered: the card shows the value.
         let watch = |cx: &mut App| {
             hover(cx);
-            card.update(cx, |card, _| card.debug = Some(value_of_bool()));
+            card.update(cx, |card, _| {
+                card.watched = true;
+                card.debug = Some(value_of_bool());
+            });
         };
         cx.update(hover);
         cx.run_until_parked();
@@ -2266,16 +2347,42 @@ mod tests {
             cx.update(watch);
         }
 
-        // With no value in it, the card is closed by F10 like by any key.
+        // Between two pauses the program runs and the value is not
+        // shown: the card waits for the next one through the step keys.
         cx.update(|cx| card.update(cx, |card, _| card.debug = None));
-        assert!(cx.update(|cx| card.read(cx).is_visible()));
         cx.update(|cx| press("f10", window, cx));
         cx.run_until_parked();
-        assert!(!cx.update(|cx| card.read(cx).is_visible()));
+        assert!(cx.update(|cx| card.read(cx).is_visible()));
+        cx.update(|cx| press("escape", window, cx));
+        cx.run_until_parked();
     }
 
     #[test]
-    fn a_key_tells_the_host_of_a_placed_card_to_give_up_what_it_asked_for() {
+    fn a_card_with_no_debugger_value_is_closed_by_the_step_keys_too() {
+        let cx = gpui_test::TestAppContext::single();
+        let (window, card) = cx.update(editor_and_card);
+        cx.update(|cx| {
+            cx.bind_keys([KeyBinding::new("f10", debugger::StepOver, None), KeyBinding::new("f5", debugger::StartDebugging, None)]);
+        });
+        for key in ["f10", "f5"] {
+            // A session is live and paused, as the card hears of it, and
+            // the pointer is on a type: the debugger has no value for it.
+            cx.update(|cx| {
+                window
+                    .update(cx, |editor, _, cx| editor.present_hover(7..11, hover_of_bool(), cx))
+                    .expect("the window is open");
+            });
+            cx.run_until_parked();
+            cx.update(|cx| card.update(cx, |card, _| card.debug_key = Some((true, Some(1)))));
+            assert!(cx.update(|cx| card.read(cx).is_visible()));
+            cx.update(|cx| press(key, window, cx));
+            cx.run_until_parked();
+            assert!(!cx.update(|cx| card.read(cx).is_visible()), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_key_closes_a_placed_card_and_tells_its_host() {
         let cx = gpui_test::TestAppContext::single();
         let (window, _) = cx.update(editor_and_card);
         let heard = Rc::new(Cell::new(0));
@@ -2295,14 +2402,86 @@ mod tests {
                 })
                 .expect("the window is open")
         });
-        // Nothing is shown yet: the host waits, then asks the server.
-        assert!(!cx.update(|cx| card.read(cx).is_visible()));
-        cx.update(|cx| press("shift", window, cx));
-        cx.run_until_parked();
-        assert_eq!(heard.get(), 0, "a modifier alone is not a key yet");
+        // Nothing is shown: a key is none of the card's business (its
+        // host gives up what it waits for by itself).
         cx.update(|cx| press("down", window, cx));
         cx.run_until_parked();
+        assert_eq!(heard.get(), 0);
+
+        cx.update(|cx| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    let hover = HoverPopoverState { symbol_range: 7..11, hover: hover_of_bool() };
+                    let under = Bounds::new(point(px(60.), px(20.)), size(px(30.), px(21.)));
+                    card.update(cx, |card, cx| card.show(hover, under, window, cx));
+                })
+                .expect("the window is open")
+        });
+        assert!(cx.update(|cx| card.read(cx).is_visible()));
+        cx.update(|cx| press("shift", window, cx));
+        cx.run_until_parked();
+        assert!(cx.update(|cx| card.read(cx).is_visible()), "a modifier alone is not a key yet");
+        cx.update(|cx| press("down", window, cx));
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| card.read(cx).is_visible()));
         assert_eq!(heard.get(), 1);
+    }
+
+    #[test]
+    fn what_is_open_and_not_on_screen_holds_no_card_back() {
+        let cx = gpui_test::TestAppContext::single();
+        let mut pane = None;
+        let window = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+            cx.open_window(WindowOptions::default(), |window, cx| {
+                let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
+                let request = HoverCardRequest {
+                    editor: editor.clone(),
+                    place: "src/main.c".into(),
+                    language: "c",
+                    doc: None,
+                    workspace: WeakEntity::new_invalid(),
+                };
+                let card = cx.new(|cx| HoverCard::new(request, window, cx));
+                pane = Some((editor.clone(), card.clone()));
+                cx.new(|_| Pane { editor, card })
+            })
+            .expect("the test platform opens windows")
+        });
+        let (editor, card) = pane.expect("the window was built");
+        let rest = |cx: &mut App| {
+            let range = lsp::Position::new(0, 7)..lsp::Position::new(0, 11);
+            let problem = DiagnosticEntry { range: 7..11, diagnostic: Diagnostic::new(range, "Unknown type name 'BOOL'") };
+            editor.update(cx, |editor, cx| editor.present_diagnostic(problem, cx));
+        };
+        let draw = |cx: &mut App| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                })
+                .expect("the window is open")
+        };
+        // The references list of a file whose tab is no longer in front,
+        // and the completion list of an editor in it: open, and drawn by
+        // nobody.
+        let _elsewhere = cx.update(|cx| {
+            AnyWindowHandle::from(window)
+                .update(cx, |_, window, cx| {
+                    [floating::enter(floating::Kind::References, window, cx), floating::enter(floating::Kind::EditorList, window, cx)]
+                })
+                .expect("the window is open")
+        });
+        cx.update(rest);
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| card.read(cx).is_visible()), "they opened this moment: they may be on their way");
+
+        cx.update(draw);
+        cx.update(draw);
+        cx.update(rest);
+        cx.run_until_parked();
+        assert!(cx.update(|cx| card.read(cx).is_visible()));
     }
 
     #[test]

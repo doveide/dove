@@ -773,12 +773,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     nothing else is open over the code: not with a menu, the references list, quick fixes,
     rename, the breakpoint editor or a completion list (in the pane beside it either), nor
     with the palette, Settings or another sheet or popover of the window's top strip and
-    dock open; one of them opening closes a card that is up. It stays while the pointer
-    goes from the name into the card, and closes when the pointer moves on, on a press or
-    a turn of the wheel outside the card, and on any key (text composed through an input
-    method counts as one); a key pressed while the card is still on its way cancels it.
-    While the debugger is paused the card shows the variable's value and stays through
-    the keys that step or continue (F10, F11, F5), so the value can be watched.
+    dock open; one of them opening closes a card that is up. What is open and not on
+    screen (a list left in a tab that is no longer in front) holds nothing back. The
+    pane's popovers take the pointer: the code under them is not hovered, and the wheel
+    over them does not scroll it. The card stays while the pointer goes from the name
+    into the card, and closes when the pointer moves on, on a press or a turn of the
+    wheel outside the card, and on any key (text composed through an input method counts
+    as one); a key pressed while the card is still on its way cancels it. While the
+    debugger is paused, a card showing a variable's value stays through the keys that
+    step or continue (F10, F11, F5), so the value can be watched; a card with no value
+    closes on them like on any key.
   - **The registry** (`crates/dove-lsp/servers.toml`) is data, not code: each language's
     file globs and servers in order of preference; each server's program, arguments,
     version flag, root markers, initialization options, workspace settings and install
