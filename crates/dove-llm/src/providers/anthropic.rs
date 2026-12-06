@@ -36,6 +36,8 @@ const DECIMATION_INTERVAL: usize = 15;
 /// issues).
 const STRICT_TOOL_ALLOWLIST: [&str; 4] = ["python", "edit", "find", "yield"];
 const EMPTY_ERROR_TOOL_RESULT: &str = "Tool failed with no output.";
+/// What stands in an error result for a picture moved after it.
+const HOISTED_IMAGE: &str = "(see attached image)";
 
 // Claude Code fingerprint (OAuth / subscription credentials).
 const CLAUDE_CODE_VERSION: &str = "2.1.321";
@@ -579,6 +581,17 @@ fn convert_messages(model: &Model, messages: &[Message], oauth: bool) -> Vec<Wir
             }
             Message::ToolResult(result) => {
                 let mut content = tool_result_content(model, &result.content);
+                // Claude takes only text inside an error result (HTTP 400 "all content must be
+                // type `text` if `is_error` is true"): its pictures (a dialog's, a page's) go
+                // after the results of the same message, as on Bedrock.
+                let mut hoisted = Vec::new();
+                if result.is_error {
+                    for block in &mut content {
+                        if block["type"] != "text" {
+                            hoisted.push(std::mem::replace(block, json!({ "type": "text", "text": HOISTED_IMAGE })));
+                        }
+                    }
+                }
                 if result.is_error && content.is_empty() {
                     content.push(json!({ "type": "text", "text": EMPTY_ERROR_TOOL_RESULT }));
                 }
@@ -588,14 +601,21 @@ fn convert_messages(model: &Model, messages: &[Message], oauth: bool) -> Vec<Wir
                     "content": content,
                     "is_error": result.is_error,
                 });
-                // Parallel results share one user message, right after the tool_use turn.
+                // Parallel results share one user message, right after the tool_use turn, and
+                // come before anything else in it (the pictures hoisted out of error results).
                 match wire.last_mut() {
                     Some(last) if !last.conversational && !last.pad && last.value["role"] == "user" => {
                         if let Some(blocks) = last.value["content"].as_array_mut() {
-                            blocks.push(block);
+                            let at = blocks.iter().position(|block| block["type"] != "tool_result").unwrap_or(blocks.len());
+                            blocks.insert(at, block);
+                            blocks.extend(hoisted);
                         }
                     }
-                    _ => wire.push(WireMessage { value: json!({ "role": "user", "content": [block] }), conversational: false, pad: false }),
+                    _ => {
+                        let mut blocks = vec![block];
+                        blocks.extend(hoisted);
+                        wire.push(WireMessage { value: json!({ "role": "user", "content": blocks }), conversational: false, pad: false });
+                    }
                 }
             }
         }
@@ -1490,6 +1510,55 @@ data: {"type":"message_stop"}
         assert_eq!(results[0]["tool_use_id"], "call_1");
         assert_eq!(results[1]["content"][0]["text"], EMPTY_ERROR_TOOL_RESULT);
         assert_eq!(results[1]["is_error"], true);
+    }
+
+    /// Claude refuses an error result with anything but text in it: a dialog's
+    /// picture on a failed wait goes after the message's results instead.
+    #[test]
+    fn an_error_results_picture_goes_after_the_results() {
+        let mut model = claude("");
+        model.images = true;
+        let assistant = Message::Assistant(crate::types::AssistantMessage {
+            content: vec![
+                Content::ToolCall { id: "toolu_1".into(), name: "bash".into(), arguments: json!({}), thought_signature: None },
+                Content::ToolCall { id: "toolu_2".into(), name: "read".into(), arguments: json!({}), thought_signature: None },
+            ],
+            api: Api::AnthropicMessages,
+            provider: "anthropic".into(),
+            model: "claude-opus-5-5".into(),
+            usage: Usage::default(),
+            stop_reason: StopReason::ToolUse,
+            error_message: None,
+            response_id: None,
+            timestamp: 1,
+        });
+        let failed = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "toolu_1".into(),
+            tool_name: "bash".into(),
+            content: vec![
+                Content::Text { text: "It is showing a dialog".into(), text_signature: None },
+                Content::Image { data: "iVBORw0KGgo=".into(), mime_type: "image/png".into() },
+            ],
+            is_error: true,
+            timestamp: 2,
+        });
+        let read = Message::ToolResult(ToolResultMessage {
+            tool_call_id: "toolu_2".into(),
+            tool_name: "read".into(),
+            content: vec![Content::Text { text: "fn main() {}".into(), text_signature: None }],
+            is_error: false,
+            timestamp: 2,
+        });
+        let messages = prepare_messages(&model, &[user("go"), assistant, failed, read]);
+        let wire = convert_messages(&model, &messages, false);
+        let blocks = wire[2].value["content"].as_array().unwrap();
+        let kinds: Vec<&str> = blocks.iter().map(|block| block["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["tool_result", "tool_result", "image"], "{blocks:#?}");
+        assert_eq!(blocks[0]["is_error"], true);
+        assert!(blocks[0]["content"].as_array().unwrap().iter().all(|part| part["type"] == "text"), "{:#?}", blocks[0]);
+        assert_eq!(blocks[0]["content"][1]["text"], HOISTED_IMAGE);
+        assert_eq!(blocks[1]["tool_use_id"], "toolu_2");
+        assert_eq!(blocks[2]["source"]["data"], "iVBORw0KGgo=");
     }
 
     #[test]
