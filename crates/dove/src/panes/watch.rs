@@ -3288,12 +3288,41 @@ impl Panel for WatchPanel {
     }
 
     /// The eye and "Watching <session>": the chat's own tab has the
-    /// agent's logo and its name, so the two read apart.
+    /// agent's logo and its name, so the two read apart. On the page, the
+    /// run's chat comes first, as the tab the view was opened from: a click
+    /// goes back to it in the code layout.
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let name = self.tab_name(cx).unwrap_or_default();
+        let back = self.session.clone().filter(|_| self.paged).map(|session| {
+            let (logo, chat) = {
+                let session = session.read(cx);
+                (agent_logo(session.info(), px(16.), &t), session.title())
+            };
+            let (hover, ink) = (t.hover_bg, t.text);
+            h_flex()
+                .id("watch-back")
+                .flex_none()
+                .gap(px(7.))
+                .mr(px(8.))
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .text_color(t.text_muted)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover).text_color(ink))
+                .child(logo)
+                .child(chat)
+                .managed_tooltip(|window, cx| Tooltip::new("Back to the chat").build(window, cx))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let session = session.clone();
+                    this.with_workspace(window, cx, move |workspace, window, cx| workspace.leave_watch(session, window, cx));
+                }))
+        });
         h_flex()
             .gap(px(7.))
+            .children(back)
             .child(Icon::new(IconName::Eye).size(px(14.)).text_color(t.text_muted))
             .child(div().min_w_0().truncate().child(name))
     }

@@ -2675,6 +2675,20 @@ impl Workspace {
         self.show_watch_page(&session, page, window, cx);
     }
 
+    /// From the watch page back to the code layout, on `session`'s chat
+    /// when it has a block there (else on the block that last had focus).
+    /// The page stays open behind it.
+    pub(crate) fn leave_watch(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        let chat = self
+            .panels_of::<AgentPanel>(cx)
+            .into_iter()
+            .find(|chat| chat.read(cx).session() == Some(&session));
+        if let Some(chat) = chat {
+            self.focus_panel(PanelId::from(chat.entity_id()), window, cx);
+        }
+    }
+
     /// The multi-agent orchestration view of `session` (a Flock
     /// run): the lead's block in the centre, Workers beside it and Needs
     /// you under Workers. A session on a Flock flow of the user's opens
