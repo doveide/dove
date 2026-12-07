@@ -3,40 +3,98 @@ use std::{rc::Rc, time::Duration};
 use gpui::{
     Action, App, AppContext, Context, DismissEvent, Empty, Entity, EventEmitter, FontWeight,
     HighlightStyle, Hsla, InteractiveElement as _, IntoElement, ParentElement, Render, RenderOnce,
-    Rems, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled, StyledText,
-    Subscription, Task, WeakEntity, Window, deferred, div, prelude::FluentBuilder, px, rems,
+    ScrollStrategy, SharedString, Styled, StyledText,
+    Subscription, Task, WeakEntity, Window, deferred, div, prelude::FluentBuilder, px,
 };
 use gpui_base::TestSupportExt as _;
 use gpui_base::input::CompletionMatch;
 use lsp_types::CompletionItem;
 
 use super::completion_rows::{
-    KindGroup, documentation_parts, is_deprecated, retained_highlight_ranges, row_description,
-    row_kind_style, row_text_len, stepped_index,
+    KindGroup, documentation_parts, is_deprecated, kind_word, retained_highlight_ranges,
+    row_description, row_kind_style, row_text_len, stepped_index,
 };
 
-// dove patch (completion): VS Code's suggest widget shows 12 rows; each row is
-// `ROW_HEIGHT` plus the 2px gap below it.
+// dove patch (completion look): the menu of "Typing: completions and AI
+// suggestion": 12 rows of 24px with a 1px gap, in a 5px inset.
 const VISIBLE_ROWS: usize = 12;
-const ROW_HEIGHT: Rems = rems(22. / 16.);
-const MAX_MENU_HEIGHT: Rems = rems(VISIBLE_ROWS as f32 * 24. / 16.);
-const POPOVER_GAP: gpui::Pixels = px(4.);
+const ROW_HEIGHT: gpui::Pixels = px(24.);
+const ROW_GAP: gpui::Pixels = px(1.);
+const MAX_MENU_HEIGHT: gpui::Pixels = px(VISIBLE_ROWS as f32 * 25.);
 /// How long the highlight rests on an item before it is resolved, so moving
 /// through the list does not send a request per row.
 const RESOLVE_DELAY: Duration = Duration::from_millis(100);
 
-fn kind_color(group: KindGroup, cx: &App) -> Hsla {
-    let theme = cx.theme();
-    match group {
-        KindGroup::Callable => theme.magenta,
-        KindGroup::Value => theme.blue,
-        KindGroup::Type => theme.yellow,
-        KindGroup::Other => theme.muted_foreground,
+/// dove patch (completion look): how the menu is drawn, set by the app as a
+/// global; without one it follows the theme.
+#[derive(Clone)]
+pub struct CompletionLook {
+    pub background: Hsla,
+    pub border: Hsla,
+    pub shadow: Vec<gpui::BoxShadow>,
+    pub radius: gpui::Pixels,
+    pub width: gpui::Pixels,
+    /// The highlighted row's fill.
+    pub selected: Hsla,
+    pub label: Hsla,
+    /// The right-hand signature or type.
+    pub detail: Hsla,
+    /// The kind word's colour for methods and functions, types, values
+    /// and fields, and the rest.
+    pub callable: Hsla,
+    pub type_: Hsla,
+    pub value: Hsla,
+    pub other: Hsla,
+    /// The highlighted item's documentation, under the rows.
+    pub doc_background: Hsla,
+    pub doc_text: Hsla,
+    pub ui_font: SharedString,
+    /// Where the menu sits from the caret's point (just under the caret,
+    /// 4px left of it), as margins: 14378 puts it 62.5px further left and
+    /// 4.5px higher.
+    pub nudge: gpui::Point<gpui::Pixels>,
+}
+
+impl gpui::Global for CompletionLook {}
+
+impl CompletionLook {
+    fn of(cx: &App) -> Self {
+        if let Some(look) = cx.try_global::<Self>() {
+            return look.clone();
+        }
+        let theme = cx.theme();
+        Self {
+            background: theme.popover,
+            border: theme.border,
+            shadow: Vec::new(),
+            radius: theme.radius,
+            width: px(400.),
+            selected: theme.tokens.accent.color,
+            label: theme.popover_foreground,
+            detail: theme.muted_foreground,
+            callable: theme.magenta,
+            type_: theme.yellow,
+            value: theme.blue,
+            other: theme.muted_foreground,
+            doc_background: theme.muted,
+            doc_text: theme.muted_foreground,
+            ui_font: theme.font_family.clone(),
+            nudge: gpui::Point::default(),
+        }
+    }
+
+    fn kind_color(&self, group: KindGroup) -> Hsla {
+        match group {
+            KindGroup::Callable => self.callable,
+            KindGroup::Value => self.value,
+            KindGroup::Type => self.type_,
+            KindGroup::Other => self.other,
+        }
     }
 }
 
 use crate::{
-    ActiveTheme, Icon, IndexPath, Selectable, ThemeStyled as _, h_flex,
+    ActiveTheme, IndexPath, Selectable, h_flex,
     input::{
         self, EditorState,
         popovers::{CaretAnchoredPopup, editor_popover, render_markdown},
@@ -82,6 +140,7 @@ impl Selectable for CompletionMenuItem {
 
 impl RenderOnce for CompletionMenuItem {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let look = CompletionLook::of(cx);
         let item = self.entry.item;
         let deprecated = is_deprecated(&item);
         let highlights = retained_highlight_ranges(&item.label, self.entry.highlights)
@@ -90,66 +149,63 @@ impl RenderOnce for CompletionMenuItem {
                 (
                     range,
                     HighlightStyle {
-                        color: Some(cx.theme().blue),
                         font_weight: Some(FontWeight::BOLD),
                         ..Default::default()
                     },
                 )
             })
             .collect::<Vec<_>>();
-        let (icon, group) = row_kind_style(item.kind);
+        let (_, group) = row_kind_style(item.kind);
         let label_detail = item
             .label_details
             .as_ref()
             .and_then(|details| details.detail.clone());
         let description = row_description(&item).cloned();
-        let muted = cx.theme().muted_foreground;
 
         MenuItemElement::new(self.ix)
+            .bare()
             .aria_label(item.label.clone())
             .selected(self.selected)
             .when_some(self.on_hover, |this, on_hover| this.on_hover(on_hover))
-            .text_sm()
-            .py_0()
-            .px_1p5()
             .h(ROW_HEIGHT)
-            .mb_0p5()
-            .rounded(cx.theme().radius)
+            .mb(ROW_GAP)
+            .py_0()
+            .px(px(8.))
+            .gap(px(8.))
+            .rounded(px(5.))
+            .when(self.selected, |this| this.bg(look.selected))
+            .text_size(px(12.))
+            .text_color(look.label)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(40.))
+                    .text_size(px(10.5))
+                    .text_color(look.kind_color(group))
+                    .child(kind_word(item.kind)),
+            )
             .child(
                 h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(Icon::new(icon).size_3p5().text_color(kind_color(group, cx)))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .child(
-                                div()
-                                    .when(deprecated, |this| this.line_through())
-                                    .child(
-                                        StyledText::new(item.label.clone())
-                                            .with_highlights(highlights),
-                                    ),
-                            )
-                            .when_some(label_detail, |this, detail| {
-                                this.child(div().text_color(muted).child(detail))
-                            }),
+                        div()
+                            .when(deprecated, |this| this.line_through())
+                            .child(StyledText::new(item.label.clone()).with_highlights(highlights)),
                     )
-                    .when_some(description, |this, description| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .pl_2()
-                                .text_xs()
-                                .text_right()
-                                .text_color(muted)
-                                .truncate()
-                                .child(description),
-                        )
+                    .when_some(label_detail, |this, detail| {
+                        this.child(div().text_color(look.detail).child(detail))
                     }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.))
+                    .text_right()
+                    .text_color(look.detail)
+                    .truncate()
+                    .children(description),
             )
     }
 }
@@ -445,82 +501,65 @@ impl Render for CompletionMenu {
             self.editor.clone(),
             move |anchor, window, cx| {
                 // `anchor` is in window coordinates, from the current frame.
-                let max_width = configured_max.min(window.bounds().size.width - anchor.x);
-                let vertical_layout =
-                    anchor.x + configured_max + POPOVER_GAP + configured_max + POPOVER_GAP
-                        > window.bounds().size.width;
-
+                let look = CompletionLook::of(cx);
+                let max_width = configured_max.min(look.width).min(window.bounds().size.width - anchor.x);
+                // dove patch (completion look): the highlighted item's
+                // documentation, its first paragraph, under the rows.
                 let selected = list.read(cx).delegate().selected_item().cloned();
-                let docs = selected.as_deref().and_then(|item| {
-                    let (detail, documentation) = documentation_parts(item);
-                    if detail.is_none() && documentation.is_none() {
+                let doc = selected.as_deref().and_then(|item| {
+                    let (_, documentation) = documentation_parts(item);
+                    let (text, markdown) = documentation?;
+                    let first = text.split("\n\n").next().unwrap_or_default().trim();
+                    if first.is_empty() {
                         return None;
                     }
-                    let documentation = documentation.map(|(text, markdown)| {
-                        let text = if vertical_layout {
-                            text.lines().next().unwrap_or_default()
-                        } else {
-                            text
-                        };
-                        if markdown {
-                            render_markdown("doc", text.to_string(), window, cx).into_any_element()
-                        } else {
-                            div()
-                                .whitespace_normal()
-                                .child(SharedString::from(text.to_string()))
-                                .into_any_element()
-                        }
-                    });
-                    Some(
+                    Some(if markdown {
+                        render_markdown("doc", first.to_string(), window, cx).into_any_element()
+                    } else {
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .when_some(detail, |this, detail| {
-                                this.child(
-                                    div()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_color(cx.theme().foreground)
-                                        .child(SharedString::from(detail.to_string())),
-                                )
-                            })
-                            .when(detail.is_some() && documentation.is_some(), |this| {
-                                this.child(div().h(px(1.)).bg(cx.theme().border))
-                            })
-                            .children(documentation),
-                    )
+                            .whitespace_normal()
+                            .child(SharedString::from(first.to_string()))
+                            .into_any_element()
+                    })
                 });
 
-                div()
+                editor_popover("completion-menu", cx)
+                    .p_0()
+                    .ml(look.nudge.x)
+                    .mt(look.nudge.y)
                     .flex()
-                    .flex_row()
-                    .gap(POPOVER_GAP)
-                    .items_start()
-                    .when(vertical_layout, |this| this.flex_col())
+                    .flex_col()
+                    .w(max_width)
+                    .min_w(px(120.))
+                    .bg(look.background)
+                    .border_1()
+                    .border_color(look.border)
+                    .rounded(look.radius)
+                    .shadow(look.shadow.clone())
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .test_support()
                     .child(
-                        editor_popover("completion-menu", cx)
-                            .popover_style(cx)
-                            .text_sm()
-                            // Each virtual row includes the menu's inter-item gap.
-                            .pb_0p5()
-                            .test_support()
-                            .max_w(max_width)
-                            .min_w(px(120.))
+                        div()
+                            .w_full()
+                            .pt(px(5.))
+                            .px(px(5.))
+                            // Each row carries the 1px gap below it.
+                            .pb(px(4.))
                             .child(List::new(&list).max_h(MAX_MENU_HEIGHT)),
                     )
-                    .when_some(docs, |this, docs| {
+                    .when_some(doc, |this, doc| {
                         this.child(
-                            div().child(
-                                editor_popover("completion-docs", cx)
-                                    .popover_style(cx)
-                                    .text_sm()
-                                    .w(configured_max)
-                                    .max_h(MAX_MENU_HEIGHT)
-                                    .overflow_y_scroll()
-                                    .px_2()
-                                    .py_1()
-                                    .child(docs),
-                            ),
+                            div()
+                                .w_full()
+                                .py(px(8.))
+                                .px(px(12.))
+                                .bg(look.doc_background)
+                                .rounded_b(look.radius - px(1.))
+                                .font_family(look.ui_font.clone())
+                                .text_size(px(12.))
+                                .line_height(px(17.))
+                                .text_color(look.doc_text)
+                                .child(doc),
                         )
                     })
                     .on_mouse_down_out({

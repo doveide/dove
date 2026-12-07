@@ -48,7 +48,7 @@ use crate::flow::{EntryOutcome, EntryWait, Payload, RunCx};
 use crate::guards::{engine::Guards, matcher::StreamScan};
 use guarding::{Guarded, RanCall};
 use crate::{
-    approval::{ALLOW_ALWAYS, ALLOW_ONCE, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
+    approval::{ALLOW_ALWAYS, ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
     flow::{FlowRun, McpAllow, NodePath, RunMode, budget::{TaskBudget, usd}},
     mcp::{McpChange, McpStatus, deferred::McpSnapshot},
     prompt::{PromptInputs, agent_prompt, build_system_prompt},
@@ -57,9 +57,9 @@ use crate::{
     session::{
         Entry, EntryBody, SessionContext, SessionId, SessionInfo, SessionStore,
         compaction::{
-            COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, abandoned_edits, assemble_summary,
-            carry_cost, compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes, needs_compaction,
-            pays_to_compact, plan_compaction, summary_max_tokens, summary_requests,
+            COMPACTION_IN_PLACE_PROMPT, CompactionPlan, CompactionSettings, NOTES_TOKENS, abandoned_edits,
+            assemble_summary, carry_cost, compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes,
+            needs_compaction, pays_to_compact, plan_compaction, summary_max_tokens, summary_requests,
         },
         context::{TURN_END, TURN_START, build_context, interrupted_turn},
         owner,
@@ -94,6 +94,8 @@ const MCP_SHUTDOWN: Duration = Duration::from_secs(3);
 const OUTPUT_LIMIT: usize = 256 * 1024;
 /// Item id of the session's plan (the `plan` tool's).
 const PLAN_ID: &str = "plan";
+/// How often a compaction's notes report how far they are.
+const NOTES_PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// The error saved on a reply the user stopped (and on a compaction they
 /// stopped).
 pub(crate) const ABORTED: &str = "The user stopped this step.";
@@ -528,6 +530,9 @@ pub(crate) struct Agent {
     /// `Command::Compact` came in while a turn ran: compact before the
     /// next request.
     compact_requested: bool,
+    /// `Command::Resume` came in while a provider error is waited out:
+    /// retry now rather than at the end of the wait.
+    retry_now: bool,
     /// Images the running batch showed, saved after its results.
     shown: Vec<ShownImage>,
     /// Cards the running batch's calls ended with, by call id, saved after
@@ -693,7 +698,7 @@ impl Agent {
         }));
         let log = Log::Store { store: shared.sessions.clone(), cwd: options.cwd.clone(), session };
         let mut agent = Self {
-            policy: shared.settings.approval.clone(),
+            policy: shared.settings.approval.for_session(),
             registry: Registry::new(emit.clone()),
             desk: Some(Desk::new(emit.clone())),
             agent_name: None,
@@ -733,6 +738,7 @@ impl Agent {
             steering: VecDeque::new(),
             follow_ups: VecDeque::new(),
             compact_requested: false,
+            retry_now: false,
             shown: Vec::new(),
             cards: Vec::new(),
             answers: VecDeque::new(),
@@ -894,6 +900,7 @@ impl Agent {
             steering: VecDeque::new(),
             follow_ups: VecDeque::new(),
             compact_requested: false,
+            retry_now: false,
             shown: Vec::new(),
             cards: Vec::new(),
             answers: VecDeque::new(),
@@ -1247,7 +1254,7 @@ impl Agent {
         }
         let (mut opening, mut asked) = (opening, asked);
         loop {
-            self.held = None;
+            self.set_held(None);
             let end = self.run_turn(opening, asked);
             self.settle_early();
             let kept = self.kept_warm.take().filter(|_| end == TurnEnd::Done);
@@ -1290,8 +1297,8 @@ impl Agent {
         // Mail that came in as the turn ended wakes it again at once.
         let busy = |flock: &Arc<Member>| flock.running_descendants() > 0 || (flock.wakes() && flock.has_pending());
         if self.flock.as_ref().is_some_and(busy) {
-            self.held = Some(status);
             self.set_status(Status::Working);
+            self.set_held(Some(status));
             // The pings that announced that mail went by during the turn.
             let _ = self.tx.send(Inbox::Flock);
         } else {
@@ -1781,6 +1788,7 @@ impl Agent {
                 self.set_wake(wake);
                 self.flock_wake();
             },
+            Command::SetApprovalMode { mode } => self.set_approval_mode(mode.as_deref()),
             command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
             Command::Close => {
                 self.closed = true;
@@ -1797,6 +1805,7 @@ impl Agent {
             },
             Command::Resume => self.resume(),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
+            Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             // A worker's relayed approval, or an answer to a dialog that is gone.
             Command::Respond { approval, option } => {
                 if let Some(desk) = &self.desk {
@@ -1836,8 +1845,9 @@ impl Agent {
                 self.end_children();
                 self.stop_run();
             },
-            // Nothing is cut off while a turn runs.
-            Command::Resume => {},
+            // Nothing is cut off while a turn runs; one waiting out a
+            // provider error retries now ("Retry now").
+            Command::Resume => self.retry_now = true,
             Command::Respond { approval, option } => {
                 if !self.desk.as_ref().is_some_and(|desk| desk.answer(&approval, &option)) {
                     self.answers.push_back((approval, option));
@@ -1849,7 +1859,9 @@ impl Agent {
                 self.notice(NoticeLevel::Warning, "Can't rewind while the agent is working; stop it first.".into())
             },
             Command::SetWake { wake } => self.set_wake(wake),
+            Command::SetApprovalMode { mode } => self.set_approval_mode(mode.as_deref()),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
+            Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
             Command::Close => {
                 self.closed = true;
@@ -2388,6 +2400,9 @@ impl Agent {
             // user), this copy's own per task.
             if let Some(end) = self.flow_budget(turns) {
                 return end;
+            }
+            if !self.wait_while_held() {
+                return TurnEnd::Aborted;
             }
             turns += 1;
             self.sync_config();
@@ -3304,12 +3319,16 @@ impl Agent {
     /// Wait out a retry delay; false when aborted meanwhile.
     fn backoff(&mut self, delay: Duration) -> bool {
         let deadline = Instant::now() + delay;
+        self.retry_now = false;
         while Instant::now() < deadline {
             if self.abort.is_aborted() {
                 return false;
             }
             if let Some(message) = self.next(Some(deadline)) {
                 self.background(message);
+            }
+            if std::mem::take(&mut self.retry_now) {
+                break;
             }
         }
         !self.abort.is_aborted()
@@ -3345,16 +3364,18 @@ impl Agent {
             Err(_) => plan.tokens_before,
         };
         let summarized = plan.to_summarize.iter().chain(&plan.turn_prefix);
-        let turns = summarized.filter(|message| matches!(message, Message::User(_))).count();
+        let turns = summarized.clone().filter(|message| matches!(message, Message::User(_))).count();
+        let messages = summarized.count();
         (self.emit)(Event::Compaction(CompactionEvent::Started { turns }));
+        (self.emit)(Event::Compaction(CompactionEvent::Progress { messages, written: 0, expected: NOTES_TOKENS }));
         let auth = match self.auth(model) {
             Ok(auth) => auth,
             Err(error) => return failed(self, error),
         };
-        let in_place = if fits { self.notes_in_place(model, &auth, &settings) } else { Ok(None) };
+        let in_place = if fits { self.notes_in_place(model, &auth, &settings, messages) } else { Ok(None) };
         let summary = match in_place {
             Ok(Some(notes)) => Ok(assemble_summary(&plan, Some(&notes), None)),
-            Ok(None) => self.notes_retold(&plan, model, &auth, &settings),
+            Ok(None) => self.notes_retold(&plan, model, &auth, &settings, messages),
             Err(stopped) => Err(stopped),
         };
         let summary = match summary {
@@ -3401,6 +3422,7 @@ impl Agent {
         model: &Model,
         auth: &ResolvedAuth,
         settings: &CompactionSettings,
+        condensing: usize,
     ) -> Result<Option<String>, NoNotes> {
         self.ensure_tools();
         let Ok(context) = self.log.context() else { return Ok(None) };
@@ -3413,7 +3435,7 @@ impl Agent {
             Context { system: self.system.clone(), messages, tools: self.tools.iter().map(|tool| tool.spec()).collect() };
         // The conversation's own options: another effort would miss the cache.
         let options = self.request_options(Some(summary_max_tokens(settings)));
-        let Some(replies) = self.complete_all(model, vec![(context, options)], auth) else {
+        let Some(replies) = self.complete_all(model, vec![(context, options)], auth, Some(condensing)) else {
             return Err(NoNotes::Aborted);
         };
         let Some(reply) = replies.into_iter().next() else { return Ok(None) };
@@ -3429,6 +3451,7 @@ impl Agent {
         model: &Model,
         auth: &ResolvedAuth,
         settings: &CompactionSettings,
+        messages: usize,
     ) -> Result<String, NoNotes> {
         let (history, prefix) = summary_requests(plan, model, settings);
         let effort = clamp_effort(model, Some(Effort::High));
@@ -3450,7 +3473,8 @@ impl Agent {
                 })
             })
             .collect();
-        let Some(replies) = self.complete_all(model, requests.iter().flatten().cloned().collect(), auth) else {
+        let Some(replies) = self.complete_all(model, requests.iter().flatten().cloned().collect(), auth, Some(messages))
+        else {
             return Err(NoNotes::Aborted);
         };
         let mut replies = replies.into_iter();
@@ -3474,12 +3498,15 @@ impl Agent {
     }
 
     /// Run requests without showing them and add what they used to the
-    /// totals; `None` when aborted.
+    /// totals; `None` when aborted. `notes`: they write a compaction's notes
+    /// condensing that many messages, reported as
+    /// [`CompactionEvent::Progress`] as their text streams in.
     fn complete_all(
         &mut self,
         model: &Model,
         requests: Vec<(Context, StreamOptions)>,
         auth: &ResolvedAuth,
+        notes: Option<usize>,
     ) -> Option<Vec<AssistantMessage>> {
         let mut ids = Vec::new();
         for (context, options) in requests {
@@ -3496,6 +3523,10 @@ impl Agent {
             );
         }
         let mut replies: Vec<Option<AssistantMessage>> = vec![None; ids.len()];
+        // Characters of notes written, and when progress last went out (a
+        // few times a second is enough for a bar).
+        let mut written = 0u64;
+        let mut reported = Instant::now();
         while replies.iter().any(Option::is_none) {
             if self.abort.is_aborted() {
                 return None;
@@ -3505,6 +3536,15 @@ impl Agent {
                     if let Some(at) = ids.iter().position(|known| *known == id) {
                         self.account_aside(model, &mut message);
                         replies[at] = Some(message);
+                    }
+                },
+                Some(Inbox::Stream(id, StreamEvent::TextDelta { delta, .. })) => {
+                    let Some(messages) = notes.filter(|_| ids.contains(&id)) else { continue };
+                    written += delta.chars().count() as u64;
+                    if reported.elapsed() >= NOTES_PROGRESS_EVERY {
+                        reported = Instant::now();
+                        let written = written.div_ceil(4);
+                        (self.emit)(Event::Compaction(CompactionEvent::Progress { messages, written, expected: NOTES_TOKENS }));
                     }
                 },
                 Some(Inbox::Stream(..)) | None => {},
@@ -4327,7 +4367,8 @@ impl Agent {
         } else if self.held.is_some() && flock.running_descendants() == 0 {
             // The last background agent ended without anything to wake
             // for: what was kept for its results is now kept for the user.
-            let status = self.held.take().unwrap_or(Status::Done);
+            let status = self.held.clone().unwrap_or(Status::Done);
+            self.set_held(None);
             self.kept_warm = self.kept_warm.take().map(KeptWarm::into_idle);
             self.set_status(status);
             self.entry_settled();
@@ -4354,6 +4395,24 @@ impl Agent {
         if let Err(error) = result {
             self.notice(NoticeLevel::Warning, error);
         }
+    }
+
+    /// Paused by the user ([`Command::Hold`]): wait here, before the next
+    /// request, until resumed. `false`: stopped meanwhile.
+    fn wait_while_held(&mut self) -> bool {
+        while self.shared.hold.holds(self.agent_name.as_deref()) {
+            if !self.backoff(Duration::from_millis(100)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The session's own approval mode (its task's Ask or Always allow),
+    /// for this agent and every agent of the session; an unknown name or
+    /// `None` follows the config again.
+    fn set_approval_mode(&mut self, mode: Option<&str>) {
+        self.policy.set_session_mode(mode.and_then(ApprovalMode::parse));
     }
 
     fn set_wake(&mut self, wake: bool) {
@@ -4611,6 +4670,12 @@ impl Agent {
     /// report usage.
     fn account(&mut self, model: &Model, message: &mut AssistantMessage) {
         self.account_aside(model, message);
+        // A request that never reached the model (no connection) measured
+        // nothing and cost nothing: the context and the cache are as the
+        // last answer left them.
+        if usage_tokens(&message.usage) == 0 {
+            return;
+        }
         let usage = &message.usage;
         let settings = self.shared.live_settings().compaction;
         let prompt = usage.input + usage.cache_read + usage.cache_write;
@@ -4790,6 +4855,17 @@ impl Agent {
     fn notice(&mut self, level: NoticeLevel, text: String) {
         let id = self.item_id("notice");
         (self.emit)(Event::ItemAdded(Item::Notice { id, level, text }));
+    }
+
+    /// Hold for the agents this one started (`Some`: the status to report
+    /// once they are done) or stop holding. dove hears of the change
+    /// ([`Event::Held`]): a held agent's turn is over, so it takes the
+    /// user's next message at once though its status stays `Working`.
+    fn set_held(&mut self, held: Option<Status>) {
+        if held.is_some() != self.held.is_some() {
+            (self.emit)(Event::Held(held.is_some()));
+        }
+        self.held = held;
     }
 
     fn set_status(&mut self, status: Status) {

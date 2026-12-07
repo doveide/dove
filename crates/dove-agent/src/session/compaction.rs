@@ -65,7 +65,7 @@ const RESERVE_DIVISOR: u64 = 8;
 /// What the notes come to: a page of Markdown is 1–3k tokens; 4k is the
 /// generous side, used both for what a compaction leaves and for the
 /// output it pays to write them.
-const NOTES_TOKENS: u64 = 4_000;
+pub const NOTES_TOKENS: u64 = 4_000;
 /// One image: Anthropic's vision docs put a resized image at about 1 600
 /// tokens at most (1.15 megapixels / 750); dove does not look at its size.
 const IMAGE_TOKENS: u64 = 1_600;

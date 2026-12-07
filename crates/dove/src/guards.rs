@@ -1,9 +1,10 @@
 //! The guards the user has, as the UI shows them: one app-wide
 //! [`GuardLibrary`] over `dove_agent::guards` (the catalog for the open
 //! project, the settings, the stats in `guards.db`, the false alarms, the
-//! guards suggested from the user's corrections). Settings › Guards, the
-//! chat's guard chips and suggestion cards and the flow editor's Guards
-//! sections read it and change guards through it; everything that touches
+//! guards suggested from the user's corrections). Settings › Guards (its
+//! recent firings, false-alarm marks and suggested guards) and the flow
+//! editor's Guards sections read it and change guards through it;
+//! everything that touches
 //! disk runs in the background and the library notifies when it is done.
 
 use std::{
@@ -13,17 +14,8 @@ use std::{
 };
 
 use dove_agent::guards::{self as engine, Catalog, Guard, Sample, TestOutcome};
-use dove_agents::{Detector, GuardId, GuardOrigin, GuardSource, GuardStats, GuardSuggestion};
+use dove_agents::{GuardId, GuardOrigin, GuardSource, GuardStats, GuardSuggestion};
 use gpui_kit::*;
-
-/// Where a suggested guard stands after the user acted on it here.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Decided {
-    Saving,
-    Saved(PathBuf),
-    Dismissed,
-    Failed(SharedString),
-}
 
 pub struct GuardLibrary {
     /// The project the catalog is for (its `.dove/guards`).
@@ -40,10 +32,8 @@ pub struct GuardLibrary {
     load: Option<Task<()>>,
     /// Suggested guards waiting for the user (the project's and personal).
     suggestions: Vec<GuardSuggestion>,
-    /// What the user did with suggestions since they were read, by id.
-    decided: HashMap<Arc<str>, Decided>,
-    /// The suggestion the guard editor opens on next (Edit on a card).
-    editing: Option<GuardSuggestion>,
+    /// Suggestions the user saved or dismissed since they were read.
+    decided: HashSet<Arc<str>>,
     _writes: Vec<Task<()>>,
 }
 
@@ -67,8 +57,7 @@ impl GuardLibrary {
             error: None,
             load: None,
             suggestions: Vec::new(),
-            decided: HashMap::new(),
-            editing: None,
+            decided: HashSet::new(),
             _writes: Vec::new(),
         });
         cx.set_global(GlobalGuards(library.clone()));
@@ -126,14 +115,9 @@ impl GuardLibrary {
     }
 
     /// The suggested guards waiting for the user, newest first (those the
-    /// user decided on here left out).
+    /// user saved or dismissed here left out).
     pub fn suggestions(&self) -> impl Iterator<Item = &GuardSuggestion> {
-        self.suggestions.iter().filter(|suggestion| !self.decided.contains_key(&suggestion.id))
-    }
-
-    /// What the user did with suggestion `id` here, if anything.
-    pub fn decided(&self, id: &str) -> Option<&Decided> {
-        self.decided.get(id)
+        self.suggestions.iter().filter(|suggestion| !self.decided.contains(&suggestion.id))
     }
 
     /// Save `suggestion` as a guard file: in the project's `.dove/guards`,
@@ -148,7 +132,7 @@ impl GuardLibrary {
     ) -> Task<anyhow::Result<PathBuf>> {
         let id = suggestion.id.clone();
         let project = suggestion.cwd.clone().or_else(|| self.root.clone());
-        self.decided.insert(id.clone(), Decided::Saving);
+        self.decided.insert(id.clone());
         cx.notify();
         let save = cx.background_executor().spawn(async move {
             let agent_dir = dove_agents::native::agent_dir().ok_or_else(|| anyhow::anyhow!("no configuration directory"))?;
@@ -165,11 +149,10 @@ impl GuardLibrary {
         cx.spawn(async move |this, cx| {
             let result = save.await;
             let _ = this.update(cx, |this, cx| {
-                let decided = match &result {
-                    Ok(path) => Decided::Saved(path.clone()),
-                    Err(error) => Decided::Failed(format!("{error:#}").into()),
-                };
-                this.decided.insert(id, decided);
+                // A save that failed puts the suggestion back.
+                if result.is_err() {
+                    this.decided.remove(&id);
+                }
                 let root = this.root.clone();
                 this.reload(root, cx);
             });
@@ -179,20 +162,9 @@ impl GuardLibrary {
 
     /// Dismiss suggestion `id`: it won't come back for its correction.
     pub fn dismiss_suggestion(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
-        self.decided.insert(id.clone(), Decided::Dismissed);
+        self.decided.insert(id.clone());
         cx.notify();
         self.write(move |dir| engine::learn::dismiss_suggestion(dir, &id), cx);
-    }
-
-    /// Open the guard editor on `suggestion` (the next time Settings ›
-    /// Guards shows).
-    pub fn edit_suggestion(&mut self, suggestion: GuardSuggestion) {
-        self.editing = Some(suggestion);
-    }
-
-    /// The suggestion the editor should open on, once.
-    pub fn take_editing(&mut self) -> Option<GuardSuggestion> {
-        self.editing.take()
     }
 
     /// Guards drafted from the user's corrections, or not.
@@ -303,39 +275,6 @@ impl GuardLibrary {
 
     pub fn is_false_alarm(&self, id: &str) -> bool {
         self.false_alarms.contains(id)
-    }
-}
-
-/// Whether firing `id` was marked a false alarm.
-pub fn is_false_alarm(id: &str, cx: &App) -> bool {
-    GuardLibrary::try_global(cx).is_some_and(|library| library.read(cx).is_false_alarm(id))
-}
-
-/// Mark firing `id` a false alarm.
-pub fn mark_false_alarm(id: Arc<str>, cx: &mut App) {
-    GuardLibrary::global(cx).update(cx, |library, cx| library.set_false_alarm(id, true, cx));
-}
-
-/// A built-in pack's name ("Behaviour"), from its id.
-pub fn pack_title(pack: &str) -> String {
-    engine::packs::PACKS.iter().find(|known| known.id == pack).map_or_else(|| pack.to_owned(), |known| known.name.to_owned())
-}
-
-/// What a behaviour detector watches, as a sentence start.
-pub fn detector_title(detector: Detector) -> &'static str {
-    match detector {
-        Detector::SameCall => "The same call with the same arguments and the same result, again",
-        Detector::SameFailure => "The same command failing with the same error",
-        Detector::EditOscillation => "An edit going back to what it replaced",
-        Detector::Reread => "The same lines read again with no edit between",
-        Detector::NoProgress => "Steps with no new change and nothing new learned",
-        Detector::SpendVelocity => "Spend spiking",
-        Detector::TestWeakening => "Tests deleted, skipped or loosened",
-        Detector::OutOfScope => "Edits outside its task or tree, or to generated files",
-        Detector::ToolCallAsText => "A tool call written as text instead of made",
-        Detector::UnknownTool => "A call to a tool that doesn't exist",
-        Detector::DroppedPlan => "Its plan dropped on a long run",
-        Detector::TeamOverlap => "Teammate's change",
     }
 }
 

@@ -1,54 +1,57 @@
-//! The file explorer: a lazily loaded tree of the opened folder, with git
-//! status dots and a fuzzy filter over the whole file index.
+//! The sidebar's Files tab: a lazily loaded tree of the opened folder
+//! ("Dove IDE · Code view", "File tree · interactions"). Rows are 24px,
+//! folders open with a chevron, files wear their type's icon, git's letter
+//! (M, A, U, D, R) and the mark of an agent in them ("✎ Worker"); a closed
+//! folder says how many files in it changed and which agent is inside.
 //!
-//! Its right-click menus (on a file, on a folder, and on the empty area for
-//! the folder itself) and its ⋯ menu hold the file operations: New file and
-//! New folder open a name field in the tree where the item will appear
-//! (Enter makes it, nested paths and all; Esc or a click elsewhere cancels;
-//! a name that can't be used says why under the field), Rename (F2) edits
-//! the name in place and open files follow it, Delete (Del) moves the item
-//! to the Recycle Bin (the Trash on macOS) after asking, Duplicate copies it
-//! beside itself. The tree is read again at once after each, with the new or
-//! renamed item selected and in view. [`ops`] does the work without the UI.
+//! What it does: click selects and opens (Ctrl+click and Shift+click pick
+//! several), the arrow keys move and open folders, typing jumps to a name.
+//! New file and New folder open a name field where the item will be, with a
+//! hint under it (Enter makes it, nested paths and all; Esc or a click
+//! elsewhere cancels). Rename (F2) edits the name in place with the
+//! extension left out of the selection, and open files follow it. Delete
+//! (Del) moves to the Recycle Bin (the Trash on macOS) after asking.
+//! Dragging rows onto a folder moves them there (the folder lights up and
+//! a hint says where they go; Esc cancels), files dropped from the system
+//! are copied in. Right-click menus hold the file and folder actions, then
+//! AI and agents, then Git. Hovering an agent's label shows what it is
+//! doing there, with Keep, Review and Open chat. A folder that can't be
+//! read says why on its row, with Retry. [`ops`] does the file work
+//! without the UI.
 
+mod card;
+mod menus;
 mod ops;
+mod render;
 
 pub(crate) use ops::moved;
 
 use std::{
     collections::{HashMap, HashSet},
+    io,
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use dove_git::ChangeKind;
-use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    Icon, Sizable as _,
-    dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, panel_handle, register_panel},
-    h_flex,
-    input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
-    v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 #[cfg(automation)]
 use serde_json::{Value, json};
 
 use crate::{
     chrome::confirm::Confirm,
-    fuzzy,
-    panes::{HOVER_EASE, PaneDeps, SELECT_EASE, Tool, Tools, ease, ease_id, file_icon, git_color},
+    kit::{Menu, MenuEvent, MenuItem, Role},
+    lsp::file_renames::{self, FileMove, RenameEdits},
+    panes::PaneDeps,
     project::{NoticeLevel, ProjectEvent},
-    theme::{Tokens, tokens},
+    tasks::{self, FileMark},
     workspace::notify,
 };
 
-pub const PANEL_NAME: &str = "dove.explorer";
-
-/// The explorer's key context.
+/// The tree's key context.
 const CONTEXT: &str = "DoveExplorer";
 
 actions!(
@@ -61,37 +64,64 @@ actions!(
         NewFolder,
         /// Rename the selected file or folder in place.
         RenameEntry,
-        /// Move the selected file or folder to the Recycle Bin or the Trash, after asking.
+        /// Move the selected files and folders to the Recycle Bin or the Trash, after asking.
         DeleteEntry,
+        /// Open the selected file in a split beside the current one.
+        OpenToSide,
+        /// Copy the selected items' absolute paths.
+        CopyPath,
+        /// Search the selected folder (or the selected file's folder).
+        SearchInFolder,
+        /// Move the selection up or down a row; with Shift, widen it.
+        SelectPrevious,
+        SelectNext,
+        ExtendPrevious,
+        ExtendNext,
+        /// Close the selected folder, or go to the folder of the selection.
+        CollapseOrParent,
+        /// Open the selected folder, or go into it.
+        ExpandOrChild,
+        /// Open the selected file, or open or close the selected folder.
+        OpenSelected,
+        /// Stop a drag, close a menu or a card.
+        CancelTree,
     ]
 );
 
-/// The explorer's keys, and its builder for saved layouts.
+/// The tree's keys.
 pub fn register(cx: &mut App) {
+    let context = Some(CONTEXT);
     cx.bind_keys([
-        KeyBinding::new("f2", RenameEntry, Some(CONTEXT)),
-        KeyBinding::new("delete", DeleteEntry, Some(CONTEXT)),
+        KeyBinding::new("f2", RenameEntry, context),
+        KeyBinding::new("delete", DeleteEntry, context),
         // A Mac's Delete key is backspace; Finder moves to the Trash with Cmd+Delete.
         #[cfg(target_os = "macos")]
-        KeyBinding::new("cmd-backspace", DeleteEntry, Some(CONTEXT)),
+        KeyBinding::new("cmd-backspace", DeleteEntry, context),
+        KeyBinding::new("ctrl-enter", OpenToSide, context),
+        KeyBinding::new("shift-alt-c", CopyPath, context),
+        KeyBinding::new("ctrl-alt-n", NewFile, context),
+        KeyBinding::new("shift-alt-f", SearchInFolder, context),
+        KeyBinding::new("up", SelectPrevious, context),
+        KeyBinding::new("down", SelectNext, context),
+        KeyBinding::new("shift-up", ExtendPrevious, context),
+        KeyBinding::new("shift-down", ExtendNext, context),
+        KeyBinding::new("left", CollapseOrParent, context),
+        KeyBinding::new("right", ExpandOrChild, context),
+        KeyBinding::new("enter", OpenSelected, context),
+        KeyBinding::new("escape", CancelTree, context),
     ]);
-    register_panel(cx, PANEL_NAME, |_, window, cx| {
-        let deps = cx.global::<PaneDeps>().clone();
-        panel_handle(cx.new(|cx| ExplorerPanel::new(deps, window, cx)))
-    });
 }
 
-/// Rows shown for a filter query at most.
-const FILTER_LIMIT: usize = 500;
 /// Height of a tree row.
-const ROW_HEIGHT: Pixels = px(28.);
-/// A row plus the 1px gap below it.
-const ROW_PITCH: Pixels = px(29.);
-/// Indent per tree level.
-const INDENT: Pixels = px(16.);
-/// A row's chevron column, the gap after it, the icon and the gap after
-/// that: where its name starts.
-const NAME_INSET: Pixels = px(12. + 8. + 15. + 8.);
+const ROW_HEIGHT: f32 = 24.;
+/// The gap under a row.
+const ROW_GAP: f32 = 1.;
+/// Indent per level.
+const INDENT: f32 = 14.;
+/// A row's left padding at the top level.
+const ROW_PAD: f32 = 8.;
+/// How long typed letters keep adding to a jump ("gu" finds gutter.rs).
+const TYPE_AHEAD: Duration = Duration::from_millis(800);
 
 /// One entry of a directory listing.
 #[derive(Clone, Debug)]
@@ -101,16 +131,53 @@ pub(crate) struct DirEntry {
     pub is_dir: bool,
 }
 
+/// Why a folder can't be listed.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ReadError {
+    pub kind: io::ErrorKind,
+    /// The system's words ("Access is denied. (os error 5)").
+    pub text: String,
+}
+
+impl ReadError {
+    /// What the error row says: the problem in plain words.
+    pub fn sentence(&self) -> String {
+        match self.kind {
+            io::ErrorKind::PermissionDenied => {
+                let user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
+                if user.is_empty() {
+                    "Permission denied: dove isn't allowed to open this folder.".into()
+                } else {
+                    format!("Permission denied. Dove runs as {user}, who isn't allowed to open this folder.")
+                }
+            }
+            io::ErrorKind::NotFound => "It isn't there any more.".into(),
+            _ => {
+                let mut text = self.text.clone();
+                if let Some(first) = text.get(..1) {
+                    let upper = first.to_uppercase();
+                    text.replace_range(..1, &upper);
+                }
+                text
+            }
+        }
+    }
+}
+
 /// The entries of `path` (without `.git`), folders first, then by name
 /// ignoring case. Empty when the folder can't be read.
 pub(crate) fn read_dir(path: &Path) -> Vec<DirEntry> {
+    list_dir(path).unwrap_or_default()
+}
+
+/// The entries of `path` (without `.git`), folders first, then by name
+/// ignoring case; or why it can't be read.
+pub(crate) fn list_dir(path: &Path) -> Result<Vec<DirEntry>, ReadError> {
     // Folders on SSH hosts are listed over SFTP.
     if let Some(entries) = crate::remote::fs::read_dir(path) {
-        return entries;
+        return Ok(entries);
     }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return Vec::new();
-    };
+    let entries = std::fs::read_dir(path).map_err(|err| ReadError { kind: err.kind(), text: err.to_string() })?;
     let mut entries: Vec<DirEntry> = entries
         .flatten()
         .filter(|entry| entry.file_name() != ".git")
@@ -130,8 +197,10 @@ pub(crate) fn read_dir(path: &Path) -> Vec<DirEntry> {
         })
         .collect();
     entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
-    entries
+    Ok(entries)
 }
+
+type Listing = Result<Vec<DirEntry>, ReadError>;
 
 /// What a row of the list is.
 #[derive(Clone, Debug, PartialEq)]
@@ -147,8 +216,6 @@ enum RowKind {
 #[derive(Clone, Debug)]
 struct Row {
     name: SharedString,
-    /// Muted parent path shown in filter results.
-    detail: Option<SharedString>,
     /// The entry's path; the folder a new item goes into for the other kinds.
     path: PathBuf,
     depth: usize,
@@ -175,109 +242,169 @@ struct NameEdit {
     error: Option<SharedString>,
     /// The name `error` is about.
     refused: SharedString,
+    /// What the language servers would update for the name typed (asked
+    /// while it is typed, for the hint and for Enter): the name, the edits.
+    imports: Option<(SharedString, RenameEdits)>,
+    imports_task: Option<Task<()>>,
     _subscription: Subscription,
 }
 
-pub struct ExplorerPanel {
+/// The agent mark a row shows: the agent's role, and which of
+/// [`FileTree::marks`] it is (for the hover card).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowMark {
+    role: Role,
+    mark: usize,
+}
+
+/// What the tree tells the sidebar.
+pub enum TreeEvent {
+    /// Search in this folder (the folder menu's Search in folder).
+    SearchIn(PathBuf),
+}
+
+/// The dragged rows.
+#[derive(Clone)]
+pub(crate) struct DraggedEntries {
+    paths: Rc<[PathBuf]>,
+    tree: WeakEntity<FileTree>,
+}
+
+pub struct FileTree {
     deps: PaneDeps,
     focus_handle: FocusHandle,
-    filter: Entity<InputState>,
     expanded: HashSet<PathBuf>,
-    children: HashMap<PathBuf, Vec<DirEntry>>,
+    /// Whether a folder was opened by hand (not by revealing the file in
+    /// front): until then a project still being read shows its reading rows.
+    opened_by_hand: bool,
+    children: HashMap<PathBuf, Listing>,
     /// The periodic re-read of `children`, off the main thread. Dropped
     /// (cancelled) when `children` is cleared, so an older listing can't
     /// land on a newer one.
     rescan_task: Option<Task<()>>,
     rows: Vec<Row>,
-    selected: Option<PathBuf>,
-    /// The row under the pointer, for the eased hover.
+    list: ListState,
+    /// The selected items, in the order picked; the last is the one the
+    /// keys move from.
+    selection: Vec<PathBuf>,
+    /// Where Shift+click widens the selection from.
+    anchor: Option<PathBuf>,
+    /// The row under the pointer.
     hovered: Option<usize>,
     /// Git status of changed files, by absolute path.
     statuses: HashMap<PathBuf, ChangeKind>,
-    scroll: UniformListScrollHandle,
-    tools: Tools,
+    /// Files with staged changes (the Git menu's Stage or Unstage).
+    staged: HashSet<PathBuf>,
+    /// Changed files under each folder.
+    changed_in: HashMap<PathBuf, usize>,
+    /// The agents in files, and the mark each file and folder shows.
+    marks: Vec<FileMark>,
+    file_marks: HashMap<PathBuf, RowMark>,
+    folder_marks: HashMap<PathBuf, RowMark>,
+    marks_task: Option<Task<()>>,
     /// The name field of a new item or a rename.
     edit: Option<NameEdit>,
+    /// Where the name field is drawn, to put its hint under it.
+    field_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// The open right-click menu.
+    menu: Option<(Entity<Menu>, Subscription)>,
+    /// The agent card: which file's mark, and where the pointer was.
+    card: Option<(usize, Point<Pixels>)>,
+    /// The pointer is on the card or on the label it is for.
+    card_hovered: bool,
+    label_hovered: bool,
+    card_task: Option<Task<()>>,
+    /// The rows being dragged, and the folder they would land in.
+    dragging: Vec<PathBuf>,
+    drop_target: Option<PathBuf>,
+    /// What the language servers would update for a drop on that folder.
+    drop_imports: Option<(PathBuf, RenameEdits)>,
+    drop_imports_task: Option<Task<()>>,
+    /// The row a drag is over, if any (off every row, it lands in the
+    /// project folder).
+    drag_row: Option<usize>,
+    /// Folders whose error row shows the system's own words.
+    details: HashSet<PathBuf>,
+    /// Letters typed to jump to a name, and when the last came.
+    typed: (String, Instant),
     _subscriptions: Vec<Subscription>,
 }
 
-impl ExplorerPanel {
-    /// Refresh and collapse, for the header.
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.tools
-    }
+impl EventEmitter<TreeEvent> for FileTree {}
 
-    pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files…"));
-        let subscriptions = vec![
-            cx.subscribe(&filter, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.rebuild(cx);
-                }
-            }),
-            cx.subscribe(&deps.project, |this, _, event: &ProjectEvent, cx| match event {
-                ProjectEvent::RootChanged => {
-                    this.children.clear();
-                    this.rescan_task = None;
-                    this.expanded.clear();
-                    this.selected = None;
-                    this.edit = None;
-                    this.compute_git(cx);
-                    this.rebuild(cx);
-                }
-                ProjectEvent::GitChanged => {
-                    this.compute_git(cx);
+impl Focusable for FileTree {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl FileTree {
+    pub fn new(deps: PaneDeps, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = vec![cx.subscribe(&deps.project, |this, _, event: &ProjectEvent, cx| match event {
+            ProjectEvent::RootChanged => {
+                this.children.clear();
+                this.rescan_task = None;
+                this.expanded.clear();
+                this.opened_by_hand = false;
+                this.selection.clear();
+                this.anchor = None;
+                this.edit = None;
+                this.compute_git(cx);
+                this.rebuild(cx);
+            }
+            ProjectEvent::GitChanged => {
+                this.compute_git(cx);
+                cx.notify();
+            }
+            ProjectEvent::FilesChanged => this.rebuild(cx),
+            ProjectEvent::Tick => {
+                this.rescan(cx);
+                this.refresh_marks(cx);
+                // The index's progress line counts up while it reads.
+                if this.deps.project.read(cx).is_indexing() {
                     cx.notify();
                 }
-                ProjectEvent::FilesChanged => this.rebuild(cx),
-                ProjectEvent::Tick => this.rescan(cx),
-            }),
-        ];
-        let weak = cx.weak_entity();
-        let project = deps.project.clone();
-        let tools: Tools = Rc::new([
-            Tool {
-                id: "explorer-refresh",
-                icon: IconName::RefreshCw,
-                label: "Refresh",
-                run: Box::new({
-                    let weak = weak.clone();
-                    move |_, cx| {
-                        project.update(cx, |project, cx| project.reindex(cx));
-                        let _ = weak.update(cx, |this, cx| {
-                            this.children.clear();
-                            this.rescan_task = None;
-                            this.rebuild(cx);
-                        });
-                    }
-                }),
-            },
-            Tool {
-                id: "explorer-collapse",
-                icon: IconName::ChevronsDownUp,
-                label: "Collapse folders",
-                run: Box::new(move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| this.collapse_all(cx));
-                }),
-            },
-        ]);
+            }
+        })];
+        let store = crate::agents::AgentStore::global(cx);
+        subscriptions.push(cx.observe(&store, |this, _, cx| this.refresh_marks(cx)));
         let mut this = Self {
             deps,
             focus_handle: cx.focus_handle(),
-            filter,
             expanded: HashSet::new(),
+            opened_by_hand: false,
             children: HashMap::new(),
             rescan_task: None,
             rows: Vec::new(),
-            selected: None,
+            list: ListState::new(0, ListAlignment::Top, px(200.)),
+            selection: Vec::new(),
+            anchor: None,
             hovered: None,
             statuses: HashMap::new(),
-            scroll: UniformListScrollHandle::new(),
-            tools,
+            staged: HashSet::new(),
+            changed_in: HashMap::new(),
+            marks: Vec::new(),
+            file_marks: HashMap::new(),
+            folder_marks: HashMap::new(),
+            marks_task: None,
             edit: None,
+            field_bounds: Rc::default(),
+            menu: None,
+            card: None,
+            card_hovered: false,
+            label_hovered: false,
+            card_task: None,
+            dragging: Vec::new(),
+            drop_target: None,
+            drop_imports: None,
+            drop_imports_task: None,
+            drag_row: None,
+            details: HashSet::new(),
+            typed: (String::new(), Instant::now()),
             _subscriptions: subscriptions,
         };
         this.compute_git(cx);
+        this.compute_marks(cx);
         this.rebuild(cx);
         this
     }
@@ -292,13 +419,13 @@ impl ExplorerPanel {
         crate::remote::fs::is_ssh_path(self.deps.project.read(cx).root())
     }
 
-    fn children_of(&mut self, dir: &Path) -> Vec<DirEntry> {
-        if let Some(children) = self.children.get(dir) {
-            return children.clone();
+    fn listing(&mut self, dir: &Path) -> Listing {
+        if let Some(listing) = self.children.get(dir) {
+            return listing.clone();
         }
-        let children = read_dir(dir);
-        self.children.insert(dir.to_path_buf(), children.clone());
-        children
+        let listing = list_dir(dir);
+        self.children.insert(dir.to_path_buf(), listing.clone());
+        listing
     }
 
     /// Re-read every loaded directory in the background and rebuild if
@@ -317,7 +444,7 @@ impl ExplorerPanel {
         }
         let read = cx.background_executor().spawn(async move {
             dirs.into_iter().map(|dir| {
-                let fresh = read_dir(&dir);
+                let fresh = list_dir(&dir);
                 (dir, fresh)
             }).collect::<Vec<_>>()
         });
@@ -332,8 +459,14 @@ impl ExplorerPanel {
                     let Some(old) = this.children.get_mut(&dir) else {
                         continue;
                     };
-                    let stale = old.len() != fresh.len()
-                        || old.iter().zip(&fresh).any(|(a, b)| a.path != b.path || a.is_dir != b.is_dir);
+                    let stale = match (&*old, &fresh) {
+                        (Ok(old), Ok(fresh)) => {
+                            old.len() != fresh.len()
+                                || old.iter().zip(fresh).any(|(a, b)| a.path != b.path || a.is_dir != b.is_dir)
+                        }
+                        (Err(old), Err(fresh)) => old != fresh,
+                        _ => true,
+                    };
                     if stale {
                         *old = fresh;
                         changed = true;
@@ -347,11 +480,15 @@ impl ExplorerPanel {
     }
 
     /// Index the git status by path once, so rows look it up instead of
-    /// scanning the status list every frame.
+    /// scanning the status list every frame; and count the changed files
+    /// under each folder for closed folders' "1 changed".
     fn compute_git(&mut self, cx: &App) {
         self.statuses.clear();
+        self.staged.clear();
         let project = self.deps.project.read(cx);
+        let root = project.root().to_path_buf();
         let (Some(git), Some(git_root)) = (project.git(), project.git_root()) else {
+            self.changed_in.clear();
             return;
         };
         for file in &git.files {
@@ -359,37 +496,72 @@ impl ExplorerPanel {
                 continue;
             };
             let path = git_root.join(file.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if file.staged.is_some() && file.unstaged.is_none() {
+                self.staged.insert(path.clone());
+            }
             self.statuses.insert(path, kind);
+        }
+        self.changed_in = changed_in_folders(&root, self.statuses.keys().map(PathBuf::as_path));
+    }
+
+    /// Read the agents' marks again, a moment after they change (an agent
+    /// edits in bursts).
+    fn refresh_marks(&mut self, cx: &mut Context<Self>) {
+        if self.marks_task.is_some() {
+            return;
+        }
+        self.marks_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.marks_task = None;
+                this.compute_marks(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn compute_marks(&mut self, cx: &mut Context<Self>) {
+        self.marks = tasks::file_marks(cx);
+        let root = self.root(cx);
+        let ranked = |mark: &FileMark| (mark.working, mark.changed);
+        self.file_marks.clear();
+        for (ix, mark) in self.marks.iter().enumerate() {
+            let better = self
+                .file_marks
+                .get(&mark.path)
+                .is_none_or(|shown| ranked(mark) > ranked(&self.marks[shown.mark]));
+            if better {
+                self.file_marks.insert(mark.path.clone(), RowMark { role: mark.role, mark: ix });
+            }
+        }
+        self.folder_marks.clear();
+        for (path, shown) in &self.file_marks {
+            let mut dir = path.parent();
+            while let Some(folder) = dir {
+                if !folder.starts_with(&root) || folder == root {
+                    break;
+                }
+                let better = self
+                    .folder_marks
+                    .get(folder)
+                    .is_none_or(|held| ranked(&self.marks[shown.mark]) > ranked(&self.marks[held.mark]));
+                if better {
+                    self.folder_marks.insert(folder.to_path_buf(), *shown);
+                }
+                dir = folder.parent();
+            }
+        }
+        // A card for a mark that went away closes.
+        if self.card.is_some_and(|(ix, _)| ix >= self.marks.len()) {
+            self.card = None;
         }
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let query = self.filter.read(cx).value();
         let root = self.root(cx);
         self.rows.clear();
         self.hovered = None;
-        if query.trim().is_empty() {
-            self.push_dir(&root, 0);
-        } else {
-            let files = self.deps.project.read(cx).files().clone();
-            let ranked = fuzzy::rank(&query, files.iter().map(String::as_str), true, FILTER_LIMIT);
-            for ix in ranked {
-                let relative = &files[ix];
-                let (dir, name) = match relative.rsplit_once('/') {
-                    Some((dir, name)) => (Some(dir), name),
-                    None => (None, relative.as_str()),
-                };
-                self.rows.push(Row {
-                    name: SharedString::from(name.to_string()),
-                    detail: dir.map(|dir| SharedString::from(dir.to_string())),
-                    path: root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR)),
-                    depth: 0,
-                    is_dir: false,
-                    expanded: false,
-                    kind: RowKind::Entry,
-                });
-            }
-        }
+        self.push_dir(&root, 0);
         // The reason a name can't be used, under its field.
         if let Some(error) = self.edit.as_ref().and_then(|edit| edit.error.clone())
             && let Some(ix) = self.field_row()
@@ -397,7 +569,6 @@ impl ExplorerPanel {
             let row = &self.rows[ix];
             let error = Row {
                 name: SharedString::default(),
-                detail: None,
                 path: row.path.clone(),
                 depth: row.depth,
                 is_dir: false,
@@ -405,6 +576,11 @@ impl ExplorerPanel {
                 kind: RowKind::NameError(error),
             };
             self.rows.insert(ix + 1, error);
+        }
+        let top = self.list.logical_scroll_top();
+        self.list.reset(self.rows.len());
+        if top.item_ix < self.rows.len() {
+            self.list.scroll_to(top);
         }
         cx.notify();
     }
@@ -418,7 +594,6 @@ impl ExplorerPanel {
         if let Some(folder) = new_here {
             self.rows.push(Row {
                 name: SharedString::default(),
-                detail: None,
                 path: dir.to_path_buf(),
                 depth,
                 is_dir: folder,
@@ -426,11 +601,13 @@ impl ExplorerPanel {
                 kind: RowKind::NewName,
             });
         }
-        for entry in self.children_of(dir) {
+        let Ok(entries) = self.listing(dir) else {
+            return;
+        };
+        for entry in entries {
             let expanded = entry.is_dir && self.expanded.contains(&entry.path);
             self.rows.push(Row {
                 name: entry.name,
-                detail: None,
                 path: entry.path.clone(),
                 depth,
                 is_dir: entry.is_dir,
@@ -452,26 +629,103 @@ impl ExplorerPanel {
         })
     }
 
-    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn row_of(&self, path: &Path) -> Option<usize> {
+        self.rows.iter().position(|row| row.kind == RowKind::Entry && row.path == path)
+    }
+
+    /// The item the keys act on: the last one picked, if it is still listed.
+    fn current(&self) -> Option<(PathBuf, bool)> {
+        let path = self.selection.last()?;
+        self.row_of(path).map(|ix| (self.rows[ix].path.clone(), self.rows[ix].is_dir))
+    }
+
+    /// The selected items still listed, in tree order.
+    fn selected_entries(&self) -> Vec<(PathBuf, bool)> {
+        self.rows
+            .iter()
+            .filter(|row| row.kind == RowKind::Entry && self.selection.contains(&row.path))
+            .map(|row| (row.path.clone(), row.is_dir))
+            .collect()
+    }
+
+    fn select_only(&mut self, path: PathBuf) {
+        self.anchor = Some(path.clone());
+        self.selection = vec![path];
+    }
+
+    /// A click on row `ix`: Ctrl adds or takes it away, Shift widens from
+    /// the anchor, a plain click selects it alone and opens it. A single
+    /// click leaves the keys with the tree (F2, Del and the arrows act on the
+    /// row just clicked); a double click hands them to the opened file.
+    fn click_row(&mut self, ix: usize, modifiers: Modifiers, clicks: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(ix).filter(|row| row.kind == RowKind::Entry) else {
+            return;
+        };
+        let path = row.path.clone();
+        if modifiers.control || modifiers.platform {
+            if let Some(at) = self.selection.iter().position(|picked| *picked == path) {
+                self.selection.remove(at);
+            } else {
+                self.selection.push(path.clone());
+            }
+            self.anchor = Some(path);
+            cx.notify();
+            return;
+        }
+        if modifiers.shift
+            && let Some(from) = self.anchor.as_ref().and_then(|anchor| self.row_of(anchor))
+        {
+            self.selection = self.range(from, ix);
+            cx.notify();
+            return;
+        }
+        self.select_only(path);
+        self.activate(ix, clicks < 2, window, cx);
+    }
+
+    /// The entries from row `from` to row `to`, `to` last.
+    fn range(&self, from: usize, to: usize) -> Vec<PathBuf> {
+        let mut picked: Vec<PathBuf> = if from <= to {
+            self.rows[from..=to].iter().filter(|row| row.kind == RowKind::Entry).map(|row| row.path.clone()).collect()
+        } else {
+            self.rows[to..=from].iter().rev().filter(|row| row.kind == RowKind::Entry).map(|row| row.path.clone()).collect()
+        };
+        picked.dedup();
+        picked
+    }
+
+    /// Open a file, or open or close a folder. `keep_focus`: the tree keeps
+    /// the keys once the file is open, rather than the file's editor.
+    fn activate(&mut self, ix: usize, keep_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix).filter(|row| row.kind == RowKind::Entry) else {
             return;
         };
         let (path, is_dir) = (row.path.clone(), row.is_dir);
-        self.selected = Some(path.clone());
         if is_dir {
-            if !self.expanded.remove(&path) {
-                // Re-read on open so the folder is current.
-                self.children.remove(&path);
-                self.expanded.insert(path);
-            }
-            self.rebuild(cx);
+            self.toggle(&path, cx);
         } else {
             let workspace = self.deps.workspace.clone();
+            let tree = self.focus_handle.clone();
             window.defer(cx, move |window, cx| {
                 let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
+                // After the new pane's own focus, which the dock defers too.
+                if keep_focus {
+                    window.defer(cx, move |window, cx| tree.focus(window, cx));
+                }
             });
             cx.notify();
         }
+    }
+
+    /// Open or close the folder at `path`.
+    fn toggle(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if !self.expanded.remove(path) {
+            self.opened_by_hand = true;
+            // Re-read on open so the folder is current.
+            self.children.remove(path);
+            self.expanded.insert(path.to_path_buf());
+        }
+        self.rebuild(cx);
     }
 
     fn collapse_all(&mut self, cx: &mut Context<Self>) {
@@ -481,11 +735,11 @@ impl ExplorerPanel {
 
     /// Expand the folders leading to `path` and select it.
     pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.show(path, ScrollStrategy::Center, cx);
+        self.show(path, cx);
     }
 
     /// Expand the folders leading to `path`, select it and scroll to it.
-    fn show(&mut self, path: &Path, strategy: ScrollStrategy, cx: &mut Context<Self>) {
+    fn show(&mut self, path: &Path, cx: &mut Context<Self>) {
         let root = self.root(cx);
         let mut dir = path.parent();
         while let Some(parent) = dir {
@@ -495,33 +749,114 @@ impl ExplorerPanel {
             self.expanded.insert(parent.to_path_buf());
             dir = parent.parent();
         }
-        self.selected = Some(path.to_path_buf());
+        self.select_only(path.to_path_buf());
         self.rebuild(cx);
-        if let Some(ix) = self
-            .rows
-            .iter()
-            .position(|row| row.kind == RowKind::Entry && row.path == path)
-        {
-            self.scroll.scroll_to_item(ix, strategy);
+        if let Some(ix) = self.row_of(path) {
+            self.list.scroll_to_reveal_item(ix);
         }
     }
 
-    /// The selected file or folder, if it is still listed.
-    fn selected_entry(&self) -> Option<(PathBuf, bool)> {
-        let selected = self.selected.as_ref()?;
-        self.rows
-            .iter()
-            .find(|row| row.kind == RowKind::Entry && &row.path == selected)
-            .map(|row| (row.path.clone(), row.is_dir))
+    /// Move the selection `step` rows; with `extend`, widen it instead.
+    fn step(&mut self, step: isize, extend: bool, cx: &mut Context<Self>) {
+        let entries: Vec<usize> =
+            self.rows.iter().enumerate().filter(|(_, row)| row.kind == RowKind::Entry).map(|(ix, _)| ix).collect();
+        if entries.is_empty() {
+            return;
+        }
+        let at = self
+            .selection
+            .last()
+            .and_then(|path| self.row_of(path))
+            .and_then(|ix| entries.iter().position(|&entry| entry == ix));
+        let next = match at {
+            Some(at) => (at as isize + step).clamp(0, entries.len() as isize - 1) as usize,
+            None if step > 0 => 0,
+            None => entries.len() - 1,
+        };
+        let ix = entries[next];
+        if extend && let Some(from) = self.anchor.as_ref().and_then(|anchor| self.row_of(anchor)) {
+            self.selection = self.range(from, ix);
+        } else {
+            self.select_only(self.rows[ix].path.clone());
+        }
+        self.list.scroll_to_reveal_item(ix);
+        cx.notify();
+    }
+
+    /// ←: close the selected folder, else go to its folder.
+    fn collapse_or_parent(&mut self, cx: &mut Context<Self>) {
+        let Some((path, is_dir)) = self.current() else {
+            return;
+        };
+        if is_dir && self.expanded.contains(&path) {
+            self.toggle(&path, cx);
+            return;
+        }
+        let root = self.root(cx);
+        if let Some(parent) = path.parent().filter(|parent| *parent != root && parent.starts_with(&root)) {
+            let parent = parent.to_path_buf();
+            if let Some(ix) = self.row_of(&parent) {
+                self.list.scroll_to_reveal_item(ix);
+            }
+            self.select_only(parent);
+            cx.notify();
+        }
+    }
+
+    /// →: open the selected folder, else go to its first item.
+    fn expand_or_child(&mut self, cx: &mut Context<Self>) {
+        let Some((path, true)) = self.current() else {
+            return;
+        };
+        if !self.expanded.contains(&path) {
+            self.toggle(&path, cx);
+        } else {
+            self.step(1, false, cx);
+        }
+    }
+
+    /// Letters typed on the tree jump to the next name starting with them.
+    fn type_ahead(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
+        let mut chars = key.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if ch.is_control() || ch.is_whitespace() {
+            return false;
+        }
+        if self.typed.1.elapsed() > TYPE_AHEAD {
+            self.typed.0.clear();
+        }
+        self.typed = (format!("{}{}", self.typed.0, ch.to_lowercase()), Instant::now());
+        let prefix = self.typed.0.clone();
+        let start = self.selection.last().and_then(|path| self.row_of(path)).unwrap_or(0);
+        // A new first letter moves on from the current row; more letters
+        // narrow from it.
+        let skip = usize::from(prefix.chars().count() == 1);
+        let count = self.rows.len();
+        let found = (0..count).map(|offset| (start + skip + offset) % count).find(|&ix| {
+            let row = &self.rows[ix];
+            row.kind == RowKind::Entry && row.name.to_lowercase().starts_with(&prefix)
+        });
+        if let Some(ix) = found {
+            self.select_only(self.rows[ix].path.clone());
+            self.list.scroll_to_reveal_item(ix);
+            cx.notify();
+        }
+        true
     }
 
     // File operations.
 
-    /// A new file or folder where the selection is ([`NewFile`], the ⋯ menu).
-    fn new_at_selection(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.selected_entry();
-        let root = self.root(cx);
-        let parent = ops::target_folder(selected.as_ref().map(|(path, is_dir)| (path.as_path(), *is_dir)), &root);
+    /// The folder a new item goes in for the current selection.
+    fn target_folder(&self, cx: &App) -> PathBuf {
+        let current = self.current();
+        ops::target_folder(current.as_ref().map(|(path, is_dir)| (path.as_path(), *is_dir)), &self.root(cx))
+    }
+
+    /// A new file or folder where the selection is ([`NewFile`], the + button).
+    pub fn new_at_selection(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.target_folder(cx);
         self.start_new(parent, folder, window, cx);
     }
 
@@ -530,10 +865,6 @@ impl ExplorerPanel {
     fn start_new(&mut self, parent: PathBuf, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
-        }
-        // The tree shows where the item goes; filter results don't.
-        if !self.filter.read(cx).value().is_empty() {
-            self.filter.update(cx, |filter, cx| filter.set_value("", window, cx));
         }
         let root = self.root(cx);
         let mut dir = Some(parent.as_path());
@@ -545,9 +876,7 @@ impl ExplorerPanel {
             dir = folder.parent();
         }
         self.children.remove(&parent);
-        // A path (`src/a.rs`) makes the folders on the way too.
-        let placeholder = if folder { "Folder name or path" } else { "File name or path" };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| InputState::new(window, cx));
         self.begin_edit(EditTarget::New { parent, folder }, input, None, window, cx);
     }
 
@@ -561,7 +890,7 @@ impl ExplorerPanel {
         let selection = 0..ops::stem_len(&name, is_dir);
         let input = cx.new(|cx| InputState::new(window, cx));
         input.update(cx, |input, cx| input.set_value(name, window, cx));
-        self.selected = Some(path.clone());
+        self.select_only(path.clone());
         self.begin_edit(EditTarget::Rename { path, is_dir }, input, Some(selection), window, cx);
     }
 
@@ -584,7 +913,11 @@ impl ExplorerPanel {
                 {
                     edit.error = None;
                     this.rebuild(cx);
+                } else {
+                    // The new file's icon follows its name.
+                    cx.notify();
                 }
+                this.ask_rename_imports(cx);
             }
             // A click elsewhere cancels, as Esc does.
             InputEvent::Blur => this.cancel_edit(None, cx),
@@ -601,16 +934,19 @@ impl ExplorerPanel {
             input,
             error: None,
             refused: SharedString::default(),
+            imports: None,
+            imports_task: None,
             _subscription: subscription,
         });
+        self.field_bounds.set(None);
         self.rebuild(cx);
         if let Some(ix) = self.field_row() {
-            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            self.list.scroll_to_reveal_item(ix);
         }
     }
 
     /// Close the name field without making anything; with `window` (Esc),
-    /// the explorer takes focus back.
+    /// the tree takes focus back.
     fn cancel_edit(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if self.edit.take().is_none() {
             return;
@@ -630,16 +966,24 @@ impl ExplorerPanel {
         };
         let typed = edit.input.read(cx).value().to_string();
         let target = edit.target.clone();
+        // A language server wants to update imports first: the rename
+        // waits for its edits.
+        let mut deferred = false;
         let done = match &target {
             EditTarget::New { parent, folder } => ops::resolve_name(&typed, parent, None).and_then(|path| {
                 ops::create(&path, *folder)
                     .map(|()| path)
                     .map_err(|err| format!("Couldn't create it: {err}"))
             }),
-            EditTarget::Rename { path, .. } => {
+            EditTarget::Rename { path, is_dir } => {
                 let parent = path.parent().unwrap_or(path.as_path());
                 ops::resolve_name(&typed, parent, Some(path)).and_then(|to| {
                     if &to == path {
+                        return Ok(to);
+                    }
+                    let moves = [FileMove { from: path.clone(), to: to.clone(), is_dir: *is_dir }];
+                    if file_renames::wanted(&moves, cx) {
+                        deferred = true;
                         return Ok(to);
                     }
                     std::fs::rename(path, &to)
@@ -658,13 +1002,13 @@ impl ExplorerPanel {
                 self.rebuild(cx);
                 if let Some(ix) = self.field_row() {
                     // The reason shows under the field.
-                    self.scroll.scroll_to_item(ix + 1, ScrollStrategy::Nearest);
+                    self.list.scroll_to_reveal_item(ix + 1);
                 }
                 return;
             }
         };
         // Before focus moves: the field's blur finds nothing to cancel.
-        self.edit = None;
+        let edit = self.edit.take();
         match target {
             EditTarget::New { folder, .. } => {
                 self.changed(Some(&made), cx);
@@ -681,32 +1025,184 @@ impl ExplorerPanel {
                 self.focus_handle.focus(window, cx);
                 if from == made {
                     self.rebuild(cx);
+                } else if deferred {
+                    let known = edit
+                        .and_then(|edit| edit.imports)
+                        .filter(|(name, _)| &**name == typed.as_str())
+                        .map(|(_, edits)| edits);
+                    self.move_with_imports(vec![(from, made)], known, None, window, cx);
                 } else {
-                    self.renamed(from, made, window, cx);
+                    self.renamed(vec![(from, made.clone())], window, cx);
+                    self.show(&made, cx);
                 }
             }
         }
     }
 
-    /// `from` is `to` now: the tree keeps its open folders and selection,
-    /// and file panes showing it (or a file in it) follow.
-    fn renamed(&mut self, from: PathBuf, to: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// While a rename's name is typed: ask the language servers what
+    /// renaming to it would update (the hint's "updates 3 imports").
+    fn ask_rename_imports(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.edit else {
+            return;
+        };
+        let EditTarget::Rename { path, is_dir } = edit.target.clone() else {
+            return;
+        };
+        let typed = edit.input.read(cx).value();
+        let parent = path.parent().unwrap_or(path.as_path()).to_path_buf();
+        let moves = match ops::resolve_name(&typed, &parent, Some(&path)) {
+            Ok(to) if to != path => vec![FileMove { from: path, to, is_dir }],
+            _ => Vec::new(),
+        };
+        if moves.is_empty() || !file_renames::wanted(&moves, cx) {
+            edit.imports = None;
+            edit.imports_task = None;
+            return;
+        }
+        edit.imports_task = Some(cx.spawn(async move |this, cx| {
+            // Typing rests first.
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            while this.update(cx, |_, cx| file_renames::loading(&moves, cx)).unwrap_or(false) {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+            }
+            let Ok(ask) = this.update(cx, |_, cx| file_renames::will_rename(&moves, cx)) else {
+                return;
+            };
+            let edits = ask.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(edit) = &mut this.edit {
+                    edit.imports = Some((typed, edits));
+                    edit.imports_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// While rows are dragged over a folder: ask the language servers what
+    /// moving them there would update (the drop hint's "updates 2 imports").
+    fn ask_drop_imports(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.drop_target.clone() else {
+            self.drop_imports = None;
+            self.drop_imports_task = None;
+            return;
+        };
+        if self.drop_imports.as_ref().is_some_and(|(folder, _)| *folder == target) {
+            return;
+        }
+        self.drop_imports = None;
+        let moves: Vec<FileMove> = match ops::move_plan(&self.dragging, &target, Path::exists) {
+            Ok(plan) => plan.into_iter().map(|(from, to)| FileMove { is_dir: from.is_dir(), from, to }).collect(),
+            Err(_) => Vec::new(),
+        };
+        if moves.is_empty() || !file_renames::wanted(&moves, cx) {
+            self.drop_imports_task = None;
+            return;
+        }
+        self.drop_imports_task = Some(cx.spawn(async move |this, cx| {
+            // The pointer rests on the folder first.
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            while this.update(cx, |_, cx| file_renames::loading(&moves, cx)).unwrap_or(false) {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+            }
+            let Ok(ask) = this.update(cx, |_, cx| file_renames::will_rename(&moves, cx)) else {
+                return;
+            };
+            let edits = ask.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.drop_target.as_ref() == Some(&target) {
+                    this.drop_imports = Some((target, edits));
+                    cx.notify();
+                }
+                this.drop_imports_task = None;
+            });
+        }));
+    }
+
+    /// Move each `(from, to)` after applying what the language servers
+    /// update for it (`known` when already asked), then open `into` and
+    /// follow the moves.
+    fn move_with_imports(
+        &mut self,
+        plan: Vec<(PathBuf, PathBuf)>,
+        known: Option<RenameEdits>,
+        into: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let moves: Vec<FileMove> =
+            plan.iter().map(|(from, to)| FileMove { from: from.clone(), to: to.clone(), is_dir: from.is_dir() }).collect();
+        let ask = match known {
+            Some(edits) => Task::ready(edits),
+            None => file_renames::will_rename(&moves, cx),
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let edits = ask.await;
+            // Outside the window's update: the edits change open editors.
+            let applied = gpui_kit::AsyncApp::update(cx, |cx| edits.apply(cx));
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(err) = applied {
+                    notify(window, cx, NoticeLevel::Error, format!("Couldn't update the imports: {err}"));
+                }
+                this.move_now(plan, into, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Rename each `(from, to)` on disk, saying which couldn't be; the tree
+    /// and the open files follow those that moved, `into` opened.
+    fn move_now(&mut self, plan: Vec<(PathBuf, PathBuf)>, into: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut moved = Vec::new();
+        for (from, to) in plan {
+            match std::fs::rename(&from, &to) {
+                Ok(()) => moved.push((from, to)),
+                Err(err) => {
+                    let name = from.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+                    notify(window, cx, NoticeLevel::Error, format!("Couldn't move {name}: {err}"));
+                }
+            }
+        }
+        if moved.is_empty() {
+            return;
+        }
+        if let Some(folder) = into {
+            self.expanded.insert(folder);
+        }
+        let shown = (moved.len() == 1).then(|| moved[0].1.clone());
+        self.renamed(moved, window, cx);
+        if let Some(path) = shown {
+            self.show(&path, cx);
+        }
+    }
+
+    /// Each `from` is its `to` now: the tree keeps its open folders and
+    /// selection, and file panes showing one (or a file in it) follow.
+    fn renamed(&mut self, moves: Vec<(PathBuf, PathBuf)>, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = self
             .expanded
             .drain()
-            .map(|path| ops::moved(&path, &from, &to).unwrap_or(path))
+            .map(|path| moves.iter().find_map(|(from, to)| ops::moved(&path, from, to)).unwrap_or(path))
             .collect();
-        self.changed(Some(&to), cx);
+        self.selection = moves.iter().map(|(_, to)| to.clone()).collect();
+        self.anchor = self.selection.last().cloned();
+        self.changed(None, cx);
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| workspace.follow_rename(&from, &to, window, cx));
+            let _ = workspace.update(cx, |workspace, cx| {
+                for (from, to) in &moves {
+                    workspace.follow_rename(from, to, window, cx);
+                }
+            });
         });
     }
 
-    /// Ask, then move `path` to the Recycle Bin or the Trash ([`ops::BIN`])
-    /// and close its file panes.
-    fn delete(&mut self, path: PathBuf, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(cx) || path == self.root(cx) {
+    /// Ask, then move `paths` to the Recycle Bin or the Trash ([`ops::BIN`])
+    /// and close their file panes.
+    fn delete(&mut self, paths: Vec<(PathBuf, bool)>, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        let paths: Vec<(PathBuf, bool)> = paths.into_iter().filter(|(path, _)| *path != root).collect();
+        if self.read_only(cx) || paths.is_empty() {
             return;
         }
         let this = cx.weak_entity();
@@ -714,22 +1210,29 @@ impl ExplorerPanel {
         // After this update: the question reads the workspace's panes.
         window.defer(cx, move |window, cx| {
             let unsaved = workspace.upgrade().is_some_and(|workspace| {
-                workspace
-                    .read(cx)
-                    .file_panels_under(&path, cx)
-                    .iter()
-                    .any(|panel| panel.read(cx).is_dirty())
+                paths.iter().any(|(path, _)| {
+                    workspace.read(cx).file_panels_under(path, cx).iter().any(|panel| panel.read(cx).is_dirty())
+                })
             });
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            let mut detail = if is_dir {
-                format!("The folder and everything in it can be restored from {}.", ops::BIN)
-            } else {
-                format!("It can be restored from {}.", ops::BIN)
+            let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            let (title, mut detail) = match paths.as_slice() {
+                [(path, is_dir)] => (
+                    format!("Move {} to {}?", name(path), ops::BIN),
+                    if *is_dir {
+                        format!("The folder and everything in it can be restored from {}.", ops::BIN)
+                    } else {
+                        format!("It can be restored from {}.", ops::BIN)
+                    },
+                ),
+                many => (
+                    format!("Move {} items to {}?", many.len(), ops::BIN),
+                    format!("They can be restored from {}.", ops::BIN),
+                ),
             };
             if unsaved {
-                detail.push_str(" Unsaved changes in its open tabs are lost.");
+                detail.push_str(" Unsaved changes in their open tabs are lost.");
             }
-            let answer = Confirm::new(format!("Move {name} to {}?", ops::BIN))
+            let answer = Confirm::new(title)
                 .detail(detail)
                 .danger("Move")
                 .cancel("Cancel")
@@ -741,19 +1244,28 @@ impl ExplorerPanel {
                     if answer.await != Some(0) {
                         return;
                     }
-                    let target = path.clone();
-                    let moved = cx
+                    let targets: Vec<PathBuf> = paths.iter().map(|(path, _)| path.clone()).collect();
+                    let results = cx
                         .background_executor()
-                        .spawn(async move { ops::recycle(&target) })
+                        .spawn(async move {
+                            targets.into_iter().map(|path| {
+                                let result = ops::recycle(&path);
+                                (path, result)
+                            }).collect::<Vec<_>>()
+                        })
                         .await;
-                    let _ = this.update_in(cx, |this, window, cx| match moved {
-                        Ok(()) => this.deleted(path, window, cx),
-                        Err(err) => notify(
-                            window,
-                            cx,
-                            NoticeLevel::Error,
-                            format!("Could not move {name} to {}: {err}", ops::BIN),
-                        ),
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        for (path, result) in results {
+                            match result {
+                                Ok(()) => this.deleted(path, window, cx),
+                                Err(err) => notify(
+                                    window,
+                                    cx,
+                                    NoticeLevel::Error,
+                                    format!("Could not move {} to {}: {err}", name(&path), ops::BIN),
+                                ),
+                            }
+                        }
                     });
                 })
                 .detach();
@@ -763,9 +1275,7 @@ impl ExplorerPanel {
     /// `path` went to the Recycle Bin or the Trash: the tree forgets it and its tabs close.
     fn deleted(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded.retain(|open| !open.starts_with(&path));
-        if self.selected.as_ref().is_some_and(|selected| selected.starts_with(&path)) {
-            self.selected = None;
-        }
+        self.selection.retain(|picked| !picked.starts_with(&path));
         self.changed(None, cx);
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
@@ -799,6 +1309,65 @@ impl ExplorerPanel {
         .detach();
     }
 
+    /// Move the dragged `paths` into `folder`, or say why not.
+    fn move_into(&mut self, paths: &[PathBuf], folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
+        let plan = match ops::move_plan(paths, &folder, Path::exists) {
+            Ok(plan) if plan.is_empty() => return,
+            Ok(plan) => plan,
+            Err(reason) => {
+                notify(window, cx, NoticeLevel::Error, reason);
+                return;
+            }
+        };
+        let moves: Vec<FileMove> =
+            plan.iter().map(|(from, to)| FileMove { from: from.clone(), to: to.clone(), is_dir: from.is_dir() }).collect();
+        if file_renames::wanted(&moves, cx) {
+            let known = self.drop_imports.take().filter(|(target, _)| *target == folder).map(|(_, edits)| edits);
+            self.move_with_imports(plan, known, Some(folder), window, cx);
+        } else {
+            self.move_now(plan, Some(folder), window, cx);
+        }
+    }
+
+    /// Copy files dropped from the system into `folder`.
+    fn copy_in(&mut self, paths: Vec<PathBuf>, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only(cx) {
+            return;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let into = folder.clone();
+            let results = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .filter_map(|path| {
+                            let name = path.file_name()?.to_owned();
+                            let to = into.join(&name);
+                            let to = if to.exists() { ops::copy_path(&to, path.is_dir(), Path::exists) } else { to };
+                            Some((path.clone(), ops::copy_recursive(&path, &to).map(|()| to)))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let mut last = None;
+                for (from, result) in results {
+                    match result {
+                        Ok(to) => last = Some(to),
+                        Err(err) => notify(window, cx, NoticeLevel::Error, format!("Couldn't copy {}: {err}", from.display())),
+                    }
+                }
+                this.expanded.insert(folder);
+                this.changed(last.as_deref(), cx);
+            });
+        })
+        .detach();
+    }
+
     /// After a file operation: read the folders again and select `select`
     /// in view. The file index and git status catch up in the background.
     fn changed(&mut self, select: Option<&Path>, cx: &mut Context<Self>) {
@@ -809,29 +1378,38 @@ impl ExplorerPanel {
             project.refresh_git(cx);
         });
         match select {
-            Some(path) => self.show(path, ScrollStrategy::Nearest, cx),
+            Some(path) => self.show(path, cx),
             None => self.rebuild(cx),
         }
     }
 
-    /// Put `path` on the clipboard: absolute, or relative to the folder.
-    fn copy_path(&self, path: &Path, relative: bool, cx: &mut App) {
-        let text = if relative {
-            match self.deps.project.read(cx).relative(path) {
-                Some(relative) => relative,
-                None => return,
-            }
-        } else {
-            path.to_string_lossy().into_owned()
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    /// Read the folder at `path` again (an error row's Retry).
+    fn retry(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.children.remove(path);
+        self.details.remove(path);
+        self.rebuild(cx);
+    }
+
+    /// Put the paths on the clipboard, one a line: absolute, or relative to
+    /// the folder.
+    fn copy_paths(&self, paths: &[PathBuf], relative: bool, cx: &mut App) {
+        let project = self.deps.project.read(cx);
+        let lines: Vec<String> = paths
+            .iter()
+            .filter_map(|path| if relative { project.relative(path) } else { Some(path.to_string_lossy().into_owned()) })
+            .collect();
+        if !lines.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+        }
     }
 
     /// A terminal in `dir`.
     fn open_terminal(&self, dir: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.deps.workspace.clone();
         window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| workspace.new_terminal_in(dir, window, cx));
+            let _ = workspace.update(cx, |workspace, cx| {
+                workspace.new_terminal_in(dir, window, cx);
+            });
         });
     }
 
@@ -841,6 +1419,42 @@ impl ExplorerPanel {
         window.defer(cx, move |window, cx| {
             let _ = workspace.update(cx, |workspace, cx| workspace.open_file_split(path, window, cx));
         });
+    }
+
+    /// Open the right-click menu of `items` at `position`.
+    fn open_menu(&mut self, items: Vec<MenuItem>, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = cx.new(|cx| Menu::new(items, position, Anchor::TopLeft, window, cx).width(270.));
+        let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| {
+            if matches!(event, MenuEvent::Dismissed) {
+                this.menu = None;
+                // Keys go back to the tree (unless a name field took them).
+                if this.edit.is_none() {
+                    this.focus_handle.focus(window, cx);
+                }
+                cx.notify();
+            }
+        });
+        self.menu = Some((menu, subscription));
+        self.card = None;
+        cx.notify();
+    }
+
+    /// Esc: close the name field, else stop a drag, else close the card.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The tree's Esc binding is matched before the field's own keys:
+        // an open name field closes first.
+        if self.edit.is_some() {
+            self.cancel_edit(Some(window), cx);
+            return;
+        }
+        if cx.has_active_drag() {
+            cx.stop_active_drag(window);
+            self.dragging.clear();
+            self.drop_target = None;
+            self.drop_imports = None;
+        }
+        self.card = None;
+        cx.notify();
     }
 
     /// The rows, selection and name field, for the automation's `state`.
@@ -855,7 +1469,21 @@ impl ExplorerPanel {
                     RowKind::NewName => json!("new"),
                     RowKind::NameError(reason) => json!({ "error": reason.as_ref() }),
                 };
-                json!({ "name": row.name.as_ref(), "path": row.path, "depth": row.depth, "kind": kind })
+                let mark = if row.is_dir && !row.expanded {
+                    self.folder_marks.get(&row.path)
+                } else if row.is_dir {
+                    None
+                } else {
+                    self.file_marks.get(&row.path)
+                };
+                json!({
+                    "name": row.name.as_ref(),
+                    "path": row.path,
+                    "depth": row.depth,
+                    "kind": kind,
+                    "mark": mark.map(|mark| mark.role.label()),
+                    "unreadable": self.children.get(&row.path).and_then(|listing| listing.as_ref().err()).map(|err| err.text.clone()),
+                })
             })
             .collect();
         let edit = self.edit.as_ref().map(|edit| {
@@ -871,540 +1499,86 @@ impl ExplorerPanel {
                 "value": input.value().to_string(),
                 "selection": [input.selected_range().start, input.selected_range().end],
                 "error": edit.error.as_deref(),
+                // What the servers said renaming to the typed name updates
+                // (null until they answer).
+                "imports": edit.imports.as_ref().filter(|(name, _)| *name == input.value()).map(|(_, edits)| edits.places()),
             })
         });
-        json!({ "rows": rows, "selected": self.selected, "edit": edit })
-    }
-
-    fn render_row(&self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = tokens(cx);
-        let row = &self.rows[ix];
-        if let RowKind::NameError(reason) = &row.kind {
-            return render_error(row.depth, reason.clone(), &t);
-        }
-        // The name field, in place of the name.
-        let field = self
-            .edit
-            .as_ref()
-            .filter(|edit| match &edit.target {
-                EditTarget::New { .. } => row.kind == RowKind::NewName,
-                EditTarget::Rename { path, .. } => &row.path == path,
-            })
-            .map(|edit| (edit.input.clone(), edit.error.is_some()));
-        // Folders carry no status of their own; only files get the dot.
-        let status = if row.is_dir || row.kind != RowKind::Entry {
-            None
-        } else {
-            self.statuses.get(&row.path).copied()
-        };
-        let selected = row.kind == RowKind::Entry && self.selected.as_ref() == Some(&row.path);
-        let hovered = field.is_none() && self.hovered == Some(ix);
-        let picked = ease(
-            ease_id("explorer-row-selected", ix as u64),
-            if selected { 1. } else { 0. },
-            SELECT_EASE,
-            window,
-            cx,
-        );
-        let hover = ease(
-            ease_id("explorer-row-hovered", ix as u64),
-            if hovered && !selected { 1. } else { 0. },
-            HOVER_EASE,
-            window,
-            cx,
-        );
-        let name_color = match (selected, status) {
-            (false, Some(kind)) => git_color(kind, &t),
-            _ => t.text,
-        };
-        let icon = if row.is_dir {
-            Icon::new(if row.expanded {
-                IconName::FolderOpen
-            } else {
-                IconName::Folder
-            })
-            .text_color(t.text_secondary)
-        } else if row.kind == RowKind::NewName {
-            // The icon of the file being named.
-            let typed = field.as_ref().map(|(input, _)| input.read(cx).value().to_string()).unwrap_or_default();
-            file_icon(Path::new(&typed), t.text_muted, &t)
-        } else {
-            file_icon(&row.path, t.text_muted, &t)
-        };
-
-        let name: AnyElement = match &field {
-            Some((input, error)) => div()
-                .flex_1()
-                .min_w_0()
-                .h(px(22.))
-                .px(px(6.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .bg(t.raised_bg)
-                .border_1()
-                .border_color(if *error { t.danger } else { t.accent_border })
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.cancel_edit(Some(window), cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    Input::new(input)
-                        .small()
-                        .appearance(false)
-                        .px_0()
-                        .text_size(t.ui_size),
-                )
-                .into_any_element(),
-            None => div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .text_color(name_color)
-                .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
-                .child(row.name.clone())
-                .when_some(row.detail.clone(), |this, detail| {
-                    this.child(
-                        div()
-                            .flex_none()
-                            .ml(px(6.))
-                            .text_size(t.row_size)
-                            .text_color(t.text_muted)
-                            .child(detail),
-                    )
-                })
-                .into_any_element(),
-        };
-
-        let body = h_flex()
-            .id(ix)
-            .h(ROW_HEIGHT)
-            .mx(px(6.))
-            .pl(px(8.) + INDENT * row.depth as f32)
-            .pr(px(8.))
-            .gap(px(8.))
-            .rounded(t.radius_control)
-            .text_size(t.ui_size)
-            .when(hover > 0.01, |this| this.bg(t.hover_bg.opacity(hover)))
-            .when(picked > 0.01, |this| this.bg(t.accent_tint.opacity(picked)))
-            .child(
-                div().w(px(12.)).flex_none().when(row.is_dir && row.kind == RowKind::Entry, |this| {
-                    this.child(
-                        Icon::new(if row.expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .xsmall()
-                        .text_color(t.text_muted),
-                    )
-                }),
-            )
-            .child(icon.size(px(15.)).flex_none())
-            .child(name)
-            .when_some(status, |this, kind| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(git_color(kind, &t)),
-                )
-            });
-        // The wrapper spans the list's width (a lone flex row would shrink to
-        // its content and pull the status dot next to the name) and leaves
-        // the 1px gap between rows.
-        let wrapper = div().id(("explorer-row", ix)).w_full().h(ROW_PITCH).pb(px(1.));
-        if field.is_some() || row.kind != RowKind::Entry {
-            return wrapper.child(body).into_any_element();
-        }
-        let body = body
-            .cursor_pointer()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = if *hovered {
-                    Some(ix)
-                } else if this.hovered == Some(ix) {
-                    None
-                } else {
-                    this.hovered
-                };
-                if next != this.hovered {
-                    this.hovered = next;
-                    cx.notify();
-                }
-            }))
-            // The row a right-click menu is for shows selected, and F2 and
-            // Del act on it once the menu closes.
-            .on_mouse_down(MouseButton::Right, {
-                let path = row.path.clone();
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    this.selected = Some(path.clone());
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                })
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.focus_handle.focus(window, cx);
-                this.activate(ix, window, cx);
-            }));
-        let this = cx.weak_entity();
-        let clicked = (row.path.clone(), row.is_dir);
-        wrapper
-            .child(body)
-            .context_menu(move |menu, _, cx| entry_menu(&this, Some(clicked.clone()), menu, cx))
-            .into_any_element()
-    }
-
-    /// "This folder is empty" (or no filter results), with New file and New
-    /// folder for an empty folder.
-    fn render_empty(&self, filtering: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
-        let offer = !filtering && !self.read_only(cx);
-        let button = |id: &'static str, icon: IconName, label: &'static str, folder: bool| {
-            h_flex()
-                .id(id)
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(4.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(t.border_strong)
-                .text_size(px(12.))
-                .text_color(t.text_secondary)
-                .cursor_pointer()
-                .hover(|style| style.bg(t.hover_bg).text_color(t.text))
-                .child(Icon::new(icon).size(px(13.)))
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let root = this.root(cx);
-                    this.start_new(root, folder, window, cx);
-                }))
-        };
-        v_flex()
-            .px(px(16.))
-            .py(px(12.))
-            .gap(px(10.))
-            .child(
-                div()
-                    .text_size(t.row_size)
-                    .text_color(t.text_muted)
-                    .child(if filtering {
-                        "No matching files"
-                    } else {
-                        "This folder is empty"
-                    }),
-            )
-            .when(offer, |this| {
-                this.child(
-                    h_flex()
-                        .gap(px(6.))
-                        .child(button("explorer-empty-new-file", IconName::FilePlus, "New file", false))
-                        .child(button("explorer-empty-new-folder", IconName::FolderPlus, "New folder", true)),
-                )
-            })
-    }
-}
-
-/// The row under a name field that says why the name can't be used.
-fn render_error(depth: usize, reason: SharedString, t: &Tokens) -> AnyElement {
-    div()
-        .w_full()
-        .h(ROW_PITCH)
-        .pb(px(1.))
-        .child(
-            h_flex()
-                .h(ROW_HEIGHT)
-                .mx(px(6.))
-                .ml(px(6.) + px(8.) + INDENT * depth as f32 + NAME_INSET - px(8.))
-                .px(px(8.))
-                .gap(px(6.))
-                .rounded(t.radius_control)
-                .bg(t.danger.opacity(0.12))
-                .text_size(t.row_size)
-                .text_color(t.danger)
-                .child(Icon::new(IconName::CircleAlert).size(px(13.)).flex_none())
-                .child(div().flex_1().min_w_0().truncate().child(reason)),
-        )
-        .into_any_element()
-}
-
-/// One item of a right-click menu that runs `run` on the explorer.
-fn menu_item(
-    this: &WeakEntity<ExplorerPanel>,
-    label: &'static str,
-    icon: IconName,
-    run: impl Fn(&mut ExplorerPanel, &mut Window, &mut Context<ExplorerPanel>) + 'static,
-) -> PopupMenuItem {
-    let this = this.clone();
-    PopupMenuItem::new(label).icon(icon).on_click(move |_, window, cx| {
-        let _ = this.update(cx, |this, cx| run(this, window, cx));
-    })
-}
-
-/// The right-click menu of a row (`clicked`: its path and whether it is a
-/// folder) or of the empty area (`None`: the project folder). It lists only
-/// what applies: Open to the side for files, Rename, Duplicate and Delete for
-/// items, nothing that changes files on an SSH host.
-fn entry_menu(
-    this: &WeakEntity<ExplorerPanel>,
-    clicked: Option<(PathBuf, bool)>,
-    menu: PopupMenu,
-    cx: &App,
-) -> PopupMenu {
-    let Some(explorer) = this.upgrade() else {
-        return menu;
-    };
-    let explorer = explorer.read(cx);
-    let root = explorer.root(cx);
-    let read_only = explorer.read_only(cx);
-    let relative = clicked
-        .as_ref()
-        .is_some_and(|(path, _)| explorer.deps.project.read(cx).relative(path).is_some());
-    // Rename's F2 and Delete's Del show, and act, on the explorer.
-    let mut menu = menu.action_context(explorer.focus_handle.clone());
-    let (path, is_dir) = clicked.clone().unwrap_or((root.clone(), true));
-    let folder = ops::target_folder(clicked.as_ref().map(|(path, is_dir)| (path.as_path(), *is_dir)), &root);
-
-    if !is_dir {
-        let path = path.clone();
-        menu = menu
-            .item(menu_item(this, "Open to the side", IconName::Columns2, move |this, window, cx| {
-                this.open_to_side(path.clone(), window, cx)
-            }))
-            .separator();
-    }
-    if !read_only {
-        let (file_folder, folder_folder) = (folder.clone(), folder.clone());
-        menu = menu
-            .item(menu_item(this, "New file…", IconName::FilePlus, move |this, window, cx| {
-                this.start_new(file_folder.clone(), false, window, cx)
-            }))
-            .item(menu_item(this, "New folder…", IconName::FolderPlus, move |this, window, cx| {
-                this.start_new(folder_folder.clone(), true, window, cx)
-            }));
-        if clicked.is_some() {
-            let (rename, duplicate, delete) = (path.clone(), path.clone(), path.clone());
-            menu = menu
-                .separator()
-                .item(
-                    menu_item(this, "Rename…", IconName::PencilLine, move |this, window, cx| {
-                        this.start_rename(rename.clone(), is_dir, window, cx)
-                    })
-                    .action(Box::new(RenameEntry)),
-                )
-                .item(menu_item(this, "Duplicate", IconName::CopyPlus, move |this, window, cx| {
-                    this.duplicate(duplicate.clone(), is_dir, window, cx)
-                }))
-                .item(
-                    menu_item(this, "Delete", IconName::Trash, move |this, window, cx| {
-                        this.delete(delete.clone(), is_dir, window, cx)
-                    })
-                    .action(Box::new(DeleteEntry)),
-                );
-        }
-        menu = menu.separator();
-    }
-    let absolute = path.clone();
-    menu = menu.item(menu_item(this, "Copy path", IconName::Link, move |this, _, cx| {
-        this.copy_path(&absolute, false, cx)
-    }));
-    if relative {
-        let relative = path.clone();
-        menu = menu.item(menu_item(this, "Copy relative path", IconName::Link2, move |this, _, cx| {
-            this.copy_path(&relative, true, cx)
-        }));
-    }
-    if !read_only {
-        let shown = path.clone();
-        let terminal = if is_dir { path.clone() } else { folder };
-        menu = menu
-            .separator()
-            .item(menu_item(this, ops::REVEAL, IconName::ExternalLink, move |_, _, cx| {
-                // The project folder opens; anything else is selected in
-                // its folder.
-                if clicked.is_some() {
-                    cx.reveal_path(&shown);
-                } else {
-                    cx.open_with_system(&shown);
-                }
-            }))
-            .item(menu_item(this, "Open in terminal", IconName::SquareTerminal, move |this, window, cx| {
-                this.open_terminal(terminal.clone(), window, cx)
-            }));
-    }
-    menu
-}
-
-impl EventEmitter<PanelEvent> for ExplorerPanel {}
-
-impl Focusable for ExplorerPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl BasePanel for ExplorerPanel {
-    fn panel_name(&self) -> &'static str {
-        PANEL_NAME
-    }
-
-    fn dump(&self, _: &App) -> PanelState {
-        PanelState::new(PANEL_NAME)
-    }
-}
-
-impl Panel for ExplorerPanel {
-    fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        Some(self.deps.project.read(cx).name())
-    }
-
-    /// "Files" and the folder's name. Colour and weight come from the tab.
-    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
-        h_flex()
-            .gap(px(8.))
-            .child("Files")
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::NORMAL)
-                    .text_color(t.text_muted)
-                    .child(self.deps.project.read(cx).name()),
-            )
-    }
-
-    /// Shown while the file index is being built (the status bar's
-    /// "indexing files…").
-    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let t = tokens(cx);
-        self.deps.project.read(cx).is_indexing().then(|| {
-            div()
-                .text_size(t.status_size)
-                .text_color(t.text_muted)
-                .child("indexing…")
+        json!({
+            "rows": rows,
+            "reading": self.deps.project.read(cx).is_indexing(),
+            "selected": self.selection.last(),
+            "selection": self.selection,
+            "edit": edit,
+            "menu": self.menu.is_some(),
+            "card": self.card.map(|(ix, _)| self.marks.get(ix).map(|mark| mark.path.clone())),
+            "drop": self.drop_hint().map(|(into, updates)| json!({ "into": into, "updates": updates })),
         })
     }
+}
 
-    /// New file and New folder, where the selection is.
-    fn dropdown_menu(&mut self, menu: PopupMenu, _: &mut Window, cx: &mut Context<Self>) -> PopupMenu {
-        if self.read_only(cx) {
-            return menu;
+/// How many changed files are under each folder of `root` (`changed` are
+/// absolute paths); folders outside `root` and `root` itself aren't counted.
+fn changed_in_folders<'a>(root: &Path, changed: impl Iterator<Item = &'a Path>) -> HashMap<PathBuf, usize> {
+    let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+    for path in changed {
+        let mut dir = path.parent();
+        while let Some(folder) = dir {
+            if folder == root || !folder.starts_with(root) {
+                break;
+            }
+            *counts.entry(folder.to_path_buf()).or_default() += 1;
+            dir = folder.parent();
         }
-        menu.menu_with_icon("New file…", IconName::FilePlus, Box::new(NewFile))
-            .menu_with_icon("New folder…", IconName::FolderPlus, Box::new(NewFolder))
     }
+    counts
+}
 
-    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        None
+/// Git's letter for a change, as the tree shows it.
+fn git_letter(kind: ChangeKind) -> &'static str {
+    match kind {
+        ChangeKind::Added => "A",
+        ChangeKind::Untracked => "U",
+        ChangeKind::Modified | ChangeKind::TypeChange => "M",
+        ChangeKind::Renamed => "R",
+        ChangeKind::Deleted => "D",
+        ChangeKind::Conflicted => "C",
     }
 }
 
-impl Render for ExplorerPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
-        let count = self.rows.len();
-        let empty = count == 0;
-        let query = self.filter.read(cx).value();
-        let query_empty = query.is_empty();
-        let filtering = !query.trim().is_empty();
-        let this = cx.weak_entity();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Not gpui's `test` (the glob brings it): the standard one.
+    use std::prelude::rust_2024::test;
 
-        v_flex()
-            .id("dove-explorer")
-            .key_context(CONTEXT)
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .on_action(cx.listener(|this, _: &NewFile, window, cx| this.new_at_selection(false, window, cx)))
-            .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.new_at_selection(true, window, cx)))
-            .on_action(cx.listener(|this, _: &RenameEntry, window, cx| {
-                if this.edit.is_none()
-                    && let Some((path, is_dir)) = this.selected_entry()
-                {
-                    this.start_rename(path, is_dir, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &DeleteEntry, window, cx| {
-                if this.edit.is_none()
-                    && let Some((path, is_dir)) = this.selected_entry()
-                {
-                    this.delete(path, is_dir, window, cx);
-                }
-            }))
-            .child(
-                div().px(px(6.)).pb(px(6.)).child(
-                    h_flex()
-                        .h(px(32.))
-                        .px(px(8.))
-                        .gap(px(8.))
-                        .rounded(px(9.))
-                        .bg(t.raised_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .child(Icon::new(IconName::Search).small().text_color(t.text_muted))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.filter)
-                                    .small()
-                                    .appearance(false)
-                                    .cleanable(true)
-                                    .px_0()
-                                    .text_size(t.row_size),
-                            ),
-                        )
-                        .when(query_empty, |this| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(5.))
-                                    .bg(t.raised_bg)
-                                    .border_1()
-                                    .border_color(t.border_strong)
-                                    .font_family(t.mono_font.clone())
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.))
-                                    .text_color(t.text_secondary)
-                                    .child("type"),
-                            )
-                        }),
-                ),
-            )
-            .child(
-                // The area under the rows is the folder itself: its
-                // right-click menu makes things at the top level.
-                div()
-                    .id("explorer-area")
-                    .flex_1()
-                    .min_h_0()
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _: &MouseDownEvent, window, cx| this.focus_handle.focus(window, cx)),
-                    )
-                    .when(empty, |this| this.child(self.render_empty(filtering, cx)))
-                    .when(!empty, |this| {
-                        this.child(
-                            uniform_list(
-                                "explorer-rows",
-                                count,
-                                cx.processor(|this, range: Range<usize>, window, cx| {
-                                    range
-                                        .map(|ix| this.render_row(ix, window, cx))
-                                        .collect::<Vec<_>>()
-                                }),
-                            )
-                            .size_full()
-                            .pb(px(4.))
-                            .track_scroll(&self.scroll),
-                        )
-                    })
-                    .context_menu(move |menu, _, cx| entry_menu(&this, None, menu, cx)),
-            )
+    #[test]
+    fn changed_files_count_in_every_folder_above_them() {
+        let root = Path::new(r"C:\code\dove");
+        let a = root.join("crates").join("dove").join("src").join("a.rs");
+        let b = root.join("crates").join("dove-git").join("b.rs");
+        let top = root.join("Cargo.toml");
+        let outside = Path::new(r"C:\elsewhere\x.rs");
+        let counts = changed_in_folders(root, [a.as_path(), b.as_path(), top.as_path(), outside].into_iter());
+        assert_eq!(counts.get(&root.join("crates")), Some(&2));
+        assert_eq!(counts.get(&root.join("crates").join("dove")), Some(&1));
+        assert_eq!(counts.get(&root.join("crates").join("dove").join("src")), Some(&1));
+        assert_eq!(counts.get(root), None);
+        assert_eq!(counts.len(), 4);
+    }
+
+    #[test]
+    fn an_unreadable_folder_says_why_in_plain_words() {
+        let denied = ReadError { kind: io::ErrorKind::PermissionDenied, text: "Access is denied. (os error 5)".into() };
+        assert!(denied.sentence().starts_with("Permission denied"));
+        let other = ReadError { kind: io::ErrorKind::Other, text: "the network name is gone".into() };
+        assert_eq!(other.sentence(), "The network name is gone");
+    }
+
+    #[test]
+    fn a_folder_that_cant_be_read_is_an_error_not_an_empty_listing() {
+        let missing = std::env::temp_dir().join(format!("dove-tree-missing-{}", std::process::id()));
+        assert_eq!(list_dir(&missing).unwrap_err().kind, io::ErrorKind::NotFound);
+        assert!(read_dir(&missing).is_empty());
     }
 }

@@ -25,7 +25,7 @@ pub(super) fn display_path(root: &Path, path: &Path) -> String {
 /// Tree order of two display paths: inside a folder its folders come before
 /// its files, each by name without regard to case, as the explorer lists
 /// them.
-pub(super) fn tree_order(a: &str, b: &str) -> Ordering {
+pub(crate) fn tree_order(a: &str, b: &str) -> Ordering {
     let (mut a_parts, mut b_parts) = (a.split('/').peekable(), b.split('/').peekable());
     loop {
         match (a_parts.next(), b_parts.next()) {

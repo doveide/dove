@@ -63,9 +63,9 @@ pub fn parse(text: &str) -> Option<Imported> {
     } else {
         settings.get("workbench.colorTheme").and_then(Value::as_str).map(|name| {
             if name.to_lowercase().contains("light") {
-                ThemeChoice::Ivory
+                ThemeChoice::Light
             } else {
-                ThemeChoice::Dusk
+                ThemeChoice::Dark
             }
         })
     };
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(
             imported,
             Imported {
-                theme: Some(ThemeChoice::Ivory),
+                theme: Some(ThemeChoice::Light),
                 smooth_scroll: Some(true),
                 smooth_caret: Some(true),
                 keymap: Keymap::VsCode,
@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn dark_themes_system_appearance_and_vim() {
         let dark = parse(r#"{"workbench.colorTheme": "One Dark Pro", "vim.leader": "<space>"}"#).unwrap();
-        assert_eq!((dark.theme, dark.keymap), (Some(ThemeChoice::Dusk), Keymap::Vim));
+        assert_eq!((dark.theme, dark.keymap), (Some(ThemeChoice::Dark), Keymap::Vim));
         let system = parse(r#"{"window.autoDetectColorScheme": true, "workbench.colorTheme": "Dark+"}"#).unwrap();
         assert_eq!(system.theme, Some(ThemeChoice::System));
         let off = parse(r#"{"editor.cursorSmoothCaretAnimation": "off"}"#).unwrap();

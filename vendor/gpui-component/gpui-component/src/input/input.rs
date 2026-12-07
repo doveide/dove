@@ -164,6 +164,10 @@ pub struct Input {
     /// An optional paste handler. If set, it is invoked with the clipboard item
     /// before the default text insertion. Return `true` if handled.
     paste_handler: Option<Rc<dyn Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool>>,
+
+    // dove patch (placeholder colour): an input's own placeholder ink,
+    // instead of the theme's muted foreground.
+    placeholder_color: Option<Hsla>,
 }
 
 impl Sizable for Input {
@@ -272,6 +276,7 @@ impl Input {
             token_renderer: None,
             token_click_listener: None,
             token_hover_listener: None,
+            placeholder_color: None,
         }
     }
 
@@ -339,6 +344,14 @@ impl Input {
     /// Set whether to show the clear button when the input field is not empty, default is false.
     pub fn cleanable(mut self, cleanable: bool) -> Self {
         self.cleanable = cleanable;
+        self
+    }
+
+    /// dove patch (placeholder colour): paint the placeholder (and the other
+    /// muted ink a single-line input has: none in practice) in `color`
+    /// instead of the theme's muted foreground.
+    pub fn placeholder_color(mut self, color: Hsla) -> Self {
+        self.placeholder_color = Some(color);
         self
     }
 
@@ -564,7 +577,7 @@ impl RenderOnce for Input {
         state.set_editor_style(
             gpui_base::input::InputEditorStyle {
                 foreground: cx.theme().foreground,
-                muted_foreground: cx.theme().muted_foreground,
+                muted_foreground: self.placeholder_color.unwrap_or(cx.theme().muted_foreground),
                 background: cx.theme().editor_background(),
                 border: cx.theme().border,
                 selection: cx.theme().selection,
@@ -827,7 +840,10 @@ impl RenderOnce for Input {
                     })
             })
             .items_center()
-            .gap(gap_x)
+            // dove patch (popup gap): a code editor has no prefix or suffix,
+            // and an open popup (the completion menu) is an in-flow child
+            // here: the gap before it made the editor 6px narrower.
+            .gap(if presentation.is_code_editor() { px(0.) } else { gap_x })
             .refine_style(&self.style)
             .when(
                 focused && self.appearance && self.bordered && self.focus_bordered,

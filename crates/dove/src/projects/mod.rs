@@ -8,20 +8,18 @@
 //! live in the app-wide [`AgentStore`] and keep running whichever project is
 //! shown. The shell also owns what spans projects:
 //!
-//! - the project pills at the start of the top strip ([`pills`]), with their
-//!   hover peek, and the toast when an agent in another project finishes or
-//!   needs you;
-//! - the Projects flight sheet, Ctrl+Shift+Space ([`sheet`]): open and recent
-//!   projects with their live status, fuzzy search, open a folder, clone a
-//!   repository;
+//! - the toast when an agent in another project finishes or needs you, and
+//!   how a clone comes along ([`toasts`]);
+//! - the project picker under the top bar's project chip, Ctrl+Shift+Space
+//!   ([`picker`]): open and recent projects with what their agents need,
+//!   search, open a folder, clone a repository, a new window;
 //! - All projects (live) ([`dashboard`]): every project's agents, approvals,
 //!   builds and tests at once.
 //!
-//! The shown workspace draws the pills, the sheet's input in its flight bar
-//! and the sheet itself through [`strip_pills`], [`bar_input`] and
-//! [`overlays`], so they sit in its layers (under the flight bar, over the
-//! dock). [`PaneDeps`] always names the shown project, so panes and stores
-//! that follow it follow switches.
+//! The shown workspace draws the picker among its shell popups, and the
+//! toasts through [`overlays`], so they sit in its layers.
+//! [`PaneDeps`] always names the shown project, so panes and stores that
+//! follow it follow switches.
 //!
 //! The open projects, the shown one and the recent ones are kept in
 //! settings (`projects`) and restored on launch; each project's layout is
@@ -37,9 +35,9 @@ mod clone;
 mod dashboard;
 pub mod instance;
 pub mod model;
-mod pills;
-mod sheet;
+mod toasts;
 mod status;
+pub(crate) mod picker;
 
 use std::{
     collections::HashMap,
@@ -80,7 +78,7 @@ actions!(
         CloseProject,
         /// A new window with no project open.
         NewWindow,
-        /// Show the Nth open project (Alt+N in the Projects sheet).
+        /// Show the Nth open project (Alt+N in the project picker).
         ProjectSlot1,
         ProjectSlot2,
         ProjectSlot3,
@@ -105,15 +103,15 @@ const TOAST_LIFE: Duration = Duration::from_secs(7);
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("shift-space"), ProjectSwitcher, None),
-        KeyBinding::new("alt-1", ProjectSlot1, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-2", ProjectSlot2, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-3", ProjectSlot3, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-4", ProjectSlot4, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-5", ProjectSlot5, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-6", ProjectSlot6, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-7", ProjectSlot7, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-8", ProjectSlot8, Some(sheet::KEY_CONTEXT)),
-        KeyBinding::new("alt-9", ProjectSlot9, Some(sheet::KEY_CONTEXT)),
+        KeyBinding::new("alt-1", ProjectSlot1, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-2", ProjectSlot2, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-3", ProjectSlot3, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-4", ProjectSlot4, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-5", ProjectSlot5, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-6", ProjectSlot6, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-7", ProjectSlot7, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-8", ProjectSlot8, Some(picker::KEY_CONTEXT)),
+        KeyBinding::new("alt-9", ProjectSlot9, Some(picker::KEY_CONTEXT)),
     ]);
 }
 
@@ -193,33 +191,16 @@ pub fn open_roots(cx: &App) -> Vec<PathBuf> {
     roots
 }
 
-/// The project pills for the top strip of `window`.
-pub fn strip_pills(window: &Window, cx: &App) -> Option<AnyElement> {
-    let shell = shell_of(window, cx)?;
-    Some(pills::render(&shell, cx))
-}
-
-/// The Projects sheet's input, for the flight bar while the sheet is open.
-pub fn bar_input(window: &Window, cx: &App) -> Option<AnyElement> {
-    let shell = shell_of(window, cx)?;
-    let sheet = shell.read(cx).sheet.read(cx);
-    sheet.is_open().then(|| sheet.input_element())
-}
-
-/// What the projects draw over the shown workspace: the sheet's scrim
-/// (`under_bar`: under the flight bar), then (`!under_bar`) the sheet, the
-/// pill peek and the toasts.
+/// What the projects draw over the shown workspace: the toasts (nothing
+/// `under_bar`).
 pub fn overlays(under_bar: bool, window: &Window, cx: &App) -> Vec<AnyElement> {
     let Some(shell) = shell_of(window, cx) else {
         return Vec::new();
     };
     if under_bar {
-        return sheet::scrim(&shell.read(cx).sheet, cx).into_iter().collect();
+        return Vec::new();
     }
-    let mut out = vec![sheet::placed(&shell.read(cx).sheet, cx)];
-    out.extend(pills::peek(&shell, cx));
-    out.extend(pills::toasts(&shell, cx));
-    out
+    toasts::toasts(&shell, cx).into_iter().collect()
 }
 
 /// Open `path` as a project of the window (or show it when it is open).
@@ -282,9 +263,8 @@ pub fn open_window(
     opened: impl FnOnce(&mut Window, &mut App) + 'static,
     extra: impl FnOnce(&mut Window, &Entity<Workspace>, &mut App) + 'static,
 ) -> anyhow::Result<AnyWindowHandle> {
-    let material = Settings::load().material;
-    let options = workspace::window_options(window_size, material, cx);
-    let light_icon = theme::active_theme(cx) == ThemeId::Ivory;
+    let options = workspace::window_options(window_size, cx);
+    let light_icon = theme::active_theme(cx) == ThemeId::Light;
     let (handle, _) = gpui_kit::open_window(options, cx, move |window, cx| {
         crate::win_icon::attach(window, light_icon);
         crate::first_run::theme_choice::follow_system(window);
@@ -330,7 +310,6 @@ pub struct ProjectShell {
     persist: bool,
     recent: Vec<RecentProject>,
     view: DashboardView,
-    sheet: Entity<sheet::ProjectSheet>,
     dashboard: Entity<dashboard::Dashboard>,
     dashboard_shown: bool,
     /// The open projects in pill order, then the recent ones not open.
@@ -341,9 +320,6 @@ pub struct ProjectShell {
     unseen: HashMap<String, usize>,
     toasts: Vec<Toast>,
     clones: Vec<clone::CloneJob>,
-    peek: pills::PeekState,
-    /// The pills' menu keeping the peek away (one menu is open at a time).
-    menu_hold: crate::chrome::menu_hold::MenuHold,
     refresh_task: Option<Task<()>>,
     _tick: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -371,7 +347,6 @@ impl ProjectShell {
         // No project open: the empty window.
         let blank = set.is_empty().then(|| Self::build_blank(window, cx));
 
-        let sheet = cx.new(|cx| sheet::ProjectSheet::new(weak.clone(), window, cx));
         let dashboard = cx.new(|cx| dashboard::Dashboard::new(weak.clone(), window, cx));
         let store = AgentStore::global(cx);
         let builds = build::builds(cx);
@@ -403,9 +378,9 @@ impl ProjectShell {
                 let alive = this.update(cx, |this, cx| {
                     let before = this.toasts.len();
                     this.toasts.retain(|toast| toast.born.elapsed() < TOAST_LIFE);
-                    let watching = this.dashboard_shown || this.sheet.read(cx).is_open();
+                    let watching = this.dashboard_shown || this.picker_shown(cx);
                     let running = this.statuses.iter().any(|status| status.running > 0);
-                    // The sheet and All projects read "idle · 2m ago":
+                    // The picker and All projects read "closed 2d ago":
                     // redrawn every tick while shown.
                     if watching || before != this.toasts.len() {
                         this.refresh(cx);
@@ -429,7 +404,6 @@ impl ProjectShell {
             persist,
             recent: stored.recent,
             view: stored.view,
-            sheet,
             dashboard,
             dashboard_shown: false,
             statuses: Rc::from([]),
@@ -437,8 +411,6 @@ impl ProjectShell {
             unseen: HashMap::new(),
             toasts: Vec::new(),
             clones: Vec::new(),
-            peek: pills::PeekState::default(),
-            menu_hold: Default::default(),
             refresh_task: None,
             _tick: tick,
             _subscriptions: subscriptions,
@@ -614,22 +586,10 @@ impl ProjectShell {
 
     fn redraw_statuses(&mut self, cx: &mut Context<Self>) {
         self.shown_workspace().update(cx, |_, cx| cx.notify());
-        self.sync_sheet(cx);
         if self.dashboard_shown {
             self.dashboard.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
-    }
-
-    /// Hand the sheet what it lists (it never reads the shell while the
-    /// shell is being updated).
-    fn sync_sheet(&mut self, cx: &mut Context<Self>) {
-        let data = sheet::SheetData {
-            statuses: self.statuses.clone(),
-            shown: (!self.dashboard_shown && !self.projects.is_empty()).then(|| self.set.active()),
-            clones: self.clones.iter().map(clone::CloneJob::view).collect(),
-        };
-        self.sheet.update(cx, |sheet, cx| sheet.set_data(data, cx));
     }
 
     fn note_transitions(&mut self, statuses: &[ProjectStatus]) {
@@ -699,7 +659,6 @@ impl ProjectShell {
     /// up to date and give it focus.
     fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dashboard_shown = false;
-        self.peek = pills::PeekState::default();
         let Some(root) = self.set.active_root().map(Path::to_path_buf) else {
             return;
         };
@@ -816,7 +775,6 @@ impl ProjectShell {
         if self.projects.is_empty() {
             // No project left: the empty window.
             self.dashboard_shown = false;
-            self.peek = pills::PeekState::default();
             self.blank = Some(Self::build_blank(window, cx));
             self.install_deps(cx);
             self.shown_workspace()
@@ -833,7 +791,6 @@ impl ProjectShell {
                 build::load_targets(root.to_path_buf(), cx);
             }
             self.set_title(window, cx);
-            self.peek = pills::PeekState::default();
             self.save(cx);
             self.refresh(cx);
         }
@@ -887,34 +844,27 @@ impl ProjectShell {
         .detach();
     }
 
-    /// Take `root` out of the recent projects.
-    pub fn forget(&mut self, root: &Path, cx: &mut Context<Self>) {
-        if model::forget_recent(&mut self.recent, root) {
-            let mut stored = Settings::load();
-            model::forget_recent(&mut stored.projects.recent, root);
-            stored.projects.recent = merge_recent(&stored.projects.recent, &self.recent);
-            if let Err(err) = stored.save() {
-                log::warn!("could not save settings: {err:#}");
-            }
-            self.refresh(cx);
-        }
-    }
-
     // The projects views.
 
-    /// Ctrl+Shift+Space: open the Projects sheet, or close it.
-    pub fn toggle_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sheet.read(cx).is_open() {
-            self.sheet.update(cx, |sheet, cx| sheet.close(window, cx));
-            return;
-        }
-        if !self.dashboard_shown {
-            self.shown_workspace()
-                .clone()
-                .update(cx, |workspace, cx| workspace.close_overlays(window, cx));
+    /// Whether the shown workspace has the project picker open.
+    fn picker_shown(&self, cx: &App) -> bool {
+        !self.dashboard_shown
+            && self.shown_workspace().read(cx).shell_popups().read(cx).is_open(crate::shell::Popup::ProjectPicker)
+    }
+
+    /// Ctrl+Shift+Space (and the top bar's project chip): open the project
+    /// picker under the chip, or close it.
+    pub fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dashboard_shown {
+            let ix = self.set.active();
+            self.activate(ix, window, cx);
         }
         self.refresh(cx);
-        self.sheet.update(cx, |sheet, cx| sheet.open(window, cx));
+        // Deferred: the picker lists the projects by reading this shell.
+        let popups = self.shown_workspace().read(cx).shell_popups().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = popups.update(cx, |popups, cx| popups.toggle(crate::shell::Popup::ProjectPicker, window, cx));
+        });
     }
 
     /// Show All projects, or go back to the shown project.
@@ -932,12 +882,10 @@ impl ProjectShell {
         if self.projects.is_empty() {
             return;
         }
-        self.sheet.update(cx, |sheet, cx| sheet.close(window, cx));
         self.shown_workspace()
             .clone()
             .update(cx, |workspace, cx| workspace.close_overlays(window, cx));
         self.dashboard_shown = true;
-        self.peek = pills::PeekState::default();
         self.refresh(cx);
         let focus = self.dashboard.focus_handle(cx);
         focus.focus(window, cx);
@@ -1010,7 +958,8 @@ impl ProjectShell {
 
     fn slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         if slot < self.projects.len() {
-            self.sheet.update(cx, |sheet, cx| sheet.close(window, cx));
+            let popups = self.shown_workspace().read(cx).shell_popups().clone();
+            popups.update(cx, |popups, cx| popups.close(window, cx));
             self.activate(slot, window, cx);
         }
     }
@@ -1060,7 +1009,7 @@ impl Render for ProjectShell {
             .id("dove-projects")
             .relative()
             .size_full()
-            .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_sheet(window, cx)))
+            .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_picker(window, cx)))
             .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
             .on_action(|_: &CloseWindow, window, _| window.remove_window())

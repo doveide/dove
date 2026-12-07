@@ -1008,6 +1008,44 @@ fn a_steer_waiting_when_the_turn_is_stopped_is_kept_and_said_to_be_unread() {
     assert_eq!(h.seen.iter().filter(|event| matches!(event, Event::Deferred(_))).count(), 1);
 }
 
+/// Pause ([`Command::Hold`]): the agent stops before its next request (the
+/// tool it is running finishes) and makes none while held; let go, it goes
+/// on from there with its context as it was, and the turn ends normally.
+#[test]
+fn a_paused_agent_holds_at_its_next_step_and_goes_on_when_resumed() {
+    let gate = Arc::new(Gate::default());
+    let tool_gate = gate.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("c1", "read", json!({ "path": "slow.txt" }))], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Read it.")], StopReason::Stop);
+        }
+    });
+    setup.tools = Some(Box::new(move || vec![Arc::new(ReadTool { gate: Some(tool_gate.clone()) }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until("read running", |event| {
+        matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Running && call.title == "read: slow.txt")
+    });
+    h.send(Command::Hold { agent: None, held: true });
+    std::thread::sleep(Duration::from_millis(100));
+    gate.open();
+    h.until("read done", |event| matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Done));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(h.requests().len(), 1, "no request while paused");
+
+    h.send(Command::Hold { agent: None, held: false });
+    h.until_status(Status::Done);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(results(&requests[1]), [("read".to_owned(), "contents of slow.txt".to_owned(), false)], "it goes on with the read's result");
+}
+
 /// A shared tool that takes turns ([`ToolCx::after`]); the first call is
 /// slow. Records the order calls ran in.
 struct TurnTool {
@@ -2794,11 +2832,18 @@ fn compact_reports_started_and_done_with_before_and_after() {
     };
     assert!(turns >= 2, "{turns}");
     let Event::Compaction(CompactionEvent::Done { before, after, kept_turns, summary }) =
-        h.until("done", |e| matches!(e, Event::Compaction(_)))
+        h.until("done", |e| matches!(e, Event::Compaction(CompactionEvent::Done { .. } | CompactionEvent::Failed { .. })))
     else {
         panic!("compaction failed: {:#?}", h.seen.last())
     };
     assert!(summary.contains("NOTES-WRITTEN-IN-PLACE"));
+    // How far the notes are went out while they were written, counting the
+    // messages they condense.
+    let progress = h.seen.iter().find_map(|e| match e {
+        Event::Compaction(CompactionEvent::Progress { messages, expected, .. }) => Some((*messages, *expected)),
+        _ => None,
+    });
+    assert!(progress.is_some_and(|(messages, expected)| messages >= turns && expected > 0), "{progress:?}");
     // The notes were asked for at the end of the conversation's own
     // request (same system, same tools, same messages before it), which is
     // what lets the provider read it from its cache; and they are paid for.

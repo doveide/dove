@@ -1060,7 +1060,7 @@ impl Panel for DebugPanel {
 
 /// The project's `.dove/launch.json`, written first (with the adapters'
 /// type names explained) when there is none.
-fn launch_json(root: &std::path::Path) -> PathBuf {
+pub(crate) fn launch_json(root: &std::path::Path) -> PathBuf {
     let path = root.join(".dove").join("launch.json");
     if !path.exists() {
         let name = root

@@ -7,7 +7,7 @@
 
 use std::{path::Path, rc::Rc, time::Duration};
 
-use crate::{motion, settings::Material};
+use crate::motion;
 
 use gpui_kit::assets::IconName;
 
@@ -19,37 +19,37 @@ use serde_json::{Value, json};
 /// The themes dove ships.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeId {
-    /// Warm charcoal, the default.
+    /// Neutral dark grey, the default.
     #[default]
-    Dusk,
-    /// Warm light.
-    Ivory,
+    Dark,
+    /// Neutral light grey.
+    Light,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 2] = [ThemeId::Dusk, ThemeId::Ivory];
+    pub const ALL: [ThemeId; 2] = [ThemeId::Dark, ThemeId::Light];
 
     pub fn name(self) -> &'static str {
         match self {
-            ThemeId::Dusk => "Dusk",
-            ThemeId::Ivory => "Ivory",
+            ThemeId::Dark => "Dark",
+            ThemeId::Light => "Light",
         }
     }
 
     /// The theme with this name. Names stored by earlier versions
-    /// ("Dove Dark", "Dove Light") map to their successors.
+    /// ("Dusk", "Ivory", "Dove Dark", "Dove Light") map to their successors.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "Dusk" | "Dove Dark" => Some(ThemeId::Dusk),
-            "Ivory" | "Dove Light" => Some(ThemeId::Ivory),
+            "Dark" | "Dusk" | "Dove Dark" => Some(ThemeId::Dark),
+            "Light" | "Ivory" | "Dove Light" => Some(ThemeId::Light),
             _ => None,
         }
     }
 
     fn tokens(self) -> Tokens {
         match self {
-            ThemeId::Dusk => Tokens::dusk(),
-            ThemeId::Ivory => Tokens::ivory(),
+            ThemeId::Dark => Tokens::dark(),
+            ThemeId::Light => Tokens::light(),
         }
     }
 }
@@ -187,6 +187,10 @@ impl Tokens {
         if is("CMakeLists.txt") {
             return (FileGlyph::Brand(ICON_CMAKE), Some(ft.cmake));
         }
+        // Lock files written in TOML read as TOML, as the design shows Cargo.lock.
+        if is("Cargo.lock") || is("poetry.lock") {
+            return (FileGlyph::Brand(ICON_TOML), Some(ft.toml));
+        }
         let extension = path
             .extension()
             .and_then(|extension| extension.to_str())
@@ -231,8 +235,7 @@ pub struct Tokens {
     pub dark: bool,
 
     // Surfaces.
-    /// The window behind every pane (translucent: the desktop shows through
-    /// when the material is Glass or Clear).
+    /// The window behind every pane.
     pub window_bg: Hsla,
     /// A pane's body.
     pub panel_bg: Hsla,
@@ -255,8 +258,8 @@ pub struct Tokens {
     /// The settings sheet's body.
     pub sheet_bg: Hsla,
     /// Backdrop blur (CSS `blur()` radius) under [`Tokens::glass_bg`]: the
-    /// flight bar, the flight sheet and the nest hint bar. Zero (no blur is
-    /// drawn at all) for the Solid material.
+    /// flight bar, the flight sheet and the nest hint bar. Zero: the window
+    /// is opaque, so no blur is drawn at all.
     pub glass_blur: Pixels,
     /// Backdrop blur under [`Tokens::popover_bg`]: popovers and the dock menu.
     pub popover_blur: Pixels,
@@ -337,32 +340,25 @@ pub struct Tokens {
     pub radius_bar: Pixels,
     /// Space between neighbouring panes.
     pub pane_gap: Pixels,
-    pub pane_header_height: Pixels,
-    /// Thickness of the active tab's underline.
-    pub tab_underline: Pixels,
     pub top_strip_height: Pixels,
     pub dock_bar_height: Pixels,
     pub dock_bar_width: Pixels,
     /// Distance from the window's bottom edge to the dock bar.
     pub dock_bar_bottom: Pixels,
-    pub sheet_width: Pixels,
-    pub sheet_max_height: Pixels,
     /// Popovers, the files drawer, nest cards and the hint bar.
     pub radius_popover: Pixels,
     /// Stroke of the focused pane (accent_border colour).
     pub pane_focus_border: Pixels,
     /// Stroke of the selected nest card (accent colour).
     pub nest_card_border: Pixels,
-    pub popover_width: Pixels,
     pub nest_card_width: Pixels,
     pub nest_card_height: Pixels,
     pub hint_bar_height: Pixels,
     pub settings_sheet_width: Pixels,
     pub settings_sheet_height: Pixels,
     /// The docks' design sizes (a 1440 × 900 frame), the largest a dock
-    /// takes on its own: smaller windows give it a share of their width
-    /// (height, for the bottom dock) down to its minimum below
-    /// (crate::workspace's `DockRule`).
+    /// takes on its own: a smaller window gives it its share of the window
+    /// down to its minimum below (`panes::skin::default_dock_size`).
     pub left_dock_width: Pixels,
     pub right_dock_width: Pixels,
     pub bottom_dock_height: Pixels,
@@ -388,16 +384,64 @@ pub struct Tokens {
     pub row_size: Pixels,
     pub status_size: Pixels,
     pub mono_size: Pixels,
-    /// Row height of the code editor (21px rows at the 12.5px mono size).
+    /// Row height of the code editor (the design's 20px rows at the 12.5px
+    /// mono size).
     pub editor_line_height: Pixels,
     /// The code editor's line numbers, a touch smaller than the code.
     pub line_number_size: Pixels,
     pub chip_size: Pixels,
     pub terminal_line_height: f32,
-    /// Project avatar tiles (the top strip's project pills, the Projects
-    /// sheet, All projects): the same eight hues in every theme.
+    /// Project avatar tiles (the top bar's project chip, the project
+    /// picker): the same eight hues in every theme.
     pub avatars: [Hsla; 8],
 
+    // The window's chrome and its inks (design: "new dove.figcraft").
+    /// The top bar, side panels, tab bars and the status bar.
+    pub chrome_bg: Hsla,
+    /// The 1px lines between the window's regions: the window's own fill,
+    /// showing through the gaps between them.
+    pub hairline: Hsla,
+    /// Text fields sunk into a surface: the commit message, a reply box.
+    pub input_bg: Hsla,
+    pub tooltip_bg: Hsla,
+    /// The dove mark's tile in the top bar.
+    pub mark_bg: Hsla,
+    /// The faintest ink: line numbers, paths beside names, hints.
+    pub text_faint: Hsla,
+    /// Code and terminal text.
+    pub code_text: Hsla,
+    /// The text of a removed line in a diff: code ink washed toward red.
+    pub removed_text: Hsla,
+    /// Light red ink for error text set in code: a failed assertion, a
+    /// path that is in the way. Reads on dark fills where `red` is too hot.
+    pub error_text: Hsla,
+    /// A line an agent removed, struck through inside the editor: dimmer
+    /// than a diff's removed line, so the kept code reads first.
+    pub struck_text: Hsla,
+    /// A banner that needs you over the code ("changed on disk while you
+    /// had unsaved edits"): a warm, dark yellow.
+    pub warning_surface: Hsla,
+    /// A card that reports a failure over the code (the debugger's "Paused
+    /// on a panic"): a dark, warm red.
+    pub error_surface: Hsla,
+    /// Ink on a flag filled with a role's hue (the "Worker" flag at an
+    /// agent's caret): a dark wine on the dark theme, white on the light.
+    pub flag_ink: Hsla,
+    /// The design's hues. Each means one thing everywhere: red fails,
+    /// deletes and stops; yellow needs you; green passed, added and done;
+    /// blue selects and links; pink is a Worker and its edits; teal a
+    /// Reviewer; indigo a Tester; purple is AI.
+    pub red: Hsla,
+    pub yellow: Hsla,
+    pub green: Hsla,
+    pub blue: Hsla,
+    pub pink: Hsla,
+    pub teal: Hsla,
+    pub indigo: Hsla,
+    pub purple: Hsla,
+    /// What [`Tokens::veil`] tints with: white on a dark theme, black on a
+    /// light one.
+    pub veil_base: Hsla,
     // Controls of a view's toolbars (the watch view's): its ghost buttons,
     // toggles and segmented controls share one height, icon and label size
     // (and [`Tokens::radius_control`]), so they line up and can't drift.
@@ -409,17 +453,39 @@ pub struct Tokens {
     pub view_header_height: Pixels,
 }
 
+impl Tokens {
+    /// One of the design's translucent overlays, `#ffffffNN` on the dark
+    /// theme (black on the light one): hovers, fields, chips, tracks.
+    pub fn veil(&self, alpha: u8) -> Hsla {
+        with_alpha(self.veil_base, alpha)
+    }
+
+    /// A drop shadow `0 y blur` in black at `alpha` (`#000000NN`), a third
+    /// as dark on the light theme.
+    pub fn drop_shadow(&self, y: f32, blur: f32, alpha: u8) -> BoxShadow {
+        let alpha = if self.dark { alpha } else { alpha / 3 };
+        shadow(0., y, blur, with_alpha(hex(0x000000), alpha))
+    }
+
+    /// A sunken fill in black at `alpha` (`#000000NN`): fields on a card,
+    /// a popup's footer. Half as dark on the light theme.
+    pub fn shade(&self, alpha: u8) -> Hsla {
+        with_alpha(hex(0x000000), if self.dark { alpha } else { alpha / 2 })
+    }
+}
+
+/// `color` at the design's alpha byte: `#30d15814` is
+/// `with_alpha(t.green, 0x14)`.
+pub fn with_alpha(color: Hsla, alpha: u8) -> Hsla {
+    Hsla { a: f32::from(alpha) / 255., ..color }
+}
+
 fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
 
 fn hexa(value: u32) -> Hsla {
     rgba(value).into()
-}
-
-/// `#rrggbb` at `alpha` (0..=1).
-fn hex_alpha(value: u32, alpha: f32) -> Hsla {
-    hex(value).opacity(alpha)
 }
 
 /// A drop shadow `x y blur` in `color`, as the design's CSS writes them.
@@ -458,18 +524,6 @@ impl Tokens {
 pub const UI_FONT: &str = "Inter";
 pub const MONO_FONT: &str = "JetBrains Mono";
 
-// Backdrop blurs of the glass surfaces: the design CSS's `backdrop-filter:
-// blur()` radii (design/code/*.html), which are standard deviations in CSS
-// pixels, as `Styled::backdrop_blur` takes them.
-/// The flight bar (`blur(15px)`), also the flight sheet (18) and hint bar (12).
-const GLASS_BLUR: Pixels = px(15.);
-/// The path popover, dock menu and files drawer: `blur(15px)`.
-const POPOVER_BLUR: Pixels = px(15.);
-/// The settings sheet: `blur(20px)`.
-const SHEET_BLUR: Pixels = px(20.);
-/// The settings and nest scrims; the design has no figure, so the sheet's.
-const SCRIM_BLUR: Pixels = px(20.);
-
 /// How long the pointer rests on something before its tooltip shows.
 const TOOLTIP_DELAY: Duration = Duration::from_millis(350);
 /// How long a tooltip stays after the pointer leaves, during which the next
@@ -479,66 +533,74 @@ const TOOLTIP_GRACE: Duration = Duration::from_millis(250);
 const TOOLTIP_ENTER: Duration = Duration::from_millis(120);
 
 impl Tokens {
-    pub fn dusk() -> Self {
-        let accent = hex(0xd98063);
-        let warning = hex(0xddb25f);
-        let git_added = hex(0x93ba84);
-        let danger = hex(0xe07a6a);
+    /// The design's palette ("new dove.figcraft"): neutral greys, with a
+    /// hue for each meaning.
+    pub fn dark() -> Self {
+        let red = hex(0xff453a);
+        let yellow = hex(0xffd60a);
+        let green = hex(0x30d158);
+        let blue = hex(0x409cff);
+        let pink = hex(0xff6482);
+        let teal = hex(0x63e6e2);
+        let indigo = hex(0x7d7aff);
+        let purple = hex(0xbf5af2);
+        let text = hex(0xececf1);
+        let chrome_bg = hex(0x1c1c1e);
+        let panel_bg = hex(0x232326);
+        let raised_bg = hex(0x2c2c2e);
         Self {
-            id: ThemeId::Dusk,
+            id: ThemeId::Dark,
             dark: true,
-            window_bg: hex_alpha(0x1a1816, 0.85),
-            panel_bg: hex_alpha(0x221f1b, 0.88),
-            raised_bg: hex(0x2b2823),
-            hover_bg: hex(0x332f29),
-            border: hexa(0xffffff12),
-            border_strong: hexa(0xffffff21),
-            // The design's glass: 70% (bar, flight sheet), 88% (popovers),
-            // 91% (settings sheet), over a backdrop blur. Where no blur is
-            // drawn `tokens_for` raises these to near-opaque.
-            glass_bg: hex_alpha(0x26231f, 0.70),
-            glass_border: hexa(0xffffff1c),
+            window_bg: chrome_bg,
+            panel_bg,
+            raised_bg,
+            hover_bg: hexa(0xffffff0d),
+            border: hexa(0xffffff14),
+            border_strong: hexa(0xffffff1f),
+            // No glass in this design: floating surfaces are opaque cards.
+            glass_bg: raised_bg,
+            glass_border: hexa(0xffffff1f),
             shadow: hexa(0x00000080),
-            scrim: hexa(0x0a090866),
-            popover_bg: hex_alpha(0x2a2722, 0.88),
-            sheet_bg: hex_alpha(0x26231f, 0.91),
-            glass_blur: GLASS_BLUR,
-            popover_blur: POPOVER_BLUR,
-            sheet_blur: SHEET_BLUR,
-            scrim_blur: SCRIM_BLUR,
-            bar_shadow: shadow(0., 14., 36., hexa(0x00000080)),
-            popover_shadow: shadow(0., 16., 40., hexa(0x00000099)),
-            popover_ring: ring(hexa(0x0000004d)),
-            sheet_shadow: shadow(0., 30., 70., hexa(0x000000a0)),
-            pane_focus_shadow: shadow(0., 6., 24., hexa(0xd9806330)),
-            nest_card_shadow: shadow(0., 6., 16., hexa(0x00000044)),
+            scrim: hexa(0x00000066),
+            popover_bg: raised_bg,
+            sheet_bg: panel_bg,
+            glass_blur: px(0.),
+            popover_blur: px(0.),
+            sheet_blur: px(0.),
+            scrim_blur: px(0.),
+            bar_shadow: shadow(0., 8., 20., hexa(0x00000080)),
+            popover_shadow: shadow(0., 14., 36., hexa(0x000000b0)),
+            popover_ring: ring(hexa(0x00000000)),
+            sheet_shadow: shadow(0., 24., 60., hexa(0x00000080)),
+            pane_focus_shadow: shadow(0., 0., 0., hexa(0x00000000)),
+            nest_card_shadow: shadow(0., 6., 16., hexa(0x00000066)),
             agent_stack_bg: hexa(0xffffff0d),
-            agent_stack_ring: hex(0x2e2b26),
+            agent_stack_ring: chrome_bg,
             agent_stack_shadow: shadow(0., 0., 0., hexa(0x00000000)),
-            text: hex(0xf2ebdd),
-            text_secondary: hex(0xbdb4a5),
-            text_muted: hex(0x857c6f),
-            line_number: hex(0x5a534a),
-            accent,
-            accent_tint: hexa(0xd980632b),
-            accent_border: hexa(0xd98063b3),
-            link: hex(0x9db8d6),
-            primary: accent,
-            on_primary: hex(0x1a1816),
-            danger,
-            warning,
-            status_done: git_added,
-            well_bg: hexa(0x00000026),
-            pill_bg: hexa(0xffffff0d),
-            git_added,
-            git_modified: warning,
-            git_deleted: danger,
-            git_conflict: hex(0xc99ab8),
+            text,
+            text_secondary: hex(0xaeaeb2),
+            text_muted: hex(0x8e8e93),
+            line_number: hex(0x636366),
+            accent: blue,
+            accent_tint: hexa(0x409cff24),
+            accent_border: hexa(0x409cff80),
+            link: blue,
+            primary: text,
+            on_primary: chrome_bg,
+            danger: red,
+            warning: yellow,
+            status_done: green,
+            well_bg: hexa(0x0000004d),
+            pill_bg: hexa(0xffffff14),
+            git_added: green,
+            git_modified: hex(0xe5c07b),
+            git_deleted: red,
+            git_conflict: hex(0xff9f0a),
             filetype: FileTypeColors {
-                rust: hex(0xdea584),
-                toml: hex(0xc9a27e),
-                markdown: hex(0x7faed6),
-                git: hex(0xe8836a),
+                rust: hex(0xe8875a),
+                toml: hex(0xc9763f),
+                markdown: hex(0x61a3e6),
+                git: hex(0xf05032),
                 c: hex(0xa8b9cc),
                 cpp: hex(0x6fa8dc),
                 go: hex(0x5dc9e2),
@@ -548,130 +610,149 @@ impl Tokens {
                 zig: hex(0xe3a64e),
             },
             syntax: SyntaxTokens {
-                keyword: hex(0xe0907a),
-                number: hex(0xe6a96a),
-                string: hex(0xbacb8e),
-                comment: hex(0x70685d),
-                type_: hex(0x9cc4b9),
-                function: hex(0xe9cf9c),
-                constant: hex(0xe6a96a),
-                punctuation: hex(0x9a9083),
-                tag: hex(0xe0907a),
-                attribute: hex(0x9cc4b9),
-                title: hex(0xf2ebdd),
+                keyword: hex(0xa3b5ff),
+                number: hex(0xf5b48a),
+                string: hex(0xa8d8a0),
+                comment: hex(0x7f8c98),
+                type_: hex(0x7fd8cf),
+                function: hex(0xf0cf8e),
+                constant: hex(0xf5b48a),
+                punctuation: hex(0xd6d6db),
+                tag: hex(0xa3b5ff),
+                attribute: hex(0x7fd8cf),
+                title: text,
             },
             flame: FlameTokens {
-                system: hex(0x6f675c),
-                hot: hex(0xe07a5a),
-                palette: [hex(0x5e8f8a), hex(0xc2674a), hex(0xb8934a), hex(0x7e9a6e), hex(0x9b7a4a)],
-                text: hex(0x1a1816),
+                system: hex(0x5a5a5e),
+                hot: red,
+                palette: [hex(0x3f8f8a), hex(0x4f6fc4), hex(0xb8934a), hex(0x4f9a6e), hex(0x8a5ab8)],
+                text: chrome_bg,
             },
             flow: FlowTokens {
-                canvas_bg: hex(0x1a1816),
-                chrome_bg: hex(0x1e1b18),
+                canvas_bg: chrome_bg,
+                chrome_bg,
                 grid_minor: hexa(0xffffff07),
                 grid_major: hexa(0xffffff0e),
-                node_bg: hex(0x262320),
-                node_border: hex(0x3d3935),
+                node_bg: raised_bg,
+                node_border: hexa(0xffffff1f),
                 node_shadow: shadow(0., 6., 18., hexa(0x00000066)),
-                chip_bg: hex(0x2f2c29),
-                head_agent: hex(0x41312b),
-                head_control: hex(0x3c353d),
-                head_tool: hex(0x353a41),
-                head_trigger: hex(0x373a30),
-                head_output: hex(0x42392a),
-                icon_control: hex(0xb39ddb),
-                icon_tool: hex(0x8fb3e0),
-                icon_trigger: git_added,
-                icon_output: warning,
-                exec: hex(0xf2ebdd),
-                delegate: accent,
-                data: hex(0x8fb3e0),
-                talk: hex(0xb39ddb),
-                port_fill: hex(0x1a1816),
-                selection: accent,
-                marquee_fill: hexa(0xd980631a),
-                pill_bg: hex(0x2b2823),
-                pill_border: hexa(0xffffff21),
-                badge_bg: hex(0x5f4237),
-                running: accent,
-                done: git_added,
-                failed: danger,
-                queued: hex(0x857c6f),
+                chip_bg: hexa(0xffffff12),
+                head_agent: hexa(0xff648229),
+                head_control: hexa(0xbf5af229),
+                head_tool: hexa(0x409cff29),
+                head_trigger: hexa(0x30d15829),
+                head_output: hexa(0xffd60a29),
+                icon_control: purple,
+                icon_tool: blue,
+                icon_trigger: green,
+                icon_output: yellow,
+                exec: text,
+                delegate: pink,
+                data: blue,
+                talk: purple,
+                port_fill: chrome_bg,
+                selection: blue,
+                marquee_fill: hexa(0x409cff1a),
+                pill_bg: raised_bg,
+                pill_border: hexa(0xffffff1f),
+                badge_bg: hexa(0xffffff1a),
+                running: blue,
+                done: green,
+                failed: red,
+                queued: hex(0x8e8e93),
             },
             terminal_ansi: [
-                hex(0x2b2823),
-                hex(0xe07a6a),
-                hex(0x93ba84),
-                hex(0xddb25f),
-                hex(0x9db8d6),
-                hex(0xc99ab8),
-                hex(0x8fc0b4),
-                hex(0xbdb4a5),
-                hex(0x5a534a),
-                hex(0xee9585),
-                hex(0xaacb9b),
-                hex(0xe9c77e),
-                hex(0xb6cbe2),
-                hex(0xd9b0cb),
-                hex(0xa8d2c8),
-                hex(0xf2ebdd),
+                hex(0x3a3a3c),
+                red,
+                green,
+                yellow,
+                blue,
+                purple,
+                teal,
+                hex(0xd6d6db),
+                hex(0x636366),
+                hex(0xff6961),
+                hex(0x4ee07a),
+                hex(0xffe14d),
+                hex(0x6cb4ff),
+                hex(0xd183f5),
+                hex(0x8cf0ec),
+                text,
             ],
-            terminal_selection: hexa(0xd980634d),
-            radius_window: px(14.),
-            radius_pane: px(12.),
-            radius_control: px(8.),
-            radius_sheet: px(20.),
-            radius_bar: px(18.),
-            pane_gap: px(8.),
-            pane_header_height: px(40.),
-            tab_underline: px(2.),
-            top_strip_height: px(40.),
+            terminal_selection: hexa(0x409cff4d),
+            radius_window: px(12.),
+            radius_pane: px(10.),
+            radius_control: px(6.),
+            radius_sheet: px(12.),
+            radius_bar: px(9.),
+            pane_gap: px(1.),
+            top_strip_height: px(44.),
             dock_bar_height: px(56.),
             dock_bar_width: px(840.),
             dock_bar_bottom: px(18.),
-            sheet_width: px(840.),
-            sheet_max_height: px(484.),
-            radius_popover: px(14.),
-            pane_focus_border: px(1.5),
+            radius_popover: px(10.),
+            pane_focus_border: px(1.),
             nest_card_border: px(2.),
-            popover_width: px(330.),
             nest_card_width: px(310.),
             nest_card_height: px(296.),
             hint_bar_height: px(44.),
             settings_sheet_width: px(1040.),
             settings_sheet_height: px(740.),
-            left_dock_width: px(256.),
-            right_dock_width: px(400.),
-            bottom_dock_height: px(300.),
+            left_dock_width: px(264.),
+            right_dock_width: px(344.),
+            bottom_dock_height: px(270.),
             left_dock_min_width: px(200.),
             right_dock_min_width: px(280.),
             bottom_dock_min_height: px(160.),
             reading_width: px(720.),
             brand_mark: "brand/dove-mark-cream.png",
             brand_logo: "brand/dove-logo-cream.png",
-            flock_tile: hex(0xd98063),
-            flock_mark: hex(0xf5f0e6),
+            flock_tile: hex(0xf2f2f2),
+            flock_mark: chrome_bg,
             ui_font: UI_FONT.into(),
             mono_font: MONO_FONT.into(),
             ui_size: px(13.),
             row_size: px(12.5),
             status_size: px(11.5),
             mono_size: px(12.5),
-            editor_line_height: px(21.),
-            line_number_size: px(12.),
+            editor_line_height: px(20.),
+            line_number_size: px(11.5),
             chip_size: px(11.),
             terminal_line_height: 1.6,
+            // The design's tiles (frame 7235: sp-site, new, aracari, blog,
+            // dove), in the slots `projects::model::hue` gives those names.
             avatars: [
-                hex(0xb85c3e),
-                hex(0x3f7a6e),
-                hex(0x6b5a8e),
-                hex(0xa57a22),
-                hex(0x4f7ca8),
-                hex(0x5e564b),
-                hex(0x7e9a7a),
+                hex(0x3e7d5a),
+                hex(0x4a7c86),
+                hex(0xc4862f),
+                hex(0x6b4fa0),
+                hex(0x8a6a3c),
+                hex(0xc44f6a),
                 hex(0xb4483a),
+                hex(0x3a6fc4),
             ],
+            chrome_bg,
+            hairline: hex(0x38383a),
+            input_bg: hex(0x1a1a1c),
+            tooltip_bg: hex(0x3a3a3c),
+            mark_bg: hex(0xf2f2f2),
+            text_faint: hex(0x636366),
+            code_text: hex(0xd6d6db),
+            removed_text: hex(0xc99a96),
+            error_text: hex(0xffb4ae),
+            struck_text: hex(0x9a6a6a),
+            warning_surface: hex(0x2f2a1a),
+            error_surface: hex(0x2e1d1c),
+            flag_ink: hex(0x3a0a1a),
+            red,
+            yellow,
+            green,
+            blue,
+            pink,
+            teal,
+            indigo,
+            purple,
+            veil_base: hex(0xffffff),
             control_height: px(26.),
             control_icon_size: px(14.),
             control_text_size: px(12.),
@@ -679,147 +760,172 @@ impl Tokens {
         }
     }
 
-    pub fn ivory() -> Self {
-        let accent = hex(0xb85c3e);
-        let warning = hex(0xa57a22);
-        let git_added = hex(0x5e8a52);
-        let danger = hex(0xb4483a);
+    /// The dark palette's light counterpart: the same roles and hues, dark
+    /// enough to read on white.
+    pub fn light() -> Self {
+        let red = hex(0xe5332a);
+        let yellow = hex(0xb88700);
+        let green = hex(0x1f9d48);
+        let blue = hex(0x0a6cff);
+        let pink = hex(0xe5385a);
+        let teal = hex(0x15a3a0);
+        let indigo = hex(0x5856d6);
+        let purple = hex(0xa13fd4);
+        let text = hex(0x1c1c1e);
+        let chrome_bg = hex(0xf2f2f4);
+        let panel_bg = hex(0xffffff);
+        let raised_bg = hex(0xffffff);
         Self {
-            id: ThemeId::Ivory,
+            id: ThemeId::Light,
             dark: false,
-            window_bg: hex_alpha(0xf7f2e9, 0.83),
-            panel_bg: hex_alpha(0xfffdf9, 0.91),
-            raised_bg: hex(0xf1eadd),
-            hover_bg: hex(0xece4d5),
-            border: hexa(0x2a221814),
-            border_strong: hexa(0x2a221824),
-            // The design's glass, as in Dusk.
-            glass_bg: hex_alpha(0xfffdf9, 0.70),
-            glass_border: hexa(0xffffffcc),
-            shadow: hexa(0x5a402833),
-            scrim: hexa(0xf7f2e959),
-            popover_bg: hex_alpha(0xfffdf9, 0.88),
-            sheet_bg: hex_alpha(0xfbf8f2, 0.91),
-            glass_blur: GLASS_BLUR,
-            popover_blur: POPOVER_BLUR,
-            sheet_blur: SHEET_BLUR,
-            scrim_blur: SCRIM_BLUR,
-            bar_shadow: shadow(0., 14., 36., hexa(0x5a402833)),
-            popover_shadow: shadow(0., 16., 40., hexa(0x5a40283d)),
-            popover_ring: ring(hexa(0x2a22181a)),
-            sheet_shadow: shadow(0., 30., 70., hexa(0x5a402840)),
-            pane_focus_shadow: shadow(0., 6., 24., hexa(0xb85c3e30)),
-            nest_card_shadow: shadow(0., 6., 16., hexa(0x5a402833)),
-            agent_stack_bg: hex_alpha(0xfffdf9, 0.91),
-            agent_stack_ring: hex(0xfffdf9),
-            agent_stack_shadow: shadow(0., 2., 6., hexa(0x00000022)),
-            text: hex(0x1f1b16),
-            text_secondary: hex(0x5e564b),
-            text_muted: hex(0x968c7d),
-            line_number: hex(0xc3b9a8),
-            accent,
-            accent_tint: hexa(0xb85c3e1f),
-            accent_border: hexa(0xb85c3eb3),
-            link: hex(0x4f7ca8),
-            primary: accent,
-            on_primary: hex(0xfffdf9),
-            danger,
-            warning,
-            status_done: git_added,
-            well_bg: hex_alpha(0xf1eadd, 0.5),
-            pill_bg: hexa(0x2a22180d),
-            git_added,
-            git_modified: warning,
-            git_deleted: danger,
-            git_conflict: hex(0x8e5a86),
+            window_bg: chrome_bg,
+            panel_bg,
+            raised_bg,
+            hover_bg: hexa(0x0000000d),
+            border: hexa(0x00000014),
+            border_strong: hexa(0x0000001f),
+            glass_bg: raised_bg,
+            glass_border: hexa(0x0000001f),
+            shadow: hexa(0x00000033),
+            scrim: hexa(0x00000033),
+            popover_bg: raised_bg,
+            sheet_bg: panel_bg,
+            bar_shadow: shadow(0., 8., 20., hexa(0x0000002a)),
+            popover_shadow: shadow(0., 14., 36., hexa(0x0000003a)),
+            sheet_shadow: shadow(0., 24., 60., hexa(0x0000002a)),
+            nest_card_shadow: shadow(0., 6., 16., hexa(0x00000022)),
+            agent_stack_bg: hexa(0x0000000d),
+            agent_stack_ring: chrome_bg,
+            text,
+            text_secondary: hex(0x48484a),
+            text_muted: hex(0x6e6e73),
+            line_number: hex(0xaeaeb2),
+            accent: blue,
+            accent_tint: hexa(0x0a6cff1f),
+            accent_border: hexa(0x0a6cff80),
+            link: blue,
+            primary: text,
+            on_primary: hex(0xffffff),
+            danger: red,
+            warning: yellow,
+            status_done: green,
+            well_bg: hexa(0x0000000a),
+            pill_bg: hexa(0x00000012),
+            git_added: green,
+            git_modified: hex(0xa8741a),
+            git_deleted: red,
+            git_conflict: hex(0xc4620a),
             filetype: FileTypeColors {
-                rust: hex(0xb7522e),
-                toml: hex(0x8a5a3c),
-                markdown: hex(0x3f6e9e),
-                git: hex(0xc4553a),
+                rust: hex(0xc4562a),
+                toml: hex(0x9a5a2f),
+                markdown: hex(0x2f6fc4),
+                git: hex(0xd8432a),
                 c: hex(0x55627a),
                 cpp: hex(0x2f6da8),
                 go: hex(0x0a8baa),
                 cmake: hex(0x2c5e9e),
-                // The first-run frame's language chips.
                 python: hex(0x3776ab),
                 typescript: hex(0x3178c6),
                 zig: hex(0xd08a26),
             },
             syntax: SyntaxTokens {
-                keyword: hex(0xb85c3e),
-                number: hex(0xa8641f),
-                string: hex(0x5f7a2e),
-                comment: hex(0xa79e8e),
-                type_: hex(0x3f7a6e),
-                function: hex(0x7a5a1e),
-                constant: hex(0xa8641f),
-                punctuation: hex(0x7a7062),
-                tag: hex(0xb85c3e),
-                attribute: hex(0x3f7a6e),
-                title: hex(0x1f1b16),
+                keyword: hex(0x3d4fd1),
+                number: hex(0xb8541f),
+                string: hex(0x2f7a2e),
+                comment: hex(0x7a8590),
+                type_: hex(0x0f7f78),
+                function: hex(0x8a5a00),
+                constant: hex(0xb8541f),
+                punctuation: hex(0x3a3a3c),
+                tag: hex(0x3d4fd1),
+                attribute: hex(0x0f7f78),
+                title: text,
             },
             flame: FlameTokens {
-                system: hex(0xb5ac9e),
-                hot: hex(0xe58a6c),
-                palette: [hex(0x84b3ad), hex(0xd98e72), hex(0xd8b46e), hex(0xa3bd91), hex(0xc4a576)],
-                text: hex(0x1f1b16),
+                system: hex(0xaeaeb2),
+                hot: red,
+                palette: [hex(0x7fc4bf), hex(0x8fa6e6), hex(0xe0c07a), hex(0x8fcf9f), hex(0xc39fe6)],
+                text,
             },
             flow: FlowTokens {
-                canvas_bg: hex(0xf3ede2),
-                chrome_bg: hex(0xfbf8f2),
-                grid_minor: hexa(0x2a22180c),
-                grid_major: hexa(0x2a221816),
-                node_bg: hex(0xfffdf9),
-                node_border: hex(0xd9cfbf),
-                node_shadow: shadow(0., 6., 18., hexa(0x5a402826)),
-                chip_bg: hex(0xf1eadd),
-                head_agent: hex(0xf3dfd5),
-                head_control: hex(0xe9e2f1),
-                head_tool: hex(0xdfe7f1),
-                head_trigger: hex(0xe2ead9),
-                head_output: hex(0xf2e6cc),
-                icon_control: hex(0x6b5a8e),
-                icon_tool: hex(0x4f7ca8),
-                icon_trigger: git_added,
-                icon_output: warning,
-                exec: hex(0x3a3329),
-                delegate: accent,
-                data: hex(0x4f7ca8),
-                talk: hex(0x8a6fbf),
-                port_fill: hex(0xfffdf9),
-                selection: accent,
-                marquee_fill: hexa(0xb85c3e17),
-                pill_bg: hex(0xfffdf9),
-                pill_border: hexa(0x2a221824),
-                badge_bg: hex(0xf0d3c6),
-                running: accent,
-                done: git_added,
-                failed: danger,
-                queued: hex(0x968c7d),
+                canvas_bg: chrome_bg,
+                chrome_bg: panel_bg,
+                grid_minor: hexa(0x0000000a),
+                grid_major: hexa(0x00000014),
+                node_bg: panel_bg,
+                node_border: hexa(0x0000001f),
+                node_shadow: shadow(0., 6., 18., hexa(0x00000022)),
+                chip_bg: hexa(0x00000012),
+                head_agent: hexa(0xe5385a1f),
+                head_control: hexa(0xa13fd41f),
+                head_tool: hexa(0x0a6cff1f),
+                head_trigger: hexa(0x1f9d481f),
+                head_output: hexa(0xb887001f),
+                icon_control: purple,
+                icon_tool: blue,
+                icon_trigger: green,
+                icon_output: yellow,
+                exec: text,
+                delegate: pink,
+                data: blue,
+                talk: purple,
+                port_fill: panel_bg,
+                selection: blue,
+                marquee_fill: hexa(0x0a6cff17),
+                pill_bg: panel_bg,
+                pill_border: hexa(0x0000001f),
+                badge_bg: hexa(0x00000014),
+                running: blue,
+                done: green,
+                failed: red,
+                queued: hex(0x6e6e73),
             },
             terminal_ansi: [
-                hex(0x3a3329),
-                hex(0xb4483a),
-                hex(0x5e8a52),
-                hex(0xa57a22),
-                hex(0x4f7ca8),
-                hex(0x8e5a86),
-                hex(0x3f7a6e),
-                hex(0x968c7d),
-                hex(0x5e564b),
-                hex(0xc65a4a),
-                hex(0x6f9c62),
-                hex(0xb88b30),
-                hex(0x6390bb),
-                hex(0xa06c98),
-                hex(0x4f8c80),
-                hex(0xc3b9a8),
+                hex(0x3a3a3c),
+                red,
+                green,
+                yellow,
+                blue,
+                purple,
+                teal,
+                hex(0x6e6e73),
+                hex(0x8e8e93),
+                hex(0xff453a),
+                hex(0x30b158),
+                hex(0xd49d00),
+                hex(0x409cff),
+                hex(0xbf5af2),
+                hex(0x1fbab6),
+                text,
             ],
-            terminal_selection: hexa(0xb85c3e38),
+            terminal_selection: hexa(0x0a6cff33),
             brand_mark: "brand/dove-mark-ink.png",
             brand_logo: "brand/dove-logo-ink.png",
-            ..Self::dusk()
+            flock_tile: text,
+            flock_mark: chrome_bg,
+            chrome_bg,
+            hairline: hex(0xd8d8dc),
+            input_bg: hex(0xffffff),
+            tooltip_bg: hex(0x3a3a3c),
+            mark_bg: text,
+            text_faint: hex(0xaeaeb2),
+            code_text: hex(0x2c2c2e),
+            removed_text: hex(0x8a3b35),
+            error_text: hex(0xb3261e),
+            struck_text: hex(0xb07a76),
+            warning_surface: hex(0xfbf1cf),
+            error_surface: hex(0xfce8e6),
+            flag_ink: hex(0xffffff),
+            red,
+            yellow,
+            green,
+            blue,
+            pink,
+            teal,
+            indigo,
+            purple,
+            veil_base: hex(0x000000),
+            ..Self::dark()
         }
     }
 
@@ -840,45 +946,47 @@ impl Tokens {
     }
 
     /// How gpui-component draws popup menus (context, dropdown and tab
-    /// menus) and tooltips: the dock menu's glass card, rows and keycaps.
+    /// menus) and tooltips: the design's context menu (frame "Right-click in
+    /// code"): a raised card with 26px rows, mono shortcuts in plain ink and
+    /// no keycaps; tooltips a lighter card.
     fn popup_style(&self) -> PopupStyle {
         PopupStyle {
-            background: self.popover_bg,
-            border: self.glass_border,
-            backdrop_blur: self.popover_blur,
-            shadows: self.popover_shadows(),
+            background: self.raised_bg,
+            border: self.veil(0x1f),
+            backdrop_blur: px(0.),
+            shadows: vec![self.drop_shadow(14., 36., 0xb0)],
             font_family: self.ui_font.clone(),
-            menu_radius: self.radius_popover,
-            menu_padding: px(6.),
+            menu_radius: px(10.),
+            menu_padding: px(5.),
             menu_min_width: px(200.),
             menu_max_width: px(360.),
-            row_height: px(30.),
-            row_radius: px(8.),
-            icon_size: px(15.),
-            icon_color: self.text_secondary,
+            row_height: px(26.),
+            row_radius: px(6.),
+            icon_size: px(14.),
+            icon_color: self.text_muted,
             text: self.text,
-            text_size: self.ui_size,
+            text_size: px(12.5),
             muted: self.text_muted,
-            label_size: self.status_size,
-            separator: self.border,
-            separator_inset: px(8.),
-            highlight: self.accent_tint,
-            check: self.accent,
+            label_size: px(11.),
+            separator: self.veil(0x14),
+            separator_inset: px(6.),
+            highlight: self.veil(0x17),
+            check: self.blue,
             disabled_opacity: 0.4,
             entrance: motion::spring_pop(),
             highlight_spring: motion::spring_move(),
             draw_native_menus: true,
-            key_background: self.raised_bg,
-            key_border: self.border_strong,
-            key_text: self.text_secondary,
+            key_text: self.text_muted,
             key_font_family: self.mono_font.clone(),
-            key_text_size: px(10.5),
-            tooltip_radius: px(8.),
-            tooltip_padding_x: px(9.),
-            tooltip_padding_y: px(5.),
-            tooltip_text: self.text_secondary,
-            tooltip_text_size: px(12.),
-            tooltip_line_height: px(16.),
+            key_text_size: px(11.),
+            tooltip_radius: px(6.),
+            tooltip_background: self.tooltip_bg,
+            tooltip_border: with_alpha(hexa(0xffffffff), 0x1a),
+            tooltip_padding_x: px(8.),
+            tooltip_padding_y: px(4.),
+            tooltip_text: hex(0xececf1),
+            tooltip_text_size: px(11.5),
+            tooltip_line_height: px(15.),
             tooltip_offset: px(6.),
             tooltip_enter: TOOLTIP_ENTER,
             tooltip_rise: px(3.),
@@ -910,7 +1018,8 @@ impl Tokens {
                     "window_border": c(self.border_strong),
                     "ring": c(self.accent),
                     "caret": c(self.accent),
-                    "selection.background": c(self.accent_border),
+                    // The code's selection band: the accent at 0x29 (4315, 11325).
+                    "selection.background": c(with_alpha(self.accent_border, 0x29)),
                     "accent.background": c(self.hover_bg),
                     "accent.foreground": c(self.text),
                     "muted.background": c(self.raised_bg),
@@ -966,8 +1075,9 @@ impl Tokens {
                     // corners and double a translucent surface).
                     "editor.background": c(self.panel_bg.opacity(0.)),
                     "editor.foreground": c(self.text),
-                    // One soft clay row across the code and the gutter.
-                    "editor.active_line.background": c(self.accent.opacity(0.063)),
+                    // The design draws no tint on the cursor's row ("Dove
+                    // IDE · Code view", "Typing: completions…").
+                    "editor.active_line.background": c(self.accent.opacity(0.)),
                     // The gutter is in the pane's own colour, never a strip.
                     // It must be set: left unset it falls back to the
                     // editor background, which a transparent editor
@@ -1056,52 +1166,26 @@ pub fn active_theme(cx: &App) -> ThemeId {
     cx.global::<ActiveTokens>().0.id
 }
 
-/// The window material the tokens were built for.
-struct ActiveMaterial(Material);
-
-impl Global for ActiveMaterial {}
-
-/// The material the window was opened with.
-pub fn material(cx: &App) -> Material {
-    cx.try_global::<ActiveMaterial>()
-        .map(|material| material.0)
-        .unwrap_or_default()
-}
-
-/// Whether the renderer draws `Styled::backdrop_blur`. Only DirectX does;
-/// Metal and Blade draw the element without it.
-const BACKDROP_BLUR_DRAWN: bool = cfg!(target_os = "windows");
-
-/// `id`'s tokens for `material`. A Solid window is opaque, with no blurred
-/// desktop behind it: panes become opaque. Glass with no blur under it shows
-/// what is behind it sharp, so wherever none is drawn (Solid, which skips it
-/// so it costs nothing, and renderers that cannot draw it) glass keeps a
-/// near-opaque fill instead.
-fn tokens_for(id: ThemeId, material: Material) -> Tokens {
+/// `id`'s tokens. The window is opaque, with no blurred desktop behind it:
+/// panes are opaque, glass draws no backdrop blur (so it costs nothing) and
+/// keeps a near-opaque fill instead.
+fn tokens_for(id: ThemeId) -> Tokens {
     let mut tokens = id.tokens();
-    if !material.is_translucent() {
-        tokens.window_bg.a = 1.;
-        tokens.panel_bg.a = 1.;
-    }
-    if !material.is_translucent() || !BACKDROP_BLUR_DRAWN {
-        tokens.glass_bg.a = 0.95;
-        tokens.popover_bg.a = 0.96;
-        tokens.sheet_bg.a = 0.97;
-        tokens.glass_blur = px(0.);
-        tokens.popover_blur = px(0.);
-        tokens.sheet_blur = px(0.);
-        tokens.scrim_blur = px(0.);
-    }
+    tokens.window_bg.a = 1.;
+    tokens.panel_bg.a = 1.;
+    tokens.glass_bg.a = 0.95;
+    tokens.popover_bg.a = 0.96;
+    tokens.sheet_bg.a = 0.97;
+    tokens.glass_blur = px(0.);
+    tokens.popover_blur = px(0.);
+    tokens.sheet_blur = px(0.);
+    tokens.scrim_blur = px(0.);
     tokens
 }
 
-/// Register dove's themes with gpui-component and activate `id`. `material`
-/// decides whether surfaces are translucent; it stays for the session
-/// because a window's background appearance is chosen when it opens (but see
-/// [`set_material`]).
-pub fn init(id: ThemeId, material: Material, cx: &mut App) {
-    cx.set_global(ActiveMaterial(material));
-    register(material, cx);
+/// Register dove's themes with gpui-component and activate `id`.
+pub fn init(id: ThemeId, cx: &mut App) {
+    register(cx);
     // The first tooltip waits a moment; moving on to a neighbour within the
     // grace period switches to its tooltip at once.
     TooltipDefaults::new()
@@ -1111,22 +1195,10 @@ pub fn init(id: ThemeId, material: Material, cx: &mut App) {
     apply(id, cx);
 }
 
-/// Rebuild the tokens and the component themes for `material`. For the lean
-/// look (`crate::lean`), which turns Solid as the first window opens, before
-/// its first frame, and sets that window's background to match.
-pub fn set_material(material: Material, cx: &mut App) {
-    if self::material(cx) == material {
-        return;
-    }
-    cx.set_global(ActiveMaterial(material));
-    register(material, cx);
-    apply(active_theme(cx), cx);
-}
-
-/// Give gpui-component every theme's colours for `material`.
-fn register(material: Material, cx: &mut App) {
+/// Give gpui-component every theme's colours.
+fn register(cx: &mut App) {
     for theme in ThemeId::ALL {
-        let json = tokens_for(theme, material).component_theme_json().to_string();
+        let json = tokens_for(theme).component_theme_json().to_string();
         if let Err(err) = ThemeRegistry::global_mut(cx).load_themes_from_str(&json) {
             log::error!("failed to register theme {}: {err:#}", theme.name());
         }
@@ -1135,7 +1207,7 @@ fn register(material: Material, cx: &mut App) {
 
 /// Switch to `id`, updating both dove's tokens and the component theme.
 pub fn apply(id: ThemeId, cx: &mut App) {
-    let tokens = Rc::new(tokens_for(id, material(cx)));
+    let tokens = Rc::new(tokens_for(id));
     cx.set_global(ActiveTokens(tokens.clone()));
     if let Some(config) = ThemeRegistry::global(cx).themes().get(id.name()).cloned() {
         Theme::update(cx, |theme| {
@@ -1151,5 +1223,6 @@ pub fn apply(id: ThemeId, cx: &mut App) {
         });
     }
     tokens.popup_style().install(cx);
+    crate::panes::file::install_completion_look(&tokens, cx);
     cx.refresh_windows();
 }

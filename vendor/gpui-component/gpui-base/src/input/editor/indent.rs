@@ -131,6 +131,7 @@ impl<M: InputModeKind> TextElement<M> {
             .iter()
             .zip(last_layout.lines.iter())
         {
+            offset_y += line_layout.gap; // dove patch (line gaps)
             let line = state.text.slice_line(buffer_line);
             let mut current_indents = vec![];
             if line.len() > 0 {
@@ -205,13 +206,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // dove patch (completion): an open completion menu takes Tab first
-        // (it accepts the highlighted item, as in VS Code).
-        if M::handle_context_menu_action(self, Box::new(IndentInline), window, cx) {
+        // dove patch (inline hint): the AI suggestion shows "Tab accept", so
+        // Tab takes it first, and closes the completion menu beside it.
+        if M::accept_inline_completion(self, window, cx) {
+            M::handle_context_menu_action(self, Box::new(crate::input::Escape), window, cx);
             return;
         }
-        // First, try to accept inline completion if present
-        if M::accept_inline_completion(self, window, cx) {
+        // dove patch (completion): an open completion menu takes Tab next
+        // (it accepts the highlighted item, as in VS Code).
+        if M::handle_context_menu_action(self, Box::new(IndentInline), window, cx) {
             return;
         }
         // dove patch (completion): inside a snippet, Tab moves to the next tabstop.

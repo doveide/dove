@@ -18,7 +18,6 @@ use gpui_kit::*;
 use super::{
     ProjectShell, ProjectSwitcher, avatar,
     model::{self, DashboardView},
-    sheet::progress_bar,
     status::{AgentRow, AgentState, ProjectStatus, secs_since},
 };
 use crate::{
@@ -26,9 +25,8 @@ use crate::{
     chrome::{
         agent_stack::{AgentStack, AgentStackEvent, agent_logo, format_cost},
         flight_bar::{BlockChip, ChipIcon, FlightBar, key_chip},
-        top_strip::{Crumb, TopStrip, TopStripInfo},
+        top_strip::{TopStrip, TopStripInfo},
     },
-    settings::Settings,
     theme::{Tokens, tokens},
 };
 
@@ -144,17 +142,11 @@ impl Render for Dashboard {
             let project_ref = project.read(cx);
             let (bell, clear) = (project.clone(), project.clone());
             TopStrip::new(TopStripInfo {
-                crumbs: vec![Crumb {
-                    label: "Projects".into(),
-                    path: project_ref.root().to_path_buf(),
-                    is_dir: false,
-                    selected: false,
-                }],
+                crumbs: vec!["Projects".into()],
                 notices: project_ref.notices().to_vec(),
                 unread: project_ref.unread(),
                 on_bell: Rc::new(move |cx| bell.update(cx, |project, cx| project.mark_read(cx))),
                 on_clear: Rc::new(move |cx| clear.update(cx, |project, cx| project.clear_notices(cx))),
-                on_crumb: Rc::new(|_, _, _, _| {}),
                 right: Vec::new(),
                 layout_buttons: false,
             })
@@ -169,7 +161,6 @@ impl Render for Dashboard {
         };
 
         let shown_name = statuses.get(shown_ix).map(|status| status.name.clone()).unwrap_or_default();
-        let labels = Settings::load().dock_labels;
         let bar = {
             let chip = self.shell.clone();
             let input = self.shell.clone();
@@ -195,10 +186,7 @@ impl Render for Dashboard {
                     workers: Vec::new(),
                 },
             ])
-            .labels(labels)
             .agents(Some(self.agent_stack.clone().into_any_element()))
-            // The Projects sheet's input, while it is open over All projects.
-            .input(super::bar_input(window, cx))
             .on_chip(move |id, _, _, window, cx| {
                 if id == EntityId::from(CHIP_PROJECT) {
                     let shell = chip.clone();
@@ -260,7 +248,7 @@ impl Render for Dashboard {
                 let sheet_open = this
                     .shell
                     .upgrade()
-                    .is_some_and(|shell| shell.read(cx).sheet.read(cx).is_open());
+                    .is_some_and(|shell| shell.read(cx).picker_shown(cx));
                 if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && !sheet_open {
                     let shell = this.shell.clone();
                     window.defer(cx, move |window, cx| {
@@ -1066,4 +1054,25 @@ fn line(status: &ProjectStatus) -> String {
         return format!("{} · {}", agent.info.name, agent.activity);
     }
     idle_detail(status)
+}
+
+/// A 4px progress track `width` wide, filled to `fraction` in `color`.
+pub(super) fn progress_bar(fraction: f32, color: Hsla, width: f32, t: &Tokens) -> Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(4.))
+        .rounded(px(2.))
+        .bg(t.border)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .h_full()
+                .w(px(width * fraction.clamp(0., 1.)))
+                .rounded(px(2.))
+                .bg(color),
+        )
 }

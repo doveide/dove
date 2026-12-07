@@ -72,7 +72,7 @@ impl StatusFilter {
 }
 
 /// A module (file) of a package and its tests (indices into the project's
-/// cases), sorted by name.
+/// cases), in the order the file has them (by name when that's unknown).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleNode {
     pub name: String,
@@ -111,7 +111,7 @@ pub fn build(cases: &[TestCase]) -> Vec<PackageNode> {
             modules: modules
                 .into_iter()
                 .map(|(name, mut indices)| {
-                    indices.sort_by(|&a, &b| natural_cmp(&cases[a].name, &cases[b].name));
+                    indices.sort_by(|&a, &b| source_order(&cases[a], &cases[b]));
                     ModuleNode {
                         name: name.to_owned(),
                         cases: indices,
@@ -120,6 +120,15 @@ pub fn build(cases: &[TestCase]) -> Vec<PackageNode> {
                 .collect(),
         })
         .collect()
+}
+
+/// Two tests of one module as their file has them: by file and line where
+/// known (those not located first), then by name.
+fn source_order(a: &TestCase, b: &TestCase) -> std::cmp::Ordering {
+    fn place(case: &TestCase) -> Option<(&std::path::Path, u32)> {
+        case.location.as_ref().map(|location| (location.path.as_path(), location.line))
+    }
+    place(a).cmp(&place(b)).then_with(|| natural_cmp(&a.name, &b.name))
 }
 
 /// `a` and `b` compared with runs of digits as numbers (`case_2` before
@@ -434,6 +443,18 @@ mod tests {
         let mut names = vec!["t10", "t2", "T1", "t02", "a"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["a", "T1", "t2", "t02", "t10"]);
+    }
+
+    #[test]
+    fn tests_keep_their_file_order() {
+        let at = |name: &str, line: u32| TestCase {
+            location: Some(crate::model::Location { path: "tests/gutter.rs".into(), line, col: 4 }),
+            ..case("dove-git", "gutter", name)
+        };
+        let cases = [at("marks_deleted_hunk", 18), at("debounce_respects_setting", 4), at("zero_means_off", 7)];
+        let tree = build(&cases);
+        let names: Vec<&str> = tree[0].cases().map(|i| cases[i].name.as_str()).collect();
+        assert_eq!(names, ["debounce_respects_setting", "zero_means_off", "marks_deleted_hunk"]);
     }
 
     fn states(cases: &[TestCase]) -> impl Fn(usize, usize) -> State + '_ {

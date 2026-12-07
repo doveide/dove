@@ -16,6 +16,7 @@ pub mod inline;
 pub mod model;
 pub mod panel;
 mod picker;
+pub mod rust_values;
 pub mod store;
 pub mod toolbar;
 
@@ -160,16 +161,4 @@ pub(crate) fn activity_of(store: &DebugStore) -> Option<SharedString> {
         Phase::Idle | Phase::Ended { .. } | Phase::NeedsAdapter { .. } => return None,
     };
     Some(SharedString::new_static(label))
-}
-
-/// What the top strip shows in Run's place while debugging: "Debugging",
-/// or the step before it ("Building", "Starting", "Installing").
-pub fn top_strip_state(cx: &App) -> Option<SharedString> {
-    let activity = activity(cx)?;
-    Some(match activity.as_ref() {
-        "paused" | "running" => SharedString::new_static("Debugging"),
-        "building" => SharedString::new_static("Building"),
-        "installing" => SharedString::new_static("Installing"),
-        _ => SharedString::new_static("Starting"),
-    })
 }

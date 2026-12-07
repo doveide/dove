@@ -10,8 +10,9 @@
 //! session relaunches headed on the same profile and page; the agent waits
 //! until Hand back) and stop it. The window drags by its header, resizes
 //! from its corner (the place is remembered), maximizes over the panes,
-//! collapses to a chip (its LIVE pill), and hides with ×; Show browser on a
-//! browser row of the chat brings it back. It closes when the session ends;
+//! collapses to a chip (its LIVE pill), and hides with ×; Ctrl K "Show the
+//! agents' browser" ([`ShowBrowser`]) brings it back. It closes when the
+//! session ends;
 //! several sessions stack.
 //!
 //! Sessions come from `dove_agent::tools::browser::live` through
@@ -40,6 +41,14 @@ use crate::{
     theme::{Tokens, tokens},
 };
 use model::{Dot, LiveModel};
+
+actions!(
+    dove,
+    [
+        /// Bring back the live browser windows hidden with ×.
+        ShowBrowser,
+    ]
+);
 
 /// The window's size at first: the page area at the screencast's 16:10.
 const WIDTH: f32 = 540.;
@@ -142,22 +151,17 @@ fn remove(id: u64, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Whether a live session has the browser call `call_id` (a chat row then
-/// offers Show browser).
-pub fn has_call(call_id: &str, cx: &App) -> bool {
-    cx.try_global::<LiveGlobal>()
-        .is_some_and(|global| global.views.iter().any(|view| view.read(cx).model.has_call(call_id)))
-}
-
-/// Bring back the window of the session that made `call_id`.
-pub fn show_call(call_id: &str, cx: &mut App) {
-    let Some(view) = cx
-        .try_global::<LiveGlobal>()
-        .and_then(|global| global.views.iter().find(|view| view.read(cx).model.has_call(call_id)).cloned())
-    else {
+/// Bring back every live window hidden with × (Ctrl K "Show the agents'
+/// browser"); a notice when no agent is using a browser.
+pub fn show_all(window: &mut Window, cx: &mut App) {
+    let views = cx.try_global::<LiveGlobal>().map(|global| global.views.clone()).unwrap_or_default();
+    if views.is_empty() {
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, "No agent is using a browser right now.");
         return;
-    };
-    view.update(cx, |view, cx| view.show(cx));
+    }
+    for view in views {
+        view.update(cx, |view, cx| view.show(cx));
+    }
     cx.refresh_windows();
 }
 

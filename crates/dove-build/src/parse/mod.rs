@@ -12,6 +12,8 @@ mod cargo;
 mod go;
 mod node;
 
+pub use cargo::progress_bar as cargo_progress_bar;
+
 use std::path::{Path, PathBuf};
 
 use crate::{BuildEvent, Diagnostic, Related, Severity, ansi, paths::Resolver};
@@ -58,6 +60,8 @@ pub struct Parser {
     go_test: go::TestState,
     /// Crates cargo finished, for its progress.
     artifacts: u32,
+    /// How many crates cargo builds in all, once its progress bar said.
+    cargo_total: Option<u32>,
 }
 
 impl Parser {
@@ -81,6 +85,7 @@ impl Parser {
                 go::TestState::default()
             },
             artifacts: 0,
+            cargo_total: None,
         }
     }
 
@@ -93,6 +98,13 @@ impl Parser {
                 _ => false,
             };
         if structured {
+            return;
+        }
+        if self.tool == Tool::Cargo
+            && let Some((done, total)) = cargo::progress_bar(&ansi::strip(line))
+        {
+            self.cargo_total = Some(total);
+            out.push(BuildEvent::Progress { done, total: Some(total) });
             return;
         }
         out.push(BuildEvent::Line(line.to_owned()));

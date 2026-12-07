@@ -99,6 +99,13 @@ pub(super) struct Override {
     pub head: Option<(usize, Arc<str>)>,
 }
 
+/// What an agent's change had kept at one moment ([`ChangeSet::keep_mark`]).
+#[derive(Clone, Debug)]
+pub struct KeepMark {
+    settled: Settled,
+    overrides: HashMap<PathBuf, Override>,
+}
+
 /// A session's transcript as the derivation reads it.
 pub(super) struct Transcript<'a> {
     pub items: &'a [Item],
@@ -354,14 +361,6 @@ fn edits_of<'a>(all: Vec<Edit<'a>>, who: &Who) -> Vec<Edit<'a>> {
         .collect()
 }
 
-/// The number the session's own edit at item `at` has among its edits
-/// (from 1, as [`Span::Edits`] counts with [`Who::Lead`]); `None` when that
-/// item changed no file.
-pub fn edit_number(session: &AgentSession, at: usize) -> Option<usize> {
-    let mine = edits_of(edits::session_edits(session.items(), session.worker_edits()), &Who::Lead);
-    mine.iter().position(|edit| edit.at == at).map(|ix| ix + 1)
-}
-
 /// A session's edits as the source of a change set.
 pub(super) struct AgentOrigin {
     session: Entity<AgentSession>,
@@ -565,6 +564,25 @@ impl ChangeSet {
         }
     }
 
+    /// What is kept now, to take a later Keep back with
+    /// [`Self::take_back_keep`]; `None` for any change but an agent's.
+    pub fn keep_mark(&self) -> Option<KeepMark> {
+        let Origin::Agent(origin) = &self.origin else {
+            return None;
+        };
+        Some(KeepMark { settled: origin.settled.clone(), overrides: origin.overrides.clone() })
+    }
+
+    /// Make pending again what was kept since `mark` ("Kept 3 files ·
+    /// Undo"). Nothing on disk changes: keeping wrote nothing.
+    pub fn take_back_keep(&mut self, mark: KeepMark, cx: &mut Context<Self>) {
+        if let Origin::Agent(origin) = &mut self.origin {
+            origin.settled = mark.settled;
+            origin.overrides = mark.overrides;
+            self.follow_agent(true, cx);
+        }
+    }
+
     /// `text` was written over `path`: show it as the new side until the
     /// agent edits the file again.
     pub(super) fn agent_wrote(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
@@ -581,7 +599,7 @@ impl ChangeSet {
         let Origin::Agent(origin) = &mut self.origin else {
             return;
         };
-        origin.overrides.entry(path).or_default().base = Some(text.into());
+        keep_base(&mut origin.settled, &mut origin.overrides, &origin.changes, &origin.last_edit, path, text);
         self.follow_agent(true, cx);
     }
 
@@ -618,6 +636,54 @@ impl ChangeSet {
                 (facts::display_path(session.cwd(), &file.path), added, removed)
             })
             .collect()
+    }
+
+    /// The files the lead edited in items `turn` with an edit of that turn
+    /// still pending (neither kept nor undone), in the order first edited.
+    /// A chat marks the turn's other files kept, though a later turn may
+    /// have edited them again since. Empty for any other change.
+    pub fn pending_in_turn(&self, turn: Range<usize>, cx: &gpui_kit::App) -> Vec<PathBuf> {
+        let Origin::Agent(origin) = &self.origin else {
+            return Vec::new();
+        };
+        let session = origin.session.read(cx);
+        pending_in(edits::session_edits(session.items(), session.worker_edits()), &origin.who, &origin.settled, turn, session.cwd())
+    }
+}
+
+/// The paths of the lead's edits in items `turn` that `settled` does not
+/// cover, numbering `all` as a change set of `who` numbers its edits.
+fn pending_in(all: Vec<Edit<'_>>, who: &Who, settled: &Settled, turn: Range<usize>, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for (ix, edit) in edits_of(all, who).iter().enumerate() {
+        if edit.agent.is_some() || !turn.contains(&edit.at) {
+            continue;
+        }
+        let Some(path) = edits::edited_path(edit.call, cwd) else {
+            continue;
+        };
+        if !settled.covers(&path, ix + 1) && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// Take `text` as `path`'s old side. When that is all of its pending change
+/// (every part kept, none of it written over), its edits are settled
+/// instead, as Keep on the file settles them: a turn that made them reads
+/// kept though a later edit of the file waits.
+fn keep_base(settled: &mut Settled, overrides: &mut HashMap<PathBuf, Override>, changes: &[FileChanges], last_edit: &HashMap<PathBuf, usize>, path: PathBuf, text: String) {
+    let written_over = overrides.get(&path).is_some_and(|chosen| chosen.head.is_some());
+    let whole = changes.iter().find(|change| change.path == path).and_then(|change| change.after.as_deref()).is_some_and(|after| edits::same_text(after, &text));
+    if let Some(&last) = last_edit.get(&path)
+        && whole
+        && !written_over
+    {
+        overrides.remove(&path);
+        settled.files.insert(path, last);
+    } else {
+        overrides.entry(path).or_default().base = Some(text.into());
     }
 }
 
@@ -674,6 +740,27 @@ mod tests {
     fn derived(items: &[Item], workers: &[WorkerEdit], who: Who, span: Span, settled: &Settled, overrides: &HashMap<PathBuf, Override>) -> Derived {
         let transcript = Transcript { items, workers, cwd: Path::new("/repo"), lead: "Flock" };
         derive(&transcript, &who, span, settled, overrides)
+    }
+
+    #[test]
+    fn a_turns_file_kept_stays_kept_when_a_later_turn_edits_it_again() {
+        let (items, workers) = session();
+        let pending = |settled: &Settled, turn: Range<usize>| {
+            pending_in(edits::session_edits(&items, &workers), &Who::Everyone, settled, turn, Path::new("/repo"))
+        };
+        let (a, new) = (PathBuf::from("/repo/src/a.rs"), PathBuf::from("/repo/new.rs"));
+        // Nothing kept: each turn waits on what it edited (the worker's
+        // b.rs is not the lead's turn).
+        assert_eq!(pending(&Settled::default(), 0..2), std::slice::from_ref(&a));
+        assert_eq!(pending(&Settled::default(), 2..6), [a.clone(), new.clone()]);
+        // a.rs kept after the first turn (edit 1); the second edits it
+        // again: the first turn's a.rs is kept, the second's waits.
+        let kept_first = Settled { all: 0, files: HashMap::from([(a.clone(), 1)]) };
+        assert!(pending(&kept_first, 0..2).is_empty());
+        assert_eq!(pending(&kept_first, 2..6), [a.clone(), new.clone()]);
+        // Keeping everything through edit 5 leaves only new.rs (edit 6).
+        let through_five = Settled { all: 5, files: HashMap::new() };
+        assert_eq!(pending(&through_five, 2..6), [new]);
     }
 
     fn open(items: &[Item], workers: &[WorkerEdit], who: Who, span: Span) -> Derived {
@@ -976,6 +1063,28 @@ mod tests {
         more.push(Item::Tool(edit("e5", "src/a.rs", Some("2\n"), "2\nagain\n")));
         let change = derived(&more, &workers, Who::Everyone, Span::Session, &Settled::default(), &undone);
         assert_eq!(of_a(&change).1.as_deref(), Some("2\nagain\n"));
+    }
+
+    #[test]
+    fn keeping_every_part_of_a_file_settles_its_edits() {
+        let (items, workers) = session();
+        let a = PathBuf::from("/repo/src/a.rs");
+        let plain = open(&items, &workers, Who::Everyone, Span::Session);
+        let (mut settled, mut overrides) = (Settled::default(), HashMap::new());
+        // A part: the old side moves, nothing settles.
+        keep_base(&mut settled, &mut overrides, &plain.changes, &plain.last_edit, a.clone(), "2\n".into());
+        assert_eq!((settled.clone(), overrides[&a].base.as_deref()), (Settled::default(), Some("2\n")));
+        // The rest: a.rs's edits (its last is 5) are settled, the part's
+        // text no longer needed.
+        keep_base(&mut settled, &mut overrides, &plain.changes, &plain.last_edit, a.clone(), "2\n3\n".into());
+        assert_eq!(settled.files.get(&a), Some(&5));
+        assert!(overrides.is_empty());
+        // Text the user wrote over the file stays theirs: only the old side
+        // moves.
+        let mut written = HashMap::from([(a.clone(), Override { base: None, head: Some((5, "2\n3\n".into())) })]);
+        let mut none = Settled::default();
+        keep_base(&mut none, &mut written, &plain.changes, &plain.last_edit, a.clone(), "2\n3\n".into());
+        assert_eq!((none, written[&a].base.as_deref()), (Settled::default(), Some("2\n3\n")));
     }
 
     #[test]

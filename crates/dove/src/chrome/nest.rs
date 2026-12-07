@@ -445,8 +445,8 @@ impl NestView {
             .collect();
         self.cards = prepared;
         self.blocks_label = match self.cards.len() {
-            1 => SharedString::new_static("1 block"),
-            n => format!("{n} blocks").into(),
+            1 => SharedString::new_static("1 pane"),
+            n => format!("{n} panes").into(),
         };
         self.file_thumbs
             .retain(|path, _| to_read.iter().any(|(wanted, _)| wanted == path));
@@ -928,7 +928,7 @@ impl Render for NestView {
                 div()
                     .text_size(px(HEADER_HINT_SIZE))
                     .text_color(t.text_muted)
-                    .child("Ctrl+Tab cycles blocks"),
+                    .child("Ctrl Tab cycles panes"),
             )
             .with_animation(
                 if open { "nest-hint-in" } else { "nest-hint-out" },

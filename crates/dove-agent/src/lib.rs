@@ -15,6 +15,7 @@
 pub mod agent_loop;
 pub mod approval;
 pub(crate) mod flow;
+mod hold;
 pub mod guards;
 pub mod hard_errors;
 pub mod mcp;

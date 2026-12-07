@@ -1,0 +1,819 @@
+//! The Plan card ("Dove IDE · Code view" › `plan card`) and its pinned
+//! summary ("Code view · scrolled up, plan pinned"): "Plan  2 of 4 done ·
+//! 6m · $0.41" over a progress line, one row per step (the lead's own
+//! with a check, an agent's with its role's mark, what it is on, and how
+//! it stands: "4 lines to keep", "● needs you", "after Worker", "done ·
+//! +18 −2"), an agent's request inside its row ("wants to run" the
+//! command, Deny / Always allow / Allow), and the footer: Pause all, Edit
+//! plan, Open in Agents ↗ (See changes ↗ in the Agents tab).
+//!
+//! Hovering a step shows ⋯: everything you can do to one agent's step
+//! ("Agents panel · interactions" › Plan row ⋯). Clicking an agent's step
+//! opens its own chat.
+
+use std::sync::Arc;
+
+use dove_agents::{Approval, PlanStatus, Status, Subagent, ToolKind, ToolStatus};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::task_view::{Host, TaskView};
+use crate::{
+    agents::AgentSession,
+    kit::{Btn, Menu, MenuItem, Role, role_icon},
+    tasks::{self, Answer, PlanRow},
+    theme::{Tokens, with_alpha},
+};
+
+/// How a step stands, as its row's right end says it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Standing {
+    /// Nothing to say (a step not started).
+    Quiet,
+    Done,
+    /// "4 lines to keep".
+    ToKeep(usize),
+    /// "done · +18 −2".
+    DoneChanged(usize, usize),
+    NeedsYou,
+    /// "reviewing", "testing", "working".
+    Working(&'static str),
+    /// "after Worker".
+    After(Role),
+    Failed,
+    Paused,
+}
+
+impl Standing {
+    pub fn label(&self) -> String {
+        match self {
+            Standing::Quiet => String::new(),
+            Standing::Done => "done".into(),
+            Standing::ToKeep(1) => "1 line to keep".into(),
+            Standing::ToKeep(lines) => format!("{lines} lines to keep"),
+            Standing::DoneChanged(added, removed) => format!("done · +{added} −{removed}"),
+            Standing::NeedsYou => "needs you".into(),
+            Standing::Working(verb) => (*verb).into(),
+            Standing::After(role) => format!("after {}", role.label()),
+            Standing::Failed => "failed".into(),
+            Standing::Paused => "paused".into(),
+        }
+    }
+}
+
+/// What an agent is doing, in one word.
+fn verb(role: Role) -> &'static str {
+    match role {
+        Role::Worker => "working",
+        Role::Reviewer => "reviewing",
+        Role::Tester => "testing",
+        Role::Ai => "answering",
+    }
+}
+
+/// How agent `agent`'s step stands: it waits on you, has lines you haven't
+/// kept, is paused (`held`), works, is done (with what it changed), or
+/// waits for another.
+pub(super) fn standing(agent: &Subagent, agents: &[Subagent], needs_you: bool, held: bool, to_keep: usize, changed: (usize, usize), waits_on: Option<Role>) -> Standing {
+    if needs_you {
+        return Standing::NeedsYou;
+    }
+    if to_keep > 0 {
+        return Standing::ToKeep(to_keep);
+    }
+    match &agent.status {
+        Status::Working | Status::NeedsYou | Status::Starting if held => Standing::Paused,
+        Status::Working | Status::NeedsYou => Standing::Working(verb(tasks::agent_role(agent))),
+        Status::Done | Status::Exited if changed != (0, 0) => Standing::DoneChanged(changed.0, changed.1),
+        Status::Done | Status::Exited => Standing::Done,
+        Status::Failed(_) => Standing::Failed,
+        Status::Interrupted => Standing::Paused,
+        Status::Idle | Status::Starting => match waits_on {
+            Some(role) => Standing::After(role),
+            None if agents.iter().any(|other| other.id != agent.id && matches!(other.status, Status::Working | Status::NeedsYou)) => {
+                Standing::After(agents.iter().find(|other| other.id != agent.id && matches!(other.status, Status::Working | Status::NeedsYou)).map(tasks::agent_role).unwrap_or(Role::Worker))
+            }
+            None => Standing::Quiet,
+        },
+    }
+}
+
+/// The approval of `approvals` an agent asked for, by its name.
+pub(super) fn approval_of<'a>(approvals: impl Iterator<Item = &'a Approval>, agent: &Subagent) -> Option<&'a Approval> {
+    approvals.into_iter().find(|approval| {
+        tasks::request_parts(&approval.title, approval.detail.as_deref())
+            .agent
+            .is_some_and(|name| name == agent.name || name == *agent.id)
+    })
+}
+
+/// One step as drawn.
+struct StepView {
+    row: PlanRow,
+    role: Option<Role>,
+    agent: Option<Arc<str>>,
+    standing: Standing,
+    request: Option<Approval>,
+    /// "ran cargo test · 12 passed": what it last ran, while it works.
+    ran: Option<String>,
+    added: usize,
+    removed: usize,
+    /// The step is over: the lead's marked done, or its agent finished
+    /// (with lines still to keep, it counts as done all the same).
+    finished: bool,
+}
+
+impl TaskView {
+    /// The plan's steps as drawn, with how each stands.
+    fn plan_steps(&self, cx: &mut App) -> Vec<StepView> {
+        let set = tasks::change_set(&self.session, cx);
+        let session = self.session.read(cx);
+        let agents = session.subagents();
+        let rows = tasks::plan_rows(session.items(), agents);
+        let set = set.read(cx);
+        let keeping = agents.iter().find(|agent| tasks::lines_to_keep(set, &agent.id) > 0).map(tasks::agent_role);
+        let paused = tasks::paused(&self.session, cx);
+        // Whom a step not started yet waits for: one rule for the plan card
+        // and the tasks list.
+        let waits: Vec<Option<Role>> = rows
+            .iter()
+            .map(|row| {
+                let role = row.role.or_else(|| row.agent.and_then(|ix| agents.get(ix)).map(tasks::agent_role))?;
+                tasks::waits_for(&rows, agents, role, keeping)
+            })
+            .collect();
+        rows.into_iter()
+            .zip(waits)
+            .map(|(row, waits_on)| {
+                let Some(agent) = row.agent.and_then(|ix| agents.get(ix)) else {
+                    // A role's step whose agent the lead starts later
+                    // ("Tester: cover 0 ms").
+                    let standing = match (row.status, row.role) {
+                        (PlanStatus::Done, _) => Standing::Done,
+                        (PlanStatus::Pending, Some(_)) => waits_on.map_or(Standing::Quiet, Standing::After),
+                        _ => Standing::Quiet,
+                    };
+                    let role = row.role;
+                    let finished = row.status == PlanStatus::Done;
+                    return StepView { row, role, agent: None, standing, request: None, ran: None, added: 0, removed: 0, finished };
+                };
+                let request = approval_of(session.approvals(), agent).cloned();
+                let to_keep = tasks::lines_to_keep(set, &agent.id);
+                let (added, removed) = agent_changes(session, agent);
+                let held = paused.holds(&agent.name);
+                let standing = standing(agent, agents, request.is_some(), held, to_keep, (added, removed), waits_on);
+                let ran = matches!(agent.status, Status::Working)
+                    .then(|| session.worker_session(&agent.name).and_then(|worker| last_ran(worker.read(cx))))
+                    .flatten();
+                let finished = row.status == PlanStatus::Done || matches!(agent.status, Status::Done | Status::Exited);
+                StepView {
+                    row,
+                    role: Some(tasks::agent_role(agent)),
+                    agent: Some(agent.id.clone()),
+                    standing,
+                    request,
+                    ran,
+                    added,
+                    removed,
+                    finished,
+                }
+            })
+            .collect()
+    }
+
+    /// The Plan card.
+    pub(super) fn render_plan(&mut self, t: &Tokens, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let steps = self.plan_steps(cx);
+        let session = self.session.read(cx);
+        let done = steps.iter().filter(|step| step.finished).count();
+        let total = steps.len().max(1);
+        let spent = tasks::spent(session.started_at().elapsed(), session.usage().cost_usd);
+        let paused = matches!(session.status(), Status::Interrupted) || !tasks::paused(&self.session, cx).is_empty();
+        let header = h_flex()
+            .w_full()
+            .gap(px(8.))
+            .py(px(9.))
+            .px(px(10.))
+            .child(Icon::new(IconName::ListChecks).size(px(15.)).text_color(t.text_secondary))
+            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Plan"))
+            .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("{done} of {} done", steps.len()))))
+            .child(div().flex_1())
+            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(spent)));
+        let progress = progress_bar(done as f32 / total as f32, t);
+        let count = steps.len();
+        let rows: Vec<AnyElement> = steps.into_iter().enumerate().map(|(ix, step)| self.render_step(ix, count, step, t, cx)).collect();
+        let link = match self.host {
+            Host::CodePanel | Host::Transcript => "Open in Agents ↗",
+            Host::AgentsTab => "See changes ↗",
+        };
+        let hover = t.text;
+        let footer = h_flex()
+            .w_full()
+            .gap(px(14.))
+            .pt(px(8.))
+            .px(px(10.))
+            .pb(px(9.))
+            .border_t_1()
+            .border_color(t.veil(0x0f))
+            .child(
+                h_flex()
+                    .id("plan-pause")
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .text_color(t.text_secondary)
+                    .hover(move |this| this.text_color(hover))
+                    .child(Icon::new(if paused { IconName::Play } else { IconName::Pause }).size(px(14.)))
+                    .child(div().text_size(px(12.)).child(if paused { "Resume all" } else { "Pause all" }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if paused {
+                            this.resume_all(window, cx)
+                        } else {
+                            this.pause_all(cx)
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("plan-edit")
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |this| this.text_color(hover))
+                    .child("Edit plan")
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.edit_plan(window, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("plan-open")
+                    .text_size(px(12.))
+                    .text_color(t.blue)
+                    .cursor_pointer()
+                    .hover(|this| this.underline())
+                    .child(link)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.plan_link(window, cx))),
+            );
+        v_flex()
+            .w_full()
+            .rounded(px(10.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.veil(0x14))
+            .overflow_hidden()
+            .child(header)
+            .child(progress)
+            .children(rows)
+            .child(footer)
+            .into_any_element()
+    }
+
+    /// One step's row.
+    fn render_step(&mut self, ix: usize, count: usize, step: StepView, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let needs_you = step.standing == Standing::NeedsYou;
+        let hovered = self.step_hovered == Some(ix);
+        let menu_open = self.step_menu == Some(ix);
+        let icon = match step.role {
+            Some(role) => role_icon(role, if role == Role::Worker { 13. } else { 15. }, t).into_any_element(),
+            None => match step.row.status {
+                PlanStatus::Done => Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element(),
+                PlanStatus::InProgress => gpui_kit::component::spinner::Spinner::new()
+                    .xsmall()
+                    .color(t.text_secondary)
+                    .into_any_element(),
+                PlanStatus::Pending => Icon::new(IconName::Circle).size(px(14.)).text_color(t.text_faint).into_any_element(),
+            },
+        };
+        let (title, title_color) = match step.role {
+            Some(role) => (SharedString::from(role.label()), t.text),
+            None => (SharedString::from(step.row.text.clone()), if step.row.status == PlanStatus::Done { t.text_secondary } else { t.text }),
+        };
+        let label = step.standing.label();
+        let status = match &step.standing {
+            Standing::NeedsYou => h_flex()
+                .flex_none()
+                .gap(px(7.))
+                .child(div().size(px(6.)).rounded_full().bg(t.yellow))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.yellow).child("needs you"))
+                .into_any_element(),
+            standing => div()
+                .flex_none()
+                .text_size(px(12.))
+                .text_color(match standing {
+                    Standing::ToKeep(_) | Standing::DoneChanged(..) | Standing::Working(_) => t.text_secondary,
+                    Standing::Failed => t.red,
+                    _ => t.text_muted,
+                })
+                .child(SharedString::from(label))
+                .into_any_element(),
+        };
+        // Hovered, the ⋯ is drawn over the status's end (33355: 3px past
+        // its right edge, 5px above its top); the status stays.
+        let status = if hovered || menu_open {
+            let more_bounds = self.step_more_bounds.clone();
+            let more = div()
+                .id(("plan-step-more", ix))
+                .absolute()
+                .right(px(-3.))
+                .top(px(-5.))
+                .py(px(3.))
+                .px(px(6.))
+                .rounded(px(6.))
+                .bg(t.veil(0x1a))
+                .cursor_pointer()
+                .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
+                // Pinned to the corner: a block's absolute child with no
+                // insets would sit under the icon, 18px low.
+                .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_step_menu(ix, window, cx);
+                }));
+            div().relative().flex_none().child(status).child(more).into_any_element()
+        } else {
+            status
+        };
+        let line1 = h_flex()
+            .w_full()
+            .gap(px(7.))
+            .child(icon)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(title_color)
+                    .child(title),
+            )
+            .child(div().flex_1())
+            .child(status);
+        let line2 = step.role.map(|_| {
+            div()
+                .w_full()
+                .pl(px(21.))
+                .text_size(px(12.))
+                .text_color(t.text_muted)
+                .child(SharedString::from(step.row.text.clone()))
+        });
+        let ran = step.ran.clone().map(|ran| {
+            h_flex()
+                .w_full()
+                .gap(px(6.))
+                .pl(px(21.))
+                .pt(px(2.))
+                .child(Icon::new(IconName::Check).size(px(14.)).text_color(t.text_muted))
+                .child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(ran)))
+        });
+        let request = step.request.clone().map(|approval| self.render_request(&approval, false, t, cx));
+        // A step with a third row (what it ran, its request) spaces its rows
+        // wider: gap 6 and 10 below (4315's and 7996's Reviewer).
+        let roomy = needs_you || ran.is_some() || request.is_some();
+        let agent = step.agent.clone();
+        let row_hover = t.veil(0x0d);
+        let row = v_flex()
+            .id(("plan-step", ix))
+            .w_full()
+            .gap(px(if roomy { 6. } else { 3. }))
+            .pt(px(8.))
+            .px(px(10.))
+            .pb(px(if roomy { 10. } else { 8. }))
+            .when(needs_you, |this| this.bg(with_alpha(t.yellow, 0x08)))
+            .when(agent.is_some(), |this| this.cursor_pointer())
+            .child(line1)
+            .children(line2)
+            .children(ran)
+            .children(request.map(|request| div().w_full().pl(px(21.)).pt(px(2.)).child(request)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let now = if *hovered { Some(ix) } else if this.step_hovered == Some(ix) { None } else { this.step_hovered };
+                if this.step_hovered != now {
+                    this.step_hovered = now;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if let Some(agent) = agent.clone() {
+                    this.open_agent(Some(agent), window, cx);
+                }
+            }));
+        // The hovered step is lit inside the card's padding, rounded.
+        div()
+            .w_full()
+            .when(hovered && !needs_you, |this| this.px(px(0.)))
+            .child(row.when(hovered && !needs_you, move |this| this.bg(row_hover).rounded(px(6.))))
+            .when(ix + 1 == count, |this| this)
+            .into_any_element()
+    }
+
+    /// An agent's request: "wants to run", the command, and Deny / Always
+    /// allow / Allow. `standalone` frames a request no plan step holds
+    /// (the lead's own, a question).
+    pub(super) fn render_request(&self, approval: &Approval, standalone: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
+        let id = approval.id.clone();
+        let session = self.session.clone();
+        let respond = move |answer: Answer| {
+            let (session, id) = (session.clone(), id.clone());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                tasks::answer(&session, &id, answer, cx);
+            }
+        };
+        let who = if standalone {
+            match parts.agent.as_deref().and_then(|name| tasks::find_agent(self.session.read(cx).subagents(), name)) {
+                Some(agent) => format!("{} {}", tasks::agent_role(agent).label(), parts.verb),
+                None => format!("AI {}", parts.verb),
+            }
+        } else {
+            parts.verb.to_string()
+        };
+        let what = match &parts.subject {
+            Some(subject) if parts.command.is_none() => format!("{who} {subject}"),
+            _ => who,
+        };
+        let simple = approval.options.iter().all(|option| {
+            matches!(
+                option.kind,
+                dove_agents::ApprovalKind::AllowOnce | dove_agents::ApprovalKind::AllowAlways | dove_agents::ApprovalKind::RejectOnce | dove_agents::ApprovalKind::RejectAlways
+            )
+        });
+        let answers: AnyElement = if simple {
+            let always = tasks::option_for(approval, Answer::AlwaysAllow).filter(|option| Some(option) != tasks::option_for(approval, Answer::Allow).as_ref());
+            let hover = t.text;
+            h_flex()
+                .w_full()
+                .gap(px(8.))
+                .child(Btn::new(SharedString::from(format!("deny-{}", approval.id)), "Deny").tall().on_click(respond(Answer::Deny)))
+                .child(div().flex_1())
+                .when(always.is_some(), |this| {
+                    this.child(
+                        div()
+                            .id(SharedString::from(format!("always-{}", approval.id)))
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(move |this| this.text_color(hover))
+                            .child("Always allow")
+                            .on_click(respond(Answer::AlwaysAllow)),
+                    )
+                })
+                .child(Btn::new(SharedString::from(format!("allow-{}", approval.id)), "Allow").primary().tall().on_click(respond(Answer::Allow)))
+                .into_any_element()
+        } else {
+            // A question or a guard's pause: its own choices.
+            let session = self.session.clone();
+            h_flex()
+                .w_full()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(approval.options.iter().filter(|option| option.kind != dove_agents::ApprovalKind::Typed).enumerate().map(|(ix, option)| {
+                    let (session, id, choice) = (session.clone(), approval.id.clone(), option.id.clone());
+                    let button = Btn::new(SharedString::from(format!("choice-{}-{ix}", approval.id)), SharedString::from(option.label.clone()));
+                    let button = if ix == 0 { button.primary() } else { button };
+                    button.on_click(move |_, _, cx| session.update(cx, |session, cx| session.respond(id.clone(), choice.clone(), cx)))
+                }))
+                .into_any_element()
+        };
+        v_flex()
+            .w_full()
+            .gap(px(8.))
+            .pt(px(8.))
+            .px(px(10.))
+            .pb(px(10.))
+            .rounded(px(8.))
+            .bg(with_alpha(t.yellow, 0x12))
+            .border_1()
+            .border_color(with_alpha(t.yellow, 0x4d))
+            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(SharedString::from(what)))
+            .children(parts.command.map(|command| {
+                div()
+                    .w_full()
+                    .py(px(6.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .bg(gpui_kit::black().opacity(0.3))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.5))
+                    .line_height(px(15.))
+                    .text_color(t.text)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(SharedString::from(command))
+            }))
+            .when(!simple && approval.detail.is_some() && standalone, |this| {
+                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(approval.detail.clone().unwrap_or_default())))
+            })
+            .child(answers)
+            .into_any_element()
+    }
+
+    /// The plan pinned under the header while its card is scrolled away:
+    /// "☰ Plan 2 of 4 | ● Reviewer needs you   Show ⌄".
+    pub(super) fn render_pinned_plan(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let steps = self.plan_steps(cx);
+        // As the card counts them: a Worker done with lines to keep is done.
+        let done = steps.iter().filter(|step| step.finished).count();
+        let total = steps.len();
+        let needs = steps.iter().find(|step| step.standing == Standing::NeedsYou);
+        let working = steps.iter().find(|step| matches!(step.standing, Standing::Working(_)));
+        let state: AnyElement = match (needs, working) {
+            (Some(step), _) => h_flex()
+                .min_w_0()
+                .gap(px(7.))
+                .child(div().flex_none().size(px(6.)).rounded_full().bg(t.yellow))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.yellow)
+                        .child(SharedString::from(format!("{} needs you", step.role.unwrap_or(Role::Worker).label()))),
+                )
+                .into_any_element(),
+            (None, Some(step)) => {
+                let role = step.role.unwrap_or(Role::Worker);
+                let activity = step
+                    .agent
+                    .as_deref()
+                    .and_then(|agent| tasks::find_agent(self.session.read(cx).subagents(), agent))
+                    .and_then(|agent| agent.activity.clone())
+                    .map(|activity| tasks::short_activity(&activity))
+                    .unwrap_or_else(|| verb(role).to_string());
+                h_flex()
+                    .min_w_0()
+                    .gap(px(7.))
+                    .child(role_icon(role, 13., t))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .child(SharedString::from(format!("{} {activity}", role.label()))),
+                    )
+                    .into_any_element()
+            }
+            (None, None) => div().into_any_element(),
+        };
+        let hover = t.veil(0x1a);
+        v_flex()
+            .w_full()
+            .flex_none()
+            .bg(t.raised_bg)
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(7.))
+                    .pt(px(8.))
+                    .pr(px(10.))
+                    .pb(px(7.))
+                    .pl(px(12.))
+                    .child(Icon::new(IconName::ListChecks).size(px(15.)).text_color(t.text_secondary))
+                    .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Plan"))
+                    .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("{done} of {total}"))))
+                    .child(div().flex_none().w(px(1.)).h(px(12.)).bg(t.veil(0x1f)))
+                    .child(div().flex_1().min_w_0().child(state))
+                    .child(
+                        h_flex()
+                            .id("pinned-plan-show")
+                            .flex_none()
+                            .gap(px(4.))
+                            .py(px(2.))
+                            .px(px(6.))
+                            .rounded(px(5.))
+                            .bg(t.veil(0x0f))
+                            .cursor_pointer()
+                            .hover(move |this| this.bg(hover))
+                            .child(div().text_size(px(11.5)).text_color(t.text).child("Show"))
+                            .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_secondary))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.show_plan(cx))),
+                    ),
+            )
+            .child(progress_bar(if total == 0 { 0. } else { done as f32 / total as f32 }, t))
+            .into_any_element()
+    }
+
+    /// The menu of step `ix`'s ⋯.
+    fn open_step_menu(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let steps = self.plan_steps(cx);
+        let count = steps.len();
+        let Some(step) = steps.into_iter().nth(ix) else { return };
+        let session = self.session.clone();
+        let role = step.role.unwrap_or(Role::Ai);
+        let label = step.role.map_or_else(|| "AI".to_string(), |role| role.label().to_string());
+        let mut items = vec![MenuItem::role_header(role, label.clone(), Some(format!("step {} of {count}", ix + 1).into()))];
+        let text = step.row.text.clone();
+        if let Some(agent) = step.agent.clone() {
+            let weak = cx.weak_entity();
+            let open = agent.clone();
+            items.push(MenuItem::new(format!("Open {label}'s chat")).icon(IconName::ExternalLink).on_select({
+                let weak = weak.clone();
+                move |window, cx| {
+                    weak.update(cx, |this, cx| this.open_agent(Some(open.clone()), window, cx)).ok();
+                }
+            }));
+            let changes = agent.clone();
+            let review = session.clone();
+            items.push(
+                MenuItem::new("Show its changes")
+                    .icon(IconName::Columns2)
+                    .detail(format!("+{} −{}", step.added, step.removed))
+                    .disabled(step.added + step.removed == 0)
+                    .on_select(move |window, cx| crate::pages::changes::review_task(review.clone(), Some(changes.clone()), window, cx)),
+            );
+            items.push(MenuItem::separator());
+            let paused = step.standing == Standing::Paused;
+            let pause = (session.clone(), agent.clone());
+            items.push(
+                MenuItem::new(if paused { format!("Resume {label}") } else { format!("Pause {label}") })
+                    .icon(if paused { IconName::Play } else { IconName::Pause })
+                    .on_select(move |_, cx| {
+                        let (session, agent) = (pause.0.clone(), pause.1.clone());
+                        if !paused {
+                            tasks::pause(&session, Some(&agent), cx);
+                            return;
+                        }
+                        // Cut off by dove's closing, it is taken up again;
+                        // paused by you, it is let go.
+                        let interrupted = tasks::find_agent(session.read(cx).subagents(), &agent).is_some_and(|found| matches!(found.status, Status::Interrupted));
+                        if interrupted {
+                            session.update(cx, |session, cx| session.command(dove_agents::Command::Resume, cx));
+                        }
+                        tasks::resume(&session, Some(&agent), cx);
+                    }),
+            );
+            let restart = (session.clone(), agent.clone(), text.clone());
+            items.push(MenuItem::new("Restart this step").icon(IconName::RotateCcw).on_select(move |_, cx| {
+                let (session, agent, text) = restart.clone();
+                session.update(cx, |session, cx| {
+                    session.command(
+                        dove_agents::Command::Message {
+                            to: agent,
+                            text: format!("Start this step over from the beginning: {text}. Undo nothing yourself; the user keeps or undoes your changes."),
+                            attachments: Vec::new(),
+                        },
+                        cx,
+                    );
+                });
+            }));
+            let model = tasks::find_agent(session.read(cx).subagents(), &agent).and_then(|agent| agent.model.clone());
+            let short = |choice: tasks::ModelChoice| SharedString::from(super::model_menu::short_name(&choice.name).to_string());
+            let current = model.as_deref().and_then(|model| tasks::model_choices(cx).into_iter().find(|choice| &*choice.id == model)).map(short);
+            let models: Vec<MenuItem> = tasks::model_choices(cx)
+                .into_iter()
+                .map(|choice| {
+                    let (session, agent, text) = (session.clone(), agent.clone(), text.clone());
+                    let picked = model.as_deref() == Some(&*choice.id);
+                    let logo = crate::chrome::provider_logo::logo(&choice.id, Some(&choice.provider));
+                    MenuItem::new(super::model_menu::short_name(&choice.name).to_string()).logo(logo).detail(choice.note.clone()).checked(picked).on_select(move |_, cx| {
+                        let id = choice.id.clone();
+                        // A running agent keeps its model: its lead starts
+                        // the step again on the one picked.
+                        session.update(cx, |session, cx| {
+                            session.command(dove_agents::Command::StopWorker { name: agent.clone(), reason: format!("The user moved this step to {id}.") }, cx);
+                            session.steer(format!("Run the step \"{text}\" again with a new agent on the model `{id}` (task tool: model \"{id}\"), in place of {agent}."), Vec::new(), cx);
+                        });
+                    })
+                })
+                .collect();
+            let logo = model.as_deref().and_then(|model| crate::chrome::provider_logo::logo(model, None));
+            let change = MenuItem::new("Change model");
+            // The model's provider logo ("brand/anthropic"), else the bot.
+            let change = if logo.is_some() { change.logo(logo) } else { change.icon(IconName::Bot) };
+            items.push(
+                change
+                    .detail(current.unwrap_or_else(|| model.clone().map(|model| SharedString::from(model.to_string())).unwrap_or_default()))
+                    .submenu(models),
+            );
+        }
+        items.push(MenuItem::separator());
+        let skip = (session.clone(), text.clone(), step.agent.clone());
+        items.push(MenuItem::new("Skip this step").on_select(move |_, cx| {
+            let (session, text, agent) = skip.clone();
+            session.update(cx, |session, cx| {
+                if let Some(agent) = agent {
+                    session.command(dove_agents::Command::StopWorker { name: agent, reason: "The user skipped this step.".into() }, cx);
+                }
+                session.steer(format!("Skip the plan step \"{text}\": mark it done without doing it and go on with the rest."), Vec::new(), cx);
+            });
+        }));
+        let remove = (session, text, step.agent);
+        items.push(MenuItem::new("Remove from the plan").on_select(move |_, cx| {
+            let (session, text, agent) = remove.clone();
+            session.update(cx, |session, cx| {
+                if let Some(agent) = agent {
+                    session.command(dove_agents::Command::StopWorker { name: agent, reason: "The user removed this step from the plan.".into() }, cx);
+                }
+                session.steer(format!("Remove the step \"{text}\" from the plan (update the plan without it) and don't do it."), Vec::new(), cx);
+            });
+        }));
+        let anchor = self.step_more_bounds.get();
+        let position = point(anchor.right() + px(3.), anchor.bottom() + px(6.));
+        let menu = cx.new(|cx| Menu::new(items, position, Anchor::TopRight, window, cx));
+        self.open_menu(menu, window, cx);
+        self.step_menu = Some(ix);
+        cx.notify();
+    }
+}
+
+/// A plan's progress: a 2px track with the share done in green.
+fn progress_bar(done: f32, t: &Tokens) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(2.))
+        .bg(t.veil(0x0f))
+        .child(div().h_full().w(relative(done.clamp(0., 1.))).bg(t.green))
+        .into_any_element()
+}
+
+/// Lines `agent` added and removed over its edits.
+fn agent_changes(session: &AgentSession, agent: &Subagent) -> (usize, usize) {
+    session
+        .worker_edits()
+        .iter()
+        .filter(|edit| edit.agent == agent.id || *edit.agent == *agent.name)
+        .filter_map(|edit| edit.call.diff.as_ref())
+        .fold((0, 0), |(added, removed), diff| {
+            let (a, r) = crate::changes::edits::line_counts(diff.old_text.as_deref(), &diff.new_text);
+            (added + a, removed + r)
+        })
+}
+
+/// What a working agent last ran: "ran cargo test · 12 passed".
+fn last_ran(worker: &AgentSession) -> Option<String> {
+    worker.items().iter().rev().find_map(|item| match item {
+        dove_agents::Item::Tool(call) if call.kind == ToolKind::Execute && matches!(call.status, ToolStatus::Done | ToolStatus::Failed) => {
+            let command = call.title.strip_prefix("$ ").unwrap_or(&call.title);
+            let command: String = command.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+            Some(format!("ran {command} · {}", run_outcome(&call.output, call.status)))
+        }
+        _ => None,
+    })
+}
+
+/// "12 passed" from a test run's output, else whether it passed.
+pub(super) fn run_outcome(output: &str, status: ToolStatus) -> String {
+    let passed = output
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let line = line.trim();
+            let at = line.find(" passed")?;
+            let number: String = line[..at].chars().rev().take_while(|c| c.is_ascii_digit()).collect::<Vec<_>>().into_iter().rev().collect();
+            (!number.is_empty()).then_some(number)
+        });
+    match (passed, status) {
+        (Some(count), ToolStatus::Done) => format!("{count} passed"),
+        (_, ToolStatus::Failed) => "failed".into(),
+        _ => "passed".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dove_agents::{Status, ToolStatus};
+
+    use super::{Standing, run_outcome, standing};
+    use crate::kit::Role;
+
+    fn agent(id: &str, kind: &str, status: Status) -> dove_agents::Subagent {
+        dove_agents::Subagent {
+            id: id.into(),
+            name: id.to_string(),
+            task: String::new(),
+            status,
+            usage: Default::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: Some(kind.into()),
+            node: None,
+        }
+    }
+
+    #[test]
+    fn a_step_says_how_it_stands() {
+        let worker = agent("Worker1", "worker", Status::Working);
+        let tester = agent("Tester1", "runner", Status::Idle);
+        let reviewer = agent("Reviewer1", "reviewer", Status::Working);
+        let all = [worker.clone(), tester.clone(), reviewer.clone()];
+        assert_eq!(standing(&reviewer, &all, true, false, 0, (0, 0), None), Standing::NeedsYou);
+        assert_eq!(standing(&worker, &all, false, false, 4, (4, 0), None).label(), "4 lines to keep");
+        assert_eq!(standing(&reviewer, &all, false, false, 0, (0, 0), None).label(), "reviewing");
+        assert_eq!(standing(&reviewer, &all, false, true, 0, (0, 0), None).label(), "paused");
+        assert_eq!(standing(&reviewer, &all, true, true, 0, (0, 0), None), Standing::NeedsYou, "a paused agent's request still needs you");
+        assert_eq!(standing(&tester, &all, false, false, 0, (0, 0), Some(Role::Worker)).label(), "after Worker");
+        let done = agent("Worker1", "worker", Status::Done);
+        assert_eq!(standing(&done, &all, false, true, 0, (18, 2), None).label(), "done · +18 −2", "a finished step isn't paused");
+    }
+
+    #[test]
+    fn a_test_run_says_how_many_passed() {
+        assert_eq!(run_outcome("running 12 tests\ntest result: ok. 12 passed; 0 failed", ToolStatus::Done), "12 passed");
+        assert_eq!(run_outcome("", ToolStatus::Failed), "failed");
+    }
+}

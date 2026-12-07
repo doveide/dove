@@ -302,7 +302,7 @@ Commands, files and blocks in one fuzzy list. Type a question instead and it goe
 
 ### Dusk and Ivory
 
-Two themes, glass window materials, and motion at the pace you pick.
+Two themes, an accent colour, and motion at the pace you pick.
 
 <p align="center"><img src="assets/readme/ivory.webp" alt="The code view in the light Ivory theme."></p>
 

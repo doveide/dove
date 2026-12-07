@@ -473,6 +473,11 @@ pub enum Command {
     /// Whether messages from other agents may wake the session when it is
     /// idle (on by default).
     SetWake { wake: bool },
+    /// How the session's agents ask before acting, for this session only
+    /// (`approvals.mode`'s names: `ask`, `write`, `yolo`); `None` follows
+    /// the config again. Every agent of the session decides by it from its
+    /// next call.
+    SetApprovalMode { mode: Option<Arc<str>> },
     /// The user answers a Flock agent's question to the lead (an
     /// `ask_agent`, `question` being its `AgentMessage` id), as the lead;
     /// the asker unblocks. The bus carries text: each attachment goes as
@@ -486,6 +491,12 @@ pub enum Command {
     /// computer): it ends at once, and the result its lead reads is
     /// `reason`. Like any stopped agent it can be resumed later.
     StopWorker { name: Arc<str>, reason: String },
+    /// Pause (`held`) or resume Flock agent `agent`, or every agent of the
+    /// session, the lead too (`None`). A paused agent stops before its next
+    /// request to the model (a tool already running finishes) and waits
+    /// there with its context as it was; resumed, it goes on from there.
+    /// Resuming every agent resumes those paused one by one too.
+    Hold { agent: Option<Arc<str>>, held: bool },
     /// Run the session on another flow from its next prompt; the chat keeps
     /// its history. Refused with a notice while a turn runs.
     SetFlow { flow: FlowChoice },
@@ -514,6 +525,11 @@ pub enum Command {
 #[derive(Clone, Debug, Serialize)]
 pub enum Event {
     Status(Status),
+    /// The agent's own turn ended while agents it started still run: it
+    /// holds for their results (`true`; its status stays `Working`, the
+    /// work goes on) and takes the user's next message at once. `false`
+    /// once the hold is over: a new turn started, or the last agent ended.
+    Held(bool),
     ItemAdded(Item),
     /// Append to the text of an `Assistant`/`Thinking` item (streaming).
     TextDelta { id: ItemId, delta: String },
@@ -610,6 +626,10 @@ pub enum Deferred {
 pub enum CompactionEvent {
     /// Summarizing `turns` earlier turns.
     Started { turns: usize },
+    /// The notes are being written: `written` tokens of the `expected` a
+    /// compaction's notes usually come to, condensing `messages` messages.
+    /// Sent when the writing starts and as the notes stream in.
+    Progress { messages: usize, written: u64, expected: u64 },
     /// Done: the context went from `before` to `after` tokens, the last
     /// `kept_turns` turns stayed verbatim and `summary` (markdown) replaced
     /// the rest.

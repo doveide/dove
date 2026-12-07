@@ -125,11 +125,6 @@ pub(crate) fn in_project(cwd: &Path, roots: &[PathBuf]) -> bool {
     })
 }
 
-/// Whether `a` and `b` are the same folder.
-pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
-    path_key(a) == path_key(b)
-}
-
 /// The chats to list, by index: the project's (every one with `all`) whose
 /// title, model or folder holds every word of `query`, newest first.
 pub(crate) fn visible(chats: &[Chat], roots: &[PathBuf], all: bool, query: &str) -> Vec<usize> {

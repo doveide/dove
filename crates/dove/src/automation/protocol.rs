@@ -74,6 +74,17 @@ pub enum Command {
         button: Button,
         #[serde(default)]
         modifiers: String,
+        /// Keep the button down at `to` (no release), so the next requests
+        /// see the drag in progress; `release` ends it.
+        #[serde(default)]
+        hold: bool,
+    },
+    /// The button let go at (`x`, `y`), ending a `drag` with `hold`.
+    Release {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: Button,
     },
     /// A mouse wheel turn at (`x`, `y`): `dy` lines, positive scrolls down
     /// (toward the end), `dx` lines, positive scrolls right.
@@ -339,7 +350,8 @@ mod tests {
                 to: Point::Pair(3., 4.),
                 steps: 10,
                 button: Button::Left,
-                modifiers: String::new()
+                modifiers: String::new(),
+                hold: false,
             }
         );
         assert_eq!(

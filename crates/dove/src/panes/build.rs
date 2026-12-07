@@ -23,7 +23,7 @@ use std::{
 };
 
 use dove_build::{
-    BuildEvent, BuildHandle, Job, Project, RootTrimmer, RunCommand, RunOptions, Scope, Selection, System, ansi,
+    BuildEvent, BuildHandle, Job, Project, RootTrimmer, RunCommand, RunOptions, Scope, Selection, ansi,
     paint::{Role, paint},
 };
 use gpui_kit::assets::IconName;
@@ -278,6 +278,14 @@ pub struct Run {
     stopped: bool,
     /// How many diagnostics the run reported.
     diagnostics: usize,
+    /// What the run reported (errors and warnings), in order, for the Run
+    /// view's lists of them.
+    reported: Vec<dove_build::Diagnostic>,
+    /// An agent's `build` tool runs it ([`mirror`]), not the user.
+    by_agent: bool,
+    /// The task it runs when it is not Build, Check or Test
+    /// ([`start_task`]): its command ("cargo clippy").
+    task: Option<SharedString>,
     /// The progress the header last drew, and its "142 / 388".
     progress_label: ((u32, Option<u32>), SharedString),
     /// The tenths of a second the header last drew, and its "12.4s".
@@ -298,6 +306,9 @@ impl Run {
             finished: None,
             stopped: false,
             diagnostics: 0,
+            reported: Vec::new(),
+            by_agent: false,
+            task: None,
             progress_label: ((0, None), SharedString::default()),
             duration_label: (u64::MAX, SharedString::default()),
         }
@@ -376,6 +387,55 @@ impl Run {
         }
         Some(self.progress_label.1.clone())
     }
+
+    /// How long it ran (so far, while it runs).
+    pub fn elapsed_time(&self) -> Duration {
+        self.elapsed()
+    }
+
+    /// The command it runs ("cargo build").
+    pub fn command(&self) -> &SharedString {
+        &self.command
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Steps done and, when known, in all ("148 of 212 crates").
+    pub fn steps(&self) -> Option<(u32, Option<u32>)> {
+        self.progress
+    }
+
+    /// `None` while it runs; whether it succeeded once it ended (a stopped
+    /// run did not).
+    pub fn outcome(&self) -> Option<bool> {
+        self.finished.map(|finish| finish.success && !self.stopped)
+    }
+
+    pub fn was_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub fn by_agent(&self) -> bool {
+        self.by_agent
+    }
+
+    /// The task it runs ([`start_task`]), when not Build, Check or Test.
+    pub fn task(&self) -> Option<&SharedString> {
+        self.task.as_ref()
+    }
+
+    /// The errors and warnings it reported.
+    pub fn reported(&self) -> &[dove_build::Diagnostic] {
+        &self.reported
+    }
+
+    /// Its last `count` lines of output, as plain text.
+    pub fn tail(&self, count: usize) -> Vec<SharedString> {
+        let skip = self.lines.len().saturating_sub(count);
+        self.lines.iter().skip(skip).filter(|line| !line.command_row).map(|line| line.text.clone()).collect()
+    }
 }
 
 /// What the build runner tells the workspace.
@@ -385,18 +445,12 @@ pub enum BuildsEvent {
     Finished { run: u64, success: bool, diagnostics: usize },
 }
 
-/// What the top strip's run configuration pill shows.
+/// The target Run builds and starts, and its configuration.
 pub struct RunLabels {
-    /// The file the build system reads (`CMakeLists.txt`), for its icon.
-    pub manifest: PathBuf,
     /// The target Run builds and starts.
     pub target: SharedString,
     /// Its configuration ("Debug"); none for go.
     pub config: Option<SharedString>,
-    /// "clang 19 · x64".
-    pub toolchain: Option<SharedString>,
-    /// Run's tooltip: "Build and run kestrel (F5)".
-    pub run_tooltip: SharedString,
 }
 
 /// What the project in `root` can run, and what is selected.
@@ -414,27 +468,10 @@ struct Targets {
 impl Targets {
     fn relabel(&mut self) {
         self.labels = match (&self.project, &self.options) {
-            (Some(project), Some(options)) => options.target(&self.selection).map(|target| {
-                let toolchain = match options.toolchain(&self.selection) {
-                    (Some(compiler), Some(arch)) => Some(format!("{compiler} · {arch}")),
-                    (Some(one), None) | (None, Some(one)) => Some(one.to_owned()),
-                    (None, None) => None,
-                };
-                let manifest = match project.system {
-                    System::Cargo => "Cargo.toml",
-                    System::Go => "go.mod",
-                    _ => "CMakeLists.txt",
-                };
+            (Some(_), Some(options)) => options.target(&self.selection).map(|target| {
                 Rc::new(RunLabels {
-                    manifest: project.root.join(manifest),
                     target: target.name.clone().into(),
                     config: options.config(&self.selection).map(|config| config.name.clone().into()),
-                    toolchain: toolchain.map(Into::into),
-                    run_tooltip: format!(
-                        "Build and run {} in the debugger (F5); without it: Ctrl+F5",
-                        target.name
-                    )
-                    .into(),
                 })
             }),
             _ => None,
@@ -463,6 +500,12 @@ pub struct Builds {
     ticker: Option<Task<()>>,
     /// The last job and what it was limited to, for Rerun and Build on save.
     last: Option<(Job, Scope)>,
+    /// How long each job's last finished run took, for the Run view's
+    /// task list ("cargo build  12s").
+    durations: std::collections::HashMap<Job, Duration>,
+    /// The same for the project's other tasks ([`start_task`]), by their
+    /// command ("cargo clippy").
+    task_durations: std::collections::HashMap<SharedString, Duration>,
     /// How many runs started, for [`Run::id`].
     runs: u64,
     build_on_save: bool,
@@ -502,6 +545,13 @@ pub fn start(job: Job, root: PathBuf, cx: &mut App) {
         let scope = builds.selected_scope(&root, false);
         builds.start(job, root, scope, cx);
     });
+}
+
+/// Run one of the project's tasks beyond Build, Check and Test (its
+/// `plan` from [`dove_build::Project::more_tasks`]: cargo clippy, a
+/// package script), stopping any run in progress.
+pub fn start_task(plan: dove_build::Plan, root: PathBuf, cx: &mut App) {
+    builds(cx).update(cx, |builds, cx| builds.start_plan(plan, root, cx));
 }
 
 /// Show a run of an agent's `build` tool: its `events` (from the tool's own
@@ -619,6 +669,14 @@ pub fn has_build_system(cx: &App) -> bool {
         .is_some_and(|targets| targets.project.is_some())
 }
 
+/// Whether what the folder builds and runs has been read (so "nothing to
+/// run" means it, not "still reading").
+pub fn targets_read(cx: &App) -> bool {
+    read_builds(cx)
+        .and_then(|builds| builds.targets.as_ref())
+        .is_some_and(|targets| targets.options.is_some())
+}
+
 /// Counts changes to what [`run_labels`] and [`has_build_system`] say, so
 /// the workspace redraws the top strip only when they changed.
 pub fn run_generation(cx: &App) -> u64 {
@@ -629,47 +687,6 @@ pub fn run_generation(cx: &App) -> u64 {
 /// project.
 pub fn select_run(selection: Selection, cx: &mut App) {
     builds(cx).update(cx, |builds, cx| builds.select_run(selection, cx));
-}
-
-/// The run configuration menu: the targets, then the configurations, the
-/// selected ones checked.
-pub fn run_menu(mut menu: PopupMenu, cx: &App) -> PopupMenu {
-    let Some(targets) = read_builds(cx).and_then(|builds| builds.targets.as_ref()) else {
-        return menu;
-    };
-    let Some(options) = &targets.options else {
-        return menu.label("Reading the build…");
-    };
-    let selection = &targets.selection;
-    let target = options.target(selection).map(|target| target.name.as_str());
-    let config = options.config(selection).map(|config| config.name.as_str());
-    menu = menu.label("Target");
-    for name in options.targets.iter().map(|target| &target.name) {
-        let picked = Selection {
-            target: Some(name.clone()),
-            config: selection.config.clone(),
-        };
-        menu = menu.item(
-            PopupMenuItem::new(name.clone())
-                .checked(target == Some(name.as_str()))
-                .on_click(move |_, _, cx| select_run(picked.clone(), cx)),
-        );
-    }
-    if !options.configs.is_empty() {
-        menu = menu.separator().label("Configuration");
-        for name in options.configs.iter().map(|config| &config.name) {
-            let picked = Selection {
-                target: selection.target.clone(),
-                config: Some(name.clone()),
-            };
-            menu = menu.item(
-                PopupMenuItem::new(name.clone())
-                    .checked(config == Some(name.as_str()))
-                    .on_click(move |_, _, cx| select_run(picked.clone(), cx)),
-            );
-        }
-    }
-    menu
 }
 
 /// Build the selected run target of the project in `root`, in the selected
@@ -735,6 +752,28 @@ impl Builds {
         cx.notify();
     }
 
+    /// How long `job`'s last finished run took.
+    pub fn last_duration(&self, job: Job) -> Option<Duration> {
+        self.durations.get(&job).copied()
+    }
+
+    /// How long the last finished run of the task `command` took.
+    pub fn last_task_duration(&self, command: &str) -> Option<Duration> {
+        self.task_durations.get(command).copied()
+    }
+
+    /// See [`start_task`].
+    fn start_plan(&mut self, plan: dove_build::Plan, root: PathBuf, cx: &mut Context<Self>) {
+        self.stop_current();
+        self.begin_run(plan.job, root, cx);
+        if let Some(run) = self.run.as_mut() {
+            run.task = Some(plan.command.clone().into());
+        }
+        if let Some(events) = self.begin(Ok(plan), cx) {
+            self.task = Some(cx.spawn(async move |this, cx| follow(&this, events, cx).await));
+        }
+    }
+
     /// The selected configuration (and target) for the project in `root`;
     /// the build system's defaults before the targets are read.
     fn selected_scope(&self, root: &Path, with_target: bool) -> Scope {
@@ -790,6 +829,7 @@ impl Builds {
         self.begin_run(job, root, cx);
         if let Some(run) = self.run.as_mut() {
             run.command = command.into();
+            run.by_agent = true;
         }
         self.external = Some(stop);
         self.task = Some(cx.spawn(async move |this, cx| follow(&this, events, cx).await));
@@ -885,6 +925,13 @@ impl Builds {
             }
         }
         run.diagnostics += diagnostics.len();
+        run.reported.extend(diagnostics.iter().cloned());
+        if let Some(finish) = run.finished.filter(|_| finished.is_some() && !run.stopped) {
+            match &run.task {
+                Some(task) => self.task_durations.insert(task.clone(), finish.duration),
+                None => self.durations.insert(run.job, finish.duration),
+            };
+        }
         let event = finished
             .filter(|_| !run.stopped)
             .map(|success| BuildsEvent::Finished {

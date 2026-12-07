@@ -570,6 +570,20 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) fold_background: Option<Hsla>,
     // dove patch (editor gutter): line numbers may be smaller than the text.
     pub(super) line_number_text_size: Option<Pixels>,
+    // dove patch (editor gutter): the gutter laid out to the host's numbers,
+    // and the host's padding above the first line.
+    pub(super) gutter_geometry: Option<crate::input::GutterGeometry>,
+    pub(super) padding_top: Option<Pixels>,
+    // dove patch (editor gutter): where the host's scrollbar draws its
+    // vertical track (its width, and its distance from the right edge), for
+    // the overview ruler's marks.
+    pub(super) scrollbar_track: Option<(Pixels, Pixels)>,
+    // dove patch (editor gutter): buffer lines whose numbers are drawn
+    // bright instead of the cursor's (another writer's caret is on them).
+    pub(super) bright_line_numbers: Option<Vec<usize>>,
+    // dove patch (hover chip): whether the hovered symbol is lit by the
+    // editor; off when the host draws its own mark under its hover card.
+    pub(super) hover_highlight: bool,
     // dove patch (diff line numbers): the number drawn for each buffer line
     // (0 draws none), for a document that is not the file it numbers.
     pub(super) line_number_labels: Option<Rc<[u32]>>,
@@ -591,6 +605,10 @@ pub struct InputBaseState<M: InputModeKind> {
     /// dove patch (hover cards): the application draws the hover and
     /// diagnostic popovers itself, so the overlay host leaves them out.
     pub(super) host_hover_cards: bool,
+    /// dove patch (line gaps): the application's gaps between lines, and
+    /// where they fell this frame.
+    pub(super) line_gaps: Rc<[crate::input::LineGap]>,
+    pub(super) gap_rows: crate::input::GapRows,
 
     context_menu_handler: Option<
         Rc<dyn Fn(NativeMenu, InputContextMenuCapabilities, Point<Pixels>, &mut Window, &mut App)>,
@@ -851,6 +869,48 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.host_hover_cards
     }
 
+    /// dove patch (line gaps): room above buffer lines for the
+    /// application's elements, replacing the gaps set before. A code
+    /// editor's lines below each gap move down by its height.
+    pub fn set_line_gaps(&mut self, gaps: Vec<crate::input::LineGap>, cx: &mut Context<Self>) {
+        self.line_gaps = gaps.into();
+        cx.notify();
+    }
+
+    /// dove patch (line gaps): place the gaps on this frame's display rows.
+    /// A gap with no height moves no line: its element floats over the
+    /// lines below (the debugger's panic card).
+    pub(super) fn refresh_gap_rows(&mut self) {
+        if self.line_gaps.is_empty() || !self.is_multi_line() {
+            self.gap_rows = crate::input::GapRows::default();
+            return;
+        }
+        let lines = self.display_map.buffer_line_count();
+        let rows = self
+            .line_gaps
+            .iter()
+            .enumerate()
+            .filter(|(_, gap)| gap.line < lines && gap.height >= px(0.))
+            .filter_map(|(ix, gap)| {
+                let rows = self.display_map.buffer_line_to_display_row_range(gap.line)?;
+                Some(crate::input::GapRow { row: rows.start, line: gap.line, height: gap.height, gap: ix })
+            })
+            .collect();
+        self.gap_rows = crate::input::GapRows::new(rows);
+    }
+
+    /// dove patch (fold here): fold the innermost foldable range around
+    /// buffer `line`, or unfold it when it is folded; `false` when no
+    /// foldable range holds the line.
+    pub fn toggle_fold_around(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        let Some(start) = self.display_map.fold_start_around(line) else {
+            return false;
+        };
+        self.display_map.toggle_fold(start);
+        cx.notify();
+        true
+    }
+
     pub fn presentation(&self) -> InputPresentation {
         InputPresentation {
             focus_handle: self.focus_handle.clone(),
@@ -1096,11 +1156,18 @@ impl<M: InputModeKind> InputBaseState<M> {
             fold_placeholder_renderer: None,
             fold_background: None,
             line_number_text_size: None,
+            gutter_geometry: None,
+            padding_top: None,
+            scrollbar_track: None,
+            bright_line_numbers: None,
+            hover_highlight: true,
             line_number_labels: None,
             accessibility: None,
             scrollbar_renderer: None,
             diagnostic_popover: None,
             host_hover_cards: false, // dove patch (hover cards)
+            line_gaps: Rc::from([]), // dove patch (line gaps)
+            gap_rows: crate::input::GapRows::default(),
             context_menu_handler: None,
             pending_context_menu: None,
             enable_context_menu: true,
@@ -1241,7 +1308,11 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     /// Set presentation padding for multi-line text and its scrollbar layout.
     #[doc(hidden)]
-    pub fn set_editor_paddings(&mut self, paddings: Edges<Pixels>) {
+    pub fn set_editor_paddings(&mut self, mut paddings: Edges<Pixels>) {
+        // dove patch (editor gutter): the host's top padding wins.
+        if let Some(top) = self.padding_top {
+            paddings.top = top;
+        }
         self.editor_paddings = paddings;
     }
 
@@ -1312,7 +1383,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             let prev_lines_offset = last_layout.visible_line_byte_offsets[vi];
             let local_offset = offset.saturating_sub(prev_lines_offset);
             if let Some(pos) = line.position_for_index(local_offset, last_layout, false) {
-                let sub_line_index = (pos.y / line_height) as usize;
+                // dove patch (line gaps): rows start below the line's gap.
+                let sub_line_index = ((pos.y - line.gap) / line_height) as usize;
                 let adjusted_pos = point(pos.x + last_layout.line_number_width, pos.y + y_offset);
                 return (vi, sub_line_index, Some(adjusted_pos));
             }
@@ -3203,7 +3275,8 @@ impl<M: InputModeKind> InputBaseState<M> {
         let display_row = self
             .display_map
             .offset_to_display_row(offset, self.line_end_affinity_at(offset));
-        let row_offset_y = line_height * display_row;
+        // dove patch (line gaps)
+        let row_offset_y = line_height * display_row + self.gap_rows.upto(display_row);
 
         // For Right alignment use 0 margin: the cursor indicator is clamped inside bounds
         // in layout_cursors, so shifting the text here would cause a first-click visual jump.
@@ -13690,6 +13763,63 @@ impl InputBaseState<crate::input::EditorMode> {
     pub fn line_number_text_size(mut self, size: Pixels) -> Self {
         self.line_number_text_size = Some(size);
         self
+    }
+
+    // dove patch (editor gutter)
+    /// Lay the gutter out to `geometry` (see [`crate::input::GutterGeometry`]);
+    /// `None` keeps the stock layout.
+    pub fn set_gutter_geometry(&mut self, geometry: Option<crate::input::GutterGeometry>, cx: &mut Context<Self>) {
+        if self.gutter_geometry != geometry {
+            self.gutter_geometry = geometry;
+            cx.notify();
+        }
+    }
+
+    // dove patch (editor gutter)
+    /// The gutter's layout set with [`Self::set_gutter_geometry`], if any:
+    /// where a host places things by the debug lane.
+    pub fn gutter_geometry(&self) -> Option<crate::input::GutterGeometry> {
+        self.gutter_geometry
+    }
+
+    // dove patch (editor gutter)
+    /// Room above the first line, instead of what the input's size gives.
+    pub fn set_padding_top(&mut self, top: Option<Pixels>, cx: &mut Context<Self>) {
+        if self.padding_top != top {
+            self.padding_top = top;
+            cx.notify();
+        }
+    }
+
+    // dove patch (editor gutter)
+    /// The vertical track a scrollbar from [`Self::set_scrollbar_renderer`]
+    /// draws, `width` wide and `right` from the editor's right edge: the
+    /// overview ruler's marks go on it. `None`: the theme's track.
+    pub fn set_scrollbar_track(&mut self, track: Option<(Pixels, Pixels)>) {
+        self.scrollbar_track = track;
+    }
+
+    // dove patch (editor gutter)
+    /// Draw the numbers of `lines` (0-based buffer lines) in the active line
+    /// number's colour instead of the cursor line's. `None`: the cursor's.
+    pub fn set_bright_line_numbers(&mut self, lines: Option<Vec<usize>>, cx: &mut Context<Self>) {
+        if self.bright_line_numbers != lines {
+            self.bright_line_numbers = lines;
+            cx.notify();
+        }
+    }
+
+    // dove patch (hover chip)
+    /// Whether the editor lights the symbol its hover is about (in the
+    /// selection's colour). Off: the host draws the mark itself.
+    pub fn set_hover_highlight(&mut self, on: bool) {
+        self.hover_highlight = on;
+    }
+
+    // dove patch (hover chip)
+    /// See [`Self::set_hover_highlight`].
+    pub fn hover_highlight(&self) -> bool {
+        self.hover_highlight
     }
 
     // dove patch (diff line numbers)

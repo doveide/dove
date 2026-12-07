@@ -64,11 +64,6 @@ impl HoverInfo {
             && self.include.is_none()
             && self.fallback.as_deref().is_none_or(|text| text.trim().is_empty())
     }
-
-    /// What the name is, for its colour.
-    pub fn role(&self) -> NameRole {
-        self.kind.as_deref().map_or(NameRole::Plain, role_of)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1004,10 +999,88 @@ pub fn inline_spans(text: &str) -> Vec<Span> {
     spans
 }
 
+/// rustc's "nothing by that name" headline said the way the cards say it
+/// (13675, 16802: "No function on_save on GutterWatcher"); any other
+/// message as it is.
+pub fn problem_title(message: &str) -> String {
+    let kinds = [("no associated function or constant named `", "function"), ("no function or associated item named `", "function"), ("no method named `", "method"), ("no field `", "field")];
+    for (lead, what) in kinds {
+        let Some(rest) = message.strip_prefix(lead) else { continue };
+        let Some((name, rest)) = rest.split_once('`') else { continue };
+        let Some(owner) = rest.split_once(" `").and_then(|(_, owner)| owner.split_once('`')).map(|(owner, _)| owner) else { continue };
+        let owner = owner.split('<').next().unwrap_or(owner);
+        return format!("No {what} {name} on {owner}");
+    }
+    message.to_owned()
+}
+
+/// What 13675's card says under an unknown function's title: "Self::on_save(cx)
+/// calls a function that doesn't exist yet.", the call read from `line`
+/// around the name at byte range `name`. `None` for any other problem, or
+/// where the name is not called.
+pub fn missing_call_detail(message: &str, line: &str, name: std::ops::Range<usize>) -> Option<String> {
+    let first = message.lines().next()?.trim();
+    let what = if first.starts_with("no associated function or constant named `") || first.starts_with("no function or associated item named `") {
+        "function"
+    } else if first.starts_with("no method named `") {
+        "method"
+    } else {
+        return None;
+    };
+    let bytes = line.as_bytes();
+    let end = name.end.min(bytes.len());
+    let mut start = name.start.min(end);
+    // The path or receiver before the name: `Self::`, `watcher.`.
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || matches!(bytes[start - 1], b'_' | b':' | b'.')) {
+        start -= 1;
+    }
+    if bytes.get(end) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let close = bytes[end..].iter().position(|&byte| {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })?;
+    Some(format!("{} calls a {what} that doesn't exist yet.", &line[start..=end + close]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn rustc_unknown_names_read_short() {
+        assert_eq!(
+            problem_title("no associated function or constant named `on_save` found for struct `GutterWatcher` in the current scope"),
+            "No function on_save on GutterWatcher"
+        );
+        assert_eq!(problem_title("no method named `len` found for reference `&Foo<u8>` in the current scope"), "No method len on &Foo");
+        assert_eq!(problem_title("mismatched types"), "mismatched types");
+    }
+
+    #[test]
+    fn an_unknown_function_is_said_by_its_call() {
+        let message = "no associated function or constant named `on_save` found for struct `GutterWatcher` in the current scope\nassociated function or constant not found in `GutterWatcher`";
+        let line = "            return Self::on_save(cx);";
+        assert_eq!(
+            missing_call_detail(message, line, 25..32).as_deref(),
+            Some("Self::on_save(cx) calls a function that doesn't exist yet.")
+        );
+        let line = "    w.flush(f(a), b);";
+        assert_eq!(
+            missing_call_detail("no method named `flush` found for struct `W`", line, 6..11).as_deref(),
+            Some("w.flush(f(a), b) calls a method that doesn't exist yet.")
+        );
+        // Not called, or another problem: the server's own words stay.
+        assert_eq!(missing_call_detail(message, "    let f = Self::on_save;", 18..25), None);
+        assert_eq!(missing_call_detail("mismatched types", line, 6..11), None);
+    }
 
     fn markup(value: &str) -> lsp::Hover {
         lsp::Hover {
@@ -1040,7 +1113,7 @@ mod tests {
         assert_eq!(info.kind.as_deref(), Some("class"));
         assert_eq!(info.name, "render::Queue");
         assert_eq!(split_qualified(&info.name), ("render::", "Queue"));
-        assert_eq!(info.role(), NameRole::Type);
+        assert_eq!(info.kind.as_deref().map(role_of), Some(NameRole::Type));
         assert_eq!(info.provider.as_deref(), Some("\"render/queue.h\""));
         assert_eq!(text_doc(&info), ["Batches draw commands and submits them once per frame."]);
         let signature = info.signature.unwrap();
@@ -1056,7 +1129,7 @@ mod tests {
         );
         assert_eq!(info.kind.as_deref(), Some("method"));
         assert_eq!(info.name, "Queue::submit");
-        assert_eq!(info.role(), NameRole::Function);
+        assert_eq!(info.kind.as_deref().map(role_of), Some(NameRole::Function));
         assert!(info.doc.is_empty(), "{:?}", info.doc);
         assert_eq!(info.signature.unwrap().text, "// In Queue\nvoid submit(Cmd cmd)");
     }
@@ -1169,7 +1242,7 @@ mod tests {
     fn clangd_macro_keeps_expansion() {
         let info = parse("### macro `KESTREL_ASSERT`  \n\n---\n```cpp\n#define KESTREL_ASSERT(x) assert(x)\n\n// Expands to\nassert(x)\n```");
         assert_eq!(info.kind.as_deref(), Some("macro"));
-        assert_eq!(info.role(), NameRole::Constant);
+        assert_eq!(info.kind.as_deref().map(role_of), Some(NameRole::Constant));
         assert!(info.signature.unwrap().text.contains("// Expands to"));
     }
 

@@ -1,7 +1,7 @@
 //! Flock flows on the app's side (flow-design.md §3.10).
 //!
 //! [`FlowLibrary`] is the user's saved flows and `flows/index.json`, read off
-//! the UI thread and kept for the composer's flow chip and the triggers. It
+//! the UI thread and kept for the "+" menu's Flow row and the triggers. It
 //! is read again at launch, after Settings › Models & roles changes a flow
 //! or a mapping, after the flow editor saves ([`FlowLibrary::refresh`]), and
 //! every minute.
@@ -67,7 +67,7 @@ fn pr_poll() -> Duration {
         .map_or(PR_POLL, Duration::from_millis)
 }
 
-/// One saved flow, as the chip's menu and the triggers need it.
+/// One saved flow, as the Flow row's menu and the triggers need it.
 #[derive(Clone, Debug)]
 pub struct LibraryFlow {
     pub id: FlowId,

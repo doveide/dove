@@ -1,228 +1,361 @@
-//! The flight sheet: Ctrl+K's command palette, Ctrl+P's file finder and the
-//! two symbol lists.
+//! Ctrl K (frame "Top bar · Ctrl K, branch and settings"): one dropdown
+//! that hangs under the top bar's command field, whose input sits in the
+//! field ([`Palette::input_element`]).
 //!
-//! A glass sheet that rises out of the flight bar with a fuzzy-filtered,
-//! grouped result list and tabs for All, Files, Commands, Symbols (the
-//! active file's, from its language server) and Project symbols (found by
-//! the project's language servers as you type). Its text input
-//! lives in the flight bar ([`Palette::input_element`]); the sheet itself is
-//! this view, which the workspace places absolutely so its bottom edge sits
-//! just above the bar. Choosing an entry closes the sheet, gives focus back
-//! to the pane that had it, and then runs the entry, so pane-scoped actions
-//! (save, close) reach the right pane; a symbol opens its file at its name.
+//! - Just opened, it lists what needs you (an agent's request, with Allow),
+//!   where you were (the files and tasks you had in front) and what you
+//!   run often.
+//! - Typing a name lists everything that matches, grouped: files, the
+//!   project's symbols (from its language servers), tasks, settings and
+//!   commands, under a first row that asks AI about it (Tab).
+//! - Typing a sentence offers to start a task with it (Enter; in which
+//!   project, on which branch, in which mode, on which model) or to ask in
+//!   the chat you're in (Tab), with what might be related below.
+//! - `>` lists the commands, `@` the active file's symbols, `#` the
+//!   project's symbols.
 //!
-//! AI first: with a query, the All tab's first row asks Flock
-//! (`Ask Flock: <query>`), which starts a session with the query as its
-//! first prompt. Enter picks it unless a command label or a file matches.
+//! Choosing a row closes the dropdown, gives focus back to the pane that
+//! had it, and then runs the row, so pane-scoped actions (save, close)
+//! reach the right pane.
 
 use std::{
-    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, h_flex,
-    input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, OutdentInline},
-    v_flex,
+    Icon,
+    input::{Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
     actions::{self, CommandSpec, binding_chips},
-    chrome::{agent_stack::flock_tile, flight_bar::{bounds_probe, key_chip, sheet_size}},
+    agents::AgentSession,
     fuzzy,
+    kit::{self, Role},
     lsp::{self, LspDocument, Symbol},
-    motion::{self, Pace},
-    panes::file_icon,
+    panes::{agents_panel, file_icon, sidebar::find, tests as test_panes},
+    tasks::{self, Column, Permission, StartOptions, TaskSummary},
     theme::{Tokens, active_theme, tokens},
     workspace::Workspace,
 };
 
-/// Files listed in the All tab for a query.
-const ALL_FILES: usize = 6;
-/// Files listed in the Files tab.
-const FINDER_FILES: usize = 80;
-/// How far below its resting place the sheet starts rising from.
-const RISE: Pixels = px(16.);
-/// How far below its place a row starts when it staggers in.
-const ROW_RISE: Pixels = px(4.);
-/// Fade-in of one staggered row.
-const ROW_FADE: Duration = Duration::from_millis(180);
-/// The sheet's spring counts as settled within 1% of its target.
-const SPRING_EPSILON: f32 = 0.01;
-/// Rows rendered beyond the visible part of the list.
-const LIST_OVERDRAW: Pixels = px(80.);
-/// Space between neighbouring rows: the sheet's 2px gap in the design.
-const ROW_GAP: f32 = 2.;
-/// How much of a row's overflow its label absorbs relative to its detail:
-/// next to nothing, so the detail truncates first.
-const LABEL_SHRINK: f32 = 0.05;
-/// Key context of the flight bar input while the sheet is open.
-const KEY_CONTEXT: &str = "DoveFlight";
-/// Symbols listed in a Symbols tab.
-const LISTED_SYMBOLS: usize = 500;
-/// Typing pauses this long before the language servers are asked for the
-/// project's symbols.
+/// The dropdown's width.
+pub const WIDTH: Pixels = px(580.);
+/// The list's tallest before it scrolls.
+const LIST_MAX: Pixels = px(440.);
+/// Rows listed per group while typing a name.
+const PER_GROUP: usize = 3;
+/// Rows listed for a prefix (`>`, `@`, `#`).
+const PREFIX_ROWS: usize = 200;
+/// "Where you were" and "Often" rows.
+const RECENT_ROWS: usize = 3;
+const OFTEN_ROWS: usize = 2;
+/// Typing pauses this long before the language servers are asked.
 const SYMBOL_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Key context of the field's input while the dropdown is open.
+const KEY_CONTEXT: &str = "DoveFlight";
 
-/// What the sheet lists; each is one tab.
+/// What a chord after Ctrl K runs.
+#[derive(Clone, Copy)]
+enum Chord {
+    /// Settings ▸ Keyboard shortcuts.
+    Shortcuts,
+    Action(fn() -> Box<dyn Action>),
+}
+
+/// The chords Ctrl K starts: Ctrl K, then Ctrl and this key while the field
+/// is still empty. No GPUI binding starts with Ctrl K, so Ctrl K opens the
+/// dropdown at once and these are the dropdown's own keys; a plain letter
+/// after Ctrl K is typing.
+const CHORDS: [(&str, Chord); 3] = [
+    ("s", Chord::Shortcuts),
+    ("f", Chord::Action(|| Box::new(crate::panes::file::FormatSelection))),
+    ("\\", Chord::Action(|| Box::new(actions::SplitDown))),
+];
+
+/// The chord after Ctrl K that `stroke` finishes, if any.
+fn chord(stroke: &Keystroke) -> Option<Chord> {
+    let modifiers = &stroke.modifiers;
+    if !(modifiers.control || modifiers.platform) || modifiers.shift || modifiers.alt {
+        return None;
+    }
+    CHORDS.iter().find(|(key, _)| *key == stroke.key).map(|(_, chord)| *chord)
+}
+
+/// "Ctrl K Ctrl F": how menus print a chord's keys.
+fn chord_name(key: &str) -> SharedString {
+    let secondary = actions::secondary_name!();
+    format!("{secondary} K {secondary} {}", key.to_uppercase()).into()
+}
+
+/// The keys menus print for `action`: its Ctrl K chord, else its binding
+/// ("Ctrl Shift B"). None when it has neither.
+pub fn keys_for(action: &dyn Action, cx: &App) -> Option<SharedString> {
+    if let Some((key, _)) =
+        CHORDS.iter().find(|(_, chord)| matches!(chord, Chord::Action(make) if make().partial_eq(action)))
+    {
+        return Some(chord_name(key));
+    }
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let chips = binding_chips(&keymap, action);
+    (!chips.is_empty()).then(|| chips.join(" ").into())
+}
+
+/// The keys of Settings ▸ Keyboard shortcuts, as menus print them.
+pub fn shortcuts_keys() -> SharedString {
+    chord_name("s")
+}
+
+/// Which list the dropdown opens on: the action that opened it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteMode {
-    /// Commands, and the best matching files once there is a query.
+    /// Ctrl K.
     All,
+    /// Ctrl P: typing a name lists files first anyway.
     Files,
+    /// Ctrl Shift P: `>`.
     Commands,
-    /// The active file's symbols, from its language server.
+    /// Ctrl Shift O: `@`, the active file's symbols.
     Symbols,
-    /// The project's symbols matching the query, from its language servers.
+    /// Ctrl T: `#`, the project's symbols.
     ProjectSymbols,
 }
 
 impl PaletteMode {
-    const TABS: [PaletteMode; 5] = [
-        PaletteMode::All,
-        PaletteMode::Files,
-        PaletteMode::Commands,
-        PaletteMode::Symbols,
-        PaletteMode::ProjectSymbols,
-    ];
-
-    fn index(self) -> usize {
+    fn prefix(self) -> &'static str {
         match self {
-            PaletteMode::All => 0,
-            PaletteMode::Files => 1,
-            PaletteMode::Commands => 2,
-            PaletteMode::Symbols => 3,
-            PaletteMode::ProjectSymbols => 4,
+            PaletteMode::All | PaletteMode::Files => "",
+            PaletteMode::Commands => ">",
+            PaletteMode::Symbols => "@",
+            PaletteMode::ProjectSymbols => "#",
         }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            PaletteMode::All => "All",
-            PaletteMode::Files => "Files",
-            PaletteMode::Commands => "Commands",
-            PaletteMode::Symbols => "Symbols",
-            PaletteMode::ProjectSymbols => "Project symbols",
-        }
-    }
-
-    fn placeholder(self) -> &'static str {
-        match self {
-            PaletteMode::All => "Search commands and files…",
-            PaletteMode::Files => "Search files by name…",
-            PaletteMode::Commands => "Type a command…",
-            PaletteMode::Symbols => "Go to a symbol in this file…",
-            PaletteMode::ProjectSymbols => "Go to a symbol in the project…",
-        }
-    }
-
-    /// Whether the tab lists a language server's symbols.
-    fn lists_symbols(self) -> bool {
-        matches!(self, PaletteMode::Symbols | PaletteMode::ProjectSymbols)
     }
 }
 
-/// Emitted once each time the sheet closes, whatever closed it (Esc, a click
-/// outside, running an entry, or [`Palette::close`]).
+/// Emitted once each time the dropdown closes, whatever closed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteEvent {
     Dismissed,
 }
 
+/// What the workspace hands the dropdown when it opens.
+pub struct PaletteContext {
+    /// "pwsh in ~/code/dove": the New terminal command's detail.
+    pub shell: String,
+    /// The nest overview is on (its command is listed).
+    pub nest: bool,
+    /// A project is open (else what needs one is listed disabled).
+    pub project: bool,
+    pub project_name: SharedString,
+    /// The active file's language server, for `@`.
+    pub symbol_doc: Option<Rc<LspDocument>>,
+    pub files: Arc<Vec<String>>,
+    pub root: PathBuf,
+    /// The files you had in front, the latest first.
+    pub recent: Vec<PathBuf>,
+    /// Files git doesn't know yet (relative, `/`): "· new".
+    pub new_files: HashSet<String>,
+    /// The branch checked out, for "on <branch>".
+    pub branch: Option<SharedString>,
+    /// The file in front, for Run tests to name (and run) its package.
+    pub active: Option<PathBuf>,
+}
+
+/// What the query is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    Closed,
-    Open,
-    /// Sinking back into the bar; drawn until its spring settles.
-    Closing,
+enum Kind {
+    /// Nothing typed.
+    Home,
+    /// A word or two: find it.
+    Name,
+    /// Several words: a task to start.
+    Sentence,
+    /// `>`.
+    Commands,
+    /// `@`.
+    FileSymbols,
+    /// `#`.
+    ProjectSymbols,
 }
 
-#[derive(Clone, Copy)]
-enum Target {
-    /// Index into `Palette::commands`; `flock` for the command that starts
-    /// Flock, drawn on its logo.
-    Command { ix: usize, icon: IconName, flock: bool },
-    /// Index into `Palette::files`.
-    File(usize),
-    /// Index into `Palette::symbols`, with its kind's icon.
-    Symbol { ix: usize, icon: IconName },
-    /// Ask Flock the query.
+/// What `query` is asking for.
+fn kind_of(query: &str) -> Kind {
+    let query = query.trim_start();
+    if query.starts_with('>') {
+        Kind::Commands
+    } else if query.starts_with('@') {
+        Kind::FileSymbols
+    } else if query.starts_with('#') {
+        Kind::ProjectSymbols
+    } else if query.trim().is_empty() {
+        Kind::Home
+    } else if is_sentence(query) {
+        Kind::Sentence
+    } else {
+        Kind::Name
+    }
+}
+
+/// Whether `text` reads as something to do rather than a name to find:
+/// three or more words, most of them plain words (not paths or symbols).
+fn is_sentence(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 3 {
+        return false;
+    }
+    let plain = words
+        .iter()
+        .filter(|word| word.chars().all(|c| c.is_alphabetic() || matches!(c, '\'' | ',' | '.' | '?' | '!' | '-')))
+        .count();
+    plain * 3 >= words.len() * 2
+}
+
+/// The words of a sentence worth looking for: four letters or more, and
+/// not the commonest.
+fn keywords(text: &str) -> Vec<String> {
+    const COMMON: [&str; 16] = [
+        "make", "that", "this", "with", "from", "their", "them", "they", "have", "when", "what", "into", "about",
+        "should", "would", "could",
+    ];
+    let mut words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| word.chars().count() >= 4)
+        .map(str::to_lowercase)
+        .filter(|word| !COMMON.contains(&word.as_str()))
+        .collect();
+    words.dedup();
+    words
+}
+
+/// What a row does.
+#[derive(Clone)]
+enum Run {
+    Command(usize),
+    /// Run tests (command `.0`) of one package: project key and package.
+    PackageTests(usize, String, String),
+    /// A file, relative to the root with `/`.
+    File(String),
+    Symbol(usize),
+    Task(Entity<AgentSession>),
+    /// Allow a task's request.
+    Allow(Entity<AgentSession>, Arc<str>),
+    /// Ask AI about the query: in the chat you're in, else a new task.
     Ask,
+    /// Start a task with the query.
+    Start,
 }
 
-struct Item {
-    target: Target,
-    /// Position among the selectable rows (none for a disabled one).
-    slot: usize,
+/// A row's mark.
+#[derive(Clone)]
+enum Glyph {
+    Icon(IconName, f32, Ink),
+    Role(Role),
+    File(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    Secondary,
+    Ai,
+}
+
+/// One row.
+#[derive(Clone)]
+struct Row {
+    glyph: Glyph,
     label: SharedString,
+    /// Purple: an AI row.
+    ai: bool,
     detail: Option<SharedString>,
-    chips: Option<Rc<[SharedString]>>,
-    /// A command that can't run now (it needs a project): listed muted
-    /// with the reason as its detail, never selected.
+    keys: Option<SharedString>,
+    /// An Allow button on its right.
+    allow: Option<(Entity<AgentSession>, Arc<str>)>,
     disabled: bool,
+    run: Run,
 }
 
-enum Row {
-    Header(&'static str),
-    Item(Item),
+enum Entry {
+    Section(SharedString),
+    Row(Row),
+    /// The "Start a task" block.
+    Start,
+}
+
+impl Entry {
+    fn selectable(&self) -> bool {
+        match self {
+            Entry::Section(_) => false,
+            Entry::Row(row) => !row.disabled,
+            Entry::Start => true,
+        }
+    }
+}
+
+/// A start option chip's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chip {
+    Project,
+    Branch,
+    Mode,
+    Model,
+}
+
+/// What a started task starts with, as the chips set it.
+#[derive(Clone, Debug, PartialEq)]
+struct Start {
+    /// The open project's index to start it in (None: this one).
+    project: Option<(usize, SharedString)>,
+    new_branch: bool,
+    permission: Permission,
+    model: Option<Arc<str>>,
 }
 
 pub struct Palette {
     this: WeakEntity<Self>,
     workspace: WeakEntity<Workspace>,
     input: Entity<InputState>,
-    mode: PaletteMode,
-    phase: Phase,
-    /// Bumped on every open from closed, so the sheet rises from the bar again.
-    generation: u64,
-    /// Bumped on open and on tab switches, so rows stagger in again.
-    reveal: u64,
-    revealed_at: Instant,
+    open: bool,
+    context: Option<PaletteContext>,
     commands: Vec<CommandSpec>,
-    /// What each command is matched on: label and detail.
     command_keys: Vec<String>,
-    /// Each command's key chips, from the keymap when the sheet opened.
-    command_chips: Vec<Option<Rc<[SharedString]>>>,
-    files: Arc<Vec<String>>,
-    root: PathBuf,
-    /// Whether the window has a project open: without one, the commands
-    /// that need it are hidden, or listed disabled when the query names them.
-    project: bool,
-    /// The name of the agent the Ask row starts, when one can start.
-    ask_agent: Option<SharedString>,
-    /// The active file's language server, for the Symbols tab.
-    symbol_doc: Option<Rc<LspDocument>>,
-    /// What a Symbols tab lists: the file's symbols, or the project's for
-    /// `symbols_query`.
+    command_chips: Vec<Option<SharedString>>,
+    /// The symbols listed (`@` the file's, else the project's for
+    /// `symbols_query`), and what the servers said when they found none.
     symbols: Vec<Symbol>,
-    /// What each symbol is matched on: its name and what it is in.
-    symbol_keys: Vec<String>,
-    /// The query the project's `symbols` were asked with.
     symbols_query: String,
-    /// What a Symbols tab says with nothing to list: asking, why not.
     symbols_note: Option<SharedString>,
-    /// Asking the language servers.
     symbols_task: Task<()>,
-    rows: Rc<Vec<Row>>,
-    /// Row index of each selectable item.
+    /// Files whose text holds `contents_query` (relative, `/`), each with
+    /// the word it was found in; set `contents_cancel` stops the search.
+    contents: Vec<(String, String)>,
+    contents_query: String,
+    contents_cancel: Arc<AtomicBool>,
+    contents_task: Task<()>,
+    /// The package of the file in front, found from the manifests on disk
+    /// while the Run view hasn't looked at the project: (file, test project
+    /// key, package).
+    package: Option<(PathBuf, String, String)>,
+    package_task: Task<()>,
+    entries: Vec<Entry>,
+    /// Entry index of each selectable row.
     selectable: Vec<usize>,
-    /// Index into `selectable`.
     selected: usize,
-    count_label: SharedString,
-    list: ListState,
-    hovered_tab: Option<usize>,
-    tabs_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    tab_bounds: [Rc<Cell<Option<Bounds<Pixels>>>>; 5],
-    /// Where the input sits in the bar: clicks there do not dismiss the sheet.
-    input_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    scroll: ScrollHandle,
+    start: Start,
+    chip: Option<Chip>,
     restore_focus: Option<FocusHandle>,
-    close_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -230,67 +363,41 @@ impl EventEmitter<PaletteEvent> for Palette {}
 
 impl Palette {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(PaletteMode::All.placeholder()));
+        let input = cx.new(|cx| InputState::new(window, cx));
         let subscriptions = vec![cx.subscribe_in(&input, window, Self::on_input_event)];
         Self {
             this: cx.weak_entity(),
             workspace,
             input,
-            mode: PaletteMode::All,
-            phase: Phase::Closed,
-            generation: 0,
-            reveal: 0,
-            revealed_at: Instant::now(),
+            open: false,
+            context: None,
             commands: Vec::new(),
             command_keys: Vec::new(),
             command_chips: Vec::new(),
-            files: Arc::default(),
-            project: true,
-            root: PathBuf::new(),
-            ask_agent: None,
-            symbol_doc: None,
             symbols: Vec::new(),
-            symbol_keys: Vec::new(),
             symbols_query: String::new(),
             symbols_note: None,
             symbols_task: Task::ready(()),
-            rows: Rc::default(),
+            contents: Vec::new(),
+            contents_query: String::new(),
+            contents_cancel: Arc::default(),
+            contents_task: Task::ready(()),
+            package: None,
+            package_task: Task::ready(()),
+            entries: Vec::new(),
             selectable: Vec::new(),
             selected: 0,
-            count_label: SharedString::default(),
-            list: ListState::new(0, ListAlignment::Top, LIST_OVERDRAW),
-            hovered_tab: None,
-            tabs_bounds: Rc::default(),
-            tab_bounds: Default::default(),
-            input_bounds: Rc::default(),
+            scroll: ScrollHandle::new(),
+            start: Start { project: None, new_branch: true, permission: Permission::Ask, model: None },
+            chip: None,
             restore_focus: None,
-            close_task: None,
             _subscriptions: subscriptions,
         }
     }
 
-    /// Open the sheet on `mode`'s tab with an empty query, or switch tabs and
-    /// clear the query when it is already open. `nest` lists the nest
-    /// overview command (it can be turned off in settings); `project`: the
-    /// window has a project open; `ask_agent` names the agent the Ask row
-    /// starts (`None`: Flock can't start, no row).
-    #[allow(clippy::too_many_arguments)]
-    pub fn open(
-        &mut self,
-        mode: PaletteMode,
-        shell: &str,
-        nest: bool,
-        project: bool,
-        ask_agent: Option<SharedString>,
-        symbol_doc: Option<Rc<LspDocument>>,
-        files: Arc<Vec<String>>,
-        root: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.commands = actions::commands(shell, active_theme(cx), nest, project);
-        self.project = project;
-        self.ask_agent = ask_agent;
+    /// Open on `mode`'s list with `context`, or start over when open.
+    pub fn open(&mut self, mode: PaletteMode, context: PaletteContext, window: &mut Window, cx: &mut Context<Self>) {
+        self.commands = actions::commands(&context.shell, active_theme(cx), context.nest, context.project);
         self.command_keys = self
             .commands
             .iter()
@@ -299,961 +406,1331 @@ impl Palette {
                 None => command.label.to_string(),
             })
             .collect();
-        {
-            let keymap = cx.key_bindings();
-            let keymap = keymap.borrow();
-            self.command_chips = self
-                .commands
-                .iter()
-                .map(|command| {
-                    let chips = binding_chips(&keymap, command.action.as_ref());
-                    (!chips.is_empty()).then(|| Rc::from(chips))
-                })
-                .collect();
-        }
-        self.files = files;
-        self.root = root;
-        self.symbol_doc = symbol_doc;
-        self.mode = mode;
+        self.command_chips = self.commands.iter().map(|command| keys_for(command.action.as_ref(), cx)).collect();
+        self.context = Some(context);
+        self.find_package(cx);
+        self.start = Start {
+            project: None,
+            new_branch: true,
+            permission: tasks::default_permission(cx),
+            model: tasks::default_model(cx),
+        };
+        self.chip = None;
+        self.symbols.clear();
+        self.symbols_query.clear();
+        self.symbols_note = None;
+        self.stop_contents();
+        let prefix = mode.prefix();
         self.input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.set_placeholder(mode.placeholder(), window, cx);
+            input.set_value(prefix, window, cx);
+            input.set_placeholder("", window, cx);
         });
-        self.load_symbols(true, cx);
-        self.rebuild("");
-        self.restart_reveal();
-
-        if self.phase != Phase::Open {
-            if self.phase == Phase::Closed {
-                self.generation = self.generation.wrapping_add(1);
-            }
-            self.phase = Phase::Open;
-            self.close_task = None;
+        if !self.open {
+            self.open = true;
             self.restore_focus = window.focused(cx);
         }
+        self.query_changed(cx);
         self.input.read(cx).focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    /// Whether the sheet is open (not closed and not sinking away).
     pub fn is_open(&self) -> bool {
-        self.phase == Phase::Open
+        self.open
     }
 
-    /// Close the sheet and give focus back to where it was. Does nothing
-    /// when it is not open. Emits [`PaletteEvent::Dismissed`].
+    /// Close and give focus back to where it was. Emits
+    /// [`PaletteEvent::Dismissed`].
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.phase != Phase::Open {
+        if !self.open {
             return;
         }
-        self.phase = Phase::Closing;
-        self.hovered_tab = None;
+        self.open = false;
+        self.chip = None;
+        self.symbols_task = Task::ready(());
+        self.stop_contents();
         match self.restore_focus.take() {
             Some(focus) => focus.focus(window, cx),
             None => window.blur(cx),
         }
-
-        let settle = if cx.reduce_motion() {
-            Duration::ZERO
-        } else {
-            let start = SpringState {
-                position: 1.,
-                velocity: 0.,
-            };
-            motion::duration(motion::spring_pop().settle_time(start, 0., SPRING_EPSILON), cx)
-        };
-        self.close_task = Some(cx.spawn(async move |this, cx| {
-            if !settle.is_zero() {
-                cx.background_executor().timer(settle).await;
-            }
-            let _ = this.update(cx, |this, cx| {
-                if this.phase == Phase::Closing {
-                    this.phase = Phase::Closed;
-                    this.close_task = None;
-                    cx.notify();
-                }
-            });
-        }));
         cx.emit(PaletteEvent::Dismissed);
         cx.notify();
     }
 
-    /// The sheet's text input, for the flight bar to show while the sheet is
-    /// open. It carries the sheet's keys: ↑/↓ move the selection, Tab and
-    /// Shift+Tab switch tabs, Enter runs the selection and Esc closes.
+    /// The field's input, for the top bar while open. It carries the
+    /// dropdown's keys: ↑/↓ move, Enter runs (Ctrl Enter beside, or starts
+    /// and opens), Tab asks AI, Esc closes, and the chords right after
+    /// Ctrl K ([`CHORDS`]) run theirs.
     pub fn input_element(&self) -> AnyElement {
-        let up = self.this.clone();
-        let down = self.this.clone();
-        let next_tab = self.this.clone();
-        let previous_tab = self.this.clone();
-        let escape = self.this.clone();
+        let (up, down, tab, escape, keys) =
+            (self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone());
         div()
-            .id("dove-flight-sheet-input")
+            .id("dove-ctrl-k-input")
             .key_context(KEY_CONTEXT)
             .relative()
             .flex_1()
             .min_w_0()
-            .text_size(px(14.))
-            // Capture, so the input's own up/down/tab handling never sees
-            // these keys while the sheet is open.
             .capture_action(move |_: &MoveUp, _, cx| {
-                if let Some(palette) = up.upgrade() {
-                    cx.stop_propagation();
-                    palette.update(cx, |palette, cx| palette.select_by(-1, cx));
-                }
+                cx.stop_propagation();
+                let _ = up.update(cx, |palette, cx| palette.select_by(-1, cx));
             })
             .capture_action(move |_: &MoveDown, _, cx| {
-                if let Some(palette) = down.upgrade() {
-                    cx.stop_propagation();
-                    palette.update(cx, |palette, cx| palette.select_by(1, cx));
-                }
+                cx.stop_propagation();
+                let _ = down.update(cx, |palette, cx| palette.select_by(1, cx));
             })
             .capture_action(move |_: &IndentInline, window, cx| {
-                if let Some(palette) = next_tab.upgrade() {
-                    cx.stop_propagation();
-                    palette.update(cx, |palette, cx| palette.cycle_tab(1, window, cx));
-                }
+                cx.stop_propagation();
+                let _ = tab.update(cx, |palette, cx| palette.tab(window, cx));
             })
-            .capture_action(move |_: &OutdentInline, window, cx| {
-                if let Some(palette) = previous_tab.upgrade() {
-                    cx.stop_propagation();
-                    palette.update(cx, |palette, cx| palette.cycle_tab(-1, window, cx));
-                }
+            .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+                let Some(chord) = chord(&event.keystroke) else { return };
+                let _ = keys.update(cx, |palette, cx| {
+                    if palette.query(cx).is_empty() {
+                        cx.stop_propagation();
+                        palette.chord(chord, window, cx);
+                    }
+                });
             })
             .on_action(move |_: &Escape, window, cx| {
-                let _ = escape.update(cx, |palette, cx| palette.close(window, cx));
+                let _ = escape.update(cx, |palette, cx| {
+                    if palette.chip.take().is_some() {
+                        cx.notify();
+                    } else {
+                        palette.close(window, cx);
+                    }
+                });
             })
-            .child(Input::new(&self.input).appearance(false).text_size(px(14.)))
-            .child(bounds_probe(self.input_bounds.clone()))
+            // The field's padding is the bar's: none of the input's own.
+            .child(Input::new(&self.input).appearance(false).px_0().text_size(px(12.5)))
             .into_any_element()
     }
 
-    fn on_input_event(
-        &mut self,
-        _: &Entity<InputState>,
-        event: &InputEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn query(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    fn on_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             InputEvent::Change => {
-                let query = self.input.read(cx).value();
-                // The project's symbols are the servers' to find.
-                if self.mode == PaletteMode::ProjectSymbols {
-                    self.load_symbols(false, cx);
-                }
-                self.rebuild(&query);
+                self.chip = None;
+                self.query_changed(cx);
                 cx.notify();
             }
-            InputEvent::PressEnter { .. } => self.confirm(window, cx),
+            InputEvent::PressEnter { secondary, .. } => self.confirm(*secondary, window, cx),
             _ => {}
         }
     }
 
-    fn restart_reveal(&mut self) {
-        self.reveal = self.reveal.wrapping_add(1);
-        self.revealed_at = Instant::now();
-    }
-
-    fn set_mode(&mut self, mode: PaletteMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.phase != Phase::Open {
-            return;
-        }
-        if self.mode != mode {
-            self.mode = mode;
-            let query = self.input.read(cx).value();
-            self.input
-                .update(cx, |input, cx| input.set_placeholder(mode.placeholder(), window, cx));
-            self.load_symbols(true, cx);
-            self.rebuild(&query);
-            self.restart_reveal();
-        }
-        self.input.read(cx).focus_handle(cx).focus(window, cx);
-        cx.notify();
-    }
-
-    fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let count = PaletteMode::TABS.len() as isize;
-        let next = (self.mode.index() as isize + delta).rem_euclid(count) as usize;
-        self.set_mode(PaletteMode::TABS[next], window, cx);
-    }
-
-    /// Ask for what the shown Symbols tab lists: the file's symbols once,
-    /// the project's for the query (after a pause in typing). On another
-    /// tab, forget them. `entered`: the tab was just shown, so what is
-    /// listed is another tab's.
-    fn load_symbols(&mut self, entered: bool, cx: &mut Context<Self>) {
-        match self.mode {
-            PaletteMode::Symbols => {
-                self.set_symbols(Vec::new(), String::new());
-                let Some(doc) = self.symbol_doc.clone() else {
-                    self.symbols_note = Some("Open a file with a language server to list its symbols".into());
-                    self.symbols_task = Task::ready(());
-                    return;
-                };
-                if !doc.has_symbols(cx) {
-                    let server = doc.server_name(cx).unwrap_or("The language server");
-                    let why = if doc.status_label(cx).is_some() { "doesn't list this file's symbols" } else { "isn't running" };
-                    self.symbols_note = Some(format!("{server} {why}").into());
-                    self.symbols_task = Task::ready(());
-                    return;
-                }
-                self.symbols_note = Some("Asking the language server…".into());
-                let symbols = doc.symbols(cx);
-                self.symbols_task = cx.spawn(async move |this, cx| {
-                    let symbols = symbols.await;
-                    let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, String::new(), cx));
-                });
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        match kind_of(&query) {
+            Kind::FileSymbols => self.load_file_symbols(cx),
+            Kind::ProjectSymbols => self.load_project_symbols(query.trim_start()[1..].trim().to_string(), cx),
+            Kind::Name => {
+                self.load_project_symbols(query.trim().to_string(), cx);
+                self.load_contents(query.trim().to_string(), cx);
             }
-            PaletteMode::ProjectSymbols => {
-                let query = self.input.read(cx).value().trim().to_owned();
-                if entered {
-                    self.set_symbols(Vec::new(), String::new());
-                    self.symbols_note = Some("Asking the language servers…".into());
-                }
-                self.symbols_task = cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
-                    let Ok(request) = this.update(cx, |this, cx| lsp::project_symbols(&this.root, &query, cx)) else {
-                        return;
-                    };
-                    let symbols = match request {
-                        Some(request) => request.await,
-                        None => Err(anyhow::anyhow!(
-                            "No running language server finds symbols by name: open one of the project's files first"
-                        )),
-                    };
-                    let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, query, cx));
-                });
+            Kind::Sentence => {
+                let words = keywords(&query);
+                self.load_project_symbols(words.first().cloned().unwrap_or_default(), cx);
             }
-            PaletteMode::All | PaletteMode::Files | PaletteMode::Commands => {
-                self.set_symbols(Vec::new(), String::new());
-                self.symbols_note = None;
+            Kind::Home | Kind::Commands => {
                 self.symbols_task = Task::ready(());
             }
         }
+        self.rebuild(cx);
     }
 
-    fn set_symbols(&mut self, symbols: Vec<Symbol>, query: String) {
-        self.symbol_keys = symbols
+    fn load_file_symbols(&mut self, cx: &mut Context<Self>) {
+        if self.symbols_query == "@" {
+            return;
+        }
+        self.symbols.clear();
+        self.symbols_query = "@".into();
+        let Some(doc) = self.context.as_ref().and_then(|context| context.symbol_doc.clone()) else {
+            self.symbols_note = Some("Open a file with a language server to list its symbols".into());
+            return;
+        };
+        if !doc.has_symbols(cx) {
+            self.symbols_note = Some(format!("{} doesn't list this file's symbols", doc.server_name(cx).unwrap_or("Its language server")).into());
+            return;
+        }
+        self.symbols_note = Some("Asking the language server…".into());
+        let symbols = doc.symbols(cx);
+        self.symbols_task = cx.spawn(async move |this, cx| {
+            let symbols = symbols.await;
+            let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, "@".into(), cx));
+        });
+    }
+
+    fn load_project_symbols(&mut self, query: String, cx: &mut Context<Self>) {
+        if query.is_empty() {
+            self.symbols.clear();
+            self.symbols_query.clear();
+            self.symbols_note = Some("Type a name to find it in the project".into());
+            return;
+        }
+        if query == self.symbols_query {
+            return;
+        }
+        let Some(root) = self.context.as_ref().map(|context| context.root.clone()) else { return };
+        self.symbols_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
+            let Ok(request) = this.update(cx, |_, cx| lsp::project_symbols(&root, &query, cx)) else {
+                return;
+            };
+            let symbols = match request {
+                Some(request) => request.await,
+                None => Err(anyhow::anyhow!("No running language server finds symbols by name: open one of the project's files first")),
+            };
+            let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, query, cx));
+        });
+    }
+
+    fn symbols_loaded(&mut self, symbols: anyhow::Result<Vec<Symbol>>, query: String, cx: &mut Context<Self>) {
+        self.symbols_note = match &symbols {
+            Err(err) => Some(lsp::error_text(err).into()),
+            Ok(symbols) if symbols.is_empty() => Some("No symbols match".into()),
+            Ok(_) => None,
+        };
+        self.symbols = symbols.unwrap_or_default();
+        self.symbols_query = query;
+        self.rebuild(cx);
+        cx.notify();
+    }
+
+    /// Look for `query` in the text of the project's files once typing
+    /// pauses: the Files group's rows found by what they say.
+    fn load_contents(&mut self, query: String, cx: &mut Context<Self>) {
+        if query == self.contents_query {
+            return;
+        }
+        self.stop_contents();
+        self.contents_query = query.clone();
+        let Some(context) = self.context.as_ref() else { return };
+        let Ok(Some(re)) = find::matcher(&query, find::Options::default()) else { return };
+        let (root, files, cancel) = (context.root.clone(), context.files.clone(), self.contents_cancel.clone());
+        self.contents_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
+            let found = cx.background_executor().spawn(async move { text_matches(&root, &files, &re, PER_GROUP, &cancel) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.contents_query == query {
+                    this.contents = found;
+                    this.rebuild(cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    /// Drop what the last text search found, and stop it if it still runs.
+    fn stop_contents(&mut self) {
+        self.contents_cancel.store(true, Ordering::Relaxed);
+        self.contents_cancel = Arc::default();
+        self.contents_task = Task::ready(());
+        self.contents.clear();
+        self.contents_query.clear();
+    }
+
+    /// Find the package of the file in front (Run tests · dove-git) when the
+    /// test store doesn't know the project yet.
+    fn find_package(&mut self, cx: &mut Context<Self>) {
+        let Some(context) = self.context.as_ref() else { return };
+        let Some(file) = context.active.clone() else { return };
+        if self.package.as_ref().is_some_and(|(known, ..)| *known == file)
+            || test_panes::store::read_store(cx).and_then(|store| store.package_of(&file)).is_some()
+        {
+            return;
+        }
+        let root = context.root.clone();
+        let custom = test_panes::store::custom_config(&root);
+        self.package_task = cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move { package_in(&root, custom.as_ref(), &file).map(|(key, package)| (file, key, package)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if found.is_some() {
+                    this.package = found;
+                    this.rebuild(cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
+    // The lists.
+
+    fn rebuild(&mut self, cx: &App) {
+        let query = self.query(cx);
+        let entries = match kind_of(&query) {
+            Kind::Home => self.home(cx),
+            Kind::Name => self.found(query.trim(), cx),
+            Kind::Sentence => self.sentence(query.trim(), cx),
+            Kind::Commands => self.commands_list(query.trim_start()[1..].trim(), cx),
+            Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_list(query.trim_start()[1..].trim()),
+        };
+        self.selectable = entries.iter().enumerate().filter(|(_, entry)| entry.selectable()).map(|(ix, _)| ix).collect();
+        // A name starts on the best match, not on Ask AI (Tab asks).
+        self.selected = match kind_of(&query) {
+            Kind::Name if self.selectable.len() > 1 => 1,
+            _ => 0,
+        };
+        self.entries = entries;
+        self.scroll.scroll_to_item(0);
+    }
+
+    fn file_row(&self, relative: &str, extra: Option<String>) -> Row {
+        let (name, dir) = match relative.rsplit_once('/') {
+            Some((dir, name)) => (name.to_string(), Some(short_dir(dir).to_string())),
+            None => (relative.to_string(), None),
+        };
+        let new = self.context.as_ref().is_some_and(|context| context.new_files.contains(relative));
+        let detail = [dir, new.then(|| "new".to_string()), extra].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        Row {
+            glyph: Glyph::File(name.clone()),
+            label: name.into(),
+            ai: false,
+            detail: (!detail.is_empty()).then(|| detail.into()),
+            keys: None,
+            allow: None,
+            disabled: false,
+            run: Run::File(relative.to_string()),
+        }
+    }
+
+    fn task_row(task: &TaskSummary, detail: String) -> Row {
+        Row {
+            glyph: Glyph::Icon(IconName::Sparkles, 13., Ink::Ai),
+            label: task.title.clone(),
+            ai: false,
+            detail: Some(detail.into()),
+            keys: None,
+            allow: None,
+            disabled: false,
+            run: Run::Task(task.session.clone()),
+        }
+    }
+
+    fn command_row(&self, ix: usize) -> Row {
+        let command = &self.commands[ix];
+        let disabled = command.unavailable.is_some();
+        Row {
+            glyph: Glyph::Icon(command.icon, 15., Ink::Secondary),
+            label: command.label.clone(),
+            ai: false,
+            detail: command.unavailable.clone().or_else(|| command.detail.clone()),
+            keys: if disabled { None } else { self.command_chips.get(ix).cloned().flatten() },
+            allow: None,
+            disabled,
+            run: Run::Command(ix),
+        }
+    }
+
+    fn symbol_row(&self, ix: usize) -> Row {
+        let symbol = &self.symbols[ix];
+        let root = self.context.as_ref().map(|context| context.root.as_path());
+        Row {
+            glyph: Glyph::Icon(IconName::Braces, 12., Ink::Secondary),
+            label: symbol.name.clone().into(),
+            ai: false,
+            detail: Some(symbol_detail(symbol, root).into()),
+            keys: None,
+            allow: None,
+            disabled: false,
+            run: Run::Symbol(ix),
+        }
+    }
+
+    /// Just opened: what needs you, where you were, what you run often.
+    fn home(&self, cx: &App) -> Vec<Entry> {
+        let mut entries = Vec::new();
+        let tasks = tasks::tasks(cx);
+        let needs: Vec<&TaskSummary> = tasks.iter().filter(|task| task.request.is_some()).collect();
+        if !needs.is_empty() {
+            entries.push(Entry::Section("Needs you".into()));
+            for task in needs {
+                let Some(request) = &task.request else { continue };
+                let role = task.agents.iter().find(|agent| agent.activity.as_ref() == "needs you").map_or(Role::Ai, |agent| agent.role);
+                entries.push(Entry::Row(Row {
+                    glyph: Glyph::Role(role),
+                    label: request_label(role, request).into(),
+                    ai: false,
+                    detail: Some(task.title.clone()),
+                    keys: None,
+                    allow: Some((task.session.clone(), request.id.clone())),
+                    disabled: false,
+                    run: Run::Task(task.session.clone()),
+                }));
+            }
+        }
+        // Files you had in front and tasks by their latest activity.
+        let mut recent: Vec<Entry> = Vec::new();
+        if let Some(context) = &self.context {
+            let files: Vec<String> = context
+                .recent
+                .iter()
+                .filter_map(|path| relative(&context.root, path))
+                .take(RECENT_ROWS)
+                .collect();
+            let mut tasks_seen = tasks
+                .iter()
+                .filter(|task| task.column != Column::Done)
+                .take(1)
+                .map(|task| {
+                    let (done, all) = task.progress();
+                    let detail = if all > 0 { format!("task · {done} of {all} steps") } else { "task".to_string() };
+                    Entry::Row(Self::task_row(task, detail))
+                });
+            for (ix, file) in files.iter().enumerate() {
+                recent.push(Entry::Row(self.file_row(file, None)));
+                // The task you were on sits after the file you were in.
+                if ix == 0
+                    && let Some(task) = tasks_seen.next()
+                {
+                    recent.push(task);
+                }
+            }
+            recent.extend(tasks_seen);
+            recent.truncate(RECENT_ROWS);
+        }
+        if !recent.is_empty() {
+            entries.push(Entry::Section("Where you were".into()));
+            entries.extend(recent);
+        }
+        let often = often(&self.commands);
+        if !often.is_empty() {
+            entries.push(Entry::Section("Often".into()));
+            for ix in often.into_iter().take(OFTEN_ROWS) {
+                entries.push(Entry::Row(self.often_row(ix, cx)));
+            }
+        }
+        entries
+    }
+
+    /// An Often row. Run tests names the package of the file in front, and
+    /// runs just that package's tests.
+    fn often_row(&self, ix: usize, cx: &App) -> Row {
+        let mut row = self.command_row(ix);
+        if !row.disabled
+            && self.commands[ix].action.name() == actions::TestProject.name()
+            && let Some((key, package)) = self.active_package(cx)
+        {
+            row.detail = Some(package.clone().into());
+            row.run = Run::PackageTests(ix, key, package);
+        }
+        row
+    }
+
+    /// The test project (its key) and package the file in front is in: the
+    /// test store's, else what the manifests said.
+    fn active_package(&self, cx: &App) -> Option<(String, String)> {
+        let file = self.context.as_ref()?.active.as_deref()?;
+        test_panes::store::read_store(cx).and_then(|store| store.package_of(file)).or_else(|| {
+            let (known, key, package) = self.package.as_ref()?;
+            (known == file).then(|| (key.clone(), package.clone()))
+        })
+    }
+
+    /// Typing a name: Ask AI, then what matches by kind.
+    fn found(&self, query: &str, cx: &App) -> Vec<Entry> {
+        let mut entries = vec![Entry::Row(self.ask_row(format!("Ask AI about “{query}”"), cx))];
+        if let Some(context) = &self.context {
+            let contents: Vec<&(String, String)> =
+                if self.contents_query == query { self.contents.iter().collect() } else { Vec::new() };
+            // A file found by its text keeps a row when there is one.
+            let by_name = if contents.is_empty() { PER_GROUP } else { PER_GROUP - 1 };
+            let files = fuzzy::rank_scored(query, context.files.iter().map(String::as_str), true, by_name);
+            let named: Vec<&str> = files.iter().map(|hit| context.files[hit.ix].as_str()).collect();
+            let by_text: Vec<&(String, String)> =
+                contents.into_iter().filter(|(file, _)| !named.contains(&file.as_str())).take(PER_GROUP - named.len()).collect();
+            if !named.is_empty() || !by_text.is_empty() {
+                entries.push(Entry::Section("Files".into()));
+                for file in named {
+                    entries.push(Entry::Row(self.file_row(file, None)));
+                }
+                for (file, word) in by_text {
+                    entries.push(Entry::Row(self.file_row(file, Some(format!("“{word}”")))));
+                }
+            }
+        }
+        if self.symbols_query == query && !self.symbols.is_empty() {
+            entries.push(Entry::Section("Symbols".into()));
+            entries.extend((0..self.symbols.len()).take(PER_GROUP).map(|ix| Entry::Row(self.symbol_row(ix))));
+        }
+        let tasks: Vec<TaskSummary> = tasks::tasks(cx).into_iter().filter(|task| tasks::matches(task, query, cx)).take(PER_GROUP).collect();
+        if !tasks.is_empty() {
+            entries.push(Entry::Section("Tasks".into()));
+            for task in &tasks {
+                entries.push(Entry::Row(Self::task_row(task, task_state(task))));
+            }
+        }
+        let ranked = listed_commands(&self.commands, &self.command_keys, query);
+        let (settings, others): (Vec<&fuzzy::Hit>, Vec<&fuzzy::Hit>) = ranked
+            .iter()
+            .filter(|hit| hit.score > 0 && self.commands[hit.ix].unavailable.is_none())
+            .partition(|hit| is_setting(&self.commands[hit.ix]));
+        if !settings.is_empty() {
+            entries.push(Entry::Section("Settings".into()));
+            entries.extend(settings.into_iter().take(PER_GROUP).map(|hit| Entry::Row(self.setting_row(hit.ix))));
+        }
+        if !others.is_empty() {
+            entries.push(Entry::Section("Commands".into()));
+            entries.extend(others.into_iter().take(PER_GROUP).map(|hit| Entry::Row(self.command_row(hit.ix))));
+        }
+        entries
+    }
+
+    fn setting_row(&self, ix: usize) -> Row {
+        let mut row = self.command_row(ix);
+        row.glyph = Glyph::Icon(IconName::Settings, 19., Ink::Secondary);
+        row
+    }
+
+    /// The row that asks AI: in the chat you're in, else a new task.
+    fn ask_row(&self, label: String, cx: &App) -> Row {
+        let detail = agents_panel::shown_task(cx).map(|task| SharedString::from(format!("in {}", task.title)));
+        Row {
+            glyph: Glyph::Icon(IconName::Sparkles, 13., Ink::Ai),
+            label: label.into(),
+            ai: true,
+            detail: detail.or_else(|| Some("a new task".into())),
+            keys: Some("Tab".into()),
+            allow: None,
+            disabled: false,
+            run: Run::Ask,
+        }
+    }
+
+    /// Typing a sentence: start a task with it, ask in this chat, and what
+    /// might be related.
+    fn sentence(&self, query: &str, cx: &App) -> Vec<Entry> {
+        let mut entries = vec![Entry::Start];
+        if let Some(task) = agents_panel::shown_task(cx) {
+            entries.push(Entry::Row(Row {
+                glyph: Glyph::Icon(IconName::Sparkles, 13., Ink::Ai),
+                label: format!("Ask in {}", task.title).into(),
+                ai: true,
+                detail: Some("the chat you're in".into()),
+                keys: Some("Tab".into()),
+                allow: None,
+                disabled: false,
+                run: Run::Ask,
+            }));
+        }
+        let words = keywords(query);
+        let mut related: Vec<Entry> = Vec::new();
+        if let Some(context) = &self.context {
+            let mut seen = HashSet::new();
+            for word in &words {
+                for hit in fuzzy::rank_scored(word, context.files.iter().map(String::as_str), true, 1) {
+                    if hit.score > 0 && seen.insert(hit.ix) {
+                        related.push(Entry::Row(self.file_row(&context.files[hit.ix], None)));
+                    }
+                }
+                if !related.is_empty() {
+                    break;
+                }
+            }
+        }
+        if words.first().is_some_and(|word| *word == self.symbols_query)
+            && let Some(ix) = (0..self.symbols.len()).next()
+        {
+            related.push(Entry::Row(self.symbol_row(ix)));
+        }
+        let tasks = tasks::tasks(cx);
+        if let Some(task) = tasks.iter().find(|task| words.iter().any(|word| tasks::matches(task, word, cx))) {
+            related.push(Entry::Row(Self::task_row(task, task_state(task))));
+        }
+        if !related.is_empty() {
+            entries.push(Entry::Section("Might be related".into()));
+            entries.extend(related);
+        }
+        let _ = query;
+        entries
+    }
+
+    /// `>`: every command, grouped.
+    fn commands_list(&self, query: &str, _: &App) -> Vec<Entry> {
+        let ranked = listed_commands(&self.commands, &self.command_keys, query);
+        let mut groups: Vec<actions::CommandGroup> = Vec::new();
+        for hit in &ranked {
+            let group = self.commands[hit.ix].group;
+            if !groups.contains(&group) {
+                groups.push(group);
+            }
+        }
+        let mut entries = Vec::new();
+        for group in groups {
+            entries.push(Entry::Section(group.label().into()));
+            for hit in ranked.iter().filter(|hit| self.commands[hit.ix].group == group).take(PREFIX_ROWS) {
+                entries.push(Entry::Row(self.command_row(hit.ix)));
+            }
+        }
+        entries
+    }
+
+    /// `@` and `#`: symbols, best match first.
+    fn symbols_list(&self, query: &str) -> Vec<Entry> {
+        let keys: Vec<String> = self
+            .symbols
             .iter()
             .map(|symbol| match &symbol.container {
                 Some(container) => format!("{} {container}", symbol.name),
                 None => symbol.name.clone(),
             })
             .collect();
-        self.symbols = symbols;
-        self.symbols_query = query;
-    }
-
-    /// The language servers answered for `query`.
-    fn symbols_loaded(&mut self, symbols: anyhow::Result<Vec<Symbol>>, query: String, cx: &mut Context<Self>) {
-        self.symbols_note = match &symbols {
-            Err(err) => Some(lsp::error_text(err).into()),
-            Ok(symbols) if !symbols.is_empty() => None,
-            Ok(_) if self.mode == PaletteMode::Symbols => Some("No symbols in this file".into()),
-            Ok(_) if query.is_empty() => Some("Type a name to find it in the project".into()),
-            Ok(_) => Some("No matches".into()),
-        };
-        self.set_symbols(symbols.unwrap_or_default(), query);
-        let query = self.input.read(cx).value();
-        self.rebuild(&query);
-        cx.notify();
-    }
-
-    /// The rows of a Symbols tab: the symbols matching `query`, best first
-    /// (an empty query keeps the servers' order).
-    fn rebuild_symbols(&mut self, query: &str) {
-        let candidates = self.symbols.iter().zip(&self.symbol_keys).map(|(symbol, key)| (symbol.name.as_str(), key.as_str()));
-        let mut listed: Vec<usize> =
-            fuzzy::rank_labeled(query, candidates, LISTED_SYMBOLS).into_iter().map(|hit| hit.ix).collect();
+        let hits = fuzzy::rank_labeled(query, self.symbols.iter().zip(&keys).map(|(symbol, key)| (symbol.name.as_str(), key.as_str())), PREFIX_ROWS);
+        let mut entries = Vec::new();
+        if !hits.is_empty() {
+            entries.push(Entry::Section(if self.symbols_query == "@" { "In this file" } else { "In the project" }.into()));
+        }
+        let mut listed: Vec<usize> = hits.into_iter().map(|hit| hit.ix).collect();
         // What the servers found for this very query and dove's matching
         // would not have: theirs to judge.
-        if self.mode == PaletteMode::ProjectSymbols && query == self.symbols_query {
-            let mut found = vec![false; self.symbols.len()];
-            listed.iter().for_each(|ix| found[*ix] = true);
-            listed.extend((0..self.symbols.len()).filter(|ix| !found[*ix]).take(LISTED_SYMBOLS - listed.len()));
+        if self.symbols_query == query {
+            let found: HashSet<usize> = listed.iter().copied().collect();
+            listed.extend((0..self.symbols.len()).filter(|ix| !found.contains(ix)).take(PREFIX_ROWS.saturating_sub(found.len())));
         }
-        let mut rows = Vec::with_capacity(listed.len() + 1);
-        if !listed.is_empty() {
-            rows.push(Row::Header(if self.mode == PaletteMode::Symbols { "In this file" } else { "In the project" }));
-        }
-        let mut selectable = Vec::with_capacity(listed.len());
-        for ix in listed {
-            let symbol = &self.symbols[ix];
-            selectable.push(rows.len());
-            rows.push(Row::Item(Item {
-                target: Target::Symbol { ix, icon: symbol_icon(symbol) },
-                slot: selectable.len() - 1,
-                label: SharedString::from(symbol.name.clone()),
-                detail: Some(symbol_detail(symbol, &self.root, self.mode == PaletteMode::ProjectSymbols).into()),
-                chips: None,
-                disabled: false,
-            }));
-        }
-        self.count_label = match selectable.len() {
-            1 => SharedString::new_static("1 result"),
-            n => SharedString::from(format!("{n} results")),
-        };
-        self.list.reset(rows.len());
-        self.rows = Rc::new(rows);
-        self.selectable = selectable;
-        self.selected = 0;
+        entries.extend(listed.into_iter().map(|ix| Entry::Row(self.symbol_row(ix))));
+        entries
     }
 
-    fn rebuild(&mut self, query: &str) {
-        let query = query.trim();
-        if self.mode.lists_symbols() {
-            self.rebuild_symbols(query);
-            return;
-        }
-        let mut rows = Vec::new();
-        let mut selectable = Vec::new();
-        let mut push_item = |rows: &mut Vec<Row>, mut item: Item| {
-            if !item.disabled {
-                item.slot = selectable.len();
-                selectable.push(rows.len());
-            }
-            rows.push(Row::Item(item));
-        };
-
-        // The AI-first row leads the All tab whenever there is a query.
-        let ask = self
-            .ask_agent
-            .as_ref()
-            .filter(|_| self.mode == PaletteMode::All && !query.is_empty());
-        if let Some(agent) = ask {
-            push_item(
-                &mut rows,
-                Item {
-                    target: Target::Ask,
-                    slot: 0,
-                    label: SharedString::from(format!("Ask {agent}: {query}")),
-                    detail: None,
-                    chips: None,
-                    disabled: false,
-                },
-            );
-        }
-        // Whether a command label or a file matched, so Enter picks that
-        // rather than the Ask row.
-        let better_match;
-
-        let files = if self.mode == PaletteMode::Files || (self.mode == PaletteMode::All && !query.is_empty()) {
-            let limit = if self.mode == PaletteMode::Files {
-                FINDER_FILES
-            } else {
-                ALL_FILES
-            };
-            fuzzy::rank_scored(query, self.files.iter().map(String::as_str), true, limit)
-        } else {
-            Vec::new()
-        };
-        let push_files = |rows: &mut Vec<Row>, push_item: &mut dyn FnMut(&mut Vec<Row>, Item)| {
-            if files.is_empty() {
-                return;
-            }
-            rows.push(Row::Header("Files"));
-            for file in &files {
-                let ix = file.ix;
-                let relative = self.files[ix].as_str();
-                let (label, detail) = match relative.rsplit_once('/') {
-                    Some((dir, name)) => (
-                        SharedString::from(name.to_string()),
-                        Some(SharedString::from(dir.to_string())),
-                    ),
-                    None => (SharedString::from(relative.to_string()), None),
-                };
-                push_item(
-                    rows,
-                    Item {
-                        target: Target::File(ix),
-                        slot: 0,
-                        label,
-                        detail,
-                        chips: None,
-                        disabled: false,
-                    },
-                );
-            }
-        };
-
-        if self.mode == PaletteMode::Files {
-            better_match = !files.is_empty();
-            push_files(&mut rows, &mut push_item);
-        } else {
-            let ranked = listed_commands(&self.commands, &self.command_keys, query);
-            // Groups come in the order of their best entry and entries in
-            // rank order, so the first row is the best match (an empty query
-            // keeps the declared order). In All the files follow the first
-            // group, or lead when the best file beats the best command.
-            let mut groups: Vec<actions::CommandGroup> = Vec::new();
-            for hit in &ranked {
-                let group = self.commands[hit.ix].group;
-                if !groups.contains(&group) {
-                    groups.push(group);
-                }
-            }
-            let files_first = files
-                .first()
-                .is_some_and(|file| ranked.first().is_none_or(|command| file.score > command.score));
-            better_match = !files.is_empty()
-                || ranked
-                    .iter()
-                    .find(|hit| self.commands[hit.ix].unavailable.is_none())
-                    .is_some_and(|hit| hit.score > 0);
-            let mut files_placed = self.mode != PaletteMode::All;
-            if !files_placed && files_first {
-                push_files(&mut rows, &mut push_item);
-                files_placed = true;
-            }
-            for group in groups {
-                rows.push(Row::Header(group.label()));
-                for hit in &ranked {
-                    let ix = hit.ix;
-                    let command = &self.commands[ix];
-                    if command.group != group {
-                        continue;
-                    }
-                    let disabled = command.unavailable.is_some();
-                    push_item(
-                        &mut rows,
-                        Item {
-                            target: Target::Command {
-                                ix,
-                                icon: command.icon,
-                                flock: command.action.partial_eq(&actions::NewAgent),
-                            },
-                            slot: usize::MAX,
-                            label: command.label.clone(),
-                            detail: command.unavailable.clone().or_else(|| command.detail.clone()),
-                            chips: if disabled { None } else { self.command_chips.get(ix).cloned().flatten() },
-                            disabled,
-                        },
-                    );
-                }
-                if !files_placed {
-                    push_files(&mut rows, &mut push_item);
-                    files_placed = true;
-                }
-            }
-            if !files_placed {
-                push_files(&mut rows, &mut push_item);
-            }
-        }
-
-        let matched = selectable.len();
-        self.count_label = match matched {
-            1 => SharedString::new_static("1 result"),
-            n => SharedString::from(format!("{n} results")),
-        };
-        self.list.reset(rows.len());
-        self.rows = Rc::new(rows);
-        self.selectable = selectable;
-        // Start on the best match; the Ask row when nothing better matched.
-        self.selected = usize::from(ask.is_some() && better_match);
-    }
+    // Keys and running.
 
     fn select_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.phase != Phase::Open || self.selectable.is_empty() {
+        if !self.open || self.selectable.is_empty() {
             return;
         }
         let count = self.selectable.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(count) as usize;
-        let row = self.selectable[self.selected];
-        if self.selected == 0 {
-            self.list.scroll_to_reveal_item(0);
-        } else {
-            self.list.scroll_to_reveal_item(row);
-            // Moving up into a group shows its header too.
-            if delta < 0 && matches!(self.rows.get(row - 1), Some(Row::Header(_))) {
-                self.list.scroll_to_reveal_item(row - 1);
-            }
-        }
+        let entry = self.selectable[self.selected];
+        // Moving up into a group shows its header too.
+        let reveal = if entry > 0 && matches!(self.entries.get(entry - 1), Some(Entry::Section(_))) { entry - 1 } else { entry };
+        self.scroll.scroll_to_item(reveal);
         cx.notify();
     }
 
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.phase != Phase::Open {
-            return;
+    /// Tab: ask AI about the query (in the chat you're in).
+    fn tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx);
+        if matches!(kind_of(&query), Kind::Name | Kind::Sentence) {
+            self.run(Run::Ask, false, window, cx);
         }
-        let Some(Row::Item(item)) = self
-            .selectable
-            .get(self.selected)
-            .and_then(|row| self.rows.get(*row))
-        else {
+    }
+
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.selectable.get(self.selected).and_then(|ix| self.entries.get(*ix)) else {
             return;
         };
-        enum Run {
-            Action(Box<dyn Action>),
-            Open(PathBuf),
-            Symbol(Symbol),
-            Ask(String),
-        }
-        let run = match item.target {
-            Target::Command { ix, .. } => Run::Action(self.commands[ix].action.boxed_clone()),
-            Target::File(ix) => Run::Open(
-                self.root
-                    .join(self.files[ix].replace('/', std::path::MAIN_SEPARATOR_STR)),
-            ),
-            Target::Symbol { ix, .. } => Run::Symbol(self.symbols[ix].clone()),
-            Target::Ask => Run::Ask(self.input.read(cx).value().trim().to_string()),
+        let run = match entry {
+            Entry::Row(row) => row.run.clone(),
+            Entry::Start => Run::Start,
+            Entry::Section(_) => return,
         };
-        // Closing gives focus back to the pane first, so the entry, run after
+        self.run(run, secondary, window, cx);
+    }
+
+    /// Run a chord after Ctrl K: close, so focus is back where Ctrl K was
+    /// pressed (the editor, for Format selection), then run it there.
+    fn chord(&mut self, chord: Chord, window: &mut Window, cx: &mut Context<Self>) {
+        self.close(window, cx);
+        let workspace = self.workspace.clone();
+        window.defer(cx, move |window, cx| match chord {
+            Chord::Shortcuts => {
+                let _ = workspace.update(cx, |workspace, cx| {
+                    let popups = workspace.shell_popups().clone();
+                    popups.update(cx, |popups, cx| popups.show(crate::shell::Popup::Shortcuts, window, cx));
+                });
+            }
+            Chord::Action(make) => window.dispatch_action(make(), cx),
+        });
+    }
+
+    /// Run `run` (`secondary`: Ctrl Enter, beside or start and open).
+    fn run(&mut self, run: Run, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.query(cx).trim().to_string();
+        if let Run::Command(ix) | Run::PackageTests(ix, ..) = &run {
+            note_often(&self.commands[*ix], cx);
+        }
+        let action = match &run {
+            Run::Command(ix) => Some(self.commands[*ix].action.boxed_clone()),
+            _ => None,
+        };
+        let root = self.context.as_ref().map(|context| context.root.clone()).unwrap_or_default();
+        let symbol = match &run {
+            Run::Symbol(ix) => self.symbols.get(*ix).cloned(),
+            _ => None,
+        };
+        let start = self.start.clone();
+        // Closing gives focus back to the pane first, so the row, run after
         // this update, reaches the pane it is scoped to.
         self.close(window, cx);
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| match run {
-            Run::Action(action) => window.dispatch_action(action, cx),
-            Run::Open(path) => {
-                let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
+            Run::Command(_) => {
+                if let Some(action) = action {
+                    window.dispatch_action(action, cx);
+                }
             }
-            Run::Symbol(symbol) => {
-                let (line, col) = symbol.place();
+            Run::PackageTests(_, key, package) => {
+                // The store looks at the project first when the Run view
+                // hasn't yet; the run waits for its tests to be listed.
+                test_panes::store(cx).update(cx, |store, cx| {
+                    store.ensure_root(&root, cx);
+                    store.run(test_panes::store::Request::Package(key, package), cx)
+                });
+                let _ = workspace.update(cx, |workspace, cx| workspace.show_run_view(window, cx));
+            }
+            Run::File(relative) => {
+                let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
                 let _ = workspace.update(cx, |workspace, cx| {
-                    workspace.open_file_at(symbol.path, line, col, window, cx)
+                    if secondary {
+                        workspace.open_file_split(path, window, cx)
+                    } else {
+                        workspace.open_file(path, window, cx)
+                    }
                 });
             }
-            Run::Ask(prompt) => {
-                let _ = workspace.update(cx, |workspace, cx| workspace.ask_agent(prompt, window, cx));
+            Run::Symbol(_) => {
+                if let Some(symbol) = symbol {
+                    let (line, col) = symbol.place();
+                    let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(symbol.path, line, col, window, cx));
+                }
             }
+            Run::Task(session) => agents_panel::open_task(session, window, cx),
+            Run::Allow(session, approval) => {
+                tasks::answer(&session, &approval, tasks::Answer::Allow, cx);
+            }
+            Run::Ask => {
+                let prompt = match kind_of(&query) {
+                    Kind::Name => format!("Tell me about {query}"),
+                    _ => query,
+                };
+                agents_panel::ask(prompt, None, window, cx);
+            }
+            Run::Start => start_task(query, start, secondary, window, cx),
         });
     }
 
-    fn render_tabs(&self, open: bool, t: &Rc<Tokens>, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.mode.index();
-        let slider = self
-            .tabs_bounds
-            .get()
-            .zip(self.tab_bounds[active].get())
-            .map(|(row, tab)| {
-                div()
-                    .absolute()
-                    .top(tab.origin.y - row.origin.y)
-                    .h(tab.size.height)
-                    .rounded(px(9.))
-                    .bg(t.panel_bg)
-                    // Design: `0 1 3` at 8%; the theme's shadow ink is 20%.
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(1.), t.shadow.opacity(0.4)).blur_radius(px(3.)),
-                    ])
-                    .with_spring(
-                        "dove-flight-tab-x",
-                        SpringAnimation::new(motion::spring_move()).to(tab.origin.x - row.origin.x),
-                        |slider, x| slider.left(x),
-                    )
-                    .with_spring(
-                        "dove-flight-tab-w",
-                        SpringAnimation::new(motion::spring_move()).to(tab.size.width),
-                        |slider, width| slider.map_element(|slider| slider.w(width)),
-                    )
-            });
+    // Drawing.
 
-        let hover_bg = t.hover_bg;
-        h_flex()
-            .relative()
+    fn render_row(&self, ix: usize, row: &Row, selected: bool, t: &Tokens) -> AnyElement {
+        let slot = self.selectable.iter().position(|entry| *entry == ix);
+        let (hover, click) = (self.this.clone(), self.this.clone());
+        let run = row.run.clone();
+        div()
+            .id(("ctrl-k-row", ix))
+            .flex()
             .flex_none()
-            .w_full()
-            .h(px(36.))
-            .px(px(4.))
-            .gap(px(4.))
-            .children(slider)
-            .children(PaletteMode::TABS.into_iter().enumerate().map(|(ix, mode)| {
-                let is_active = ix == active;
-                let hovered = !is_active && self.hovered_tab == Some(ix);
-                div()
-                    .id(("dove-flight-tab", ix))
-                    .relative()
-                    .flex_none()
-                    .px(px(12.))
-                    .py(px(5.))
-                    .rounded(px(9.))
-                    .text_size(px(13.))
-                    .font_weight(if is_active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_active { t.text } else { t.text_secondary })
-                    .child(mode.label())
-                    .child(bounds_probe(self.tab_bounds[ix].clone()))
-                    .when(open, |tab| {
-                        tab.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_mode(mode, window, cx)
-                            }))
-                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                let next = if *hovered {
-                                    Some(ix)
-                                } else if this.hovered_tab == Some(ix) {
-                                    None
-                                } else {
-                                    this.hovered_tab
-                                };
-                                if next != this.hovered_tab {
-                                    this.hovered_tab = next;
-                                    cx.notify();
-                                }
-                            }))
-                    })
-                    .with_spring(
-                        ("dove-flight-tab-hover", ix),
-                        SpringAnimation::new(motion::spring_move()).to(if hovered { 1f32 } else { 0f32 }),
-                        move |tab, amount| tab.bg(hover_bg.opacity(amount.clamp(0., 1.))),
-                    )
-            }))
-            .child(div().flex_1())
+            .items_center()
+            .gap(px(9.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(7.))
+            .when(selected, |this| this.bg(t.veil(0x17)))
+            .when(!row.disabled, |this| this.cursor_pointer())
+            .when_some(slot, |this, slot| {
+                this.on_mouse_move(move |_, _, cx| {
+                    let _ = hover.update(cx, |palette, cx| {
+                        if palette.selected != slot {
+                            palette.selected = slot;
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_click(move |event, window, cx| {
+                    let secondary = { let m = event.modifiers(); m.control || m.platform };
+                    let run = run.clone();
+                    let _ = click.update(cx, |palette, cx| palette.run(run, secondary, window, cx));
+                })
+            })
+            .child(match &row.glyph {
+                Glyph::Icon(icon, size, ink) => Icon::new(*icon)
+                    .size(px(*size))
+                    .text_color(if *ink == Ink::Ai { t.purple } else { t.text_secondary })
+                    .into_any_element(),
+                Glyph::Role(role) => kit::role_icon(*role, 15., t).into_any_element(),
+                Glyph::File(name) => file_icon(Path::new(name), t.text_secondary, t).size(px(14.)).into_any_element(),
+            })
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child(self.count_label.clone()),
+                    .max_w(px(300.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(if row.disabled {
+                        t.text_muted
+                    } else if row.ai {
+                        t.purple
+                    } else {
+                        t.text
+                    })
+                    .child(row.label.clone()),
             )
-            .child(bounds_probe(self.tabs_bounds.clone()))
-    }
-
-    fn render_results(&self, open: bool, t: &Rc<Tokens>, cx: &App) -> AnyElement {
-        if self.rows.is_empty() {
-            let empty: SharedString = if !self.project && self.mode == PaletteMode::Files {
-                "No project open: open a folder to find its files".into()
-            } else if self.mode.lists_symbols() {
-                self.symbols_note.clone().unwrap_or_else(|| "No matches".into())
-            } else {
-                "No matches".into()
-            };
-            return div()
-                .flex_1()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.))
-                .text_color(t.text_muted)
-                .child(empty)
-                .into_any_element();
-        }
-
-        let fade = motion::duration(ROW_FADE, cx);
-        let window_len = motion::stagger(usize::MAX, cx) + fade;
-        let row_ctx = RowContext {
-            t: t.clone(),
-            rows: self.rows.clone(),
-            files: self.files.clone(),
-            this: self.this.clone(),
-            selected_row: self.selectable.get(self.selected).copied(),
-            open,
-            stagger: (self.revealed_at.elapsed() < window_len).then_some(self.reveal),
-            fade,
-        };
-        list(self.list.clone(), move |ix, _, cx| row_ctx.render(ix, cx))
-            .flex_1()
-            .w_full()
+            .when_some(row.detail.clone(), |this, detail| {
+                this.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(detail))
+            })
+            .child(div().flex_1())
+            .when_some(row.allow.clone(), |this, (session, approval)| {
+                let allow = self.this.clone();
+                this.child(
+                    div()
+                        .id(("ctrl-k-allow", ix))
+                        .flex_none()
+                        .py(px(2.))
+                        .px(px(8.))
+                        .rounded(px(5.))
+                        .bg(t.primary)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.on_primary)
+                        .cursor_pointer()
+                        .hover(|this| this.opacity(0.88))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let run = Run::Allow(session.clone(), approval.clone());
+                            let _ = allow.update(cx, |palette, cx| palette.run(run, false, window, cx));
+                        })
+                        .child("Allow"),
+                )
+            })
+            .when_some(row.keys.clone(), |this, keys| this.child(kit::keys(keys, None, t)))
             .into_any_element()
     }
 
-    fn render_footer(&self, t: &Tokens) -> impl IntoElement {
-        let hint = |label: &'static str| div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(label);
-        let key_icon = |name: IconName| key_chip(Icon::new(name).size(px(11.)).text_color(t.text_secondary), t);
-        h_flex()
+    fn render_start(&self, ix: usize, selected: bool, t: &Tokens, cx: &App) -> AnyElement {
+        let slot = self.selectable.iter().position(|entry| *entry == ix);
+        let (hover, click) = (self.this.clone(), self.this.clone());
+        let context = self.context.as_ref();
+        let project = self
+            .start
+            .project
+            .as_ref()
+            .map(|(_, name)| name.clone())
+            .or_else(|| context.map(|context| context.project_name.clone()))
+            .unwrap_or_default();
+        let branch: SharedString = if self.start.new_branch {
+            "new branch".into()
+        } else {
+            context.and_then(|context| context.branch.clone()).unwrap_or_else(|| "this branch".into())
+        };
+        let model = self
+            .start
+            .model
+            .as_ref()
+            .and_then(|id| tasks::model_choices(cx).into_iter().find(|choice| &choice.id == id).map(|choice| choice.name))
+            .unwrap_or_else(|| "default".into());
+        div()
+            .id(("ctrl-k-start", ix))
+            .flex()
+            .flex_col()
             .flex_none()
-            .w_full()
-            .h(px(30.))
+            .gap(px(6.))
+            .pt(px(8.))
+            .pb(px(9.))
             .px(px(10.))
-            .gap(px(8.))
-            .child(key_icon(IconName::ArrowUp))
-            .child(key_icon(IconName::ArrowDown))
-            .child(hint("move"))
-            .child(div().flex_none().w(px(6.)))
-            .child(key_icon(IconName::CornerDownLeft))
-            .child(hint("open"))
-            .child(div().flex_none().w(px(6.)))
-            .child(key_chip("Tab", t))
-            .child(hint("switch"))
-            .child(div().flex_1())
-            .child(key_chip("Esc", t))
-            .child(hint("close"))
+            .rounded(px(8.))
+            .when(selected, |this| this.bg(t.veil(0x17)))
+            .cursor_pointer()
+            .when_some(slot, |this, slot| {
+                this.on_mouse_move(move |_, _, cx| {
+                    let _ = hover.update(cx, |palette, cx| {
+                        if palette.selected != slot {
+                            palette.selected = slot;
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_click(move |event, window, cx| {
+                    let secondary = { let m = event.modifiers(); m.control || m.platform };
+                    let _ = click.update(cx, |palette, cx| palette.run(Run::Start, secondary, window, cx));
+                })
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
+                    .child(div().flex_none().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Start a task"))
+                    .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child("plans it and starts agents"))
+                    .child(div().flex_1())
+                    .child(kit::keys("Enter", None, t)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(23.))
+                    .child(self.chip(Chip::Project, "in", project, t))
+                    .child(self.chip(Chip::Branch, "on", branch, t))
+                    .child(self.chip(Chip::Mode, "mode", self.start.permission.label().into(), t))
+                    .child(self.chip(Chip::Model, "model", model, t)),
+            )
+            .into_any_element()
+    }
+
+    fn chip(&self, chip: Chip, label: &'static str, value: SharedString, t: &Tokens) -> AnyElement {
+        let this = self.this.clone();
+        div()
+            .id(("ctrl-k-chip", chip as usize))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .py(px(2.))
+            .px(px(7.))
+            .rounded(px(5.))
+            .bg(t.shade(0x40))
+            .cursor_pointer()
+            .hover(|this| this.bg(t.veil(0x0d)))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let _ = this.update(cx, |palette, cx| {
+                    palette.chip = if palette.chip == Some(chip) { None } else { Some(chip) };
+                    cx.notify();
+                });
+            })
+            .child(div().text_size(px(11.)).text_color(t.text_muted).child(label))
+            .child(div().text_size(px(11.5)).text_color(t.text).child(value))
+            .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
+            .into_any_element()
+    }
+
+    /// The open chip's choices, under the start block.
+    fn chip_menu(&self, chip: Chip, window: &Window, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let this = self.this.clone();
+        div()
+            .flex()
+            .flex_col()
+            .w(px(220.))
+            .max_h(px(240.))
+            .p(px(5.))
+            .gap(px(1.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.veil(0x1f))
+            .rounded(px(10.))
+            .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
+            .occlude()
+            .children(self.chip_choices(chip, window, cx).into_iter().enumerate().map(|(ix, (label, chosen, apply))| {
+                let this = this.clone();
+                let apply = Rc::new(apply);
+                div()
+                    .id(("ctrl-k-chip-choice", ix))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x17)))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let apply = apply.clone();
+                        let _ = this.update(cx, |palette, cx| {
+                            apply(&mut palette.start);
+                            palette.chip = None;
+                            cx.notify();
+                        });
+                    })
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
+                    .when(chosen, |this| this.child(kit::keys("✓", None, &t)))
+            }))
+            .into_any_element()
+    }
+
+    fn chip_choices(&self, chip: Chip, window: &Window, cx: &App) -> Vec<(SharedString, bool, Box<dyn Fn(&mut Start)>)> {
+        let mut choices: Vec<(SharedString, bool, Box<dyn Fn(&mut Start)>)> = Vec::new();
+        match chip {
+            Chip::Project => {
+                for entry in crate::projects::picker::listing("", window, cx).open {
+                    let ix = entry.open.unwrap_or_default();
+                    let shown = entry.shown;
+                    let chosen = match &self.start.project {
+                        Some((chosen, _)) => *chosen == ix,
+                        None => shown,
+                    };
+                    let name = entry.name.clone();
+                    choices.push((entry.name, chosen, Box::new(move |start| start.project = (!shown).then(|| (ix, name.clone())))));
+                }
+            }
+            Chip::Branch => {
+                let current = self.context.as_ref().and_then(|context| context.branch.clone()).unwrap_or_else(|| "this branch".into());
+                choices.push(("new branch".into(), self.start.new_branch, Box::new(|start| start.new_branch = true)));
+                choices.push((current, !self.start.new_branch, Box::new(|start| start.new_branch = false)));
+            }
+            Chip::Mode => {
+                for permission in [Permission::Ask, Permission::AlwaysAllow] {
+                    choices.push((
+                        permission.label().into(),
+                        self.start.permission == permission,
+                        Box::new(move |start| start.permission = permission),
+                    ));
+                }
+            }
+            Chip::Model => {
+                for choice in tasks::model_choices(cx) {
+                    let id = choice.id.clone();
+                    choices.push((choice.name, self.start.model.as_ref() == Some(&id), Box::new(move |start| start.model = Some(id.clone()))));
+                }
+                if choices.is_empty() {
+                    choices.push(("Default model".into(), true, Box::new(|start| start.model = None)));
+                }
+            }
+        }
+        choices
+    }
+
+    /// The keys and what they do; Tab asks in the chat you're in, when one
+    /// is (`in_chat`).
+    fn render_footer(&self, kind: Kind, in_chat: bool, t: &Tokens) -> impl IntoElement {
+        let hints: Vec<(&str, &str)> = match kind {
+            Kind::Home => vec![("↑↓", "move"), ("Enter", "open"), ("Tab", "ask AI"), (">", "commands"), ("@", "symbols")],
+            Kind::Name => vec![("Enter", "open"), (concat!(crate::actions::secondary_name!(), " Enter"), "open beside"), ("Tab", "ask AI")],
+            Kind::Sentence => vec![
+                ("Enter", "start the task"),
+                ("Tab", if in_chat { "ask in this chat" } else { "ask AI" }),
+                (concat!(crate::actions::secondary_name!(), " Enter"), "start and open it"),
+            ],
+            Kind::Commands => vec![("↑↓", "move"), ("Enter", "run"), ("Esc", "close")],
+            Kind::FileSymbols | Kind::ProjectSymbols => vec![("↑↓", "move"), ("Enter", "go to"), ("#", "in the project")],
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(12.))
+            .pt(px(7.))
+            .pb(px(8.))
+            .px(px(12.))
+            .bg(t.shade(0x2e))
+            .children(hints.into_iter().map(|(keys, label)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .py(px(1.))
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .bg(t.veil(0x14))
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(10.5))
+                            .text_color(t.text_secondary)
+                            .child(keys.to_string()),
+                    )
+                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(label.to_string()))
+            }))
     }
 }
 
 impl Render for Palette {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.phase == Phase::Closed {
+        if !self.open {
             return Empty.into_any_element();
         }
         let t = tokens(cx);
-        let open = self.phase == Phase::Open;
-        let playback = if motion::pace(cx) == Pace::Fast {
-            SpringPlayback::Completed
-        } else {
-            SpringPlayback::Running
-        };
-
-        let size = sheet_size(window.viewport_size(), &t);
-        let sheet = v_flex()
-            .id("dove-flight-sheet")
-            .relative()
-            .w(size.width)
-            .h(size.height)
-            .pt(px(10.))
-            .px(px(10.))
-            .pb(px(8.))
-            .gap(px(2.))
-            .rounded(t.radius_sheet)
-            // Fades with the rise spring's opacity, and is not painted at all
-            // once the sheet has closed.
-            .backdrop_blur(t.glass_blur)
-            .bg(t.glass_bg)
-            .border_1()
-            .border_color(t.glass_border)
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(20.), t.shadow).blur_radius(px(50.)),
-            ])
-            .font_family(t.ui_font.clone())
-            .child(self.render_tabs(open, &t, cx))
-            .child(self.render_results(open, &t, cx))
-            .child(self.render_footer(&t))
-            .when(open, |sheet| {
-                sheet
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        let in_input = this
-                            .input_bounds
-                            .get()
-                            .is_some_and(|bounds| bounds.contains(&event.position));
-                        if !in_input {
-                            this.close(window, cx);
-                        }
-                    }))
-            });
-
-        // Rises out of the bar on open and sinks back into it on close; the
-        // same spring is retargeted, so an interrupted open reverses smoothly.
+        let query = self.query(cx);
+        let kind = kind_of(&query);
+        let selected_entry = self.selectable.get(self.selected).copied();
+        let mut start_ix = None;
+        let rows: Vec<AnyElement> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(ix, entry)| match entry {
+                Entry::Section(label) => div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .pt(px(8.))
+                    .pb(px(3.))
+                    .px(px(10.))
+                    .child(kit::section_label(label.clone(), t.text_muted))
+                    .into_any_element(),
+                Entry::Row(row) => self.render_row(ix, row, selected_entry == Some(ix), &t),
+                Entry::Start => {
+                    start_ix = Some(ix);
+                    self.render_start(ix, selected_entry == Some(ix), &t, cx)
+                }
+            })
+            .collect();
+        let empty = rows.is_empty().then(|| {
+            let text: SharedString = match kind {
+                Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_note.clone().unwrap_or_else(|| "No symbols match".into()),
+                _ => "No matches".into(),
+            };
+            div().py(px(14.)).px(px(10.)).text_size(px(12.5)).text_color(t.text_muted).child(text)
+        });
+        let chip_menu = self.chip.filter(|_| start_ix.is_some()).map(|chip| {
+            let left = match chip {
+                Chip::Project => 40.,
+                Chip::Branch => 119.,
+                Chip::Mode => 239.,
+                Chip::Model => 332.,
+            };
+            div().absolute().top(px(6. + 57. + 2.)).left(px(left)).child(self.chip_menu(chip, window, cx))
+        });
         div()
-            .child(sheet.with_spring(
-                ("dove-flight-sheet-rise", self.generation),
-                SpringAnimation::new(motion::spring_pop())
-                    .to(if open { 1f32 } else { 0f32 })
-                    .from(0f32)
-                    .with_epsilon(SPRING_EPSILON)
-                    .playback(playback),
-                |sheet, shown| sheet.top(RISE * (1. - shown)).opacity(shown.clamp(0., 1.)),
-            ))
-            .into_any_element()
-    }
-}
-
-/// What the list's row renderer needs; cheap handles only.
-struct RowContext {
-    t: Rc<Tokens>,
-    rows: Rc<Vec<Row>>,
-    files: Arc<Vec<String>>,
-    this: WeakEntity<Palette>,
-    selected_row: Option<usize>,
-    open: bool,
-    /// The reveal generation while rows are still staggering in.
-    stagger: Option<u64>,
-    fade: Duration,
-}
-
-impl RowContext {
-    fn render(&self, ix: usize, cx: &mut App) -> AnyElement {
-        let t = &self.t;
-        let row = match &self.rows[ix] {
-            // The sheet's 2px gap between its children (the design lays rows
-            // out as siblings of the tabs) is the bottom of each row here.
-            Row::Header(label) => div()
-                .w_full()
-                .h(px(28. + ROW_GAP))
-                .pt(px(10.))
-                .px(px(12.))
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(t.text_muted)
-                .child(*label)
-                .into_any_element(),
-            Row::Item(item) => self.render_item(ix, item),
-        };
-
-        let Some(reveal) = self.stagger else {
-            return row;
-        };
-        let delay = motion::stagger(ix, cx);
-        let total = delay + self.fade;
-        div()
+            .id("dove-ctrl-k")
             .relative()
-            .w_full()
-            .child(row)
-            .with_animation(
-                ("dove-flight-row-in", (reveal << 16) ^ ix as u64),
-                Animation::new(total).with_easing(ease_out_quint()),
-                move |row, progress| {
-                    let shown = motion::delayed(progress, delay, total);
-                    row.opacity(shown).top(ROW_RISE * (1. - shown))
-                },
-            )
-            .into_any_element()
-    }
-
-    fn render_item(&self, ix: usize, item: &Item) -> AnyElement {
-        let t = &self.t;
-        let selected = self.selected_row == Some(ix);
-        let slot = item.slot;
-        let tile = div()
-            .flex_none()
-            .size(px(28.))
             .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.));
-        let tile = match item.target {
-            // Flock's rows (Ask, New agent) are its logo.
-            Target::Command { flock: true, .. } | Target::Ask => flock_tile(px(28.), px(8.), t).shadow(vec![
-                BoxShadow::new(px(0.), px(1.), t.shadow.opacity(0.67)).blur_radius(px(2.)),
-            ]),
-            // Blocks sit on a filled tile in their block's colour, like their
-            // app icon; everything else on the neutral tile files use.
-            Target::Command { icon, .. } => match app_tile(icon, t) {
-                Some(fill) => tile
-                    .bg(fill)
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(1.), t.shadow.opacity(0.67)).blur_radius(px(2.)),
-                    ])
-                    .child(Icon::new(icon).size(px(16.)).text_color(on_app_tile(t))),
-                None => tile
-                    .bg(t.panel_bg)
-                    .border_1()
-                    .border_color(t.border_strong)
-                    .child(Icon::new(icon).size(px(16.)).text_color(t.text_secondary)),
-            },
-            Target::Symbol { icon, .. } => tile
-                .bg(t.panel_bg)
-                .border_1()
-                .border_color(t.border_strong)
-                .child(Icon::new(icon).size(px(16.)).text_color(t.text_secondary)),
-            Target::File(file) => tile.bg(t.panel_bg).border_1().border_color(t.border_strong).child(
-                file_icon(Path::new(&self.files[file]), t.text_secondary, t).size(px(15.)),
-            ),
-        };
-        // A command that needs a project, with none open: there, muted.
-        let disabled = item.disabled;
-        let tile = if disabled { tile.opacity(0.45) } else { tile };
-
-        let tint = t.accent_tint;
-        let row = h_flex()
-            .id(("dove-flight-row", ix))
-            .w_full()
-            .h(px(40.))
-            .px(px(10.))
-            .gap(px(12.))
-            .rounded(px(10.))
-            .child(tile)
-            // Label and detail take the row's free width, so the key chips
-            // sit at its right padding; a long detail truncates first, then
-            // the label.
+            .flex_col()
+            .w(WIDTH)
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.veil(0x1f))
+            .rounded(px(12.))
+            .shadow(vec![Tokens::drop_shadow(&t, 18., 48., 0xc0)])
+            .font_family(t.ui_font.clone())
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                // The field is the dropdown's own: a press there keeps it.
+                let in_field = this
+                    .workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).command_field_bounds())
+                    .is_some_and(|bounds| bounds.contains(&event.position));
+                if !in_field {
+                    this.close(window, cx);
+                }
+            }))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_shrink(LABEL_SHRINK)
-                            .truncate()
-                            .text_size(px(14.))
-                            .text_color(if disabled { t.text_muted } else { t.text })
-                            .when(selected, |label| label.font_weight(FontWeight::MEDIUM))
-                            .child(item.label.clone()),
-                    )
-                    .when_some(item.detail.clone(), |row, detail| {
-                        row.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(t.mono_font.clone())
-                                .text_size(px(12.))
-                                .text_color(t.text_muted)
-                                .child(detail),
-                        )
-                    }),
+                div()
+                    .id("dove-ctrl-k-list")
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .p(px(6.))
+                    .max_h(LIST_MAX)
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(rows)
+                    .children(empty),
             )
-            .when_some(item.chips.as_ref(), |row, chips| {
-                row.children(chips.iter().map(|chip| key_chip(chip.clone(), t)))
-            })
-            .when(self.open && !disabled, |row| {
-                let hover = self.this.clone();
-                let click = self.this.clone();
-                row.cursor_pointer()
-                    .on_mouse_move(move |_, _, cx| {
-                        let _ = hover.update(cx, |palette, cx| {
-                            if palette.selected != slot {
-                                palette.selected = slot;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .on_click(move |_, window, cx| {
-                        let _ = click.update(cx, |palette, cx| {
-                            palette.selected = slot;
-                            palette.confirm(window, cx);
-                        });
-                    })
-            })
-            .with_spring(
-                ("dove-flight-row-selected", ix),
-                SpringAnimation::new(motion::spring_move()).to(if selected { 1f32 } else { 0f32 }),
-                move |row, amount| row.bg(tint.opacity(amount.clamp(0., 1.))),
-            );
-        div().w_full().pb(px(ROW_GAP)).child(row).into_any_element()
+            .child(self.render_footer(kind, agents_panel::shown_task(cx).is_some(), &t))
+            .children(chip_menu)
+            .into_any_element()
     }
 }
 
-/// The icon of a symbol's kind.
-fn symbol_icon(symbol: &Symbol) -> IconName {
-    use dove_lsp::lsp_types::SymbolKind as Kind;
-    match symbol.kind {
-        Kind::FUNCTION | Kind::METHOD | Kind::CONSTRUCTOR | Kind::OPERATOR => IconName::SquareFunction,
-        Kind::STRUCT | Kind::CLASS | Kind::OBJECT => IconName::Box,
-        Kind::INTERFACE => IconName::Shapes,
-        Kind::ENUM | Kind::ENUM_MEMBER => IconName::List,
-        Kind::MODULE | Kind::NAMESPACE | Kind::PACKAGE | Kind::FILE => IconName::Package,
-        Kind::VARIABLE | Kind::FIELD | Kind::PROPERTY | Kind::KEY => IconName::Variable,
-        Kind::CONSTANT | Kind::NUMBER | Kind::STRING | Kind::BOOLEAN => IconName::Hash,
-        Kind::TYPE_PARAMETER => IconName::Type,
-        _ => IconName::Braces,
+/// Start a task with `prompt` as the chips say: in another open project
+/// (shown first), on a new branch (`task/<words>`, in a worktree of its
+/// own so your checkout stays as it is), then open it when `open`.
+fn start_task(prompt: String, start: Start, open: bool, window: &mut Window, cx: &mut App) {
+    if let Some((ix, _)) = start.project {
+        crate::projects::picker::run(crate::projects::picker::Pick::Project { root: PathBuf::new(), open: Some(ix) }, window, cx);
+    }
+    // Once the project shows (its `PaneDeps`), on the branch asked for.
+    window.defer(cx, move |window, cx| {
+        let Some(root) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()) else {
+            return;
+        };
+        let options = StartOptions { permission: start.permission, model: start.model };
+        if !start.new_branch {
+            start_in(root, prompt, options, open, window, cx);
+            return;
+        }
+        let name = branch_name(&prompt);
+        let made = cx.background_executor().spawn({
+            let name = name.clone();
+            async move { crate::shell::branches::create_worktree(&root, &name, &crate::shell::branches::task_trees(&root)) }
+        });
+        window
+            .spawn(cx, async move |cx| {
+                let made = made.await;
+                let _ = cx.update(|window, cx| match made {
+                    Ok(tree) => start_in(tree, prompt, options, open, window, cx),
+                    Err(err) => crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, format!("Couldn't start {name}: {err}")),
+                });
+            })
+            .detach();
+    });
+}
+
+/// Start the task in `root`, and open it when `open`.
+fn start_in(root: PathBuf, prompt: String, options: StartOptions, open: bool, window: &mut Window, cx: &mut App) {
+    if let Some(session) = tasks::start_in(root, prompt, Vec::new(), options, window, cx)
+        && open
+    {
+        agents_panel::open_task(session, window, cx);
     }
 }
 
-/// What a symbol's row says after its name: its kind, what it is in and
-/// where it is (its line, with its file for a project symbol).
-fn symbol_detail(symbol: &Symbol, root: &Path, with_file: bool) -> String {
-    let place = if with_file {
-        let file = symbol
-            .path
-            .strip_prefix(root)
-            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| symbol.path.to_string_lossy().into_owned());
-        format!("{file}:{}", symbol.line())
+/// `task/` and the first two things `prompt` names, as git takes them: its
+/// words without the small ones and the verbs that ask for work, a number
+/// staying with the word before it. "make tabs remember their scroll
+/// position" → "task/tabs-scroll", "write the PR #42 review notes" →
+/// "task/pr-42-notes".
+fn branch_name(prompt: &str) -> String {
+    const SKIP: [&str; 44] = [
+        "a", "an", "the", "to", "of", "in", "on", "for", "and", "or", "it", "its", "my", "our", "your", "their", "them",
+        "this", "that", "with", "from", "into", "about", "so", "be", "is", "are", "make", "write", "add", "fix", "remove",
+        "update", "change", "remember", "review", "show", "get", "let", "use", "keep", "please", "can", "should",
+    ];
+    let mut units: Vec<String> = Vec::new();
+    for word in prompt.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()) {
+        let word = word.to_lowercase();
+        if word.chars().all(|c| c.is_ascii_digit()) {
+            // "PR #42": the number belongs to the word before it.
+            if let Some(last) = units.last_mut() {
+                last.push('-');
+                last.push_str(&word);
+                continue;
+            }
+        }
+        if !SKIP.contains(&word.as_str()) {
+            units.push(word);
+        }
+    }
+    let slug = if units.is_empty() {
+        prompt.split_whitespace().take(3).map(str::to_lowercase).collect::<Vec<_>>().join("-")
     } else {
-        format!("line {}", symbol.line())
+        units.into_iter().take(2).collect::<Vec<_>>().join("-")
+    };
+    let slug: String = slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    format!("task/{}", if slug.is_empty() { "new" } else { slug.trim_matches('-') })
+}
+
+/// The test project under `root` that holds `file` (the innermost) and the
+/// package of it `file` is in: the project's key and the package's name.
+fn package_in(root: &Path, custom: Option<&dove_tests::CustomConfig>, file: &Path) -> Option<(String, String)> {
+    let project = dove_tests::detect(root, custom)
+        .into_iter()
+        .filter(|project| file.starts_with(&project.root))
+        .max_by_key(|project| project.root.components().count())?;
+    let package = dove_tests::runner(project.kind).package_of(&project, file)?;
+    Some((project.key(), package))
+}
+
+/// A request as its row says it: "Reviewer wants to run cargo test" (the
+/// command's program and subcommand; the task view shows all of it).
+pub fn request_label(role: Role, request: &tasks::Request) -> String {
+    let parts = tasks::request_parts(&request.title, request.detail.as_deref());
+    let what = match (&parts.command, &parts.subject) {
+        (Some(command), _) => command.split_whitespace().take_while(|word| !word.starts_with('-')).take(2).collect::<Vec<_>>().join(" "),
+        (None, Some(subject)) => subject.clone(),
+        (None, None) => String::new(),
+    };
+    let verb = if parts.verb == "asks" { "asks:" } else { parts.verb };
+    format!("{} {verb} {what}", role.label()).trim_end().to_string()
+}
+
+/// What a task row says about where the task is.
+fn task_state(task: &TaskSummary) -> String {
+    match task.column {
+        Column::NeedsYou => "needs you".into(),
+        Column::Working => {
+            let agents = task.working_agents().max(task.agents.len());
+            if agents > 1 { format!("working · {agents} agents") } else { "working".into() }
+        }
+        Column::ReadyToReview => "ready to review".into(),
+        Column::Done => format!("done {}", when(task.last_activity.elapsed())),
+    }
+}
+
+/// "today", "yesterday", "3 days ago", "last week", "3 weeks ago".
+fn when(elapsed: Duration) -> String {
+    let days = elapsed.as_secs() / 86_400;
+    match days {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        2..=6 => format!("{days} days ago"),
+        7..=13 => "last week".into(),
+        _ => format!("{} weeks ago", days / 7),
+    }
+}
+
+/// `path` relative to `root`, with `/`.
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    path.strip_prefix(root).ok().map(|relative| relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Where a file is, as a row says it: its folder's last two names
+/// ("crates/dove-git/src" → "dove-git/src"), enough to tell files apart.
+fn short_dir(dir: &str) -> &str {
+    match dir.rmatch_indices('/').nth(1) {
+        Some((ix, _)) => &dir[ix + 1..],
+        None => dir,
+    }
+}
+
+/// Files a text search looks through for its rows at most.
+const TEXT_FILES: usize = 50;
+
+/// Up to `limit` of `files` (relative to `root`) whose text `re` matches,
+/// each with the word around its first match: docs first (code is what
+/// the Symbols group is for), then in `files`' order.
+fn text_matches(root: &Path, files: &[String], re: &regex::Regex, limit: usize, cancel: &Arc<AtomicBool>) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    find::search(root, files, &find::Scope::default(), re, cancel, |batch| {
+        for file in batch.found {
+            if let Some(hit) = file.hits.first()
+                && let Some(range) = hit.ranges.first()
+            {
+                found.push((file.relative, word_at(&hit.preview, range.clone()).to_string()));
+            }
+        }
+        found.len() < TEXT_FILES
+    });
+    found.sort_by_key(|(file, _)| !is_prose(file));
+    found.truncate(limit);
+    found
+}
+
+/// Whether `file` is prose (docs, notes) rather than code or data.
+fn is_prose(file: &str) -> bool {
+    let extension = file.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+    matches!(extension.as_deref(), Some("md" | "markdown" | "txt" | "rst" | "adoc"))
+}
+
+/// The word `range` falls in within `text`, with the dots, underscores,
+/// dashes and colons of a setting's or path's name ("gutter.debounce_ms"),
+/// without one that ends a sentence.
+fn word_at(text: &str, range: Range<usize>) -> &str {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '-' | ':');
+    let start = text[..range.start].char_indices().rev().take_while(|(_, c)| part(*c)).last().map_or(range.start, |(ix, _)| ix);
+    let end = text[range.end..].char_indices().find(|(_, c)| !part(*c)).map_or(text.len(), |(ix, _)| range.end + ix);
+    text[start..end].trim_end_matches(['.', ':', '-'])
+}
+
+/// Whether a command opens a setting (Settings, its pages, a theme).
+fn is_setting(command: &CommandSpec) -> bool {
+    let name = command.action.name();
+    name.contains("Settings") || name.contains("SelectTheme")
+}
+
+/// What a symbol's row says: its kind in a word, and where it is.
+fn symbol_detail(symbol: &Symbol, root: Option<&Path>) -> String {
+    let file = root
+        .and_then(|root| symbol.path.strip_prefix(root).ok())
+        .and_then(|relative| relative.file_name())
+        .or_else(|| symbol.path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind = match symbol.kind_label() {
+        "function" => "fn",
+        kind => kind,
     };
     match &symbol.container {
-        Some(container) => format!("{} in {container} · {place}", symbol.kind_label()),
-        None => format!("{} · {place}", symbol.kind_label()),
+        Some(container) => format!("{kind} · {container}"),
+        None => format!("{kind} · {file}:{}", symbol.line()),
     }
 }
 
 /// The commands listed for `query` (`keys`: what each is matched on), best
 /// first. One that can't run now (it needs a project and none is open) is
-/// listed only once the query names it, after those that can: the palette
-/// of the empty window shows what works there.
+/// listed only once the query names it, after those that can.
 fn listed_commands(commands: &[CommandSpec], keys: &[String], query: &str) -> Vec<fuzzy::Hit> {
     let mut ranked = fuzzy::rank_labeled(
         query,
-        commands
-            .iter()
-            .zip(keys)
-            .map(|(command, key)| (command.label.as_str(), key.as_str())),
+        commands.iter().zip(keys).map(|(command, key)| (command.label.as_str(), key.as_str())),
         usize::MAX,
     );
     if query.is_empty() {
@@ -1265,20 +1742,56 @@ fn listed_commands(commands: &[CommandSpec], keys: &[String], query: &str) -> Ve
     ranked
 }
 
-/// The fill of a block command's tile, by its icon: dark for terminals,
-/// the markdown blue for the preview. `None` for commands that are not
-/// blocks (they get the neutral tile).
-fn app_tile(icon: IconName, t: &Tokens) -> Option<Hsla> {
-    match icon {
-        IconName::SquareTerminal | IconName::Columns2 | IconName::Rows2 => Some(t.terminal_ansi[0]),
-        IconName::BookOpen => Some(t.filetype.markdown),
-        _ => None,
+/// How often each command was run from Ctrl K, by its action's name.
+#[derive(Default)]
+struct Often(HashMap<String, u32>);
+
+impl Global for Often {}
+
+fn often_path() -> PathBuf {
+    crate::settings::config_dir().join("ctrl-k-often.json")
+}
+
+/// Count `command` as run.
+fn note_often(command: &CommandSpec, cx: &mut App) {
+    if !cx.has_global::<Often>() {
+        let stored = std::fs::read_to_string(often_path()).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        cx.set_global(Often(stored));
+    }
+    let often = cx.global_mut::<Often>();
+    *often.0.entry(command.action.name().to_string()).or_default() += 1;
+    if let Ok(text) = serde_json::to_string(&often.0) {
+        let _ = std::fs::write(often_path(), text);
     }
 }
 
-/// The glyph colour on a filled tile: the light ink of the theme.
-fn on_app_tile(t: &Tokens) -> Hsla {
-    if t.dark { t.text } else { t.on_primary }
+/// The commands run most (from Ctrl K), else the ones a new user reaches
+/// for: run the tests, start a task.
+fn often(commands: &[CommandSpec]) -> Vec<usize> {
+    let counts: HashMap<String, u32> = std::fs::read_to_string(often_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    ranked_often(commands, &counts)
+}
+
+fn ranked_often(commands: &[CommandSpec], counts: &HashMap<String, u32>) -> Vec<usize> {
+    let mut used: Vec<(usize, u32)> = commands
+        .iter()
+        .enumerate()
+        .filter(|(_, command)| command.unavailable.is_none())
+        .filter_map(|(ix, command)| counts.get(command.action.name()).map(|count| (ix, *count)))
+        .collect();
+    used.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut picked: Vec<usize> = used.into_iter().map(|(ix, _)| ix).collect();
+    for fallback in [actions::TestProject.name(), actions::NewTask.name()] {
+        if let Some(ix) = commands.iter().position(|command| command.action.name() == fallback && command.unavailable.is_none())
+            && !picked.contains(&ix)
+        {
+            picked.push(ix);
+        }
+    }
+    picked
 }
 
 #[cfg(test)]
@@ -1288,61 +1801,134 @@ mod tests {
 
     use crate::theme::ThemeId;
 
-    fn keys(commands: &[CommandSpec]) -> Vec<String> {
-        commands
-            .iter()
-            .map(|command| match &command.detail {
-                Some(detail) => format!("{} {}", command.label, detail),
-                None => command.label.to_string(),
-            })
-            .collect()
-    }
-
-    fn is<A: Action>(command: &CommandSpec) -> bool {
-        command.action.as_any().is::<A>()
+    #[test]
+    fn only_ctrl_and_a_chord_key_after_ctrl_k_is_a_chord() {
+        let run = |keys: &'static str| match chord(&Keystroke::parse(keys).unwrap()) {
+            Some(Chord::Shortcuts) => "shortcuts".to_string(),
+            Some(Chord::Action(make)) => make().name().to_string(),
+            None => "typing".to_string(),
+        };
+        assert_eq!(run("ctrl-s"), "shortcuts");
+        assert_eq!(run("ctrl-f"), "dove::FormatSelection");
+        assert_eq!(run("ctrl-\\"), "dove::SplitDown");
+        // Plain letters are typing; other modifiers aren't the chord.
+        assert_eq!(run("f"), "typing");
+        assert_eq!(run("ctrl-shift-f"), "typing");
+        assert_eq!(run("ctrl-alt-s"), "typing");
+        assert_eq!(chord_name("f").as_ref(), concat!(crate::actions::secondary_name!(), " K ", crate::actions::secondary_name!(), " F"));
     }
 
     #[test]
-    fn without_a_project_the_palette_lists_what_works_there() {
-        let commands = actions::commands("in ~", ThemeId::Dusk, true, false);
-        let keys = keys(&commands);
-        let listed: Vec<&CommandSpec> = listed_commands(&commands, &keys, "").iter().map(|hit| &commands[hit.ix]).collect();
-        assert!(listed.iter().all(|command| command.unavailable.is_none()));
-        assert!(listed.iter().any(|command| is::<actions::OpenFolder>(command)));
-        assert!(listed.iter().any(|command| is::<crate::projects::ProjectSwitcher>(command)));
-        assert!(listed.iter().any(|command| is::<crate::projects::NewWindow>(command)));
-        assert!(listed.iter().any(|command| is::<actions::OpenSettings>(command)));
-        assert!(listed.iter().any(|command| is::<actions::OpenGuardsSettings>(command)));
-        for hidden in [
-            listed.iter().any(|command| is::<actions::NewAgent>(command)),
-            listed.iter().any(|command| is::<actions::NewTerminal>(command)),
-            listed.iter().any(|command| is::<actions::BuildProject>(command)),
-            listed.iter().any(|command| is::<actions::OpenGitGraph>(command)),
-            listed.iter().any(|command| is::<crate::projects::CloseProject>(command)),
-            listed.iter().any(|command| is::<crate::panes::debug::StartDebugging>(command)),
-        ] {
-            assert!(!hidden, "a project's command is listed with no project open");
-        }
+    fn a_query_is_a_name_a_sentence_or_a_prefixed_list() {
+        assert_eq!(kind_of(""), Kind::Home);
+        assert_eq!(kind_of("  "), Kind::Home);
+        assert_eq!(kind_of("debounce"), Kind::Name);
+        assert_eq!(kind_of("gutter debounce"), Kind::Name);
+        assert_eq!(kind_of("make tabs remember their scroll position"), Kind::Sentence);
+        assert_eq!(kind_of("src/a.rs src/b.rs src/c.rs"), Kind::Name);
+        assert_eq!(kind_of(">theme"), Kind::Commands);
+        assert_eq!(kind_of("@spawn"), Kind::FileSymbols);
+        assert_eq!(kind_of("#GutterWatcher"), Kind::ProjectSymbols);
     }
 
     #[test]
-    fn a_project_command_asked_for_without_a_project_is_disabled_with_why() {
-        let commands = actions::commands("in ~", ThemeId::Dusk, true, false);
-        let keys = keys(&commands);
-        let listed = listed_commands(&commands, &keys, "new");
-        let agent = listed.iter().position(|hit| is::<actions::NewAgent>(&commands[hit.ix])).expect("New agent listed");
-        assert_eq!(commands[listed[agent].ix].unavailable.as_deref(), Some(actions::NEEDS_PROJECT));
-        // What works comes first.
-        let window = listed.iter().position(|hit| is::<crate::projects::NewWindow>(&commands[hit.ix])).expect("New window listed");
-        assert!(window < agent);
-        assert!(commands[listed[window].ix].unavailable.is_none());
+    fn a_sentence_looks_for_its_telling_words_and_names_its_branch() {
+        assert_eq!(keywords("make tabs remember their scroll position"), ["tabs", "remember", "their", "scroll", "position"].iter().filter(|w| **w != "their").map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(branch_name("make tabs remember their scroll position"), "task/tabs-scroll");
+        assert_eq!(branch_name("write the PR #42 review notes"), "task/pr-42-notes");
+        assert_eq!(branch_name("fix the flaky watcher test"), "task/flaky-watcher");
+        // Only small words and verbs: the first words as they are.
+        assert_eq!(branch_name("fix it"), "task/fix-it");
+        assert_eq!(branch_name("42"), "task/42");
     }
 
     #[test]
-    fn with_a_project_every_command_runs() {
-        let commands = actions::commands("pwsh in ~/code/kestrel", ThemeId::Dusk, true, true);
-        assert!(commands.iter().all(|command| command.unavailable.is_none()));
-        let keys = keys(&commands);
-        assert_eq!(listed_commands(&commands, &keys, "").len(), commands.len());
+    fn often_prefers_what_was_run_then_tests_and_a_new_task() {
+        let commands = actions::commands("in ~", ThemeId::Dark, true, true);
+        let name = |ix: usize| commands[ix].action.name();
+        let fresh = ranked_often(&commands, &HashMap::new());
+        assert_eq!(fresh.iter().map(|ix| name(*ix)).collect::<Vec<_>>(), [actions::TestProject.name(), actions::NewTask.name()]);
+        let counts: HashMap<String, u32> =
+            [(actions::NewTerminal.name().to_string(), 5), (actions::OpenSettings.name().to_string(), 2)].into_iter().collect();
+        let used = ranked_often(&commands, &counts);
+        assert_eq!(name(used[0]), actions::NewTerminal.name());
+        assert_eq!(name(used[1]), actions::OpenSettings.name());
+    }
+
+    #[test]
+    fn a_file_row_names_its_folder_by_its_last_two_names() {
+        assert_eq!(short_dir("crates/dove-git/src"), "dove-git/src");
+        assert_eq!(short_dir("dove/src"), "dove/src");
+        assert_eq!(short_dir("docs"), "docs");
+    }
+
+    #[test]
+    fn a_text_match_shows_the_whole_name_it_is_in() {
+        let at = |text: &str, query: &str| {
+            let start = text.find(query).unwrap();
+            word_at(text, start..start + query.len()).to_string()
+        };
+        assert_eq!(at("Set `gutter.debounce_ms` to 0 to redraw at once.", "debounce"), "gutter.debounce_ms");
+        assert_eq!(at("It waits for the debounce.", "debounce"), "debounce");
+        assert_eq!(at("debounce", "debounce"), "debounce");
+        assert_eq!(at("é debounce_ms: 150", "debounce"), "debounce_ms");
+    }
+
+    #[test]
+    fn text_matches_lists_docs_that_say_it_before_code() {
+        let root = std::env::temp_dir().join(format!("dove-ctrl-k-text-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/settings.md"), "# Gutter\n\nSet gutter.debounce_ms to 0.\n").unwrap();
+        std::fs::write(root.join("a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("b.rs"), "let debounce = 150;\n").unwrap();
+        let files: Vec<String> = ["a.rs", "b.rs", "docs/settings.md"].map(String::from).into();
+        let re = find::matcher("debounce", find::Options::default()).unwrap().unwrap();
+        let cancel = Arc::default();
+        let found = text_matches(&root, &files, &re, 1, &cancel);
+        assert_eq!(found, [("docs/settings.md".to_string(), "gutter.debounce_ms".to_string())]);
+        assert_eq!(text_matches(&root, &files, &re, 5, &cancel).len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_tests_names_the_package_a_file_is_in_from_the_manifests() {
+        let root = std::env::temp_dir().join(format!("dove-ctrl-k-package-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("crates/dove-git/src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(root.join("crates/dove-git/Cargo.toml"), "[package]\nname = \"dove-git\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::write(root.join("crates/dove-git/src/lib.rs"), "pub mod gutter;\n").unwrap();
+        std::fs::write(root.join("crates/dove-git/src/gutter.rs"), "#[test]\nfn t() {}\n").unwrap();
+        let found = package_in(&root, None, &root.join("crates/dove-git/src/gutter.rs"));
+        let project = dove_tests::detect(&root, None).into_iter().next().unwrap();
+        assert_eq!(found, Some((project.key(), "dove-git".to_string())));
+        // A file outside every package names none.
+        assert_eq!(package_in(&root, None, &root.join("README.md")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_request_row_says_who_wants_what_in_a_few_words() {
+        let request = |title: &str, detail: Option<&str>| tasks::Request { id: "1".into(), title: title.to_string().into(), detail: detail.map(|detail| detail.to_string().into()) };
+        assert_eq!(request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)), "Reviewer wants to run cargo test");
+        assert_eq!(request_label(Role::Tester, &request("$ npm", None)), "Tester wants to run npm");
+        assert_eq!(request_label(Role::Worker, &request("[Worker2] Delete crates/dove/src/settings_v1/mod.rs", None)), "Worker wants to delete crates/dove/src/settings_v1/mod.rs");
+        assert_eq!(request_label(Role::Ai, &request("Which branch should I use?", None)), "AI asks: Which branch should I use?");
+    }
+
+    #[test]
+    fn done_tasks_say_when() {
+        assert_eq!(when(Duration::from_secs(3600)), "today");
+        assert_eq!(when(Duration::from_secs(9 * 86_400)), "last week");
+        assert_eq!(when(Duration::from_secs(22 * 86_400)), "3 weeks ago");
+    }
+
+    #[test]
+    fn without_a_project_the_commands_list_what_works_there() {
+        let commands = actions::commands("in ~", ThemeId::Dark, true, false);
+        let keys: Vec<String> = commands.iter().map(|command| command.label.to_string()).collect();
+        let listed = listed_commands(&commands, &keys, "");
+        assert!(listed.iter().all(|hit| commands[hit.ix].unavailable.is_none()));
+        let named = listed_commands(&commands, &keys, "new terminal");
+        assert!(named.iter().any(|hit| commands[hit.ix].unavailable.is_some()));
     }
 }

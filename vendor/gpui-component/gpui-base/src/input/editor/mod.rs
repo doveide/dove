@@ -372,6 +372,11 @@ impl crate::input::InputExtras for super::EditorExtras {
         self.debug_lane_hover
     }
 
+    // dove patch (debug gutter)
+    fn debug_lane_tooltip(&self) -> Option<&super::DebugLaneTooltip> {
+        self.debug_lane_tooltip.as_ref()
+    }
+
     fn semantic_token_styles(
         &self,
         text: &ropey::Rope,
@@ -397,6 +402,11 @@ impl crate::input::InputExtras for super::EditorExtras {
 
     fn inline_completion_item(&self) -> Option<&lsp_types::InlineCompletionItem> {
         self.inline_completion.item.as_ref()
+    }
+
+    // dove patch (inline hint)
+    fn inline_completion_hint(&self) -> Option<&crate::input::InlineCompletionHint> {
+        self.inline_hint.as_ref()
     }
 
     fn context_menu_capabilities(&self) -> (bool, bool) {

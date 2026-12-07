@@ -213,6 +213,9 @@ pub struct Discovery {
     pub cases: Vec<TestCase>,
     /// Compile errors that kept some tests from being listed.
     pub diagnostics: Vec<dove_build::Diagnostic>,
+    /// The packages it looked in that have no tests, by name (a cargo
+    /// workspace's members without any), for the explorer to list them.
+    pub untested: Vec<String>,
 }
 
 /// How a custom test command reports its results.

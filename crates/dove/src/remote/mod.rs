@@ -5,15 +5,15 @@
 //! `\\wsl.localhost\<distro>\…` path a WSL distro, a `dove-ssh:<alias>/…` path an
 //! SSH host. Everything follows from the root:
 //!
-//! - the host pill in the top strip (on a remote host) and the host
-//!   switcher under it (Ctrl+Shift+J anywhere): this PC with its sessions,
+//! - the host item in the status bar (on a remote host) and the host
+//!   switcher it opens (Ctrl+Shift+J anywhere): this PC with its sessions,
 //!   the SSH hosts in `~/.ssh/config`, the WSL distros, "Add a host…";
 //! - terminals run `ssh -tt <alias>` / `wsl.exe -d <distro>` through the
 //!   persistence daemon ([`daemon`]), which keeps them, with scrollback,
 //!   while the window is closed; reattaching shows "Back on <host>";
 //! - files on SSH hosts are listed, read and written over SFTP ([`fs`]);
 //!   WSL files are ordinary `\\wsl.localhost` paths;
-//! - the top strip's crumbs, file panes and their breadcrumbs show the host.
+//! - file panes and their breadcrumbs show the host.
 //!
 //! A "session" in the switcher is a project folder with blocks in the
 //! daemon on that host: the daemon groups its PTYs by host and folder.
@@ -39,6 +39,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, WindowExt as _, h_flex,
     notification::{Notification, NotificationType},
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -46,8 +47,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    chrome::top_strip::Crumb,
-    panes::{PaneDeps, ease, ease_id, HOVER_EASE, SELECT_EASE},
+    panes::PaneDeps,
     project::NoticeLevel,
     settings,
     theme::{Tokens, tokens},
@@ -115,7 +115,7 @@ impl SshEntry {
     }
 }
 
-/// What dove knows about hosts, shared by the pill, the switcher and the
+/// What dove knows about hosts, shared by the status bar item, the switcher and the
 /// terminals.
 pub(crate) struct Hosts {
     local_name: SharedString,
@@ -184,7 +184,7 @@ pub fn init(cx: &mut App) {
         connecting: None,
     });
     cx.set_global(HostsGlobal(hosts.clone()));
-    // The pill in the top strip shows what's here (latency, reachability).
+    // The status bar's host item shows what's here (latency, reachability).
     cx.observe(&hosts, |_, cx| cx.refresh_windows()).detach();
     refresh_hosts(&hosts, cx);
     refresh_sessions(&hosts, cx);
@@ -448,8 +448,9 @@ impl Hosts {
         parts.join(" · ").into()
     }
 
-    /// The pill's status: reachable, and the latency text when known.
-    fn pill_status(&self, key: &HostKey) -> (bool, Option<SharedString>) {
+    /// The status bar item's status: reachable, and the latency text when
+    /// known.
+    fn host_status(&self, key: &HostKey) -> (bool, Option<SharedString>) {
         match key {
             HostKey::Local => (true, None),
             HostKey::Ssh(alias) => match self.ssh_entry(alias).and_then(|entry| entry.probe.clone()) {
@@ -539,19 +540,6 @@ pub(crate) fn short_label(key: &HostKey) -> Option<SharedString> {
     }
 }
 
-/// The top strip's first crumb for a project on a remote host: the host,
-/// opening the path popover on the host's top folder.
-pub(crate) fn host_crumb(root: &Path) -> Option<Crumb> {
-    let key = HostKey::of_path(root);
-    let label = short_label(&key)?;
-    let path = match &key {
-        HostKey::Ssh(alias) => host::ssh_path(alias, "/"),
-        HostKey::Wsl(distro) => wsl::unc_path(distro, "/"),
-        HostKey::Local => return None,
-    };
-    Some(Crumb { label, path, is_dir: true, selected: false })
-}
-
 /// A file pane header's host badge (the design's "remote" chip), for a
 /// file on a remote host.
 pub(crate) fn host_badge(path: &Path, t: &Tokens) -> Option<AnyElement> {
@@ -600,72 +588,29 @@ pub(crate) fn is_remote(path: &Path) -> bool {
     !HostKey::of_path(path).is_local()
 }
 
-/// The host pill for the top strip, on a remote host: the host, a status
-/// dot, its latency, and the switcher's chevron.
-pub(crate) fn host_pill(root: &Path, cx: &App) -> Option<AnyElement> {
+/// The status bar's item for a project on a remote host: the host, a
+/// status dot and its latency. It opens the host switcher, and stays
+/// pressed while the switcher is open.
+pub(crate) fn status_item(root: &Path, cx: &App) -> Option<AnyElement> {
     let key = HostKey::of_path(root);
     let label = short_label(&key)?;
     let hosts = hosts(cx)?;
     let hosts = hosts.read(cx);
-    let (reachable, status) = hosts.pill_status(&key);
+    let (reachable, status) = hosts.host_status(&key);
+    let t = tokens(cx);
     Some(
-        HostPill { key, label, reachable, status, open: hosts.switcher.is_some() }.into_any_element(),
-    )
-}
-
-#[derive(IntoElement)]
-struct HostPill {
-    key: HostKey,
-    label: SharedString,
-    reachable: bool,
-    status: Option<SharedString>,
-    open: bool,
-}
-
-impl RenderOnce for HostPill {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = tokens(cx);
-        let hovered = window.use_keyed_state("host-pill-hover", cx, |_, _| false);
-        let hover = ease(ease_id("host-pill-hover", 0), if *hovered.read(cx) { 1f32 } else { 0. }, HOVER_EASE, window, cx);
-        let turn = ease(ease_id("host-pill-turn", 0), if self.open { 0f32 } else { 1. }, SELECT_EASE, window, cx);
-        h_flex()
-            .id("host-pill")
-            .flex_none()
-            .h(px(25.))
-            .gap(px(7.))
-            .pl(px(8.))
-            .pr(px(10.))
-            .rounded(px(9.))
-            .bg(t.accent_tint.opacity(1. + hover * 0.5))
-            .border_1()
-            .border_color(t.accent.opacity(0.4))
-            .cursor_pointer()
-            .on_hover(move |over, _, cx| hovered.update(cx, |hovered, cx| {
-                *hovered = *over;
-                cx.notify();
-            }))
-            .child(Icon::new(host_icon(&self.key)).size(px(14.)).text_color(t.accent))
-            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(self.label))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(6.))
-                    .rounded_full()
-                    .bg(if self.reachable { t.status_done } else { t.danger }),
-            )
-            .when_some(self.status, |this, status| {
-                this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(status))
+        crate::kit::status_item("status-host", &t)
+            .when(hosts.switcher.is_some(), |this| this.bg(t.veil(0x1a)))
+            .when(hosts.switcher.is_none(), |this| {
+                this.tooltip(|window, cx| Tooltip::new("Switch host").action(&SwitchHost, None).build(window, cx))
             })
-            // Up while the switcher is open, turning down as it closes.
-            .child(
-                Icon::new(IconName::ChevronUp)
-                    .size(px(12.))
-                    .text_color(t.text_muted)
-                    .rotate(Radians(std::f32::consts::PI * turn)),
-            )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(Icon::new(host_icon(&key)).size(px(14.)).text_color(t.text_secondary))
+            .child(label)
+            .child(crate::kit::dot(if reachable { t.green } else { t.red }))
+            .when_some(status, |this, status| this.child(div().text_color(t.text_muted).child(status)))
             .on_click(|_, window, cx| toggle_switcher(window, cx))
-    }
+            .into_any_element(),
+    )
 }
 
 /// Open the host switcher, or close it when open.

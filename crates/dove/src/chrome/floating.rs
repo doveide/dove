@@ -264,7 +264,7 @@ mod tests {
     /// A window on one [`Pane`] showing [`TEXT`].
     fn window_on_a_pane(cx: &mut App) -> WindowHandle<Pane> {
         gpui_kit::init(cx);
-        crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+        crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
         cx.open_window(WindowOptions::default(), |window, cx| {
             let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
             let request = HoverCardRequest {
@@ -312,7 +312,6 @@ mod tests {
                             place: "src/device.c".into(),
                             language: "c",
                             doc: None,
-                            workspace: WeakEntity::new_invalid(),
                         };
                         let popover = cx.new(|cx| QuickFix::new(request, window, cx));
                         Some(Box::new(move |cx: &App| quick_fix::overlay(&popover, cx).into_any_element()) as Drawn)

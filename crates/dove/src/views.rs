@@ -1,36 +1,43 @@
-//! A project's views: full-window layouts of its own panes, one per big
-//! tool (frames 12326, 9791, 12720 and 16520).
+//! A project's views: full-window layouts of its own panes. The top bar
+//! switches between the four of the design (Code, Agents, Changes, Run);
+//! the Flow board, the profiler and an agent run's orchestration are views
+//! too, opened from Ctrl K.
 //!
-//! [`ViewKind::Code`] is the workspace's everyday layout; the others are
-//! the Git graph, the Flow board, the profiler, the orchestration of an
-//! agent run and the agent watch view's page. Each open view keeps its own
-//! live dock area, so its panes stay alive while another view is shown,
-//! and only the shown view is drawn.
-//! [`Views`] is the bookkeeping: which views are open, which one is shown,
-//! and what happens when one empties. The workspace owns the dock areas
+//! [`ViewKind::Code`] is the workspace's everyday layout. Each open view
+//! keeps its own live dock area, so its panes stay alive while another view
+//! is shown, and only the shown view is drawn. An agent's watch view is a
+//! view of its own too, minimized to a tab of the Code view. [`Views`] is
+//! the bookkeeping: which views are open, which one is shown, and what
+//! happens when one empties. The workspace owns the dock areas
 //! (crate::workspace).
 //!
 //! Views other than Code are not saved: they are rebuilt in their frame's
 //! arrangement the next time they open, from the state their panes read
-//! (the repository, the profiler, the board, the agent run).
+//! (the repository, the tasks, the debugger, the profiler, the board).
 
 use std::any::TypeId;
 
-use crate::panes::{
-    flow::{FlowCardPanel, FlowPanel},
-    git_graph::{ChangesPanel, HistoryPanel, StackPanel},
-    orchestration::{lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel},
-    profiler::{flame::ProfilePanel, source::HotSourcePanel, top::TopFunctionsPanel},
+use crate::{
+    pages::{agents::AgentsPage, run::RunPage},
+    panes::{
+        flow::{FlowCardPanel, FlowPanel},
+        orchestration::{lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel},
+        profiler::{flame::ProfilePanel, source::HotSourcePanel, top::TopFunctionsPanel},
+    },
 };
 
 /// One of a project's views.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewKind {
-    /// Files, terminals, agents, the build and the debugger: the layout
-    /// that is saved per folder.
+    /// Files, the editor, terminals and the agents panel: the layout that
+    /// is saved per folder.
     Code,
-    /// History, Changes and the branch stack.
-    Git,
+    /// Every task on a board.
+    Agents,
+    /// Your changes and the agents', history, branches and pull requests.
+    Changes,
+    /// Tasks, tests, the debugger and what runs in the background.
+    Run,
     /// The Flow board and its card pane.
     Flow,
     /// The profile, its top functions and the hot source.
@@ -48,26 +55,13 @@ impl ViewKind {
     pub fn name(self) -> &'static str {
         match self {
             ViewKind::Code => "code",
-            ViewKind::Git => "git",
+            ViewKind::Agents => "agents",
+            ViewKind::Changes => "changes",
+            ViewKind::Run => "run",
             ViewKind::Flow => "flow",
             ViewKind::Profiler => "profiler",
             ViewKind::Orchestration => "orchestration",
             ViewKind::Watch => "watch",
-        }
-    }
-
-    /// The view's crumb after the project's in the top strip, as the frames
-    /// name it ("kestrel › Git", "kestrel › Flow", "orders › Profile",
-    /// "kestrel › feat/144-bench › orchestrator"). None for Code, whose
-    /// crumbs are the active file's path.
-    pub fn crumb(self) -> Option<&'static str> {
-        match self {
-            ViewKind::Code => None,
-            ViewKind::Git => Some("Git"),
-            ViewKind::Flow => Some("Flow"),
-            ViewKind::Profiler => Some("Profile"),
-            ViewKind::Orchestration => Some("orchestrator"),
-            ViewKind::Watch => Some("watch"),
         }
     }
 
@@ -76,7 +70,9 @@ impl ViewKind {
     pub fn dock_id(self) -> &'static str {
         match self {
             ViewKind::Code => "dove-main",
-            ViewKind::Git => "dove-view-git",
+            ViewKind::Agents => "dove-view-agents",
+            ViewKind::Changes => "dove-view-changes",
+            ViewKind::Run => "dove-view-run",
             ViewKind::Flow => "dove-view-flow",
             ViewKind::Profiler => "dove-view-profiler",
             ViewKind::Orchestration => "dove-view-orchestration",
@@ -91,8 +87,12 @@ impl ViewKind {
 /// the code layout).
 pub fn home_of(pane: TypeId) -> ViewKind {
     let is = |types: &[TypeId]| types.contains(&pane);
-    if is(&[TypeId::of::<HistoryPanel>(), TypeId::of::<ChangesPanel>(), TypeId::of::<StackPanel>()]) {
-        ViewKind::Git
+    if is(&[TypeId::of::<crate::pages::changes::ChangesPage>()]) {
+        ViewKind::Changes
+    } else if is(&[TypeId::of::<AgentsPage>()]) {
+        ViewKind::Agents
+    } else if is(&[TypeId::of::<RunPage>()]) {
+        ViewKind::Run
     } else if is(&[TypeId::of::<FlowPanel>(), TypeId::of::<FlowCardPanel>()]) {
         ViewKind::Flow
     } else if is(&[
@@ -243,19 +243,19 @@ mod tests {
     fn switching_shows_only_open_views_and_toggles_back() {
         let mut views = Views::new("code");
         assert_eq!(views.current(), ViewKind::Code);
-        assert!(!views.switch(ViewKind::Git), "Git isn't open yet");
-        assert_eq!(views.open(ViewKind::Git, "git"), None);
+        assert!(!views.switch(ViewKind::Changes), "Git isn't open yet");
+        assert_eq!(views.open(ViewKind::Changes, "git"), None);
         assert_eq!(views.current(), ViewKind::Code, "opening doesn't show it");
-        assert!(views.switch(ViewKind::Git));
-        assert!(!views.switch(ViewKind::Git), "already shown");
+        assert!(views.switch(ViewKind::Changes));
+        assert!(!views.switch(ViewKind::Changes), "already shown");
         assert_eq!(*views.shown(), "git");
         assert_eq!(*views.code(), "code");
 
         // Ctrl+Alt+G again goes back to Code; from Code it opens Git.
-        assert_eq!(views.toggle_target(ViewKind::Git), ViewKind::Code);
+        assert_eq!(views.toggle_target(ViewKind::Changes), ViewKind::Code);
         assert_eq!(views.toggle_target(ViewKind::Profiler), ViewKind::Profiler);
         assert!(views.switch(ViewKind::Code));
-        assert_eq!(views.toggle_target(ViewKind::Git), ViewKind::Git);
+        assert_eq!(views.toggle_target(ViewKind::Changes), ViewKind::Changes);
 
         // A second open replaces the slot (another orchestrated run).
         assert_eq!(views.open(ViewKind::Orchestration, "run 1"), None);
@@ -263,15 +263,15 @@ mod tests {
         assert_eq!(views.get(ViewKind::Orchestration), Some(&"run 2"));
         assert_eq!(views.open(ViewKind::Code, "another"), Some("another"), "Code is never replaced");
         let kinds: Vec<ViewKind> = views.iter().map(|(kind, _)| kind).collect();
-        assert_eq!(kinds, [ViewKind::Code, ViewKind::Git, ViewKind::Orchestration]);
+        assert_eq!(kinds, [ViewKind::Code, ViewKind::Changes, ViewKind::Orchestration]);
         assert_eq!(views.find(|slot| *slot == "run 2"), Some(ViewKind::Orchestration));
     }
 
     #[test]
     fn panes_belong_to_their_tools_view() {
-        assert_eq!(home_of(TypeId::of::<HistoryPanel>()), ViewKind::Git);
-        assert_eq!(home_of(TypeId::of::<ChangesPanel>()), ViewKind::Git);
-        assert_eq!(home_of(TypeId::of::<StackPanel>()), ViewKind::Git);
+        assert_eq!(home_of(TypeId::of::<crate::pages::changes::ChangesPage>()), ViewKind::Changes);
+        assert_eq!(home_of(TypeId::of::<AgentsPage>()), ViewKind::Agents);
+        assert_eq!(home_of(TypeId::of::<RunPage>()), ViewKind::Run);
         assert_eq!(home_of(TypeId::of::<FlowPanel>()), ViewKind::Flow);
         assert_eq!(home_of(TypeId::of::<FlowCardPanel>()), ViewKind::Flow);
         assert_eq!(home_of(TypeId::of::<ProfilePanel>()), ViewKind::Profiler);
@@ -299,18 +299,18 @@ mod tests {
 
     #[test]
     fn closing_a_views_last_pane_goes_back_to_code() {
-        assert_eq!(emptied(ViewKind::Git, 2), Emptied::No);
-        assert_eq!(emptied(ViewKind::Git, 0), Emptied::Close);
+        assert_eq!(emptied(ViewKind::Changes, 2), Emptied::No);
+        assert_eq!(emptied(ViewKind::Changes, 0), Emptied::Close);
         assert_eq!(emptied(ViewKind::Orchestration, 0), Emptied::Close);
         assert_eq!(emptied(ViewKind::Code, 0), Emptied::No, "Code never closes, and nothing is added to it");
 
         let mut views = Views::new("code");
         views.open(ViewKind::Profiler, "profiler");
-        views.open(ViewKind::Git, "git");
-        views.switch(ViewKind::Git);
-        assert_eq!(views.close(ViewKind::Git), Some("git"));
+        views.open(ViewKind::Changes, "git");
+        views.switch(ViewKind::Changes);
+        assert_eq!(views.close(ViewKind::Changes), Some("git"));
         assert_eq!(views.current(), ViewKind::Code, "the shown view closed: Code shows");
-        assert!(!views.is_open(ViewKind::Git));
+        assert!(!views.is_open(ViewKind::Changes));
 
         // Closing a view in the background leaves the shown one.
         views.open(ViewKind::Flow, "flow");

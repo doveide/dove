@@ -127,6 +127,8 @@ const MCP_FREEZE: Duration = Duration::from_secs(3);
 /// Everything a session and its subagents share.
 pub(crate) struct Shared {
     pub providers: Arc<Providers>,
+    /// Which of the session's agents the user paused ([`Command::Hold`](dove_agent_model::Command)).
+    pub hold: crate::hold::Hold,
     pub catalog: Arc<Catalog>,
     pub creds: Arc<dyn CredentialSource>,
     pub sessions: Arc<SessionStore>,
@@ -801,6 +803,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
         mcp_frozen: OnceLock::new(),
         warm: Arc::default(),
         rate_holds: Mutex::default(),
+        hold: Default::default(),
     });
     Ok((shared, resume, warning))
 }

@@ -315,7 +315,7 @@ impl DebugTool {
         let (mut lines, end) = self.backend.output(*cursor);
         *cursor = end;
         if !all {
-            lines.retain(|line| !format::is_chatter(line));
+            lines.retain(|line| !dove_dap::adapter::is_chatter(line));
         }
         if lines.is_empty() {
             return String::new();

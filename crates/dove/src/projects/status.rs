@@ -146,7 +146,11 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
     let midnight = local_midnight();
     for entity in AgentStore::read_global(cx).sessions() {
         let session = entity.read(cx);
-        let Some(ix) = owner(&roots, session.cwd()) else {
+        let Some(ix) = owner(&roots, session.cwd()).or_else(|| {
+            // A task on a branch of its own works in one of the project's
+            // task worktrees.
+            roots.iter().position(|root| model::contains(&crate::shell::branches::task_trees(root), session.cwd()))
+        }) else {
             continue;
         };
         let row = agent_row(entity, session);

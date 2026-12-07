@@ -27,7 +27,7 @@ use super::{
     store::{self, Discovering, Request, Selected, TestStore, TestsEvent},
 };
 use crate::{
-    panes::{HOVER_EASE, PaneDeps, SELECT_EASE, Tool, Tools, ease, ease_id, file_icon, mix, problems::tile},
+    panes::{HOVER_EASE, PaneDeps, SELECT_EASE, ease, ease_id, file_icon, mix, problems::tile},
     project::ProjectEvent,
     theme::{Tokens, tokens},
 };
@@ -63,7 +63,6 @@ pub struct TestsPanel {
     hovered: Option<usize>,
     /// The "Add a test command" form, while open.
     form: Option<Entity<CustomForm>>,
-    tools: Tools,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -92,18 +91,6 @@ impl TestsPanel {
                 }
             }),
         ];
-        let weak = cx.weak_entity();
-        let tools: Tools = Rc::new([Tool {
-            id: "tests-hide-passed",
-            icon: IconName::Eye,
-            label: "Show or hide passed tests",
-            run: Box::new(move |_, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.hide_passed = !this.hide_passed;
-                    this.rebuild(cx);
-                });
-            }),
-        }]);
         let mut this = Self {
             deps,
             store,
@@ -118,17 +105,11 @@ impl TestsPanel {
             scroll: UniformListScrollHandle::new(),
             hovered: None,
             form: None,
-            tools,
             _subscriptions: subscriptions,
         };
         this.open_failures(cx);
         this.rebuild(cx);
         this
-    }
-
-    /// The hide-passed eye, for the header.
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.tools
     }
 
     /// Open the packages (and projects and modules) holding failed tests.

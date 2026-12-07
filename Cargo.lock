@@ -2286,9 +2286,11 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
  "raw-window-handle",
+ "regex",
  "serde",
  "serde_json",
  "smol",
+ "sysinfo",
  "windows 0.62.2",
  "winresource",
 ]

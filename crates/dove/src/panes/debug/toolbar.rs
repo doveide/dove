@@ -3,7 +3,7 @@
 //! and Continue (or Pause), Step over, Step into, Step out, Restart, Stop.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip};
+use gpui_kit::component::{Icon, h_flex, tooltip::{ManagedTooltipExt as _, Tooltip}};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -48,43 +48,42 @@ pub fn for_file_pane(path: &std::path::Path, pane: EntityId, workspace: &WeakEnt
     )
 }
 
-const WIDTH: f32 = 420.;
-const HEIGHT: f32 = 44.;
-const BUTTON: f32 = 32.;
+/// The toolbar's buttons: an icon, a word and its key (the design's
+/// "Continue F5", "Step over F10").
+const BUTTON_ICON: f32 = 13.;
 
 /// The toolbar for the store's session, or `None` when nothing runs.
 pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
-    let (dot, label, detail, paused) = match store.phase() {
+    let (tone, label, paused) = match store.phase() {
         Phase::Live(live) => match &live.status {
-            Status::Paused { reason, text } => {
-                let mut detail = reason.to_string();
-                if let Some(text) = text.as_ref().filter(|_| reason.as_ref() == "exception") {
-                    detail = format!("{detail}: {text}");
-                }
-                if let Some(thread) = live.thread_short() {
-                    detail = format!("{detail} · {thread}");
-                }
-                (t.warning, "Paused", detail, true)
-            }
-            Status::Running => (t.status_done, "Running", live.config.name.clone(), false),
+            Status::Paused { .. } => (t.yellow, "Paused", true),
+            Status::Running => (t.green, "Running", false),
         },
-        Phase::Starting { config } => (t.accent, "Starting", config.name.clone(), false),
-        Phase::Building { config, .. } => (t.accent, "Building", config.name.clone(), false),
+        Phase::Starting { .. } => (t.text_muted, "Starting", false),
+        Phase::Building { .. } => (t.text_muted, "Building", false),
         _ => return None,
     };
     let live = matches!(store.phase(), Phase::Live(_));
-    let button = |id: &'static str, icon: IconName, color: Hsla, tip: &'static str, enabled: bool, action: Box<dyn Action>| {
-        div()
+    let button = |id: &'static str,
+                  icon: IconName,
+                  icon_size: f32,
+                  word: &'static str,
+                  key: Option<&'static str>,
+                  color: Hsla,
+                  tip: &'static str,
+                  enabled: bool,
+                  action: Box<dyn Action>| {
+        h_flex()
             .id(id)
             .flex_none()
-            .size(px(BUTTON))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(9.))
+            .gap(px(5.))
+            .py(px(3.))
+            .pl(px(7.))
+            .pr(px(8.))
+            .rounded(px(6.))
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(|style| style.bg(t.hover_bg))
+                    .hover(|style| style.bg(t.veil(0x14)))
                     .active(|style| style.opacity(0.8))
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
@@ -92,112 +91,83 @@ pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
                     })
             })
             .when(!enabled, |this| this.opacity(0.4))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-            .child(Icon::new(icon).size(px(16.)).text_color(color))
+            .managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .child(Icon::new(icon).size(px(icon_size)).text_color(color))
+            .child(div().text_size(px(12.)).text_color(color).child(word))
+            .children(key.map(|key| {
+                div()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(10.5))
+                    .text_color(t.text_faint)
+                    .child(key)
+            }))
     };
     let continue_or_pause = if paused || !live {
         button(
             "dbg-continue",
             IconName::Play,
-            t.status_done,
+            15.,
+            "Continue",
+            Some("F5"),
+            t.text,
             "Continue (F5)",
             paused,
             Box::new(StartDebugging),
         )
+        .when(paused, |this| this.bg(t.veil(0x1a)))
     } else {
-        button(
-            "dbg-pause",
-            IconName::Pause,
-            t.text_secondary,
-            "Pause (F6)",
-            true,
-            Box::new(PauseDebugging),
-        )
+        button("dbg-pause", IconName::Pause, 14., "Pause", Some("F6"), t.text, "Pause (F6)", true, Box::new(PauseDebugging))
     };
     Some(
         h_flex()
             .id("debug-toolbar")
             .occlude()
-            .w(px(WIDTH))
-            .h(px(HEIGHT))
-            .pl(px(14.))
-            .pr(px(8.))
+            .flex_none()
+            .p(px(4.))
             .gap(px(2.))
-            .rounded(px(14.))
-            .backdrop_blur(px(12.))
-            .bg(t.glass_bg)
+            .rounded(px(10.))
+            .bg(t.raised_bg)
             .border_1()
-            .border_color(t.glass_border)
-            .shadow(vec![BoxShadow {
-                color: t.shadow,
-                offset: point(px(0.), px(8.)),
-                blur_radius: px(20.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .border_color(t.veil(0x1f))
+            .shadow(vec![t.drop_shadow(8., 22., 0x90)])
             .font_family(t.ui_font.clone())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().flex_none().size(px(8.)).rounded_full().bg(dot))
-            .child(div().flex_none().w(px(6.)))
             .child(
-                div()
+                h_flex()
                     .flex_none()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .child(label),
+                    .gap(px(6.))
+                    .py(px(3.))
+                    .px(px(8.))
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(tone))
+                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(tone).child(label)),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .ml(px(4.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(t.text_muted)
-                    .child(detail),
-            )
-            .child(div().flex_1())
+            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
             .child(continue_or_pause)
             .child(button(
                 "dbg-over",
-                IconName::Redo2,
-                t.text_secondary,
+                IconName::ArrowRight,
+                BUTTON_ICON,
+                "Step over",
+                Some("F10"),
+                t.text,
                 "Step over (F10)",
                 paused,
                 Box::new(StepOver),
             ))
-            .child(button(
-                "dbg-into",
-                IconName::ArrowDownToLine,
-                t.text_secondary,
-                "Step into (F11)",
-                paused,
-                Box::new(StepInto),
-            ))
-            .child(button(
-                "dbg-out",
-                IconName::ArrowUpFromLine,
-                t.text_secondary,
-                "Step out (Shift+F11)",
-                paused,
-                Box::new(StepOut),
-            ))
+            .child(button("dbg-into", IconName::ArrowDown, 12., "Into", Some("F11"), t.text, "Step into (F11)", paused, Box::new(StepInto)))
+            .child(button("dbg-out", IconName::ChevronUp, 11., "Out", None, t.text, "Step out (Shift+F11)", paused, Box::new(StepOut)))
             .child(button(
                 "dbg-restart",
                 IconName::RotateCcw,
-                t.text_secondary,
+                BUTTON_ICON,
+                "Restart",
+                None,
+                t.text,
                 concat!("Restart (", crate::actions::secondary_name!(), "+Shift+F5)"),
                 live,
                 Box::new(RestartDebugging),
             ))
-            .child(button(
-                "dbg-stop",
-                IconName::Square,
-                t.danger,
-                "Stop (Shift+F5)",
-                true,
-                Box::new(StopDebugging),
-            ))
+            .child(button("dbg-stop", IconName::Square, BUTTON_ICON, "Stop", None, t.red, "Stop (Shift+F5)", true, Box::new(StopDebugging)))
             .into_any_element(),
     )
 }

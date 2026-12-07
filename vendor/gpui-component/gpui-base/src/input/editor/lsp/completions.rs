@@ -1,6 +1,6 @@
 use crate::input::{EditorMode, RopeExt};
 use anyhow::Result;
-use gpui::{App, Context, Pixels, Task, Window, px};
+use gpui::{App, Context, Hsla, Pixels, SharedString, Task, Window, px};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionResponse, CompletionTextEdit,
     CompletionTriggerKind, InlineCompletionContext, InlineCompletionItem,
@@ -145,6 +145,21 @@ impl Default for InlineCompletion {
             task: Task::ready(Ok(InlineCompletionResponse::Array(vec![]))),
         }
     }
+}
+
+/// dove patch (inline hint): how the app draws an inline suggestion: the
+/// ghost text's colour, and the hint after it ("Tab accept") with the key
+/// in a small box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineCompletionHint {
+    pub ghost: Hsla,
+    pub key: SharedString,
+    pub key_font: SharedString,
+    pub key_text: Hsla,
+    pub key_background: Hsla,
+    pub label: SharedString,
+    pub label_font: SharedString,
+    pub label_text: Hsla,
 }
 
 /// Characters that make up the word a completion session filters with.
@@ -938,8 +953,9 @@ impl InputBaseState<EditorMode> {
                     return None;
                 }
 
-                // Don't fetch if completion menu is open
-                if editor.is_context_menu_open(cx) {
+                // dove patch (inline hint): the suggestion shows beside the
+                // completion menu too; only the code action menu holds it back.
+                if editor.extras.context_menu_content.code_action.open {
                     return None;
                 }
 
@@ -963,8 +979,8 @@ impl InputBaseState<EditorMode> {
                     return;
                 }
 
-                // Don't show if completion menu opened while we were fetching
-                if editor.is_context_menu_open(cx) {
+                // Not over a code action menu opened while it was fetched.
+                if editor.extras.context_menu_content.code_action.open {
                     return;
                 }
 
@@ -979,6 +995,12 @@ impl InputBaseState<EditorMode> {
 
             Ok(response)
         });
+    }
+
+    /// dove patch (inline hint): draw inline suggestions as `hint` says;
+    /// `None` (the default) draws the ghost text muted and no hint.
+    pub fn set_inline_completion_hint(&mut self, hint: Option<InlineCompletionHint>) {
+        self.extras.inline_hint = hint;
     }
 
     /// Check if an inline completion suggestion is currently displayed.

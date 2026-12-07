@@ -479,8 +479,8 @@ impl PrSheet {
                         this.child(
                             h_flex()
                                 .gap(px(6.))
-                                .child(Icon::new(IconName::Sparkle).size(px(12.)).text_color(t.accent))
-                                .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Written by Flock from the run")),
+                                .child(Icon::new(IconName::Sparkles).size(px(12.)).text_color(t.purple))
+                                .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Written from the task's run")),
                         )
                     }),
             )

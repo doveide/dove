@@ -159,6 +159,16 @@ impl FoldMap {
         visible_before.saturating_sub(1)
     }
 
+    /// dove patch (fold here): the start line of the innermost candidate
+    /// that holds buffer `line`.
+    pub(super) fn candidate_around(&self, line: usize) -> Option<usize> {
+        self.candidates
+            .iter()
+            .filter(|range| range.start_line <= line && line <= range.end_line)
+            .max_by_key(|range| range.start_line)
+            .map(|range| range.start_line)
+    }
+
     /// Set fold candidates (from tree-sitter/LSP), full replacement.
     pub(super) fn set_candidates(&mut self, mut candidates: Vec<FoldRange>) {
         // Sort and deduplicate by start_line

@@ -236,6 +236,16 @@ fn step(program: PathBuf, display_program: &str, args: &[&str], cwd: &Path, tool
     }
 }
 
+/// The arguments that have cargo draw its progress bar ("Building [===>  ]
+/// 148/212: dove") into a pipe too: the only place it says how many crates
+/// there are in all. A reader keeps the bar's last state (see
+/// [`crate::read_lines`]).
+pub const CARGO_PROGRESS: [&str; 4] = ["--config", "term.progress.when=\"always\"", "--config", "term.progress.width=100"];
+
+fn cargo_progress(step: &mut Step) {
+    step.args.extend(CARGO_PROGRESS.map(String::from));
+}
+
 /// A path relative to `root` for a command line, with `/` separators.
 pub(crate) fn relative(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
@@ -290,6 +300,7 @@ impl Project {
                 // The JSON gives the diagnostics; the colour is for the log.
                 step.args.push("--message-format=json-diagnostic-rendered-ansi".into());
                 step.args.push("--color=always".into());
+                cargo_progress(&mut step);
                 steps.push(step);
             }
             System::CMake { build_dir } => {
@@ -387,6 +398,58 @@ impl Project {
         let command = steps.last().map(|step| step.display.clone()).unwrap_or_default();
         Ok(Plan { job, steps, command })
     }
+
+    /// The project's tasks beyond Build, Check and Test that it really
+    /// has, each as the plan that runs it: `cargo clippy` (when clippy is
+    /// installed), `cargo bench` (when the project has benchmarks), and a
+    /// package's scripts that are neither those jobs' nor a dev server's.
+    pub fn more_tasks(&self) -> Vec<Plan> {
+        let root = &self.root;
+        let mut plans = Vec::new();
+        match &self.system {
+            System::Cargo => {
+                let Ok(cargo) = find_program(&["cargo"]) else { return plans };
+                let cargo_plan = |job: Job, args: &[&str]| {
+                    let mut step = step(cargo.clone(), "cargo", args, root, Tool::Cargo);
+                    let command = step.display.clone();
+                    step.args.push("--message-format=json-diagnostic-rendered-ansi".into());
+                    step.args.push("--color=always".into());
+                    cargo_progress(&mut step);
+                    Plan { job, steps: vec![step], command }
+                };
+                if which("cargo-clippy").is_some() {
+                    plans.push(cargo_plan(Job::Check, &["clippy"]));
+                }
+                for bench in benchmarks(root) {
+                    match &bench {
+                        Some(name) => plans.push(cargo_plan(Job::Build, &["bench", "--bench", name])),
+                        None => plans.push(cargo_plan(Job::Build, &["bench"])),
+                    }
+                }
+            }
+            System::Node { manager, scripts } => {
+                let Ok(program) = find_program(&[*manager]) else { return plans };
+                let check = ["typecheck", "check", "lint", "tsc"].into_iter().find(|name| scripts.iter().any(|script| script == name));
+                // npm runs `prebuild`/`postbuild` around `build` itself.
+                let hook = |script: &str| {
+                    ["pre", "post"].into_iter().any(|prefix| {
+                        script.strip_prefix(prefix).is_some_and(|rest| scripts.iter().any(|other| other == rest))
+                    })
+                };
+                for script in scripts {
+                    let taken = script == "build" || script == "test" || Some(script.as_str()) == check;
+                    if taken || is_dev_server(script) || hook(script) {
+                        continue;
+                    }
+                    let step = step(program.clone(), manager, &["run", script], root, Tool::Node);
+                    let command = step.display.clone();
+                    plans.push(Plan { job: Job::Build, steps: vec![step], command });
+                }
+            }
+            System::CMake { .. } | System::Ninja | System::Make | System::Go => {}
+        }
+        plans
+    }
 }
 
 /// Whether the CMake build folder uses a multi-config generator (Visual
@@ -401,6 +464,45 @@ fn cmake_sibling(name: &str) -> Option<PathBuf> {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
     let sibling = cmake.parent()?.join(file);
     sibling.is_file().then_some(sibling)
+}
+
+/// A package script that serves the app while it runs (the Run menu
+/// starts those as background processes, not as tasks).
+fn is_dev_server(script: &str) -> bool {
+    let name = script.split(':').next().unwrap_or(script);
+    matches!(name, "dev" | "start" | "serve" | "watch" | "preview")
+}
+
+/// A Cargo project's benchmarks, each `Some(name)` for `--bench name`:
+/// the files of a `benches` folder at the root or in a member
+/// (`crates/*/benches`), sorted. A `[[bench]]` declared elsewhere makes
+/// one plain `None` (`cargo bench` runs them all).
+fn benchmarks(root: &Path) -> Vec<Option<String>> {
+    let mut dirs = vec![root.to_path_buf()];
+    for parent in ["crates", "packages", "libs"] {
+        if let Ok(entries) = std::fs::read_dir(root.join(parent)) {
+            dirs.extend(entries.filter_map(Result::ok).map(|entry| entry.path()));
+        }
+    }
+    let mut names = Vec::new();
+    let mut declared = false;
+    for dir in &dirs {
+        if let Ok(entries) = std::fs::read_dir(dir.join("benches")) {
+            names.extend(entries.filter_map(Result::ok).filter_map(|entry| {
+                let path = entry.path();
+                let file = path.extension().is_some_and(|ext| ext == "rs");
+                let folder = path.join("main.rs").is_file();
+                (file || folder).then(|| path.file_stem().map(|stem| stem.to_string_lossy().into_owned())).flatten()
+            }));
+        }
+        declared |= std::fs::read_to_string(dir.join("Cargo.toml")).is_ok_and(|text| text.contains("[[bench]]"));
+    }
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return if declared { vec![None] } else { Vec::new() };
+    }
+    names.into_iter().map(Some).collect()
 }
 
 #[cfg(test)]
@@ -463,5 +565,22 @@ mod tests {
         assert!(has_target(&root.join("Makefile"), "check"));
         assert!(!has_target(&root.join("Makefile"), "CC"));
         assert!(has_target(&root.join("build.ninja"), "test"));
+    }
+
+    #[test]
+    fn more_tasks_are_what_the_project_has() {
+        let root = temp_project(
+            "bench",
+            &[("Cargo.toml", "[workspace]\n"), ("crates/a/Cargo.toml", "[package]\nname = \"a\"\n"), ("crates/a/benches/tree.rs", ""), ("crates/a/benches/notes.md", "")],
+        );
+        assert_eq!(benchmarks(&root), [Some("tree".to_owned())]);
+        let root = temp_project("declared-bench", &[("Cargo.toml", "[package]\nname = \"x\"\n\n[[bench]]\nname = \"b\"\npath = \"perf/b.rs\"\n")]);
+        assert_eq!(benchmarks(&root), [None]);
+        let root = temp_project("no-bench", &[("Cargo.toml", "[package]\nname = \"x\"\n")]);
+        assert!(benchmarks(&root).is_empty());
+
+        assert!(is_dev_server("dev"));
+        assert!(is_dev_server("start:prod"));
+        assert!(!is_dev_server("format"));
     }
 }

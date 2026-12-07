@@ -29,14 +29,18 @@
 
 mod agent;
 mod edits;
+pub mod file_renames;
 pub mod installs;
+mod outline;
 mod signature;
+mod suggest;
 mod symbols;
 mod words;
 
 pub use agent::serve_agents;
 pub use edits::RenameTarget;
 pub use signature::Signature;
+pub use outline::OutlineSymbol;
 pub use symbols::Symbol;
 
 use std::{
@@ -87,6 +91,18 @@ pub enum ServerStatus {
     Stopped,
     /// Switched off in Settings.
     Disabled,
+}
+
+/// A file's server as the sidebar's Outline describes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerNow {
+    /// "rust-analyzer".
+    pub name: &'static str,
+    pub status: ServerStatus,
+    /// What it says it is busy with: "Indexing: 412/680 (dove_git) 60%".
+    pub work: Vec<String>,
+    /// Still loading the project: its answers are incomplete until then.
+    pub loading: bool,
 }
 
 impl ServerStatus {
@@ -638,6 +654,50 @@ impl LspDocument {
         self.provider.symbols(cx)
     }
 
+    /// The file's symbols as a tree, for the sidebar's Outline.
+    pub fn outline(&self, cx: &mut App) -> Task<Result<Vec<OutlineSymbol>>> {
+        self.provider.outline(cx)
+    }
+
+    /// Where the file's server is: its name, its state, what it says it is
+    /// busy with (`$/progress`) and whether it is still loading the
+    /// project (its answers are incomplete until then).
+    pub fn server_now(&self, cx: &App) -> Option<ServerNow> {
+        let store = cx.try_global::<LspGlobal>()?.0.read(cx);
+        let entry = store.entries.get(self.provider.key)?;
+        let client = entry.server.as_ref().and_then(LanguageServer::client);
+        Some(ServerNow {
+            name: entry.name(),
+            status: entry.status.clone(),
+            work: client.as_ref().map(Client::progress).unwrap_or_default(),
+            loading: client.as_ref().and_then(Client::quiescent) == Some(false),
+        })
+    }
+
+    /// Look for the file's server again and start it (the Outline's Restart
+    /// after it stopped).
+    pub fn restart(&self, cx: &mut App) {
+        let Some(store) = self.provider.store.upgrade() else {
+            return;
+        };
+        let key = self.provider.key;
+        store.update(cx, |store, cx| {
+            if let Some(language) = store.entries.get(key).map(|entry| entry.language.id.clone()) {
+                store.refresh(Some(&language), None, cx);
+            }
+        });
+    }
+
+    /// What the file's server wrote to stderr, oldest line first (the
+    /// Outline's Show log).
+    pub fn server_log(&self, cx: &App) -> Vec<String> {
+        let Some(store) = cx.try_global::<LspGlobal>() else {
+            return Vec::new();
+        };
+        let entry = store.0.read(cx).entries.get(self.provider.key);
+        entry.and_then(|entry| entry.server.as_ref()).map(LanguageServer::log).unwrap_or_default()
+    }
+
     /// Whether the server formats documents.
     pub fn has_formatting(&self, cx: &App) -> bool {
         self.provider.running(cx).is_some_and(|(_, info)| info.has_formatting())
@@ -648,6 +708,20 @@ impl LspDocument {
     /// there was anything to change.
     pub fn format(&self, cx: &mut App) -> Task<Result<bool>> {
         self.provider.format(cx)
+    }
+
+    /// Whether the server can format a part of a file (Format Selection):
+    /// by itself (`rangeFormatting`), or by formatting the whole file and
+    /// keeping only that part's edits (rust-analyzer with stable rustfmt).
+    pub fn has_range_formatting(&self, cx: &App) -> bool {
+        self.provider.running(cx).is_some_and(|(_, info)| info.has_range_formatting() || info.has_formatting())
+    }
+
+    /// Format the bytes `range` of the file as the server would, one undo
+    /// step like `format`. Resolves with whether there was anything to
+    /// change.
+    pub fn format_range(&self, range: std::ops::Range<usize>, cx: &mut App) -> Task<Result<bool>> {
+        self.provider.format_range(range, cx)
     }
 
     /// The characters that open signature help and those that ask again
@@ -1512,6 +1586,21 @@ impl CompletionProvider for WordsProvider {
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
         ends_in_word(new_text)
     }
+
+    fn inline_completion(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: lsp::InlineCompletionContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<lsp::InlineCompletionResponse>> {
+        suggest::suggest(text, offset, self.language_id, cx)
+    }
+
+    fn inline_completion_debounce(&self) -> std::time::Duration {
+        suggest::DEBOUNCE
+    }
 }
 
 /// The editor's view of one document's server.
@@ -1678,7 +1767,29 @@ impl DocProvider {
             .spawn(async move { Ok(symbols::of_document(request.await?, &path, &rope, info.encoding)) })
     }
 
+    fn outline(&self, cx: &mut App) -> Task<Result<Vec<OutlineSymbol>>> {
+        let Some((client, info)) = self.running(cx) else {
+            return Task::ready(Err(anyhow!("the language server is not running")));
+        };
+        let Some(rope) = self.synced(cx) else {
+            return Task::ready(Err(anyhow!("the language server has not opened the file yet")));
+        };
+        let request = client.document_symbols(self.uri.clone());
+        cx.background_executor()
+            .spawn(async move { Ok(outline::of_response(request.await?, &rope, info.encoding)) })
+    }
+
     fn format(&self, cx: &mut App) -> Task<Result<bool>> {
+        self.formatting(None, cx)
+    }
+
+    fn format_range(&self, range: std::ops::Range<usize>, cx: &mut App) -> Task<Result<bool>> {
+        self.formatting(Some(range), cx)
+    }
+
+    /// Ask the server to format the whole file, or the bytes `range` of it,
+    /// and apply its edits if the file has not changed meanwhile.
+    fn formatting(&self, range: Option<std::ops::Range<usize>>, cx: &mut App) -> Task<Result<bool>> {
         let Some((client, info)) = self.running(cx) else {
             return Task::ready(Err(anyhow!("the language server is not running")));
         };
@@ -1687,13 +1798,37 @@ impl DocProvider {
         };
         // The file panes' indent.
         let options = lsp::FormattingOptions { tab_size: 4, insert_spaces: true, ..Default::default() };
-        let request = client.formatting(self.uri.clone(), options);
+        type Edits = std::result::Result<Option<Vec<lsp::TextEdit>>, dove_lsp::Error>;
+        // A server without range formatting formats the whole file, and
+        // only the edits inside the range's lines are kept.
+        let mut keep_lines = None;
+        let request: std::pin::Pin<Box<dyn Future<Output = Edits>>> = match range {
+            None => Box::pin(client.formatting(self.uri.clone(), options)),
+            Some(range) => {
+                let range = lsp::Range {
+                    start: lsp_position(&rope, range.start, info.encoding),
+                    end: lsp_position(&rope, range.end, info.encoding),
+                };
+                if info.has_range_formatting() {
+                    Box::pin(client.range_formatting(self.uri.clone(), range, options))
+                } else {
+                    // A selection ending at a line's start leaves that line out.
+                    let end = range.end;
+                    let last = if end.character == 0 && end.line > range.start.line { end.line - 1 } else { end.line };
+                    keep_lines = Some(range.start.line..=last);
+                    Box::pin(client.formatting(self.uri.clone(), options))
+                }
+            }
+        };
         let store = self.store.clone();
         let key = self.key;
         let uri = self.uri.clone();
         let uri_key = self.uri_key.clone();
         cx.spawn(async move |cx| {
-            let edits = request.await?.unwrap_or_default();
+            let mut edits = request.await?.unwrap_or_default();
+            if let Some(lines) = keep_lines {
+                edits = edits_within(edits, lines);
+            }
             if edits.is_empty() {
                 return Ok(false);
             }
@@ -1876,6 +2011,7 @@ impl CompletionProvider for DocProvider {
             } else {
                 for item in items.iter_mut() {
                     convert_completion_edits(item, &rope, encoding);
+                    shape_call_completion(item);
                     if item.commit_characters.is_none() {
                         item.commit_characters.clone_from(&commit_characters);
                     }
@@ -1883,6 +2019,21 @@ impl CompletionProvider for DocProvider {
             }
             Ok(response)
         })
+    }
+
+    fn inline_completion(
+        &self,
+        text: &Rope,
+        offset: usize,
+        _: lsp::InlineCompletionContext,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<lsp::InlineCompletionResponse>> {
+        suggest::suggest(text, offset, self.language_id, cx)
+    }
+
+    fn inline_completion_debounce(&self) -> std::time::Duration {
+        suggest::DEBOUNCE
     }
 
     fn resolve_completion(&self, item: lsp::CompletionItem, cx: &mut App) -> Task<Result<lsp::CompletionItem>> {
@@ -1958,6 +2109,89 @@ impl CompletionProvider for DocProvider {
                 .any(|trigger| trigger.ends_with(last))
         })
     }
+}
+
+/// A function's completion as 14378 lists it: the name alone, then its
+/// arguments by name and what it returns, "(window, f) → Task<R>". The
+/// names come from the call snippet the server fills in; without one, the
+/// argument types stand in.
+fn shape_call_completion(item: &mut lsp::CompletionItem) {
+    if !matches!(item.kind, Some(lsp::CompletionItemKind::FUNCTION | lsp::CompletionItemKind::METHOD)) {
+        return;
+    }
+    let Some(description) = item.label_details.as_ref().and_then(|details| details.description.clone()).or_else(|| item.detail.clone()) else {
+        return;
+    };
+    let snippet = match &item.text_edit {
+        Some(lsp::CompletionTextEdit::Edit(edit)) => Some(edit.new_text.as_str()),
+        Some(lsp::CompletionTextEdit::InsertAndReplace(edit)) => Some(edit.new_text.as_str()),
+        None => item.insert_text.as_deref(),
+    };
+    let inserts_itself = snippet.is_some();
+    let Some(summary) = call_summary(&description, snippet.filter(|_| item.insert_text_format == Some(lsp::InsertTextFormat::SNIPPET))) else {
+        return;
+    };
+    let details = item.label_details.get_or_insert_with(Default::default);
+    details.detail = None;
+    details.description = Some(summary);
+    // "spawn(…)" is the name; what goes in is the edit's own text.
+    if inserts_itself && let Some(name) = item.label.strip_suffix("(…)").or_else(|| item.label.strip_suffix("()")) {
+        item.label = name.to_owned();
+    }
+}
+
+/// "fn(&mut self, F) -> Task<R>" with the snippet "spawn(${1:f})$0" said
+/// as "(f) → Task<R>"; `None` when `description` is no function's.
+fn call_summary(description: &str, snippet: Option<&str>) -> Option<String> {
+    let after_fn = &description[description.find("fn")? + 2..];
+    let open = after_fn.find('(')?;
+    let mut depth = 0usize;
+    let close = after_fn[open..].char_indices().find_map(|(ix, c)| {
+        match c {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        (c == ')' && depth == 0).then_some(open + ix)
+    })?;
+    // The arguments at the top level, without the receiver.
+    let inside = &after_fn[open + 1..close];
+    let mut types = Vec::new();
+    let mut start = 0;
+    depth = 0;
+    for (ix, c) in inside.char_indices() {
+        match c {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                types.push(inside[start..ix].trim());
+                start = ix + 1;
+            }
+            _ => {}
+        }
+    }
+    types.push(inside[start..].trim());
+    types.retain(|ty| !ty.is_empty() && !ty.ends_with("self"));
+    let names = snippet.map(placeholders).unwrap_or_default();
+    let arguments = if names.len() == types.len() { names.join(", ") } else { types.join(", ") };
+    let returns = after_fn[close + 1..].trim().trim_start_matches("->").trim();
+    Some(if returns.is_empty() || returns == "()" { format!("({arguments})") } else { format!("({arguments}) → {returns}") })
+}
+
+/// The named placeholders of a snippet, in order: "f(${1:window}, ${2:f})"
+/// gives window and f.
+fn placeholders(snippet: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = snippet;
+    while let Some(at) = rest.find("${") {
+        rest = &rest[at + 2..];
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let Some(named) = rest[digits..].strip_prefix(':') else { continue };
+        let Some(end) = named.find('}') else { break };
+        names.push(&named[..end]);
+        rest = &named[end..];
+    }
+    names
 }
 
 /// Turn a completion item's edits from the server's positions in `rope`
@@ -2370,14 +2604,57 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The edits of a whole-file format that touch only `lines` (a line's
+/// break included: an edit may end at the start of the line after).
+fn edits_within(edits: Vec<lsp::TextEdit>, lines: std::ops::RangeInclusive<u32>) -> Vec<lsp::TextEdit> {
+    let (first, last) = (*lines.start(), *lines.end());
+    edits
+        .into_iter()
+        .filter(|edit| {
+            let end = edit.range.end;
+            edit.range.start.line >= first && (end.line <= last || (end.line == last + 1 && end.character == 0))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are plain tests.
     use std::prelude::rust_2024::test;
 
+    #[test]
+    fn calls_are_listed_by_their_argument_names_and_result() {
+        assert_eq!(call_summary("fn(&mut self, F) -> Task<R>", Some("spawn(${1:f})$0")).as_deref(), Some("(f) → Task<R>"));
+        assert_eq!(
+            call_summary("fn(&mut self, &Window, F) -> Task<R>", Some("spawn_in(${1:window}, ${2:f})$0")).as_deref(),
+            Some("(window, f) → Task<R>")
+        );
+        assert_eq!(call_summary("fn(&self, F)", Some("spawn_detached(${1:f})$0")).as_deref(), Some("(f)"));
+        // No snippet: the types stand in, generics and tuples kept whole.
+        assert_eq!(
+            call_summary("pub fn(map: HashMap<K, V>, (u8, u8)) -> Option<V>", None).as_deref(),
+            Some("(map: HashMap<K, V>, (u8, u8)) → Option<V>")
+        );
+        assert_eq!(call_summary("Spawner", None), None);
+    }
+
     fn range(a: (u32, u32), b: (u32, u32)) -> lsp::Range {
         lsp::Range::new(lsp::Position::new(a.0, a.1), lsp::Position::new(b.0, b.1))
+    }
+
+    #[test]
+    fn format_selection_keeps_only_the_selected_lines_edits() {
+        let edit = |a, b| lsp::TextEdit::new(range(a, b), String::new());
+        let edits = vec![
+            edit((2, 0), (2, 4)),
+            edit((5, 0), (5, 3)),
+            edit((7, 2), (8, 0)),
+            edit((6, 0), (9, 1)),
+            edit((9, 0), (9, 1)),
+        ];
+        let kept: Vec<_> = edits_within(edits, 5..=7).into_iter().map(|edit| edit.range).collect();
+        assert_eq!(kept, vec![range((5, 0), (5, 3)), range((7, 2), (8, 0))]);
     }
 
     /// An editor showing `text` as `path`, attached the way a file pane does.

@@ -18,16 +18,16 @@
 //! asks language servers about names by file position ([`lookup`]).
 //!
 //! The surface knows nothing about where a change came from: it reads a
-//! [`ChangeSet`]. A host puts it in a pane: the Changes view
-//! (`panes::changes_view`), the watch view's Diff (`panes::watch`) and the
-//! Git view's Changes (`panes::git_graph::changes`); every diff dove shows
-//! is drawn here, but for the work log's first rows of an edit
-//! (`panes::agent::worklog`), which Show full opens here. A host may
+//! [`ChangeSet`]. A host puts it in a pane: the Changes pane
+//! (`panes::changes_view`) and the watch view's Diff (`panes::watch`);
+//! the Changes view's page draws its own diff and borrows only the
+//! syntax colours ([`compute`]). The work log's first rows of an edit
+//! (`panes::agent::worklog`) open here with Show full. A host may
 //! supply rows of its own after lines and marks in the lane (see
 //! [`HostSlots`]); review threads arrive that way.
 
 mod act;
-mod compute;
+pub(crate) mod compute;
 mod edit;
 mod find;
 mod glyphs;

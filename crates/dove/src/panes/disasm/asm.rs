@@ -85,7 +85,6 @@ impl AsmPanel {
         ];
         let reload = session.downgrade();
         let tools: Tools = Rc::new([Tool {
-            id: "disasm-reload",
             icon: IconName::RefreshCw,
             label: "Reload the binary",
             run: Box::new(move |_, cx| {

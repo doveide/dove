@@ -368,6 +368,17 @@ pub fn inbox(root: &Path) -> Result<Inbox, GhError> {
     parse::inbox(&json, &full, &|number| seen.get(&number).copied())
 }
 
+/// Pull request `number`'s whole change as a unified diff.
+pub fn pr_diff(root: &Path, number: u64) -> Result<String, GhError> {
+    gh(&["pr", "diff", &number.to_string(), "--color", "never"], root, None)
+}
+
+/// What a terminal runs for "Sign in with GitHub": gh's browser sign-in.
+pub fn login_command() -> Option<(std::path::PathBuf, Vec<String>)> {
+    let program = crate::panes::flow::gh::program()?;
+    Some((program, ["auth", "login", "--web", "--git-protocol", "https"].map(str::to_owned).to_vec()))
+}
+
 fn pr_query() -> String {
     format!(
         "query($owner:String!,$name:String!,$number:Int!){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{\

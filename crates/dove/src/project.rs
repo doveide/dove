@@ -48,6 +48,9 @@ pub struct Project {
     git_error: Option<SharedString>,
     files: Arc<Vec<String>>,
     indexing: bool,
+    /// Files the running index walk has found so far (the sidebar's
+    /// "Reading 12,431 files").
+    read_so_far: Arc<std::sync::atomic::AtomicUsize>,
     notices: Vec<Notice>,
     unread: usize,
     git_task: Option<Task<()>>,
@@ -81,6 +84,7 @@ impl Project {
             git_error: None,
             files: Arc::default(),
             indexing: false,
+            read_so_far: Arc::default(),
             notices: Vec::new(),
             unread: 0,
             git_task: None,
@@ -103,6 +107,7 @@ impl Project {
             git_error: None,
             files: Arc::default(),
             indexing: false,
+            read_so_far: Arc::default(),
             notices: Vec::new(),
             unread: 0,
             git_task: None,
@@ -152,6 +157,13 @@ impl Project {
 
     pub fn is_indexing(&self) -> bool {
         self.indexing
+    }
+
+    /// While indexing: files found so far, and how many the last index had
+    /// (`None` the first time), to say how far along it is.
+    pub fn index_progress(&self) -> (usize, Option<usize>) {
+        let read = self.read_so_far.load(std::sync::atomic::Ordering::Relaxed);
+        (read, (!self.files.is_empty()).then_some(self.files.len()))
     }
 
     /// `path` relative to the root with `/` separators.
@@ -231,9 +243,11 @@ impl Project {
         }
         let root = self.root.clone();
         self.indexing = true;
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        self.read_so_far = read.clone();
         let walk = cx
             .background_executor()
-            .spawn(async move { index_files(&root) });
+            .spawn(async move { index_files(&root, &read) });
         self.index_task = Some(cx.spawn(async move |this, cx| {
             let files = walk.await;
             let _ = this.update(cx, |this, cx| {
@@ -281,7 +295,7 @@ impl Project {
     }
 }
 
-fn index_files(root: &Path) -> Vec<String> {
+fn index_files(root: &Path, read: &std::sync::atomic::AtomicUsize) -> Vec<String> {
     let walker = ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(true)
@@ -297,6 +311,7 @@ fn index_files(root: &Path) -> Vec<String> {
         }
         if let Some(relative) = dove_git::relative_path(root, entry.path()) {
             files.push(relative);
+            read.store(files.len(), std::sync::atomic::Ordering::Relaxed);
         }
         if files.len() >= MAX_INDEXED_FILES {
             break;

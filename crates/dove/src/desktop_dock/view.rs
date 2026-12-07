@@ -41,8 +41,7 @@ use crate::{
     chrome::agent_stack::{agent_logo, format_cost, format_elapsed},
     motion,
     panes::PaneDeps,
-    settings::Material,
-    theme::{self, Tokens, tokens},
+    theme::{Tokens, tokens},
 };
 use crate::panes::agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox};
 
@@ -201,7 +200,8 @@ struct RegionState {
 pub struct DockView {
     store: Entity<AgentStore>,
     settings: DockSettings,
-    material: Material,
+    /// The lean look (`crate::lean`): the cards are opaque.
+    lean: bool,
     native: Option<Native>,
     visible: bool,
     shown: Presence,
@@ -311,7 +311,7 @@ impl DockView {
         let mut this = Self {
             store,
             settings,
-            material: theme::material(cx),
+            lean: crate::lean::is_on(cx),
             native,
             visible: false,
             shown: Presence::hidden(),
@@ -1031,9 +1031,9 @@ impl DockView {
     /// `extra` for cards that carry text). Nothing blurs the desktop behind
     /// the dock, so most of what the setting lets through is held back: a
     /// sharp desktop ghosts through text (at 80% the bar is 98% opaque and
-    /// the cards solid).
+    /// the cards solid). Under the lean look it is opaque.
     fn fill(&self, t: &Tokens, extra: f32) -> Hsla {
-        let alpha = if self.material.is_translucent() {
+        let alpha = if !self.lean {
             let opacity = self.settings.opacity();
             (opacity + (1. - opacity) * 0.9 + extra).min(1.)
         } else {

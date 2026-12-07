@@ -1,0 +1,587 @@
+//! A pull that stopped on a conflict (frame "Changes tab · a pull with a
+//! conflict"): the files left to resolve and those merged cleanly, the
+//! conflict with Keep yours, Keep theirs, Keep both and Combine with AI, and
+//! the steps that finish the pull (resolve, check it builds, commit the
+//! merge), or Cancel the pull.
+
+use std::{ops::Range, path::Path, rc::Rc, sync::Arc};
+
+use dove_git::sync::{MergeState, Region, conflict_regions, resolve_conflict};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{
+    ChangesPage, ai,
+    files::{ai_button, letter, link, section},
+    model,
+    side::report,
+};
+use crate::{
+    kit::{Btn, section_label},
+    panes::{diff_surface::compute::Highlights, file_icon, language_for},
+    theme::{Tokens, tokens, with_alpha},
+};
+
+/// AI's resolution of the conflict shown, with its syntax colours.
+#[derive(Clone)]
+pub enum Combined {
+    Running,
+    Done { why: String, lines: Vec<String>, colors: Arc<Highlights> },
+    Failed(SharedString),
+}
+
+#[derive(Default)]
+pub struct ConflictState {
+    pub picked: Option<String>,
+    pub combined: Option<Combined>,
+    /// The picked file as last shown, kept so it is coloured once per change.
+    shown: Option<Rc<Shown>>,
+}
+
+/// A conflicted file as the view shows it.
+struct Shown {
+    path: String,
+    source: String,
+    lines: Vec<Option<ShownLine>>,
+    /// Each conflict's first line number.
+    firsts: Vec<usize>,
+    colors: Highlights,
+}
+
+/// Where one line of the file is shown: its number, and its bytes in the
+/// text that was coloured.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShownLine {
+    number: usize,
+    bytes: Range<usize>,
+}
+
+impl ChangesPage {
+    pub(super) fn render_conflict(&mut self, root: &Path, merge: &MergeState, _: &mut Window, cx: &mut Context<Self>) -> [AnyElement; 3] {
+        let t = tokens(cx);
+        if self.conflict.picked.as_ref().is_none_or(|picked| !merge.conflicts.contains(picked)) {
+            self.conflict.picked = merge.conflicts.first().cloned();
+            self.conflict.combined = None;
+        }
+        let theirs = if merge.author.is_empty() { "Theirs".to_string() } else { format!("{}'s", merge.author.split_whitespace().next().unwrap_or("Theirs")) };
+        let left_count = merge.conflicts.len();
+        // Every file the merge stopped on, those resolved since included.
+        let stopped_on: Vec<&String> = merge.conflicted.iter().chain(merge.conflicts.iter().filter(|path| !merge.conflicted.contains(path))).collect();
+        let first = stopped_on.first().map(|path| model::name_and_folder(path).0).unwrap_or_default();
+        let resolved = left_count == 0;
+
+        // Left.
+        let mut left = div().flex().flex_col().size_full().bg(t.chrome_bg).child(self.render_branch_header(false, &t, cx)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .py(px(10.))
+                .px(px(14.))
+                .bg(with_alpha(if resolved { t.green } else { t.red }, 0x14))
+                .border_b_1()
+                .border_color(t.veil(0x0f))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(Icon::new(if resolved { IconName::CircleCheck } else { IconName::TriangleAlert }).size(px(12.)).text_color(if resolved { t.green } else { t.red }))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(match left_count {
+                            0 => "Conflicts resolved".to_string(),
+                            1 => "Pull paused: 1 conflict".to_string(),
+                            n => format!("Pull paused: {n} conflicts"),
+                        })),
+                )
+                .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(if resolved {
+                    "Every conflict is resolved. Commit the merge to finish the pull.".to_string()
+                } else {
+                    format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the pull.", theirs.trim_end_matches("'s"))
+                }))
+                .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", "Cancel the pull", t.text_secondary, cx.listener(|this, _, window, cx| {
+                    this.run_git("Cancelling the pull", |root| dove_git::sync::abort_merge(&root), report, window, cx)
+                })).text_size(px(12.)))),
+        );
+        left = left.child(section(if resolved { section_label(format!("Resolved · {}", stopped_on.len()), t.green) } else { section_label(format!("Conflicts · {left_count}"), t.red) }, None));
+        for path in stopped_on.iter().copied() {
+            let open = merge.conflicts.contains(path);
+            let selected = self.conflict.picked.as_ref() == Some(path);
+            let (name, folder) = model::name_and_folder(path);
+            let pick = path.clone();
+            left = left.child(
+                div().px(px(6.)).child(
+                    div()
+                        .id(SharedString::from(format!("conflict:{path}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(px(26.))
+                        .pl(px(10.))
+                        .pr(px(8.))
+                        .rounded(px(6.))
+                        .when(open, |this| this.cursor_pointer())
+                        .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
+                        .when(open, |this| {
+                            this.on_click(cx.listener(move |this, _, _, cx| {
+                                this.conflict.picked = Some(pick.clone());
+                                this.conflict.combined = None;
+                                cx.notify();
+                            }))
+                        })
+                        .child(Icon::new(if open { IconName::TriangleAlert } else { IconName::CircleCheck }).size(px(12.)).text_color(if open { t.red } else { t.green }))
+                        .child(file_icon(&root.join(path), t.text_secondary, &t).size(px(14.)))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
+                        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(folder))
+                        .child(div().flex_1())
+                        .child(if open { div().text_size(px(11.5)).text_color(t.red).child(format!("{} left", conflicts_in(root, path))) } else { div().text_size(px(11.5)).text_color(t.green).child("resolved") }),
+                ),
+            );
+        }
+        left = left.child(section(section_label(format!("Merged cleanly · {}", merge.merged.iter().filter(|(path, _)| !stopped_on.contains(&path)).count()), t.text_muted), None));
+        // As the file tree lists them: folders first.
+        let mut merged: Vec<&(String, char)> = merge.merged.iter().filter(|(path, _)| !stopped_on.contains(&path)).collect();
+        merged.sort_by(|a, b| crate::changes::tree_order(&a.0, &b.0));
+        for (path, kind) in merged {
+            let (name, folder) = model::name_and_folder(path);
+            let kind = match kind {
+                'A' => dove_git::ChangeKind::Added,
+                'D' => dove_git::ChangeKind::Deleted,
+                _ => dove_git::ChangeKind::Modified,
+            };
+            left = left.child(
+                div().px(px(6.)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .h(px(26.))
+                        .pl(px(10.))
+                        .pr(px(8.))
+                        .child(file_icon(&root.join(path), t.text_secondary, &t).size(px(14.)))
+                        .child(div().text_size(px(12.5)).text_color(t.text).child(name))
+                        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(folder))
+                        .child(div().flex_1())
+                        .child(letter(kind, &t)),
+                ),
+            );
+        }
+
+        // Middle.
+        let middle = match self.conflict.picked.clone() {
+            Some(path) => self.render_conflict_file(root, &path, &theirs, merge, &t, cx),
+            None => div()
+                .flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .bg(t.panel_bg)
+                .child(super::files::empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Every conflict is resolved", "Commit the merge to finish the pull.", 240., &t))
+                .into_any_element(),
+        };
+
+        // Right: finishing the pull.
+        let step = |n: usize, title: String, note: &str, active: bool, t: &Tokens| {
+            div()
+                .flex()
+                .gap(px(10.))
+                .py(px(8.))
+                .px(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(20.))
+                        .rounded(px(10.))
+                        .bg(if active { t.blue } else { t.veil(0x14) })
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if active { white() } else { t.text_muted })
+                        .child(n.to_string()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.5)).text_color(if active { t.text } else { t.text_muted }).child(title))
+                        .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(note.to_string())),
+                )
+        };
+        let total = stopped_on.len().max(left_count).max(1);
+        let worker_prompt = format!("A pull stopped on conflicts in {}. Resolve them keeping what both sides meant, mark them resolved with `git add`, and don't commit.", merge.conflicts.join(", "));
+        let right = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.chrome_bg)
+            .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Finish the pull")))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .py(px(6.))
+                    .child(step(1, if total == 1 { format!("Resolve the conflict in {first}") } else { format!("Resolve the conflicts in {total} files") }, &format!("{} of {total} done", total - left_count), !resolved, &t))
+                    .child(div().id("changes-check-builds").cursor_pointer().on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::actions::CheckProject), cx))).child(step(2, "Check it builds".into(), "Runs cargo check. Optional.", false, &t)))
+                    .child(step(3, "Commit the merge".into(), "Message is written for you.", resolved, &t)),
+            )
+            .child(
+                div()
+                    .id("changes-let-worker")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(10.))
+                    .px(px(14.))
+                    .border_t_1()
+                    .border_color(t.veil(0x12))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x08)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.give(worker_prompt.clone(), window, cx)))
+                    .child(Icon::new(IconName::Pencil).size(px(13.)).text_color(t.pink))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child("Let Worker resolve it"))
+                    .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .border_t_1()
+                    .border_color(t.veil(0x12))
+                    .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(if resolved { "Ready to finish".to_string() } else if left_count == 1 { "Resolve 1 conflict first".to_string() } else { format!("Resolve {left_count} conflicts first") }))
+                    .child(if resolved {
+                        Btn::new("changes-commit-merge", "Commit merge")
+                            .primary()
+                            .large()
+                            .on_click(cx.listener(|this, _, window, cx| this.run_git("Committing the merge", |root| dove_git::sync::finish_merge(&root).map(drop), report, window, cx)))
+                            .into_any_element()
+                    } else {
+                        // Not yet: a grey button, as the design draws it.
+                        div().flex().items_center().h(px(25.)).px(px(12.)).rounded(px(7.)).bg(t.veil(0x1f)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("Commit merge").into_any_element()
+                    }),
+            );
+        [left.into_any_element(), middle, right.into_any_element()]
+    }
+
+    fn render_conflict_file(&mut self, root: &Path, path: &str, theirs: &str, merge: &MergeState, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let text = std::fs::read_to_string(root.join(path)).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let regions = conflict_regions(&text);
+        if self.conflict.shown.as_ref().is_none_or(|shown| shown.path != path || shown.source != text) {
+            let (colored, shown_lines, firsts) = without_markers(&lines, &regions);
+            let colors = Highlights::new(&colored, language_for(Path::new(path)), &cx.theme().highlight_theme);
+            self.conflict.shown = Some(Rc::new(Shown { path: path.to_string(), source: text.clone(), lines: shown_lines, firsts, colors }));
+        }
+        let Some(shown) = self.conflict.shown.clone() else { return div().into_any_element() };
+        let left = regions.iter().filter(|region| matches!(region, Region::Conflict { .. })).count();
+        let (name, _) = model::name_and_folder(path);
+        let open = root.join(path);
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(44.))
+            .pl(px(14.))
+            .pr(px(12.))
+            .bg(t.chrome_bg)
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(file_icon(&open, t.text_secondary, t).size(px(14.)))
+            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
+            .child(div().text_size(px(12.)).text_color(t.red).child(if left == 1 { "1 conflict left".to_string() } else { format!("{left} conflicts left") }))
+            .child(div().flex_1())
+            .child(link("changes-open-conflict", "Open in editor", t.text_secondary, cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))).text_size(px(12.)));
+        let code = |range: Range<usize>, bg: Option<Hsla>| {
+            div().flex().flex_col().children(range.filter_map(|ix| {
+                let line = shown.lines.get(ix)?.as_ref()?;
+                Some(code_row(line.number, lines[ix], &shown.colors, line.bytes.start, bg, t))
+            }))
+        };
+        let mut body = div().id("changes-conflict").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().pt(px(8.));
+        let mut first = true;
+        for region in &regions {
+            match region {
+                Region::Clean(range) => {
+                    // Only the lines near a conflict: the six before the
+                    // first one, the three after each.
+                    let near = if first { range.end.saturating_sub(6).max(range.start)..range.end } else { range.start..(range.start + 3).min(range.end) };
+                    body = body.child(code(near, None));
+                }
+                Region::Conflict { ours, theirs: their_lines, .. } if first => {
+                    first = false;
+                    let (ours, their_lines) = (ours.clone(), their_lines.clone());
+                    let mine: Vec<String> = lines[ours.clone()].iter().map(|line| line.to_string()).collect();
+                    let other: Vec<String> = lines[their_lines.clone()].iter().map(|line| line.to_string()).collect();
+                    let both: Vec<String> = mine.iter().chain(other.iter()).cloned().collect();
+                    let first_number = shown.firsts.first().copied().unwrap_or(1);
+                    let side = |hue: Hsla, who: String, note: String, label: String, keep: Vec<String>, range: Range<usize>, id: &'static str, cx: &mut Context<Self>| {
+                        let path = path.to_string();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(with_alpha(hue, 0x59))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .h(px(30.))
+                                    .pl(px(12.))
+                                    .pr(px(8.))
+                                    .bg(with_alpha(hue, 0x1f))
+                                    .child(div().size(px(7.)).rounded(px(4.)).bg(hue))
+                                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(who))
+                                    .child(div().text_size(px(11.5)).text_color(t.text_muted).child(note))
+                                    .child(div().flex_1())
+                                    .child(Btn::new(id, label).on_click(cx.listener(move |this, _, window, cx| this.resolve_with(path.clone(), keep.clone(), window, cx)))),
+                            )
+                            .child(code(range, Some(with_alpha(hue, 0x0d))))
+                    };
+                    let branch = self.deps.project.read(cx).git().map(|git| git.branch.name.clone()).unwrap_or_default();
+                    let combine_path = path.to_string();
+                    let keep_both_path = path.to_string();
+                    let mut block = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .py(px(8.))
+                        .px(px(14.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Pick what to keep"))
+                                .child(div().flex_1())
+                                .child(Btn::new("changes-keep-both", "Keep both").on_click(cx.listener(move |this, _, window, cx| this.resolve_with(keep_both_path.clone(), both.clone(), window, cx))))
+                                .child(ai_button("changes-combine", "Combine with AI", t, cx.listener(move |this, _, window, cx| this.combine(combine_path.clone(), window, cx)))),
+                        )
+                        .child(side(t.blue, "Yours".into(), branch, "Keep yours".into(), mine, ours, "changes-keep-yours", cx))
+                        .child(side(
+                            t.yellow,
+                            theirs.to_string(),
+                            format!("{} · {}", merge.theirs.split('/').next().unwrap_or("origin"), model::ago(Self::now_unix() - merge.time)),
+                            format!("Keep {theirs}"),
+                            other,
+                            their_lines,
+                            "changes-keep-theirs",
+                            cx,
+                        ));
+                    if let Some(combined) = self.conflict.combined.clone() {
+                        block = block.child(self.render_combined(path, combined, first_number, t, cx));
+                    }
+                    body = body.child(block);
+                }
+                Region::Conflict { lines: range, .. } => body = body.child(code(range.clone(), Some(with_alpha(t.red, 0x0d)))),
+            }
+        }
+        div().flex().flex_col().size_full().bg(t.panel_bg).child(header).child(body).into_any_element()
+    }
+
+    fn render_combined(&self, path: &str, combined: Combined, first_number: usize, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let card = div().flex().flex_col().rounded(px(8.)).border_1().border_color(with_alpha(t.purple, 0x73)).overflow_hidden();
+        let head = |why: String| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .h(px(32.))
+                .pl(px(12.))
+                .pr(px(8.))
+                .bg(with_alpha(t.purple, 0x1f))
+                .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Both changes, combined"))
+                .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(why))
+                .child(div().flex_1())
+        };
+        match combined {
+            Combined::Running => card.child(head("writing\u{2026}".into())),
+            Combined::Failed(error) => card.child(head(error.to_string())),
+            Combined::Done { why, lines, colors } => {
+                let (edit_path, use_path, keep) = (path.to_string(), path.to_string(), lines.clone());
+                let edit_line = first_number.saturating_sub(1) as u32;
+                let mut at = 0;
+                let rows: Vec<Div> = lines
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, line)| {
+                        let row = code_row(first_number + offset, line, &colors, at, Some(with_alpha(t.purple, 0x0d)), t);
+                        at += line.len() + 1;
+                        row
+                    })
+                    .collect();
+                card.child(
+                    head(why)
+                        .child(Btn::new("changes-combined-edit", "Edit").on_click(cx.listener(move |this, _, window, cx| {
+                            let open = this.root.clone().unwrap_or_default().join(&edit_path);
+                            this.open_in_editor(open, edit_line, window, cx)
+                        })))
+                        .child(Btn::new("changes-combined-use", "Use this").primary().on_click(cx.listener(move |this, _, window, cx| this.resolve_with(use_path.clone(), keep.clone(), window, cx)))),
+                )
+                .child(div().flex().flex_col().children(rows))
+            }
+        }
+    }
+
+    /// Replace the file's first conflict with `lines`; with none left, the
+    /// file is marked resolved.
+    fn resolve_with(&mut self, path: String, lines: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.conflict.combined = None;
+        self.run_git(
+            "Resolving",
+            move |root| {
+                let file = root.join(&path);
+                let text = std::fs::read_to_string(&file)?;
+                let kept: Vec<&str> = lines.iter().map(String::as_str).collect();
+                let resolved = resolve_conflict(&text, 0, &kept).ok_or_else(|| anyhow::anyhow!("{path} has no conflict left"))?;
+                std::fs::write(&file, &resolved)?;
+                if !conflict_regions(&resolved).iter().any(|region| matches!(region, Region::Conflict { .. })) {
+                    dove_git::sync::mark_resolved(&root, &path)?;
+                }
+                Ok(())
+            },
+            report,
+            window,
+            cx,
+        );
+    }
+
+    /// Combine with AI: one version that keeps both sides' intent.
+    fn combine(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let theirs = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.as_ref()).map(|merge| merge.author.clone()).unwrap_or_else(|| "Theirs".into());
+        let theme = cx.theme().highlight_theme.clone();
+        self.conflict.combined = Some(Combined::Running);
+        let job = cx.background_executor().spawn(async move {
+            let text = std::fs::read_to_string(root.join(&path)).map_err(|error| error.to_string())?;
+            let lines: Vec<&str> = text.lines().collect();
+            let Some(Region::Conflict { lines: span, ours, theirs: other, .. }) = conflict_regions(&text).into_iter().find(|region| matches!(region, Region::Conflict { .. })) else {
+                return Err("There is no conflict left in this file.".to_string());
+            };
+            let join = |range: Range<usize>| lines[range].join("\n");
+            let before = join(span.start.saturating_sub(8)..span.start);
+            let after = join(span.end..(span.end + 8).min(lines.len()));
+            let prompt = ai::combine_prompt(&path, &before, &join(ours), &theirs, &join(other), &after);
+            let answer = dove_agents::native::complete(ai::ROLE, ai::COMBINE_SYSTEM, &prompt).map_err(|error| format!("{error:#}"))?;
+            let (why, combined) = ai::combined(&answer).ok_or_else(|| "The answer had no combined lines.".to_string())?;
+            let colors = Highlights::new(&combined.join("\n"), language_for(Path::new(&path)), &theme);
+            Ok((why, combined, Arc::new(colors)))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.conflict.combined = Some(match answer {
+                    Ok((why, lines, colors)) => Combined::Done { why, lines, colors },
+                    Err(error) => Combined::Failed(error.into()),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// How many conflicts `path` still has.
+fn conflicts_in(root: &Path, path: &str) -> usize {
+    std::fs::read_to_string(root.join(path)).map_or(0, |text| conflict_regions(&text).iter().filter(|region| matches!(region, Region::Conflict { .. })).count())
+}
+
+/// A conflicted file without git's markers (and the base lines diff3 adds):
+/// both sides' lines in order, as one text to colour; where each line of
+/// the file went (none for a marker); and each conflict's first number.
+/// Numbers count no marker; their side is numbered from where the conflict
+/// starts, as yours is, since either takes those lines' place.
+fn without_markers(lines: &[&str], regions: &[Region]) -> (String, Vec<Option<ShownLine>>, Vec<usize>) {
+    let mut text = String::new();
+    let mut shown = vec![None; lines.len()];
+    let mut firsts = Vec::new();
+    let mut count = 0;
+    let mut push = |ix: usize, number: usize, text: &mut String| {
+        let start = text.len();
+        text.push_str(lines[ix]);
+        shown[ix] = Some(ShownLine { number, bytes: start..text.len() });
+        text.push('\n');
+    };
+    for region in regions {
+        match region {
+            Region::Clean(range) => {
+                for ix in range.clone() {
+                    count += 1;
+                    push(ix, count, &mut text);
+                }
+            }
+            Region::Conflict { ours, theirs, .. } => {
+                let first = count + 1;
+                firsts.push(first);
+                for ix in ours.clone() {
+                    count += 1;
+                    push(ix, count, &mut text);
+                }
+                for (offset, ix) in theirs.clone().enumerate() {
+                    count += 1;
+                    push(ix, first + offset, &mut text);
+                }
+            }
+        }
+    }
+    (text, shown, firsts)
+}
+
+/// One line of code with its number; `at` is where the line starts in the
+/// text `colors` coloured.
+fn code_row(number: usize, text: &str, colors: &Highlights, at: usize, bg: Option<Hsla>, t: &Tokens) -> Div {
+    let body = div().whitespace_nowrap().font_family(t.mono_font.clone()).text_size(px(12.5)).text_color(t.code_text);
+    let body = if text.contains('\t') || colors.is_empty() {
+        body.child(text.replace('\t', "    "))
+    } else {
+        let range = at..at + text.len();
+        let spans: Vec<(Range<usize>, HighlightStyle)> = colors
+            .within(&range)
+            .iter()
+            .filter_map(|(span, style)| {
+                let start = (span.start as usize).max(range.start) - range.start;
+                let end = (span.end as usize).min(range.end) - range.start;
+                (start < end && text.is_char_boundary(start) && text.is_char_boundary(end)).then_some((start..end, *style))
+            })
+            .collect();
+        body.child(StyledText::new(SharedString::from(text.to_string())).with_highlights(spans))
+    };
+    div()
+        .flex()
+        .items_center()
+        .h(px(20.))
+        .when_some(bg, |this, bg| this.bg(bg))
+        .child(div().flex().flex_none().justify_end().w(px(44.)).pr(px(12.)).font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).child(number.to_string()))
+        .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn markers_are_left_out_and_their_side_numbered_from_the_conflict() {
+        let lines = ["a", "<<<<<<< HEAD", "x", "y", "||||||| base", "w", "=======", "z", ">>>>>>> origin/main", "b"];
+        let regions = conflict_regions(&lines.join("\n"));
+        let (text, shown, firsts) = without_markers(&lines, &regions);
+        assert_eq!(text, "a\nx\ny\nz\nb\n");
+        let numbers: Vec<Option<usize>> = shown.iter().map(|line| line.as_ref().map(|line| line.number)).collect();
+        assert_eq!(numbers, [Some(1), None, Some(2), Some(3), None, None, None, Some(2), None, Some(5)]);
+        assert_eq!(firsts, [2]);
+        // A line's bytes are its own in the coloured text.
+        let z = shown[7].clone().unwrap().bytes;
+        assert_eq!(&text[z], "z");
+    }
+}

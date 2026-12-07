@@ -21,7 +21,9 @@
 mod delivery;
 mod flow_view;
 
-pub use delivery::{Delivery, Route, Sent};
+pub use delivery::Route;
+#[cfg(test)]
+pub use delivery::{Delivery, Sent};
 pub use flow_view::{FlowView, RunView, clock, usd};
 #[cfg(test)]
 pub use flow_view::Finished;
@@ -41,7 +43,7 @@ use std::{
 
 use dove_agents::{
     AgentInfo, Approval, Attachment, BoardTask, Command, CompactionEvent, Diff, EffortInfo, Event, FlowChoice, GuardAnswer,
-    GuardFiring, GuardSuggestion, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel,
+    GuardFiring, InstallState, Item, ItemId, MessageKind, ModelInfo, NoticeLevel as ItemNoticeLevel,
     RunId, StartOptions, Status, Subagent, ToolCall, ToolKind, ToolStatus, TriggerPayload, Usage,
     auto_resume::AutoResumed,
     mcp::{self, McpServer},
@@ -83,9 +85,9 @@ pub enum AgentStoreEvent {
     /// A session did something worth surfacing (a tool started or ended, it
     /// asked for approval, a turn ended). It is now first in its group.
     Activity(EntityId),
-    /// The saved chat (Flock's session id) was deleted from the chat
-    /// history: a block showing it empties.
-    ChatDeleted(Arc<str>),
+    /// A saved chat was deleted from the chat history (its open session,
+    /// if any, closed with it): lists of chats read them again.
+    ChatDeleted,
 }
 
 pub struct AgentStore {
@@ -375,12 +377,12 @@ impl AgentStore {
     }
 
     /// The saved chat `id` was deleted: its running session (if one is
-    /// open) ends, and the blocks hear of it ([`AgentStoreEvent::ChatDeleted`]).
+    /// open) ends, and listeners hear of it ([`AgentStoreEvent::ChatDeleted`]).
     pub fn chat_deleted(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
         if let Some(open) = self.session_of_chat(&id, cx) {
             self.close(&open, cx);
         }
-        cx.emit(AgentStoreEvent::ChatDeleted(id));
+        cx.emit(AgentStoreEvent::ChatDeleted);
     }
 
     /// Read Flock's entry again after a sign-in, sign-out or key change:
@@ -582,6 +584,14 @@ pub struct Compacting {
     /// The turns being summarized.
     pub turns: usize,
     pub started: Instant,
+    /// The messages the notes condense, once the runtime said.
+    pub messages: usize,
+    /// Tokens of notes written so far, of about `expected` in all.
+    pub written: u64,
+    pub expected: u64,
+    /// When the notes began to stream, and how much was written then: the
+    /// rate the time left is reckoned from.
+    pub writing_since: Option<(Instant, u64)>,
 }
 
 /// One Flock agent-to-agent message.
@@ -660,6 +670,8 @@ pub struct AgentSession {
     /// A prompt was sent and the backend has not reported a status since:
     /// the next queued prompt waits for that turn.
     prompt_pending: bool,
+    /// The backend's lead holds for its agents ([`Event::Held`]).
+    held: bool,
     compactions: Vec<Compaction>,
     compacting: Option<Compacting>,
     /// Flock agent messages, oldest first.
@@ -668,6 +680,9 @@ pub struct AgentSession {
     board: Vec<BoardTask>,
     /// Workers' file edits, by first arrival.
     worker_edits: Vec<WorkerEdit>,
+    /// Some worker's held change was merged into the tree: the task's
+    /// changes are "Merged", not just kept.
+    merged_held: bool,
     /// The id of the backend's saved session, once it has one (Native).
     session_id: Option<Arc<str>>,
     /// Workers' own transcripts, by first event.
@@ -693,9 +708,6 @@ pub struct AgentSession {
     /// Guard firings, in the order they first fired; a firing sent again
     /// (its pause answered) replaces itself.
     guards: Vec<GuardFiring>,
-    /// Guards drafted from the user's corrections, oldest first (where they
-    /// stand now is the [`GuardLibrary`](crate::guards::GuardLibrary)'s).
-    suggestions: Vec<GuardSuggestion>,
     /// dove reopened this chat by itself and the user has interrupted
     /// sessions resume by themselves: once it reports
     /// [`Status::Interrupted`], it is resumed (once), unless the last time
@@ -813,11 +825,13 @@ impl AgentSession {
             queue: Vec::new(),
             deliveries: Deliveries::default(),
             prompt_pending: false,
+            held: false,
             compactions: Vec::new(),
             compacting: None,
             messages: Vec::new(),
             board: Vec::new(),
             worker_edits: Vec::new(),
+            merged_held: false,
             session_id: None,
             workers: Vec::new(),
             worker_inbox: Vec::new(),
@@ -829,7 +843,6 @@ impl AgentSession {
             work: SessionWork::default(),
             flow: None,
             guards: Vec::new(),
-            suggestions: Vec::new(),
             resumes_itself: false,
             auto_resume: None,
             auto_resumed: false,
@@ -901,11 +914,6 @@ impl AgentSession {
         self.guards.iter().find(|firing| firing.pause.as_deref() == Some(approval))
     }
 
-    /// Guards suggested from the user's corrections, oldest first.
-    pub fn suggestions(&self) -> &[GuardSuggestion] {
-        &self.suggestions
-    }
-
     /// The selected model and the ones the agent offers.
     pub fn models(&self) -> (&Option<Arc<str>>, &[ModelInfo]) {
         (&self.model, &self.models)
@@ -927,12 +935,14 @@ impl AgentSession {
 
     /// Messages sent while the agent worked that its loop has not taken yet,
     /// or took and has not answered yet, oldest first.
+    #[cfg(test)]
     pub fn deliveries(&self) -> &[Sent] {
         self.deliveries.list()
     }
 
     /// A steer waits for a tool call that runs (else for the reply being
     /// written): the loop takes it when its step ends.
+    #[cfg(test)]
     pub fn steer_waits_for_tool(&self) -> bool {
         self.deliveries.list().iter().any(|sent| sent.state == Delivery::Steering)
             && self.tool_started.keys().any(|id| {
@@ -967,6 +977,11 @@ impl AgentSession {
         &self.worker_edits
     }
 
+    /// Whether a worker's held change was merged into the tree.
+    pub fn merged_held(&self) -> bool {
+        self.merged_held
+    }
+
     /// The user merged `worker`'s held change into the tree: its edits join
     /// the session's change now, after every edit before (an edit's place
     /// among the session's is its number for good).
@@ -987,6 +1002,7 @@ impl AgentSession {
             edit.after_item = self.items.len();
         }
         let moved = !merged.is_empty();
+        self.merged_held |= moved;
         self.worker_edits.extend(merged);
         moved
     }
@@ -1200,8 +1216,16 @@ impl AgentSession {
 
     /// A new prompt would wait: a turn runs, the context is being
     /// compacted, or a prompt was just sent and its turn has not started.
+    /// A lead held for its agents ([`Self::is_held`]) takes it at once.
     pub fn is_busy(&self) -> bool {
-        self.is_working() || self.compacting.is_some() || self.prompt_pending
+        (self.is_working() && !self.held) || self.compacting.is_some() || self.prompt_pending
+    }
+
+    /// Its own turn is over and it holds for the agents it started: still
+    /// working (the task, the board, the counts say so), but a message
+    /// starts its next turn now rather than waiting in the queue.
+    pub fn is_held(&self) -> bool {
+        self.held && self.is_working()
     }
 
     /// Whether the backend is still there to take commands.
@@ -1223,7 +1247,7 @@ impl AgentSession {
         self.flush(cx);
     }
 
-    /// Queued prompt `ix`, sent now as a steer ("Send now").
+    /// Queued prompt `ix`, sent now as a steer (its "Send now").
     pub fn send_queued_now(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.queue.len() {
             let queued = self.queue.remove(ix);
@@ -1233,7 +1257,7 @@ impl AgentSession {
         self.flush(cx);
     }
 
-    /// Take queued prompt `ix` out of the queue (to edit it, or drop it).
+    /// Take queued prompt `ix` out of the queue (its remove).
     pub fn take_queued(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<QueuedPrompt> {
         if ix >= self.queue.len() {
             return None;
@@ -1307,9 +1331,9 @@ impl AgentSession {
         self.flow.as_ref()
     }
 
-    /// Run the chat on `flow` from its next prompt, keeping the history
-    /// (the composer's flow chip). The backend answers with the new
-    /// snapshot, or a notice while a turn runs.
+    /// Run the task on `flow` from its next prompt, keeping the history
+    /// (the task's ⋯ › Flow). The backend answers with the new snapshot, or
+    /// a notice while a turn runs.
     pub fn set_flow(&mut self, flow: FlowChoice, cx: &mut Context<Self>) {
         self.send_core(Command::SetFlow { flow });
         self.flush(cx);
@@ -1357,6 +1381,15 @@ impl AgentSession {
         (self.status == Status::Interrupted && !self.prompt_pending && self.is_live()).then(|| Interruption {
             agents: self.subagents.iter().filter(|agent| agent.status == Status::Interrupted).count(),
         })
+    }
+
+    /// "Retry now": a turn waiting out a provider error (an outage, a rate
+    /// limit) retries at once instead of at the end of its wait.
+    pub fn retry_now(&mut self, cx: &mut Context<Self>) {
+        if self.is_working() {
+            self.send_core(Command::Resume);
+        }
+        self.flush(cx);
     }
 
     /// Go on from where dove's closing stopped the session: its own turn
@@ -1485,7 +1518,7 @@ impl AgentSession {
         if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
-        if self.is_working() {
+        if self.is_working() && !self.held {
             self.dispatch(text, attachments, Route::Steer);
         } else if self.is_busy() && self.is_live() {
             self.queue.insert(0, QueuedPrompt { text, attachments });
@@ -1892,14 +1925,30 @@ impl AgentSession {
                 }
             }
             Event::Compaction(event) => {
-                applied.compaction = true;
+                // Progress redraws the card (every batch does); the chat's
+                // divider doesn't show it, so it isn't a compaction change.
+                applied.compaction |= !matches!(event, CompactionEvent::Progress { .. });
                 match event {
                     CompactionEvent::Started { turns } => {
                         self.compacting = Some(Compacting {
                             at: self.turn_start(turns),
                             turns,
                             started: Instant::now(),
+                            messages: 0,
+                            written: 0,
+                            expected: 0,
+                            writing_since: None,
                         });
+                    }
+                    CompactionEvent::Progress { messages, written, expected } => {
+                        if let Some(compacting) = &mut self.compacting {
+                            compacting.messages = messages;
+                            compacting.expected = expected;
+                            if written > 0 && compacting.writing_since.is_none() {
+                                compacting.writing_since = Some((Instant::now(), written));
+                            }
+                            compacting.written = written;
+                        }
                     }
                     CompactionEvent::Done {
                         before,
@@ -1960,16 +2009,21 @@ impl AgentSession {
                 }
                 applied.guards = true;
             }
-            Event::GuardSuggestion(suggestion) => {
-                match self.suggestions.iter_mut().find(|known| known.id == suggestion.id) {
-                    Some(known) => *known = suggestion,
-                    None => self.suggestions.push(suggestion),
-                }
-                applied.guards = true;
-            }
-            // Settings › Guards lists the catalog's problems itself.
-            Event::GuardProblems(_) => {}
+            // Settings › Guards reads the catalog's problems and the
+            // suggested guards itself.
+            Event::GuardSuggestion(_) | Event::GuardProblems(_) => {}
+            // The lead's turn ended with its agents still at work (`true`),
+            // or its next turn started (`false`): either answers a prompt
+            // just sent, and the status (Working) doesn't change to say so.
+            Event::Held(held) => {
+                self.held = held;
+                self.prompt_pending = false;
+                self.turn_started = (!held && self.is_working()).then(Instant::now);
+                applied.status = true;
+                applied.activity = held;
+            },
             Event::Exited { code, error } => {
+                self.held = false;
                 self.session = None;
                 self.approvals.clear();
                 // Workers end with the lead: their transcripts stop running.
@@ -2247,6 +2301,8 @@ pub struct Activity {
     pub time: SystemTime,
     /// The file the tool acted on.
     pub path: Option<PathBuf>,
+    /// The tool call; `None` for a message.
+    pub call: Option<ItemId>,
 }
 
 /// What a session's tool calls did to files, where it is editing and its
@@ -2313,6 +2369,7 @@ impl SessionWork {
                 status: None,
                 time,
                 path: None,
+                call: None,
             },
             Item::Tool(call) => match self.observe_tool(ix, call, items, time, cwd) {
                 Some(row) => row,
@@ -2376,6 +2433,7 @@ impl SessionWork {
             status: Some(call.status),
             time,
             path,
+            call: Some(call.id.clone()),
         })
     }
 
@@ -2901,6 +2959,34 @@ pub(crate) mod tests {
         session.apply_events(&mut batch);
         session.pump_queue();
         std::mem::take(&mut session.outbox)
+    }
+
+    #[test]
+    fn a_lead_held_for_its_agents_takes_a_message_at_once_and_still_works() {
+        let (mut session, sent) = live_session();
+        deliver(&mut session, vec![Event::Status(Status::Idle)]);
+        session.submit_core("go".into(), Vec::new());
+        deliver(&mut session, vec![Event::Status(Status::Working)]);
+        sent_texts(&sent);
+        // Its turn ends, its agents work on: still working, not busy.
+        deliver(&mut session, vec![Event::Held(true)]);
+        assert!(session.is_working() && session.is_held() && !session.is_busy());
+        assert_eq!(*session.status(), Status::Working);
+        assert!(session.turn_started().is_none());
+        // A message goes now, as a prompt, not into the queue.
+        session.submit_core("how is it going?".into(), Vec::new());
+        assert_eq!(sent_texts(&sent), ["prompt how is it going?"]);
+        assert!(session.queue().is_empty());
+        // Its turn starts (the status says nothing new): a turn runs again,
+        // and the next message waits for it.
+        deliver(&mut session, vec![Event::Held(false)]);
+        assert!(session.is_busy() && session.turn_started().is_some());
+        session.submit_core("and then?".into(), Vec::new());
+        assert!(sent_texts(&sent).is_empty());
+        assert_eq!(session.queue().len(), 1);
+        // Held again: the queued message goes.
+        deliver(&mut session, vec![Event::Held(true)]);
+        assert_eq!(sent_texts(&sent), ["prompt and then?"]);
     }
 
     #[test]

@@ -1,0 +1,1171 @@
+//! The right column: History (what is not committed yet, the commits with
+//! who made them and which agents helped, what waits on the remote with
+//! Pull, the pull requests under it, and Fetch), Branches (switch, make,
+//! delete) and Pull requests (with a pre-review by AI, posted only when you
+//! choose).
+
+use std::{collections::HashMap, sync::Arc, time::SystemTime};
+
+use dove_git::{log::CommitInfo, sync::Branches};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon,
+    input::{Input, InputState},
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::{
+    ChangesPage, Group, Mode,
+    ai::{self, Finding, FindingKind},
+    files::{empty_note, link},
+    menu::{Item, Row},
+    model::{self, Mine},
+    opened::Opened,
+};
+use crate::{
+    github::{self, GhError, Inbox, PrSummary, ReviewEvent},
+    kit::{Btn, Role, role_icon, section_label},
+    theme::{Tokens, tokens, with_alpha},
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Tab {
+    #[default]
+    History,
+    Branches,
+    PullRequests,
+}
+
+/// The pull requests, as far as they are read.
+#[derive(Clone, Default)]
+pub enum Prs {
+    #[default]
+    NotRead,
+    Reading,
+    Read(Arc<Inbox>),
+    Failed(GhError),
+}
+
+/// A pull request's pre-review.
+#[derive(Clone)]
+pub enum PreReview {
+    Running,
+    Found(Vec<Finding>),
+    Failed(SharedString),
+    Posted,
+}
+
+pub struct SideState {
+    pub tab: Tab,
+    /// The history of one file (and line) only.
+    pub file: Option<(String, Option<u32>)>,
+    pub hovered: Option<SharedString>,
+    pub branches: Option<Result<Arc<Branches>, SharedString>>,
+    branches_task: Option<Task<()>>,
+    pub branch_query: Entity<InputState>,
+    /// Making a branch: its name, and the commit it starts from.
+    pub new_branch: Option<Option<String>>,
+    pub new_branch_name: Entity<InputState>,
+    pub filter: Entity<InputState>,
+    pub filtering: bool,
+    pub prs: Prs,
+    prs_task: Option<Task<()>>,
+    pub prereview: HashMap<u64, PreReview>,
+    /// The size of each pull request pre-reviewed, from the diff it read.
+    pub pr_sizes: HashMap<u64, model::DiffSize>,
+    pub fetching: bool,
+}
+
+impl SideState {
+    pub fn new(window: &mut Window, cx: &mut Context<ChangesPage>) -> Self {
+        Self {
+            tab: Tab::History,
+            file: None,
+            hovered: None,
+            branches: None,
+            branches_task: None,
+            branch_query: cx.new(|cx| InputState::new(window, cx).placeholder("Find a branch")),
+            new_branch: None,
+            new_branch_name: cx.new(|cx| InputState::new(window, cx).placeholder("Name the branch")),
+            filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filter commits")),
+            filtering: false,
+            prs: Prs::NotRead,
+            prs_task: None,
+            prereview: HashMap::new(),
+            pr_sizes: HashMap::new(),
+            fetching: false,
+        }
+    }
+}
+
+impl ChangesPage {
+    pub(super) fn render_side(&mut self, groups: &[Group], mine: &[Mine], window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        if matches!(self.side.prs, Prs::NotRead) {
+            self.read_prs(cx);
+        }
+        if self.side.tab == Tab::Branches && self.side.branches.is_none() {
+            self.read_branches(cx);
+        }
+        let body = match self.side.tab {
+            Tab::History => self.render_history(groups, mine, &t, window, cx),
+            Tab::Branches => self.render_branches(&t, cx),
+            Tab::PullRequests => self.render_prs_tab(&t, cx),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.chrome_bg)
+            .child(self.render_tabs(&t, cx))
+            .child(body)
+            .when(self.side.tab == Tab::History, |this| this.child(self.render_fetch_footer(&t, cx)))
+            .into_any_element()
+    }
+
+    fn render_tabs(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let prs = match &self.side.prs {
+            Prs::Read(inbox) => Some(inbox.mine.len() + inbox.review_requested.len()).filter(|n| *n > 0),
+            _ => None,
+        };
+        let tab = |id: &'static str, label: &'static str, tab: Tab, count: Option<usize>, cx: &mut Context<Self>| {
+            let on = self.side.tab == tab;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .h(px(23.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .when(on, |this| this.bg(t.veil(0x17)).font_weight(FontWeight::MEDIUM).text_color(t.text))
+                .when(!on, |this| this.text_color(t.text_secondary).hover(|this| this.text_color(t.text)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.side.tab = tab;
+                    if tab == Tab::Branches {
+                        this.side.branches = None;
+                    }
+                    cx.notify();
+                }))
+                .child(label)
+                .when_some(count, |this, count| this.child(div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.text_muted).child(count.to_string())))
+        };
+        let filtering = self.side.filtering || self.side.file.is_some();
+        // Nothing to filter: no commits yet, or the pull requests asking
+        // for a sign-in.
+        let unborn = self.snapshot.as_ref().is_some_and(|snapshot| snapshot.unborn);
+        let signed_out = self.side.tab == Tab::PullRequests && matches!(self.side.prs, Prs::Failed(GhError::SignedOut | GhError::Missing));
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .h(px(44.))
+            .px(px(10.))
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(2.))
+                    .child(tab("changes-tab-history", "History", Tab::History, None, cx))
+                    .child(tab("changes-tab-branches", "Branches", Tab::Branches, None, cx))
+                    .child(tab("changes-tab-prs", "Pull requests", Tab::PullRequests, prs, cx)),
+            )
+            .child(div().flex_1())
+            .when(!unborn && !signed_out, |this| this.child(
+                div()
+                    .id("changes-filter")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(filtering, |this| this.bg(t.veil(0x1a)))
+                    .hover(|this| this.bg(t.veil(0x0d)))
+                    .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| Tooltip::new("Filter commits").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.side.tab = Tab::History;
+                        if this.side.file.take().is_some() {
+                            this.read_repo(cx);
+                        }
+                        this.side.filtering = !this.side.filtering;
+                        if this.side.filtering {
+                            this.side.filter.update(cx, |input, cx| input.focus(window, cx));
+                        } else {
+                            this.side.filter.update(cx, |input, cx| input.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child(Icon::new(IconName::Funnel).size(px(15.)).text_color(if filtering { t.text } else { t.text_secondary })),
+            ))
+    }
+
+    fn render_history(&mut self, groups: &[Group], mine: &[Mine], t: &Tokens, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(snapshot) = self.snapshot.clone() else {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(14.))
+                .flex_1()
+                .children((0..5usize).map(|ix| crate::kit::skeleton(("changes-history-skeleton", ix), relative(0.5 + (ix % 3) as f32 * 0.15).into(), 10., t, cx)))
+                .into_any_element();
+        };
+        let mut list = div().id("changes-history").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+        if self.side.filtering {
+            list = list.child(
+                div().pt(px(10.)).pb(px(4.)).px(px(10.)).child(
+                    crate::kit::field(t).h(px(28.)).px(px(10.)).gap(px(7.)).rounded(px(7.)).child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted)).child(
+                        div().flex_1().child(Input::new(&self.side.filter).appearance(false).px_0().py_0().text_size(px(12.5))),
+                    ),
+                ),
+            );
+        }
+        if let Some((file, line)) = &self.side.file {
+            let what = match line {
+                Some(line) => format!("History of {file}, line {line}"),
+                None => format!("History of {file}"),
+            };
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(8.))
+                    .px(px(14.))
+                    .bg(t.veil(0x08))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(what))
+                    .child(link("changes-history-all", "Show all", t.blue, cx.listener(|this, _, _, cx| {
+                        this.side.file = None;
+                        this.read_repo(cx);
+                        cx.notify();
+                    }))),
+            );
+        }
+        // What waits on the remote.
+        if !snapshot.incoming.is_empty() && self.side.file.is_none() {
+            let count = snapshot.incoming.len();
+            let remote = if snapshot.upstream.as_deref().is_some_and(|upstream| upstream.starts_with("origin")) { "GitHub" } else { "the remote" };
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(9.))
+                    .pl(px(14.))
+                    .pr(px(10.))
+                    .bg(with_alpha(t.blue, 0x14))
+                    .border_b_1()
+                    .border_color(t.veil(0x0f))
+                    .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.blue))
+                    .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(if count == 1 { format!("1 new commit on {remote}") } else { format!("{count} new commits on {remote}") }))
+                    .child(
+                        div()
+                            .id("changes-pull")
+                            .flex()
+                            .items_center()
+                            .h(px(21.))
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .bg(t.blue)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(white())
+                            .cursor_pointer()
+                            .hover(|this| this.opacity(0.9))
+                            .on_click(cx.listener(|this, _, window, cx| this.pull(false, window, cx)))
+                            .child("Pull"),
+                    ),
+            );
+        }
+        let now = Self::now_unix();
+        let query = self.side.filter.read(cx).value().to_lowercase();
+        let matches = |commit: &CommitInfo| query.is_empty() || commit.summary.to_lowercase().contains(&query) || commit.author.to_lowercase().contains(&query) || commit.id.starts_with(&query);
+        let mut graph = div().flex().flex_col().py(px(8.));
+        let incoming: Vec<&CommitInfo> = if self.side.file.is_none() { snapshot.incoming.iter().filter(|commit| matches(commit)).collect() } else { Vec::new() };
+        let uncommitted = self.side.file.is_none() && (!mine.is_empty() || !groups.is_empty());
+        let commits: Vec<&CommitInfo> = snapshot.log.iter().filter(|commit| matches(commit)).collect();
+        let total = incoming.len() + usize::from(uncommitted) + commits.len() + self.undone().len();
+        let mut at = 0;
+        let next = |at: &mut usize| {
+            let first = *at == 0;
+            *at += 1;
+            (first, *at == total)
+        };
+        for commit in incoming {
+            let (first, last) = next(&mut at);
+            graph = graph.child(self.commit_row(commit, Node::Incoming, first, last, now, &snapshot, t, cx));
+        }
+        if uncommitted {
+            let (first, last) = next(&mut at);
+            // The files under "From agents · not kept yet"; a task ready to
+            // review is counted on its own row.
+            let agents: usize = groups.iter().filter(|group| group.task.column != crate::tasks::Column::ReadyToReview).map(|group| group.files.len()).sum();
+            graph = graph.child(rail_row(
+                "changes-uncommitted",
+                Node::Uncommitted,
+                first,
+                last,
+                div().text_size(px(12.5)).text_color(t.text_secondary).child("Not committed yet"),
+                div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(t.text_muted).child(model::uncommitted(mine.len(), agents)).child(dot_sep(t)).child("now"),
+                t,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.mode = Mode::Changes;
+                cx.notify();
+            })));
+        }
+        let undone: Vec<(String, SystemTime)> = self.undone.iter().map(|undone| (undone.path.clone(), SystemTime::now() - undone.at.elapsed())).collect();
+        for (ix, (path, when)) in undone.into_iter().enumerate() {
+            let (first, last) = next(&mut at);
+            let (name, _) = model::name_and_folder(&path);
+            graph = graph.child(rail_row(
+                ("changes-undone", ix),
+                Node::Undone,
+                first,
+                last,
+                div().text_size(px(12.5)).text_color(t.text_secondary).child(format!("Undone changes to {name}")),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(model::ago(Self::seconds_since(when)))
+                    .child(dot_sep(t))
+                    .child(link(("changes-bring-back", ix), "Bring back", t.blue, cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)))),
+                t,
+            ));
+        }
+        for commit in commits {
+            let (first, last) = next(&mut at);
+            graph = graph.child(self.commit_row(commit, if commit.parents.len() > 1 { Node::Merge } else { Node::Commit }, first, last, now, &snapshot, t, cx));
+        }
+        if snapshot.unborn {
+            let staged = mine.iter().filter(|file| file.staged != model::Staged::No).count();
+            list = list.child(
+                empty_note(IconName::RotateCcwClock, t.veil(0x0f), t.text_secondary, "No commits yet", "This is a new repository. Commit your changes to start the history.", 240., t).pt(px(40.)).child(
+                    Btn::new("changes-first-commit", model::commit_label(staged.max(mine.len()), false)).primary().on_click(cx.listener(|this, _, window, cx| {
+                        this.commit.focus(window, cx);
+                    })),
+                ),
+            );
+        } else {
+            list = list.child(graph);
+        }
+        // The pull requests under the history.
+        if self.side.file.is_none()
+            && let Prs::Read(inbox) = &self.side.prs
+        {
+            let prs: Vec<(PrSummary, bool)> = inbox.mine.iter().map(|pr| (pr.clone(), true)).chain(inbox.review_requested.iter().map(|pr| (pr.clone(), false))).collect();
+            if !prs.is_empty() {
+                list = list.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .pt(px(10.))
+                        .pb(px(4.))
+                        .px(px(14.))
+                        .border_t_1()
+                        .border_color(t.veil(0x0f))
+                        .child(section_label("Pull requests", t.text_muted)),
+                );
+                for (pr, mine) in prs {
+                    list = list.child(self.pr_row(&pr, mine, false, t, cx));
+                }
+            }
+        }
+        list.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)] // A row is drawn from its commit, its place on the rail and the repository's state.
+    fn commit_row(&self, commit: &CommitInfo, node: Node, first: bool, last: bool, now: i64, snapshot: &super::repo::Snapshot, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id: SharedString = commit.id.clone().into();
+        let hovered = self.side.hovered.as_ref() == Some(&id);
+        let you = snapshot.me.as_deref().is_some_and(|me| me.eq_ignore_ascii_case(&commit.email));
+        let helpers: Vec<Role> = snapshot.assisted.get(&commit.id).map(|agents| agents.iter().map(|agent| Role::of_agent(agent)).collect()).unwrap_or_default();
+        let who = match (you, helpers.first()) {
+            (true, Some(role)) => format!("you, with {}", role.label()),
+            (false, Some(role)) => format!("{}, with {}", commit.author, role.label()),
+            (true, None) => "you".into(),
+            (false, None) => commit.author.clone(),
+        };
+        let when = model::ago(now - commit.time);
+        let labels: Vec<String> = snapshot
+            .refs
+            .by_commit
+            .get(&commit.id)
+            .map(|labels| labels.iter().filter(|label| !label.head && label.kind == dove_git::log::RefKind::Branch && !snapshot.done.contains(&label.name)).map(|label| label.name.clone()).collect())
+            .unwrap_or_default();
+        let short: SharedString = commit.short_id().to_string().into();
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(commit.summary.clone()))
+            .children(labels.into_iter().take(2).map(|label| div().flex_none().px(px(6.)).h(px(13.)).flex().items_center().rounded(px(4.)).bg(t.veil(0x14)).text_size(px(11.)).text_color(t.text_secondary).child(label)));
+        let mut meta = div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(t.text_muted);
+        if let Some(role) = helpers.first() {
+            meta = meta.child(role_icon(*role, 15., t));
+        }
+        meta = meta.child(who).child(dot_sep(t));
+        meta = if node == Node::Incoming {
+            meta.child(div().text_color(t.blue).child(format!("{when} · not pulled")))
+        } else {
+            meta.child(when)
+        };
+        meta = meta.child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_faint).child(short.clone()));
+        let open = commit.clone();
+        let menu_commit = commit.clone();
+        let copy = commit.id.clone();
+        rail_row(SharedString::from(format!("commit:{}", commit.id)), node, first, last, title, meta, t)
+            .cursor_pointer()
+            .hover(|this| this.bg(t.veil(0x08)))
+            .on_hover(cx.listener({
+                let id = id.clone();
+                move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.side.hovered = Some(id.clone());
+                    } else if this.side.hovered.as_ref() == Some(&id) {
+                        this.side.hovered = None;
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_commit(&open, cx)))
+            .when(hovered, |this| {
+                // Under its open ⋯ menu the icons stay, without their tips.
+                let tips = self.menu.is_none();
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(2.))
+                        .pt(px(6.))
+                        .child(small_icon(("changes-copy-hash", 0usize), IconName::Copy, 13., tips.then_some("Copy hash"), t, move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
+                        .child(small_icon(("changes-commit-more", 0usize), IconName::Ellipsis, 15., tips.then_some("More"), t, cx.listener(move |this, event: &ClickEvent, _, cx| this.open_commit_menu(&menu_commit, event.position(), cx)))),
+                )
+            })
+    }
+
+    /// ⋯ on a commit.
+    fn open_commit_menu(&mut self, commit: &CommitInfo, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let short = commit.short_id().to_string();
+        let (show, explain, checkout, branch, revert, copy, github) = (commit.clone(), commit.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone(), commit.id.clone());
+        let rows = vec![
+            Row::Item(Item::new("Show changes", move |this, _, _, cx| this.open_commit(&show, cx)).icon(IconName::GitCompare, 12.).keys("Enter")),
+            Row::Item(
+                Item::new("Explain this commit", move |this, _, window, cx| {
+                    this.open_commit(&explain, cx);
+                    this.explain_commit(window, cx);
+                })
+                .icon(IconName::Sparkles, 13.)
+                .color(|t| t.purple),
+            ),
+            Row::Sep,
+            Row::Item(
+                Item::new("Check out this commit", move |this, _, window, cx| {
+                    let id = checkout.clone();
+                    this.run_git("Checking out", move |root| dove_git::sync::check_out_commit(&root, &id), report, window, cx)
+                })
+                .icon(IconName::GitBranch, 14.),
+            ),
+            Row::Item(
+                Item::new("New branch from here", move |this, _, window, cx| {
+                    this.side.tab = Tab::Branches;
+                    this.side.new_branch = Some(Some(branch.clone()));
+                    this.side.new_branch_name.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                })
+                .icon(IconName::GitFork, 13.),
+            ),
+            Row::Item(
+                Item::new("Revert\u{2026}", move |this, _, window, cx| {
+                    let id = revert.clone();
+                    this.run_git("Reverting", move |root| dove_git::sync::revert(&root, &id).map(drop), report, window, cx)
+                })
+                .icon(IconName::Undo2, 11.)
+                .note("adds a new commit"),
+            ),
+            Row::Sep,
+            Row::Item(Item::new("Copy hash", move |_, _, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))).icon(IconName::Copy, 13.).note(short)),
+            Row::Item(Item::new("Open on GitHub", move |this, _, window, cx| this.open_on_github(github.clone(), window, cx)).icon(IconName::ExternalLink, 13.)),
+        ];
+        // From a click on the ⋯: 6px under it, its right edge on the menu's.
+        self.open_menu(point(at.x - px(249.), at.y + px(17.)), 260., rows, cx);
+    }
+
+    /// Show `commit` in the middle.
+    pub(super) fn open_commit(&mut self, commit: &CommitInfo, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let opened = Opened::commit(root, commit, cx);
+        self.observe_set(&opened.set, cx);
+        self.mode = Mode::Opened(opened);
+        self.diff.reset();
+        cx.notify();
+    }
+
+    /// The commit's page on GitHub, through gh.
+    fn open_on_github(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let job = cx.background_executor().spawn(async move { github::repo(&root) });
+        cx.spawn_in(window, async move |_, cx| {
+            let repo = job.await;
+            let _ = cx.update(|window, cx| match repo {
+                Ok((owner, name)) => cx.open_url(&format!("https://github.com/{owner}/{name}/commit/{id}")),
+                Err(error) => Self::fail(window, cx, error.to_string()),
+            });
+        })
+        .detach();
+    }
+
+    /// Fetched 4 min ago · Fetch.
+    fn render_fetch_footer(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let fetched = self.snapshot.as_ref().and_then(|snapshot| snapshot.fetched);
+        let words = if self.side.fetching {
+            "Fetching\u{2026}".to_string()
+        } else {
+            match fetched {
+                Some(when) => format!("Fetched {}", model::ago(Self::seconds_since(when))),
+                None => "Never fetched".into(),
+            }
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(8.))
+            .pb(px(10.))
+            .px(px(14.))
+            .border_t_1()
+            .border_color(t.veil(0x0f))
+            .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(words))
+            .child(
+                div()
+                    .id("changes-fetch")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .cursor_pointer()
+                    .hover(|this| this.opacity(0.8))
+                    .on_click(cx.listener(|this, _, window, cx| this.fetch(window, cx)))
+                    .child(Icon::new(IconName::RefreshCw).size(px(15.)).text_color(t.text_secondary))
+                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Fetch")),
+            )
+    }
+
+    pub(super) fn fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side.fetching {
+            return;
+        }
+        self.side.fetching = true;
+        self.run_git(
+            "Fetching",
+            |root| dove_git::stack::fetch(&root),
+            |this, result, window, cx| {
+                this.side.fetching = false;
+                report(this, result, window, cx);
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Push; turned away, the left column says why and offers Pull, then
+    /// push.
+    pub(super) fn push(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_rejected = false;
+        self.run_git(
+            "Pushing",
+            |root| dove_git::sync::push(&root),
+            |this, result, window, cx| {
+                this.pushed_hint = false;
+                if let Err(error) = result {
+                    let message = format!("{error:#}");
+                    if dove_git::sync::push_was_rejected(&message) {
+                        this.push_rejected = true;
+                        // What waits on the remote, for the message.
+                        this.fetch(window, cx);
+                    } else {
+                        Self::fail(window, cx, message);
+                    }
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Pull (then push, when `push`). A pull that stops on a conflict shows
+    /// the conflict.
+    pub(super) fn pull(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_rejected = false;
+        self.run_git(
+            "Pulling",
+            |root| dove_git::sync::pull(&root),
+            move |this, result, window, cx| match result {
+                Ok(dove_git::sync::Pulled::Conflicts(_)) => {}
+                Ok(_) if push => this.push(window, cx),
+                Ok(_) => {}
+                Err(error) => Self::fail(window, cx, format!("{error:#}")),
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn render_branches(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let making = self.side.new_branch.clone();
+        let input = if making.is_some() { &self.side.new_branch_name } else { &self.side.branch_query };
+        let top = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(10.))
+            .pb(px(4.))
+            .pl(px(14.))
+            .pr(px(10.))
+            .child(
+                crate::kit::field(t)
+                    .flex_1()
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(7.))
+                    .rounded(px(7.))
+                    .child(Icon::new(if making.is_some() { IconName::GitBranch } else { IconName::Search }).size(px(14.)).text_color(t.text_muted))
+                    .child(div().flex_1().child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5)))),
+            )
+            .child(match making {
+                Some(_) => Btn::new("changes-branch-make", "Make").primary().on_click(cx.listener(|this, _, window, cx| this.make_branch(window, cx))).into_any_element(),
+                None => Btn::new("changes-branch-new", "New")
+                    .icon(IconName::Plus)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.side.new_branch = Some(None);
+                        this.side.new_branch_name.update(cx, |input, cx| input.focus(window, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            });
+        let branches = match &self.side.branches {
+            None => return div().flex().flex_col().flex_1().child(top).into_any_element(),
+            Some(Err(error)) => return div().flex().flex_col().flex_1().child(top).child(div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(error.clone())).into_any_element(),
+            Some(Ok(branches)) => branches.clone(),
+        };
+        let query = self.side.branch_query.read(cx).value().to_lowercase();
+        let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+        let now = Self::now_unix();
+        let mut list = div().id("changes-branches").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(top);
+        let sub = |label: &'static str| div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(section_label(label, t.text_muted));
+        if let Some(current) = branches.local.iter().find(|branch| branch.current && matches(&branch.name)) {
+            let push = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.push);
+            list = list.child(sub("Current")).child(
+                branch_row(("changes-branch-current", 0usize), IconName::Check, &current.name, if push > 0 { format!("\u{2191}{push} to push") } else { String::new() }, true, t),
+            );
+        }
+        let local: Vec<_> = branches.local.iter().filter(|branch| !branch.current && matches(&branch.name)).collect();
+        if !local.is_empty() {
+            list = list.child(sub("Local"));
+            for (ix, branch) in local.into_iter().enumerate() {
+                let note = if branch.merged {
+                    "merged · can delete".to_string()
+                } else if branch.behind > 0 {
+                    format!("\u{2193}{} behind {}", branch.behind, branch.upstream.as_deref().and_then(|up| up.split('/').next()).unwrap_or("origin"))
+                } else if branch.ahead > 0 {
+                    format!("\u{2191}{} to push", branch.ahead)
+                } else {
+                    model::age(now - branch.time)
+                };
+                let id: SharedString = format!("branch:{}", branch.name).into();
+                let hovered = self.side.hovered.as_ref() == Some(&id);
+                let (name, delete) = (branch.name.clone(), branch.name.clone());
+                let merged = branch.merged;
+                list = list.child(
+                    branch_row(("changes-branch-local", ix), IconName::GitBranch, &branch.name, note, false, t)
+                        .when(hovered, |this| this.bg(t.veil(0x0d)))
+                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.side.hovered = Some(id.clone());
+                            } else if this.side.hovered.as_ref() == Some(&id) {
+                                this.side.hovered = None;
+                            }
+                            cx.notify();
+                        }))
+                        .when(hovered, |this| {
+                            this.child(div().flex().gap(px(6.)).when(merged, |this| {
+                                this.child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(move |this, _, window, cx| {
+                                    let name = delete.clone();
+                                    this.side.branches = None;
+                                    this.run_git("Deleting the branch", move |root| dove_git::sync::delete_branch(&root, &name), report, window, cx)
+                                })))
+                            })
+                            .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)))))
+                        }),
+                );
+            }
+        }
+        let remote: Vec<_> = branches.remote.iter().filter(|branch| matches(&branch.name)).collect();
+        if !remote.is_empty() {
+            list = list.child(sub(if self.snapshot.as_ref().and_then(|snapshot| snapshot.upstream.as_ref()).is_some() { "On GitHub" } else { "On the remote" }));
+            let me = self.snapshot.as_ref().and_then(|snapshot| snapshot.me.clone());
+            for (ix, branch) in remote.into_iter().enumerate() {
+                let author = if me.is_some() { branch.author.clone() } else { String::new() };
+                let name = branch.name.clone();
+                let mine_branch = branches.local.iter().any(|local| local.upstream.as_deref() == Some(branch.name.as_str()));
+                let author = if mine_branch || branch.name.ends_with("/main") || branch.name.ends_with("/master") { String::new() } else { author };
+                list = list.child(
+                    branch_row(("changes-branch-remote", ix), IconName::GitBranch, &branch.name, author, false, t)
+                        .hover(|this| this.bg(t.veil(0x0d)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), true, window, cx))),
+                );
+            }
+        }
+        list.into_any_element()
+    }
+
+    pub(super) fn read_branches(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        if self.side.branches_task.is_some() {
+            return;
+        }
+        let job = cx.background_executor().spawn(async move { dove_git::sync::branches(&root) });
+        self.side.branches_task = Some(cx.spawn(async move |this, cx| {
+            let branches = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.side.branches_task = None;
+                this.side.branches = Some(branches.map(Arc::new).map_err(|error| format!("{error:#}").into()));
+                cx.notify();
+            });
+        }));
+    }
+
+    fn switch_branch(&mut self, name: String, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.side.branches = None;
+        self.run_git("Switching", move |root| dove_git::sync::switch(&root, &name, remote), report, window, cx);
+    }
+
+    /// Make the branch named in the field (from the commit asked for).
+    pub(super) fn make_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.side.new_branch.clone() else { return };
+        let name = self.side.new_branch_name.read(cx).value().to_string();
+        self.side.new_branch = None;
+        self.side.branches = None;
+        self.side.new_branch_name.update(cx, |input, cx| input.set_value("", window, cx));
+        self.run_git("Making the branch", move |root| dove_git::sync::create_branch(&root, &name, start.as_deref()), report, window, cx);
+    }
+
+    fn render_prs_tab(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        match self.side.prs.clone() {
+            Prs::NotRead | Prs::Reading => div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(14.))
+                .children((0..3usize).map(|ix| crate::kit::skeleton(("changes-pr-skeleton", ix), relative(0.7).into(), 10., t, cx)))
+                .into_any_element(),
+            Prs::Failed(GhError::SignedOut | GhError::Missing) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .child(
+                    empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "Sign in to see pull requests", "Dove asks GitHub for read and comment access to this repository only.", 250., t)
+                        .pt(px(40.))
+                        .child(div().flex().pt(px(4.)).child(Btn::new("changes-gh-sign-in", "Sign in with GitHub").primary().on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx)))))
+                        .child(div().text_size(px(11.5)).text_color(t.text_faint).child("You can still commit and push without it.")),
+                )
+                .into_any_element(),
+            Prs::Failed(error) => div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No pull requests here", &error.to_string(), 240., t))
+                .into_any_element(),
+            Prs::Read(inbox) => {
+                let prs: Vec<(PrSummary, bool)> = inbox.mine.iter().map(|pr| (pr.clone(), true)).chain(inbox.review_requested.iter().map(|pr| (pr.clone(), false))).collect();
+                if prs.is_empty() {
+                    return div()
+                        .flex()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No open pull requests", "Yours and those waiting for your review show here.", 240., t))
+                        .into_any_element();
+                }
+                let mut list = div().id("changes-prs").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+                for (pr, mine) in prs {
+                    list = list.child(self.pr_row(&pr, mine, true, t, cx));
+                }
+                list.into_any_element()
+            }
+        }
+    }
+
+    /// One pull request. `full`: the Pull requests tab's row, opened by a
+    /// click, with its pre-review under it.
+    fn pr_row(&self, pr: &PrSummary, mine: bool, full: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let state = model::review_words(pr.review, mine);
+        let state_color = match pr.review {
+            github::ReviewState::ChangesRequested => t.yellow,
+            github::ReviewState::Approved => t.green,
+            _ => t.text_secondary,
+        };
+        let icon_color = if pr.review == github::ReviewState::ChangesRequested { t.yellow } else { t.text_secondary };
+        let number = pr.number;
+        let review = self.side.prereview.get(&number).cloned();
+        let open = number;
+        let title = pr.title.clone();
+        let prereview_link = || {
+            div()
+                .id(("changes-prereview", number as usize))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .hover(|this| this.opacity(0.8))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.prereview(number, title.clone(), window, cx)
+                }))
+                .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                .child(div().text_size(px(11.5)).text_color(t.purple).child("Pre-review with AI"))
+                .into_any_element()
+        };
+        // The tab's rows open with a click; History's say Open.
+        let action: Option<AnyElement> = if !mine && review.is_none() {
+            Some(prereview_link())
+        } else if !full {
+            Some(link(("changes-pr-open", number as usize), "Open", t.blue, cx.listener(move |this, _, window, cx| this.open_pr(open, window, cx))).into_any_element())
+        } else {
+            None
+        };
+        let expanded = full && review.is_some();
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(icon_color))
+            .child(div().min_w_0().truncate().text_size(px(12.5)).when(expanded, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(pr.title.clone()))
+            .child(div().flex_1())
+            .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("#{}", pr.number)));
+        // Pre-reviewed, it says who made it and how big it is.
+        let size = self.side.pr_sizes.get(&number).filter(|_| expanded);
+        let second = match size {
+            Some(size) => div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} · {} · +{} \u{2212}{}", pr.author, model::files(size.files), size.added, size.removed)),
+            None => div().text_size(px(11.5)).text_color(state_color).child(state),
+        };
+        let line2 = div().flex().items_center().gap(px(6.)).when(!full, |this| this.pl(px(21.))).child(second).child(div().flex_1()).children(action);
+        let row = div().flex().flex_col().px(px(14.)).child(head).child(line2);
+        if !full {
+            return row.gap(px(4.)).py(px(8.)).into_any_element();
+        }
+        let row = row
+            .id(("changes-pr-row", number as usize))
+            .pt(px(10.))
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| this.open_pr(open, window, cx)));
+        match review {
+            Some(review) => {
+                // Clicks in the pre-review (Post as comments) don't open the pull request.
+                let card = div().id(("changes-prereview-card", number as usize)).on_click(|_, _, cx| cx.stop_propagation()).child(self.render_prereview(number, &review, t, cx));
+                row.gap(px(10.)).pb(px(12.)).bg(t.veil(0x08)).child(card).into_any_element()
+            }
+            None => row.gap(px(4.)).pb(px(10.)).hover(|this| this.bg(t.veil(0x05))).into_any_element(),
+        }
+    }
+
+    fn render_prereview(&self, number: u64, review: &PreReview, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let card = div().flex().flex_col().gap(px(2.)).py(px(10.)).px(px(12.)).rounded(px(9.)).bg(t.raised_bg).border_1().border_color(with_alpha(t.purple, 0x4d));
+        let heading = |words: String| {
+            div().flex().items_center().gap(px(6.)).pb(px(4.)).child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)).child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(words))
+        };
+        match review {
+            PreReview::Running => card.child(heading("Reading the pull request\u{2026}".into())),
+            PreReview::Failed(error) => card.child(heading("The pre-review didn't finish".into())).child(div().text_size(px(12.)).text_color(t.text_muted).child(error.clone())),
+            PreReview::Posted => card.child(heading("Posted as comments".into())),
+            PreReview::Found(findings) => {
+                let mut card = card.child(heading(match findings.len() {
+                    0 => "Nothing stands out".into(),
+                    1 => "1 thing worth a look".into(),
+                    n => format!("{n} things worth a look"),
+                }));
+                for finding in findings {
+                    let (icon, color, size) = match finding.kind {
+                        FindingKind::Risk => (IconName::TriangleAlert, t.yellow, 12.),
+                        FindingKind::Idea => (IconName::Lightbulb, t.text_secondary, 14.),
+                        FindingKind::Nit => (IconName::CircleCheck, t.text_secondary, 12.),
+                    };
+                    card = card.child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .py(px(6.))
+                            .child(div().pt(px(2.)).child(Icon::new(icon).size(px(size)).text_color(color)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(finding.title.clone()))
+                                    .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).line_height(px(15.)).text_color(t.blue).child(format!("{}:{}", finding.path, finding.line))),
+                            ),
+                    );
+                }
+                let post = findings.clone();
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pt(px(8.))
+                        .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child("Only you see this"))
+                        .when(!findings.is_empty(), |this| {
+                            this.child(Btn::new(("changes-post-review", number as usize), "Post as comments").on_click(cx.listener(move |this, _, window, cx| this.post_prereview(number, post.clone(), window, cx))))
+                        }),
+                )
+            }
+        }
+    }
+
+    pub(super) fn read_prs(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        self.side.prs = Prs::Reading;
+        let job = cx.background_executor().spawn(async move { github::inbox(&root) });
+        self.side.prs_task = Some(cx.spawn(async move |this, cx| {
+            let inbox = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.side.prs = match inbox {
+                    Ok(inbox) => Prs::Read(Arc::new(inbox)),
+                    Err(error) => Prs::Failed(error),
+                };
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Sign gh in, in a terminal (it opens the browser).
+    fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((program, args)) = github::login_command() else {
+            Self::fail(window, cx, GhError::Missing.to_string());
+            return;
+        };
+        let cwd = self.root.clone().unwrap_or_default();
+        let workspace = self.deps.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.type_in_new_terminal(&dove_build::RunCommand { program, args, cwd }, window, cx));
+        });
+        self.side.prs = Prs::NotRead;
+    }
+
+    /// A pull request's diff in the middle.
+    fn open_pr(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let job = cx.background_executor().spawn(async move {
+            let detail = github::pr(&root, number).map_err(|error| error.to_string())?;
+            let refs = github::fetch(&root, &detail).map_err(|error| format!("{error:#}"))?;
+            Ok::<_, String>((root, detail.summary.title.clone(), refs))
+        });
+        self.busy = Some("Reading the pull request\u{2026}".into());
+        cx.spawn_in(window, async move |this, cx| {
+            let fetched = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match fetched {
+                    Ok((root, title, (base, head))) => {
+                        let opened = Opened::pull_request(root, number, title, base, head, cx);
+                        this.observe_set(&opened.set, cx);
+                        this.mode = Mode::Opened(opened);
+                        this.diff.reset();
+                    }
+                    Err(error) => Self::fail(window, cx, error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pre-review with AI: what in the pull request is worth a look.
+    fn prereview(&mut self, number: u64, title: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        self.side.prereview.insert(number, PreReview::Running);
+        self.side.tab = Tab::PullRequests;
+        let job = cx.background_executor().spawn(async move {
+            let diff = github::pr_diff(&root, number).map_err(|error| error.to_string())?;
+            let answer = dove_agents::native::complete(ai::ROLE, ai::PREREVIEW_SYSTEM, &ai::prereview_prompt(&title, &diff)).map_err(|error| format!("{error:#}"))?;
+            Ok::<_, String>((ai::findings(&answer), model::diff_size(&diff)))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = job.await;
+            let _ = this.update(cx, |this, cx| {
+                this.side.prereview.insert(number, match found {
+                    Ok((findings, size)) => {
+                        this.side.pr_sizes.insert(number, size);
+                        PreReview::Found(findings)
+                    }
+                    Err(error) => PreReview::Failed(error.into()),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Post the pre-review's findings as one review of line comments.
+    fn post_prereview(&mut self, number: u64, findings: Vec<Finding>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let drafts: Vec<github::Draft> = findings.iter().map(|finding| github::Draft { path: finding.path.clone(), line: finding.line, side: github::Side::Right, body: finding.title.clone() }).collect();
+        let job = cx.background_executor().spawn(async move { github::submit_review(&root, number, ReviewEvent::Comment, "", &drafts) });
+        cx.spawn_in(window, async move |this, cx| {
+            let posted = job.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match posted {
+                    Ok(()) => {
+                        this.side.prereview.insert(number, PreReview::Posted);
+                    }
+                    Err(error) => Self::fail(window, cx, error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Put back what "Undo changes…" threw away.
+    fn bring_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        if ix >= self.undone.len() {
+            return;
+        }
+        let undone = self.undone.remove(ix);
+        self.run_git(
+            "Bringing it back",
+            move |_| {
+                let path = root.join(&undone.path);
+                match &undone.bytes {
+                    Some(bytes) => {
+                        if let Some(folder) = path.parent() {
+                            std::fs::create_dir_all(folder)?;
+                        }
+                        std::fs::write(&path, bytes)?;
+                    }
+                    None => {
+                        if path.exists() {
+                            std::fs::remove_file(&path)?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+            report,
+            window,
+            cx,
+        );
+    }
+}
+
+/// Say what went wrong, if anything did.
+pub(super) fn report<T>(_: &mut ChangesPage, result: anyhow::Result<T>, window: &mut Window, cx: &mut Context<ChangesPage>) {
+    if let Err(error) = result {
+        ChangesPage::fail(window, cx, format!("{error:#}"));
+    }
+}
+
+/// What a row's node on the rail is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Node {
+    Commit,
+    /// A merge: blue.
+    Merge,
+    /// On the remote, not pulled: a blue ring.
+    Incoming,
+    /// The working tree: a grey ring.
+    Uncommitted,
+    /// Work undone a moment ago.
+    Undone,
+}
+
+/// A history row: the rail with its node, a title line and a meta line.
+fn rail_row(id: impl Into<ElementId>, node: Node, first: bool, last: bool, title: impl IntoElement, meta: impl IntoElement, t: &Tokens) -> Stateful<Div> {
+    let line = t.veil(0x24);
+    let dot = div().size(px(10.)).rounded(px(5.)).map(|this| match node {
+        Node::Commit => this.bg(t.text_secondary),
+        Node::Merge => this.bg(t.blue),
+        Node::Incoming => this.border(px(1.5)).border_color(t.blue),
+        Node::Uncommitted => this.border(px(1.5)).border_color(t.text_muted),
+        Node::Undone => this.border(px(1.5)).border_color(t.red),
+    });
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .gap(px(10.))
+        .pl(px(14.))
+        .pr(px(10.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .items_center()
+                .w(px(12.))
+                .child(div().w(px(2.)).h(px(8.)).when(!first, |this| this.bg(line)))
+                .child(dot)
+                .child(div().w(px(2.)).h(px(30.)).when(!last, |this| this.bg(line))),
+        )
+        .child(div().flex().flex_col().flex_1().min_w_0().gap(px(2.)).pt(px(5.)).pb(px(6.)).child(title).child(meta))
+}
+
+fn dot_sep(t: &Tokens) -> Div {
+    div().text_color(t.text_faint).child("·")
+}
+
+fn branch_row(id: impl Into<ElementId>, icon: IconName, name: &str, note: String, current: bool, t: &Tokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .h(px(30.))
+        .pl(px(14.))
+        .pr(px(10.))
+        .child(Icon::new(icon).size(px(14.)).text_color(if current { t.blue } else { t.text_secondary }))
+        .child(div().min_w_0().truncate().text_size(px(12.5)).when(current, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(name.to_string()))
+        .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(note))
+        .child(div().flex_1())
+}
+
+fn small_icon(id: impl Into<ElementId>, icon: IconName, size: f32, tip: Option<&'static str>, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(22.))
+        .rounded(px(5.))
+        .hover(|this| this.bg(t.veil(0x12)))
+        .when_some(tip, |this, tip| this.managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            on_click(event, window, cx)
+        })
+        .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
+}

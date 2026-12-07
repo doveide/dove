@@ -111,7 +111,7 @@ impl Render for Tooltip {
             }
         };
 
-        // dove patch (popup style): a small glass card, with keycaps.
+        // dove patch (popup style): a small glass card, its keys as one mono label.
         if let Some(style) = PopupStyle::global(cx) {
             return div()
                 .child(
@@ -124,10 +124,9 @@ impl Render for Tooltip {
                         .py(style.tooltip_padding_y)
                         .rounded(style.tooltip_radius)
                         .backdrop_blur(style.backdrop_blur)
-                        .bg(style.background)
+                        .bg(style.tooltip_background)
                         .border_1()
-                        .border_color(style.border)
-                        .shadow(style.shadows.clone())
+                        .border_color(style.tooltip_border)
                         .font_family(style.font_family.clone())
                         .text_size(style.tooltip_text_size)
                         .line_height(style.tooltip_line_height)
@@ -138,7 +137,7 @@ impl Render for Tooltip {
                             TooltipContext::Element(builder) => this.child(builder(window, cx)),
                         }))
                         .when_some(key_binding, |this, kbd| {
-                            this.child(style.keycaps(&Kbd::parts(kbd.keystroke())))
+                            this.child(style.keys(&Kbd::parts(kbd.keystroke())))
                         }),
                 )
                 .into_any_element();
@@ -304,9 +303,32 @@ pub trait ManagedTooltipExt:
         self.managed_tooltip_with(Some(placement), None, build_tooltip)
     }
 
+    /// dove patch (tooltip align): on `placement`'s side, lined up with the
+    /// element's start or end edge (a tooltip right-aligned to a button at
+    /// a panel's right edge).
+    fn managed_tooltip_aligned(
+        self,
+        placement: Placement,
+        align: gpui_base::Align,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
+        self.managed_tooltip_full(Some(placement), Some(align), None, build_tooltip)
+    }
+
     fn managed_tooltip_with(
         self,
         preferred_placement: Option<Placement>,
+        show_delay: Option<Duration>,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
+        self.managed_tooltip_full(preferred_placement, None, show_delay, build_tooltip)
+    }
+
+    /// dove patch (tooltip align): `managed_tooltip_with` and an alignment.
+    fn managed_tooltip_full(
+        self,
+        preferred_placement: Option<Placement>,
+        align: Option<gpui_base::Align>,
         show_delay: Option<Duration>,
         build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> Self {
@@ -364,6 +386,10 @@ pub trait ManagedTooltipExt:
                             });
                             let request = match preferred_placement {
                                 Some(placement) => request.with_placement(placement),
+                                None => request,
+                            };
+                            let request = match align {
+                                Some(align) => request.with_align(align),
                                 None => request,
                             };
                             let request = match show_delay {

@@ -2,13 +2,14 @@
 //! pointer, drawn by dove instead of the editor's own hover and diagnostic
 //! popovers (`EditorState::set_host_hover_cards`).
 //!
-//! Top to bottom: the problem under the pointer (a tinted band with its
-//! quick fixes as pills and Explain), then the symbol (kind chip, qualified
-//! name, a link to its definition, a constant value, the signature in a
-//! highlighted code well, the documentation) and its actions (Go to
-//! definition, References, Ask Flock). Over an `#include`, `use` or
-//! `import` path the symbol part shows the file and what it provides; while
-//! the debugger is paused, a variable's value in the selected frame.
+//! Top to bottom ("Hover on a symbol", "Hover on a problem"): the problem
+//! under the pointer (its message, the agent who wrote the line and what
+//! it is doing, then Fix now / Quick fix / Ask the agent), then the symbol
+//! (its container and signature in mono, the documentation, who added the
+//! line when an agent did) and its actions (Go to definition, References
+//! with their count, Explain). Over an `#include`, `use` or `import` path
+//! the symbol part shows the file and what it provides; while the debugger
+//! is paused, a variable's value in the selected frame.
 //!
 //! The editor decides what is under the pointer (after its hover delay) and
 //! drops it when the pointer leaves. The card opens only while nothing else
@@ -28,6 +29,7 @@ use std::{
     time::Duration,
 };
 
+use dove_dap::protocol::Variable;
 use dove_lsp::lsp_types as lsp;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{DiagnosticEntry, DiagnosticSeverity};
@@ -45,26 +47,34 @@ pub use parse::{DocBlock, HoverInfo, NameRole, parse_hover, split_value};
 
 use crate::{
     chrome::{floating, quick_fix},
+    kit::{Role, role_icon},
     lsp::LspDocument,
     motion,
     panes::{
         agent::code_context::{self, Part},
         debug::{
             self as debugger,
-            store::{Children, DebugStore, Live},
+            rust_values,
+            store::DebugStore,
         },
     },
-    theme::{Tokens, tokens},
+    theme::{Tokens, tokens, with_alpha},
     workspace::Workspace,
 };
 
-/// The card's width (the design's 440–470), kept inside the window.
-const WIDTH: f32 = 460.;
+/// The symbol card's width ("Hover on a symbol"), kept inside the window.
+const WIDTH: f32 = 440.;
+/// The problem card's ("Hover on a problem").
+const PROBLEM_WIDTH: f32 = 460.;
 /// Distance kept from the window's edges.
 const EDGE: f32 = 8.;
-/// Gap between the symbol and the card.
-const GAP: f32 = 4.;
-const RADIUS: f32 = 12.;
+/// Gap between the symbol's line and the card (12972, 13675).
+const GAP: f32 = 2.;
+/// How far left of the hovered text the card starts: 20px for a symbol
+/// (12972), 22.5px for a problem (13675).
+const INSET: f32 = 20.;
+const PROBLEM_INSET: f32 = 22.5;
+const RADIUS: f32 = 10.;
 /// The documentation scrolls past this height.
 const DOC_MAX_HEIGHT: f32 = 180.;
 /// Signature lines shown before "…".
@@ -76,6 +86,18 @@ const PRIORITY: usize = 100;
 const FADE_IN: Duration = Duration::from_millis(140);
 /// How far the card rises while it fades in.
 const RISE: f32 = 4.;
+/// The paused debugger's value card ("Run tab · debugger", Hover a value in
+/// the code): 300 wide, 18px left of the word, its bottom 29px above the
+/// word's 18px highlight.
+const VALUE_WIDTH: f32 = 300.;
+const VALUE_INSET: f32 = 18.;
+const VALUE_GAP: f32 = 29.;
+const WORD_HEIGHT: f32 = 18.;
+/// A symbol card's word chip (12972: #ffffff14, 1px wider than the word on
+/// each side), drawn when the editor leaves the word to the card.
+const CHIP_OUTSET: f32 = 1.;
+/// A struct's fields shown in the value card.
+const VALUE_CHILDREN: usize = 8;
 
 /// What a file pane hands the card.
 pub struct HoverCardRequest {
@@ -99,6 +121,33 @@ pub enum HoverCardEvent {
     /// was known: the host goes, from this byte offset.
     GoToDefinition(usize),
 }
+
+/// An agent's change the hovered line is in, as the file pane knows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentNote {
+    pub role: Role,
+    /// The runtime's name for the agent, to ask it.
+    pub agent: SharedString,
+    /// When it changed the line: "4 min ago", "now".
+    pub ago: String,
+    /// What it is doing right now ("editing gutter.rs"); `None` while it
+    /// waits.
+    pub activity: Option<SharedString>,
+}
+
+/// A question the card hands to the agents (Explain, Fix now, Ask
+/// Worker) about 0-based `line`, to one agent when `agent` is set.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverAsk {
+    pub prompt: String,
+    pub line: usize,
+    pub agent: Option<SharedString>,
+}
+
+/// The agent's change at a 0-based line, if any.
+pub type AgentNotes = Rc<dyn Fn(usize, &App) -> Option<AgentNote>>;
+/// Where the card's questions go (the file pane routes them).
+pub type AskAgents = Rc<dyn Fn(HoverAsk, &mut Window, &mut App)>;
 
 /// Whose text the card is about, which decides where a hover comes from,
 /// where the card hangs and how it closes.
@@ -135,6 +184,8 @@ struct Shown {
     definition: Option<Place>,
     /// Lines of the included file.
     include_lines: Option<usize>,
+    /// How many places the language server found the symbol used.
+    references: Option<usize>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -149,13 +200,10 @@ struct Problem {
 struct DebugValue {
     range: Range<usize>,
     name: String,
-    /// "local", "param", …
-    scope: SharedString,
     value: String,
-    hex: Option<String>,
     type_: Option<String>,
-    /// "Thread 1 · end_frame".
-    place: Option<SharedString>,
+    /// A struct's fields, name and value, opened in place.
+    children: Vec<(String, String)>,
 }
 
 pub struct HoverCard {
@@ -176,6 +224,8 @@ pub struct HoverCard {
     /// Paused, and the selected frame, when the value was read.
     debug_key: Option<(bool, Option<i64>)>,
     _debug_task: Option<Task<()>>,
+    /// The file pane's agents: who changed a line, and where questions go.
+    agents: Option<(AgentNotes, AskAgents)>,
     /// Held while the editor's own list (completion, code actions) is
     /// open: no card opens over it, in this pane or the one beside it.
     list: Option<floating::Afloat>,
@@ -222,6 +272,7 @@ impl HoverCard {
             watched: false,
             debug_key: None,
             _debug_task: None,
+            agents: None,
             generation: 0,
             list: None,
             on_symbol: Rc::default(),
@@ -255,6 +306,7 @@ impl HoverCard {
             watched: false,
             debug_key: None,
             _debug_task: None,
+            agents: None,
             list: None,
             on_symbol: Rc::default(),
             generation: 0,
@@ -264,6 +316,14 @@ impl HoverCard {
                 Self::close_on_keys(cx),
             ],
         }
+    }
+
+    /// Give the card the file pane's agents: `notes` says which agent
+    /// changed a line (the card names it and offers to ask it), `ask`
+    /// takes the card's questions to the agents. Without them Explain and
+    /// Fix now ask the agents through the workspace.
+    pub fn set_agents(&mut self, notes: AgentNotes, ask: AskAgents) {
+        self.agents = Some((notes, ask));
     }
 
     /// On a [`Self::placed`] card: show `hover` under the name drawn at
@@ -500,6 +560,25 @@ impl HoverCard {
                 }
             }
         }
+        // How many places use it, for the footer's References.
+        if matches!(self.host, Host::Editor(_))
+            && info.include.is_none()
+            && let Some(doc) = self.doc.clone().filter(|doc| doc.has_references(cx))
+        {
+            let places = doc.references(&rope, range.start, cx);
+            let for_range = range.clone();
+            tasks.push(cx.spawn(async move |this, cx| {
+                let Ok(places) = places.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(shown) = this.hover.as_mut().filter(|shown| shown.range == for_range) {
+                        shown.references = Some(places.len());
+                        cx.notify();
+                    }
+                });
+            }));
+        }
 
         self.hover = Some(Shown {
             range,
@@ -510,6 +589,7 @@ impl HoverCard {
             doc_code,
             definition: None,
             include_lines: None,
+            references: None,
             _tasks: tasks,
         });
         self.evaluate_in_debugger(cx);
@@ -626,17 +706,8 @@ impl HoverCard {
         let Some(session) = live.session().cloned() else {
             return;
         };
-        let frame = live.selected_frame();
-        let frame_id = frame.map(|frame| frame.id);
-        let place = match (live.thread_short(), frame.map(|frame| short_frame(&frame.name))) {
-            (Some(thread), Some(frame)) if !frame.is_empty() => Some(format!("{thread} · {frame}").into()),
-            (Some(thread), _) => Some(thread),
-            (None, Some(frame)) => Some(frame.into()),
-            (None, None) => None,
-        };
-        let scope = scope_of(live, &expression)
-            .or_else(|| shown.info.kind.clone().map(SharedString::from))
-            .unwrap_or(SharedString::new_static("value"));
+        let frame_id = live.selected_frame().map(|frame| frame.id);
+        let rust = live.is_rust();
         let range = shown.range.clone();
         let fallback_type = shown.info.type_.clone();
         self._debug_task = Some(cx.spawn(async move |this, cx| {
@@ -647,18 +718,58 @@ impl HoverCard {
             if first_line.is_empty() {
                 return;
             }
-            let (value_text, hex) = split_value(&first_line);
+            // Its fields, and in Rust theirs: Rust values are said from
+            // them ("150ms", a niche type as its number), as the Variables
+            // pane says them (`Live::shown`).
+            let mut read: std::collections::HashMap<i64, Vec<Variable>> = std::collections::HashMap::new();
+            if value.variables_reference > 0 {
+                let fields: Vec<Variable> =
+                    session.variables(value.variables_reference).await.unwrap_or_default().into_iter().take(VALUE_CHILDREN).collect();
+                if rust {
+                    for field in fields.iter().filter(|field| field.variables_reference > 0) {
+                        if let Ok(inner) = session.variables(field.variables_reference).await {
+                            read.insert(field.variables_reference, inner);
+                        }
+                    }
+                }
+                read.insert(value.variables_reference, fields);
+            }
+            let children = |reference: i64| read.get(&reference).map(Vec::as_slice);
+            let said = |variable: &Variable| -> String {
+                let text = if rust {
+                    rust_values::summary(variable, &children).unwrap_or_else(|| variable.value.clone())
+                } else {
+                    variable.value.clone()
+                };
+                text.lines().next().unwrap_or_default().trim().to_owned()
+            };
+            let header = Variable {
+                name: expression.clone(),
+                value: first_line.clone(),
+                type_: value.type_.clone(),
+                variables_reference: value.variables_reference,
+                ..Default::default()
+            };
+            let value_text = if rust { said(&header) } else { split_value(&first_line).0 };
+            let type_ = value
+                .type_
+                .clone()
+                .filter(|ty| !ty.is_empty())
+                .map(|ty| if rust { rust_values::short_type(&ty) } else { ty })
+                .or(fallback_type);
+            let fields: Vec<(String, String)> = read
+                .get(&value.variables_reference)
+                .map(|fields| fields.iter().map(|field| (field.name.clone(), said(field))).collect())
+                .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.hover.as_ref().is_some_and(|shown| shown.range == range) {
                     this.watched = true;
                     this.debug = Some(DebugValue {
                         range,
                         name: expression,
-                        scope,
                         value: value_text,
-                        hex,
-                        type_: value.type_.filter(|ty| !ty.is_empty()).or(fallback_type),
-                        place,
+                        type_,
+                        children: fields,
                     });
                     cx.notify();
                 }
@@ -743,38 +854,92 @@ impl HoverCard {
         self.dismiss(cx);
     }
 
-    fn ask_flock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.symbol_prompt(cx) else {
-            return;
-        };
-        self.with_workspace(window, cx, move |workspace, window, cx| workspace.ask_agent(prompt, window, cx));
-        self.dismiss(cx);
+    /// The 0-based line of byte `offset` in the hovered text.
+    fn line_of(&self, offset: usize, cx: &App) -> usize {
+        let rope = self.text(cx);
+        rope.offset_to_point(offset.min(rope.len())).row
     }
 
-    fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.problem_prompt(cx) else {
-            return;
-        };
-        self.with_workspace(window, cx, move |workspace, window, cx| workspace.ask_agent(prompt, window, cx));
-        self.dismiss(cx);
+    /// The agent's change on 0-based `line`, from the file pane.
+    fn note_at(&self, line: usize, cx: &App) -> Option<AgentNote> {
+        self.agents.as_ref().and_then(|(notes, _)| notes(line, cx))
     }
 
-    fn apply_fix(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let (Some(doc), Some(action)) = (
-            self.doc.clone(),
-            self.problem.as_ref().and_then(|problem| problem.fixes.get(ix).cloned()),
-        ) else {
-            return;
-        };
-        let title = action.title.clone();
-        let task = doc.perform(action, cx);
-        cx.spawn(async move |_, _| {
-            if let Err(err) = task.await {
-                log::warn!("{title}: {err:#}");
+    /// The problem's line, 0-based.
+    fn problem_line(problem: &Problem) -> usize {
+        problem.entry.diagnostic.range.start.line as usize
+    }
+
+    /// Hand `ask` to the file pane's agents; a card without them sends
+    /// `fallback` (a prompt with the code in it) through the workspace.
+    fn ask_agents(&mut self, ask: HoverAsk, fallback: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match self.agents.as_ref().map(|(_, route)| route.clone()) {
+            Some(route) => window.defer(cx, move |window, cx| route(ask, window, cx)),
+            None => {
+                if let Some(prompt) = fallback {
+                    self.with_workspace(window, cx, move |workspace, window, cx| workspace.ask_agent(prompt, window, cx));
+                }
             }
-        })
-        .detach();
+        }
         self.dismiss(cx);
+    }
+
+    /// Explain: the symbol to the agents.
+    fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.hover.as_ref() else {
+            return;
+        };
+        let name = if shown.info.name.is_empty() { shown.word.clone() } else { shown.info.name.clone() };
+        let ask = HoverAsk { prompt: format!("Explain `{name}`."), line: self.line_of(shown.range.start, cx), agent: None };
+        let fallback = self.symbol_prompt(cx);
+        self.ask_agents(ask, fallback, window, cx);
+    }
+
+    /// Fix now: the agents fix the problem.
+    fn fix_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(problem) = self.problem.as_ref() else {
+            return;
+        };
+        let ask = HoverAsk {
+            prompt: format!("Fix this {}.", problem_said(&problem.entry)),
+            line: Self::problem_line(problem),
+            agent: None,
+        };
+        let fallback = self.problem_prompt(cx);
+        self.ask_agents(ask, fallback, window, cx);
+    }
+
+    /// Ask the agent that wrote the problem's line about it.
+    fn ask_writer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(problem) = self.problem.as_ref() else {
+            return;
+        };
+        let line = Self::problem_line(problem);
+        let Some(note) = self.note_at(line, cx) else {
+            return;
+        };
+        let ask = HoverAsk {
+            prompt: format!("The line you changed has this {}. What's your plan for it?", problem_said(&problem.entry)),
+            line,
+            agent: Some(note.agent),
+        };
+        self.ask_agents(ask, None, window, cx);
+    }
+
+    /// Quick fix: the language server's fixes for the problem, in the
+    /// quick-fix menu with the cursor on it.
+    fn quick_fix(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Host::Editor(editor), Some(problem)) = (&self.host, self.problem.as_ref()) else {
+            return;
+        };
+        let start = problem.entry.range.start;
+        editor.update(cx, |editor, cx| {
+            let position = editor.text().offset_to_position(start);
+            editor.focus(window, cx);
+            editor.set_cursor_position(position, window, cx);
+        });
+        self.dismiss(cx);
+        window.dispatch_action(Box::new(crate::actions::QuickFix), cx);
     }
 
     fn watch(&mut self, cx: &mut Context<Self>) {
@@ -881,28 +1046,40 @@ impl HoverCard {
         let t = tokens(cx);
         let theme = cx.theme().highlight_theme.clone();
         let viewport = window.viewport_size();
-        let width = px(WIDTH).min(viewport.width - px(EDGE * 2.)).max(px(240.));
         let shown = self.shown();
+        let value = self.value_shown();
+        let wide = if value.is_some() {
+            VALUE_WIDTH
+        } else if self.problem.is_some() {
+            PROBLEM_WIDTH
+        } else {
+            WIDTH
+        };
+        let width = px(wide).min(viewport.width - px(EDGE * 2.)).max(px(240.));
+        let fade = motion::duration(FADE_IN, cx);
+        let rise = move |card: Stateful<Div>, delta: f32| card.opacity(delta).top(px(RISE * (1. - delta)));
+        if let Some(debug) = value {
+            return self
+                .render_value(debug, &t, cx)
+                .w(width)
+                .with_animation(("hover-card-in", self.generation), Animation::new(fade).with_easing(ease_out_quint()), rise)
+                .into_any_element();
+        }
         let mut sections: Vec<AnyElement> = Vec::new();
         if let Some(problem) = &self.problem {
-            sections.push(self.render_problem(problem, shown.is_none(), &t, cx));
+            sections.extend(self.render_problem(problem, &t, cx));
             if shown.is_some() {
                 sections.push(divider(&t));
             }
         }
         if let Some(shown) = shown {
-            match &self.debug {
-                Some(debug) if debug.range == shown.range => self.render_debug(debug, &mut sections, &t, &theme, cx),
-                _ if shown.info.include.is_some() => self.render_include(shown, &mut sections, &t, &theme, cx),
-                _ => self.render_symbol(shown, &mut sections, &t, &theme, cx),
+            if shown.info.include.is_some() {
+                self.render_include(shown, &mut sections, &t, &theme, cx);
+            } else {
+                self.render_symbol(shown, &mut sections, &t, &theme, cx);
             }
         }
 
-        let fade = motion::duration(FADE_IN, cx);
-        let glass = Hsla {
-            a: t.popover_bg.a.max(0.94),
-            ..t.popover_bg
-        };
         v_flex()
             .id("hover-card")
             .occlude()
@@ -910,95 +1087,158 @@ impl HoverCard {
             .w(width)
             .max_h(viewport.height - px(EDGE * 2.))
             .rounded(px(RADIUS))
-            .backdrop_blur(t.popover_blur)
-            .bg(glass)
+            .bg(t.raised_bg)
             .border_1()
-            .border_color(t.glass_border)
-            .shadow(t.popover_shadows())
+            .border_color(t.veil(0x1f))
+            .shadow(vec![Tokens::drop_shadow(&t, 12., 32., 0xb0)])
             .font_family(t.ui_font.clone())
             .text_size(px(12.5))
             .text_color(t.text)
             .cursor_default()
             .children(sections)
-            .with_animation(
-                ("hover-card-in", self.generation),
-                Animation::new(fade).with_easing(ease_out_quint()),
-                |card, delta| card.opacity(delta).top(px(RISE * (1. - delta))),
-            )
+            .with_animation(("hover-card-in", self.generation), Animation::new(fade).with_easing(ease_out_quint()), rise)
             .into_any_element()
     }
 
-    fn render_problem(&self, problem: &Problem, alone: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// "Hover on a problem": the message and its code, the agent who wrote
+    /// the line, then Fix now, Quick fix, Ask the agent and the source.
+    fn render_problem(&self, problem: &Problem, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let entry = &problem.entry;
-        let (color, icon) = match entry.severity {
-            DiagnosticSeverity::Error => (t.danger, IconName::CircleX),
-            DiagnosticSeverity::Warning => (t.warning, IconName::TriangleAlert),
-            DiagnosticSeverity::Info | DiagnosticSeverity::Hint => (t.link, IconName::Info),
+        let color = match entry.severity {
+            DiagnosticSeverity::Error => t.red,
+            DiagnosticSeverity::Warning => t.yellow,
+            DiagnosticSeverity::Info | DiagnosticSeverity::Hint => t.blue,
         };
-        let source = entry.source.clone().unwrap_or_default();
-        let mut pills: Vec<AnyElement> = problem
-            .fixes
-            .iter()
-            .enumerate()
-            .map(|(ix, action)| {
-                let first = ix == 0;
-                pill(("hover-fix", ix), IconName::WandSparkles, action.title.clone().into(), first, t)
-                    .when(first, |this| this.child(quick_fix::kbd(t).child(concat!(crate::actions::secondary_name!(), " ."))))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.apply_fix(ix, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        pills.push(
-            pill("hover-explain", IconName::Sparkles, "Explain".into(), false, t)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.explain(window, cx);
-                }))
+        let icon = match entry.severity {
+            DiagnosticSeverity::Error | DiagnosticSeverity::Warning => IconName::TriangleAlert,
+            DiagnosticSeverity::Info | DiagnosticSeverity::Hint => IconName::Info,
+        };
+        let (title, detail) = split_message(&entry.message);
+        // An unknown function: the call that needs it (13675).
+        let call = {
+            let rope = self.text(cx);
+            let start = entry.range.start.min(rope.len());
+            let row = rope.offset_to_point(start).row;
+            let line_start = rope.line_start_offset(row);
+            let line = rope.slice_line(row).to_string();
+            parse::missing_call_detail(&entry.message, &line, start - line_start..entry.range.end.max(start) - line_start)
+        };
+        let wrote = if call.is_some() { "this call" } else { "this line" };
+        let detail = call.or(detail);
+        let note = self.note_at(Self::problem_line(problem), cx);
+        let mut parts = vec![
+            v_flex()
+                .w_full()
+                .flex_none()
+                .pt(px(10.))
+                .pb(px(10.))
+                .px(px(12.))
+                .gap(px(6.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(7.))
+                        .child(Icon::new(icon).flex_none().size(px(12.)).text_color(color))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(title),
+                        )
+                        .child(div().flex_1())
+                        .when_some(entry.code.clone(), |this, code| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .font_family(t.mono_font.clone())
+                                    .text_size(px(11.))
+                                    .text_color(t.text_muted)
+                                    .child(code),
+                            )
+                        }),
+                )
+                .when_some(detail, |this, detail| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.5))
+                            .line_height(px(18.))
+                            .text_color(t.text_secondary)
+                            .child(detail),
+                    )
+                })
                 .into_any_element(),
-        );
-        let inner = px(RADIUS - 1.);
-        v_flex()
-            .w_full()
-            .px(px(12.))
-            .pt(px(11.))
-            .pb(px(10.))
-            .gap(px(8.))
-            .bg(color.opacity(0.09))
-            .rounded_t(inner)
-            .when(alone, |this| this.rounded_b(inner))
-            .child(
+        ];
+        if let Some(note) = &note {
+            parts.push(
                 h_flex()
                     .w_full()
-                    .items_start()
+                    .flex_none()
+                    .py(px(8.))
+                    .px(px(12.))
                     .gap(px(8.))
-                    .child(div().flex_none().pt(px(1.5)).child(Icon::new(icon).size(px(15.)).text_color(color)))
+                    .bg(with_alpha(note.role.color(t), 0x14))
+                    .child(role_icon(note.role, 13., t).flex_none())
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
+                            .text_size(px(12.))
+                            .line_height(px(17.))
                             .text_color(t.text)
-                            .child(entry.message.clone()),
+                            .child(note_text(note, wrote)),
                     )
-                    .when(!source.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.))
-                                .line_height(px(18.))
-                                .text_color(t.text_muted)
-                                .child(source),
-                        )
-                    }),
-            )
-            .child(h_flex().flex_wrap().gap(px(6.)).pl(px(23.)).children(pills))
-            .into_any_element()
+                    .into_any_element(),
+            );
+        }
+        let mut actions = vec![
+            footer_button("hover-fix-now", Some(IconName::Sparkles), "Fix now", None, true, t)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.fix_now(window, cx);
+                }))
+                .into_any_element(),
+        ];
+        if matches!(self.host, Host::Editor(_)) {
+            actions.push(
+                footer_button(
+                    "hover-quick-fix",
+                    None,
+                    "Quick fix",
+                    Some(concat!(crate::actions::secondary_name!(), " .").into()),
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.quick_fix(window, cx);
+                }))
+                .into_any_element(),
+            );
+        }
+        if let Some(note) = &note {
+            actions.push(
+                footer_button("hover-ask-writer", None, &format!("Ask {}", note.role.label()), None, false, t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.ask_writer(window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        let source = entry.source.clone().map(|source| {
+            div().flex_none().text_size(px(12.)).text_color(t.text_faint).child(source).into_any_element()
+        });
+        parts.push(footer(actions, source, t));
+        parts
     }
 
+    /// "Hover on a symbol": the container and the signature in mono, the
+    /// documentation and who added the line, then Go to definition,
+    /// References and Explain.
     fn render_symbol(
         &self,
         shown: &Shown,
@@ -1008,6 +1248,8 @@ impl HoverCard {
         cx: &mut Context<Self>,
     ) {
         let info = &shown.info;
+        let note = self.note_at(self.line_of(shown.range.start, cx), cx);
+        let added = note.as_ref().map(|note| agent_row(note, t));
         if let Some(markdown) = &info.fallback {
             sections.push(
                 div()
@@ -1018,64 +1260,43 @@ impl HoverCard {
                     .max_h(px(DOC_MAX_HEIGHT * 1.5))
                     .overflow_y_scroll()
                     .text_size(px(12.5))
-                    .text_color(t.text_secondary)
+                    .text_color(t.text)
                     .child(TextView::markdown("hover-card-fallback", markdown.clone()))
+                    .children(added)
                     .into_any_element(),
             );
         } else {
-            let header_name = if info.name.is_empty() && info.kind.is_some() {
-                shown.word.as_str()
-            } else {
-                info.name.as_str()
-            };
-            if !header_name.is_empty() || info.kind.is_some() {
-                let location = shown
-                    .definition
-                    .as_ref()
-                    .map(|place| {
-                        let file = place
-                            .path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        SharedString::from(format!("{file}:{}", place.line))
+            let name = if info.name.is_empty() { shown.word.as_str() } else { info.name.as_str() };
+            let container = container_of(name).map(str::to_owned).or_else(|| info.kind.clone());
+            // A name with no declaration shows itself in the code's place.
+            let name_only = shown.signature.is_empty().then(|| {
+                let line: CodeLine = (SharedString::from(name.to_owned()), Vec::new());
+                vec![line]
+            });
+            let code = name_only.as_deref().unwrap_or(&shown.signature);
+            sections.push(
+                v_flex()
+                    .w_full()
+                    .flex_none()
+                    .pt(px(10.))
+                    .pb(px(8.))
+                    .px(px(12.))
+                    .gap(px(2.))
+                    .when_some(container, |this, container| {
+                        this.child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(11.))
+                                .line_height(px(15.))
+                                .text_color(t.text_muted)
+                                .child(container),
+                        )
                     })
-                    .or_else(|| {
-                        info.provider
-                            .as_deref()
-                            .map(|provider| SharedString::from(provider.trim_matches(['"', '<', '>']).to_owned()))
-                    });
-                sections.push(
-                    h_flex()
-                        .w_full()
-                        .flex_none()
-                        .h(px(32.))
-                        .px(px(12.))
-                        .gap(px(8.))
-                        .when_some(info.kind.clone(), |this, kind| this.child(kind_chip(kind, t)))
-                        .child(qualified_name(header_name, info.role(), t, theme))
-                        .child(div().flex_1())
-                        .when_some(location, |this, location| {
-                            this.child(
-                                h_flex()
-                                    .id("hover-card-definition")
-                                    .flex_none()
-                                    .gap(px(3.))
-                                    .cursor_pointer()
-                                    .text_size(px(12.))
-                                    .text_color(t.accent)
-                                    .hover(|style| style.opacity(0.8))
-                                    .child(location)
-                                    .child(Icon::new(IconName::ArrowUpRight).size(px(12.)).text_color(t.accent))
-                                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.go_to_definition(window, cx);
-                                    })),
-                            )
-                        })
-                        .into_any_element(),
-                );
-            }
+                    .child(code_lines(code, t))
+                    .into_any_element(),
+            );
             if let Some(value) = &info.value {
                 let (value, hex) = split_value(value);
                 let server = self
@@ -1085,31 +1306,27 @@ impl HoverCard {
                     .map(SharedString::new_static);
                 sections.push(value_well(IconName::Hash, t.text_muted, value, hex, server, t, theme).mb(px(8.)).into_any_element());
             }
-            if !shown.signature.is_empty() {
-                sections.push(code_well(&shown.signature, t).into_any_element());
-            }
-            let doc = self.render_doc(shown, t);
-            let has_doc = doc.is_some();
-            sections.extend(doc);
-            if !has_doc {
-                sections.push(div().h(px(8.)).into_any_element());
+            if let Some(doc) = self.render_doc(shown, added, t) {
+                sections.push(divider(t));
+                sections.push(doc);
             }
         }
-        if self.doc.is_none() {
-            return;
+        let mut actions = Vec::new();
+        if self.doc.is_some() {
+            actions.push(
+                footer_button("hover-goto", None, "Go to definition", Some("F12".into()), false, t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.go_to_definition(window, cx);
+                    }))
+                    .into_any_element(),
+            );
         }
-        let mut actions = vec![
-            footer_button("hover-goto", IconName::ArrowRight, "Go to definition", Some("F12"), false, t)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    this.go_to_definition(window, cx);
-                }))
-                .into_any_element(),
-        ];
         // The references list hangs under an editor's text.
         if matches!(self.host, Host::Editor(_)) && self.doc.as_ref().is_some_and(|doc| doc.has_references(cx)) {
+            let count = shown.references.map(|count| SharedString::from(count.to_string()));
             actions.push(
-                footer_button("hover-references", IconName::Search, "References", Some("Shift+F12"), false, t)
+                footer_button("hover-references", None, "References", count, false, t)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.find_references(cx);
@@ -1117,18 +1334,19 @@ impl HoverCard {
                     .into_any_element(),
             );
         }
-        let ask = footer_button("hover-ask-flock", IconName::Sparkles, "Ask Flock", None, true, t)
+        let explain = footer_button("hover-explain", Some(IconName::Sparkles), "Explain", None, true, t)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.ask_flock(window, cx);
+                this.explain(window, cx);
             }))
             .into_any_element();
-        sections.push(divider(t));
-        sections.push(footer(actions, Some(ask)));
+        sections.push(footer(actions, Some(explain), t));
     }
 
-    fn render_doc(&self, shown: &Shown, t: &Tokens) -> Option<AnyElement> {
-        if shown.info.doc.is_empty() {
+    /// The documentation, then `added` (who added the line); `None` with
+    /// neither.
+    fn render_doc(&self, shown: &Shown, added: Option<AnyElement>, t: &Tokens) -> Option<AnyElement> {
+        if shown.info.doc.is_empty() && added.is_none() {
             return None;
         }
         let mut code = shown.doc_code.iter();
@@ -1150,7 +1368,7 @@ impl HoverCard {
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(8.))
                 .px(px(12.))
                 .pt(px(9.))
                 .pb(px(10.))
@@ -1158,8 +1376,9 @@ impl HoverCard {
                 .overflow_y_scroll()
                 .text_size(px(12.5))
                 .line_height(px(18.))
-                .text_color(t.text_secondary)
+                .text_color(t.text)
                 .children(blocks)
+                .children(added)
                 .into_any_element(),
         )
     }
@@ -1280,99 +1499,141 @@ impl HoverCard {
         if file.is_none() {
             return;
         }
-        let open = footer_button("hover-open", IconName::ExternalLink, "Open file", Some(concat!(crate::actions::secondary_name!(), "+Click")), false, t)
+        let open = footer_button("hover-open", Some(IconName::ExternalLink), "Open file", Some(concat!(crate::actions::secondary_name!(), "+Click").into()), false, t)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.open_include(false, window, cx);
             }))
             .into_any_element();
-        let beside = footer_button("hover-open-beside", IconName::SquareSplitHorizontal, "Open beside", None, false, t)
+        let beside = footer_button("hover-open-beside", Some(IconName::SquareSplitHorizontal), "Open beside", None, false, t)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.open_include(true, window, cx);
             }))
             .into_any_element();
         sections.push(divider(t));
-        sections.push(footer(vec![open, beside], None));
+        sections.push(footer(vec![open, beside], None, t));
     }
 
-    fn render_debug(
-        &self,
-        debug: &DebugValue,
-        sections: &mut Vec<AnyElement>,
-        t: &Tokens,
-        theme: &HighlightTheme,
-        cx: &mut Context<Self>,
-    ) {
-        sections.push(
-            h_flex()
-                .w_full()
+    /// The paused debugger's value of the hovered name, when it was read
+    /// for the hover still shown.
+    fn value_shown(&self) -> Option<&DebugValue> {
+        let shown = self.shown()?;
+        self.debug.as_ref().filter(|debug| debug.range == shown.range)
+    }
+
+    /// "Hover a value in the code": the name, its type and value, a
+    /// struct's fields under it, then Add to watch, Copy and Explain.
+    fn render_value(&self, debug: &DebugValue, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mono = t.mono_font.clone();
+        let link = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
                 .flex_none()
-                .h(px(32.))
-                .px(px(12.))
-                .gap(px(8.))
-                .child(kind_chip(debug.scope.to_string(), t))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(12.5))
-                        .text_color(t.text)
-                        .child(debug.name.clone()),
-                )
-                .child(div().flex_1())
-                .when_some(debug.type_.clone(), |this, ty| {
-                    this.child(
+                .cursor_pointer()
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .text_color(t.blue)
+                .child(label)
+        };
+        v_flex()
+            .id("hover-card")
+            .occlude()
+            .relative()
+            .gap(px(6.))
+            .pt(px(10.))
+            .pb(px(10.))
+            .px(px(12.))
+            .rounded(px(RADIUS))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(t.veil(0x1f))
+            .shadow(vec![t.drop_shadow(12., 30., 0xb0)])
+            .font_family(t.ui_font.clone())
+            .cursor_default()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(
                         div()
                             .flex_none()
-                            .max_w(px(180.))
-                            .truncate()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.))
-                            .text_color(role_color(NameRole::Type, theme, t))
-                            .child(ty),
+                            .font_family(mono.clone())
+                            .text_size(px(12.5))
+                            .line_height(px(17.))
+                            .text_color(t.syntax.keyword)
+                            .child(debug.name.clone()),
                     )
-                })
-                .into_any_element(),
-        );
-        sections.push(
-            value_well(
-                IconName::Bug,
-                t.warning,
-                debug.value.clone(),
-                debug.hex.clone(),
-                debug.place.clone(),
-                t,
-                theme,
+                    .when_some(debug.type_.clone(), |this, ty| {
+                        this.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .line_height(px(14.))
+                                .text_color(t.text_muted)
+                                .child(ty),
+                        )
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(12.5))
+                            .line_height(px(17.))
+                            .text_color(t.text)
+                            .child(debug.value.clone()),
+                    ),
             )
-            .mb(px(8.))
-            .into_any_element(),
-        );
-        let actions = vec![
-            footer_button("hover-watch", IconName::Eye, "Watch", None, false, t)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.watch(cx);
-                }))
-                .into_any_element(),
-            footer_button("hover-copy", IconName::Copy, "Copy value", None, false, t)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.copy_value(cx);
-                }))
-                .into_any_element(),
-        ];
-        let fix = self.problem.as_ref().and_then(|problem| problem.fixes.first()).map(|action| {
-            footer_button("hover-debug-fix", IconName::WandSparkles, &action.title, None, true, t)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.apply_fix(0, cx);
-                }))
-                .into_any_element()
-        });
-        sections.push(divider(t));
-        sections.push(footer(actions, fix));
+            .when(!debug.children.is_empty(), |this| {
+                this.child(v_flex().w_full().gap(px(3.)).pt(px(2.)).pb(px(2.)).pl(px(14.)).children(
+                    debug.children.iter().map(|(name, value)| {
+                        h_flex()
+                            .w_full()
+                            .gap(px(6.))
+                            .font_family(mono.clone())
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .child(div().flex_none().text_color(t.syntax.keyword).child(name.clone()))
+                            .child(div().min_w_0().truncate().text_color(t.text).child(value.clone()))
+                    }),
+                ))
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(12.))
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.veil(0x12))
+                    .child(link("hover-watch", "Add to watch").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.watch(cx);
+                    })))
+                    .child(link("hover-copy", "Copy").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_value(cx);
+                    })))
+                    .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .id("hover-explain")
+                            .flex_none()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .text_color(t.purple)
+                            .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                            .child("Explain")
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.explain(window, cx);
+                            })),
+                    ),
+            )
     }
 }
 
@@ -1419,8 +1680,22 @@ impl Render for HoverCard {
             }
         };
         let card = self.render_card(window, cx);
+        let value = self.value_shown().is_some();
+        let inset = px(if value {
+            VALUE_INSET
+        } else if self.problem.is_some() {
+            PROBLEM_INSET
+        } else {
+            INSET
+        });
+        let chip = !value
+            && self.problem.is_none()
+            && matches!(&self.host, Host::Editor(editor) if !editor.read(cx).hover_highlight());
         CardAnchor {
             anchor,
+            inset,
+            value,
+            chip,
             close,
             on_symbol: self.on_symbol.clone(),
             card: Some(card),
@@ -1467,39 +1742,6 @@ fn home_relative(path: &Path) -> String {
     }
 }
 
-/// A frame's short name: `kestrel::render::Queue::end_frame(int)` → `end_frame`.
-fn short_frame(name: &str) -> String {
-    let name = name.split('(').next().unwrap_or(name).trim();
-    let name = name.rsplit(['!', ' ']).next().unwrap_or(name);
-    name.rsplit("::").next().unwrap_or(name).rsplit('.').next().unwrap_or(name).to_owned()
-}
-
-/// The variables scope `name` is in ("local", "param", …), from what the
-/// debugger has read of the selected frame.
-fn scope_of(live: &Live, name: &str) -> Option<SharedString> {
-    live.scopes.iter().find_map(|scope| {
-        let Some(Children::Loaded(variables)) = live.children.get(&scope.variables_reference) else {
-            return None;
-        };
-        if !variables.iter().any(|variable| variable.name == name) {
-            return None;
-        }
-        let hint = scope.presentation_hint.as_deref().unwrap_or_default();
-        let label = scope.name.to_ascii_lowercase();
-        Some(SharedString::new_static(if hint == "locals" || label.contains("local") {
-            "local"
-        } else if hint == "arguments" || label.contains("argument") || label.contains("param") {
-            "param"
-        } else if hint == "registers" || label.contains("register") {
-            "register"
-        } else if label.contains("global") || label.contains("static") {
-            "global"
-        } else {
-            "value"
-        }))
-    })
-}
-
 /// What a provided symbol's name looks like: `Queue` a type, `kMaxBatch`
 /// or `MAX_BATCH` a constant, anything else a function.
 fn symbol_role(symbol: &str) -> NameRole {
@@ -1531,119 +1773,54 @@ fn role_color(role: NameRole, theme: &HighlightTheme, t: &Tokens) -> Hsla {
     theme.style(key).and_then(|style| style.color).unwrap_or(fallback)
 }
 
-/// `kestrel::render::` muted, then `Queue` in its syntax colour.
-fn qualified_name(name: &str, role: NameRole, t: &Tokens, theme: &HighlightTheme) -> Div {
-    let (prefix, leaf) = parse::split_qualified(name);
-    let mut highlights = Vec::with_capacity(2);
-    if !prefix.is_empty() {
-        highlights.push((
-            0..prefix.len(),
-            HighlightStyle {
-                color: Some(t.text_muted),
-                ..Default::default()
-            },
-        ));
-    }
-    highlights.push((
-        prefix.len()..prefix.len() + leaf.len(),
-        HighlightStyle {
-            color: Some(role_color(role, theme, t)),
-            ..Default::default()
-        },
-    ));
-    div()
-        .min_w_0()
-        .truncate()
-        .font_family(t.mono_font.clone())
-        .text_size(px(12.5))
-        .text_color(t.text)
-        .child(StyledText::new(SharedString::from(name.to_owned())).with_highlights(highlights))
-}
-
-/// The kind chip: muted on a faint pill.
-fn kind_chip(kind: impl Into<SharedString>, t: &Tokens) -> Div {
-    div()
-        .flex_none()
-        .h(px(18.))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .rounded(px(5.))
-        .bg(t.pill_bg)
-        .text_size(px(10.5))
-        .text_color(t.text_muted)
-        .child(kind.into())
-}
-
-/// A quick fix or Explain pill in the problem band.
-fn pill(id: impl Into<ElementId>, icon: IconName, label: SharedString, primary: bool, t: &Tokens) -> Stateful<Div> {
-    let (bg, icon_color) = if primary { (t.accent_tint, t.accent) } else { (t.pill_bg, t.text_secondary) };
-    h_flex()
-        .id(id)
-        .flex_none()
-        .max_w_full()
-        .h(px(26.))
-        .px(px(9.))
-        .gap(px(6.))
-        .rounded(px(7.))
-        .cursor_pointer()
-        .bg(bg)
-        .hover(move |style| if primary { style.opacity(0.85) } else { style.bg(t.hover_bg) })
-        .child(Icon::new(icon).size(px(13.)).text_color(icon_color))
-        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label))
-}
-
-/// A footer action: icon, label and its key in muted mono; `accent` for
-/// the agent's.
+/// A footer action ("Go to definition F12"): its label, and its key or
+/// count in faint mono; `ai` in purple with its sparkles.
 fn footer_button(
     id: &'static str,
-    icon: IconName,
+    icon: Option<IconName>,
     label: &str,
-    key: Option<&'static str>,
-    accent: bool,
+    key: Option<SharedString>,
+    ai: bool,
     t: &Tokens,
 ) -> Stateful<Div> {
-    let (fg, icon_color) = if accent { (t.accent, t.accent) } else { (t.text, t.text_secondary) };
-    let hover_bg = t.hover_bg;
+    let fg = if ai { t.purple } else { t.text_secondary };
+    let hovered = if ai { t.purple } else { t.text };
     h_flex()
         .id(id)
         .flex_none()
         .min_w_0()
-        .h(px(26.))
-        .px(px(8.))
-        .gap(px(6.))
-        .rounded(px(7.))
+        .gap(px(5.))
         .cursor_pointer()
-        .when(accent, |this| this.bg(t.accent_tint).hover(|style| style.opacity(0.85)))
-        .when(!accent, |this| this.hover(move |style| style.bg(hover_bg)))
-        .child(Icon::new(icon).size(px(13.)).text_color(icon_color))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(12.5))
-                .text_color(fg)
-                .child(SharedString::from(label.to_owned())),
-        )
+        .text_size(px(12.))
+        .line_height(px(15.))
+        .text_color(fg)
+        .hover(move |style| style.text_color(hovered))
+        .when_some(icon, |this, icon| this.child(Icon::new(icon).flex_none().size(px(13.)).text_color(fg)))
+        .child(div().min_w_0().truncate().child(SharedString::from(label.to_owned())))
         .when_some(key, |this, key| {
             this.child(
                 div()
                     .flex_none()
                     .font_family(t.mono_font.clone())
                     .text_size(px(10.5))
-                    .text_color(t.line_number)
+                    .text_color(t.text_faint)
                     .child(key),
             )
         })
 }
 
-fn footer(actions: Vec<AnyElement>, trailing: Option<AnyElement>) -> AnyElement {
+/// The card's footer: its actions, then `trailing` at the right, on the
+/// darker band the card's bottom corners round.
+fn footer(actions: Vec<AnyElement>, trailing: Option<AnyElement>, t: &Tokens) -> AnyElement {
     h_flex()
         .w_full()
         .flex_none()
-        .h(px(38.))
-        .px(px(6.))
-        .gap(px(4.))
+        .pt(px(7.))
+        .pb(px(8.))
+        .px(px(12.))
+        .gap(px(14.))
+        .bg(t.shade(0x26))
+        .rounded_b(px(RADIUS - 1.))
         .children(actions)
         .child(div().flex_1())
         .children(trailing)
@@ -1651,7 +1828,90 @@ fn footer(actions: Vec<AnyElement>, trailing: Option<AnyElement>) -> AnyElement 
 }
 
 fn divider(t: &Tokens) -> AnyElement {
-    div().w_full().flex_none().h(px(1.)).bg(t.border).into_any_element()
+    div().w_full().flex_none().h(px(1.)).bg(t.veil(0x14)).into_any_element()
+}
+
+/// The signature as the card shows it: highlighted mono lines, "…" past
+/// [`MAX_CODE_LINES`].
+fn code_lines(lines: &[CodeLine], t: &Tokens) -> Div {
+    let more = lines.len() > MAX_CODE_LINES;
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .overflow_hidden()
+        .font_family(t.mono_font.clone())
+        .text_size(px(12.))
+        .line_height(px(16.))
+        .text_color(t.code_text)
+        .children(lines.iter().take(MAX_CODE_LINES).map(|(text, highlights)| {
+            div()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .child(StyledText::new(text.clone()).with_highlights(highlights.clone()))
+        }))
+        .when(more, |this| this.child(div().text_color(t.text_muted).child("…")))
+}
+
+/// "✎ Added by Worker 4 min ago · not kept yet".
+fn agent_row(note: &AgentNote, t: &Tokens) -> AnyElement {
+    h_flex()
+        .gap(px(6.))
+        .text_size(px(12.))
+        .line_height(px(15.))
+        .text_color(t.text_muted)
+        .child(role_icon(note.role, 13., t).flex_none())
+        .child(format!("Added by {} {}", note.role.label(), note.ago))
+        .child("· not kept yet")
+        .into_any_element()
+}
+
+/// The band under a problem on an agent's line: what the agent is doing
+/// about it. `wrote` is "this line", or "this call" under an unknown
+/// function (13675).
+fn note_text(note: &AgentNote, wrote: &str) -> String {
+    let role = note.role.label();
+    match &note.activity {
+        Some(activity) => {
+            let mut chars = activity.chars();
+            let activity: String = chars.next().map(|first| first.to_lowercase().chain(chars).collect()).unwrap_or_default();
+            format!("{role} wrote {wrote} and is {activity} now. It should clear by itself.")
+        }
+        None => format!("{role} wrote {wrote} {} and is waiting for you.", note.ago),
+    }
+}
+
+/// Where a qualified name lives (`dove_settings::GutterSettings` of
+/// `dove_settings::GutterSettings::debounce`); `None` for a bare name.
+fn container_of(name: &str) -> Option<&str> {
+    let (prefix, _) = parse::split_qualified(name);
+    let container = prefix.strip_suffix("::").or_else(|| prefix.strip_suffix('.')).unwrap_or(prefix);
+    (!container.is_empty()).then_some(container)
+}
+
+/// A problem's message as its card shows it: the first line as the title
+/// (rustc's unknown names said short, see [`problem_title`]), the rest
+/// (the server's notes) under it.
+fn split_message(message: &str) -> (String, Option<String>) {
+    let message = message.trim();
+    match message.split_once('\n') {
+        Some((title, rest)) if !rest.trim().is_empty() => (problem_title(title.trim()), Some(rest.trim().to_owned())),
+        _ => (problem_title(message), None),
+    }
+}
+
+pub(crate) use parse::problem_title;
+
+/// The problem said in a question: "error E0599: no function …".
+fn problem_said(entry: &DiagnosticEntry) -> String {
+    let severity = match entry.severity {
+        DiagnosticSeverity::Error => "error",
+        DiagnosticSeverity::Warning => "warning",
+        DiagnosticSeverity::Info => "note",
+        DiagnosticSeverity::Hint => "hint",
+    };
+    let code = entry.code.as_deref().map(|code| format!(" {code}")).unwrap_or_default();
+    format!("{severity}{code}: {}", split_message(&entry.message).0)
 }
 
 /// The darker inset the signature and values sit in.
@@ -1792,6 +2052,12 @@ pub(crate) fn highlight_lines(text: &str, language: &str, theme: &HighlightTheme
 /// symbol, the card or on its way between them.
 struct CardAnchor {
     anchor: Anchor,
+    /// How far left of the anchor the card starts.
+    inset: Pixels,
+    /// The debugger's value card: above the word, which is lit.
+    value: bool,
+    /// A symbol card whose word the card lights (the editor doesn't).
+    chip: bool,
     /// Takes the card down.
     close: Rc<dyn Fn(&mut App)>,
     /// Where the pointer last was on the symbol.
@@ -1810,6 +2076,9 @@ enum Anchor {
 struct AnchorLayout {
     bounds: Bounds<Pixels>,
     trigger: Bounds<Pixels>,
+    /// The hovered word's highlight, under a value card or a symbol's
+    /// chip.
+    word: Option<Bounds<Pixels>>,
     card: Option<AnyElement>,
 }
 
@@ -1851,6 +2120,7 @@ impl Element for CardAnchor {
                 AnchorLayout {
                     bounds: Bounds::default(),
                     trigger: Bounds::default(),
+                    word: None,
                     card: None,
                 },
             );
@@ -1858,22 +2128,32 @@ impl Element for CardAnchor {
         let mut card = deferred(card).with_priority(PRIORITY).into_any_element();
         let size = card.layout_as_root(AvailableSpace::min_size(), window, cx);
         let viewport = window.viewport_size();
-        let x = (trigger.left() - px(10.))
+        let x = (trigger.left() - self.inset)
             .min(viewport.width - size.width - px(EDGE))
             .max(px(EDGE));
         let below = trigger.bottom() + px(GAP);
         let room_below = viewport.height - px(EDGE) - below;
         let room_above = trigger.top() - px(GAP) - px(EDGE);
-        let y = if size.height <= room_below || room_below >= room_above {
-            below
-        } else {
-            (trigger.top() - px(GAP) - size.height).max(px(EDGE))
+        let word = (self.value || self.chip).then(|| {
+            let outset = px(if self.value { 0. } else { CHIP_OUTSET });
+            Bounds::new(
+                point(trigger.left() - outset, trigger.center().y - px(WORD_HEIGHT / 2.)),
+                gpui_kit::size(trigger.size.width + outset * 2., px(WORD_HEIGHT)),
+            )
+        });
+        let y = match word.filter(|_| self.value) {
+            // The value card sits above its word, else under it.
+            Some(word) if word.top() - px(VALUE_GAP) - size.height >= px(EDGE) => word.top() - px(VALUE_GAP) - size.height,
+            Some(_) => below,
+            None if size.height <= room_below || room_below >= room_above => below,
+            None => (trigger.top() - px(GAP) - size.height).max(px(EDGE)),
         };
         (
             layout_id,
             AnchorLayout {
                 bounds: Bounds::new(point(x, y), size),
                 trigger,
+                word,
                 card: Some(card),
             },
         )
@@ -1907,6 +2187,10 @@ impl Element for CardAnchor {
         let Some(card) = layout.card.as_mut() else {
             return;
         };
+        if let Some(word) = layout.word {
+            let alpha = if self.value { 0x1a } else { 0x14 };
+            window.paint_quad(fill(word, tokens(cx).veil(alpha)).corner_radii(px(3.)));
+        }
         card.paint(window, cx);
 
         let bounds = layout.bounds;
@@ -2106,7 +2390,7 @@ mod tests {
 
     fn side_by_side(cx: &mut App) -> WindowHandle<SideBySide> {
         gpui_kit::init(cx);
-        crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+        crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
         cx.open_window(WindowOptions::default(), |window, cx| {
             let mut pane = |place: &str| {
                 let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
@@ -2245,7 +2529,7 @@ mod tests {
         let mut pane = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
                 editor.update(cx, |editor, _| editor.lsp_mut().hover_provider = Some(Rc::new(Server)));
@@ -2297,11 +2581,9 @@ mod tests {
         DebugValue {
             range: 7..11,
             name: "BOOL".into(),
-            scope: "local".into(),
             value: "1".into(),
-            hex: None,
             type_: Some("int".into()),
-            place: None,
+            children: Vec::new(),
         }
     }
 
@@ -2433,7 +2715,7 @@ mod tests {
         let mut pane = None;
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
             cx.open_window(WindowOptions::default(), |window, cx| {
                 let editor = cx.new(|cx| EditorState::new(window, cx).default_value(TEXT));
                 let request = HoverCardRequest {
@@ -2502,5 +2784,35 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.update(|cx| card.read(cx).is_visible()));
         assert!(!cx.update(|cx| under_pointer(window, cx)));
+    }
+
+    #[test]
+    fn the_container_is_the_name_without_its_last_part() {
+        assert_eq!(super::container_of("dove_settings::GutterSettings::debounce"), Some("dove_settings::GutterSettings"));
+        assert_eq!(super::container_of("Queue.submit"), Some("Queue"));
+        assert_eq!(super::container_of("std::vector<a::b>::push_back"), Some("std::vector<a::b>"));
+        assert_eq!(super::container_of("debounce"), None);
+    }
+
+    #[test]
+    fn a_problem_message_splits_into_its_title_and_notes() {
+        assert_eq!(super::split_message("no function `on_save`\n"), ("no function `on_save`".to_owned(), None));
+        assert_eq!(
+            super::split_message("no function `on_save`\nhelp: there is `on_edit`"),
+            ("no function `on_save`".to_owned(), Some("help: there is `on_edit`".to_owned()))
+        );
+    }
+
+    #[test]
+    fn the_agent_note_says_what_the_agent_is_doing_or_that_it_waits() {
+        let mut note = super::AgentNote {
+            role: crate::kit::Role::Worker,
+            agent: "Worker1".into(),
+            ago: "4 min ago".into(),
+            activity: Some("Adding on_save".into()),
+        };
+        assert_eq!(super::note_text(&note, "this call"), "Worker wrote this call and is adding on_save now. It should clear by itself.");
+        note.activity = None;
+        assert_eq!(super::note_text(&note, "this line"), "Worker wrote this line 4 min ago and is waiting for you.");
     }
 }

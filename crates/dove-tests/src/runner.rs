@@ -9,6 +9,20 @@ use crate::{
     runners,
 };
 
+/// What discovery tells while it builds the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress<'a> {
+    /// This many build units are done.
+    Built(u32),
+    /// The build tool's own count (cargo's progress bar): units done and
+    /// in all, the only total a first discovery can know.
+    Bar { done: u32, total: u32 },
+    /// A line of the build's log: the command first (`$ cargo test
+    /// --no-run`), then what the build tool says (`   Compiling dove-git
+    /// v0.1.0`).
+    Line(&'a str),
+}
+
 /// One command to run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -112,8 +126,31 @@ pub trait TestRunner: Sync {
     /// List the project's tests (runs the tool; blocks).
     fn discover(&self, project: &Project) -> Result<Discovery, String>;
 
+    /// [`Self::discover`], telling `progress` how it goes while it builds,
+    /// for runners that compile the tests first (cargo). The others list
+    /// without building and never call it.
+    fn discover_reporting(&self, project: &Project, progress: &(dyn Fn(Progress<'_>) + Sync)) -> Result<Discovery, String> {
+        let _ = progress;
+        self.discover(project)
+    }
+
     /// How to run `selection`.
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String>;
+
+    /// How to run every test of one package of the project (`cargo test
+    /// -p dove-git`), whether or not discovery listed them: for runners
+    /// whose projects hold packages.
+    fn plan_package(&self, project: &Project, package: &str) -> Result<RunPlan, String> {
+        let _ = package;
+        Err(format!("{} runs a whole project's tests, not one package's", project.label))
+    }
+
+    /// The package of the project `file` belongs to, for
+    /// [`Self::plan_package`]; `None` when the runner has no packages.
+    fn package_of(&self, project: &Project, file: &Path) -> Option<String> {
+        let _ = (project, file);
+        None
+    }
 
     /// A command that runs one test under a command-line debugger,
     /// interactively (for a terminal), stopped before it starts: the
