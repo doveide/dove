@@ -999,7 +999,9 @@ fn success_and_a_kill_report_how_the_command_ended() {
     let output = harness.run(&BashTool, json!({ "command": "echo hi" }));
     assert!(!output.is_error);
     assert_eq!(output.details.exit, Some(Exit::Code(0)));
-    if is_bash() {
+    // A signal ends a process on Unix alone: Git Bash on Windows reports an
+    // exit code for `kill -9`.
+    if cfg!(unix) && is_bash() {
         let output = harness.run(&BashTool, json!({ "command": "kill -9 $$" }));
         assert!(output.is_error);
         assert_eq!(output.details.exit, Some(Exit::Signal(9)), "{}", harness.text(&output));
