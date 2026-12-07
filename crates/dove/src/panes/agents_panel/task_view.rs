@@ -281,13 +281,24 @@ impl TaskView {
         // Keep and undo anywhere show in the plan and the file chips.
         let set = tasks::change_set(&session, cx);
         self.session_subscriptions.push(cx.observe(&set, |_, _, cx| cx.notify()));
+        // "Warn me when context reaches" decides whether the chat ends on
+        // the compact card: follow it as it changes.
+        self.session_subscriptions.push(cx.observe_global::<crate::settings::store::Changed>(|this, cx| {
+            this.rebuild(cx);
+            cx.notify();
+        }));
         self.replies.clear();
         self.open_work.clear();
         self.diagram_source.clear();
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
         self.sync_composer(cx);
-        self.sync_selection(cx);
+        // The workspace may be opening this chat right now (New agent) and
+        // can't be read until it is done: look at its editor after that.
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |this, cx| this.sync_selection(cx)).ok();
+        });
         cx.emit(TaskViewEvent::Changed);
         cx.notify();
     }
@@ -487,7 +498,7 @@ impl TaskView {
         let compacting = session.compacting().is_some();
         self.composer.update(cx, |composer, cx| {
             let reply = composer.task_look().and_then(|look| look.reply.clone());
-            composer.set_task_look(TaskLook { permission, model, reply }, cx);
+            composer.set_task_look(TaskLook { permission, model, reply, flow: None }, cx);
             composer.set_busy(busy, cx);
             composer.set_compacting(compacting, cx);
             composer.set_context(context, cx);

@@ -1034,14 +1034,9 @@ impl Palette {
     /// pressed (the editor, for Format selection), then run it there.
     fn chord(&mut self, chord: Chord, window: &mut Window, cx: &mut Context<Self>) {
         self.close(window, cx);
-        let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| match chord {
-            Chord::Shortcuts => {
-                let _ = workspace.update(cx, |workspace, cx| {
-                    let popups = workspace.shell_popups().clone();
-                    popups.update(cx, |popups, cx| popups.show(crate::shell::Popup::Shortcuts, window, cx));
-                });
-            }
+            // Settings › Keyboard shortcuts.
+            Chord::Shortcuts => window.dispatch_action(Box::new(crate::actions::OpenKeyboardShortcuts), cx),
             Chord::Action(make) => window.dispatch_action(make(), cx),
         });
     }

@@ -8,6 +8,8 @@
 //! a question), it is working, it is ready to review (finished, with
 //! changes nobody has kept or undone yet), or it is done.
 
+pub mod budget;
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
@@ -117,6 +119,9 @@ pub struct TaskSummary {
     pub failure: Option<Failure>,
     /// What became of it once done: kept, merged, undone or answered.
     pub outcome: Outcome,
+    /// Held by Settings › Agents › Tasks at once: it waits in Working for a
+    /// free slot, nothing at work on it yet.
+    pub queued: bool,
 }
 
 impl TaskSummary {
@@ -129,7 +134,7 @@ impl TaskSummary {
     /// Agents working on it now.
     pub fn working_agents(&self) -> usize {
         let agents = self.agents.iter().filter(|agent| agent.working).count();
-        if agents == 0 && self.column == Column::Working { 1 } else { agents }
+        if agents == 0 && self.column == Column::Working && !self.queued { 1 } else { agents }
     }
 
     /// Agents still on it: working, or waiting for their turn (a planned
@@ -137,7 +142,7 @@ impl TaskSummary {
     /// working" count these.
     pub fn agents_on_it(&self) -> usize {
         let agents = self.agents.iter().filter(|agent| agent.working || agent.waiting).count();
-        if agents == 0 && self.column == Column::Working { 1 } else { agents }
+        if agents == 0 && self.column == Column::Working && !self.queued { 1 } else { agents }
     }
 }
 
@@ -215,9 +220,11 @@ pub fn counts(cx: &App) -> (usize, usize) {
         let needs = needs + usize::from(task.column == Column::NeedsYou);
         // A task waiting for you can still have agents at work (the gutter
         // task's Worker while its Reviewer asks): they count too, the one
-        // asking doesn't.
+        // asking doesn't. A task the budget paused has none at work, like
+        // one waiting for a free slot.
         let working = working
             + match task.column {
+                _ if budget::holds(session, cx) => 0,
                 Column::Working => task.agents_on_it(),
                 Column::NeedsYou => task.agents.iter().filter(|agent| agent.working && !agent.needs_you).count(),
                 _ => 0,
@@ -244,8 +251,12 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     // made it; before that every changed file is.
     let pending = set.as_ref().map_or(files, |set| set.read(cx).files().len());
     let failure = failure(s.status(), s.subagents());
+    // A task held by Settings › Agents › Tasks at once waits in Working.
+    let waiting = crate::ai::queue::waiting_prompt(session, cx);
     let column = if failure.is_some() {
         Column::NeedsYou
+    } else if waiting.is_some() {
+        Column::Working
     } else {
         column(s.status(), s.needs_you(), working, pending, reviewed(session, cx))
     };
@@ -254,12 +265,15 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         title: approval.title.clone().into(),
         detail: approval.detail.clone().map(SharedString::from),
     });
-    let answer = agents.is_empty() && files == 0;
+    // Held, it is no answer yet: nothing has read its prompt.
+    let answer = waiting.is_none() && agents.is_empty() && files == 0;
+    let queued = waiting.is_some();
     TaskSummary {
         session: session.clone(),
-        title: title(s),
+        title: waiting.map(|prompt| SharedString::from(first_line(&prompt))).unwrap_or_else(|| title(s)),
         column,
         answer,
+        queued,
         steps: plan_steps(s.items(), s.subagents(), s.board(), column == Column::NeedsYou),
         context: s.usage().context_used.unwrap_or(0.),
         started: s.started_at(),
@@ -678,12 +692,15 @@ pub fn reload_default_permission(cx: &mut App) {
 }
 
 /// Watch the project's tasks: each new session runs on the default
-/// permission (sent to its runtime) until its task picks another. Once.
+/// permission (sent to its runtime) until its task picks another, and the
+/// monthly budget holds them once reached ([`budget`]). Once.
 pub fn init(cx: &mut App) {
+    budget::init(cx);
     if cx.try_global::<Permissions>().is_some_and(|permissions| permissions.watching.is_some()) {
         return;
     }
     reload_default_permission(cx);
+    crate::ai::init(cx);
     let store = AgentStore::global(cx);
     let watching = cx.observe(&store, |store, cx| {
         let sessions: Vec<Entity<AgentSession>> = store.read(cx).sessions().to_vec();
@@ -1013,12 +1030,11 @@ fn start_with(
         None => store.start(&info, root, cx),
     });
     set_permission(&session, options.permission, cx);
-    session.update(cx, |session, cx| {
-        if let Some(model) = options.model {
-            session.set_model(model, cx);
-        }
-        session.prompt(prompt, attachments, cx);
-    });
+    if let Some(model) = options.model {
+        session.update(cx, |session, cx| session.set_model(model, cx));
+    }
+    // Settings › Agents › Tasks at once: past it, the task waits in Working.
+    crate::ai::queue::prompt_or_wait(&session, prompt, attachments, cx);
     Some(session)
 }
 
@@ -1034,12 +1050,24 @@ pub struct ModelChoice {
     pub note: SharedString,
     /// The picker's group ("Anthropic", "On this machine").
     pub group: SharedString,
+    /// USD per million input tokens; None on this machine (free).
+    pub price: Option<f64>,
+    /// The context window, in tokens.
+    pub context: u32,
+    /// It reads images.
+    pub images: bool,
 }
 
 /// The models with a credential (or local), and the lead's configured one.
 #[derive(Default)]
 struct Models {
     choices: Vec<ModelChoice>,
+    /// The catalog's models of providers with no credential yet (a model
+    /// picker's search offers them with Connect).
+    unconnected: Vec<ModelChoice>,
+    /// Providers whose only credential is a key in the environment: they
+    /// show once connected (Settings › AI and models).
+    env_only: Vec<Arc<str>>,
     default: Option<Arc<str>>,
     /// Read at least once.
     loaded: bool,
@@ -1105,35 +1133,57 @@ pub fn load_models(cx: &mut App) {
     let work = cx.background_executor().spawn(async {
         let catalog = dove_agents::native::catalog().ok();
         let auth = dove_agents::native::auth().ok();
-        let available = match (catalog, auth) {
-            (Some(catalog), Some(auth)) => catalog.available(&*auth),
-            _ => Vec::new(),
+        let (available, unconnected, env_only) = match (catalog, auth) {
+            (Some(catalog), Some(auth)) => {
+                use dove_llm::CredentialSource as _;
+                let available = catalog.available(&*auth);
+                let unconnected: Vec<dove_llm::Model> =
+                    catalog.all().iter().filter(|model| !auth.has_credential(&model.provider)).cloned().collect();
+                let stored: Vec<String> = auth.stored().unwrap_or_default().into_iter().map(|(id, _)| id).collect();
+                let specs = dove_llm::catalog::spec::providers();
+                let mut env_only: Vec<Arc<str>> = Vec::new();
+                for model in &available {
+                    let from_env = specs.get(&model.provider).is_some_and(|spec| {
+                        !spec.allows_missing_api_key
+                            && spec.env.iter().any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+                    });
+                    if from_env && !stored.iter().any(|id| **id == *model.provider) && !env_only.contains(&model.provider) {
+                        env_only.push(model.provider.clone());
+                    }
+                }
+                (available, unconnected, env_only)
+            }
+            _ => (Vec::new(), Vec::new(), Vec::new()),
         };
         let lead = dove_agents::native::roles().ok().and_then(|roles| roles.into_iter().find(|role| role.role == "lead"));
         let picked = lead.as_ref().is_some_and(|lead| lead.configured.is_some());
         let default = lead.and_then(|lead| lead.model).map(|model| Arc::<str>::from(format!("{}/{}", model.provider, model.id)));
-        let choices = available
-            .iter()
-            .map(|model| ModelChoice {
-                id: format!("{}/{}", model.provider, model.id).into(),
-                name: SharedString::from(model.name.to_string()),
-                provider: model.provider.clone(),
-                note: model_note(&model.provider, &model.id, &model.base_url).into(),
-                group: provider_group(&model.provider, &model.base_url).into(),
-            })
-            .collect::<Vec<_>>();
+        let choice = |model: &dove_llm::Model| ModelChoice {
+            id: format!("{}/{}", model.provider, model.id).into(),
+            name: SharedString::from(model.name.to_string()),
+            provider: model.provider.clone(),
+            note: model_note(&model.provider, &model.id, &model.base_url).into(),
+            group: provider_group(&model.provider, &model.base_url).into(),
+            price: (!is_local(&model.provider, &model.base_url)).then_some(model.pricing.input),
+            context: model.context_window,
+            images: model.images,
+        };
+        let choices = available.iter().map(choice).collect::<Vec<_>>();
+        let unconnected = unconnected.iter().map(choice).collect::<Vec<_>>();
         // Found models of a local server are available unasked: connected
         // is a cloud model or a picked lead.
         let connected = picked || available.iter().any(|model| !is_local(&model.provider, &model.base_url));
         // Nothing to run on: look for a model server on this machine.
         let local = (!connected).then(local_model).flatten();
-        (choices, default, connected, local)
+        (choices, unconnected, env_only, default, connected, local)
     });
     let task = cx.spawn(async move |cx| {
-        let (choices, default, connected, local) = work.await;
+        let (choices, unconnected, env_only, default, connected, local) = work.await;
         cx.update(|cx| {
             let models = cx.default_global::<Models>();
             models.choices = choices;
+            models.unconnected = unconnected;
+            models.env_only = env_only;
             models.default = default;
             models.connected = connected;
             models.local = local;
@@ -1143,6 +1193,16 @@ pub fn load_models(cx: &mut App) {
         });
     });
     cx.default_global::<Models>().loading = Some(task);
+}
+
+/// The catalog's models of providers with no credential yet.
+pub fn unconnected_models(cx: &App) -> Vec<ModelChoice> {
+    cx.try_global::<Models>().map(|models| models.unconnected.clone()).unwrap_or_default()
+}
+
+/// Providers whose only credential is a key found in the environment.
+pub fn env_only_providers(cx: &App) -> Vec<Arc<str>> {
+    cx.try_global::<Models>().map(|models| models.env_only.clone()).unwrap_or_default()
 }
 
 /// The first model of the first model server running on this machine
@@ -1834,6 +1894,9 @@ mod tests {
             provider: "p".into(),
             note: SharedString::default(),
             group: SharedString::from(group.to_string()),
+            price: None,
+            context: 0,
+            images: false,
         };
         let choices = [
             choice("fake/qwen", "Qwen 3 Coder 32B", "On this machine"),

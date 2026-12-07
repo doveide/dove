@@ -643,7 +643,7 @@ impl Workspace {
 
     /// A terminal running `shell`.
     pub(crate) fn new_terminal_with(&mut self, shell: Shell, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.root(cx);
+        let cwd = self.terminal_cwd(cx);
         let terminal = cx.new(|cx| TerminalPanel::with_shell(self.deps(), cwd, shell, window, cx));
         self.active_terminal = Some(terminal.downgrade());
         self.add_panel(panel_handle(terminal), DockPlacement::Bottom, None, window, cx);

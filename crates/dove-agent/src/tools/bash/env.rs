@@ -1,10 +1,19 @@
 //! The environment that keeps commands from waiting on a human: no pagers,
 //! no editors, no prompts, no progress animations, no colors.
 
-use std::process::Command;
+use std::{process::Command, sync::RwLock};
 
 use super::Shell;
 use crate::tools::Scratch;
+
+/// The user's own variables for every command (dove's Settings › Terminal ›
+/// Extra environment), after [`NON_INTERACTIVE`] and before the call's own.
+static USER_ENV: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
+
+/// Give every command bash and `service` start from now on `env` too.
+pub fn set_user_env(env: Vec<(String, String)>) {
+    *USER_ENV.write().unwrap_or_else(std::sync::PoisonError::into_inner) = env;
+}
 
 /// Applied to every command bash and `service` run, before the call's own
 /// environment (`ToolCx::env`).
@@ -83,6 +92,7 @@ pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratc
         _ => shell.command(line),
     };
     command.envs(non_interactive_env());
+    command.envs(USER_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(k, v)| (k, v)));
     if let Some(scratch) = scratch.filter(|_| !shell.is_git_bash()) {
         command.envs(scratch.env());
     }

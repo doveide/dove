@@ -34,8 +34,6 @@ static SEARCHED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn warm_up_shells() {
     if !SEARCHED.swap(true, Ordering::Relaxed) {
         let _ = std::thread::Builder::new().name("dove-shells".into()).spawn(|| {
-            // Read the chosen shell here, off the UI thread, before anyone asks.
-            chosen();
             let found = find_shells();
             *SHELLS.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
         });
@@ -49,6 +47,19 @@ pub(crate) fn shells_found() -> Vec<Shell> {
     SHELLS.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default()
 }
 
+/// The name the + menu gives the shell whose program is `stem` ("cmd" →
+/// "Command Prompt"); `None` while the search runs or for a shell it
+/// didn't find.
+pub(crate) fn display_name(stem: &str) -> Option<SharedString> {
+    warm_up_shells();
+    let found = SHELLS.lock().unwrap_or_else(PoisonError::into_inner);
+    found
+        .as_ref()?
+        .iter()
+        .find(|shell| Path::new(&shell.program).file_stem().is_some_and(|name| name.eq_ignore_ascii_case(stem)))
+        .map(|shell| shell.name.clone())
+}
+
 /// The shells found, the default first (the one chosen in Settings ›
 /// Terminal, else the system's).
 pub(crate) fn shells() -> Vec<Shell> {
@@ -59,31 +70,25 @@ pub(crate) fn shells() -> Vec<Shell> {
     shells
 }
 
-/// The shell new terminals run (Settings › Terminal › Default shell): read
-/// from the settings on first use, then kept here as the sheet changes it.
-/// The outer `None`: not read yet.
-static CHOSEN: Mutex<Option<Option<TerminalShell>>> = Mutex::new(None);
-
+/// The shell new terminals run (Settings › Terminal › Shell); `None`: the
+/// system's default.
 fn chosen() -> Option<TerminalShell> {
-    CHOSEN
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get_or_insert_with(|| crate::settings::Settings::load().terminal_shell)
-        .clone()
-}
-
-/// Settings › Terminal chose `shell` (`None`: the system's default); the
-/// sheet has saved it.
-pub(crate) fn set_default_shell(shell: Option<TerminalShell>) {
-    *CHOSEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(shell);
+    crate::settings::store::get("terminal.shell", None)
 }
 
 /// What a new terminal on this PC runs: the chosen shell while it is still
-/// installed, else the system's default.
+/// installed (a bare `cmd.exe` is looked for in PATH), else the system's
+/// default.
 pub(crate) fn default_command() -> (String, Vec<String>) {
     chosen()
-        .filter(|shell| Path::new(&shell.program).is_file())
-        .map(|shell| (shell.program, shell.args))
+        .and_then(|shell| {
+            let program = if Path::new(&shell.program).is_file() {
+                shell.program
+            } else {
+                dove_terminal::find_in_path(&shell.program)?.to_string_lossy().into_owned()
+            };
+            Some((program, shell.args))
+        })
         .unwrap_or_else(dove_terminal::default_shell)
 }
 

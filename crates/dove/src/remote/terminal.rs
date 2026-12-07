@@ -32,6 +32,8 @@ pub(crate) struct Opened {
     pub session: Option<u64>,
     /// The build of the daemon that owns the block.
     pub daemon: Option<String>,
+    /// The block's program and when it started (Unix ms).
+    pub shell: Option<(String, u64)>,
 }
 
 /// The program, arguments and local working directory of a terminal in
@@ -119,11 +121,15 @@ pub(crate) fn open(
         args,
         cwd: local_cwd,
         // The daemon outlives this process; give the block this launch's
-        // environment, as a PTY of dove's own would have. Not its TERM or
-        // COLORTERM: the daemon sets the ones its PTYs speak, and dove's own
-        // came from wherever dove started (`dumb` from a Dock launch's login
-        // shell, or the terminal `dove .` ran in).
-        env: std::env::vars().filter(|(name, _)| name != "TERM" && name != "COLORTERM").collect(),
+        // environment, as a PTY of dove's own would have, and Settings ›
+        // Terminal's extra environment. Not its TERM or COLORTERM: the
+        // daemon sets the ones its PTYs speak, and dove's own came from
+        // wherever dove started (`dumb` from a Dock launch's login shell, or
+        // the terminal `dove .` ran in).
+        env: std::env::vars()
+            .filter(|(name, _)| name != "TERM" && name != "COLORTERM")
+            .chain(crate::panes::terminal::prefs::env())
+            .collect(),
         cols,
         rows,
         host: key.id(),
@@ -153,8 +159,8 @@ pub(crate) fn open(
     }
 
     // Without the daemon: a PTY of the view's own, ending with the window.
-    let view = TerminalView::spawn_program(spec.program, spec.args, spec.cwd, style, cx)?;
-    Ok(Opened { view, session: None, daemon: None })
+    let view = TerminalView::spawn_program_with_env(spec.program, spec.args, spec.cwd, crate::panes::terminal::prefs::env(), style, cx)?;
+    Ok(Opened { view, session: None, daemon: None, shell: None })
 }
 
 /// A daemon block's input side; dropping it (with its view) detaches,
@@ -215,7 +221,7 @@ fn attached(
         let owner = build.clone().unwrap_or_default();
         hosts.update(cx, |hosts, _| hosts.own(&owner, info.id));
     }
-    Ok(Opened { view, session: Some(info.id), daemon: build })
+    Ok(Opened { view, session: Some(info.id), daemon: build, shell: Some((info.program.clone(), info.started_ms)) })
 }
 
 /// A terminal pane left the dock. Closing its tab closes its block; a

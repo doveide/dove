@@ -15,7 +15,7 @@ use crate::{
 };
 
 impl AgentsPage {
-    /// "Tasks  in dove · 5 agents working" and the search.
+    /// "Tasks | Flows  in dove · 5 agents working" and the search.
     /// `total` tasks, `found` of them by the search.
     pub(super) fn render_header(&self, total: usize, found: usize, loading: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
@@ -83,17 +83,150 @@ impl AgentsPage {
             .bg(t.chrome_bg)
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Tasks"))
+            .child(
+                // Tasks is this board; Flows opens where flows are edited.
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(2.))
+                    .p(px(2.))
+                    .rounded(px(8.))
+                    .bg(t.veil(0x0f))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(24.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .bg(t.veil(0x24))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text)
+                            .child("Tasks"),
+                    )
+                    .child(
+                        div()
+                            .id("show-flows")
+                            .flex()
+                            .items_center()
+                            .h(px(24.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .text_size(px(13.))
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(|this| this.bg(t.veil(0x0d)))
+                            .on_click(|_, window, cx| crate::panes::agents_panel::flow_pick::open_flows(window, cx))
+                            .child("Flows"),
+                    ),
+            )
             .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child(format!("in {project} · {state}")))
             .child(div().flex_1())
             .child(search)
             .into_any_element()
     }
 
+    /// "You've reached your $50 budget for this month": while the budget
+    /// set in Settings pauses agents ([`tasks::budget`]), how to keep
+    /// going: raise it, run on a model on this computer, or pick a model
+    /// to go on with.
+    fn render_budget_banner(&self, cards: &[Card], cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !tasks::budget::pausing(cx) {
+            return None;
+        }
+        let t = tokens(cx);
+        let held: Vec<Entity<crate::agents::AgentSession>> =
+            cards.iter().filter(|card| matches!(card.stall, Some((board::Stall::Budget, _)))).map(|card| card.task.session.clone()).collect();
+        // A model on this computer, from a held task's list, else the
+        // first local one the model list has.
+        let local: Option<std::sync::Arc<str>> = held
+            .iter()
+            .find_map(|session| {
+                let models = session.read(cx).models().1;
+                models.iter().find(|info| info.provider.as_deref().is_some_and(crate::ai::is_local_provider)).map(|info| info.id.clone())
+            })
+            .or_else(|| tasks::model_choices(cx).into_iter().find(|choice| crate::ai::is_local_provider(&choice.provider)).map(|choice| choice.id));
+        let spend = crate::ai::month_spend(cx).unwrap_or(0.);
+        let title = match crate::ai::budget(cx).filter(|budget| spend >= *budget) {
+            Some(budget) => format!("You've reached your {} budget for this month", board::dollars(budget)),
+            None => "You've reached your budget for this month".to_string(),
+        };
+        let first = held.first().cloned();
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .py(px(10.))
+                .px(px(18.))
+                .bg(crate::theme::with_alpha(t.yellow, 0x14))
+                .border_b_1()
+                .border_color(t.veil(0x0f))
+                // The design's lucide history has no asset; the clock, as
+                // the usage limit's banner.
+                .child(Icon::new(IconName::Clock).size(px(15.)).text_color(t.yellow))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.text_secondary)
+                                .child("You set it in Settings. Agents are paused until you raise it, switch to a local model, or the month ends."),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(Btn::new("raise-budget", "Raise the budget").primary().on_click(|_, window, cx| {
+                    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
+                    window.defer(cx, move |window, cx| {
+                        workspace.update(cx, |workspace, cx| workspace.open_settings_at(crate::settings::registry::Page::Ai, Some("ai.spend"), window, cx));
+                    });
+                }))
+                .when_some(local, |this, local| {
+                    let held = held.clone();
+                    this.child(Btn::new("use-local", "Use a local model").on_click(move |_, _, cx| {
+                        // New tasks run on it too; the held ones switch to
+                        // it, and the budget lets them go on (it is free).
+                        tasks::use_model(local.clone(), cx);
+                        for session in &held {
+                            session.update(cx, |session, cx| session.set_model(local.clone(), cx));
+                        }
+                    }))
+                })
+                .when_some(first, |this, session| {
+                    this.child(
+                        div()
+                            .id("pick-cheaper")
+                            .text_size(px(12.))
+                            .text_color(t.text_secondary)
+                            .cursor_pointer()
+                            .hover(|this| this.text_color(t.text))
+                            .child("Pick a cheaper model")
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                this.popup = Some(Popup::Models { session: session.clone(), anchor: event.position() });
+                                cx.notify();
+                            })),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
     /// "Can't reach Anthropic": agents retrying a provider that doesn't
     /// answer pause, and go on by themselves once it does. A usage limit
-    /// says which, when it lifts, and the ways to keep going.
+    /// says which, when it lifts, and the ways to keep going. The budget's
+    /// banner comes first.
     pub(super) fn render_banner(&self, cards: &[Card], cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(banner) = self.render_budget_banner(cards, cx) {
+            return Some(banner);
+        }
         let t = tokens(cx);
         let mut waiting = 0;
         let mut notice = None;

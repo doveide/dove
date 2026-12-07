@@ -8,8 +8,12 @@ use std::{
 };
 
 use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, ItemId};
+use serde_json::Value;
 
-use crate::tools::{Tier, ToolTier};
+use crate::{
+    permissions::{self, Rules},
+    tools::ToolTier,
+};
 
 /// Option ids of an approval dialog.
 pub const ALLOW_ONCE: &str = "allow";
@@ -58,6 +62,15 @@ impl Policy {
             _ => None,
         }
     }
+
+    /// What `config.json` holds for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Prompt => "ask",
+        }
+    }
 }
 
 /// What to do with one call.
@@ -78,6 +91,10 @@ pub enum Decision {
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
     pub per_tool: HashMap<String, Policy>,
+    /// What may happen without asking, by kind of action
+    /// ([`permissions`]): applies unless the session's mode is Always
+    /// allow (a Never still refuses, a push still asks).
+    pub rules: Rules,
     /// Tools allowed for the rest of the session.
     session_grants: Arc<Mutex<HashSet<String>>>,
     /// The mode the user picked for this session (its task's Ask or Always
@@ -88,7 +105,13 @@ pub struct ApprovalPolicy {
 
 impl ApprovalPolicy {
     pub fn new(mode: ApprovalMode) -> Self {
-        Self { mode, per_tool: HashMap::new(), session_grants: Arc::default(), session_mode: Arc::default() }
+        Self {
+            mode,
+            per_tool: HashMap::new(),
+            rules: Rules::default(),
+            session_grants: Arc::default(),
+            session_mode: Arc::default(),
+        }
     }
 
     /// Allow `tool` for the rest of the session.
@@ -117,9 +140,16 @@ impl ApprovalPolicy {
         self.session_mode.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(self.mode)
     }
 
-    /// A `deny` policy wins; a safety override always asks, whatever was
-    /// granted; then `allow`, session grants and `prompt`; then the mode.
+    /// [`Self::decide_call`] for a call whose arguments don't matter.
     pub fn decide(&self, tool: &str, tier: &ToolTier) -> Decision {
+        self.decide_call(tool, &Value::Null, tier, None)
+    }
+
+    /// A `deny` policy wins; a safety override always asks, whatever was
+    /// granted, and so does a push or publish; then `allow` and session
+    /// grants; then `prompt`; then the call's kind of action: Never
+    /// refuses, Always allow (the mode `yolo`) allows, else its policy.
+    pub fn decide_call(&self, tool: &str, args: &Value, tier: &ToolTier, cwd: Option<&std::path::Path>) -> Decision {
         let policy = self.per_tool.get(tool).copied();
         if policy == Some(Policy::Deny) {
             return Decision::Deny(format!("Tool `{tool}` is denied by the approval policy (tools.approval.{tool}: deny)."));
@@ -127,18 +157,26 @@ impl ApprovalPolicy {
         if let Some(reason) = &tier.override_reason {
             return Decision::Prompt { reason: Some(reason.clone()) };
         }
+        let mode = self.effective_mode();
+        let project = cwd.map(permissions::project_rules).unwrap_or_default();
+        let verdict = project.over(&self.rules).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &project.commands);
+        if verdict.category == Some(permissions::Category::Publish) {
+            return Decision::Prompt { reason: Some(permissions::PUBLISH_REASON.to_owned()) };
+        }
+        if let (Policy::Deny, Some(category)) = (verdict.policy, verdict.category) {
+            return Decision::Deny(permissions::refusal(category));
+        }
         if policy == Some(Policy::Allow) || self.is_granted(tool) {
             return Decision::Allow;
         }
         if policy == Some(Policy::Prompt) {
             return Decision::Prompt { reason: None };
         }
-        let asks = match self.effective_mode() {
-            ApprovalMode::Yolo => false,
-            ApprovalMode::Write => tier.tier == Tier::Exec,
-            ApprovalMode::AlwaysAsk => tier.tier != Tier::Read,
-        };
-        if asks { Decision::Prompt { reason: None } } else { Decision::Allow }
+        match verdict.policy {
+            _ if mode == ApprovalMode::Yolo => Decision::Allow,
+            Policy::Prompt => Decision::Prompt { reason: None },
+            _ => Decision::Allow,
+        }
     }
 }
 
@@ -170,10 +208,30 @@ pub fn approval_request(
 mod tests {
     use core::prelude::v1::test;
 
+    use serde_json::json;
+
     use super::*;
+    use crate::tools::Tier;
 
     fn tier(tier: Tier) -> ToolTier {
         ToolTier { tier, override_reason: None }
+    }
+
+    #[test]
+    fn always_allow_skips_ask_but_not_never_or_a_push() {
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
+        policy.rules = Rules::from_json(Some(&json!({ "delete": "deny", "allowedCommands": ["cargo check"] })));
+        let bash = |line: &str| json!({ "command": line });
+        let exec = tier(Tier::Exec);
+        assert_eq!(policy.decide_call("bash", &bash("cargo check"), &exec, None), Decision::Allow, "an allowed command");
+        assert_eq!(policy.decide_call("bash", &bash("cargo clippy"), &exec, None), Decision::Prompt { reason: None });
+        assert!(matches!(policy.decide_call("bash", &bash("rm -r target"), &exec, None), Decision::Deny(_)));
+        policy.set_session_mode(Some(ApprovalMode::Yolo));
+        assert_eq!(policy.decide_call("bash", &bash("cargo clippy"), &exec, None), Decision::Allow, "Always allow");
+        assert!(matches!(policy.decide_call("bash", &bash("rm -r target"), &exec, None), Decision::Deny(_)), "Never stays");
+        policy.grant("bash");
+        let push = policy.decide_call("bash", &bash("git push"), &exec, None);
+        assert!(matches!(push, Decision::Prompt { reason: Some(_) }), "a push asks whatever was allowed");
     }
 
     #[test]

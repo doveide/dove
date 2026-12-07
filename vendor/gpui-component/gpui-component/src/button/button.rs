@@ -904,22 +904,24 @@ impl RenderOnce for Button {
         .when(loading, |this| {
             this.on_click(|_, _, cx| cx.stop_propagation())
         })
-        .when_some(self.on_hover.filter(|_| hoverable), |this, on_hover| {
-            this.on_hover(move |hovered, window, cx| {
-                on_hover(hovered, window, cx);
-            })
-        })
         .map(|this| {
+            // dove patch (one hover listener): a tooltip takes the button's
+            // one hover listener, so the button's own rides along with it.
+            let on_hover = self.on_hover.filter(|_| hoverable);
             if let Some(builder) = self.tooltip_builder {
-                this.managed_tooltip_with(
+                this.managed_tooltip_hovered(
                     tooltip_placement,
+                    None,
                     tooltip_show_delay,
+                    on_hover,
                     move |window, cx| builder(window, cx),
                 )
             } else if let Some((tooltip, action)) = self.tooltip {
-                this.managed_tooltip_with(
+                this.managed_tooltip_hovered(
                     tooltip_placement,
+                    None,
                     tooltip_show_delay,
+                    on_hover,
                     move |window, cx| {
                         Tooltip::new(tooltip.clone())
                             .when_some(action.clone(), |this, (action, context)| {
@@ -932,7 +934,9 @@ impl RenderOnce for Button {
                     },
                 )
             } else {
-                this
+                this.when_some(on_hover, |this, on_hover| {
+                    this.on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
+                })
             }
         })
         .when(is_focused && self.focus_ring_enabled, |this| {

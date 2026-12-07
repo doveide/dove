@@ -32,9 +32,6 @@ use crate::{
     workspace::Workspace,
 };
 
-/// The tab strip's height.
-const BAR_HEIGHT: Pixels = px(36.);
-
 /// What one tab shows.
 enum Look {
     /// A shell of yours: "Terminal", or its shell's name while it starts or
@@ -159,7 +156,7 @@ pub(super) fn render(
         .flex()
         .flex_none()
         .items_center()
-        .h(BAR_HEIGHT)
+        .h(t.panel_bar())
         .w_full()
         .pl(px(4.))
         .pr(px(8.))
@@ -365,7 +362,7 @@ fn new_button(key: usize, workspace: &WeakEntity<Workspace>, menu: &Entity<MenuS
             let settings = workspace.clone();
             items.push(MenuItem::new("Terminal settings…").icon(IconName::Settings).on_select(move |window, cx| {
                 let _ = settings.update(cx, |workspace, cx| {
-                    workspace.open_settings(crate::settings_sheet::SettingsPage::Terminal, window, cx)
+                    workspace.open_settings_page(crate::settings::registry::Page::Terminal, window, cx)
                 });
             }));
             let button = menus::trigger(&slot, MENU_NEW, cx);

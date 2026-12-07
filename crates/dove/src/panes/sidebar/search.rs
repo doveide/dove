@@ -295,9 +295,10 @@ impl SearchView {
                 return;
             }
         };
-        let scope = Scope { folder: self.folder.clone(), include, exclude };
         let project = self.deps.project.read(cx);
         let root = project.root().to_path_buf();
+        let hidden = if self.include_ignored { None } else { crate::pages::settings::general::hidden(Some(&root)) };
+        let scope = Scope { folder: self.folder.clone(), include, exclude, hidden };
         let indexed = (!self.include_ignored).then(|| project.files().clone());
         let partial_index = indexed.is_some() && project.is_indexing();
         let cancel = Arc::new(AtomicBool::new(false));

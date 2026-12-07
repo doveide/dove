@@ -367,7 +367,7 @@ impl AgentsPage {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(ring(12., 1.75, context, if context >= board::ALMOST_FULL { t.yellow } else { t.text }, t))
+                                .child(ring(12., 1.75, context, if context >= board::almost_full() { t.yellow } else { t.text }, t))
                                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(board::percent(context))),
                         )
                         .child(div().flex_1())
@@ -475,7 +475,7 @@ impl AgentsPage {
             .enumerate()
             .filter(|(ix, item)| Some(*ix) != last_prompt && !matches!(item, dove_agents::Item::Notice { .. }))
             .count();
-        let full = now >= board::ALMOST_FULL;
+        let full = now >= board::almost_full();
         let compact = session.clone();
         popover(t)
             .gap(px(10.))

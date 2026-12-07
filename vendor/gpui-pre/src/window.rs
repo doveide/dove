@@ -1266,7 +1266,11 @@ pub struct Window {
     mouse_hit_test: HitTest,
     modifiers: Modifiers,
     capslock: Capslock,
+    /// The display's scale factor times [`Self::ui_zoom`].
     scale_factor: f32,
+    // dove patch (ui zoom): the whole window drawn this much larger, like a
+    // browser's zoom: logical pixels are this many platform pixels.
+    ui_zoom: f32,
     pub(crate) bounds_observers: SingleSubscriberSet<AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SingleSubscriberSet<AnyObserver>,
@@ -2241,7 +2245,12 @@ impl Window {
             let mut cx = cx.to_async();
             Box::new(move |event| {
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    // dove patch (ui zoom): the platform's positions in the
+                    // window's zoomed pixels.
+                    .update(&mut cx, |_, window, cx| {
+                        let event = event.unzoomed(window.ui_zoom);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -2389,6 +2398,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            ui_zoom: 1., // dove patch (ui zoom)
             bounds_observers: SingleSubscriberSet::new(),
             appearance,
             appearance_observers: SingleSubscriberSet::new(),
@@ -3081,9 +3091,11 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
-        self.mouse_position = self.platform_window.mouse_position();
+        // dove patch (ui zoom): the platform's sizes in zoomed pixels.
+        let zoom = self.ui_zoom;
+        self.scale_factor = self.platform_window.scale_factor() * zoom;
+        self.viewport_size = self.platform_window.content_size().map(|side| side * (1. / zoom));
+        self.mouse_position = self.platform_window.mouse_position().map(|c| c * (1. / zoom));
 
         self.refresh();
 
@@ -3307,7 +3319,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        // dove patch (ui zoom): the platform takes its own pixels.
+        self.platform_window.show_window_menu(position.map(|c| c * self.ui_zoom))
     }
 
     /// Handle window movement for Linux and macOS.
@@ -3413,6 +3426,24 @@ impl Window {
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
         self.scale_factor = scale_factor;
         self.refresh();
+    }
+
+    /// dove patch (ui zoom): how much larger the whole window draws (1:
+    /// as the display says).
+    pub fn ui_zoom(&self) -> f32 {
+        self.ui_zoom
+    }
+
+    /// dove patch (ui zoom): draw the whole window `zoom` times larger
+    /// (clamped to 0.5–3), as a browser's zoom does: every element, text and
+    /// mouse position scales; the viewport shrinks by as much. Bounds
+    /// observers run, as on a resize.
+    pub fn set_ui_zoom(&mut self, zoom: f32, cx: &mut App) {
+        let zoom = zoom.clamp(0.5, 3.);
+        if (zoom - self.ui_zoom).abs() > f32::EPSILON {
+            self.ui_zoom = zoom;
+            self.bounds_changed(cx);
+        }
     }
 
     /// The size of an em for the base font of the application. Adjusting this value allows the
@@ -8300,6 +8331,61 @@ fn with_element_arena_erased(callback: &mut dyn FnMut(&mut Arena)) -> Result<(),
         Ok(())
     } else {
         ELEMENT_ARENA.try_with(|arena| callback(&mut arena.borrow_mut()))
+    }
+}
+
+// dove patch (ui zoom): an input's positions from the platform's pixels to
+// the zoomed window's.
+impl PlatformInput {
+    fn unzoomed(self, zoom: f32) -> Self {
+        if (zoom - 1.).abs() <= f32::EPSILON {
+            return self;
+        }
+        let scale = |position: Point<Pixels>| position.map(|c| c * (1. / zoom));
+        match self {
+            PlatformInput::MouseDown(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseDown(event)
+            }
+            PlatformInput::MouseUp(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseUp(event)
+            }
+            PlatformInput::MousePressure(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MousePressure(event)
+            }
+            PlatformInput::MouseMove(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseMove(event)
+            }
+            PlatformInput::MouseExited(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::MouseExited(event)
+            }
+            PlatformInput::Scroll(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::Scroll(event)
+            }
+            PlatformInput::Pinch(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::Pinch(event)
+            }
+            PlatformInput::Touch(mut event) => {
+                event.position = scale(event.position);
+                PlatformInput::Touch(event)
+            }
+            PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }) => {
+                PlatformInput::FileDrop(FileDropEvent::Entered { position: scale(position), paths })
+            }
+            PlatformInput::FileDrop(FileDropEvent::Pending { position }) => {
+                PlatformInput::FileDrop(FileDropEvent::Pending { position: scale(position) })
+            }
+            PlatformInput::FileDrop(FileDropEvent::Submit { position }) => {
+                PlatformInput::FileDrop(FileDropEvent::Submit { position: scale(position) })
+            }
+            other => other,
+        }
     }
 }
 

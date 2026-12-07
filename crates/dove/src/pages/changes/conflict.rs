@@ -71,6 +71,13 @@ impl ChangesPage {
         let stopped_on: Vec<&String> = merge.conflicted.iter().chain(merge.conflicts.iter().filter(|path| !merge.conflicted.contains(path))).collect();
         let first = stopped_on.first().map(|path| model::name_and_folder(path).0).unwrap_or_default();
         let resolved = left_count == 0;
+        // Pulling with Rebase (Settings › Git and GitHub) stops on a commit
+        // of yours: it finishes by going on, not with a merge commit.
+        let (finish, finish_short, finishing, finish_note) = if merge.rebase {
+            ("Continue the rebase", "Continue rebase", "Continuing the rebase", "Your commit keeps its message.")
+        } else {
+            ("Commit the merge", "Commit merge", "Committing the merge", "Message is written for you.")
+        };
 
         // Left.
         let mut left = div().flex().flex_col().size_full().bg(t.chrome_bg).child(self.render_branch_header(false, &t, cx)).child(
@@ -96,7 +103,7 @@ impl ChangesPage {
                         })),
                 )
                 .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(if resolved {
-                    "Every conflict is resolved. Commit the merge to finish the pull.".to_string()
+                    format!("Every conflict is resolved. {finish} to finish the pull.")
                 } else {
                     format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the pull.", theirs.trim_end_matches("'s"))
                 }))
@@ -177,7 +184,7 @@ impl ChangesPage {
                 .items_center()
                 .justify_center()
                 .bg(t.panel_bg)
-                .child(super::files::empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Every conflict is resolved", "Commit the merge to finish the pull.", 240., &t))
+                .child(super::files::empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Every conflict is resolved", &format!("{finish} to finish the pull."), 240., &t))
                 .into_any_element(),
         };
 
@@ -226,7 +233,7 @@ impl ChangesPage {
                     .py(px(6.))
                     .child(step(1, if total == 1 { format!("Resolve the conflict in {first}") } else { format!("Resolve the conflicts in {total} files") }, &format!("{} of {total} done", total - left_count), !resolved, &t))
                     .child(div().id("changes-check-builds").cursor_pointer().on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::actions::CheckProject), cx))).child(step(2, "Check it builds".into(), "Runs cargo check. Optional.", false, &t)))
-                    .child(step(3, "Commit the merge".into(), "Message is written for you.", resolved, &t)),
+                    .child(step(3, finish.into(), finish_note, resolved, &t)),
             )
             .child(
                 div()
@@ -256,14 +263,14 @@ impl ChangesPage {
                     .border_color(t.veil(0x12))
                     .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(if resolved { "Ready to finish".to_string() } else if left_count == 1 { "Resolve 1 conflict first".to_string() } else { format!("Resolve {left_count} conflicts first") }))
                     .child(if resolved {
-                        Btn::new("changes-commit-merge", "Commit merge")
+                        Btn::new("changes-commit-merge", finish_short)
                             .primary()
                             .large()
-                            .on_click(cx.listener(|this, _, window, cx| this.run_git("Committing the merge", |root| dove_git::sync::finish_merge(&root).map(drop), report, window, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| this.run_git(finishing, |root| dove_git::sync::finish_merge(&root).map(drop), report, window, cx)))
                             .into_any_element()
                     } else {
                         // Not yet: a grey button, as the design draws it.
-                        div().flex().items_center().h(px(25.)).px(px(12.)).rounded(px(7.)).bg(t.veil(0x1f)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("Commit merge").into_any_element()
+                        div().flex().items_center().h(px(25.)).px(px(12.)).rounded(px(7.)).bg(t.veil(0x1f)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(finish_short).into_any_element()
                     }),
             );
         [left.into_any_element(), middle, right.into_any_element()]

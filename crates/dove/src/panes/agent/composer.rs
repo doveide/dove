@@ -84,6 +84,9 @@ pub struct TaskLook {
     /// The reply the next message answers, quoted above the box: a short
     /// preview, and the whole text sent with the message.
     pub reply: Option<(SharedString, String)>,
+    /// The flow the task runs ("Default team"), as a chip after the switch:
+    /// the Agents tab's box only (39321).
+    pub flow: Option<SharedString>,
 }
 
 /// What the composer needs from its pane.
@@ -132,6 +135,8 @@ pub enum ComposerEvent {
     Stop,
     /// Open the model picker at [`Composer::model_anchor`].
     ModelPicker,
+    /// Open the flow picker at [`Composer::flow_anchor`].
+    FlowPicker,
     /// Compact the context now.
     Compact,
     /// The prompt (or the dictation holding the keys) took focus, or lost it.
@@ -225,6 +230,8 @@ pub struct Composer {
     dictation: Option<Dictation>,
     /// The model's window bounds, written at layout.
     model_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The flow chip's window bounds, written at layout.
+    flow_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     /// Drawn as the agents panel's task box; `None` in a steer box.
     task: Option<TaskLook>,
     /// "+ Context" and the context ring's window bounds, written at layout:
@@ -324,6 +331,7 @@ impl Composer {
             chips: Vec::new(),
             dictation: None,
             model_bounds: Default::default(),
+            flow_bounds: Default::default(),
             task: None,
             add_bounds: Default::default(),
             ring_bounds: Default::default(),
@@ -511,6 +519,11 @@ impl Composer {
     /// The model pill's window bounds, to anchor the model picker.
     pub fn model_anchor(&self) -> Bounds<Pixels> {
         self.model_bounds.get()
+    }
+
+    /// The flow chip's window bounds, to anchor the flow picker.
+    pub fn flow_anchor(&self) -> Bounds<Pixels> {
+        self.flow_bounds.get()
     }
 
     // Keys and sending.

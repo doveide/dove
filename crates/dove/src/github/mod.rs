@@ -8,6 +8,7 @@
 //! [`parse`], tested on recorded answers. What dove keeps of a PR between
 //! runs (when it was last seen, unsent review comments) is in [`local`].
 
+pub mod account;
 pub mod local;
 pub mod parse;
 

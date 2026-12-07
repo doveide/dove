@@ -24,6 +24,20 @@ fn clip(diff: &str) -> &str {
 
 pub const COMMIT_SYSTEM: &str = "You write git commit messages. Answer with the message only: a summary line in the imperative mood under 60 characters, then a blank line, then one or two plain sentences saying what changed and why. No code fences, no bullet points, no quotes around it.";
 
+const COMMIT_SUMMARY_SYSTEM: &str = "You write git commit messages. Answer with the message only: one summary line in the imperative mood under 60 characters, nothing after it. No code fences, no quotes around it.";
+
+const COMMIT_CONVENTIONAL_SYSTEM: &str = "You write git commit messages in the Conventional Commits style. Answer with the message only: a summary line `type(scope): summary` under 72 characters, where type is one of feat, fix, docs, style, refactor, perf, test, build, ci or chore and the scope is the part of the code it touches (leave out the parentheses when none fits), the summary in the imperative mood; then a blank line, then one or two plain sentences saying what changed and why. No code fences, no bullet points, no quotes around it.";
+
+/// The instructions for "Write it" in the style Settings › Git and GitHub ›
+/// Messages AI writes picks (`git.ai_message_style`).
+pub fn commit_system(style: &str) -> &'static str {
+    match style {
+        "summary" => COMMIT_SUMMARY_SYSTEM,
+        "conventional" => COMMIT_CONVENTIONAL_SYSTEM,
+        _ => COMMIT_SYSTEM,
+    }
+}
+
 /// The question for "Write it": the staged diff.
 pub fn commit_prompt(staged: &str) -> String {
     format!("Write the commit message for this staged change:\n\n{}", clip(staged))

@@ -239,26 +239,6 @@ pub fn store(cx: &mut App) -> Entity<LspStore> {
     store
 }
 
-/// The state of the server run by `program` ("clangd"), for the Toolchains
-/// page: running if any instance runs. `None` until a file needed it.
-pub fn program_status(program: &str, cx: &App) -> Option<ServerStatus> {
-    let store = cx.try_global::<LspGlobal>()?.0.read(cx);
-    let mut statuses = store
-        .entries
-        .iter()
-        .filter(|entry| match entry.spec {
-            Some(found) => found.command == program,
-            None => registry().servers_of(entry.language).any(|candidate| candidate.command == program),
-        })
-        .map(|entry| entry.status.clone());
-    let first = statuses.next()?;
-    Some(if first == ServerStatus::Running {
-        first
-    } else {
-        statuses.find(|status| *status == ServerStatus::Running).unwrap_or(first)
-    })
-}
-
 /// The state of `language`'s server, for the Toolchains page: running if
 /// any instance runs. `None` until a file needed it.
 pub fn language_status(language: &str, cx: &App) -> Option<ServerStatus> {
@@ -1561,6 +1541,12 @@ fn ends_in_word(new_text: &str) -> bool {
     new_text.chars().last().is_some_and(|last| last.is_alphanumeric() || last == '_')
 }
 
+/// Settings › Editor › Complete as I type: off, the list opens only when
+/// asked for (Ctrl Space).
+fn completes_as_you_type() -> bool {
+    crate::settings::store::get("editor.complete_as_you_type", None)
+}
+
 /// Completion for a file no server covers: the open documents' words.
 struct WordsProvider {
     store: WeakEntity<LspStore>,
@@ -1584,7 +1570,7 @@ impl CompletionProvider for WordsProvider {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, _: &mut App) -> bool {
-        ends_in_word(new_text)
+        completes_as_you_type() && ends_in_word(new_text)
     }
 
     fn inline_completion(
@@ -1599,7 +1585,7 @@ impl CompletionProvider for WordsProvider {
     }
 
     fn inline_completion_debounce(&self) -> std::time::Duration {
-        suggest::DEBOUNCE
+        suggest::debounce()
     }
 }
 
@@ -2033,7 +2019,7 @@ impl CompletionProvider for DocProvider {
     }
 
     fn inline_completion_debounce(&self) -> std::time::Duration {
-        suggest::DEBOUNCE
+        suggest::debounce()
     }
 
     fn resolve_completion(&self, item: lsp::CompletionItem, cx: &mut App) -> Task<Result<lsp::CompletionItem>> {
@@ -2097,7 +2083,7 @@ impl CompletionProvider for DocProvider {
     }
 
     fn is_completion_trigger(&self, _: usize, new_text: &str, cx: &mut App) -> bool {
-        let Some(last) = new_text.chars().last() else {
+        let Some(last) = new_text.chars().last().filter(|_| completes_as_you_type()) else {
             return false;
         };
         if ends_in_word(new_text) {

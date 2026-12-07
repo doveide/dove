@@ -437,6 +437,21 @@ impl SessionStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The models of `provider` its assistant messages came from, the most
+    /// answers first (a fork's copies count once).
+    pub fn models_used(&self, provider: &str) -> anyhow::Result<Vec<String>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT json_extract(body, '$.message.model') AS model, COUNT(*) AS answers
+             FROM (SELECT DISTINCT body FROM entries WHERE kind = 'message')
+             WHERE json_extract(body, '$.message.role') = 'assistant'
+               AND json_extract(body, '$.message.provider') = ?1 AND model IS NOT NULL
+             GROUP BY model ORDER BY answers DESC, model",
+        )?;
+        let rows = statement.query_map([provider], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Keep `flow` as the Flock flow `session` runs (replacing an earlier
     /// one: `SetFlow`), with why it runs it.
     pub fn set_session_flow(&self, session: &str, flow: &dove_flow::Flow, chosen_by: ChosenBy) -> anyhow::Result<()> {
@@ -860,6 +875,8 @@ mod tests {
         store.fork(&s, &last).unwrap();
         assert_eq!(store.spend_since(0).unwrap(), vec![("anthropic".to_string(), 0.75)]);
         assert!(store.spend_since(i64::MAX).unwrap().is_empty());
+        assert_eq!(store.models_used("anthropic").unwrap(), ["claude-test"]);
+        assert!(store.models_used("openrouter").unwrap().is_empty());
     }
 
     #[test]

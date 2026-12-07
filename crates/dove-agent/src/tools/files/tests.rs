@@ -73,13 +73,13 @@ fn case_follows_the_platform() {
 fn hidden_and_ignored_files_only_when_asked() {
     let h = Harness::new();
     h.write_file(".gitignore", "target/\n*.log\n");
-    for path in ["src/a.rs", "target/x.rs", "app.log", ".env", ".config/a.rs", ".git/config"] {
+    for path in ["src/a.rs", "target/x.rs", "app.log", ".envrc", ".config/a.rs", ".git/config"] {
         h.write_file(path, "");
     }
     assert_eq!(ok(&h, json!({ "patterns": ["*"] })), "src/\n  a.rs\n\n1 file");
     assert_eq!(
         ok(&h, json!({ "patterns": ["*"], "hidden": true })),
-        ".config/\n  a.rs\n.env\n.gitignore\nsrc/\n  a.rs\n\n4 files"
+        ".config/\n  a.rs\n.envrc\n.gitignore\nsrc/\n  a.rs\n\n4 files"
     );
     assert_eq!(ok(&h, json!({ "patterns": ["*"], "ignored": true })), "app.log\nsrc/\n  a.rs\ntarget/\n  x.rs\n\n3 files");
 }

@@ -175,6 +175,10 @@ impl Tokens {
     /// means the caller's text colour. Allocation-free: safe to call per row
     /// per frame.
     pub fn file_icon(&self, path: &Path) -> (FileGlyph, Option<Hsla>) {
+        // Settings › Appearance › File type icons off: one plain page.
+        if !self.file_icons {
+            return (FileGlyph::Lucide(IconName::File), None);
+        }
         let ft = &self.filetype;
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
         let is = |candidate: &str| name.eq_ignore_ascii_case(candidate);
@@ -354,8 +358,6 @@ pub struct Tokens {
     pub nest_card_width: Pixels,
     pub nest_card_height: Pixels,
     pub hint_bar_height: Pixels,
-    pub settings_sheet_width: Pixels,
-    pub settings_sheet_height: Pixels,
     /// The docks' design sizes (a 1440 × 900 frame), the largest a dock
     /// takes on its own: a smaller window gives it its share of the window
     /// down to its minimum below (`panes::skin::default_dock_size`).
@@ -391,6 +393,18 @@ pub struct Tokens {
     pub line_number_size: Pixels,
     pub chip_size: Pixels,
     pub terminal_line_height: f32,
+    /// Whether code draws ligatures (`=>`, `!=` as one glyph): Settings ›
+    /// Appearance › Combine symbols.
+    pub code_ligatures: bool,
+    /// Settings › Appearance › Density: Compact fits more on small screens
+    /// (see [`Self::tree_row`], [`Self::editor_bar`], [`Self::panel_bar`]).
+    pub compact: bool,
+    /// Settings › Appearance › File type icons: off, every file gets the
+    /// same plain icon ([`Self::file_icon`]).
+    pub file_icons: bool,
+    /// Settings › Appearance › Show which agent touched a file: the agents'
+    /// marks in Files and on tabs.
+    pub agent_labels: bool,
     /// Project avatar tiles (the top bar's project chip, the project
     /// picker): the same eight hues in every theme.
     pub avatars: [Hsla; 8],
@@ -696,8 +710,6 @@ impl Tokens {
             nest_card_width: px(310.),
             nest_card_height: px(296.),
             hint_bar_height: px(44.),
-            settings_sheet_width: px(1040.),
-            settings_sheet_height: px(740.),
             left_dock_width: px(264.),
             right_dock_width: px(344.),
             bottom_dock_height: px(270.),
@@ -719,6 +731,10 @@ impl Tokens {
             line_number_size: px(11.5),
             chip_size: px(11.),
             terminal_line_height: 1.6,
+            code_ligatures: true,
+            compact: false,
+            file_icons: true,
+            agent_labels: true,
             // The design's tiles (frame 7235: sp-site, new, aracari, blog,
             // dove), in the slots `projects::model::hue` gives those names.
             avatars: [
@@ -927,6 +943,21 @@ impl Tokens {
             veil_base: hex(0x000000),
             ..Self::dark()
         }
+    }
+
+    /// A Files or Outline row's height: 24px, 20 when compact.
+    pub fn tree_row(&self) -> f32 {
+        if self.compact { 20. } else { 24. }
+    }
+
+    /// The editor tabs' bar: 38px, 32 when compact.
+    pub fn editor_bar(&self) -> Pixels {
+        px(if self.compact { 32. } else { 38. })
+    }
+
+    /// A dock panel's tab bar (the bottom panel's): 36px, 30 when compact.
+    pub fn panel_bar(&self) -> Pixels {
+        px(if self.compact { 30. } else { 36. })
     }
 
     /// The palette the terminal draws with.
@@ -1166,9 +1197,10 @@ pub fn active_theme(cx: &App) -> ThemeId {
     cx.global::<ActiveTokens>().0.id
 }
 
-/// `id`'s tokens. The window is opaque, with no blurred desktop behind it:
-/// panes are opaque, glass draws no backdrop blur (so it costs nothing) and
-/// keeps a near-opaque fill instead.
+/// `id`'s tokens, with the user's look (Settings › Appearance) on them. The
+/// window is opaque, with no blurred desktop behind it: panes are opaque,
+/// glass draws no backdrop blur (so it costs nothing) and keeps a
+/// near-opaque fill instead.
 fn tokens_for(id: ThemeId) -> Tokens {
     let mut tokens = id.tokens();
     tokens.window_bg.a = 1.;
@@ -1180,7 +1212,175 @@ fn tokens_for(id: ThemeId) -> Tokens {
     tokens.popover_blur = px(0.);
     tokens.sheet_blur = px(0.);
     tokens.scrim_blur = px(0.);
+    Look::read().apply(&mut tokens);
     tokens
+}
+
+/// The accent colours Settings › Appearance offers, in the swatches' order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accent {
+    Blue,
+    Purple,
+    Pink,
+    Yellow,
+    Green,
+    Graphite,
+}
+
+impl Accent {
+    pub const ALL: [Accent; 6] = [Accent::Blue, Accent::Purple, Accent::Pink, Accent::Yellow, Accent::Green, Accent::Graphite];
+
+    /// The value stored in `appearance.accent`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Accent::Blue => "blue",
+            Accent::Purple => "purple",
+            Accent::Pink => "pink",
+            Accent::Yellow => "yellow",
+            Accent::Green => "green",
+            Accent::Graphite => "graphite",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Accent::Blue => "Blue",
+            Accent::Purple => "Purple",
+            Accent::Pink => "Pink",
+            Accent::Yellow => "Yellow",
+            Accent::Green => "Green",
+            Accent::Graphite => "Graphite",
+        }
+    }
+
+    /// The stored accent; blue for anything else.
+    pub fn from_id(id: &str) -> Self {
+        Self::ALL.into_iter().find(|accent| accent.id() == id).unwrap_or(Accent::Blue)
+    }
+
+    /// Its colour in a dark or a light theme (the light one a step deeper,
+    /// as the light theme's own blue is).
+    pub fn color(self, dark: bool) -> Hsla {
+        hex(match (self, dark) {
+            (Accent::Blue, true) => 0x409cff,
+            (Accent::Blue, false) => 0x0a6cff,
+            (Accent::Purple, true) => 0xbf5af2,
+            (Accent::Purple, false) => 0xaf52de,
+            (Accent::Pink, true) => 0xff6482,
+            (Accent::Pink, false) => 0xff2d55,
+            (Accent::Yellow, true) => 0xffd60a,
+            (Accent::Yellow, false) => 0xd9a400,
+            (Accent::Green, true) => 0x30d158,
+            (Accent::Green, false) => 0x248a3d,
+            (Accent::Graphite, _) => 0x8e8e93,
+        })
+    }
+}
+
+/// What Settings › Appearance changes in the tokens.
+#[derive(Clone, Debug, PartialEq)]
+struct Look {
+    accent: Accent,
+    code_font: String,
+    code_size: f32,
+    line_height: f32,
+    ligatures: bool,
+    compact: bool,
+    file_icons: bool,
+    agent_labels: bool,
+}
+
+impl Look {
+    fn read() -> Self {
+        use crate::settings::store::get;
+        Self {
+            accent: Accent::from_id(&get::<String>("appearance.accent", None)),
+            code_font: get("appearance.code_font", None),
+            code_size: get("appearance.code_size", None),
+            line_height: get("appearance.line_height", None),
+            ligatures: get("appearance.ligatures", None),
+            compact: get::<String>("appearance.density", None) == "compact",
+            file_icons: get("appearance.file_icons", None),
+            agent_labels: get("appearance.agent_labels", None),
+        }
+    }
+
+    /// Put this look on `tokens`. The accent is the design's blue wherever
+    /// it selects, links or rings; the code's rows keep their proportion to
+    /// its size (20px at 12.5).
+    fn apply(&self, tokens: &mut Tokens) {
+        if self.accent != Accent::Blue {
+            let color = self.accent.color(tokens.dark);
+            tokens.accent = color;
+            tokens.accent_tint = with_alpha(color, if tokens.dark { 0x24 } else { 0x1f });
+            tokens.accent_border = with_alpha(color, 0x80);
+            tokens.link = color;
+            tokens.blue = color;
+        }
+        if !self.code_font.trim().is_empty() {
+            tokens.mono_font = self.code_font.trim().to_owned().into();
+        }
+        let size = if self.code_size.is_finite() && self.code_size > 0. { self.code_size.clamp(8., 32.) } else { 12.5 };
+        let line_height =
+            if self.line_height.is_finite() && self.line_height > 0. { self.line_height.clamp(1., 3.) } else { 1.6 };
+        tokens.mono_size = px(size);
+        tokens.line_number_size = px(size - 1.);
+        tokens.editor_line_height = px((size * line_height).round());
+        tokens.code_ligatures = self.ligatures;
+        tokens.compact = self.compact;
+        tokens.file_icons = self.file_icons;
+        tokens.agent_labels = self.agent_labels;
+    }
+}
+
+impl Tokens {
+    /// The font features code is drawn with: no ligatures when they are off.
+    pub fn code_features(&self) -> FontFeatures {
+        if self.code_ligatures { FontFeatures::default() } else { FontFeatures::disable_ligatures() }
+    }
+}
+
+/// What `appearance.theme` asks for: a theme, or the system's.
+pub use crate::first_run::theme_choice::ThemeChoice as ThemePreference;
+
+/// The stored theme preference ("dark", "light", "system"; the old
+/// "Dark", "Light", "System" too).
+pub fn preference(_: &App) -> ThemePreference {
+    parse_preference(&crate::settings::store::get::<String>("appearance.theme", None))
+}
+
+fn parse_preference(stored: &str) -> ThemePreference {
+    match stored.to_ascii_lowercase().as_str() {
+        "light" | "ivory" | "dove light" => ThemePreference::Light,
+        "system" | "auto" => ThemePreference::System,
+        _ => ThemePreference::Dark,
+    }
+}
+
+/// Store `preference` for every project and switch to it.
+pub fn set_preference(preference: ThemePreference, cx: &mut App) {
+    let value = match preference {
+        ThemePreference::Dark => "dark",
+        ThemePreference::Light => "light",
+        ThemePreference::System => "system",
+    };
+    // The write runs the setting's `on_change`: `apply_preference`.
+    crate::settings::store::set("appearance.theme", &crate::settings::store::Scope::User, Some(value.into()), cx);
+}
+
+/// Draw with the stored preference (following the system's appearance when
+/// it says so).
+pub fn apply_preference(cx: &mut App) {
+    let id = preference(cx).resolve(cx.window_appearance());
+    crate::first_run::theme_choice::apply_theme(id, cx);
+}
+
+/// Settings › Appearance changed the look (accent, code font, size, line
+/// height, ligatures, density): rebuild the tokens and the component themes
+/// with it.
+pub fn apply_look(cx: &mut App) {
+    register(cx);
+    apply(active_theme(cx), cx);
 }
 
 /// Register dove's themes with gpui-component and activate `id`.

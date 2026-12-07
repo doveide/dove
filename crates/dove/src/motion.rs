@@ -43,6 +43,28 @@ pub fn set_pace(pace: Pace, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Install the pace Settings › Appearance › Pace stores.
+pub fn apply_pace(cx: &mut App) {
+    set_pace(crate::settings::store::get("appearance.pace", None), cx);
+}
+
+/// Install the caret, scroll and typing motion switches Settings ›
+/// Appearance › Motion stores, as the globals inputs, editors and
+/// scrollables read, and redraw every window. Under the lean look
+/// (`crate::lean`) all of them are off.
+pub fn apply_motion(cx: &mut App) {
+    use crate::settings::store::get;
+    let moving = !crate::lean::is_on(cx);
+    let smooth_scroll = moving && get::<bool>("appearance.smooth_scroll", None);
+    cx.set_global(gpui_kit::base::input::InputMotion {
+        smooth_caret: moving && get::<bool>("appearance.smooth_caret", None),
+        smooth_scroll,
+        typing_animation: moving && get::<bool>("appearance.typing_animation", None),
+    });
+    cx.set_global(ScrollMotion { smooth: smooth_scroll });
+    cx.refresh_windows();
+}
+
 /// Upper bound of every duration at [`Pace::Fast`].
 const FAST_CAP: Duration = Duration::from_millis(80);
 /// Delay between consecutive rows of a staggered entrance at `Balanced`.

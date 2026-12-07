@@ -64,7 +64,6 @@ use crate::{
     },
     project::{NoticeLevel, Project, ProjectEvent},
     settings::{self, NestMode, Settings},
-    settings_sheet::{SettingsPage, SettingsSheet, SettingsSheetEvent},
     shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab},
     tasks,
     flow_editor::{FlowEditor, FlowEditorEvent},
@@ -457,7 +456,6 @@ pub struct Workspace {
     view_fade: Option<ViewFade>,
     palette: Entity<Palette>,
     nest: Entity<NestView>,
-    settings_sheet: Entity<SettingsSheet>,
     first_run: Entity<FirstRun>,
     /// The top bar's and status bar's popups.
     shell_popups: Entity<ShellPopups>,
@@ -536,12 +534,6 @@ impl Workspace {
         let palette = cx.new(|cx| Palette::new(weak.clone(), window, cx));
         let shell_popups = cx.new(|cx| ShellPopups::new(weak.clone(), window, cx));
         let nest = cx.new(NestView::new);
-        let settings_chips = binding_chips(&cx.key_bindings().borrow(), &OpenSettings);
-        let settings_sheet = cx.new(|cx| {
-            let mut sheet = SettingsSheet::new(window, cx);
-            sheet.set_shortcut(settings_chips, cx);
-            sheet
-        });
         let first_run = cx.new(|cx| FirstRun::new(window, cx));
         let agents_manager = cx.new(AgentsManager::new);
         let flow_editor = cx.new(|cx| FlowEditor::new(window, cx));
@@ -551,6 +543,10 @@ impl Workspace {
         let test_store = test_panes::store(cx);
         let debug_store = crate::panes::debug::store(cx);
         let service_tabs = crate::tool_watch::service_tabs(cx);
+        // Run › Background lists agents' services from the start, also those
+        // started before Run first shows (Settings › Terminal › Show agents'
+        // terminals: Only under Run).
+        crate::pages::run::background::background(cx);
 
         let subscriptions = vec![
             cx.observe(&project, |_, _, cx| cx.notify()),
@@ -580,16 +576,6 @@ impl Workspace {
                     this.arm_watch(session);
                 }
             }),
-            cx.subscribe_in(
-                &settings_sheet,
-                window,
-                |this, _, event: &SettingsSheetEvent, window, cx| match event {
-                    SettingsSheetEvent::Changed => this.settings_changed(window, cx),
-                    SettingsSheetEvent::Dismissed => cx.notify(),
-                    SettingsSheetEvent::OpenFile(path) => this.open_file(path.clone(), window, cx),
-                    SettingsSheetEvent::EditFlow(id) => this.open_flow_editor(id.clone(), true, window, cx),
-                },
-            ),
             cx.subscribe_in(&first_run, window, |this, _, event: &FirstRunEvent, window, cx| match event {
                 FirstRunEvent::Changed => this.settings_changed(window, cx),
                 FirstRunEvent::OpenFolder(path) => {
@@ -598,7 +584,7 @@ impl Workspace {
                     let path = path.clone();
                     window.defer(cx, move |window, cx| crate::projects::open_project(path, window, cx));
                 }
-                FirstRunEvent::OpenSettings(page) => this.open_settings(*page, window, cx),
+                FirstRunEvent::OpenSettings(page) => this.open_settings_page(*page, window, cx),
                 FirstRunEvent::ConnectHost => crate::remote::toggle_switcher(window, cx),
             }),
             cx.subscribe_in(
@@ -614,12 +600,12 @@ impl Workspace {
             cx.subscribe_in(&flow_editor, window, |this, _, event: &FlowEditorEvent, window, cx| match event {
                 FlowEditorEvent::Closed { back_to_settings } => {
                     if *back_to_settings {
-                        this.open_settings(SettingsPage::Models, window, cx);
+                        this.open_settings_page(crate::settings::registry::Page::Ai, window, cx);
                     }
                     cx.notify();
                 }
                 FlowEditorEvent::TestRun { flow, post } => this.test_run_flow(flow.clone(), *post, window, cx),
-                FlowEditorEvent::OpenMcpSettings => this.open_settings(SettingsPage::Mcp, window, cx),
+                FlowEditorEvent::OpenMcpSettings => this.open_settings_page(crate::settings::registry::Page::Tools, window, cx),
             }),
             // The top bar and the status bar count the agents' tasks.
             cx.subscribe(&agent_store, |_, _, _: &AgentStoreEvent, cx| cx.notify()),
@@ -674,7 +660,6 @@ impl Workspace {
             view_fade: None,
             palette,
             nest,
-            settings_sheet,
             first_run,
             shell_popups,
             agents_manager,
@@ -1051,6 +1036,7 @@ impl Workspace {
             ViewKind::Flow => self.open_flow(window, cx),
             ViewKind::Profiler => self.open_profiler(window, cx),
             ViewKind::Orchestration => self.open_latest_orchestration(window, cx),
+            ViewKind::Settings => self.open_settings_page(crate::settings::registry::Page::General, window, cx),
             // Opened from an agent (it has no shortcut of its own).
             ViewKind::Watch => {
                 self.show_view(ViewKind::Watch, window, cx);
@@ -1070,7 +1056,7 @@ impl Workspace {
             .and_then(WeakEntity::upgrade);
         match kind {
             ViewKind::Code => self.reset_code_arrangement(window, cx),
-            ViewKind::Agents | ViewKind::Run | ViewKind::Changes => {
+            ViewKind::Agents | ViewKind::Run | ViewKind::Changes | ViewKind::Settings => {
                 self.close_view(kind, window, cx);
                 self.open_page_view(kind, window, cx);
             }
@@ -1113,16 +1099,16 @@ impl Workspace {
     }
 
     /// Whether anything floats over the panes: a sheet, a popup, the nest,
-    /// or the Projects sheet or host switcher.
-    pub(crate) fn overlay_open(&self, _window: &Window, cx: &App) -> bool {
+    /// the Projects sheet or host switcher, or a provider or server dialog.
+    pub(crate) fn overlay_open(&self, window: &Window, cx: &App) -> bool {
         self.palette.read(cx).is_open()
-            || self.settings_sheet.read(cx).is_visible()
             || self.nest.read(cx).is_visible()
             || self.agents_manager.read(cx).is_visible()
             || self.flow_editor.read(cx).is_visible()
             || self.shell_popups.read(cx).open_popup().is_some()
             || crate::remote::overlay(cx).is_some()
             || crate::live_share::overlay(cx).is_some()
+            || crate::ai::overlay(window, cx).is_some()
     }
 
     // Layout persistence. Only the code view's layout is saved; tool views
@@ -1524,16 +1510,43 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
-        self.close_overlays(window, cx);
-        self.settings_sheet.update(cx, |sheet, cx| sheet.show(page, window, cx));
+    /// Show the Settings page at `page`, built the first time; "‹" and Esc
+    /// go back to the view shown now.
+    pub(crate) fn open_settings_page(&mut self, page: crate::settings::registry::Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_at(page, None, window, cx);
     }
 
-    /// Settings › Providers, starting `provider`'s sign-in (or with `key`
-    /// its API key field): the agents panel's "Connect a model".
-    pub fn connect_provider(&mut self, provider: &str, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// [`Self::open_settings_page`], scrolled to the section of the setting
+    /// `at` (its registry id).
+    pub(crate) fn open_settings_at(
+        &mut self,
+        page: crate::settings::registry::Page,
+        at: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_overlays(window, cx);
-        self.settings_sheet.update(cx, |sheet, cx| sheet.connect(provider, key, window, cx));
+        // Tab size's row shows what the `.editorconfig` says now, also when it
+        // was written outside dove.
+        crate::panes::file::prefs::forget_editorconfig();
+        let back = self.views.current();
+        self.open_page_view(ViewKind::Settings, window, cx);
+        if let Some(view) = self.panels_of::<crate::pages::settings::SettingsView>(cx).into_iter().next() {
+            view.update(cx, |view, cx| view.show(page, at, back, window, cx));
+        }
+    }
+
+    /// Leave the Settings page for view `back`.
+    pub(crate) fn leave_settings(&mut self, back: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        match back {
+            ViewKind::Agents | ViewKind::Changes | ViewKind::Run => self.open_page_view(back, window, cx),
+            _ if back != ViewKind::Settings && self.views.is_open(back) => {
+                self.show_view(back, window, cx);
+            }
+            _ => {
+                self.enter_code(window, cx);
+            }
+        }
     }
 
     // Agents.
@@ -2000,7 +2013,7 @@ impl Workspace {
     fn settings_changed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.settings = Settings::load();
         self.settings.apply_motion(cx);
-        if !self.settings.nest_enabled && self.nest.read(cx).is_visible() {
+        if !settings::store::get::<bool>("appearance.panes_overview", None) && self.nest.read(cx).is_visible() {
             self.nest_held = false;
             self.nest.update(cx, |nest, cx| nest.hide(cx));
         }
@@ -2094,15 +2107,14 @@ impl Workspace {
     /// block, further presses step on, and releasing Ctrl opens the
     /// selection. Toggle mode, or from the palette: show or hide it.
     fn nest_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings.nest_enabled
-            || self.settings_sheet.read(cx).is_visible()
+        if !settings::store::get::<bool>("appearance.panes_overview", None)
             || self.agents_manager.read(cx).is_visible()
             || self.flow_editor.read(cx).is_visible()
         {
             return;
         }
         let visible = self.nest.read(cx).is_visible();
-        let held = self.settings.nest_opens_as == NestMode::Hold && window.modifiers().control;
+        let held = settings::store::get::<NestMode>("appearance.panes_overview_opens", None) == NestMode::Hold && window.modifiers().control;
         if held {
             self.nest_held = true;
             if !visible {
@@ -2403,13 +2415,24 @@ impl Workspace {
     }
 
     fn new_terminal_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TerminalPanel> {
-        let cwd = self.root(cx);
+        let cwd = self.terminal_cwd(cx);
         cx.new(|cx| TerminalPanel::new(self.deps(), cwd, window, cx))
+    }
+
+    /// Where a new terminal starts (Settings › Terminal › Start in): the
+    /// project folder, the open file's folder, or home.
+    pub(crate) fn terminal_cwd(&self, cx: &App) -> PathBuf {
+        let open_file = self
+            .active_file
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .map(|file| file.read(cx).path().to_path_buf());
+        crate::panes::terminal::prefs::start_in(&self.root(cx), open_file.as_deref())
     }
 
     /// Open a terminal tab in the bottom dock.
     pub fn new_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cwd = self.root(cx);
+        let cwd = self.terminal_cwd(cx);
         self.new_terminal_in(cwd, window, cx);
     }
 
@@ -2449,7 +2472,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.blank {
+        // Settings › Terminal › Show agents' terminals: "Only under Run"
+        // leaves them to Run › Background.
+        if self.blank || !crate::panes::terminal::prefs::agents_as_tabs() {
             return;
         }
         let root = self.root(cx);
@@ -2946,7 +2971,7 @@ impl Workspace {
         } = event;
         if success
             || diagnostics == 0
-            || !self.settings.open_problems_on_failure
+            || !settings::store::get::<bool>("editor.open_problems_on_failure", None)
             || self.problems_closed_run == Some(run)
         {
             return;
@@ -3124,7 +3149,7 @@ impl Workspace {
             .unwrap_or_default();
         let context = crate::palette::PaletteContext {
             shell,
-            nest: self.settings.nest_enabled,
+            nest: settings::store::get("appearance.panes_overview", None),
             project: !self.blank,
             project_name: project.name(),
             // `@` lists the file that is (or was last) in front.
@@ -3159,6 +3184,7 @@ impl Workspace {
                 popups: self.shell_popups.downgrade(),
                 anchors,
                 open,
+                settings_page: false,
             };
         }
         let project = self.project.read(cx);
@@ -3171,7 +3197,7 @@ impl Workspace {
             ViewKind::Agents | ViewKind::Orchestration | ViewKind::Watch => Some(ViewTab::Agents),
             ViewKind::Changes => Some(ViewTab::Changes),
             ViewKind::Run => Some(ViewTab::Run),
-            ViewKind::Flow | ViewKind::Profiler => None,
+            ViewKind::Flow | ViewKind::Profiler | ViewKind::Settings => None,
         };
         let (_, needs_you) = tasks::counts(cx);
         let branch = project.git().map(|git| SharedString::from(git.branch.name.clone()));
@@ -3186,6 +3212,7 @@ impl Workspace {
             popups: self.shell_popups.downgrade(),
             anchors,
             open,
+            settings_page: self.views.current() == ViewKind::Settings,
         }
     }
 
@@ -3268,6 +3295,11 @@ impl Workspace {
                 }
                 ViewKind::Changes => {
                     let page = cx.new(|cx| crate::pages::changes::ChangesPage::new(self.deps(), window, cx));
+                    let primary = PanelId::from(page.entity_id());
+                    (panel_handle(page), primary)
+                }
+                ViewKind::Settings => {
+                    let page = cx.new(|cx| crate::pages::settings::SettingsView::new(self.deps(), window, cx));
                     let primary = PanelId::from(page.entity_id());
                     (panel_handle(page), primary)
                 }
@@ -3490,19 +3522,30 @@ impl Render for Workspace {
                 this.open_palette(PaletteMode::ProjectSymbols, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_settings(SettingsPage::Appearance, window, cx)
+                this.open_settings_page(crate::settings::registry::Page::General, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::actions::OpenKeyboardShortcuts, window, cx| {
+                this.open_settings_page(crate::settings::registry::Page::Keys, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenMcpSettings, window, cx| {
-                this.open_settings(SettingsPage::Mcp, window, cx)
+                this.open_settings_page(crate::settings::registry::Page::Tools, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenGuardsSettings, window, cx| {
-                this.open_settings(SettingsPage::Guards, window, cx)
+                this.open_settings_page(crate::settings::registry::Page::Agents, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenToolchainsSettings, window, cx| {
-                this.open_settings(SettingsPage::Toolchains, window, cx)
+                this.open_settings_page(crate::settings::registry::Page::Editor, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenProvidersSettings, window, cx| {
-                this.open_settings(SettingsPage::Providers, window, cx)
+                this.open_settings_page(crate::settings::registry::Page::Ai, window, cx)
+            }))
+            // Settings › Git and GitHub › Sign in: gh's browser sign-in, in
+            // a terminal.
+            .on_action(cx.listener(|this, _: &crate::actions::SignInToGitHub, window, cx| {
+                if let Some((program, args)) = crate::github::login_command() {
+                    let cwd = this.root(cx);
+                    this.type_in_new_terminal(&dove_build::RunCommand { program, args, cwd }, window, cx);
+                }
             }))
             .on_action(|_: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
             .on_action(|_: &SendFeedback, _, cx| cx.open_url(FEEDBACK_URL))
@@ -3711,9 +3754,12 @@ impl Render for Workspace {
             .children(crate::projects::overlays(false, window, cx))
             .child(self.nest.clone())
             .child(self.first_run.clone())
-            .child(self.settings_sheet.clone())
             .child(self.agents_manager.clone())
             .child(self.flow_editor.clone())
+            // Add a provider and the MCP server dialog, over the window
+            // whichever pane or page opened them: drawn here only, so each
+            // shows once a frame.
+            .children(crate::ai::overlay(window, cx))
     }
 }
 
@@ -3745,7 +3791,7 @@ impl Workspace {
             "sidebar": self.panels_of::<SidebarPanel>(cx).first().map(|sidebar| sidebar.read(cx).automation_state(cx)),
             "overlays": {
                 "palette": self.palette.read(cx).is_open(),
-                "settings": self.settings_sheet.read(cx).is_visible(),
+                "settings": self.views.current() == ViewKind::Settings,
                 "nest": self.nest.read(cx).is_visible(),
                 "agents_manager": self.agents_manager.read(cx).is_visible(),
                 "flow_editor": self.flow_editor.read(cx).is_visible(),
@@ -3755,8 +3801,8 @@ impl Workspace {
             // its ports' window positions (for scripted drags).
             "flowEditor": self.flow_editor.read(cx).automation_state(cx),
             "flowEditorPorts": self.flow_editor.read(cx).port_positions(cx),
-            // The settings sheet's page and, on Guards, its click targets.
-            "settingsSheet": self.settings_sheet.read(cx).automation_state(cx),
+            // Settings › Agents' guards: the editor and its click targets.
+            "guards": crate::ai::embedded::guards_state(cx),
             // The chat's guard chips and pause buttons, by name.
             "guardChips": crate::panes::agent::guard_targets(),
         })

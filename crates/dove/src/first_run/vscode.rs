@@ -54,6 +54,19 @@ impl Imported {
     }
 }
 
+/// Parse JSON with comments and trailing commas (VS Code's files).
+pub fn parse_value(text: &str) -> Option<Value> {
+    serde_json::from_str(&strip_jsonc(text)).ok()
+}
+
+/// [`parse_value`] when it is an object.
+pub fn parse_object(text: &str) -> Option<serde_json::Map<String, Value>> {
+    match parse_value(text)? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
+}
+
 /// Parse VS Code's `settings.json` text. `None` when it isn't a JSON object.
 pub fn parse(text: &str) -> Option<Imported> {
     let value: Value = serde_json::from_str(&strip_jsonc(text)).ok()?;

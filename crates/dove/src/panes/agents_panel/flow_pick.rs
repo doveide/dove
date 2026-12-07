@@ -18,8 +18,8 @@ use crate::{
     kit::MenuItem,
 };
 
-/// The built-in flow's name in the menu.
-const DEFAULT: &str = "Default";
+/// The built-in flow's name in the menu and on the Agents tab's flow chip.
+const DEFAULT: &str = "Default team";
 /// The new-task box's row for "whatever the project runs".
 const PROJECT: &str = "The project's flow";
 
@@ -77,11 +77,25 @@ pub(super) fn id_of(choice: &FlowChoice) -> Option<&str> {
 /// the first choice (the new-task box, where nothing runs yet).
 pub(super) fn flow_row(current: Option<&str>, project: bool, on_pick: OnPick, cx: &App) -> MenuItem {
     let library = FlowLibrary::global(cx);
-    let choices = choices(library.as_ref().map_or(&[][..], |library| library.read(cx).flows()));
     let shown = match current {
-        Some(id) => choices.iter().find(|choice| &*choice.id == id).map(|choice| choice.name.clone()),
+        Some(id) => choices(library.as_ref().map_or(&[][..], |library| library.read(cx).flows()))
+            .into_iter()
+            .find(|choice| &*choice.id == id)
+            .map(|choice| choice.name),
         None => project.then(|| PROJECT.to_string()),
     };
+    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(flow_items(current, project, on_pick, cx));
+    match shown {
+        Some(name) => row.detail(name),
+        None => row,
+    }
+}
+
+/// The flows to pick from, the one in use checked: the Flow row's
+/// submenu, and the menu of the Agents tab's flow chip.
+pub(super) fn flow_items(current: Option<&str>, project: bool, on_pick: OnPick, cx: &App) -> Vec<MenuItem> {
+    let library = FlowLibrary::global(cx);
+    let choices = choices(library.as_ref().map_or(&[][..], |library| library.read(cx).flows()));
     let mut items = Vec::with_capacity(choices.len() + 2);
     if project {
         let pick = on_pick.clone();
@@ -97,11 +111,39 @@ pub(super) fn flow_row(current: Option<&str>, project: bool, on_pick: OnPick, cx
             None => row.on_select(move |window, cx| pick(Some(choice_of(&id)), window, cx)),
         }
     }));
-    let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(items);
-    match shown {
-        Some(name) => row.detail(name),
-        None => row,
+    items
+}
+
+/// The name of the flow a task started in `cwd` runs: the picked one, else
+/// the one the project resolves to (its mapping, else the default), else
+/// the built-in "Default team".
+pub(super) fn flow_name(picked: Option<&FlowChoice>, cwd: &std::path::Path, cx: &App) -> SharedString {
+    let library = FlowLibrary::global(cx);
+    let library = library.as_ref().map(|library| library.read(cx));
+    let id = match picked {
+        Some(choice) => id_of(choice).map(str::to_string),
+        None => library.and_then(|library| library.resolved(cwd)).map(|id| id.as_str().to_string()),
+    };
+    named(id.as_deref(), library.map_or(&[][..], |library| library.flows())).into()
+}
+
+/// What flow `id` is called (`None` or the built-in: "Default team"; a
+/// saved flow no longer in the library: its id).
+fn named(id: Option<&str>, library: &[LibraryFlow]) -> String {
+    match id {
+        None => DEFAULT.into(),
+        Some(id) if id == BUILTIN_ID => DEFAULT.into(),
+        Some(id) => library.iter().find(|saved| saved.id.as_str() == id).map_or_else(|| id.to_string(), |saved| saved.name.clone()),
     }
+}
+
+/// Where the user's flows are edited today (Settings › Agents, its flows
+/// section): the board's "Flows" switch and the flow chip's "Edit flows".
+pub(crate) fn open_flows(window: &mut Window, cx: &mut App) {
+    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_settings_at(crate::settings::registry::Page::Agents, Some("agents.flows"), window, cx));
+    });
 }
 
 #[cfg(test)]
@@ -133,5 +175,16 @@ mod tests {
         );
         assert_eq!(choice_of(BUILTIN_ID), FlowChoice::Builtin);
         assert_eq!(choice_of("review"), FlowChoice::Saved("review".into()));
+    }
+
+    /// The chip names the built-in "Default team", a saved flow by its
+    /// name, and one deleted since by its id rather than as the default.
+    #[test]
+    fn chip_names_the_flow() {
+        let library = [saved("review", "Review first", true, 0, true)];
+        assert_eq!(named(None, &library), DEFAULT);
+        assert_eq!(named(Some(BUILTIN_ID), &library), DEFAULT);
+        assert_eq!(named(Some("review"), &library), "Review first");
+        assert_eq!(named(Some("gone"), &library), "gone");
     }
 }

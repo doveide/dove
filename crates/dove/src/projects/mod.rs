@@ -36,7 +36,7 @@ mod dashboard;
 pub mod instance;
 pub mod model;
 mod toasts;
-mod status;
+pub(crate) mod status;
 pub(crate) mod picker;
 
 use std::{
@@ -230,7 +230,7 @@ pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: 
             |root| reachable(root, &aliases),
         )
     });
-    let set = OpenSet::restore(&settings.projects, last.as_deref(), explicit, fallback, |root| {
+    let set = OpenSet::restore(&on_open(&settings.projects, last.as_deref()), last.as_deref(), explicit, fallback, |root| {
         root.is_dir() || crate::remote::is_remote(root)
     });
     set.store(&mut settings.projects);
@@ -239,6 +239,20 @@ pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: 
         settings.last_folder = Some(root.to_path_buf());
     }
     set
+}
+
+/// The stored projects as Settings › General › "When Dove opens" asks for
+/// them: every one ("reopen"), only the one shown last ("last"), or none.
+fn on_open(stored: &ProjectsSettings, last_folder: Option<&Path>) -> ProjectsSettings {
+    let choice: String = crate::settings::store::get(crate::pages::settings::general::ON_OPEN, None);
+    match choice.as_str() {
+        "none" => ProjectsSettings { open: Vec::new(), active: None, none_open: true, ..stored.clone() },
+        "last" => {
+            let shown = stored.active.clone().or_else(|| last_folder.map(Path::to_path_buf));
+            ProjectsSettings { open: shown.iter().cloned().collect(), active: shown, ..stored.clone() }
+        }
+        _ => stored.clone(),
+    }
 }
 
 /// Whether the folder `root` can still be opened: a local (or WSL) folder

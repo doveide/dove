@@ -78,6 +78,17 @@ fn displayed_line_number(number: usize) -> usize {
     number.min(MAX_DISPLAYED_LINE_NUMBER)
 }
 
+// dove patch (editor settings)
+/// The number drawn for 0-based `buffer_line`: its own (1-based), or with
+/// `relative_to` the cursor's line, its distance from that line, the
+/// cursor's line keeping its own number.
+fn counted_line_number(buffer_line: usize, relative_to: Option<usize>) -> usize {
+    match relative_to {
+        Some(row) if row != buffer_line => buffer_line.abs_diff(row),
+        _ => buffer_line + 1,
+    }
+}
+
 // dove patch (editor gutter)
 /// The part of the gutter right of the line numbers and fold icons: the
 /// decoration strip and its gap to the text, or else the line number margin.
@@ -3739,6 +3750,16 @@ impl<M: InputModeKind> TextElement<M> {
         // This is separate from the visible_text offset because runs from highlight_lines
         // only cover visible (non-folded) lines.
         let mut run_offset = 0;
+        // dove patch (editor settings): the selected ranges, when whitespace
+        // shows only inside them.
+        let selected: Option<Vec<Range<usize>>> = state.whitespace_in_selections.then(|| {
+            state
+                .selections
+                .iter()
+                .filter(|selection| !selection.is_empty())
+                .map(|selection| selection.start..selection.end)
+                .collect()
+        });
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
             let line_text: String = display_text.slice_line(buffer_line).into();
@@ -3788,11 +3809,18 @@ impl<M: InputModeKind> TextElement<M> {
                 px(0.)
             };
 
+            // dove patch (editor settings): only the selections' whitespace,
+            // when that is all that shows.
+            let line_start = state.text.line_start_offset(buffer_line);
             let line_layout = LineLayout::new()
                 .lines(wrapped_lines)
                 .wrap_indent(wrap_indent)
                 .with_background(line_has_background)
-                .with_whitespaces(whitespace_indicators.clone());
+                .with_whitespaces_where(whitespace_indicators.clone(), |offset| {
+                    selected.as_ref().is_none_or(|ranges| {
+                        ranges.iter().any(|range| range.contains(&(line_start + offset)))
+                    })
+                });
             lines.push(line_layout);
 
             // +1 for the `\n`
@@ -4839,7 +4867,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 // dove patch (diff line numbers): a label of 0 draws none.
                 let number = match &state.line_number_labels {
                     Some(labels) => labels.get(buffer_line).copied().unwrap_or(0) as usize,
-                    None => buffer_line + 1,
+                    // dove patch (editor settings): relative line numbers.
+                    None => counted_line_number(buffer_line, current_row.filter(|_| state.relative_line_numbers)),
                 };
                 let line_no: SharedString = if number == 0 {
                     " ".repeat(line_number_len).into()
@@ -5946,6 +5975,15 @@ mod tests {
         assert_eq!(displayed_line_number(42), 42);
         assert_eq!(displayed_line_number(9_999_999), 9_999_999);
         assert_eq!(displayed_line_number(10_000_000), 9_999_999);
+    }
+
+    // dove patch (editor settings)
+    #[test]
+    fn relative_line_numbers_count_from_the_cursor_line() {
+        assert_eq!(counted_line_number(9, None), 10);
+        assert_eq!(counted_line_number(9, Some(9)), 10);
+        assert_eq!(counted_line_number(6, Some(9)), 3);
+        assert_eq!(counted_line_number(12, Some(9)), 3);
     }
 
     struct DecorationHarness(Entity<EditorState>);

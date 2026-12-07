@@ -205,6 +205,7 @@ pub fn register(cx: &mut App) {
     agents_panel::register(cx);
     output::register(cx);
     terminal::bind_keys(cx);
+    terminal::prefs::init(cx);
     register_panel(cx, git::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| git::GitPanel::new(deps, window, cx)))

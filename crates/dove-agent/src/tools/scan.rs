@@ -196,6 +196,9 @@ impl Walk<'_> {
                 return true;
             }
             let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            if crate::privacy::blocked(&cwd, entry.path(), is_dir) {
+                return false;
+            }
             // Git's own store is never project content.
             if is_dir && entry.file_name() == ".git" {
                 return false;

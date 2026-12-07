@@ -27,6 +27,7 @@ use gpui_kit::component::{
     h_flex,
     notification::{Notification, NotificationType},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 /// The marker a fatal panic leaves for the next start: the log's path.
@@ -139,9 +140,17 @@ fn prune(dir: &Path, keep: usize) {
     }
 }
 
-/// "dove closed unexpectedly last time", with Open crash log and Dismiss.
+/// "dove closed unexpectedly last time", with Open crash log, Report on
+/// GitHub (when Settings › General › Send crash reports is on) and Dismiss.
 pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
     let shown: SharedString = log.display().to_string().into();
+    let issue_link: Option<SharedString> = crate::settings::store::get::<bool>(crate::pages::settings::general::CRASH_REPORTS, None)
+        .then(|| fs::read_to_string(&log).ok())
+        .flatten()
+        .map(|text| {
+            let (title, body) = issue(&text);
+            crate::pages::settings::about::issue_url(&title, &body).into()
+        });
     let notification = Notification::new()
         .with_type(NotificationType::Error)
         .title("dove closed unexpectedly last time")
@@ -162,6 +171,17 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
                             this.dismiss(window, cx);
                         })),
                 )
+                .when_some(issue_link.clone(), |row, url| {
+                    row.child(
+                        Button::new("crash-report")
+                            .small()
+                            .label("Report on GitHub")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                cx.open_url(&url);
+                                this.dismiss(window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("crash-dismiss")
                         .ghost()
@@ -172,6 +192,18 @@ pub fn notice(log: PathBuf, window: &mut Window, cx: &mut App) {
                 .into_any_element()
         });
     window.push_notification(notification, cx);
+}
+
+/// A crash log's GitHub issue: titled with the fatal panic's message, the
+/// body holding that panic's entry (the log's last) and the system.
+fn issue(log: &str) -> (String, String) {
+    let entry = log.rfind(&format!("dove {VERSION} panicked at")).map_or(log, |at| &log[at..]).trim_end();
+    let message = entry.lines().find_map(|line| line.strip_prefix("message: ")).unwrap_or("dove closed unexpectedly");
+    let body = format!(
+        "**What you were doing**\n\n\n**The crash**\n```\n{entry}\n```\n\n---\n{}",
+        crate::pages::settings::about::system()
+    );
+    (format!("Crash: {message}"), body)
 }
 
 #[cfg(test)]
@@ -275,5 +307,17 @@ mod tests {
         assert!(text.contains("\nmessage: a forced test panic\n"), "{text}");
         assert!(text.contains("crash.rs:"), "{text}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_crash_issue_holds_the_last_panic_and_is_titled_with_its_message() {
+        let log = format!(
+            "dove {VERSION} panicked at t1 (dove keeps running)\nthread: worker\nmessage: first\nlocation: a.rs:1:1\nbacktrace:\n\n\n\
+             dove {VERSION} panicked at t2 (dove closes)\nthread: main\nmessage: second\nlocation: b.rs:2:2\nbacktrace:\n\n\n"
+        );
+        let (title, body) = issue(&log);
+        assert_eq!(title, "Crash: second");
+        assert!(body.contains("message: second") && !body.contains("message: first"), "{body}");
+        assert!(body.contains(&format!("Dove {VERSION}")), "{body}");
     }
 }

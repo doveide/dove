@@ -26,8 +26,8 @@
 
 pub mod list;
 mod chat;
-mod flow_pick;
-mod model_menu;
+pub(crate) mod flow_pick;
+pub(crate) mod model_menu;
 mod new_task;
 mod no_model;
 mod plan;

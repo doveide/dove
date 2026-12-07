@@ -29,8 +29,6 @@ const MAX_OUTPUT: u64 = 64 * 1024;
 pub struct Toolchain {
     /// "C / C++", "Go" or "Rust".
     pub name: &'static str,
-    /// A file whose icon represents the language (e.g. `main.cpp`).
-    pub icon: PathBuf,
     /// The compiler and its version, e.g. "clang 19.1.7" or "stable 1.91.1 · rustup".
     /// `None` when the compiler was not found.
     pub headline: Option<SharedString>,
@@ -47,8 +45,6 @@ impl Toolchain {
 /// One tool of a toolchain, found or not.
 #[derive(Clone, Debug)]
 pub struct Tool {
-    /// What the tool is for: "Compiler", "Language server", …
-    pub role: &'static str,
     /// The program that was found, or the preferred one when none was.
     pub name: SharedString,
     pub version: Option<SharedString>,
@@ -79,9 +75,9 @@ struct Probe {
     query: Query,
 }
 
-/// A role and the programs that can fill it, in order of preference.
+/// The programs that can fill one role (named in a comment), in order of
+/// preference.
 struct Spec {
-    role: &'static str,
     probes: &'static [Probe],
 }
 
@@ -95,7 +91,6 @@ enum Headline {
 
 struct ChainSpec {
     name: &'static str,
-    icon: &'static str,
     headline: Headline,
     /// The first spec is the compiler.
     specs: &'static [Spec],
@@ -104,11 +99,10 @@ struct ChainSpec {
 static CHAINS: [ChainSpec; 3] = [
     ChainSpec {
         name: "C / C++",
-        icon: "main.cpp",
         headline: Headline::Compiler,
         specs: &[
             Spec {
-                role: "Compiler",
+                // Compiler.
                 probes: &[
                     Probe { program: "clang", query: VERSION_FLAG },
                     Probe { program: "gcc", query: VERSION_FLAG },
@@ -117,23 +111,23 @@ static CHAINS: [ChainSpec; 3] = [
                 ],
             },
             Spec {
-                role: "Build system",
+                // Build system.
                 probes: &[Probe { program: "cmake", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Build runner",
+                // Build runner.
                 probes: &[Probe { program: "ninja", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Language server",
+                // Language server.
                 probes: &[Probe { program: "clangd", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Formatter",
+                // Formatter.
                 probes: &[Probe { program: "clang-format", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Debugger",
+                // Debugger.
                 probes: &[
                     Probe { program: "lldb-dap", query: VERSION_FLAG },
                     Probe { program: "gdb", query: VERSION_FLAG },
@@ -143,50 +137,48 @@ static CHAINS: [ChainSpec; 3] = [
     },
     ChainSpec {
         name: "Go",
-        icon: "main.go",
         headline: Headline::Compiler,
         specs: &[
             Spec {
-                role: "Compiler",
+                // Compiler.
                 probes: &[Probe { program: "go", query: Query::Args(&["version"]) }],
             },
             Spec {
-                role: "Language server",
+                // Language server.
                 probes: &[Probe { program: "gopls", query: Query::Args(&["version"]) }],
             },
             Spec {
-                role: "Formatter",
+                // Formatter.
                 probes: &[Probe { program: "goimports", query: Query::GoModule }],
             },
             Spec {
-                role: "Debugger",
+                // Debugger.
                 probes: &[Probe { program: "dlv", query: Query::Args(&["version"]) }],
             },
         ],
     },
     ChainSpec {
         name: "Rust",
-        icon: "main.rs",
         headline: Headline::Rust,
         specs: &[
             Spec {
-                role: "Compiler",
+                // Compiler.
                 probes: &[Probe { program: "rustc", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Build system",
+                // Build system.
                 probes: &[Probe { program: "cargo", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Toolchain manager",
+                // Toolchain manager.
                 probes: &[Probe { program: "rustup", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Language server",
+                // Language server.
                 probes: &[Probe { program: "rust-analyzer", query: VERSION_FLAG }],
             },
             Spec {
-                role: "Formatter",
+                // Formatter.
                 probes: &[Probe { program: "rustfmt", query: VERSION_FLAG }],
             },
         ],
@@ -223,7 +215,6 @@ pub async fn detect() -> Vec<Toolchain> {
         }
         toolchains.push(Toolchain {
             name: chain.name,
-            icon: PathBuf::from(chain.icon),
             headline: headline(chain.headline, &tools),
             tools,
         });
@@ -371,14 +362,12 @@ fn probe(spec: &Spec, dirs: &[PathBuf], go: Option<&Path>) -> Tool {
                 .and_then(|output| parse_go_module_version(&output.text)),
         };
         return Tool {
-            role: spec.role,
             name: SharedString::new_static(candidate.program),
             version: version.map(SharedString::from),
             path: Some(path),
         };
     }
     Tool {
-        role: spec.role,
         name: SharedString::new_static(spec.probes[0].program),
         version: None,
         path: None,
@@ -674,7 +663,6 @@ mod tests {
     #[test]
     fn headlines() {
         let tool = |name: &'static str, version: Option<&'static str>, found: bool| Tool {
-            role: "Compiler",
             name: name.into(),
             version: version.map(SharedString::new_static),
             path: found.then(|| PathBuf::from(name)),

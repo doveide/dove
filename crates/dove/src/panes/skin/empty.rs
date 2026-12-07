@@ -70,7 +70,7 @@ pub(super) fn render(
         .child(
             div()
                 .flex_none()
-                .h(super::editor_tabs::BAR_HEIGHT)
+                .h(t.editor_bar())
                 .w_full()
                 .bg(t.chrome_bg)
                 .border_b_1()
