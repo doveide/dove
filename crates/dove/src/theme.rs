@@ -359,9 +359,16 @@ pub struct Tokens {
     pub hint_bar_height: Pixels,
     pub settings_sheet_width: Pixels,
     pub settings_sheet_height: Pixels,
+    /// The docks' design sizes (a 1440 × 900 frame), the largest a dock
+    /// takes on its own: smaller windows give it a share of their width
+    /// (height, for the bottom dock) down to its minimum below
+    /// (crate::workspace's `DockRule`).
     pub left_dock_width: Pixels,
     pub right_dock_width: Pixels,
     pub bottom_dock_height: Pixels,
+    pub left_dock_min_width: Pixels,
+    pub right_dock_min_width: Pixels,
+    pub bottom_dock_min_height: Pixels,
 
     // Brand images (asset paths) for this theme's background.
     pub brand_mark: &'static str,
@@ -624,6 +631,9 @@ impl Tokens {
             left_dock_width: px(256.),
             right_dock_width: px(400.),
             bottom_dock_height: px(300.),
+            left_dock_min_width: px(200.),
+            right_dock_min_width: px(280.),
+            bottom_dock_min_height: px(160.),
             brand_mark: "brand/dove-mark-cream.png",
             brand_logo: "brand/dove-logo-cream.png",
             flock_tile: hex(0xd98063),

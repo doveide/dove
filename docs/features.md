@@ -36,6 +36,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   working agent). A dock left without panes goes; with nothing left the window is empty (one
   muted line: "Empty. Add a block from the dock or Ctrl+K."), nothing is put back, and an
   empty layout is restored empty. A block opened or a tab dropped there takes the centre.
+  The docks follow the window: the left takes 18% of its width (200–256 pt), the right 26%
+  (280–400 pt) and the bottom 28% of its height (160–300 pt); a dock you drag keeps its share
+  of the window as it resizes. When the centre would get narrower than 480 pt (640 pt with a
+  watch view in it), the side dock used least recently closes to its chip in the flight bar,
+  and reopens once the window has room again; one you closed yourself stays closed.
 - **Views** — each project has a code view (the layout above, saved per folder) and
   full-window views for the big tools: **Git** (History, Changes and Stack), **Flow** (the
   board and its card pane), **Profiler** (Profile, Top functions and Source) and

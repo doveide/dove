@@ -108,6 +108,23 @@ const ORCHESTRATION_WORKERS_HEIGHT: Pixels = px(500.);
 const ORCHESTRATION_NEEDS_HEIGHT: Pixels = px(266.);
 /// Needs you beside a Flock flow's live run: the canvas takes the rest.
 const ORCHESTRATION_FLOW_NEEDS_WIDTH: Pixels = px(340.);
+/// The design frames' window width, which the sizes above are for.
+const FRAME_WIDTH: Pixels = px(1440.);
+/// The share of the window's width (height, for the bottom dock) a dock
+/// takes while the user hasn't dragged it, held between its theme's
+/// minimum and design size (see [`DockRule`]).
+const LEFT_DOCK_SHARE: f32 = 0.18;
+const RIGHT_DOCK_SHARE: f32 = 0.26;
+const BOTTOM_DOCK_SHARE: f32 = 0.28;
+/// The narrowest the code view's centre gets before a side dock closes to
+/// make room ([`fit_sides`]); wider with a watch view in it, whose columns
+/// need it.
+const CENTRE_FLOOR: Pixels = px(480.);
+const WATCH_CENTRE_FLOOR: Pixels = px(640.);
+/// The side docks, which close to keep the centre's floor.
+const SIDES: [DockPlacement; 2] = [DockPlacement::Left, DockPlacement::Right];
+/// The docks sized against the window.
+const DOCKS: [DockPlacement; 3] = [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom];
 /// A crumb click this soon after its popover closed (the press outside the
 /// popover closed it) closes rather than reopens it.
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
@@ -170,6 +187,164 @@ struct Block {
 /// bar its slide animation) when tabs move or switch.
 fn chip_id(node: NodeId) -> EntityId {
     EntityId::from(node.as_u64())
+}
+
+/// A design frame's `size` in a window `width` across: scaled down with a
+/// window narrower than the frame. A split whose every slot has its frame
+/// size rescales by itself; a slot beside one left to flex needs this.
+fn frame_size(size: Pixels, width: Pixels) -> Pixels {
+    size * (width / FRAME_WIDTH).min(1.)
+}
+
+/// How a dock is sized against the window while the user hasn't dragged
+/// it: `share` of the window's width (height, for the bottom dock), held
+/// between `min` and `max` (the design frame's size).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DockRule {
+    min: Pixels,
+    share: f32,
+    max: Pixels,
+}
+
+impl DockRule {
+    fn of(placement: DockPlacement, t: &theme::Tokens) -> Option<Self> {
+        let (min, share, max) = match placement {
+            DockPlacement::Left => (t.left_dock_min_width, LEFT_DOCK_SHARE, t.left_dock_width),
+            DockPlacement::Right => (t.right_dock_min_width, RIGHT_DOCK_SHARE, t.right_dock_width),
+            DockPlacement::Bottom => (t.bottom_dock_min_height, BOTTOM_DOCK_SHARE, t.bottom_dock_height),
+            DockPlacement::Center => return None,
+        };
+        Some(Self { min, share, max })
+    }
+
+    /// The dock's size in a window `extent` along its axis: the share the
+    /// user `dragged` it to, or the rule's.
+    fn size(self, extent: Pixels, dragged: Option<f32>) -> Pixels {
+        match dragged {
+            Some(share) => extent * share,
+            None => (extent * self.share).max(self.min).min(self.max),
+        }
+    }
+
+    /// Whether the rule could have given `size`. A restored dock at such a
+    /// size follows the window; one outside the range was dragged there.
+    fn fits(self, size: Pixels) -> bool {
+        size >= self.min - px(0.5) && size <= self.max + px(0.5)
+    }
+}
+
+/// The window's extent along a dock's axis: its height for the bottom dock,
+/// its width for the others.
+fn extent(placement: DockPlacement, window: Size<Pixels>) -> Pixels {
+    match placement {
+        DockPlacement::Bottom => window.height,
+        _ => window.width,
+    }
+}
+
+/// A side dock as [`fit_sides`] weighs it.
+#[derive(Clone, Copy, Debug)]
+struct SideDock {
+    placement: DockPlacement,
+    size: Pixels,
+    open: bool,
+    /// Closed by [`fit_sides`] rather than by the user: it comes back when
+    /// there is room.
+    collapsed: bool,
+    /// When it was last used, as a count: higher is later.
+    used: u64,
+}
+
+/// The side docks to close (`false`) or reopen (`true`) so the centre keeps
+/// at least `floor` of `width`, the dock area's width. The dock used least
+/// recently closes first (the right, the wider, when neither was used), and
+/// the next only when that is not enough; a dock that still fits once the
+/// other closed stays open. The one used most recently comes back first,
+/// once the centre keeps its floor with it. A dock the user closed stays
+/// closed.
+fn fit_sides(width: Pixels, floor: Pixels, sides: &[SideDock]) -> Vec<(DockPlacement, bool)> {
+    let mut centre = sides
+        .iter()
+        .filter(|side| side.open)
+        .fold(width, |centre, side| centre - side.size);
+    let mut by_use: Vec<&SideDock> = sides.iter().collect();
+    by_use.sort_by_key(|side| (side.used, side.placement == DockPlacement::Left));
+    let mut changes = Vec::new();
+    if centre < floor {
+        let mut closing = Vec::new();
+        for side in by_use.into_iter().filter(|side| side.open) {
+            if centre >= floor {
+                break;
+            }
+            centre += side.size;
+            closing.push(side);
+        }
+        // Closing the second may have been enough on its own.
+        let mut kept = Vec::new();
+        for side in closing.iter().rev() {
+            if centre - side.size >= floor {
+                centre -= side.size;
+                kept.push(side.placement);
+            }
+        }
+        changes.extend(
+            closing
+                .into_iter()
+                .filter(|side| !kept.contains(&side.placement))
+                .map(|side| (side.placement, false)),
+        );
+    } else {
+        for side in by_use.into_iter().rev().filter(|side| !side.open && side.collapsed) {
+            if centre - side.size >= floor {
+                centre -= side.size;
+                changes.push((side.placement, true));
+            }
+        }
+    }
+    changes
+}
+
+/// The narrowest `dock`'s centre should get: [`WATCH_CENTRE_FLOOR`] with a
+/// watch view in it.
+fn centre_floor(dock: &DockArea) -> Pixels {
+    let watching = dock.layout(DockPlacement::Center).is_some_and(|tree| {
+        tree.panels().any(|id| {
+            dock.panel(id)
+                .is_some_and(|panel| panel.view().entity_type() == std::any::TypeId::of::<WatchPanel>())
+        })
+    });
+    if watching { WATCH_CENTRE_FLOOR } else { CENTRE_FLOOR }
+}
+
+/// How the code view's docks follow the window (see
+/// [`Workspace::fit_docks`]).
+#[derive(Default)]
+struct DockFit {
+    /// The window size the docks were last fitted to; none before the
+    /// first fit.
+    window: Option<Size<Pixels>>,
+    /// The share of the window the user dragged a dock to, kept as the
+    /// window changes; the other docks follow their [`DockRule`].
+    dragged: HashMap<DockPlacement, f32>,
+    /// The size each dock was last given: one found at another was dragged.
+    applied: HashMap<DockPlacement, Pixels>,
+    /// Side docks closed to keep the centre's floor, which reopen when the
+    /// window has room again.
+    collapsed: Vec<DockPlacement>,
+    /// When each side dock was last used (focused or opened).
+    used: HashMap<DockPlacement, u64>,
+    clock: u64,
+    /// The side docks open at the last look.
+    open: Vec<DockPlacement>,
+    /// The centre's floor at the last fit.
+    floor: Pixels,
+}
+
+impl DockFit {
+    fn touch(&mut self, placement: DockPlacement) {
+        self.clock += 1;
+        self.used.insert(placement, self.clock);
+    }
 }
 
 /// The tab a block shows in place of `panel`: the displayed tab of the
@@ -610,6 +785,8 @@ pub struct Workspace {
     blank: bool,
     /// The files that were in front, for Back and Forward.
     history: History,
+    /// How the code view's docks follow the window.
+    dock_fit: DockFit,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -795,6 +972,12 @@ impl Workspace {
                     this.focus_handle.focus(window, cx)
                 }
             }),
+            // The docks follow the window's size (not its position).
+            cx.observe_window_bounds(window, |this, window, cx| {
+                if this.dock_fit.window.is_some_and(|size| size != window.viewport_size()) {
+                    this.fit_docks(window, cx);
+                }
+            }),
         ];
 
         let on_bell: Rc<dyn Fn(&mut App)> = {
@@ -857,6 +1040,7 @@ impl Workspace {
             save_task: None,
             blank,
             history: History::default(),
+            dock_fit: DockFit::default(),
             _subscriptions: subscriptions,
         };
         if !blank {
@@ -944,8 +1128,137 @@ impl Workspace {
             self.layout_changed(window, cx);
         }
         if *dock == self.views.code().dock {
+            self.code_docks_changed(window, cx);
             self.schedule_save(window, cx);
         }
+    }
+
+    // Fitting the docks to the window.
+
+    /// The size a dock of the shown view starts at in this window: the share
+    /// the user dragged it to, or its [`DockRule`]'s.
+    fn dock_start_size(&self, placement: DockPlacement, window: &Window, cx: &App) -> Option<Pixels> {
+        let rule = DockRule::of(placement, &tokens(cx))?;
+        let dragged = self.dock_fit.dragged.get(&placement).copied();
+        Some(rule.size(extent(placement, window.viewport_size()), dragged))
+    }
+
+    /// Take a restored layout's dock sizes as the user's: a size its
+    /// [`DockRule`] could have given follows the window from now on, one
+    /// outside the rule's range was dragged there and is kept as that share
+    /// of this window.
+    fn adopt_dock_sizes(&mut self, window: &Window, cx: &App) {
+        let t = tokens(cx);
+        let viewport = window.viewport_size();
+        let dock = self.views.code().dock.read(cx);
+        self.dock_fit.dragged.clear();
+        self.dock_fit.applied.clear();
+        for placement in DOCKS {
+            if let (Some(rule), Some(size)) = (DockRule::of(placement, &t), dock.dock_size(placement))
+                && !rule.fits(size)
+            {
+                self.dock_fit.dragged.insert(placement, size / extent(placement, viewport));
+            }
+        }
+    }
+
+    /// Fit the code view's docks to the window: each to its size in it
+    /// ([`Self::dock_start_size`], after keeping the share of a dock the
+    /// user dragged since the last fit), then close the least recently used
+    /// side dock while the centre is under its floor, or reopen one closed
+    /// that way once there is room again ([`fit_sides`]). A closed side dock
+    /// stays a chip in the flight bar, which opens it.
+    fn fit_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blank {
+            return;
+        }
+        let viewport = window.viewport_size();
+        let gap = tokens(cx).pane_gap;
+        let dock = self.views.code().dock.clone();
+        // A drag happened in the window of the last fit.
+        if let Some(before) = self.dock_fit.window {
+            let area = dock.read(cx);
+            for placement in DOCKS {
+                if let (Some(applied), Some(size)) =
+                    (self.dock_fit.applied.get(&placement).copied(), area.dock_size(placement))
+                    && (size - applied).abs() > px(0.5)
+                {
+                    self.dock_fit.dragged.insert(placement, size / extent(placement, before));
+                }
+            }
+        }
+        let sizes: Vec<(DockPlacement, Pixels)> = DOCKS
+            .into_iter()
+            .filter_map(|placement| Some((placement, self.dock_start_size(placement, window, cx)?)))
+            .collect();
+        let floor = centre_floor(dock.read(cx));
+        let fit = &mut self.dock_fit;
+        dock.update(cx, |area, cx| {
+            for (placement, size) in sizes {
+                area.set_dock_size(placement, size, window, cx);
+                // gpui-kit holds a dock at its minimum.
+                if let Some(size) = area.dock_size(placement) {
+                    fit.applied.insert(placement, size);
+                }
+            }
+            // A dock reopened by the user, or gone, is theirs again.
+            fit.collapsed
+                .retain(|placement| area.has_dock(*placement) && !area.is_dock_open(*placement));
+            let sides: Vec<SideDock> = SIDES
+                .into_iter()
+                .filter(|placement| area.has_dock(*placement) && !area.is_empty(*placement, cx))
+                .filter_map(|placement| {
+                    Some(SideDock {
+                        placement,
+                        size: area.dock_size(placement)?,
+                        open: area.is_dock_open(placement),
+                        collapsed: fit.collapsed.contains(&placement),
+                        used: fit.used.get(&placement).copied().unwrap_or(0),
+                    })
+                })
+                .collect();
+            // The dock area sits inside half a pane gap on either side.
+            for (placement, open) in fit_sides(viewport.width - gap, floor, &sides) {
+                area.toggle_dock(placement, window, cx);
+                if open {
+                    fit.collapsed.retain(|side| *side != placement);
+                } else {
+                    fit.collapsed.push(placement);
+                }
+            }
+            fit.open = SIDES.into_iter().filter(|placement| area.is_dock_open(*placement)).collect();
+        });
+        self.dock_fit.window = Some(viewport);
+        self.dock_fit.floor = floor;
+    }
+
+    /// The code view's layout changed: a side dock that opened counts as
+    /// used, and the docks are fitted again when one opened (another may
+    /// have to make room) or the centre's floor changed (a watch view came
+    /// or went).
+    fn code_docks_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Not fitted yet: the layout is still being restored.
+        if self.dock_fit.window.is_none() {
+            return;
+        }
+        let area = self.views.code().dock.read(cx);
+        let open: Vec<DockPlacement> = SIDES.into_iter().filter(|placement| area.is_dock_open(*placement)).collect();
+        let opened: Vec<DockPlacement> = open
+            .iter()
+            .copied()
+            .filter(|placement| !self.dock_fit.open.contains(placement))
+            .collect();
+        let floor = centre_floor(area);
+        self.dock_fit.open = open;
+        // A dock made again starts at its own size, not a drag of the last.
+        self.dock_fit.applied.retain(|placement, _| area.has_dock(*placement));
+        if opened.is_empty() && floor == self.dock_fit.floor {
+            return;
+        }
+        for placement in opened {
+            self.dock_fit.touch(placement);
+        }
+        self.fit_docks(window, cx);
     }
 
     /// The shown view, for the automation harness's `state`.
@@ -1218,6 +1531,7 @@ impl Workspace {
         match loaded {
             Some(state) => {
                 self.last_saved = Some(state);
+                self.adopt_dock_sizes(window, cx);
                 self.drop_tool_panes(window, cx);
                 self.apply_files_drawer_setting(window, cx);
             }
@@ -1229,16 +1543,16 @@ impl Workspace {
                 dock.set_dock_collapsible(placement, true, window, cx);
             }
         });
+        self.fit_docks(window, cx);
         // Also takes away docks a layout was saved with empty.
         self.layout_changed(window, cx);
     }
 
-    /// Replace every pane of the code view with the default arrangement.
-    /// The explorer is docked on the left only while the files drawer is
-    /// pinned.
+    /// Replace every pane of the code view with the default arrangement,
+    /// its docks at their [`DockRule`] sizes for the window. The explorer is
+    /// docked on the left only while the files drawer is pinned.
     pub fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let t = tokens(cx);
         let deps = self.deps();
         let root = self.root(cx);
 
@@ -1291,10 +1605,12 @@ impl Workspace {
                 window,
                 cx,
             );
-            dock.set_dock_size(DockPlacement::Left, t.left_dock_width, window, cx);
-            dock.set_dock_size(DockPlacement::Right, t.right_dock_width, window, cx);
-            dock.set_dock_size(DockPlacement::Bottom, t.bottom_dock_height, window, cx);
         });
+        // Dragged sizes go with the layout; the docks closed for room stay
+        // closed until there is some.
+        self.dock_fit.dragged.clear();
+        self.dock_fit.applied.clear();
+        self.fit_docks(window, cx);
         self.save_layout_now(cx);
         self.layout_changed(window, cx);
     }
@@ -1601,12 +1917,19 @@ impl Workspace {
                 panel
                     .focus_handle(cx)
                     .contains_focused(window, cx)
-                    .then(|| (block.node, panel.view()))
+                    .then(|| (block.node, block.active, panel.view()))
             })
         };
-        let Some((node, view)) = hit else {
+        let Some((node, active, view)) = hit else {
             return false;
         };
+        // A side dock in use is the last to close for room.
+        if self.dock_area == self.views.code().dock
+            && let Some((placement, _)) = self.locate(active, cx)
+            && SIDES.contains(&placement)
+        {
+            self.dock_fit.touch(placement);
+        }
         if let Ok(file) = view.clone().downcast::<FilePanel>() {
             self.set_active_file(&file, cx);
         } else if let Ok(terminal) = view.downcast::<TerminalPanel>() {
@@ -2299,7 +2622,10 @@ impl Workspace {
                         .active_index(0),
                     None,
                 )
-                .child(DockLayout::tabs().panel_view(panel_handle(needs), cx), Some(ORCHESTRATION_FLOW_NEEDS_WIDTH + gap))
+                .child(
+                    DockLayout::tabs().panel_view(panel_handle(needs), cx),
+                    Some(frame_size(ORCHESTRATION_FLOW_NEEDS_WIDTH, window.viewport_size().width) + gap),
+                )
         } else {
             let workers = cx.new(|cx| WorkersPanel::new(deps, Some(orchestration), cx));
             DockLayout::h_split()
@@ -2658,12 +2984,8 @@ impl Workspace {
             return;
         }
         let id = panel.panel_id(cx);
-        let size = match placement {
-            DockPlacement::Left => Some(tokens(cx).left_dock_width),
-            DockPlacement::Right => Some(tokens(cx).right_dock_width),
-            DockPlacement::Bottom => Some(tokens(cx).bottom_dock_height),
-            DockPlacement::Center => None,
-        };
+        // Seeds a dock the panel creates; one already there keeps its size.
+        let size = self.dock_start_size(placement, window, cx);
         let focus = panel.focus_handle(cx);
         self.dock_area.update(cx, |dock, cx| {
             dock.add_panel_view(panel, placement, size, window, cx);
@@ -3095,7 +3417,7 @@ impl Workspace {
     /// or (after it was closed) a new one split off to the right of the
     /// board `beside`, in the Flow view.
     pub fn open_flow_card(&mut self, beside: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let width = FLOW_CARD_WIDTH + tokens(cx).pane_gap;
+        let width = frame_size(FLOW_CARD_WIDTH, window.viewport_size().width) + tokens(cx).pane_gap;
         self.with_view(ViewKind::Flow, window, cx, |this, window, cx| {
             if !this.panels_of::<FlowCardPanel>(cx).is_empty() {
                 return;
@@ -4401,6 +4723,76 @@ mod tests {
         assert_eq!(chips[3].2.as_deref(), Some("Flock #2"));
         assert_eq!(agent_tooltip("Flock", "Fix the queue").as_ref(), "Flock · Fix the queue");
         assert_eq!(agent_tooltip("Flock", "Flock").as_ref(), "Flock");
+    }
+
+    #[test]
+    fn docks_take_a_share_of_the_window_between_their_bounds() {
+        let t = theme::Tokens::dusk();
+        let left = DockRule::of(DockPlacement::Left, &t).unwrap();
+        let right = DockRule::of(DockPlacement::Right, &t).unwrap();
+        let bottom = DockRule::of(DockPlacement::Bottom, &t).unwrap();
+        assert_eq!(DockRule::of(DockPlacement::Center, &t), None);
+        // The 14" MacBook of #145: 1392 × 904.
+        assert!((left.size(px(1392.), None) - px(250.56)).abs() < px(0.01));
+        assert!((right.size(px(1392.), None) - px(361.92)).abs() < px(0.01));
+        assert!((bottom.size(px(904.), None) - px(253.12)).abs() < px(0.01));
+        // Never under the minimum, never over the design size.
+        assert_eq!(left.size(px(720.), None), px(200.));
+        assert_eq!(right.size(px(720.), None), px(280.));
+        assert_eq!(bottom.size(px(480.), None), px(160.));
+        assert_eq!(left.size(px(2560.), None), px(256.));
+        assert_eq!(right.size(px(2560.), None), px(400.));
+        assert_eq!(bottom.size(px(1440.), None), px(300.));
+        // A dragged dock keeps its share of the window, past the bounds.
+        assert_eq!(left.size(px(2000.), Some(0.25)), px(500.));
+        assert_eq!(left.size(px(1000.), Some(0.25)), px(250.));
+        // A restored size the rule could have given follows the window.
+        assert!(left.fits(px(256.)) && right.fits(px(400.)) && bottom.fits(px(300.)));
+        assert!(!left.fits(px(320.)) && !right.fits(px(240.)));
+    }
+
+    #[test]
+    fn the_least_recently_used_side_dock_closes_for_the_centre() {
+        let side = |placement, size: f32, open, collapsed, used| SideDock {
+            placement,
+            size: px(size),
+            open,
+            collapsed,
+            used,
+        };
+        let (left, right) = (DockPlacement::Left, DockPlacement::Right);
+        // Room for both: nothing changes.
+        let both = [side(left, 250., true, false, 0), side(right, 360., true, false, 0)];
+        assert!(fit_sides(px(1376.), WATCH_CENTRE_FLOOR, &both).is_empty());
+        // Neither used: the right, the wider, goes.
+        assert_eq!(fit_sides(px(1000.), WATCH_CENTRE_FLOOR, &both), [(right, false)]);
+        // The right used last: the left goes, and then the right too when
+        // that is not enough.
+        let used = [side(left, 200., true, false, 1), side(right, 280., true, false, 2)];
+        assert_eq!(fit_sides(px(1000.), WATCH_CENTRE_FLOOR, &used), [(left, false)]);
+        assert_eq!(fit_sides(px(600.), CENTRE_FLOOR, &used), [(left, false), (right, false)]);
+        // The right's closing is enough on its own: the left stays.
+        assert_eq!(fit_sides(px(704.), CENTRE_FLOOR, &used), [(right, false)]);
+        // Growing back, the one used last returns first, each only once the
+        // centre keeps its floor with it.
+        let closed = [side(left, 200., false, true, 1), side(right, 280., false, true, 2)];
+        assert!(fit_sides(px(600.), CENTRE_FLOOR, &closed).is_empty());
+        assert_eq!(fit_sides(px(800.), CENTRE_FLOOR, &closed), [(right, true)]);
+        assert_eq!(fit_sides(px(704.), CENTRE_FLOOR, &closed), [(left, true)]);
+        assert_eq!(fit_sides(px(1000.), CENTRE_FLOOR, &closed), [(right, true), (left, true)]);
+        // A dock the user closed stays closed.
+        let theirs = [side(left, 200., false, false, 1), side(right, 280., true, false, 2)];
+        assert!(fit_sides(px(1600.), CENTRE_FLOOR, &theirs).is_empty());
+        // What closed at a width does not reopen at the same width.
+        let after = [side(left, 200., false, true, 1), side(right, 280., true, false, 2)];
+        assert!(fit_sides(px(1000.), WATCH_CENTRE_FLOOR, &after).is_empty());
+    }
+
+    #[test]
+    fn frame_sizes_shrink_with_a_narrower_window() {
+        assert_eq!(frame_size(px(452.), px(1440.)), px(452.));
+        assert_eq!(frame_size(px(452.), px(2880.)), px(452.));
+        assert_eq!(frame_size(px(340.), px(720.)), px(170.));
     }
 
     use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
