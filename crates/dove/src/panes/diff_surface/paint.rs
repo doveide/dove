@@ -516,6 +516,10 @@ impl DiffSurface {
                             blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
                         }
                     }
+                    ItemKind::Strip(row) => {
+                        let element = self.change_strip(place, *row, cx);
+                        blocks.push(Placed { element, x: 0., y: screen(item_top), width, height: item.height as f32, moving: moving(item_top) });
+                    }
                 }
                 index += 1;
             }
