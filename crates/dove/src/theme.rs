@@ -369,6 +369,9 @@ pub struct Tokens {
     pub left_dock_min_width: Pixels,
     pub right_dock_min_width: Pixels,
     pub bottom_dock_min_height: Pixels,
+    /// The widest a transcript's text runs (the watch view's agent block):
+    /// past it the column centres, so lines stay readable on a wide window.
+    pub reading_width: Pixels,
 
     // Brand images (asset paths) for this theme's background.
     pub brand_mark: &'static str,
@@ -394,6 +397,16 @@ pub struct Tokens {
     /// Project avatar tiles (the top strip's project pills, the Projects
     /// sheet, All projects): the same eight hues in every theme.
     pub avatars: [Hsla; 8],
+
+    // Controls of a view's toolbars (the watch view's): its ghost buttons,
+    // toggles and segmented controls share one height, icon and label size
+    // (and [`Tokens::radius_control`]), so they line up and can't drift.
+    pub control_height: Pixels,
+    pub control_icon_size: Pixels,
+    pub control_text_size: Pixels,
+    /// The one header row of a view with columns (the watch view's): each
+    /// column's header lines up in it.
+    pub view_header_height: Pixels,
 }
 
 fn hex(value: u32) -> Hsla {
@@ -634,6 +647,7 @@ impl Tokens {
             left_dock_min_width: px(200.),
             right_dock_min_width: px(280.),
             bottom_dock_min_height: px(160.),
+            reading_width: px(720.),
             brand_mark: "brand/dove-mark-cream.png",
             brand_logo: "brand/dove-logo-cream.png",
             flock_tile: hex(0xd98063),
@@ -658,6 +672,10 @@ impl Tokens {
                 hex(0x7e9a7a),
                 hex(0xb4483a),
             ],
+            control_height: px(26.),
+            control_icon_size: px(14.),
+            control_text_size: px(12.),
+            view_header_height: px(44.),
         }
     }
 
