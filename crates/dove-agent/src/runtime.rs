@@ -264,6 +264,10 @@ impl Shared {
                 _ => {}
             }
         }
+        // Settings › Tools and MCP servers › Browser off: agents go without it.
+        if self.hooks.tools.is_none() && !self.live.read().unwrap_or_else(PoisonError::into_inner).browser {
+            tools.retain(|tool| tool.spec().name != "browser");
+        }
         tools
     }
 
@@ -456,6 +460,7 @@ impl Shared {
             return (state.generation, warning);
         }
         settings.apply(&state.overrides);
+        crate::privacy::set_patterns(&settings.never_send);
         *self.live.write().unwrap_or_else(PoisonError::into_inner) = settings;
         state.generation += 1;
         (state.generation, None)
@@ -624,6 +629,14 @@ pub(crate) struct Settings {
     pub edit_diagnostics: bool,
     /// `tools.editMode`: which format `edit` describes first.
     pub edit_mode: EditMode,
+    /// `privacy.neverSend`: files no model reads ([`crate::privacy`]).
+    pub never_send: Vec<String>,
+    /// `privacy.fileList`: a session's first message opens with the
+    /// project's digest (its file list and manifests); on unless `false`.
+    pub file_list: bool,
+    /// `tools.browser`: agents get the built-in `browser` tool; on unless
+    /// `false`.
+    pub browser: bool,
 }
 
 impl Default for Settings {
@@ -641,6 +654,9 @@ impl Default for Settings {
             computer_heads_up: true,
             edit_diagnostics: true,
             edit_mode: EditMode::Auto,
+            never_send: crate::privacy::DEFAULT_NEVER_SEND.iter().map(|pattern| (*pattern).to_owned()).collect(),
+            file_list: true,
+            browser: true,
         }
     }
 }
@@ -688,6 +704,7 @@ impl Settings {
                 }
             }
         }
+        settings.approval.rules = crate::permissions::Rules::from_json(approvals);
         if let Some(compaction) = value.get("compaction") {
             let number = |key: &str| compaction.get(key).and_then(Value::as_u64);
             let c = &mut settings.compaction;
@@ -719,6 +736,15 @@ impl Settings {
         }
         if let Some(mode) = value.pointer("/tools/editMode").and_then(Value::as_str).and_then(EditMode::parse) {
             settings.edit_mode = mode;
+        }
+        if let Some(list) = value.pointer("/privacy/neverSend").and_then(Value::as_array) {
+            settings.never_send = list.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        }
+        if let Some(on) = value.pointer("/tools/browser").and_then(Value::as_bool) {
+            settings.browser = on;
+        }
+        if let Some(on) = value.pointer("/privacy/fileList").and_then(Value::as_bool) {
+            settings.file_list = on;
         }
         settings
     }
@@ -758,6 +784,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
     };
     let stamp = config_stamp(&deps.agent_dir);
     let (mut settings, settings_warning) = Settings::load(&deps.agent_dir);
+    crate::privacy::set_patterns(&settings.never_send);
     settings.apply(&deps.overrides);
     let agents = discover_agents(&options.cwd, &deps.agent_dir);
     let flows = FlowInputs {

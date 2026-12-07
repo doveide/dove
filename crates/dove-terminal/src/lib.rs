@@ -12,6 +12,7 @@ mod shell;
 
 use std::{
     borrow::Cow,
+    collections::HashMap,
     ops::Range,
     path::PathBuf,
     rc::Rc,
@@ -32,7 +33,7 @@ use alacritty_terminal::{
     sync::FairMutex,
     term::{Config, TermMode, cell::Flags},
     tty,
-    vte::ansi::{CursorShape, Processor},
+    vte::ansi::{CursorShape, CursorStyle, Processor},
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
@@ -140,6 +141,100 @@ pub struct TerminalStyle {
     pub palette: TerminalPalette,
 }
 
+/// The cursor a shell gets unless its program asks for another.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalCursor {
+    #[default]
+    Block,
+    Bar,
+    Underline,
+}
+
+/// How a terminal behaves (dove's Settings › Terminal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalOptions {
+    /// Lines of scrollback kept; older output is dropped.
+    pub scrollback: usize,
+    pub cursor: TerminalCursor,
+    /// A finished mouse selection goes to the clipboard at once.
+    pub copy_on_select: bool,
+    /// Ctrl+click (Cmd+click on macOS) on a link opens it.
+    pub open_links: bool,
+}
+
+impl Default for TerminalOptions {
+    fn default() -> Self {
+        Self { scrollback: SCROLLBACK_LINES, cursor: TerminalCursor::Block, copy_on_select: false, open_links: true }
+    }
+}
+
+impl TerminalOptions {
+    fn config(&self) -> Config {
+        let shape = match self.cursor {
+            TerminalCursor::Block => CursorShape::Block,
+            TerminalCursor::Bar => CursorShape::Beam,
+            TerminalCursor::Underline => CursorShape::Underline,
+        };
+        Config {
+            scrolling_history: self.scrollback,
+            default_cursor_style: CursorStyle { shape, blinking: false },
+            ..Config::default()
+        }
+    }
+}
+
+/// The link at `column` of a row whose cells hold `cells`: a URL
+/// (`http://`, `https://`, `file://`) running through that column, up to the
+/// first space or quote, without the punctuation that usually ends a
+/// sentence or closes brackets around it.
+fn url_at(cells: &[char], column: usize) -> Option<String> {
+    const SCHEMES: [&str; 3] = ["https://", "http://", "file://"];
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\0');
+    let mut start = column.min(cells.len());
+    while start > 0 && !ends(cells[start - 1]) {
+        start -= 1;
+    }
+    let mut end = column;
+    while end < cells.len() && !ends(cells[end]) {
+        end += 1;
+    }
+    if column >= end {
+        return None;
+    }
+    let word: String = cells[start..end].iter().collect();
+    let at = SCHEMES.iter().filter_map(|scheme| word.find(scheme)).min()?;
+    // The scheme must start at or before the clicked column.
+    if start + word[..at].chars().count() > column {
+        return None;
+    }
+    let mut url = &word[at..];
+    loop {
+        let trimmed = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        let trimmed = match trimmed.chars().last() {
+            Some(close @ (')' | ']' | '}')) => {
+                let open = match close {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                if trimmed.matches(close).count() > trimmed.matches(open).count() {
+                    &trimmed[..trimmed.len() - 1]
+                } else {
+                    trimmed
+                }
+            }
+            _ => trimmed,
+        };
+        if trimmed.len() == url.len() {
+            break;
+        }
+        url = trimmed;
+    }
+    let first = start + word[..at].chars().count();
+    let real = SCHEMES.iter().all(|scheme| url.len() > scheme.len() || !url.starts_with(scheme));
+    (real && column < first + url.chars().count()).then(|| url.to_owned())
+}
+
 /// Forwards alacritty's events onto an async channel read on the GPUI thread.
 #[derive(Clone)]
 struct Listener {
@@ -241,6 +336,11 @@ pub struct TerminalView {
     pending_selection_start: Option<(AlacPoint, Side)>,
     /// Sub-line scroll remainder from precise (pixel) wheel deltas.
     scroll_remainder: f32,
+    /// Scrollback, cursor, copy on select, links ([`Self::set_options`]).
+    options: TerminalOptions,
+    /// The process id of the program a PTY of the view's own runs; `None`
+    /// for a stream, or when the system didn't say.
+    pid: Option<u32>,
     _events: Task<()>,
 }
 
@@ -265,6 +365,19 @@ impl TerminalView {
         style: TerminalStyle,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
+        Self::spawn_program_with_env(program, args, working_directory, HashMap::new(), style, cx)
+    }
+
+    /// [`Self::spawn_program`], with `env` added to the program's
+    /// environment.
+    pub fn spawn_program_with_env(
+        program: String,
+        args: Vec<String>,
+        working_directory: Option<PathBuf>,
+        env: HashMap<String, String>,
+        style: TerminalStyle,
+        cx: &mut App,
+    ) -> anyhow::Result<Entity<Self>> {
         tty::setup_env();
 
         let grid_size = GridSize {
@@ -281,7 +394,7 @@ impl TerminalView {
             shell: Some(tty::Shell::new(program, args)),
             working_directory: working_directory.clone(),
             drain_on_exit: true,
-            env: Default::default(),
+            env,
             #[cfg(windows)]
             escape_args: true,
         };
@@ -292,6 +405,10 @@ impl TerminalView {
             cell_height: 16,
         };
         let pty = tty::new(&options, window_size, 0)?;
+        #[cfg(windows)]
+        let pid = pty.child_watcher().pid().map(std::num::NonZeroU32::get);
+        #[cfg(unix)]
+        let pid = Some(pty.child().id());
 
         let (events_tx, events_rx) = smol::channel::unbounded();
         let listener = Listener::new(events_tx);
@@ -304,7 +421,9 @@ impl TerminalView {
         let notifier = Notifier(event_loop.channel());
         event_loop.spawn();
 
-        Ok(Self::build(term, PtyLink::Local(notifier), events_rx, shell_name, working_directory, grid_size, style, cx))
+        let view = Self::build(term, PtyLink::Local(notifier), events_rx, shell_name, working_directory, grid_size, style, cx);
+        view.update(cx, |view, _| view.pid = pid);
+        Ok(view)
     }
 
     /// Attach a view to a PTY owned elsewhere: `events` delivers its output
@@ -411,6 +530,8 @@ impl TerminalView {
                 started: std::time::Instant::now(),
                 pending_selection_start: None,
                 scroll_remainder: 0.,
+                options: TerminalOptions::default(),
+                pid: None,
                 _events: events,
             }
         })
@@ -428,6 +549,12 @@ impl TerminalView {
 
     pub fn working_directory(&self) -> Option<&PathBuf> {
         self.working_directory.as_ref()
+    }
+
+    /// The process id of the program the view's own PTY runs (`None` for a
+    /// stream: its program runs elsewhere).
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
     }
 
     /// The exit code once the shell has exited.
@@ -460,6 +587,32 @@ impl TerminalView {
     /// hide the cursor, or take them and show it again.
     pub fn set_read_only(&mut self, read_only: bool) {
         self.read_only = read_only;
+    }
+
+    /// Behave as `options` say from now on: scrollback, the cursor, copying
+    /// a selection, opening links.
+    pub fn set_options(&mut self, options: TerminalOptions, cx: &mut Context<Self>) {
+        if self.options != options {
+            self.options = options;
+            self.term.lock().set_options(options.config());
+            cx.notify();
+        }
+    }
+
+    /// The link under grid `point`: the program's own (OSC 8), or a URL
+    /// written in the text.
+    fn link_at(&self, point: AlacPoint) -> Option<String> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        if point.line < grid.topmost_line() || point.line > grid.bottommost_line() {
+            return None;
+        }
+        let row = &grid[point.line];
+        if let Some(link) = row[point.column].hyperlink() {
+            return Some(link.uri().to_owned());
+        }
+        let cells: Vec<char> = (0..grid.columns()).map(|column| row[Column(column)].c).collect();
+        url_at(&cells, point.column.0)
     }
 
     /// Draw the lines that report a failure ([`is_failure_line`]) in
@@ -562,6 +715,19 @@ impl TerminalView {
         }
         lines.reverse();
         lines
+    }
+
+    /// The text on the cursor's row before the cursor, without trailing
+    /// spaces: a shell waiting for a command shows its prompt there (and
+    /// what was typed after it); while a command runs it is mostly empty.
+    pub fn cursor_line(&self) -> String {
+        let term = self.term.lock();
+        let point = term.grid().cursor.point;
+        if point.column.0 == 0 {
+            return String::new();
+        }
+        let end = AlacPoint::new(point.line, Column(point.column.0 - 1));
+        term.bounds_to_string(AlacPoint::new(point.line, Column(0)), end).trim_end().to_string()
     }
 
     /// Write raw bytes to the shell.
@@ -773,6 +939,13 @@ impl TerminalView {
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
         let (point, side) = self.grid_point(event.position);
+        if self.options.open_links
+            && event.modifiers.secondary(cx)
+            && let Some(link) = self.link_at(point)
+        {
+            cx.open_url(&link);
+            return;
+        }
         let ty = match event.click_count {
             2 => SelectionType::Semantic,
             3 => SelectionType::Lines,
@@ -809,8 +982,12 @@ impl TerminalView {
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selecting && self.pending_selection_start.is_none();
         self.selecting = false;
         self.pending_selection_start = None;
+        if selected && self.options.copy_on_select {
+            self.copy(cx);
+        }
         cx.notify();
     }
 
@@ -1267,7 +1444,31 @@ impl Render for TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::is_failure_line;
+    use super::{is_failure_line, url_at};
+
+    fn cells(line: &str) -> Vec<char> {
+        line.chars().collect()
+    }
+
+    #[test]
+    fn a_click_on_a_url_finds_all_of_it() {
+        let line = cells("see https://example.com/a?b=1 for more");
+        assert_eq!(url_at(&line, 4).as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(url_at(&line, 20).as_deref(), Some("https://example.com/a?b=1"));
+        // Words around it are not links.
+        assert_eq!(url_at(&line, 0), None);
+        assert_eq!(url_at(&line, 32), None);
+    }
+
+    #[test]
+    fn sentence_punctuation_and_unmatched_brackets_stay_out() {
+        let line = cells("(docs: http://localhost:3000/x).");
+        assert_eq!(url_at(&line, 10).as_deref(), Some("http://localhost:3000/x"));
+        let wiki = cells("https://en.wikipedia.org/wiki/Rust_(language)");
+        assert_eq!(url_at(&wiki, 3).as_deref(), Some("https://en.wikipedia.org/wiki/Rust_(language)"));
+        // A bare scheme is no link.
+        assert_eq!(url_at(&cells("https://"), 2), None);
+    }
 
     #[test]
     fn failures_are_the_failed_tests_errors_and_panics() {

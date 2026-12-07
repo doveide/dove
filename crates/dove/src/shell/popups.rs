@@ -1,9 +1,10 @@
 //! The top bar's and the status bar's popups (frames "Top bar · Ctrl K,
 //! branch and settings", "Dove IDE · Project picker open", "Status bar ·
 //! popups"): the project picker, the branch menu and the settings gear's
-//! menu hang under the top bar; the status bar's branch, problems, agents,
-//! go to line, indentation and language popups open upward from the item
-//! clicked. Ctrl K's dropdown is the palette's ([`crate::palette`]).
+//! popover ([`gear`]) hang under the top bar; the status bar's branch,
+//! problems, agents, go to line, indentation and language popups open
+//! upward from the item clicked. Ctrl K's dropdown is the palette's
+//! ([`crate::palette`]).
 //!
 //! One entity per workspace holds which popup is open, where its item sat
 //! (the bars record their items' bounds into [`Anchors`]) and the
@@ -30,13 +31,13 @@ use gpui_kit::*;
 use super::{
     branches::{self, Branches, Remote},
     indent::{self, Indent},
-    shortcuts, status_bar, top_bar, updates,
+    status_bar, top_bar, updates,
 };
 use crate::{
     actions::{
         self, AgentsPanelLeft, AgentsPanelRight, BottomPanelBelow, BottomPanelRight, OpenDocs, OpenMcpSettings,
-        OpenProvidersSettings, OpenSettings, ResetLayout, SelectTheme, SendFeedback, ShowAgentsView, ShowProblems,
-        ToggleAgentsPanel, ToggleBottomPanel, ToggleSidebar, ToggleStatusBar,
+        OpenProvidersSettings, ResetLayout, ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel,
+        ToggleSidebar, ToggleStatusBar,
     },
     agents::AgentSession,
     app_menu,
@@ -45,9 +46,11 @@ use crate::{
     project::NoticeLevel,
     projects::{model, picker},
     tasks::{self, Column},
-    theme::{ThemeId, Tokens, active_theme, tokens, with_alpha},
+    theme::{Tokens, tokens, with_alpha},
     workspace::{Workspace, notify},
 };
+
+mod gear;
 
 /// Where a bar's item was laid out, for its popup to hang from.
 pub type Slot = Rc<Cell<Option<Bounds<Pixels>>>>;
@@ -84,22 +87,20 @@ pub enum Popup {
     GoToLine,
     Indent,
     Language,
-    /// Settings ▸ Keyboard shortcuts: a sheet over the window.
-    Shortcuts,
 }
 
 impl Popup {
     /// Whether the keys go to a text field in it.
     fn has_field(self) -> bool {
-        matches!(self, Popup::ProjectPicker | Popup::GoToLine | Popup::Language | Popup::Shortcuts)
+        matches!(self, Popup::ProjectPicker | Popup::GoToLine | Popup::Language)
     }
 }
 
-/// The settings menu's submenus.
+/// The gear popover's submenus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sub {
-    Theme,
     Layout,
+    Model,
 }
 
 /// What a row runs.
@@ -107,9 +108,12 @@ enum Sub {
 enum Target {
     Action(Rc<dyn Action>),
     Sub(Sub),
-    Theme(&'static str),
+    /// Pick a model for new tasks (`provider/id`).
+    Model(Arc<str>),
+    /// Settings › AI and models.
+    AllModels,
+    Url(&'static str),
     CheckUpdates,
-    Shortcuts,
     Switch(String),
     StashSwitch(String),
     Worktree(PathBuf),
@@ -146,6 +150,8 @@ enum Glyph {
     Role(Role),
     /// A file-type icon, for a file named like this.
     File(&'static str),
+    /// A bundled SVG mark (a provider's, GitHub's), at a size.
+    Logo(&'static str, f32),
 }
 
 /// How a row shows it is the chosen one.
@@ -174,6 +180,10 @@ struct Row {
     /// What's right of the label in green ("Auto-detect … on").
     trailing: Option<(SharedString, bool)>,
     target: Option<Target>,
+    /// An external link's arrow at the right.
+    external: bool,
+    /// A model's star: Some(starred).
+    star: Option<bool>,
 }
 
 impl Row {
@@ -188,6 +198,8 @@ impl Row {
             faint: false,
             trailing: None,
             target: Some(target),
+            external: false,
+            star: None,
         }
     }
 
@@ -217,6 +229,11 @@ impl Row {
         self.faint = faint;
         self
     }
+
+    fn external(mut self) -> Self {
+        self.external = true;
+        self
+    }
 }
 
 /// A menu's lines.
@@ -228,15 +245,6 @@ enum Line {
 }
 
 impl Line {
-    /// Its height in the menu (before the 1px gap).
-    fn height(&self) -> f32 {
-        match self {
-            Line::Section(_) => 23.,
-            Line::Separator => 9.,
-            Line::Row(_) => 26.,
-        }
-    }
-
     fn selectable(&self) -> bool {
         matches!(self, Line::Row(row) if !row.faint && row.target.is_some())
     }
@@ -245,12 +253,6 @@ impl Line {
 /// The rows of a menu the keys move through, by line index.
 fn selectable(lines: &[Line]) -> Vec<usize> {
     lines.iter().enumerate().filter(|(_, line)| line.selectable()).map(|(ix, _)| ix).collect()
-}
-
-/// How far from the menu's top `line` starts: the border, the padding,
-/// then each line before it and the gap after it.
-fn line_top(lines: &[Line], line: usize) -> f32 {
-    1. + 5. + lines[..line].iter().map(|line| line.height() + 1.).sum::<f32>()
 }
 
 /// The space between a bar and its popup.
@@ -293,6 +295,8 @@ pub struct ShellPopups {
     /// The problems, and when they last changed.
     problems: Entity<problems::Problems>,
     problems_changed: Instant,
+    /// The recent models, read when the gear popover opens.
+    recent_models: Vec<String>,
     /// Redraws the picker's ages and the agents' activity while open.
     _tick: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -330,6 +334,7 @@ impl ShellPopups {
             git_task: Task::ready(()),
             problems: store,
             problems_changed: Instant::now(),
+            recent_models: Vec::new(),
             _tick: None,
             _subscriptions: subscriptions,
         }
@@ -384,7 +389,6 @@ impl ShellPopups {
                 Some(file) => format!("Language for {}", file_name(file.read(cx).path())),
                 None => "Language".to_string(),
             },
-            Popup::Shortcuts => "Search shortcuts".to_string(),
             _ => String::new(),
         };
         self.input.update(cx, |input, cx| {
@@ -430,6 +434,7 @@ impl ShellPopups {
                     .position(|pick| matches!(pick, picker::Pick::Project { root, .. } if listing.open.iter().any(|entry| entry.shown && entry.root == *root)))
                     .unwrap_or(0);
             }
+            Popup::Settings => self.gear_opened(cx),
             _ => {}
         }
         self._tick = matches!(popup, Popup::ProjectPicker | Popup::Agents | Popup::StatusBranch).then(|| {
@@ -486,7 +491,10 @@ impl ShellPopups {
     fn on_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             InputEvent::Change => {
-                if self.open != Some(Popup::GoToLine) {
+                // Typing in the model picker's search picks its first model.
+                if let Some((_, selected)) = &mut self.sub {
+                    *selected = 0;
+                } else if self.open != Some(Popup::GoToLine) {
                     self.selected = 0;
                 }
                 cx.notify();
@@ -506,7 +514,7 @@ impl ShellPopups {
     fn targets(&self, window: &Window, cx: &App) -> Vec<Target> {
         match self.open {
             Some(Popup::Branches) => self.branch_lines(cx).into_iter().filter_map(line_target).collect(),
-            Some(Popup::Settings) => self.settings_lines(cx).into_iter().filter_map(line_target).collect(),
+            Some(Popup::Settings) => self.gear_lines(cx).into_iter().filter_map(line_target).collect(),
             Some(Popup::Indent) => self.indent_lines(cx).into_iter().filter_map(line_target).collect(),
             Some(Popup::Language) => {
                 let mut targets: Vec<Target> =
@@ -530,21 +538,13 @@ impl ShellPopups {
             Some(Popup::StatusBranch) => {
                 [Remote::Pull, Remote::Sync, Remote::Push].into_iter().map(Target::Remote).collect()
             }
-            Some(Popup::GoToLine) | Some(Popup::Shortcuts) | None => Vec::new(),
+            Some(Popup::GoToLine) | None => Vec::new(),
         }
     }
 
     fn sub_lines(&self, sub: Sub, cx: &App) -> Vec<Line> {
         match sub {
-            Sub::Theme => ThemeId::ALL
-                .iter()
-                .map(|theme| {
-                    Line::Row(
-                        Row::new(Glyph::None, theme.name(), Target::Theme(theme.name()))
-                            .checked(*theme == active_theme(cx), Check::Mark),
-                    )
-                })
-                .collect(),
+            Sub::Model => self.model_lines(cx),
             Sub::Layout => {
                 let layout = self
                     .workspace
@@ -599,30 +599,6 @@ impl ShellPopups {
                 ]
             }
         }
-    }
-
-    fn settings_lines(&self, cx: &App) -> Vec<Line> {
-        let keys = |action: &dyn Action| binding(action, cx);
-        vec![
-            Line::Row(
-                Row::new(Glyph::Icon(IconName::Settings, 19.), "Settings", Target::action(OpenSettings))
-                    .keys(keys(&OpenSettings)),
-            ),
-            Line::Row(
-                Row::new(Glyph::Icon(IconName::Keyboard, 15.), "Keyboard shortcuts", Target::Shortcuts)
-                    .keys(Some(crate::palette::shortcuts_keys())),
-            ),
-            Line::Row(Row::new(Glyph::Blank, "Models and providers", Target::action(OpenProvidersSettings))),
-            Line::Row(Row::new(Glyph::Blank, "MCP servers", Target::action(OpenMcpSettings))),
-            Line::Row(Row::new(Glyph::Blank, "Theme", Target::Sub(Sub::Theme)).detail(active_theme(cx).name()).sub()),
-            Line::Row(Row::new(Glyph::Icon(IconName::LayoutGrid, 19.), "Layout", Target::Sub(Sub::Layout)).sub()),
-            Line::Separator,
-            Line::Row(Row::new(Glyph::Blank, "Check for updates", Target::CheckUpdates).detail(updates::VERSION)),
-            Line::Row(Row::new(Glyph::Icon(IconName::ExternalLink, 13.), "Docs", Target::action(OpenDocs))),
-            Line::Row(Row::new(Glyph::Blank, "Send feedback", Target::action(SendFeedback))),
-            Line::Separator,
-            Line::Row(Row::new(Glyph::Blank, "Quit Dove", Target::action(app_menu::Quit)).keys(keys(&app_menu::Quit))),
-        ]
     }
 
     fn branch_lines(&self, cx: &App) -> Vec<Line> {
@@ -840,8 +816,10 @@ impl ShellPopups {
 
     fn select_by(&mut self, delta: isize, window: &Window, cx: &mut Context<Self>) {
         if let Some((sub, selected)) = self.sub {
-            let count = selectable(&self.sub_lines(sub, cx)).len().max(1) as isize;
-            self.sub = Some((sub, (selected as isize + delta).rem_euclid(count) as usize));
+            let count = selectable(&self.sub_lines(sub, cx)).len();
+            if count > 0 {
+                self.sub = Some((sub, next_selection(selected, delta, count)));
+            }
         } else {
             let count = self.targets(window, cx).len();
             if count > 0 {
@@ -861,7 +839,6 @@ impl ShellPopups {
         match self.open {
             Some(Popup::GoToLine) => return self.go_to_line(window, cx),
             Some(Popup::Branches) if self.naming => return self.create_branch(window, cx),
-            Some(Popup::Shortcuts) => return,
             _ => {}
         }
         let target = if let Some((sub, selected)) = self.sub {
@@ -885,8 +862,16 @@ impl ShellPopups {
     fn run(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         match target {
-            Target::Sub(sub) => {
-                self.sub = Some((sub, 0));
+            Target::Sub(sub) => self.set_sub(Some(sub), 0, window, cx),
+            Target::Model(model) => self.pick_model(model, window, cx),
+            // The row says what the check found; the popover stays. Once a
+            // newer release is found, the row opens the releases page.
+            Target::CheckUpdates => {
+                if matches!(updates::state(cx), updates::UpdateState::Newer { .. }) {
+                    cx.open_url(updates::RELEASES);
+                } else {
+                    updates::check_now(cx);
+                }
                 cx.notify();
             }
             Target::NameBranch => {
@@ -1049,14 +1034,11 @@ impl ShellPopups {
             "escape" => self.back(window, cx),
             "right" if plain && self.open == Some(Popup::Settings) && self.sub.is_none() => {
                 if let Some(Target::Sub(sub)) = self.targets(window, cx).get(self.selected).cloned() {
-                    self.sub = Some((sub, 0));
-                    cx.notify();
+                    self.set_sub(Some(sub), 0, window, cx);
                 }
             }
-            "left" if plain && self.sub.is_some() => {
-                self.sub = None;
-                cx.notify();
-            }
+            // In the model picker ← moves in its search.
+            "left" if plain && self.sub.is_some_and(|(sub, _)| sub != Sub::Model) => self.set_sub(None, NONE, window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1064,8 +1046,8 @@ impl ShellPopups {
 
     /// Esc: out of a submenu or the branch name, else close.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sub.take().is_some() {
-            cx.notify();
+        if self.sub.is_some() {
+            self.set_sub(None, NONE, window, cx);
         } else if self.naming {
             self.naming = false;
             self.focus.focus(window, cx);
@@ -1192,8 +1174,8 @@ fn run_closed(target: Target, workspace: WeakEntity<Workspace>, window: &mut Win
     let file = || workspace.upgrade().and_then(|workspace| workspace.read(cx).active_file());
     match target {
         Target::Action(action) => window.dispatch_action(action.boxed_clone(), cx),
-        Target::Theme(name) => window.dispatch_action(Box::new(SelectTheme(SharedString::new_static(name))), cx),
-        Target::CheckUpdates => updates::check(window, cx),
+        Target::AllModels => window.dispatch_action(Box::new(OpenProvidersSettings), cx),
+        Target::Url(url) => cx.open_url(url),
         Target::Worktree(tree) => crate::projects::open_project(tree, window, cx),
         Target::Indent(indent) => {
             if let Some(file) = file() {
@@ -1232,13 +1214,9 @@ fn run_closed(target: Target, workspace: WeakEntity<Workspace>, window: &mut Win
             let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, col, window, cx));
         }
         Target::OpenProblems => window.dispatch_action(Box::new(ShowProblems), cx),
-        Target::Shortcuts => {
-            let _ = workspace.update(cx, |workspace, cx| {
-                let popups = workspace.shell_popups().clone();
-                popups.update(cx, |popups, cx| popups.show(Popup::Shortcuts, window, cx));
-            });
-        }
         Target::Sub(_)
+        | Target::Model(_)
+        | Target::CheckUpdates
         | Target::NameBranch
         | Target::Switch(_)
         | Target::StashSwitch(_)
@@ -1291,6 +1269,7 @@ impl ShellPopups {
                 .flex()
                 .flex_none()
                 .items_center()
+                .h(px(23.))
                 .pt(px(7.))
                 .pb(px(3.))
                 .px(px(9.))
@@ -1361,6 +1340,7 @@ impl ShellPopups {
                         Glyph::Icon(icon, size) => this.child(Icon::new(icon).size(px(size)).text_color(t.text_secondary)),
                         Glyph::Role(role) => this.child(kit::role_icon(role, 14., t)),
                         Glyph::File(name) => this.child(file_icon(std::path::Path::new(name), t.text_secondary, t).size(px(14.))),
+                        Glyph::Logo(path, size) => this.child(Icon::default().path(path).size(px(size)).text_color(t.text_secondary)),
                     })
                     .child(div().flex_none().text_size(px(12.5)).text_color(text).whitespace_nowrap().child(row.label.clone()))
                     .when_some(row.detail.clone(), |this, detail| {
@@ -1846,8 +1826,9 @@ impl ShellPopups {
                 place.top(px(top)).left(px(clamp_left(right - width)))
             }
             Popup::Settings => {
-                let right = anchor(&self.anchors.settings).map_or(f32::from(size.width) - 168., |bounds| f32::from(bounds.right()));
-                place.top(px(top)).left(px(clamp_left(right - width)))
+                // 3px under the gear, its right edge 8px past the gear's.
+                let right = anchor(&self.anchors.settings).map_or(f32::from(size.width) - 160., |bounds| f32::from(bounds.right()) + 8.);
+                place.top(px(f32::from(top_bar::HEIGHT) - 1.)).left(px(clamp_left(right - width)))
             }
             Popup::StatusBranch | Popup::Problems | Popup::Agents => {
                 let slot = match popup {
@@ -1872,7 +1853,6 @@ impl ShellPopups {
                 };
                 place.bottom(px(bottom)).left(px(clamp_left(right - width)))
             }
-            Popup::Shortcuts => place.top_0().left_0().size_full(),
         }
     }
 
@@ -1888,7 +1868,6 @@ impl ShellPopups {
             Popup::GoToLine => &self.anchors.cursor,
             Popup::Indent => &self.anchors.indent,
             Popup::Language => &self.anchors.language,
-            Popup::Shortcuts => return None,
         };
         slot.get()
     }
@@ -1982,25 +1961,14 @@ impl Render for ShellPopups {
             Popup::ProjectPicker => (f32::from(picker::WIDTH), self.render_picker(window, cx)),
             Popup::Branches if self.naming => (320., self.render_naming(cx)),
             Popup::Branches => (320., self.menu("branch-menu", &self.branch_lines(cx), 320., Some(self.selected), false, &t).into_any_element()),
-            Popup::Settings => (270., self.menu("settings-menu", &self.settings_lines(cx), 270., Some(self.selected), false, &t).into_any_element()),
+            Popup::Settings => (gear::WIDTH, self.render_gear(cx)),
             Popup::Indent => (240., self.menu("indent-menu", &self.indent_lines(cx), 240., Some(self.selected), false, &t).into_any_element()),
             Popup::StatusBranch => (320., self.render_status_branch(cx)),
             Popup::Problems => (400., self.render_problems(cx)),
             Popup::Agents => (340., self.render_agents(cx)),
             Popup::GoToLine => (300., self.render_go_to_line(cx)),
             Popup::Language => (280., self.render_language(cx)),
-            Popup::Shortcuts => (0., shortcuts::render(&self.query(cx), self.field(13., cx), self.this.clone(), cx)),
         };
-        // The settings menu's submenu, beside its row: right of the menu
-        // when it fits, else left of it.
-        let submenu = self.sub.filter(|_| popup == Popup::Settings).map(|(sub, selected)| {
-            let lines = self.settings_lines(cx);
-            let row = lines.iter().position(|line| matches!(line, Line::Row(Row { target: Some(Target::Sub(s)), .. }) if *s == sub)).unwrap_or(0);
-            let sub_lines = self.sub_lines(sub, cx);
-            let width = if sub == Sub::Layout { 250. } else { 200. };
-            let menu = self.menu("settings-submenu", &sub_lines, width, Some(selected), true, &t);
-            (row, width, menu)
-        });
         let anchor = self.anchor_of(popup);
         let this = self.this.clone();
         let placed = self.place(popup, width, window);
@@ -2018,26 +1986,8 @@ impl Render for ShellPopups {
                 }
                 let _ = this.update(cx, |this, cx| this.close(window, cx));
             })
-            .child(body)
-            .when_some(submenu, |this, (row, sub_width, menu)| {
-                let top = line_top(&self.settings_lines(cx), row) - 6.;
-                let layer_width = self.layer.get().map_or(f32::from(window.viewport_size().width), |layer| f32::from(layer.size.width));
-                let menu_right = self.anchor_of(Popup::Settings).map_or(layer_width - 168., |bounds| f32::from(bounds.right()));
-                let fits_right = menu_right + 4. + sub_width <= layer_width - EDGE;
-                this.child(
-                    div()
-                        .absolute()
-                        .top(px(top))
-                        .map(|this| if fits_right { this.left(px(width + 4.)) } else { this.left(px(-sub_width - 4.)) })
-                        .child(menu),
-                )
-            });
-        layer
-            .child(
-                placed.when(popup == Popup::Shortcuts, |this| this.bg(t.shade(0x66)).occlude().flex().items_center().justify_center())
-                    .child(content),
-            )
-            .into_any_element()
+            .child(body);
+        layer.child(placed.child(content)).into_any_element()
     }
 }
 
@@ -2125,17 +2075,5 @@ mod tests {
         let row = |faint| Line::Row(Row::new(Glyph::None, "a", Target::DetectIndent).faint(faint));
         let lines = vec![Line::Section("S".into()), row(false), Line::Separator, row(true), row(false)];
         assert_eq!(selectable(&lines), [1, 4]);
-    }
-
-    #[test]
-    fn a_submenu_lines_up_with_its_row() {
-        // Border and padding, then a section (23), a row (26), each with its 1px gap.
-        let lines = vec![
-            Line::Section("S".into()),
-            Line::Row(Row::new(Glyph::None, "a", Target::DetectIndent)),
-            Line::Row(Row::new(Glyph::None, "b", Target::DetectIndent)),
-        ];
-        assert_eq!(line_top(&lines, 0), 6.);
-        assert_eq!(line_top(&lines, 2), 6. + 24. + 27.);
     }
 }

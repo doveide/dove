@@ -332,6 +332,21 @@ pub trait ManagedTooltipExt:
         show_delay: Option<Duration>,
         build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
     ) -> Self {
+        self.managed_tooltip_hovered(preferred_placement, align, show_delay, None, build_tooltip)
+    }
+
+    /// dove patch (one hover listener): `managed_tooltip_full` that also
+    /// calls `on_hover`. The tooltip takes the element's one hover listener
+    /// (GPUI allows a single `on_hover`), so an element that wants its own
+    /// passes it here instead.
+    fn managed_tooltip_hovered(
+        self,
+        preferred_placement: Option<Placement>,
+        align: Option<gpui_base::Align>,
+        show_delay: Option<Duration>,
+        on_hover: Option<Rc<dyn Fn(&bool, &mut Window, &mut App)>>,
+        build_tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static,
+    ) -> Self {
         let build_tooltip = Rc::new(build_tooltip);
         let trigger = Rc::new(RefCell::new(TooltipTrigger::default()));
         let trigger_writer = trigger.clone();
@@ -354,6 +369,9 @@ pub trait ManagedTooltipExt:
             let trigger = trigger.clone();
             let build_tooltip = build_tooltip.clone();
             move |hovered, window, cx| {
+                if let Some(on_hover) = &on_hover {
+                    on_hover(hovered, window, cx);
+                }
                 let trigger = trigger.borrow();
                 let Some(id) = trigger.id.as_ref() else {
                     return;

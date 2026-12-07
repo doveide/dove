@@ -6,9 +6,9 @@
 pub mod branches;
 pub mod indent;
 pub mod popups;
-pub mod shortcuts;
 pub mod status_bar;
 pub mod top_bar;
+pub mod text_size;
 pub mod updates;
 
 pub use popups::{Popup, ShellPopups};

@@ -30,15 +30,36 @@ fn catalog_base(spec: &spec::ProviderSpec, base: &str) -> bool {
     spec.base_url.as_deref().is_some_and(same) || spec.models.iter().filter_map(|model| model.base_url.as_deref()).any(same)
 }
 
+/// The ids of the models an OpenAI-compatible server at `base_url` lists
+/// (`{base_url}/models`), asking with `key` unless it is empty (a server
+/// that needs none). Blocking.
+pub fn server_models(base_url: &str, key: &str) -> anyhow::Result<Vec<String>> {
+    let base = base_url.trim().trim_end_matches('/');
+    anyhow::ensure!(!base.is_empty(), "no server address");
+    let body = models_body(&format!("{base}/models"), key.trim())?;
+    Ok(model_ids(&body))
+}
+
+fn model_ids(body: &Json) -> Vec<String> {
+    let data = body.get("data").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+    data.iter().filter_map(|model| model.get("id").and_then(Json::as_str).map(str::to_owned)).collect()
+}
+
 fn list_models(url: &str, key: &str) -> anyhow::Result<Option<usize>> {
+    Ok(models_body(url, key)?.get("data").and_then(Json::as_array).map(Vec::len))
+}
+
+fn models_body(url: &str, key: &str) -> anyhow::Result<Json> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(std::time::Duration::from_secs(15)))
         .build()
         .into();
     let mut call = agent.get(url).header("Accept", "application/json");
-    for (name, value) in api_key::key_headers(url, key) {
-        call = call.header(name.as_str(), value.as_str());
+    if !key.is_empty() {
+        for (name, value) in api_key::key_headers(url, key) {
+            call = call.header(name.as_str(), value.as_str());
+        }
     }
     let mut response = call.call().map_err(|err| anyhow::anyhow!("can't reach {}: {err}", api_key::host_of(url)))?;
     let status = response.status().as_u16();
@@ -51,8 +72,7 @@ fn list_models(url: &str, key: &str) -> anyhow::Result<Option<usize>> {
             if detail.is_empty() { anyhow::bail!("HTTP {status}") } else { anyhow::bail!("HTTP {status}: {detail}") }
         }
     }
-    let body: Json = serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("the model list isn't JSON"))?;
-    Ok(body.get("data").and_then(Json::as_array).map(Vec::len))
+    serde_json::from_str(&text).map_err(|_| anyhow::anyhow!("the model list isn't JSON"))
 }
 
 #[cfg(test)]
@@ -68,8 +88,9 @@ mod tests {
         assert!(!catalog_base(zai, "http://gpu-box:8000/v1"));
     }
 
-    #[test]
-    fn custom_endpoints_list_their_models() {
+    /// A server answering one request with `body`; its join gives the
+    /// request's lines.
+    fn serve_once(body: &'static str) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead as _, BufReader, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -85,14 +106,27 @@ mod tests {
                 }
                 lines.push(line.trim().to_owned());
             }
-            let body = r#"{"data":[{"id":"local"}]}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             lines
         });
+        (base, server)
+    }
+
+    #[test]
+    fn custom_endpoints_list_their_models() {
+        let (base, server) = serve_once(r#"{"data":[{"id":"local"}]}"#);
         assert_eq!(check_key("my-vllm", &base, " sk-local ").unwrap(), Some(1));
         let lines = server.join().unwrap();
         assert!(lines[0].starts_with("GET /v1/models "), "{lines:?}");
         assert!(lines.iter().any(|line| line.eq_ignore_ascii_case("authorization: Bearer sk-local")), "{lines:?}");
         assert!(check_key("unknown-provider", "", "k").is_err());
+    }
+
+    #[test]
+    fn a_server_without_a_key_names_its_models() {
+        let (base, server) = serve_once(r#"{"data":[{"id":"qwen3-coder-30b"},{"id":"deepseek-r1-distill-70b"}]}"#);
+        assert_eq!(server_models(&format!("{base}/"), "").unwrap(), ["qwen3-coder-30b", "deepseek-r1-distill-70b"]);
+        let lines = server.join().unwrap();
+        assert!(!lines.iter().any(|line| line.to_ascii_lowercase().starts_with("authorization")), "no key, no header: {lines:?}");
     }
 }

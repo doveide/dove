@@ -419,16 +419,26 @@ fn reconnect_everywhere(runtime: &Runtime, server: &str) {
     }
 }
 
-/// Ask `role`'s model (`"runner"`, `"worker"`, …; the lead's when that role
-/// has none) one question and return its answer as text: what the app's
-/// one-shot AI actions use ("Write it" for a commit message, "Combine with
-/// AI" in a conflict, a pull request's pre-review). Blocking: call it from a
-/// background executor, never on the UI thread.
+/// Ask `role`'s model (`"runner"`, `"worker"`, …; comma-separated
+/// candidates such as `"suggestions,runner"` are tried in order, an
+/// assigned one first; the lead's when none has one) one question and
+/// return its answer as text: what the app's one-shot AI actions use
+/// ("Write it" for a commit message, "Combine with AI" in a conflict, a
+/// pull request's pre-review, the suggestion while typing). Blocking: call
+/// it from a background executor, never on the UI thread.
 pub fn complete(role: &str, system: &str, prompt: &str) -> anyhow::Result<String> {
     use dove_llm::CredentialSource as _;
     let runtime = runtime()?;
     let roles = dove_agent::resolve_roles(&runtime.catalog, &*runtime.auth, &runtime.agent_dir);
-    let model = pick_model(&roles, role).context("No model is set up. Sign in or add an API key in Settings.")?;
+    let model = role
+        .split(',')
+        .map(str::trim)
+        .find_map(|role| {
+            dove_agent::assigned_model(&runtime.catalog, &*runtime.auth, &runtime.agent_dir, role)
+                .or_else(|| roles.iter().find(|info| info.role == role).and_then(|info| info.model.clone()))
+        })
+        .or_else(|| pick_model(&roles, "lead"))
+        .context("No model is set up. Sign in or add an API key in Settings.")?;
     let auth = runtime
         .auth
         .resolve(&model.provider)?

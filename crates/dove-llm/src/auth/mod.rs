@@ -23,7 +23,7 @@ pub mod refresh;
 pub mod scheme;
 pub mod store;
 
-pub use check::check_key;
+pub use check::{check_key, server_models};
 pub use store::{AuthStore, mask_key};
 
 use crate::types::{ErrorClass, ResolvedAuth};

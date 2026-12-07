@@ -118,6 +118,13 @@ impl FlowLibrary {
         self.flows.iter().find(|flow| flow.id.as_str() == id)
     }
 
+    /// The saved flow a task in `cwd` runs when none is picked: its
+    /// project's mapping, else the default (`FlowStore::resolve` on the
+    /// loaded index); `None` (or `BUILTIN_ID`): the built-in.
+    pub fn resolved(&self, cwd: &std::path::Path) -> Option<&FlowId> {
+        self.index.projects.get(&dove_flow::project_key(cwd)).or(self.index.default.as_ref())
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.task.is_some() {
             self.again = true;

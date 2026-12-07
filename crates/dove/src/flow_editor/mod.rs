@@ -50,7 +50,7 @@ use crate::{
     chrome::top_strip,
     flow_triggers::FlowLibrary,
     motion,
-    settings_sheet::flock_flows::{TemplatePicker, TemplatePickerEvent},
+    ai::sheet::flock_flows::{TemplatePicker, TemplatePickerEvent},
     theme::{Tokens, tokens},
 };
 

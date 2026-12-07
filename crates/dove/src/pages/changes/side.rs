@@ -103,7 +103,12 @@ impl SideState {
 impl ChangesPage {
     pub(super) fn render_side(&mut self, groups: &[Group], mine: &[Mine], window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        if matches!(self.side.prs, Prs::NotRead) {
+        // Settings › Git and GitHub › Show pull requests in Changes.
+        let show_prs = self.shows_prs();
+        if !show_prs && self.side.tab == Tab::PullRequests {
+            self.side.tab = Tab::History;
+        }
+        if show_prs && matches!(self.side.prs, Prs::NotRead) {
             self.read_prs(cx);
         }
         if self.side.tab == Tab::Branches && self.side.branches.is_none() {
@@ -174,7 +179,7 @@ impl ChangesPage {
                     .gap(px(2.))
                     .child(tab("changes-tab-history", "History", Tab::History, None, cx))
                     .child(tab("changes-tab-branches", "Branches", Tab::Branches, None, cx))
-                    .child(tab("changes-tab-prs", "Pull requests", Tab::PullRequests, prs, cx)),
+                    .when(self.shows_prs(), |this| this.child(tab("changes-tab-prs", "Pull requests", Tab::PullRequests, prs, cx))),
             )
             .child(div().flex_1())
             .when(!unborn && !signed_out, |this| this.child(
@@ -611,9 +616,11 @@ impl ChangesPage {
     /// the conflict.
     pub(super) fn pull(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.push_rejected = false;
+        // Settings › Git and GitHub › When pulling.
+        let mode = self.root.as_deref().map(crate::pages::settings::git::pull_mode).unwrap_or_default();
         self.run_git(
             "Pulling",
-            |root| dove_git::sync::pull(&root),
+            move |root| dove_git::sync::pull(&root, mode),
             move |this, result, window, cx| match result {
                 Ok(dove_git::sync::Pulled::Conflicts(_)) => {}
                 Ok(_) if push => this.push(window, cx),
@@ -941,6 +948,11 @@ impl ChangesPage {
                 )
             }
         }
+    }
+
+    /// Whether the pull requests show here (Settings › Git and GitHub).
+    pub(super) fn shows_prs(&self) -> bool {
+        self.root.as_deref().is_none_or(crate::pages::settings::git::show_pull_requests)
     }
 
     pub(super) fn read_prs(&mut self, cx: &mut Context<Self>) {

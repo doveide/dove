@@ -589,3 +589,20 @@ Marked `// dove patch (frame tap)`.
 Windows gives a `WS_EX_TRANSPARENT` window its `WM_PAINT` only after every window of the same thread under it has painted. The vsync thread invalidates every window on every vsync, so while the main window's frames took longer than a vsync, dove's computer-use outline (layered and transparent, the only way its clicks reach another process's window under it; `HTTRANSPARENT` reaches only windows of the same thread) was starved: it drew a few times a second, and Flock's cursor jumped late with no glide or ripple. A posted message comes before any `WM_PAINT`, so the outline now draws on every vsync the UI thread gets to. In the reel's `computer` scenario the outline presented 28 frames in 13 s before (gaps up to 3 s), and 175 frames in 7 s after, 20–25 ms apart while the cursor glides and ripples (the main window drew 42 frames a second on the same thread). Other windows are invalidated as before.
 
 Marked `// dove patch (click-through frames)`.
+
+## gpui-pre: ui zoom
+
+- `gpui-pre/src/window.rs`: `Window::ui_zoom()` and `Window::set_ui_zoom(zoom, cx)` draw the whole window `zoom` times larger, as a browser's zoom does: the window's scale factor is the display's times the zoom, its viewport and mouse position are the platform's divided by it, and the platform's input positions are divided by it before dispatch (`PlatformInput::unzoomed`). `Window::show_window_menu` multiplies back. `gpui-pre/src/platform.rs`: `PlatformInputHandler` gives the IME its bounds in the platform's pixels and reads its points from them.
+
+dove's Text size (the gear popover's stepper, Settings › Appearance, Ctrl + / Ctrl − / Ctrl 0) sets it: every px in dove's UI is written at the design's size, so a whole-window zoom is the one way the size applies to everything at once. Marked `// dove patch (ui zoom)`.
+
+## gpui-base: editor settings (relative line numbers, whitespace in selections)
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: `InputBaseState::relative_line_numbers` and `whitespace_in_selections`, set with `set_relative_line_numbers(bool, cx)` and `set_whitespace_in_selections(bool, cx)` (Settings › Editor: Line numbers Relative; Show spaces and tabs In selections).
+- `input/base/element.rs`: `counted_line_number` numbers each line by its distance from the cursor's line (which keeps its own number) while relative numbers are on; `layout_lines` passes the selected ranges to `LineLayout::with_whitespaces_where`, so with whitespace showing only in selections a space or tab gets its mark only inside a non-empty selection. Test: `relative_line_numbers_count_from_the_cursor_line`.
+- `input/editor/display_map/text_wrapper.rs`: `LineLayout::with_whitespaces_where(indicators, keep)` marks only the whitespace whose byte offset in the line `keep` accepts; `with_whitespaces` keeps every mark. Marked `// dove patch (editor settings)`.
+- `input/base/state.rs`: `padding_right` and `set_padding_right(Option<Pixels>, cx)` add room right of the code (the minimap's) to the editor's paddings in `set_editor_paddings`; `scroll_geometry()` returns the content size and the viewport bounds as last laid out (the minimap scrolls with them). Marked `// dove patch (editor settings)`.
+
+## gpui-component: a theme loaded again replaces its namesake
+
+- `gpui-component/src/theme/registry.rs`: `ThemeRegistry::load_themes_from_str` replaces a theme of the same name instead of keeping the first. dove registers its themes again whenever Settings › Appearance changes the code font, its size or the accent (`theme::apply_look`); the registry's observer then re-applies the active theme from the registry, which put the launch-time fonts back over the new ones (an open editor kept its old code font and size). Marked `// dove patch`.

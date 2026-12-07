@@ -392,12 +392,155 @@ fn project_key(cwd: &Path) -> String {
     if cfg!(windows) { text.to_lowercase() } else { text }
 }
 
+/// How a server the user adds starts (Settings › Tools and MCP servers ›
+/// Add a server).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewServer {
+    /// A command line, run as a local (stdio) server.
+    Command(String),
+    /// The URL of a remote (streamable HTTP) server.
+    Url(String),
+}
+
+/// The config `name` started as `start` gets, to test it before adding it.
+/// `None` when the command line or URL is empty.
+pub fn new_server_config(name: &str, start: &NewServer) -> Option<McpServerConfig> {
+    let transport = match start {
+        NewServer::Command(line) => {
+            let mut words = split_command_line(line).into_iter();
+            let command = words.next()?;
+            McpTransport::Stdio { command, args: words.collect(), env: Vec::new(), cwd: None }
+        },
+        NewServer::Url(url) if !url.trim().is_empty() => McpTransport::Http { url: url.trim().to_owned(), headers: Vec::new() },
+        NewServer::Url(_) => return None,
+    };
+    Some(McpServerConfig {
+        name: name.trim().to_owned(),
+        transport,
+        timeout: DEFAULT_TIMEOUT,
+        enabled: true,
+        instructions: true,
+        needs_approval: false,
+    })
+}
+
+/// Words of a command line: split at spaces outside double or single
+/// quotes, the quotes removed.
+pub fn split_command_line(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for c in line.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            },
+            None if c.is_whitespace() => {
+                if started || !word.is_empty() {
+                    words.push(std::mem::take(&mut word));
+                }
+                started = false;
+            },
+            None => word.push(c),
+        }
+    }
+    if started || !word.is_empty() {
+        words.push(word);
+    }
+    words
+}
+
+/// Add `name` to the user's own servers (`agent_dir/mcp.json`), or replace
+/// the entry of that name there. Other entries and keys are kept.
+pub fn save_server(agent_dir: &Path, name: &str, start: &NewServer) -> anyhow::Result<()> {
+    let entry = match start {
+        NewServer::Command(line) => {
+            let mut words = split_command_line(line).into_iter();
+            let command = words.next().context("the command is empty")?;
+            serde_json::json!({ "command": command, "args": words.collect::<Vec<_>>() })
+        },
+        NewServer::Url(url) => serde_json::json!({ "type": "http", "url": url.trim() }),
+    };
+    update_user_file(agent_dir, |root| {
+        object_at(root, "mcpServers").insert(name.trim().to_owned(), entry);
+    })
+}
+
+/// Turn `name` on or off for every project (`enabledServers` and
+/// `disabledServers` of `agent_dir/mcp.json`, which win over the entries
+/// themselves).
+pub fn set_server_enabled(agent_dir: &Path, name: &str, on: bool) -> anyhow::Result<()> {
+    update_user_file(agent_dir, |root| {
+        let (add, remove) = if on { ("enabledServers", "disabledServers") } else { ("disabledServers", "enabledServers") };
+        for (key, keep) in [(remove, false), (add, true)] {
+            let mut names = name_list(root, key);
+            names.retain(|known| known != name);
+            if keep {
+                names.push(name.to_owned());
+            }
+            root.insert(key.to_owned(), Json::Array(names.into_iter().map(Json::String).collect()));
+        }
+    })
+}
+
+/// Read `agent_dir/mcp.json` (an object, or nothing yet), change it, write it.
+fn update_user_file(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Json>)) -> anyhow::Result<()> {
+    let path = agent_dir.join("mcp.json");
+    let mut root = match std::fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => match serde_json::from_str::<Json>(text.trim_start_matches('\u{feff}'))
+            .with_context(|| format!("{} isn't valid JSON", path.display()))?
+        {
+            Json::Object(root) => root,
+            _ => anyhow::bail!("{} isn't a JSON object", path.display()),
+        },
+        Ok(_) => Map::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error).with_context(|| format!("can't read {}", path.display())),
+    };
+    change(&mut root);
+    std::fs::create_dir_all(agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
+    let text = serde_json::to_string_pretty(&Json::Object(root))?;
+    std::fs::write(&path, text + "\n").with_context(|| format!("can't write {}", path.display()))
+}
+
+fn object_at<'a>(object: &'a mut Map<String, Json>, key: &str) -> &'a mut Map<String, Json> {
+    let value = object.entry(key.to_owned()).or_insert_with(|| Json::Object(Map::new()));
+    if !value.is_object() {
+        *value = Json::Object(Map::new());
+    }
+    value.as_object_mut().expect("an object")
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn servers_the_user_adds_and_turns_off_load_like_any_other() {
+        let dirs = crate::session::testing::TempDir::new();
+        let (agent_dir, project) = (dirs.path().join("agent"), dirs.path().join("project"));
+        save_server(&agent_dir, "Postgres · dev", &NewServer::Command("npx -y \"@mcp/server postgres\" postgres://x".into())).unwrap();
+        save_server(&agent_dir, "linear", &NewServer::Url(" https://mcp.linear.app/sse ".into())).unwrap();
+        let configs = load_with(&project, &agent_dir, &|_| None);
+        assert_eq!(configs.len(), 2);
+        assert_eq!(
+            configs[0].transport,
+            McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "@mcp/server postgres".into(), "postgres://x".into()], env: vec![], cwd: None }
+        );
+        assert_eq!(configs[1].url(), Some("https://mcp.linear.app/sse"));
+        set_server_enabled(&agent_dir, "linear", false).unwrap();
+        assert!(!load_with(&project, &agent_dir, &|_| None)[1].enabled);
+        set_server_enabled(&agent_dir, "linear", true).unwrap();
+        assert!(load_with(&project, &agent_dir, &|_| None)[1].enabled, "on again, and listed once");
+        assert_eq!(new_server_config("x", &NewServer::Command("  ".into())), None);
+    }
 
     fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let vars: HashMap<String, String> = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();

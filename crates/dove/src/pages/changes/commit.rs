@@ -260,9 +260,10 @@ impl ChangesPage {
         }
         self.commit.writing = true;
         cx.notify();
+        let system = ai::commit_system(&crate::pages::settings::git::message_style(&root));
         let job = cx.background_executor().spawn(async move {
             let staged = dove_git::sync::staged_patch(&root).map_err(|error| format!("{error:#}"))?;
-            dove_agents::native::complete(ai::ROLE, ai::COMMIT_SYSTEM, &ai::commit_prompt(&staged)).map_err(|error| format!("{error:#}"))
+            dove_agents::native::complete(ai::ROLE, system, &ai::commit_prompt(&staged)).map_err(|error| format!("{error:#}"))
         });
         cx.spawn_in(window, async move |this, cx| {
             let answer = job.await;
@@ -409,7 +410,9 @@ impl ChangesPage {
                     }
                 }
                 self.pushed_hint = true;
-                if then == Then::Push {
+                // Settings › Git and GitHub › Push after committing.
+                let always = self.root.as_deref().is_some_and(crate::pages::settings::git::push_after_commit);
+                if then == Then::Push || always {
                     self.push(window, cx);
                 }
             }

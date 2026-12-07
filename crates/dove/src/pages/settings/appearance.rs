@@ -1,0 +1,135 @@
+//! Settings › Appearance (frame "Dove IDE · Settings · Appearance"): the
+//! theme and accent, the interface and code text, the window's density and
+//! labels, and what the old sheet's Appearance and Navigation pages held:
+//! the panes overview, motion and its pace, and the lean look.
+
+pub(super) mod controls;
+
+use gpui_kit::{App, assets::IconName};
+
+use crate::settings::registry::{Choice, Control, Def, Page, PageDef, Setting};
+
+pub const PAGE: PageDef = PageDef {
+    id: Page::Appearance,
+    title: "Appearance",
+    subtitle: "Theme, text, and how dense the window feels.",
+    icon: IconName::SlidersHorizontal,
+    settings: SETTINGS,
+};
+
+const LINE_HEIGHTS: &[Choice] = &[
+    Choice::new(Def::Float(1.2), "1.2"),
+    Choice::new(Def::Float(1.4), "1.4"),
+    Choice::new(Def::Float(1.5), "1.5"),
+    Choice::new(Def::Float(1.6), "1.6"),
+    Choice::new(Def::Float(1.8), "1.8"),
+    Choice::new(Def::Float(2.0), "2.0"),
+];
+
+const DENSITIES: &[Choice] = &[
+    Choice::new(Def::Str("comfortable"), "Comfortable"),
+    Choice::new(Def::Str("compact"), "Compact"),
+];
+
+const OPENS_AS: &[Choice] = &[
+    Choice::new(Def::Str("Hold"), "Hold").desc("Shows while Ctrl is held; let go to jump to the pane you picked."),
+    Choice::new(Def::Str("Toggle"), "Toggle").desc("Stays open until you pick a pane or press Esc."),
+];
+
+const PACES: &[Choice] = &[
+    Choice::new(Def::Str("Calm"), "Calm").desc("Every animation a little slower and softer."),
+    Choice::new(Def::Str("Balanced"), "Balanced").desc("The designed timings."),
+    Choice::new(Def::Str("Fast"), "Fast").desc("Animations cut to 80 ms at most."),
+];
+
+/// Whether a software adapter draws dove (the lean look matters only there).
+fn software_adapter(cx: &App) -> bool {
+    crate::lean::graphics(cx).is_some_and(|graphics| graphics.software)
+}
+
+pub const SETTINGS: &[Setting] = &[
+    Setting::new("appearance.theme", Page::Appearance, "Theme", "Theme", Def::Str("dark"), Control::Block(controls::themes))
+        .words("dark light system auto match windows mode")
+        .legacy("/theme")
+        .on_change(crate::theme::apply_preference),
+    Setting::new("appearance.accent", Page::Appearance, "Theme", "Accent colour", Def::Str("blue"), Control::Custom(controls::accents))
+        .words("color colour highlight blue purple pink yellow green graphite")
+        .on_change(crate::theme::apply_look),
+    Setting::new(
+        "appearance.ui_text_size",
+        Page::Appearance,
+        "Text",
+        "Interface text size",
+        Def::Int(13),
+        Control::Number { min: 10., max: 20., step: 1., unit: "pt" },
+    )
+    .words("font size zoom bigger smaller ui"),
+    Setting::new("appearance.code_font", Page::Appearance, "Text", "Code font", Def::Str(crate::theme::MONO_FONT), Control::Custom(controls::code_font))
+        .words("monospace typeface family editor")
+        .on_change(crate::theme::apply_look),
+    Setting::new(
+        "appearance.code_size",
+        Page::Appearance,
+        "Text",
+        "Code text size",
+        Def::Float(12.5),
+        Control::Number { min: 8., max: 32., step: 0.5, unit: "pt" },
+    )
+    .words("font size editor terminal")
+    .on_change(crate::theme::apply_look),
+    Setting::new("appearance.line_height", Page::Appearance, "Text", "Line height", Def::Float(1.6), Control::Select(LINE_HEIGHTS))
+        .words("spacing rows leading editor")
+        .on_change(crate::theme::apply_look),
+    Setting::new("appearance.ligatures", Page::Appearance, "Text", "Combine symbols like => and !=", Def::Bool(true), Control::Toggle)
+        .desc("Font ligatures.")
+        .words("ligatures arrows")
+        .on_change(crate::theme::apply_look),
+    Setting::new("appearance.density", Page::Appearance, "Window", "Density", Def::Str("comfortable"), Control::Segmented(DENSITIES))
+        .desc("Compact fits more on small screens.")
+        .words("compact comfortable spacing rows small screen")
+        .on_change(crate::theme::apply_look),
+    Setting::new("appearance.file_icons", Page::Appearance, "Window", "File type icons", Def::Bool(true), Control::Toggle)
+        .words("icons files tabs tree")
+        .on_change(crate::theme::apply_look),
+    Setting::new("appearance.agent_labels", Page::Appearance, "Window", "Show which agent touched a file", Def::Bool(true), Control::Toggle)
+        .desc("Coloured labels in Files and tabs.")
+        .words("worker reviewer tester badge tag")
+        .on_change(crate::theme::apply_look),
+    Setting::new("appearance.panes_overview", Page::Appearance, "Window", "All panes overview", Def::Bool(true), Control::Toggle)
+        .desc("Ctrl Tab zooms out to every open pane as cards, to jump to one fast.")
+        .words("nest overview ctrl tab navigation switch panes")
+        .legacy("/nest_enabled"),
+    Setting::new("appearance.panes_overview_opens", Page::Appearance, "Window", "The overview opens", Def::Str("Hold"), Control::Segmented(OPENS_AS))
+        .desc("Hold: while Ctrl is down, let go to jump. Toggle: until you pick a pane or press Esc.")
+        .words("nest overview hold toggle navigation")
+        .legacy("/nest_opens_as"),
+    Setting::new("appearance.smooth_caret", Page::Appearance, "Motion", "Smooth caret", Def::Bool(true), Control::Toggle)
+        .desc("The caret glides to where it moves instead of jumping.")
+        .words("animation cursor")
+        .legacy("/smooth_caret")
+        .on_change(crate::motion::apply_motion),
+    Setting::new("appearance.smooth_scroll", Page::Appearance, "Motion", "Smooth scrolling", Def::Bool(true), Control::Toggle)
+        .desc("Wheel and keyboard scrolling ease to a stop instead of stepping.")
+        .words("animation scroll")
+        .legacy("/smooth_scroll")
+        .on_change(crate::motion::apply_motion),
+    Setting::new("appearance.typing_animation", Page::Appearance, "Motion", "Typing animation", Def::Bool(true), Control::Toggle)
+        .desc("Characters you type ease in as they appear.")
+        .words("animation fade")
+        .legacy("/typing_animation")
+        .on_change(crate::motion::apply_motion),
+    Setting::new("appearance.pace", Page::Appearance, "Motion", "Pace", Def::Str("Balanced"), Control::Segmented(PACES))
+        .desc("How fast motion runs. Calm slows every animation down, Fast cuts them to 80 ms.")
+        .words("animation speed motion")
+        .legacy("/pace")
+        .on_change(crate::motion::apply_pace),
+    Setting::new("appearance.graphics", Page::Appearance, "Graphics", "Graphics adapter", Def::Null, Control::Block(controls::graphics))
+        .words("gpu graphics card adapter software rendering lean")
+        .when(|cx| crate::lean::graphics(cx).is_some()),
+    Setting::new("appearance.lean_look", Page::Appearance, "Graphics", "Lean look", Def::Bool(true), Control::Toggle)
+        .desc("Without a graphics card: no motion and a caret that does not blink, whatever Motion says.")
+        .words("performance slow software gpu")
+        .legacy("/lean_look")
+        .restart()
+        .when(software_adapter),
+];

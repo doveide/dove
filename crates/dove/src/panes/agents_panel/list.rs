@@ -30,10 +30,6 @@ use crate::{
     theme::{Tokens, tokens, with_alpha},
 };
 
-/// From here a row's ring and percentage are yellow.
-const RING_WARN: f32 = 0.80;
-/// From here a working row offers Compact.
-const ALMOST_FULL: f32 = 0.90;
 /// Up to this many tasks the list is the roomy one.
 const ROOMY_UP_TO: usize = 5;
 
@@ -83,7 +79,7 @@ impl TasksList {
         let done = task.column == Column::Done;
         let coarse = done;
         let age = tasks::age(task.last_activity.elapsed().max(Duration::ZERO), coarse);
-        let warn = task.context >= RING_WARN;
+        let warn = task.context >= crate::ai::context_warning();
         let session = task.session.clone();
         // The design's lines: 16px under the title, 15px under 12px text,
         // 14px in the small buttons (6110).
@@ -139,6 +135,12 @@ impl TasksList {
                         ),
                 );
             }
+            _ if task.queued => {
+                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::waiting_label()));
+            }
+            _ if tasks::budget::holds(&task.session, cx) => {
+                column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Paused · budget reached"));
+            }
             _ if task.answer => {
                 column = column.child(div().text_size(px(12.)).text_color(t.text_muted).child("Answering · no agents"));
             }
@@ -147,7 +149,7 @@ impl TasksList {
                 // the context bar first, then the agents, the one asking
                 // left out (its request says it).
                 let asker = task.request.as_ref().and_then(|request| tasks::request_parts(&request.title, request.detail.as_deref()).agent);
-                let almost_full = task.column == Column::Working && task.context >= ALMOST_FULL;
+                let almost_full = task.column == Column::Working && task.context >= crate::ai::context_warning();
                 let room = 2usize.saturating_sub(usize::from(task.request.is_some()) + usize::from(almost_full));
                 let shown = task
                     .agents
@@ -175,7 +177,7 @@ impl TasksList {
         if let Some(request) = &task.request {
             column = column.child(self.render_request(task, request, t, cx));
         }
-        if task.column == Column::Working && task.context >= ALMOST_FULL {
+        if task.column == Column::Working && task.context >= crate::ai::context_warning() {
             let compact = task.session.clone();
             column = column.child(
                 h_flex()
@@ -414,6 +416,12 @@ impl TasksList {
         });
         let hover = t.veil(0x0a);
         let session = task.session.clone();
+        // Held before it began: by Tasks at once, or by the budget.
+        let held = if task.queued {
+            Some(crate::ai::queue::waiting_label())
+        } else {
+            tasks::budget::holds(&task.session, cx).then(|| "Paused · budget reached".to_string())
+        };
         v_flex()
             .id(SharedString::from(format!("task-card-{}", task.session.entity_id())))
             .w_full()
@@ -425,6 +433,7 @@ impl TasksList {
             .when(!current, |this| this.hover(move |this| this.bg(hover)))
             .cursor_pointer()
             .child(title)
+            .children(held.map(|line| div().px(px(8.)).text_size(px(12.)).text_color(t.text_muted).child(line)))
             .children(agents)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open(session.clone(), window, cx)))
             .into_any_element()

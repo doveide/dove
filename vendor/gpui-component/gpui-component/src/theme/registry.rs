@@ -151,11 +151,12 @@ impl ThemeRegistry {
     pub fn load_themes_from_str(&mut self, content: &str) -> anyhow::Result<()> {
         let theme_set = serde_json::from_str::<ThemeSet>(content)?;
         for theme in theme_set.themes {
-            if !self.themes.contains_key(&theme.name) {
-                let theme_name = theme.name.clone();
-                self.themes.insert(theme_name, Rc::new(theme));
-                self.has_custom_themes = true;
-            }
+            // dove patch (settings look): a theme loaded again replaces the
+            // one of its name, so a host that rebuilds its themes (a new code
+            // font, size or accent) gets them applied, not the first ones.
+            let theme_name = theme.name.clone();
+            self.themes.insert(theme_name, Rc::new(theme));
+            self.has_custom_themes = true;
         }
         Ok(())
     }

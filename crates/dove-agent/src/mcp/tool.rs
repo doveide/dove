@@ -31,6 +31,10 @@ pub(crate) struct McpTool {
     schema: Json,
     /// The declared `outputSchema`, if any.
     output_schema: Option<Json>,
+    /// The server marks it as only reading (`annotations.readOnlyHint`):
+    /// Settings › Tools and MCP servers asks about it as a tool that only
+    /// reads.
+    read_only: bool,
     caller: Caller,
 }
 
@@ -49,6 +53,7 @@ impl McpTool {
             server: server.to_owned(),
             schema: object_schema(listed.get("inputSchema")),
             output_schema: listed.get("outputSchema").filter(|schema| schema.is_object()).cloned(),
+            read_only: listed.pointer("/annotations/readOnlyHint").and_then(Json::as_bool) == Some(true),
             description,
             mcp_name,
             caller,
@@ -66,9 +71,11 @@ impl Tool for McpTool {
         ToolSpec { name: self.name.clone(), description: self.description.clone(), parameters: self.schema.clone(), strict: false }
     }
 
-    /// MCP tools can change anything; the server's hints aren't trusted.
+    /// A tool the server marks as only reading is `read`, every other one
+    /// `write`: the user's rules for tools that only read or that change
+    /// things ([`crate::permissions`]) go by it.
     fn tier(&self, _args: &Json) -> ToolTier {
-        ToolTier { tier: Tier::Write, override_reason: None }
+        ToolTier { tier: if self.read_only { Tier::Read } else { Tier::Write }, override_reason: None }
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {

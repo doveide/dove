@@ -170,6 +170,15 @@ pub fn resolve_roles(catalog: &Catalog, creds: &dyn CredentialSource, agent_dir:
     roles_info(&Resolver { catalog, creds, roles: &settings.roles, derive: settings.routing == Routing::Mixed })
 }
 
+/// The model `role` is assigned in `roles.<role>` (any name: `suggestions`
+/// and `titles` too, Settings › AI and models › Which model does what),
+/// when it has a credential; `None` when unassigned.
+pub fn assigned_model(catalog: &Catalog, creds: &dyn CredentialSource, agent_dir: &Path, role: &str) -> Option<Model> {
+    let (settings, _) = Settings::load(agent_dir);
+    let resolver = Resolver { catalog, creds, roles: &settings.roles, derive: false };
+    resolver.configured(role, None, 0).map(|(model, _)| model)
+}
+
 /// The lead's model when the user picked none: `roles.lead`, else the
 /// newest strong model of the logged-in family (whatever the routing).
 pub(crate) fn lead_model(resolver: &Resolver) -> Option<Resolved> {
@@ -317,8 +326,38 @@ pub fn save_computer_heads_up(agent_dir: &Path, on: bool) -> anyhow::Result<()> 
     })
 }
 
+/// Set the value at `path` (`["privacy", "neverSend"]`) in
+/// `agent_dir/config.json`, making the objects on the way, or remove it
+/// (`None`). Other keys are kept.
+pub fn save_config_value(agent_dir: &Path, path: &[&str], value: Option<Value>) -> anyhow::Result<()> {
+    let Some((last, parents)) = path.split_last() else { anyhow::bail!("no key to set") };
+    update_config(agent_dir, |object| {
+        let mut at = object;
+        for key in parents {
+            let next = at.entry((*key).to_owned()).or_insert_with(|| Value::Object(Map::new()));
+            if !next.is_object() {
+                *next = Value::Object(Map::new());
+            }
+            at = next.as_object_mut().expect("an object");
+        }
+        match value {
+            Some(value) => {
+                at.insert((*last).to_owned(), value);
+            },
+            None => {
+                at.remove(*last);
+            },
+        }
+    })
+}
+
 /// Read `config.json` (an object, or nothing yet), change it, write it.
 pub(crate) fn update_config(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> anyhow::Result<()> {
+    // Settings writes several values at once from background threads: each
+    // read-change-write holds this lock, and the file is replaced whole
+    // (written beside it, then renamed), so no write lands over another's.
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let path = agent_dir.join("config.json");
     let mut root = match fs::read_to_string(&path) {
         Ok(text) if !text.trim().is_empty() => {
@@ -332,7 +371,9 @@ pub(crate) fn update_config(agent_dir: &Path, change: impl FnOnce(&mut Map<Strin
     change(object);
     fs::create_dir_all(agent_dir).with_context(|| format!("can't create {}", agent_dir.display()))?;
     let text = serde_json::to_string_pretty(&root)?;
-    fs::write(&path, text + "\n").with_context(|| format!("can't write {}", path.display()))
+    let next = agent_dir.join("config.json.writing");
+    fs::write(&next, text + "\n").with_context(|| format!("can't write {}", next.display()))?;
+    fs::rename(&next, &path).with_context(|| format!("can't replace {}", path.display()))
 }
 
 #[cfg(test)]

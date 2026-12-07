@@ -29,7 +29,7 @@ mod mcp_share;
 mod migrate;
 mod start;
 pub mod theme_choice;
-mod vscode;
+pub(crate) mod vscode;
 
 use std::{path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
@@ -56,19 +56,18 @@ use self::{
     theme_choice::{ThemeChoice, apply_theme},
 };
 use crate::{
-    agents::{AgentStore, AgentStoreEvent},
-    chrome::agent_stack::flock_logo,
-    motion,
-    panes::{file_icon, home_relative},
-    settings::{Pace, Settings},
-    settings_sheet::{
-        SettingsPage,
+    ai::sheet::{
         login::{self, Bridge, LoginEvent, LoginView, PanelButtons},
         providers::{
             roster::{Entry, Method},
             run_login,
         },
     },
+    agents::{AgentStore, AgentStoreEvent},
+    chrome::agent_stack::flock_logo,
+    motion,
+    panes::{file_icon, home_relative},
+    settings::{Pace, Settings},
     theme::{Tokens, tokens},
 };
 
@@ -79,7 +78,7 @@ pub enum FirstRunEvent {
     /// Make this the workspace folder (opened or cloned).
     OpenFolder(PathBuf),
     /// Open the settings sheet on this page, over the first run.
-    OpenSettings(SettingsPage),
+    OpenSettings(crate::settings::registry::Page),
     /// Open the host switcher (SSH hosts, WSL distros) to connect.
     ConnectHost,
 }
@@ -1077,7 +1076,7 @@ impl FirstRun {
             .child(
                 outline_button("first-run-flock-more", t)
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(FirstRunEvent::OpenSettings(SettingsPage::Providers))
+                        cx.emit(FirstRunEvent::OpenSettings(crate::settings::registry::Page::Ai))
                     }))
                     .child("API key or other provider…"),
             )

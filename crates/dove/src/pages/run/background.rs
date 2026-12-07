@@ -64,6 +64,8 @@ pub struct Process {
     /// It stopped because a port was taken: by whom, once found.
     pub port_taken: Option<(u16, Option<PortOwner>)>,
     pub lines: VecDeque<SharedString>,
+    /// The last line hasn't ended yet: the next output carries on with it.
+    open: bool,
     _task: Option<Task<()>>,
 }
 
@@ -172,6 +174,7 @@ impl Background {
             status,
             port_taken: None,
             lines: VecDeque::new(),
+            open: false,
             _task: None,
         };
         process.push_text(&String::from_utf8_lossy(&replay));
@@ -230,6 +233,7 @@ impl Background {
             port: None,
             port_taken: None,
             lines: VecDeque::new(),
+            open: false,
             _task: None,
         };
         process._task = Some(cx.spawn(async move |this, cx| follow(this, key, received, cx).await));
@@ -328,22 +332,48 @@ impl Background {
 
 impl Process {
     fn push_text(&mut self, text: &str) {
-        for line in text.split('\n') {
-            let line = line.trim_end_matches('\r');
-            let line = line.rsplit('\r').next().unwrap_or(line);
-            let line = dove_build::ansi::strip(line).into_owned();
-            if line.is_empty() {
-                continue;
+        let mut port = self.port;
+        self.open = append(&mut self.lines, self.open, text, |line| {
+            if port.is_none() {
+                port = served_port(line);
             }
-            if self.port.is_none() {
-                self.port = served_port(&line);
-            }
-            if self.lines.len() == MAX_LINES {
-                self.lines.pop_front();
-            }
-            self.lines.push_back(line.into());
-        }
+        });
+        self.port = port;
     }
+}
+
+/// Add output `text` to `lines`, calling `each` with every line it adds or
+/// extends. Output comes in chunks that may end mid-line (`open`): the
+/// next chunk carries on with that line; a carriage return redraws it.
+/// Empty lines are left out. Whether the last line is still open.
+fn append(lines: &mut VecDeque<SharedString>, open: bool, text: &str, mut each: impl FnMut(&str)) -> bool {
+    let mut open = open;
+    let mut segments = text.split('\n').peekable();
+    while let Some(segment) = segments.next() {
+        // A line ending in a carriage return is done too (the next output
+        // would redraw it; it shows as a line of its own).
+        let ended = segments.peek().is_some() || segment.ends_with('\r');
+        let segment = segment.trim_end_matches('\r');
+        let (redrawn, segment) = segment.rsplit_once('\r').map_or((false, segment), |(_, after)| (true, after));
+        let segment = dove_build::ansi::strip(segment);
+        let line = match lines.back().filter(|_| open && !redrawn) {
+            Some(before) => format!("{before}{segment}"),
+            None => segment.into_owned(),
+        };
+        if open {
+            lines.pop_back();
+        }
+        open = !ended && !line.is_empty();
+        if line.is_empty() {
+            continue;
+        }
+        each(&line);
+        if lines.len() == MAX_LINES {
+            lines.pop_front();
+        }
+        lines.push_back(line.into());
+    }
+    open
 }
 
 enum Event {
@@ -531,6 +561,21 @@ mod tests {
     use super::*;
     // `gpui_kit::*` brings gpui's `test` macro; keep the built-in one.
     use core::prelude::v1::test;
+
+    #[test]
+    fn output_split_mid_line_reads_as_one_line() {
+        let mut lines = VecDeque::new();
+        let open = append(&mut lines, false, "Reply from 127.0.0.1:", |_| {});
+        let open = append(&mut lines, open, " bytes=32\nPinging", |_| {});
+        assert!(open);
+        let open = append(&mut lines, open, " again\n\n", |_| {});
+        assert!(!open);
+        let open = append(&mut lines, open, "50%\r", |_| {});
+        let open = append(&mut lines, open, "\r100%\n", |_| {});
+        assert!(!open);
+        let lines: Vec<&str> = lines.iter().map(|line| line.as_ref()).collect();
+        assert_eq!(lines, ["Reply from 127.0.0.1: bytes=32", "Pinging again", "50%", "100%"]);
+    }
 
     #[test]
     fn a_servers_address_comes_from_its_output() {

@@ -57,8 +57,7 @@ pub fn register(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("ctrl-i", ExplainSymbol, Some(CONTEXT))]);
 }
 
-/// Row height and the gap under it.
-const ROW_HEIGHT: f32 = 24.;
+/// The gap under a row (its height is the theme's `tree_row`).
 const ROW_GAP: f32 = 1.;
 /// How long after the text stops changing the symbols are asked again.
 const REFETCH_AFTER: Duration = Duration::from_millis(500);
@@ -1301,7 +1300,7 @@ fn row_frame(id: (&'static str, usize), depth: usize, current: bool, t: &Tokens)
         .flex_none()
         .items_center()
         .w_full()
-        .h(px(ROW_HEIGHT))
+        .h(px(t.tree_row()))
         .pl(px(8. + 14. * depth as f32))
         .pr(px(8.))
         .gap(px(7.))

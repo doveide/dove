@@ -1035,7 +1035,18 @@ impl LineLayout {
         self
     }
 
-    pub(crate) fn with_whitespaces(mut self, indicators: Option<WhitespaceIndicators>) -> Self {
+    pub(crate) fn with_whitespaces(self, indicators: Option<WhitespaceIndicators>) -> Self {
+        self.with_whitespaces_where(indicators, |_| true)
+    }
+
+    /// dove patch (editor settings): [`Self::with_whitespaces`], marking only
+    /// the whitespace whose byte offset in this line `keep` accepts (the
+    /// selections', for "show spaces and tabs in selections").
+    pub(crate) fn with_whitespaces_where(
+        mut self,
+        indicators: Option<WhitespaceIndicators>,
+        keep: impl Fn(usize) -> bool,
+    ) -> Self {
         self.whitespace_indicators = indicators;
         let Some(indicators) = self.whitespace_indicators.as_ref() else {
             return self;
@@ -1043,9 +1054,10 @@ impl LineLayout {
 
         let space_indicator_offset = indicators.space.width.half();
 
+        let mut line_start = 0;
         for (line_index, wrapped_line) in self.wrapped_lines.iter().enumerate() {
             for (relative_offset, c) in wrapped_line.text.char_indices() {
-                if matches!(c, ' ' | '\t') {
+                if matches!(c, ' ' | '\t') && keep(line_start + relative_offset) {
                     let is_tab = c == '\t';
                     let start_x = wrapped_line.x_for_index(relative_offset);
                     let end_x = wrapped_line.x_for_index(relative_offset + c.len_utf8());
@@ -1059,6 +1071,7 @@ impl LineLayout {
                     self.whitespace_chars.push((line_index, x_position, is_tab));
                 }
             }
+            line_start += wrapped_line.len;
         }
         self
     }

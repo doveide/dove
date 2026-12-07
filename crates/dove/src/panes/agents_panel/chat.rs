@@ -113,9 +113,6 @@ pub(super) struct Inputs<'a> {
     pub now: SystemTime,
 }
 
-/// From this much of the context in use, the chat's end offers to compact.
-pub(super) const CONTEXT_CARD_FROM: f32 = 0.90;
-
 /// The chat's rows.
 pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     let end = inputs.rewound_from.unwrap_or(inputs.items.len()).min(inputs.items.len());
@@ -272,7 +269,8 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     if inputs.rewound_from.is_some() {
         rows.push(Row::Rewound);
     }
-    if inputs.task && inputs.context >= CONTEXT_CARD_FROM {
+    // From "Warn me when context reaches" on, the chat's end offers to compact.
+    if inputs.task && inputs.context >= crate::ai::context_warning() {
         rows.push(Row::Context);
     }
     rows

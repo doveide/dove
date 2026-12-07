@@ -7,6 +7,7 @@
 
 mod cli;
 pub mod compare;
+pub mod config;
 pub mod graph;
 pub mod log;
 pub mod patch;
@@ -468,6 +469,9 @@ pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String> {
     if message.is_empty() {
         return Err(anyhow!("the commit message is empty"));
     }
+    if config::signing_in(root) {
+        return commit_signed(root, message, amend);
+    }
     let repo = open(root)?;
     let signature = repo
         .signature()
@@ -508,6 +512,24 @@ pub fn commit(root: &Path, message: &str, amend: bool) -> Result<String> {
         )?
     };
     Ok(oid.to_string()[..7].to_owned())
+}
+
+/// Commit through git itself, which signs the commit as the user's config
+/// says (libgit2 doesn't sign). Returns the short id.
+fn commit_signed(root: &Path, message: &str, amend: bool) -> Result<String> {
+    if !amend {
+        let staged = cli::git(root, &["diff", "--cached", "--quiet"]).is_err();
+        let born = cli::git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok();
+        if born && !staged {
+            return Err(anyhow!("nothing staged to commit"));
+        }
+    }
+    let mut args = vec!["commit", "--quiet", "--cleanup=whitespace", "-F", "-"];
+    if amend {
+        args.push("--amend");
+    }
+    cli::git_stdin(root, &args, message.as_bytes())?;
+    Ok(cli::git(root, &["rev-parse", "--short=7", "HEAD"])?.trim().to_owned())
 }
 
 /// The message of the HEAD commit, for amending.

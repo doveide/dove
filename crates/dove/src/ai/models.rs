@@ -1,0 +1,159 @@
+//! Which models pickers offer and which model each job runs on.
+//!
+//! A picker lists the connected providers' models: a provider whose only
+//! key is in the environment shows once connected (Connect both), a
+//! disconnected one (its key kept) not at all, and a gateway shows the
+//! models picked in "Choose which models show" (the rest only in a search,
+//! as hidden). The roles (lead, worker, reviewer, tester) are the agent
+//! runtime's (`roles` in its `config.json`), read off the UI thread and
+//! kept in [`Roles`].
+
+use std::{collections::HashSet, sync::Arc};
+
+use dove_agent::RoleInfo;
+use gpui_kit::*;
+use serde_json::{Map, Value, json};
+
+use super::ids;
+use crate::{
+    settings::{
+        Settings,
+        store::{self, Scope},
+    },
+    tasks::{self, ModelChoice},
+};
+
+/// How many recently picked models settings keep.
+const RECENT_LIMIT: usize = 5;
+
+/// Whether `provider`'s models show in pickers.
+pub fn is_connected(provider: &str, cx: &App) -> bool {
+    let disconnected: Vec<String> = store::get(ids::DISCONNECTED, None);
+    if disconnected.iter().any(|id| id == provider) {
+        return false;
+    }
+    let env_only = tasks::env_only_providers(cx);
+    !env_only.iter().any(|id| **id == *provider) || store::get::<Vec<String>>(ids::ENV_CONNECTED, None).iter().any(|id| id == provider)
+}
+
+/// The models a gateway shows in pickers; `None`: all of them.
+pub fn shown_models(provider: &str) -> Option<HashSet<String>> {
+    let shown: Map<String, Value> = store::get(ids::SHOWN, None);
+    shown.get(provider).and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+}
+
+/// Show only `models` of `provider` in pickers (`None`: all of them).
+pub fn set_shown_models(provider: &str, models: Option<Vec<String>>, cx: &mut App) {
+    let mut shown: Map<String, Value> = store::get(ids::SHOWN, None);
+    match models {
+        Some(models) => {
+            shown.insert(provider.to_owned(), json!(models));
+        }
+        None => {
+            shown.remove(provider);
+        }
+    }
+    store::set(ids::SHOWN, &Scope::User, (!shown.is_empty()).then(|| Value::Object(shown)), cx);
+}
+
+/// Every connected model, with whether pickers show it.
+pub fn picker_models(cx: &App) -> Vec<(ModelChoice, bool)> {
+    let choices = tasks::model_choices(cx);
+    let mut shown_of: Vec<(Arc<str>, Option<HashSet<String>>)> = Vec::new();
+    let mut out = Vec::with_capacity(choices.len());
+    for choice in choices {
+        if !is_connected(&choice.provider, cx) {
+            continue;
+        }
+        let shown = match shown_of.iter().find(|(provider, _)| *provider == choice.provider) {
+            Some((_, shown)) => shown.as_ref().is_none_or(|ids| ids.contains(&*choice.id)),
+            None => {
+                let set = shown_models(&choice.provider);
+                let shown = set.as_ref().is_none_or(|ids| ids.contains(&*choice.id));
+                shown_of.push((choice.provider.clone(), set));
+                shown
+            }
+        };
+        out.push((choice, shown));
+    }
+    out
+}
+
+/// Remember `model` as picked last (settings' `recent_models`).
+pub fn note_recent(model: &str) {
+    let mut settings = Settings::load();
+    settings.recent_models.retain(|known| known != model);
+    settings.recent_models.insert(0, model.to_owned());
+    settings.recent_models.truncate(RECENT_LIMIT);
+    if let Err(error) = settings.save() {
+        log::warn!("saving the recent models: {error:#}");
+    }
+}
+
+/// The model `id` (`provider/id`) as pickers know it.
+pub fn choice(id: &str, cx: &App) -> Option<ModelChoice> {
+    tasks::model_choices(cx).into_iter().find(|choice| &*choice.id == id)
+}
+
+/// The agent runtime's roles with the model each resolves to.
+#[derive(Default)]
+pub struct Roles {
+    pub list: Vec<RoleInfo>,
+    loading: Option<Task<()>>,
+}
+
+impl Global for Roles {}
+
+/// The roles as last read; read them first when nothing was yet.
+pub fn roles(cx: &mut App) -> Vec<RoleInfo> {
+    if cx.try_global::<Roles>().is_none() {
+        reload_roles(cx);
+    }
+    cx.global::<Roles>().list.clone()
+}
+
+/// Read the roles again (a role was set, a provider connected).
+pub fn reload_roles(cx: &mut App) {
+    let read = cx.background_executor().spawn(async { dove_agents::native::roles().unwrap_or_default() });
+    let task = cx.spawn(async move |cx| {
+        let list = read.await;
+        cx.update(|cx| {
+            let roles = cx.default_global::<Roles>();
+            roles.list = list;
+            roles.loading = None;
+            cx.refresh_windows();
+        });
+    });
+    cx.default_global::<Roles>().loading = Some(task);
+}
+
+/// The model `role` runs on now (`provider/id`).
+pub fn role_model(role: &str, cx: &mut App) -> Option<Arc<str>> {
+    roles(cx)
+        .into_iter()
+        .find(|info| info.role == role)
+        .and_then(|info| info.model)
+        .map(|model| Arc::from(format!("{}/{}", model.provider, model.id)))
+}
+
+/// Run `roles` on `model` (`None`: back to their default), then read the
+/// roles and models again.
+pub fn set_roles(roles: &'static [&'static str], model: Option<Arc<str>>, cx: &mut App) {
+    let Some(dir) = dove_agents::native::agent_dir() else { return };
+    let saved = cx.background_executor().spawn(async move {
+        for role in roles {
+            dove_agent::save_role(&dir, role, model.as_deref())?;
+        }
+        anyhow::Ok(())
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = saved.await {
+            log::warn!("saving the team's models: {error:#}");
+        }
+        cx.update(|cx| {
+            reload_roles(cx);
+            tasks::load_models(cx);
+        });
+    })
+    .detach();
+}

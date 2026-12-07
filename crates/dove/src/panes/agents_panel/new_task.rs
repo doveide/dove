@@ -42,6 +42,8 @@ pub struct NewTask {
     effort: Option<Arc<str>>,
     /// Picked in the box's "+" › Flow; `None` runs the project's flow.
     flow: Option<dove_agents::FlowChoice>,
+    /// Shows the flow as a chip in the box's bar (the Agents tab's box).
+    flow_chip: bool,
     menu: Option<(Entity<Menu>, Subscription)>,
     model_menu: Option<(Entity<ModelMenu>, Subscription)>,
     symbol_picker: Option<(Entity<SymbolPicker>, Subscription)>,
@@ -72,6 +74,7 @@ impl NewTask {
             model: None,
             effort: None,
             flow: None,
+            flow_chip: false,
             menu: None,
             model_menu: None,
             symbol_picker: None,
@@ -104,6 +107,41 @@ impl NewTask {
     /// drops it.
     pub fn carry(&mut self, context: Option<String>, cx: &mut Context<Self>) {
         self.carried = context;
+        cx.notify();
+    }
+
+    /// Show the flow the next task runs as a chip in the box's bar, with
+    /// its picker (the Agents tab's box, 39321); it follows the library.
+    pub fn show_flow_chip(&mut self, cx: &mut Context<Self>) {
+        self.flow_chip = true;
+        if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
+            self._subscriptions.push(cx.observe(&library, |this, _, cx| this.sync(cx)));
+        }
+        self.sync(cx);
+    }
+
+    /// The flow chip's menu: the flows to run the next task on, and Edit
+    /// flows.
+    fn open_flow_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        let pick: super::flow_pick::OnPick = std::rc::Rc::new(move |flow, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.flow = flow;
+                this.sync(cx);
+            });
+        });
+        let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of), true, pick, cx);
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Edit flows").on_select(super::flow_pick::open_flows));
+        let anchor = self.composer.read(cx).flow_anchor();
+        let menu = cx.new(|cx| Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx));
+        let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
+            if let MenuEvent::Dismissed = event {
+                this.menu = None;
+                cx.notify();
+            }
+        });
+        self.menu = Some((menu, subscription));
         cx.notify();
     }
 
@@ -148,7 +186,11 @@ impl NewTask {
             let logo = crate::chrome::provider_logo::logo(&model, model.split_once('/').map(|(provider, _)| provider));
             (name, logo)
         });
-        let look = TaskLook { permission: self.permission, model, reply: None };
+        let flow = self.flow_chip.then(|| {
+            let cwd = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default();
+            super::flow_pick::flow_name(self.flow.as_ref(), &cwd, cx)
+        });
+        let look = TaskLook { permission: self.permission, model, reply: None, flow };
         self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
     }
 
@@ -184,7 +226,7 @@ impl NewTask {
                 let pick: super::flow_pick::OnPick = std::rc::Rc::new(move |flow, _, cx| {
                     let _ = this.update(cx, |this, cx| {
                         this.flow = flow;
-                        cx.notify();
+                        this.sync(cx);
                     });
                 });
                 items.push(MenuItem::separator());
@@ -228,6 +270,7 @@ impl NewTask {
             ComposerEvent::ChangeDefaultPermission => window.dispatch_action(Box::new(crate::actions::OpenProvidersSettings), cx),
             ComposerEvent::Resume(query) => cx.emit(NewTaskEvent::Resume(query.clone())),
             ComposerEvent::ResumePick => cx.emit(NewTaskEvent::ResumePick),
+            ComposerEvent::FlowPicker => self.open_flow_menu(window, cx),
             _ => {}
         }
     }

@@ -93,13 +93,29 @@ pub enum Pulled {
     Conflicts(Vec<String>),
 }
 
-/// Pull the upstream into the checked-out branch, as a merge.
-pub fn pull(root: &Path) -> Result<Pulled> {
+/// How a pull brings the remote's commits in (Settings › Git and GitHub ›
+/// When pulling).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PullMode {
+    /// A merge commit joins the two histories.
+    #[default]
+    Merge,
+    /// Your commits are replayed on top of the remote's: history stays in
+    /// a straight line. Uncommitted changes are put aside and back.
+    Rebase,
+}
+
+/// Pull the upstream into the checked-out branch, as `mode` says.
+pub fn pull(root: &Path, mode: PullMode) -> Result<Pulled> {
     if upstream(root).is_none() {
         bail!("This branch has no upstream to pull from. Push it first.");
     }
     let before = cli::git(root, &["rev-parse", "HEAD"])?;
-    match cli::git(root, &["pull", "--no-rebase", "--no-edit", "--quiet"]) {
+    let how: &[&str] = match mode {
+        PullMode::Merge => &["pull", "--no-rebase", "--no-edit", "--quiet"],
+        PullMode::Rebase => &["pull", "--rebase", "--autostash", "--quiet"],
+    };
+    match cli::git(root, how) {
         Ok(_) => {
             let after = cli::git(root, &["rev-parse", "HEAD"])?;
             Ok(if before == after { Pulled::UpToDate } else { Pulled::Merged })
@@ -109,6 +125,11 @@ pub fn pull(root: &Path) -> Result<Pulled> {
             _ => Err(error),
         },
     }
+}
+
+/// The folder of a rebase that stopped, if one did.
+fn rebase_dir(git_dir: &Path) -> Option<PathBuf> {
+    ["rebase-merge", "rebase-apply"].into_iter().map(|name| git_dir.join(name)).find(|dir| dir.is_dir())
 }
 
 /// A merge that stopped: what is left to resolve and what went in cleanly.
@@ -122,38 +143,74 @@ pub struct MergeState {
     /// Files the merge changed without a conflict, with git's letter.
     pub merged: Vec<(String, char)>,
     /// What is merged in: the branch git names in its message ("origin/main").
+    /// For a rebase, the branch your commits go on top of.
     pub theirs: String,
+    /// A rebase stopped (pulling with Rebase), not a merge: finishing goes
+    /// on with the next commit, cancelling puts the branch back.
+    pub rebase: bool,
     /// Who made the last commit merged in, and when (Unix seconds).
     pub author: String,
     pub time: i64,
 }
 
-/// The merge in progress, if one stopped.
+/// The merge (or rebase) in progress, if one stopped.
 pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let git_dir = git_dir(root)?;
     let Ok(head) = fs::read_to_string(git_dir.join("MERGE_HEAD")) else {
-        return Ok(None);
+        return rebase_state(root, &git_dir);
     };
     let head = head.lines().next().unwrap_or_default().trim().to_owned();
     let message = fs::read_to_string(git_dir.join("MERGE_MSG")).unwrap_or_default();
-    let conflicts: Vec<String> = cli::git(root, &["diff", "--name-only", "--diff-filter=U", "-z"])?
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let merged = cli::git(root, &["diff", "--cached", "--name-status", "-z", "--diff-filter=ACDMR"])
-        .map(|text| name_status(&text))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(path, _)| !conflicts.contains(path))
-        .collect();
+    let conflicts = unmerged(root)?;
+    let merged = merged_cleanly(root, &conflicts);
     let about = cli::git(root, &["log", "-1", "--format=%an%x00%at", &head]).unwrap_or_default();
     let mut fields = about.trim_end().split('\0');
     let author = fields.next().unwrap_or_default().to_owned();
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
     let remotes = remote_urls(root);
     let conflicted = conflicted_in(&message);
-    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), author, time }))
+    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, author, time }))
+}
+
+/// Files with conflicts left.
+fn unmerged(root: &Path) -> Result<Vec<String>> {
+    Ok(cli::git(root, &["diff", "--name-only", "--diff-filter=U", "-z"])?
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Files staged without a conflict, with git's letter.
+fn merged_cleanly(root: &Path, conflicts: &[String]) -> Vec<(String, char)> {
+    cli::git(root, &["diff", "--cached", "--name-status", "-z", "--diff-filter=ACDMR"])
+        .map(|text| name_status(&text))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(path, _)| !conflicts.contains(path))
+        .collect()
+}
+
+/// A rebase that stopped on a commit of yours, as a [`MergeState`]: the
+/// conflicts are that commit's, "theirs" is the branch it goes on top of.
+fn rebase_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
+    let Some(dir) = rebase_dir(git_dir) else { return Ok(None) };
+    let read = |name: &str| fs::read_to_string(dir.join(name)).map(|text| text.trim().to_owned()).unwrap_or_default();
+    let conflicts = unmerged(root)?;
+    let merged = merged_cleanly(root, &conflicts);
+    let branch = read("head-name");
+    let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
+    let theirs = cli::git(root, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")])
+        .map(|name| name.trim().to_owned())
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "the other branch".to_owned());
+    let onto = read("onto");
+    let about = cli::git(root, &["log", "-1", "--format=%an%x00%at", &onto]).unwrap_or_default();
+    let mut fields = about.trim_end().split('\0');
+    let author = fields.next().unwrap_or_default().to_owned();
+    let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
+    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, author, time }))
 }
 
 /// The files under "# Conflicts:" in git's merge message.
@@ -223,14 +280,28 @@ fn remote_urls(root: &Path) -> Vec<(String, String)> {
 }
 
 /// Finish the stopped merge with git's own message, once nothing is left
-/// to resolve. Returns the new commit's short id.
+/// to resolve; a stopped rebase goes on with its next commit. Returns the
+/// new commit's short id.
 pub fn finish_merge(root: &Path) -> Result<String> {
-    cli::git(root, &["commit", "--no-edit", "--quiet"])?;
+    if rebase_dir(&git_dir(root)?).is_some() {
+        if let Err(error) = cli::git(root, &["rebase", "--continue"]) {
+            if merge_state(root)?.is_some_and(|state| !state.conflicts.is_empty()) {
+                bail!("The next commit conflicts too: resolve it, then finish again.");
+            }
+            return Err(error);
+        }
+    } else {
+        cli::git(root, &["commit", "--no-edit", "--quiet"])?;
+    }
     Ok(cli::git(root, &["rev-parse", "--short", "HEAD"])?.trim().to_owned())
 }
 
-/// Cancel the stopped merge: everything goes back to before the pull.
+/// Cancel the stopped merge or rebase: everything goes back to before the
+/// pull.
 pub fn abort_merge(root: &Path) -> Result<()> {
+    if rebase_dir(&git_dir(root)?).is_some() {
+        return cli::git(root, &["rebase", "--abort"]).map(drop);
+    }
     cli::git(root, &["merge", "--abort"]).map(drop)
 }
 
@@ -490,9 +561,13 @@ pub fn head_short(root: &Path) -> Option<String> {
     cli::git(root, &["rev-parse", "--short", "HEAD"]).ok().map(|id| id.trim().to_owned())
 }
 
-/// Start a repository at `root`.
+/// Start a repository at `root`, on the branch new repositories start on
+/// ([`crate::config::default_branch`]).
 pub fn init(root: &Path) -> Result<()> {
-    cli::git(root, &["init", "--quiet"]).map(drop)
+    cli::git(root, &["init", "--quiet"])?;
+    let branch = crate::config::default_branch();
+    // `init -b` needs git 2.28; pointing the unborn HEAD works everywhere.
+    cli::git(root, &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")]).map(drop)
 }
 
 /// Add `path` (relative, with `/`) to the root's `.gitignore`, on a line of
@@ -686,7 +761,7 @@ mod tests {
         commit(&origin, "other.txt", "clean\n");
         commit(&clone, "g.rs", "a\nmine\nz\n");
 
-        assert_eq!(pull(&clone).unwrap(), Pulled::Conflicts(vec!["g.rs".into()]));
+        assert_eq!(pull(&clone, PullMode::Merge).unwrap(), Pulled::Conflicts(vec!["g.rs".into()]));
         let state = merge_state(&clone).unwrap().unwrap();
         assert_eq!(state.conflicts, ["g.rs"]);
         assert_eq!(state.conflicted, ["g.rs"]);
@@ -705,6 +780,50 @@ mod tests {
         finish_merge(&clone).unwrap();
         assert_eq!(merge_state(&clone).unwrap(), None);
         assert_eq!(push_count(&clone).unwrap(), 2, "the commit and the merge");
+        let _ = fs::remove_dir_all(&origin);
+        let _ = fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn a_rebase_pull_keeps_history_straight_and_its_conflicts_can_be_finished() {
+        let origin = scratch("rebase-origin");
+        commit(&origin, "g.rs", "a\nshared\nz\n");
+        let clone = std::env::temp_dir().join(format!("dove-git-sync-rebase-clone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&clone);
+        cli::git(&origin, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]).unwrap();
+        cli::git(&clone, &["config", "user.name", "Ana"]).unwrap();
+        cli::git(&clone, &["config", "user.email", "ana@example.com"]).unwrap();
+        cli::git(&clone, &["config", "core.autocrlf", "false"]).unwrap();
+        commit(&origin, "other.txt", "clean\n");
+        commit(&clone, "mine.txt", "mine\n");
+        // A clean rebase: no merge commit, the remote's commit under mine.
+        assert_eq!(pull(&clone, PullMode::Rebase).unwrap(), Pulled::Merged);
+        let parents = cli::git(&clone, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(parents.split_whitespace().count(), 2, "one parent: a straight line");
+        assert_eq!(cli::git(&clone, &["log", "-1", "--format=%s", "HEAD~1"]).unwrap().trim(), "other.txt: clean");
+
+        // Both change the same line: the rebase stops, and can be finished.
+        commit(&origin, "g.rs", "a\ntheirs\nz\n");
+        commit(&clone, "g.rs", "a\nmine\nz\n");
+        assert_eq!(pull(&clone, PullMode::Rebase).unwrap(), Pulled::Conflicts(vec!["g.rs".into()]));
+        let state = merge_state(&clone).unwrap().unwrap();
+        assert!(state.rebase);
+        assert_eq!(state.conflicts, ["g.rs"]);
+        assert_eq!(state.theirs, "origin/main");
+        fs::write(clone.join("g.rs"), "a\nmine\ntheirs\nz\n").unwrap();
+        mark_resolved(&clone, "g.rs").unwrap();
+        finish_merge(&clone).unwrap();
+        assert_eq!(merge_state(&clone).unwrap(), None);
+        assert_eq!(push_count(&clone).unwrap(), 2, "my two commits, no merge commit");
+
+        // Cancelling puts the branch back.
+        commit(&origin, "g.rs", "a\nagain theirs\nz\n");
+        commit(&clone, "g.rs", "a\nagain mine\nz\n");
+        let before = cli::git(&clone, &["rev-parse", "HEAD"]).unwrap();
+        assert!(matches!(pull(&clone, PullMode::Rebase).unwrap(), Pulled::Conflicts(_)));
+        abort_merge(&clone).unwrap();
+        assert_eq!(merge_state(&clone).unwrap(), None);
+        assert_eq!(cli::git(&clone, &["rev-parse", "HEAD"]).unwrap(), before);
         let _ = fs::remove_dir_all(&origin);
         let _ = fs::remove_dir_all(&clone);
     }
