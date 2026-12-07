@@ -14,6 +14,7 @@ use std::{
     borrow::Cow,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,6 +26,7 @@ use alacritty_terminal::{
     event::{Event as AlacEvent, EventListener, WindowSize},
     event_loop::{EventLoop, Msg, Notifier},
     grid::{Dimensions, Scroll},
+    vte::ansi::{ClearMode, Handler as _},
     index::{Column, Line, Point as AlacPoint, Side},
     selection::{Selection, SelectionType},
     sync::FairMutex,
@@ -33,7 +35,7 @@ use alacritty_terminal::{
     vte::ansi::{CursorShape, Processor},
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
+    AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render,
     ScrollEvent, SharedString, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
@@ -43,7 +45,7 @@ use gpui::{
 use gpui_kit::component::input;
 
 pub use colors::TerminalPalette;
-pub use shell::default_shell;
+pub use shell::{default_shell, find_in_path};
 
 /// Key context of a [`TerminalView`].
 pub const KEY_CONTEXT: &str = "Terminal";
@@ -89,6 +91,11 @@ pub enum TerminalEvent {
     TitleChanged,
     /// The shell process exited.
     Exited,
+    /// Something was typed or pasted while the view is read-only (an
+    /// agent's terminal being watched); it went nowhere.
+    InputRefused,
+    /// The program wrote its first output.
+    FirstOutput,
     /// The terminal rang its bell.
     Bell,
 }
@@ -212,6 +219,24 @@ pub struct TerminalView {
     /// backgrounds, the selection and the cursor are always drawn.
     fill_background: bool,
     selecting: bool,
+    /// Keys and pastes go nowhere (and say so with
+    /// [`TerminalEvent::InputRefused`]), and no cursor is drawn: nothing
+    /// typed would land there.
+    read_only: bool,
+    /// When a failed run's output should show where it went wrong: the
+    /// colour of the failure lines ("… FAILED", "error: …"), and of the
+    /// rest, which step back.
+    failures: Option<FailureColors>,
+    /// Whether the program has written anything yet.
+    output_seen: bool,
+    /// Whether the view says "process exited with code …" itself; a host
+    /// that shows the exit its own way turns it off.
+    exit_note: bool,
+    /// Lines shown right after the output that are not the program's (an
+    /// agent's pending request): the grid leaves room for them.
+    after_text: Option<AfterText>,
+    /// When the view was made: how long a program has been starting.
+    started: std::time::Instant,
     /// Where a single-click drag started; becomes a selection once the mouse moves.
     pending_selection_start: Option<(AlacPoint, Side)>,
     /// Sub-line scroll remainder from precise (pixel) wheel deltas.
@@ -378,6 +403,12 @@ impl TerminalView {
                 exit_status: None,
                 fill_background: false,
                 selecting: false,
+                read_only: false,
+                failures: None,
+                output_seen: false,
+                exit_note: true,
+                after_text: None,
+                started: std::time::Instant::now(),
                 pending_selection_start: None,
                 scroll_remainder: 0.,
                 _events: events,
@@ -425,6 +456,114 @@ impl TerminalView {
         }
     }
 
+    /// Refuse typing and pasting (see [`TerminalEvent::InputRefused`]) and
+    /// hide the cursor, or take them and show it again.
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    /// Draw the lines that report a failure ([`is_failure_line`]) in
+    /// `colors.failure` and the others in `colors.rest`, or everything as
+    /// the program wrote it again (`None`).
+    pub fn mark_failures(&mut self, colors: Option<FailureColors>, cx: &mut Context<Self>) {
+        if self.failures != colors {
+            self.failures = colors;
+            cx.notify();
+        }
+    }
+
+    /// Whether the program has written anything yet.
+    pub fn has_output(&self) -> bool {
+        self.output_seen
+    }
+
+    /// When the view was made.
+    pub fn started(&self) -> std::time::Instant {
+        self.started
+    }
+
+    /// Whether the view says "process exited with code …" itself.
+    pub fn set_exit_note(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if self.exit_note != shown {
+            self.exit_note = shown;
+            cx.notify();
+        }
+    }
+
+    /// Show `after` right below the last line of output (or nothing more,
+    /// `None`); the grid gives up `after.lines` rows so it always fits.
+    pub fn set_after_text(&mut self, after: Option<AfterText>, cx: &mut Context<Self>) {
+        self.after_text = after;
+        cx.notify();
+    }
+
+    /// How far below the view's top the text ends: just under the last line
+    /// on screen that holds any (the top padding when none does).
+    fn text_bottom(&self) -> Pixels {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let offset = grid.display_offset() as i32;
+        let last = grid.last_column();
+        let filled = (0..grid.screen_lines()).rev().find(|&row| {
+            let line = Line(row as i32 - offset);
+            !term.bounds_to_string(AlacPoint::new(line, Column(0)), AlacPoint::new(line, last)).trim_end().is_empty()
+        });
+        PADDING_Y + self.geometry.line_height * filled.map_or(0, |row| row + 1) as f32
+    }
+
+    /// The selected text, if anything is selected.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.lock().selection_to_string().filter(|text| !text.is_empty())
+    }
+
+    /// Select the whole scrollback and screen.
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        let mut term = self.term.lock();
+        let grid = term.grid();
+        let (top, bottom, last) = (grid.topmost_line(), grid.bottommost_line(), grid.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, AlacPoint::new(top, Column(0)), Side::Left);
+        selection.update(AlacPoint::new(bottom, last), Side::Right);
+        term.selection = Some(selection);
+        drop(term);
+        cx.notify();
+    }
+
+    /// Clear the screen and the scrollback. With `redraw`, the shell is
+    /// asked (Ctrl L) to draw its prompt again.
+    pub fn clear(&mut self, redraw: bool, cx: &mut Context<Self>) {
+        {
+            let mut term = self.term.lock();
+            term.selection = None;
+            term.grid_mut().clear_history();
+            term.clear_screen(ClearMode::All);
+            term.goto(0, 0);
+        }
+        if redraw {
+            self.write(b"\x0c".as_slice());
+        }
+        cx.notify();
+    }
+
+    /// The last `count` lines that hold text, scrollback included, oldest
+    /// first and without trailing spaces.
+    pub fn last_lines(&self, count: usize) -> Vec<String> {
+        let term = self.term.lock();
+        let grid = term.grid();
+        let (top, bottom, last) = (grid.topmost_line(), grid.bottommost_line(), grid.last_column());
+        let mut lines = Vec::new();
+        let mut line = bottom;
+        while line >= top && lines.len() < count {
+            let text = term.bounds_to_string(AlacPoint::new(line, Column(0)), AlacPoint::new(line, last));
+            let text = text.trim_end().to_string();
+            if !text.is_empty() {
+                lines.push(text);
+            }
+            line -= 1;
+        }
+        lines.reverse();
+        lines
+    }
+
     /// Write raw bytes to the shell.
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         match &self.pty {
@@ -437,6 +576,10 @@ impl TerminalView {
 
     /// Paste text, bracketed when the application asked for it.
     pub fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.read_only {
+            cx.emit(TerminalEvent::InputRefused);
+            return;
+        }
         let bracketed = self.term.lock().mode().contains(TermMode::BRACKETED_PASTE);
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         let payload = if bracketed {
@@ -460,6 +603,11 @@ impl TerminalView {
         }
     }
 
+    /// Whether any cell on screen holds a character.
+    fn shows_text(&self) -> bool {
+        self.term.lock().grid().display_iter().any(|cell| !matches!(cell.c, ' ' | '\0'))
+    }
+
     /// Copy, by shortcut or the Edit menu. With nothing selected it does
     /// nothing: the chord is not sent to the shell.
     fn on_copy(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
@@ -474,9 +622,16 @@ impl TerminalView {
 
     fn handle_event(&mut self, event: AlacEvent, cx: &mut Context<Self>) {
         match event {
-            AlacEvent::Wakeup | AlacEvent::MouseCursorDirty | AlacEvent::CursorBlinkingChange => {
+            AlacEvent::Wakeup => {
+                // ConPTY and some shells write mode switches before any text:
+                // the shell has started once something shows on screen.
+                if !self.output_seen && self.shows_text() {
+                    self.output_seen = true;
+                    cx.emit(TerminalEvent::FirstOutput);
+                }
                 cx.notify()
             }
+            AlacEvent::MouseCursorDirty | AlacEvent::CursorBlinkingChange => cx.notify(),
             AlacEvent::Title(title) => {
                 self.title = title.into();
                 cx.emit(TerminalEvent::TitleChanged);
@@ -578,6 +733,12 @@ impl TerminalView {
 
         let mode = *self.term.lock().mode();
         if let Some(bytes) = keys::to_esc_bytes(keystroke, mode) {
+            if self.read_only {
+                cx.emit(TerminalEvent::InputRefused);
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             {
                 let mut term = self.term.lock();
                 term.selection = None;
@@ -821,7 +982,10 @@ impl TerminalView {
         }
 
         let cursor_row = cursor_point.line.0 + offset;
-        let cursor = (content.cursor.shape != CursorShape::Hidden
+        // Nothing typed lands anywhere once the program has exited.
+        let cursor = (!self.read_only
+            && self.exit_status.is_none()
+            && content.cursor.shape != CursorShape::Hidden
             && cursor_row >= 0
             && (cursor_row as usize) < lines)
             .then(|| {
@@ -843,6 +1007,15 @@ impl TerminalView {
                         .then_some((text, cell_font, palette.background)),
                 }
             });
+        if let Some(colors) = self.failures {
+            for segments in &mut rows {
+                let line: String = segments.iter().map(|segment| segment.text.as_str()).collect();
+                let color = if is_failure_line(&line) { colors.failure } else { colors.rest };
+                for segment in segments.iter_mut() {
+                    segment.color = color;
+                }
+            }
+        }
 
         Frame {
             geometry,
@@ -871,6 +1044,30 @@ fn exit_status(code: i32) -> std::process::ExitStatus {
 fn is_wide(ch: char) -> bool {
     // Wide glyphs always start their own segment; see `build_frame`.
     matches!(ch as u32, 0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x1F300..=0x1FAFF | 0x20000..=0x3FFFD)
+}
+
+/// How a failed run's output is drawn (see [`TerminalView::mark_failures`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FailureColors {
+    /// The lines that say what failed.
+    pub failure: Hsla,
+    /// Every other line.
+    pub rest: Hsla,
+}
+
+/// Lines a host shows right after the output (see
+/// [`TerminalView::set_after_text`]): how many rows they take, and how to
+/// draw them, at each render.
+pub struct AfterText {
+    pub lines: usize,
+    pub render: Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>,
+}
+
+/// Whether a line of output reports a failure: a test that failed, a test
+/// run's failed result, a compiler or tool error, a panic.
+fn is_failure_line(line: &str) -> bool {
+    let line = line.trim_start();
+    line.contains("FAILED") || line.starts_with("error") || line.contains("panicked at")
 }
 
 fn paint_frame(frame: Frame, bounds: Bounds<Pixels>, font_size: Pixels, window: &mut Window, cx: &mut App) {
@@ -985,8 +1182,10 @@ impl Render for TerminalView {
         let view = cx.entity();
         let focused = self.focus_handle.is_focused(window);
         let style = self.style.clone();
-        let exited = self.exit_status;
+        let exited = self.exit_status.filter(|_| self.exit_note);
         let fill_background = self.fill_background;
+        let after_text = self.after_text.as_ref().map(|after| (after.lines, self.text_bottom(), (after.render)(window, cx)));
+        let reserved = after_text.as_ref().map_or(0, |(lines, _, _)| *lines);
 
         div()
             .id("dove-terminal")
@@ -1022,7 +1221,7 @@ impl Render for TerminalView {
                             .floor()
                             .min(line_height);
                             let inner_width = (bounds.size.width - PADDING_X * 2.).max(px(0.));
-                            let inner_height = (bounds.size.height - PADDING_Y * 2.).max(px(0.));
+                            let inner_height = (bounds.size.height - PADDING_Y * 2. - line_height * reserved as f32).max(px(0.));
                             let grid_size = GridSize {
                                 columns: ((inner_width / cell_width).floor() as usize).max(2),
                                 lines: ((inner_height / line_height).floor() as usize).max(1),
@@ -1045,6 +1244,9 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .when_some(after_text, |this, (_, top, element)| {
+                this.child(div().absolute().left(PADDING_X).right(PADDING_X).top(top).child(element))
+            })
             .when_some(exited, |this, code| {
                 this.child(
                     div()
@@ -1060,5 +1262,23 @@ impl Render for TerminalView {
                         .child(format!("process exited with code {code}")),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_failure_line;
+
+    #[test]
+    fn failures_are_the_failed_tests_errors_and_panics() {
+        assert!(is_failure_line("test gutter::zero_means_off ... FAILED"));
+        assert!(is_failure_line("test result: FAILED. 10 passed; 2 failed"));
+        assert!(is_failure_line("error[E0308]: mismatched types"));
+        assert!(is_failure_line("  error: could not compile `dove-git`"));
+        assert!(is_failure_line("thread 'main' panicked at src/gutter.rs:42:9:"));
+        assert!(!is_failure_line("test gutter::debounce_respects_setting ... ok"));
+        assert!(!is_failure_line("running 12 tests"));
+        // A word inside a line is not an error line.
+        assert!(!is_failure_line("warning: unused variable `error`"));
     }
 }

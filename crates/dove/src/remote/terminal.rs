@@ -17,7 +17,7 @@ use dove_remote::{
     host::{self, HostKey},
     wsl,
 };
-use dove_terminal::{StreamEvent, StreamLink, TerminalStyle, TerminalView, default_shell};
+use dove_terminal::{StreamEvent, StreamLink, TerminalStyle, TerminalView};
 use gpui_kit::*;
 
 use super::{daemon, hosts, note_resumed, same_root, short_label};
@@ -39,7 +39,8 @@ pub(crate) struct Opened {
 fn command_for(key: &HostKey, cwd: &Path) -> (String, Vec<String>, Option<PathBuf>) {
     match key {
         HostKey::Local => {
-            let (program, args) = default_shell();
+            // The shell chosen in Settings › Terminal, else the system's.
+            let (program, args) = crate::panes::terminal::default_command();
             (program, args, cwd.is_dir().then(|| cwd.to_path_buf()))
         }
         HostKey::Ssh(alias) => {

@@ -1,0 +1,1899 @@
+//! Tasks: what the redesign calls a piece of work given to the agents. A
+//! task is one agent session (its chat): its title, the agents working on
+//! it (the session's workers, by role), its plan, what it is waiting on you
+//! for, and the files it changed. The top bar, the status bar, the agents
+//! panel and the Agents view all read tasks from here, so they agree.
+//!
+//! Where a task stands is one of four columns: it needs you (an approval or
+//! a question), it is working, it is ready to review (finished, with
+//! changes nobody has kept or undone yet), or it is done.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use dove_agents::{Item, PlanStatus, Status, Subagent, TaskState};
+use gpui_kit::*;
+
+use crate::{
+    agents::{AgentSession, AgentStore},
+    changes::{ChangeSet, LineCounts},
+    kit::{Role, StepState},
+};
+
+/// Where a task stands: the Agents view's columns, in their order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Column {
+    NeedsYou,
+    Working,
+    ReadyToReview,
+    Done,
+}
+
+impl Column {
+    pub const ALL: [Column; 4] = [Column::NeedsYou, Column::Working, Column::ReadyToReview, Column::Done];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Column::NeedsYou => "Needs you",
+            Column::Working => "Working",
+            Column::ReadyToReview => "Ready to review",
+            Column::Done => "Done",
+        }
+    }
+}
+
+/// The column of a task whose session is in `status`, from whether it waits
+/// on you, whether any of its agents works, how many changed files are
+/// still pending and whether you reviewed them.
+pub fn column(status: &Status, needs_you: bool, working: bool, pending_files: usize, reviewed: bool) -> Column {
+    if needs_you || matches!(status, Status::NeedsYou) {
+        Column::NeedsYou
+    } else if working || matches!(status, Status::Working | Status::Starting) {
+        Column::Working
+    } else if pending_files > 0 && !reviewed {
+        Column::ReadyToReview
+    } else {
+        Column::Done
+    }
+}
+
+/// One agent of a task, as a card or a plan lists it: "Worker  editing
+/// vt/parser.rs".
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentLine {
+    /// The runtime's name for it ("Worker1"), to address it.
+    pub name: Arc<str>,
+    pub role: Role,
+    /// What it is doing, why it waits ("waits for Worker"), or what it left
+    /// you ("4 lines to keep").
+    pub activity: SharedString,
+    pub working: bool,
+    /// Not started yet, or idle until another agent is done: still on the
+    /// task, so it counts among "5 agents working" (39321, 6110).
+    pub waiting: bool,
+    /// Stopped on a request of its own, waiting for your answer: on the
+    /// task, but not at work (the status bar's "3 agents working" leaves it
+    /// out, 29131).
+    pub needs_you: bool,
+    /// Lines it changed that nobody kept or undid yet.
+    pub to_keep: usize,
+}
+
+/// What a task waits on you for: an agent's request ("Reviewer wants to
+/// run") and what it asks about (the command).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Request {
+    /// The approval's id, to answer it.
+    pub id: Arc<str>,
+    pub title: SharedString,
+    pub detail: Option<SharedString>,
+}
+
+/// A task, summed up for a card, a row or a count.
+#[derive(Clone)]
+pub struct TaskSummary {
+    pub session: Entity<AgentSession>,
+    pub title: SharedString,
+    pub column: Column,
+    pub agents: Vec<AgentLine>,
+    /// An answer with no agents and no edits ("why does cargo check run
+    /// twice?").
+    pub answer: bool,
+    pub steps: Vec<StepState>,
+    /// How full the context is, 0..=1.
+    pub context: f32,
+    pub started: Instant,
+    pub last_activity: Instant,
+    pub files: usize,
+    pub added: usize,
+    pub removed: usize,
+    pub request: Option<Request>,
+    pub cost: Option<f64>,
+    /// What it stopped on, when it or one of its agents failed.
+    pub failure: Option<Failure>,
+    /// What became of it once done: kept, merged, undone or answered.
+    pub outcome: Outcome,
+}
+
+impl TaskSummary {
+    /// Steps done and steps in all ("2 of 4").
+    pub fn progress(&self) -> (usize, usize) {
+        let done = self.steps.iter().filter(|step| **step == StepState::Done).count();
+        (done, self.steps.len())
+    }
+
+    /// Agents working on it now.
+    pub fn working_agents(&self) -> usize {
+        let agents = self.agents.iter().filter(|agent| agent.working).count();
+        if agents == 0 && self.column == Column::Working { 1 } else { agents }
+    }
+
+    /// Agents still on it: working, or waiting for their turn (a planned
+    /// Tester "after Worker"). The status bar's and the board's "N agents
+    /// working" count these.
+    pub fn agents_on_it(&self) -> usize {
+        let agents = self.agents.iter().filter(|agent| agent.working || agent.waiting).count();
+        if agents == 0 && self.column == Column::Working { 1 } else { agents }
+    }
+}
+
+/// Tasks you marked reviewed: they leave Ready to review for Done even
+/// with changes still in them (you kept or left them on purpose).
+#[derive(Default)]
+struct Reviewed(HashSet<EntityId>);
+
+impl Global for Reviewed {}
+
+/// Move `session`'s task out of Ready to review, into Done.
+pub fn mark_reviewed(session: &Entity<AgentSession>, cx: &mut App) {
+    cx.default_global::<Reviewed>().0.insert(session.entity_id());
+    cx.refresh_windows();
+}
+
+fn reviewed(session: &Entity<AgentSession>, cx: &App) -> bool {
+    cx.try_global::<Reviewed>().is_some_and(|reviewed| reviewed.0.contains(&session.entity_id()))
+}
+
+/// Tasks whose changes you undid as one step (the board's "Undo this
+/// task"): their outcome is "Undone".
+#[derive(Default)]
+struct Undone(HashSet<EntityId>);
+
+impl Global for Undone {}
+
+/// Mark `session`'s task undone: its changes were put back.
+pub fn mark_undone(session: &Entity<AgentSession>, cx: &mut App) {
+    cx.default_global::<Undone>().0.insert(session.entity_id());
+    cx.refresh_windows();
+}
+
+fn undone(session: &Entity<AgentSession>, cx: &App) -> bool {
+    cx.try_global::<Undone>().is_some_and(|undone| undone.0.contains(&session.entity_id()))
+}
+
+/// Every task of the project, needs-you first, then by latest activity.
+pub fn tasks(cx: &App) -> Vec<TaskSummary> {
+    let ours = project_filter(cx);
+    let mut tasks: Vec<TaskSummary> = AgentStore::read_global(cx)
+        .sessions()
+        .iter()
+        .filter(|session| ours(session.read(cx)))
+        .map(|session| summarize(session, cx))
+        .collect();
+    tasks.sort_by(|a, b| a.column.cmp(&b.column).then(b.last_activity.cmp(&a.last_activity)));
+    tasks
+}
+
+/// Whether a session is a task of the project the window shows: started in
+/// its folder, or in one of its task worktrees (a task "on new branch").
+/// Other projects' tasks keep running and show when you switch back to
+/// them. With no project open, every task is.
+fn project_filter(cx: &App) -> impl Fn(&AgentSession) -> bool + use<> {
+    let root = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf());
+    let trees = root.as_deref().map(crate::shell::branches::task_trees);
+    move |session: &AgentSession| belongs(root.as_deref(), trees.as_deref(), session.cwd())
+}
+
+/// [`project_filter`]'s rule: a task working in `cwd` is the project's at
+/// `root` (none: every task is) when it works in the project or in its
+/// task worktrees' folder `trees`.
+fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::Path>, cwd: &std::path::Path) -> bool {
+    use crate::projects::model::contains;
+    root.is_none_or(|root| contains(root, cwd)) || trees.is_some_and(|trees| contains(trees, cwd))
+}
+
+/// Agents working and tasks waiting on you, over the project's tasks: the
+/// status bar's "5 agents working · 2 need you".
+pub fn counts(cx: &App) -> (usize, usize) {
+    let ours = project_filter(cx);
+    AgentStore::read_global(cx).sessions().iter().filter(|session| ours(session.read(cx))).fold((0, 0), |(working, needs), session| {
+        let task = summarize(session, cx);
+        let needs = needs + usize::from(task.column == Column::NeedsYou);
+        // A task waiting for you can still have agents at work (the gutter
+        // task's Worker while its Reviewer asks): they count too, the one
+        // asking doesn't.
+        let working = working
+            + match task.column {
+                Column::Working => task.agents_on_it(),
+                Column::NeedsYou => task.agents.iter().filter(|agent| agent.working && !agent.needs_you).count(),
+                _ => 0,
+            };
+        (working, needs)
+    })
+}
+
+/// `session`'s task.
+pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
+    let s = session.read(cx);
+    // Lines each agent left to keep: the task's change set's, once one is
+    // made.
+    let set = crate::changes::sessions::existing(session, cx);
+    let to_keep = |agent: &Subagent| set.as_ref().map_or(0, |set| lines_to_keep(set.read(cx), &agent.id));
+    let mut agents: Vec<AgentLine> = s.subagents().iter().map(|agent| agent_line(agent, s.subagents(), to_keep(agent))).collect();
+    let keeping = s.subagents().iter().find(|agent| to_keep(agent) > 0).map(agent_role);
+    agents.extend(planned(s.items(), s.subagents(), keeping));
+    let working = agents.iter().any(|agent| agent.working);
+    let work = s.work();
+    let files = work.files().len();
+    let (added, removed) = work.totals();
+    // Files still to keep or undo: the task's change set's, once something
+    // made it; before that every changed file is.
+    let pending = set.as_ref().map_or(files, |set| set.read(cx).files().len());
+    let failure = failure(s.status(), s.subagents());
+    let column = if failure.is_some() {
+        Column::NeedsYou
+    } else {
+        column(s.status(), s.needs_you(), working, pending, reviewed(session, cx))
+    };
+    let request = s.approval().map(|approval| Request {
+        id: approval.id.clone(),
+        title: approval.title.clone().into(),
+        detail: approval.detail.clone().map(SharedString::from),
+    });
+    let answer = agents.is_empty() && files == 0;
+    TaskSummary {
+        session: session.clone(),
+        title: title(s),
+        column,
+        answer,
+        steps: plan_steps(s.items(), s.subagents(), s.board(), column == Column::NeedsYou),
+        context: s.usage().context_used.unwrap_or(0.),
+        started: s.started_at(),
+        last_activity: s.last_activity(),
+        files,
+        added,
+        removed,
+        request,
+        cost: s.usage().cost_usd,
+        failure,
+        outcome: Outcome::of(answer, files, s.merged_held(), undone(session, cx)),
+        agents,
+    }
+}
+
+fn agent_line(agent: &Subagent, all: &[Subagent], to_keep: usize) -> AgentLine {
+    let role = Role::of_agent(agent.agent.as_deref().unwrap_or("worker"));
+    let working = matches!(agent.status, Status::Working | Status::NeedsYou);
+    let activity = match &agent.status {
+        Status::NeedsYou => "needs you".to_string(),
+        Status::Working => agent.activity.as_deref().map(short_activity).unwrap_or_else(|| first_line(&agent.task)),
+        Status::Starting => "starting".into(),
+        Status::Failed(error) => first_line(error),
+        Status::Done | Status::Exited if to_keep == 1 => "1 line to keep".into(),
+        Status::Done | Status::Exited if to_keep > 1 => format!("{to_keep} lines to keep"),
+        Status::Done | Status::Exited => "done".into(),
+        Status::Interrupted => "stopped".into(),
+        // Idle beside a working agent: it waits for that one.
+        Status::Idle => match all.iter().find(|other| other.id != agent.id && matches!(other.status, Status::Working)) {
+            Some(other) => format!("waits for {}", Role::of_agent(other.agent.as_deref().unwrap_or("worker")).label()),
+            None => first_line(&agent.task),
+        },
+    };
+    let waiting = matches!(agent.status, Status::Starting | Status::Idle);
+    let needs_you = matches!(agent.status, Status::NeedsYou);
+    AgentLine { name: agent.id.clone(), role, activity: activity.into(), working, waiting, needs_you, to_keep }
+}
+
+/// The plan's steps for a role whose agent the lead hasn't started yet
+/// ("Tester: cover 0 ms"), as agents waiting ([`waits_for`]): "Tester
+/// waits for Worker".
+fn planned(items: &[Item], all: &[Subagent], keeping: Option<Role>) -> Vec<AgentLine> {
+    let rows = plan_rows(items, all);
+    rows.iter()
+        .filter(|row| row.agent.is_none() && row.status != PlanStatus::Done)
+        .filter_map(|row| {
+            let role = row.role?;
+            let activity = match waits_for(&rows, all, role, keeping) {
+                Some(busy) => format!("waits for {}", busy.label()),
+                None => row.text.clone(),
+            };
+            Some(AgentLine { name: role.label().into(), role, activity: activity.into(), working: false, waiting: true, needs_you: false, to_keep: 0 })
+        })
+        .collect()
+}
+
+/// Whom `role`'s step waits for while it hasn't started, as the cards say
+/// it ("Tester  after Worker", 4315 and 7996 alike): the plan's Worker,
+/// whose work the others review and test; in a plan without one, the role
+/// whose lines are still to keep (`keeping`), else the agent at work.
+pub fn waits_for(rows: &[PlanRow], agents: &[Subagent], role: Role, keeping: Option<Role>) -> Option<Role> {
+    let has_worker = rows.iter().any(|row| row.role.or_else(|| row.agent.and_then(|ix| agents.get(ix)).map(agent_role)) == Some(Role::Worker));
+    let busy = if has_worker {
+        Some(Role::Worker)
+    } else {
+        keeping.or_else(|| agents.iter().find(|agent| matches!(agent.status, Status::Working | Status::NeedsYou)).map(agent_role))
+    };
+    busy.filter(|busy| *busy != role)
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().trim().to_string()
+}
+
+/// What an agent does, as a card, a row or the plan says it, from its
+/// latest call's title: `$ cargo test -p dove-git gutter::` is "running
+/// cargo test", `edit: crates/dove-terminal/src/vt/parser.rs` "editing
+/// vt/parser.rs" (the file and its folder, unless that is just `src`:
+/// "editing tree.rs"), `read: Cargo.toml` "reading Cargo.toml", `search:
+/// "walk" in src` "searching for walk". Anything else (its own words)
+/// reads as it is, lowercased to follow the agent's name ("Worker
+/// benchmarking tree.rs").
+pub fn short_activity(title: &str) -> String {
+    let title = title.trim();
+    if let Some(command) = title.strip_prefix("$ ") {
+        let mut words = command.split_whitespace();
+        let Some(program) = words.next() else { return title.to_string() };
+        // The subcommand ("cargo test"), not a flag or a path.
+        return match words.next().filter(|word| word.chars().next().is_some_and(char::is_alphabetic) && word.chars().all(|c| c.is_alphanumeric() || c == '-')) {
+            Some(sub) => format!("running {program} {sub}"),
+            None => format!("running {program}"),
+        };
+    }
+    let own_words = || {
+        let mut chars = title.chars();
+        match (chars.next(), chars.next()) {
+            // "PR #42", "README": a name, not a sentence's first word.
+            (Some(first), Some(second)) if !second.is_uppercase() => first.to_lowercase().chain(title.chars().skip(1)).collect(),
+            _ => title.to_string(),
+        }
+    };
+    let Some((tool, subject)) = title.split_once(": ") else { return own_words() };
+    let verb = match tool {
+        "edit" | "write" | "ast_edit" | "notebook" => "editing",
+        "read" => "reading",
+        "search" | "grep" => "searching for",
+        _ => return own_words(),
+    };
+    let subject = subject.trim();
+    if verb == "searching for" {
+        let query = subject.strip_prefix('"').and_then(|rest| rest.split_once('"')).map_or(subject, |(query, _)| query);
+        return format!("{verb} {query}");
+    }
+    // "crates/a.rs +2 more": the file, shortened, and the rest.
+    let (path, more) = subject.split_once(" +").map_or((subject, None), |(path, more)| (path, Some(more)));
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|part| !part.is_empty()).collect();
+    let from = parts.len().saturating_sub(if parts.len() >= 2 && parts[parts.len() - 2] == "src" { 1 } else { 2 });
+    let short = parts[from..].join("/");
+    match more {
+        Some(more) => format!("{verb} {short} +{more}"),
+        None => format!("{verb} {short}"),
+    }
+}
+
+/// A task's title: the agent's, or, until it gives one (when its first turn
+/// ends), the first line of what it was asked, so a busy task never reads
+/// as the agent's name.
+pub fn title(session: &AgentSession) -> SharedString {
+    if session.has_title() {
+        return session.title();
+    }
+    session
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            Item::User { text, .. } => Some(first_line(text)).filter(|line| !line.is_empty()).map(SharedString::from),
+            _ => None,
+        })
+        .unwrap_or_else(|| session.title())
+}
+
+/// Why a task stopped: it or one of its agents failed. A failed task needs
+/// you ("The task moves to Needs you").
+#[derive(Clone, Debug, PartialEq)]
+pub struct Failure {
+    /// Who failed: a subagent's role, a Worker for the lead.
+    pub who: Role,
+    /// The failed subagent's name; `None` for the lead.
+    pub agent: Option<Arc<str>>,
+    pub error: SharedString,
+}
+
+/// What a task whose lead is in `status` stopped on: its own failure, else
+/// a failed agent's while nothing else of it works.
+pub fn failure(status: &Status, agents: &[Subagent]) -> Option<Failure> {
+    if let Status::Failed(error) = status {
+        return Some(Failure { who: Role::Worker, agent: None, error: first_line(error).into() });
+    }
+    let busy = |status: &Status| matches!(status, Status::Working | Status::NeedsYou | Status::Starting);
+    if busy(status) || agents.iter().any(|agent| busy(&agent.status)) {
+        return None;
+    }
+    agents.iter().find_map(|agent| match &agent.status {
+        Status::Failed(error) => Some(Failure {
+            who: agent_role(agent),
+            agent: Some(agent.id.clone()),
+            error: first_line(error).into(),
+        }),
+        _ => None,
+    })
+}
+
+/// A subagent's role, by the agent definition it runs.
+pub fn agent_role(agent: &Subagent) -> Role {
+    Role::of_agent(agent.agent.as_deref().unwrap_or("worker"))
+}
+
+/// The subagent `name` names (its id, or the name its lead gave it).
+pub fn find_agent<'a>(agents: &'a [Subagent], name: &str) -> Option<&'a Subagent> {
+    agents.iter().find(|agent| &*agent.id == name || agent.name == name)
+}
+
+/// One step of a task's plan as its card draws it: what it is, its state
+/// in the plan, and the agent doing it (an index into the session's
+/// subagents); a step with no agent is the lead's own, unless it names a
+/// role ("Tester: cover 0 ms"): then it is that role's, to start later.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanRow {
+    pub text: String,
+    pub status: PlanStatus,
+    pub agent: Option<usize>,
+    /// The role the step names, when it leads with one.
+    pub role: Option<Role>,
+}
+
+/// The plan's steps with their agents: the latest plan in the transcript,
+/// each step matched to the agent started for it (a step that leads with
+/// its role, "Reviewer: check the fallback order", or one whose text is
+/// the agent's task), then the lead's direct agents no step names, each as
+/// a step of its own.
+pub fn plan_rows(items: &[Item], agents: &[Subagent]) -> Vec<PlanRow> {
+    let entries = items.iter().rev().find_map(|item| match item {
+        Item::Plan { entries, .. } => Some(entries.as_slice()),
+        _ => None,
+    });
+    let mut taken = vec![false; agents.len()];
+    let mut rows = Vec::new();
+    for entry in entries.unwrap_or_default() {
+        let (text, agent, role) = match role_prefix(&entry.text) {
+            Some((role, rest)) => {
+                let agent = (0..agents.len()).find(|&ix| !taken[ix] && agent_role(&agents[ix]) == role);
+                (rest.to_string(), agent, Some(role))
+            }
+            None => {
+                let agent = (0..agents.len()).find(|&ix| !taken[ix] && same_task(&entry.text, &agents[ix].task));
+                (entry.text.trim().to_string(), agent, None)
+            }
+        };
+        if let Some(ix) = agent {
+            taken[ix] = true;
+        }
+        rows.push(PlanRow { text, status: entry.status, agent, role });
+    }
+    for (ix, agent) in agents.iter().enumerate() {
+        if taken[ix] || agent.parent.is_some() {
+            continue;
+        }
+        let status = match agent.status {
+            Status::Done | Status::Exited => PlanStatus::Done,
+            Status::Working | Status::NeedsYou | Status::Starting => PlanStatus::InProgress,
+            _ => PlanStatus::Pending,
+        };
+        rows.push(PlanRow { text: first_line(&agent.task), status, agent: Some(ix), role: None });
+    }
+    rows
+}
+
+/// A step that leads with its role ("Worker: add the setting"): the role
+/// and the rest.
+fn role_prefix(text: &str) -> Option<(Role, &str)> {
+    let (head, rest) = text.trim().split_once([':', '—'])?;
+    let role = match head.trim().to_ascii_lowercase().as_str() {
+        "worker" => Role::Worker,
+        "reviewer" => Role::Reviewer,
+        "tester" | "runner" => Role::Tester,
+        _ => return None,
+    };
+    Some((role, rest.trim()))
+}
+
+/// Whether a step and an agent's task say the same thing: equal once
+/// spacing, case and a final full stop are set aside, or one starting with
+/// the other when that one is long enough to mean it.
+fn same_task(step: &str, task: &str) -> bool {
+    let normal = |text: &str| {
+        let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
+        line.split_whitespace().collect::<Vec<_>>().join(" ").trim_end_matches('.').to_lowercase()
+    };
+    let (step, task) = (normal(step), normal(task));
+    if step.is_empty() || task.is_empty() {
+        return false;
+    }
+    let (short, long) = if step.len() <= task.len() { (&step, &task) } else { (&task, &step) };
+    step == task || (short.len() >= 12 && long.starts_with(short.as_str()))
+}
+
+/// What the user paused of a task: every agent of it ("Pause all"), or
+/// some agents by name ("Pause Worker"). The runtime holds them
+/// ([`dove_agents::Command::Hold`]): each stops before its next step and
+/// goes on from there once resumed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pause {
+    pub all: bool,
+    pub agents: Vec<Arc<str>>,
+}
+
+impl Pause {
+    /// Nothing of the task is paused.
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.agents.is_empty()
+    }
+
+    /// Whether the agent called `name` waits.
+    pub fn holds(&self, name: &str) -> bool {
+        self.all || self.agents.iter().any(|agent| &**agent == name)
+    }
+
+    /// Pause `agent`, or every agent (`None`).
+    fn hold(&mut self, agent: Option<&str>) {
+        match agent {
+            None => self.all = true,
+            Some(agent) if !self.holds(agent) => self.agents.push(agent.into()),
+            Some(_) => {}
+        }
+    }
+
+    /// Resume `agent`, or (`None`) every agent, those paused one by one
+    /// too, as the runtime does. One agent can't be resumed out of a
+    /// "Pause all".
+    fn release(&mut self, agent: Option<&str>) {
+        match agent {
+            None => *self = Pause::default(),
+            Some(agent) => self.agents.retain(|held| &**held != agent),
+        }
+    }
+}
+
+/// What the user paused, by task.
+#[derive(Default)]
+struct Paused(HashMap<EntityId, Pause>);
+
+impl Global for Paused {}
+
+/// Pause agent `agent` of `session`'s task (by its name or id), or (`None`)
+/// every agent of it, the lead too: each stops before its next step.
+pub fn pause(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App) {
+    let name: Option<Arc<str>> = agent.map(|agent| {
+        find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into())
+    });
+    session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: name.clone(), held: true }, cx));
+    cx.default_global::<Paused>().0.entry(session.entity_id()).or_default().hold(name.as_deref());
+    cx.refresh_windows();
+}
+
+/// Let `agent` (or every paused agent of the task) go on.
+pub fn resume(session: &Entity<AgentSession>, agent: Option<&str>, cx: &mut App) {
+    let name: Option<Arc<str>> = agent.map(|agent| {
+        find_agent(session.read(cx).subagents(), agent).map_or_else(|| agent.into(), |found| found.name.as_str().into())
+    });
+    session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: name.clone(), held: false }, cx));
+    if let Some(pause) = cx.default_global::<Paused>().0.get_mut(&session.entity_id()) {
+        pause.release(name.as_deref());
+    }
+    cx.refresh_windows();
+}
+
+/// What of `session`'s task the user paused.
+pub fn paused(session: &Entity<AgentSession>, cx: &App) -> Pause {
+    cx.try_global::<Paused>().and_then(|paused| paused.0.get(&session.entity_id())).cloned().unwrap_or_default()
+}
+
+/// Whether a task's agents ask before acting. Ask: they stop and ask
+/// before running a command, and their edits wait for Keep. Always allow:
+/// they don't stop, and every edit is kept as it lands (Undo still works).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Permission {
+    #[default]
+    Ask,
+    AlwaysAllow,
+}
+
+impl Permission {
+    pub fn label(self) -> &'static str {
+        match self {
+            Permission::Ask => "Ask",
+            Permission::AlwaysAllow => "Always allow",
+        }
+    }
+
+    /// What the mode does, in one sentence (the switch's hover card).
+    pub fn about(self) -> &'static str {
+        match self {
+            Permission::Ask => "Agents stop and ask before running a command or keeping an edit.",
+            Permission::AlwaysAllow => "They don't stop. Everything runs and is kept; you can still Undo.",
+        }
+    }
+
+    /// The runtime's `approvals.mode` for it.
+    fn mode(self) -> &'static str {
+        match self {
+            Permission::Ask => "write",
+            Permission::AlwaysAllow => "yolo",
+        }
+    }
+
+    /// The permission a config's `approvals.mode` amounts to.
+    pub fn of_mode(mode: dove_agent::ApprovalMode) -> Self {
+        match mode {
+            dove_agent::ApprovalMode::Yolo => Permission::AlwaysAllow,
+            dove_agent::ApprovalMode::Write | dove_agent::ApprovalMode::AlwaysAsk => Permission::Ask,
+        }
+    }
+}
+
+/// Each task's permission, and what keeps an Always allow task's edits.
+#[derive(Default)]
+struct Permissions {
+    modes: HashMap<EntityId, Permission>,
+    keepers: HashMap<EntityId, Subscription>,
+    /// The config's `approvals.mode` as a permission: new tasks start on it.
+    default: Permission,
+    /// Sessions are watched (`init` ran).
+    watching: Option<Subscription>,
+}
+
+impl Global for Permissions {}
+
+/// `session`'s permission.
+pub fn permission(session: &Entity<AgentSession>, cx: &App) -> Permission {
+    cx.try_global::<Permissions>()
+        .map(|permissions| permissions.modes.get(&session.entity_id()).copied().unwrap_or(permissions.default))
+        .unwrap_or_default()
+}
+
+/// The permission new tasks start with: the config's approval mode.
+pub fn default_permission(cx: &App) -> Permission {
+    cx.try_global::<Permissions>().map(|permissions| permissions.default).unwrap_or_default()
+}
+
+/// Read the config's approval mode again (Settings changed it).
+pub fn reload_default_permission(cx: &mut App) {
+    let default = dove_agents::native::agent_dir()
+        .map(|dir| Permission::of_mode(dove_agent::load_defaults(&dir).approval))
+        .unwrap_or_default();
+    cx.default_global::<Permissions>().default = default;
+}
+
+/// Watch the project's tasks: each new session runs on the default
+/// permission (sent to its runtime) until its task picks another. Once.
+pub fn init(cx: &mut App) {
+    if cx.try_global::<Permissions>().is_some_and(|permissions| permissions.watching.is_some()) {
+        return;
+    }
+    reload_default_permission(cx);
+    let store = AgentStore::global(cx);
+    let watching = cx.observe(&store, |store, cx| {
+        let sessions: Vec<Entity<AgentSession>> = store.read(cx).sessions().to_vec();
+        let known = cx.default_global::<Permissions>();
+        let fresh: Vec<Entity<AgentSession>> =
+            sessions.into_iter().filter(|session| !known.modes.contains_key(&session.entity_id())).collect();
+        let default = known.default;
+        for session in fresh {
+            set_permission(&session, default, cx);
+        }
+    });
+    cx.default_global::<Permissions>().watching = Some(watching);
+    let sessions: Vec<Entity<AgentSession>> = store.read(cx).sessions().to_vec();
+    let default = default_permission(cx);
+    for session in sessions {
+        set_permission(&session, default, cx);
+    }
+}
+
+/// Run `session`'s agents on `permission` from their next call. Always
+/// allow keeps every edit of the task as it lands.
+pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx: &mut App) {
+    let id = session.entity_id();
+    let mode: Arc<str> = permission.mode().into();
+    session.update(cx, |session, cx| {
+        session.command(dove_agents::Command::SetApprovalMode { mode: Some(mode) }, cx);
+    });
+    let keeper = (permission == Permission::AlwaysAllow).then(|| {
+        let set = change_set(session, cx);
+        keep_settled(&set, cx);
+        cx.observe(&set, |set, cx| keep_settled(&set, cx))
+    });
+    let permissions = cx.default_global::<Permissions>();
+    permissions.modes.insert(id, permission);
+    match keeper {
+        Some(keeper) => permissions.keepers.insert(id, keeper),
+        None => permissions.keepers.remove(&id),
+    };
+    cx.refresh_windows();
+}
+
+/// Keep the files of `set` no agent is editing now.
+fn keep_settled(set: &Entity<ChangeSet>, cx: &mut App) {
+    let settled: Vec<_> = set.read(cx).files().iter().filter(|file| file.editing.is_none()).map(|file| file.id).collect();
+    for file in settled {
+        set.update(cx, |set, cx| set.keep(Some(file), cx)).detach();
+    }
+}
+
+/// How to answer an agent's request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Allow,
+    /// Allow it and every call of its tool for the rest of the task.
+    AlwaysAllow,
+    Deny,
+}
+
+/// The option of `approval` that gives `answer`: Always allow falls back
+/// to allowing once where the request offers no session grant (a
+/// dangerous command), Deny to any rejection.
+pub fn option_for(approval: &dove_agents::Approval, answer: Answer) -> Option<Arc<str>> {
+    use dove_agents::ApprovalKind::*;
+    let find = |kinds: &[dove_agents::ApprovalKind]| {
+        kinds.iter().find_map(|kind| approval.options.iter().find(|option| option.kind == *kind)).map(|option| option.id.clone())
+    };
+    match answer {
+        Answer::Allow => find(&[AllowOnce]),
+        Answer::AlwaysAllow => find(&[AllowAlways, AllowOnce]),
+        Answer::Deny => find(&[RejectOnce, RejectAlways]),
+    }
+}
+
+/// Answer `session`'s request `approval` with `answer`; false when it is
+/// gone or offers no such answer.
+pub fn answer(session: &Entity<AgentSession>, approval: &str, answer: Answer, cx: &mut App) -> bool {
+    let option = session
+        .read(cx)
+        .approvals()
+        .find(|pending| &*pending.id == approval)
+        .and_then(|pending| option_for(pending, answer).map(|option| (pending.id.clone(), option)));
+    let Some((id, option)) = option else { return false };
+    session.update(cx, |session, cx| session.respond(id, option, cx));
+    true
+}
+
+/// A request read for its card: who asks ("Reviewer1"; `None`: the lead),
+/// what it wants ("wants to run"), and the command or what it is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestParts {
+    pub agent: Option<String>,
+    pub verb: &'static str,
+    /// A command, shown as code.
+    pub command: Option<String>,
+    /// What else it names ("3 old files in crates/dove/src/settings_v1/").
+    pub subject: Option<String>,
+}
+
+/// Read an approval's title (`[Reviewer1] $ cargo test`, `Edit src/a.rs`,
+/// the runtime's `edit: src/a.rs +2 more`) and detail.
+pub fn request_parts(title: &str, detail: Option<&str>) -> RequestParts {
+    let (agent, title) = match title.strip_prefix('[').and_then(|rest| rest.split_once("] ")) {
+        Some((agent, title)) => (Some(agent.to_string()), title.trim()),
+        None => (None, title.trim()),
+    };
+    if let Some(command) = title.strip_prefix("$ ") {
+        let command = detail.map(str::trim).filter(|detail| !detail.is_empty()).unwrap_or(command);
+        return RequestParts { agent, verb: "wants to run", command: Some(first_line(command)), subject: None };
+    }
+    // A change to files: its call's arguments say which and how.
+    if let Some((verb, subject)) = detail.and_then(file_request) {
+        let verb = match verb {
+            "delete" => "wants to delete",
+            "move" => "wants to move",
+            _ => "wants to edit",
+        };
+        return RequestParts { agent, verb, command: None, subject: Some(subject) };
+    }
+    let (head, rest) = title.split_once(' ').unwrap_or((title, ""));
+    let verb = match head.trim_end_matches(':').to_ascii_lowercase().as_str() {
+        "edit" | "write" | "patch" => "wants to edit",
+        "delete" | "remove" => "wants to delete",
+        "move" | "rename" => "wants to move",
+        "fetch" | "open" => "wants to open",
+        _ => "asks",
+    };
+    let subject = if verb == "asks" { title } else { rest.trim() };
+    RequestParts { agent, verb, command: None, subject: (!subject.is_empty()).then(|| subject.to_string()) }
+}
+
+/// What a request to change files does, from its call's arguments
+/// (`detail`, as JSON): "delete", "move" or "edit", and what it touches:
+/// the file, or "3 files in crates/dove/src/settings_v1/". `None` when the
+/// request names no files (a command).
+pub fn file_request(detail: &str) -> Option<(&'static str, String)> {
+    let json: serde_json::Value = serde_json::from_str(detail).ok()?;
+    let entries: Vec<&serde_json::Value> = match json.get("files").and_then(serde_json::Value::as_array) {
+        Some(files) => files.iter().collect(),
+        None => vec![&json],
+    };
+    let mut paths = Vec::new();
+    let mut verb = None;
+    for entry in entries {
+        paths.push(entry.get("path")?.as_str()?.replace('\\', "/"));
+        // `op` deletes or moves the file itself only for a `file` change
+        // (a block's `delete` edits the file).
+        let whole = entry.get("kind").and_then(serde_json::Value::as_str).map_or(entry.get("symbol").is_none(), |kind| kind == "file");
+        let this = match entry.get("op").and_then(serde_json::Value::as_str) {
+            Some("delete") if whole => "delete",
+            Some("move") if whole => "move",
+            _ => "edit",
+        };
+        verb = match verb {
+            None => Some(this),
+            Some(verb) if verb == this => Some(verb),
+            Some(_) => Some("edit"),
+        };
+    }
+    // No files (`{"files": []}`): not a file request.
+    let verb = verb?;
+    let subject = match paths.as_slice() {
+        [one] => one.clone(),
+        all => {
+            // The folder they all are in, when they share one.
+            let dirs: Vec<Vec<&str>> = all.iter().map(|path| path.split('/').collect::<Vec<_>>()).map(|mut parts| { parts.pop(); parts }).collect();
+            let common = dirs[0].iter().enumerate().take_while(|(ix, part)| dirs.iter().all(|dir| dir.get(*ix) == Some(part))).count();
+            match common {
+                0 => format!("{} files", all.len()),
+                _ => format!("{} files in {}/", all.len(), dirs[0][..common].join("/")),
+            }
+        }
+    };
+    Some((verb, subject))
+}
+
+/// How long a task ran and what it cost, as a plan card's corner says it:
+/// "6m · $0.41".
+pub fn spent(elapsed: Duration, cost: Option<f64>) -> String {
+    let time = age(elapsed, false);
+    let time = if time == "now" { "<1m".to_string() } else { time };
+    match cost {
+        Some(cost) => format!("{time} · ${cost:.2}"),
+        None => time,
+    }
+}
+
+/// What became of a finished task, as its row says: "Kept · 4 files",
+/// "Merged · 6 files", "Answered".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Its changes were kept.
+    Kept { files: usize },
+    /// Workers' held changes were merged into the project.
+    Merged { files: usize },
+    /// Its changes were undone.
+    Undone { files: usize },
+    /// A question answered with no agents and no edits.
+    Answered,
+    /// It ran to its end with nothing to keep.
+    Done,
+}
+
+impl Outcome {
+    /// The outcome of a task that is an `answer`, changed `files`, had held
+    /// changes `merged`, and was `undone` as one step.
+    pub fn of(answer: bool, files: usize, merged: bool, undone: bool) -> Self {
+        if undone && files > 0 {
+            Outcome::Undone { files }
+        } else if answer {
+            Outcome::Answered
+        } else if merged && files > 0 {
+            Outcome::Merged { files }
+        } else if files > 0 {
+            Outcome::Kept { files }
+        } else {
+            Outcome::Done
+        }
+    }
+
+    pub fn label(self) -> String {
+        let (word, files) = match self {
+            Outcome::Kept { files } => ("Kept", files),
+            Outcome::Merged { files } => ("Merged", files),
+            Outcome::Undone { files } => ("Undone", files),
+            Outcome::Answered => return "Answered".into(),
+            Outcome::Done => return "Done".into(),
+        };
+        if files == 1 { format!("{word} · 1 file") } else { format!("{word} · {files} files") }
+    }
+}
+
+/// Whether `task` matches a search: every word of `query` in its title,
+/// its agents' lines, its chat or the names of the files it changed,
+/// ignoring case.
+pub fn matches(task: &TaskSummary, query: &str, cx: &App) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
+    let session = task.session.read(cx);
+    let lines = std::iter::once(task.title.to_string())
+        .chain(task.agents.iter().map(|agent| format!("{} {}", agent.role.label(), agent.activity)))
+        .chain(session.items().iter().filter_map(|item| match item {
+            Item::User { text, .. } | Item::Assistant { text, .. } => Some(text.clone()),
+            _ => None,
+        }))
+        .chain(session.work().files().iter().map(|file| file.path.to_string_lossy().into_owned()));
+    matches_words(lines, query)
+}
+
+fn matches_words(lines: impl Iterator<Item = String>, query: &str) -> bool {
+    let haystack = lines.map(|line| line.to_lowercase()).collect::<Vec<_>>().join("\n");
+    query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
+}
+
+/// What a new task starts with.
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    pub permission: Permission,
+    /// `provider/id`; `None` runs the configured model.
+    pub model: Option<Arc<str>>,
+}
+
+/// Start a task in the project: a new session given `prompt`, on
+/// `options`' permission and model. `None` (with a notice saying why)
+/// when no agent can start yet.
+pub fn start(
+    prompt: String,
+    attachments: Vec<dove_agents::Attachment>,
+    options: StartOptions,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<AgentSession>> {
+    let root = cx.try_global::<crate::panes::PaneDeps>()?.project.read(cx).root().to_path_buf();
+    start_in(root, prompt, attachments, options, window, cx)
+}
+
+/// [`start`] on the flow `flow` rather than the one the project resolves
+/// to (the new-task box's "+" › Flow); `None` is [`start`].
+pub fn start_on_flow(
+    prompt: String,
+    attachments: Vec<dove_agents::Attachment>,
+    options: StartOptions,
+    flow: Option<dove_agents::FlowChoice>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<AgentSession>> {
+    let root = cx.try_global::<crate::panes::PaneDeps>()?.project.read(cx).root().to_path_buf();
+    start_with(root, prompt, attachments, options, flow, window, cx)
+}
+
+/// [`start`] in the folder `root`: a worktree of the project on the
+/// task's own branch (Ctrl K's "on new branch").
+pub fn start_in(
+    root: std::path::PathBuf,
+    prompt: String,
+    attachments: Vec<dove_agents::Attachment>,
+    options: StartOptions,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<AgentSession>> {
+    start_with(root, prompt, attachments, options, None, window, cx)
+}
+
+/// [`start_in`] on `flow`, else on the project's flow.
+fn start_with(
+    root: std::path::PathBuf,
+    prompt: String,
+    attachments: Vec<dove_agents::Attachment>,
+    options: StartOptions,
+    flow: Option<dove_agents::FlowChoice>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<AgentSession>> {
+    let store = AgentStore::global(cx);
+    let Some(info) = store.read(cx).startable().cloned() else {
+        let text = if store.read(cx).flock().is_none() {
+            "The agents are still loading; try again in a moment"
+        } else {
+            "No model is connected yet: sign in or add an API key in Settings › Models"
+        };
+        crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, text);
+        return None;
+    };
+    init(cx);
+    let session = store.update(cx, |store, cx| match flow {
+        Some(flow) => store.start_with_flow(&info, root, flow, cx),
+        None => store.start(&info, root, cx),
+    });
+    set_permission(&session, options.permission, cx);
+    session.update(cx, |session, cx| {
+        if let Some(model) = options.model {
+            session.set_model(model, cx);
+        }
+        session.prompt(prompt, attachments, cx);
+    });
+    Some(session)
+}
+
+/// A model a task can run on, as the model picker lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelChoice {
+    /// `provider/id`.
+    pub id: Arc<str>,
+    pub name: SharedString,
+    pub provider: Arc<str>,
+    /// What it is good at, or how it is reached ("hard problems", "via API
+    /// key", "Ollama · free").
+    pub note: SharedString,
+    /// The picker's group ("Anthropic", "On this machine").
+    pub group: SharedString,
+}
+
+/// The models with a credential (or local), and the lead's configured one.
+#[derive(Default)]
+struct Models {
+    choices: Vec<ModelChoice>,
+    default: Option<Arc<str>>,
+    /// Read at least once.
+    loaded: bool,
+    /// A model is connected: a sign-in or key, or a lead model the user
+    /// picked. A local server's models are found without either, so
+    /// they alone don't count until one is picked ("Use").
+    connected: bool,
+    /// When none is, a model server found on this machine.
+    local: Option<LocalModel>,
+    loading: Option<Task<()>>,
+}
+
+impl Global for Models {}
+
+/// A model on a server running on this machine (Ollama, LM Studio,
+/// llama.cpp) that no role uses yet ("On this computer · Ollama found ·
+/// llama 3.3 70B").
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalModel {
+    /// `provider/id`.
+    pub id: Arc<str>,
+    /// "Ollama found · llama 3.3 70B".
+    pub found: SharedString,
+}
+
+/// Every model a task can run on, grouped by provider (loaded in the
+/// background; empty until [`load_models`] finished).
+pub fn model_choices(cx: &App) -> Vec<ModelChoice> {
+    cx.try_global::<Models>().map(|models| models.choices.clone()).unwrap_or_default()
+}
+
+/// The model new tasks run on unless picked: the lead role's.
+pub fn default_model(cx: &App) -> Option<Arc<str>> {
+    cx.try_global::<Models>().and_then(|models| models.default.clone())
+}
+
+/// No model is connected: the models were read and nothing can run a task
+/// (no sign-in, no key, no local model in use). `Some` holds a local model
+/// server's model that could, when one runs.
+pub fn no_model(cx: &App) -> Option<Option<LocalModel>> {
+    let models = cx.try_global::<Models>()?;
+    (models.loaded && !models.connected).then(|| models.local.clone())
+}
+
+/// Run tasks on `model` (`provider/id`, a local server's model): the lead
+/// role uses it, and the agents it starts inherit it.
+pub fn use_model(model: Arc<str>, cx: &mut App) {
+    let saved = cx.background_executor().spawn(async move {
+        let dir = dove_agents::native::agent_dir().ok_or_else(|| anyhow::anyhow!("no agent folder"))?;
+        dove_agent::save_role(&dir, "lead", Some(&model))
+    });
+    cx.spawn(async move |cx| {
+        if let Err(error) = saved.await {
+            log::warn!("using the local model failed: {error:#}");
+        }
+        cx.update(load_models);
+    })
+    .detach();
+}
+
+/// Read the models again (at start, and when sign-ins change).
+pub fn load_models(cx: &mut App) {
+    let work = cx.background_executor().spawn(async {
+        let catalog = dove_agents::native::catalog().ok();
+        let auth = dove_agents::native::auth().ok();
+        let available = match (catalog, auth) {
+            (Some(catalog), Some(auth)) => catalog.available(&*auth),
+            _ => Vec::new(),
+        };
+        let lead = dove_agents::native::roles().ok().and_then(|roles| roles.into_iter().find(|role| role.role == "lead"));
+        let picked = lead.as_ref().is_some_and(|lead| lead.configured.is_some());
+        let default = lead.and_then(|lead| lead.model).map(|model| Arc::<str>::from(format!("{}/{}", model.provider, model.id)));
+        let choices = available
+            .iter()
+            .map(|model| ModelChoice {
+                id: format!("{}/{}", model.provider, model.id).into(),
+                name: SharedString::from(model.name.to_string()),
+                provider: model.provider.clone(),
+                note: model_note(&model.provider, &model.id, &model.base_url).into(),
+                group: provider_group(&model.provider, &model.base_url).into(),
+            })
+            .collect::<Vec<_>>();
+        // Found models of a local server are available unasked: connected
+        // is a cloud model or a picked lead.
+        let connected = picked || available.iter().any(|model| !is_local(&model.provider, &model.base_url));
+        // Nothing to run on: look for a model server on this machine.
+        let local = (!connected).then(local_model).flatten();
+        (choices, default, connected, local)
+    });
+    let task = cx.spawn(async move |cx| {
+        let (choices, default, connected, local) = work.await;
+        cx.update(|cx| {
+            let models = cx.default_global::<Models>();
+            models.choices = choices;
+            models.default = default;
+            models.connected = connected;
+            models.local = local;
+            models.loaded = true;
+            models.loading = None;
+            cx.refresh_windows();
+        });
+    });
+    cx.default_global::<Models>().loading = Some(task);
+}
+
+/// The first model of the first model server running on this machine
+/// (probes localhost: run off the UI thread).
+fn local_model() -> Option<LocalModel> {
+    use dove_llm::catalog::{
+        discovery::{self, Kind},
+        models_yml::ModelsConfig,
+    };
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    let (config, _) = ModelsConfig::load(&dove_agents::native::agent_dir()?);
+    discovery::servers(&config, &env).iter().find_map(|server| {
+        let kind = match server.kind {
+            Kind::Ollama => "Ollama",
+            Kind::LmStudio => "LM Studio",
+            Kind::LlamaCpp => "llama.cpp",
+            _ => return None,
+        };
+        let model = discovery::discover(server, &env).ok()?.into_iter().next()?;
+        Some(LocalModel { id: format!("{}/{}", model.provider, model.id).into(), found: format!("{kind} found · {}", local_name(&model.id)).into() })
+    })
+}
+
+/// A local model's id as people write it: "llama3.3:70b" → "llama 3.3 70B".
+fn local_name(id: &str) -> String {
+    let (base, tag) = id.split_once(':').unwrap_or((id, ""));
+    let mut name = String::new();
+    let mut letters = false;
+    for c in base.chars() {
+        if c.is_ascii_digit() && letters {
+            name.push(' ');
+        }
+        letters = c.is_alphabetic();
+        name.push(c);
+    }
+    match tag.strip_suffix('b').filter(|size| !size.is_empty() && size.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+        Some(size) => format!("{name} {size}B"),
+        None if tag.is_empty() || tag == "latest" => name,
+        None => format!("{name} {tag}"),
+    }
+}
+
+/// Whether a provider runs on this machine.
+fn is_local(provider: &str, base_url: &str) -> bool {
+    matches!(provider, "ollama" | "lmstudio" | "llamacpp")
+        || base_url.contains("://localhost")
+        || base_url.contains("://127.0.0.1")
+}
+
+/// The picker's group for a provider.
+fn provider_group(provider: &str, base_url: &str) -> String {
+    if is_local(provider, base_url) {
+        return "On this machine".into();
+    }
+    match provider {
+        "anthropic" | "anthropic-api" => "Anthropic".into(),
+        "openai" | "openai-codex" | "openai-codex-device" => "OpenAI".into(),
+        "google" | "google-gemini-cli" | "google-antigravity" | "google-vertex" => "Google".into(),
+        "openrouter" => "OpenRouter".into(),
+        other => {
+            let mut name = other.to_string();
+            if let Some(first) = name.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            name
+        }
+    }
+}
+
+/// Where a group sits in the picker: the big providers first, the others
+/// by name, the models on this machine last.
+fn group_rank(group: &str) -> (u8, &str) {
+    match group {
+        "Anthropic" => (0, ""),
+        "OpenAI" => (1, ""),
+        "Google" => (2, ""),
+        "OpenRouter" => (3, ""),
+        "On this machine" => (5, ""),
+        other => (4, other),
+    }
+}
+
+/// A model's family and version, from its name: "Claude Opus 5.5" is
+/// ("claude opus", [5, 5]), "GPT-5.4 mini" ("gpt- mini", [5, 4]); a name
+/// without a number is its own family.
+fn family_version(name: &str) -> (String, Vec<u32>) {
+    let Some(start) = name.find(|c: char| c.is_ascii_digit()) else {
+        return (name.to_lowercase(), Vec::new());
+    };
+    let end = name[start..].find(|c: char| !c.is_ascii_digit() && c != '.').map_or(name.len(), |len| start + len);
+    let number = name[start..end].trim_end_matches('.');
+    let version = number.split('.').filter_map(|part| part.parse().ok()).collect();
+    let family = format!("{}{}", &name[..start], &name[start + number.len()..]);
+    (family.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), version)
+}
+
+/// The model picker's rows, grouped by provider ([`group_rank`]). With
+/// nothing searched, each provider's current models: the newest of each
+/// family ("Opus 5.5", not "Opus 4.8"), without aliases and dated
+/// snapshots ("(latest)", "(2024-08-06)"), and the one in use whatever it
+/// is. A search looks through every model.
+pub fn menu_models(choices: &[ModelChoice], current: Option<&str>, query: &str) -> Vec<ModelChoice> {
+    let query = query.to_lowercase();
+    let mut shown: Vec<&ModelChoice> = if query.trim().is_empty() {
+        let mut newest: Vec<(&ModelChoice, String, Vec<u32>)> = Vec::new();
+        for choice in choices.iter().filter(|choice| !choice.name.contains('(')) {
+            let (family, version) = family_version(&choice.name);
+            match newest.iter_mut().find(|(kept, kept_family, _)| kept.group == choice.group && *kept_family == family) {
+                Some(slot) if version > slot.2 => *slot = (choice, family, version),
+                Some(_) => {}
+                None => newest.push((choice, family, version)),
+            }
+        }
+        let mut shown: Vec<&ModelChoice> = newest.into_iter().map(|(choice, ..)| choice).collect();
+        if let Some(used) = choices.iter().find(|choice| current == Some(&*choice.id))
+            && !shown.iter().any(|choice| choice.id == used.id)
+        {
+            shown.push(used);
+        }
+        shown
+    } else {
+        choices
+            .iter()
+            .filter(|choice| query.split_whitespace().all(|word| format!("{} {} {}", choice.name, choice.provider, choice.note).to_lowercase().contains(word)))
+            .collect()
+    };
+    // Stable: within a group, the catalog's order.
+    shown.sort_by(|a, b| group_rank(&a.group).cmp(&group_rank(&b.group)));
+    shown.into_iter().cloned().collect()
+}
+
+/// What a model is good at, by its family, or how it is reached.
+fn model_note(provider: &str, id: &str, base_url: &str) -> String {
+    if is_local(provider, base_url) {
+        let host = if provider == "ollama" { "Ollama" } else { "local" };
+        return format!("{host} · free");
+    }
+    let id = id.to_ascii_lowercase();
+    if id.contains("opus") {
+        "hard problems".into()
+    } else if id.contains("sonnet") {
+        "everyday work".into()
+    } else if id.contains("haiku") || id.contains("mini") || id.contains("flash") {
+        "quick questions".into()
+    } else if provider.ends_with("-api") || matches!(provider, "openai" | "openrouter" | "google") {
+        "via API key".into()
+    } else {
+        String::new()
+    }
+}
+
+/// `session`'s change set: every edit of the task, by everyone, followed
+/// live. One per task (the Changes view's), so Keep and Undo anywhere show
+/// everywhere.
+pub fn change_set(session: &Entity<AgentSession>, cx: &mut App) -> Entity<ChangeSet> {
+    crate::changes::sessions::of_session(session, cx)
+}
+
+/// The role of the agent `name` names in `session`'s change set: a
+/// subagent's by its kind; the lead's own edits are a Worker's.
+pub fn role_of(session: &AgentSession, name: &str) -> Role {
+    session
+        .subagents()
+        .iter()
+        .find(|agent| &*agent.id == name)
+        .map_or(Role::Worker, |agent| Role::of_agent(agent.agent.as_deref().unwrap_or("worker")))
+}
+
+/// Lines `agent` changed in `set` that nobody kept or undone yet (added and
+/// removed), over the files measured so far: the plan's "4 lines to keep".
+pub fn lines_to_keep(set: &ChangeSet, agent: &str) -> usize {
+    pending_lines(set.files().iter().map(|file| (file.agents.as_slice(), file.counts)), agent)
+}
+
+fn pending_lines<'a>(files: impl IntoIterator<Item = (&'a [Arc<str>], Option<LineCounts>)>, agent: &str) -> usize {
+    files
+        .into_iter()
+        .filter(|(agents, _)| agents.iter().any(|name| &**name == agent))
+        .filter_map(|(_, counts)| counts)
+        .map(|counts| counts.added + counts.removed)
+        .sum()
+}
+
+/// An agent with changes to a file that nobody kept or undone yet: a tab's
+/// role mark, the editor's inline changes.
+#[derive(Clone)]
+pub struct FileAgent {
+    pub session: Entity<AgentSession>,
+    /// The change set's name for it (the lead's name or a subagent's id).
+    pub agent: Arc<str>,
+    pub role: Role,
+    /// `None` until the set has measured the file.
+    pub counts: Option<LineCounts>,
+    /// Its edit of the file is running right now.
+    pub editing: bool,
+}
+
+/// Every agent of every task with pending changes to `path` (absolute).
+pub fn agents_in_file(path: &Path, cx: &mut App) -> Vec<FileAgent> {
+    let sessions: Vec<Entity<AgentSession>> = AgentStore::read_global(cx).sessions().to_vec();
+    let mut found = Vec::new();
+    for session in sessions {
+        let set = change_set(&session, cx);
+        let set = set.read(cx);
+        let Some(file) = set.files().iter().find(|file| file.new_path.as_deref() == Some(path)) else {
+            continue;
+        };
+        let s = session.read(cx);
+        for agent in &file.agents {
+            found.push(FileAgent {
+                session: session.clone(),
+                agent: agent.clone(),
+                role: role_of(s, agent),
+                counts: file.counts,
+                editing: file.editing.as_ref() == Some(agent),
+            });
+        }
+    }
+    found
+}
+
+/// An agent in a file, for the file tree's role mark and its hover card:
+/// one with changes to it nobody kept or undone yet, or one reading or
+/// testing it right now (its latest tool call names the file).
+#[derive(Clone)]
+pub struct FileMark {
+    /// Absolute.
+    pub path: std::path::PathBuf,
+    pub session: Entity<AgentSession>,
+    /// The lead's name or a subagent's id.
+    pub agent: Arc<str>,
+    pub role: Role,
+    /// Its pending changes to the file; `None` for a reader, and until the
+    /// change set measured the file.
+    pub counts: Option<LineCounts>,
+    /// It changed the file (else it only reads or tests it).
+    pub changed: bool,
+    /// It is working right now.
+    pub working: bool,
+}
+
+/// Every file an agent of a task is in, changers first, then readers.
+pub fn file_marks(cx: &mut App) -> Vec<FileMark> {
+    let sessions: Vec<Entity<AgentSession>> = AgentStore::read_global(cx).sessions().to_vec();
+    let mut marks = Vec::new();
+    let mut readers = Vec::new();
+    for session in sessions {
+        let set = change_set(&session, cx);
+        let set = set.read(cx);
+        let s = session.read(cx);
+        let working = |agent: &str| match s.subagents().iter().find(|sub| &*sub.id == agent) {
+            Some(sub) => matches!(sub.status, Status::Working | Status::NeedsYou),
+            None => s.is_working(),
+        };
+        for file in set.files() {
+            let Some(path) = &file.new_path else {
+                continue;
+            };
+            for agent in &file.agents {
+                marks.push(FileMark {
+                    path: path.clone(),
+                    session: session.clone(),
+                    agent: agent.clone(),
+                    role: role_of(s, agent),
+                    counts: file.counts,
+                    changed: true,
+                    working: file.editing.as_ref() == Some(agent) || working(agent),
+                });
+            }
+        }
+        // Reviewers and Testers at work name what they read or run.
+        for sub in s.subagents() {
+            let role = Role::of_agent(sub.agent.as_deref().unwrap_or("worker"));
+            if role == Role::Worker || !matches!(sub.status, Status::Working | Status::NeedsYou) {
+                continue;
+            }
+            if let Some(activity) = &sub.activity {
+                readers.push((session.clone(), sub.id.clone(), role, activity.clone()));
+            }
+        }
+    }
+    if !readers.is_empty() {
+        let mut paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(deps) = cx.try_global::<crate::panes::PaneDeps>() {
+            let project = deps.project.read(cx);
+            let root = project.root().to_path_buf();
+            for (session, agent, role, activity) in readers {
+                paths.clear();
+                paths.extend(
+                    project
+                        .files()
+                        .iter()
+                        .filter(|file| names_file(&activity, file))
+                        .map(|file| root.join(file.replace('/', std::path::MAIN_SEPARATOR_STR))),
+                );
+                for path in paths.drain(..) {
+                    if marks.iter().any(|mark: &FileMark| mark.path == path && mark.agent == agent) {
+                        continue;
+                    }
+                    marks.push(FileMark {
+                        path,
+                        session: session.clone(),
+                        agent: agent.clone(),
+                        role,
+                        counts: None,
+                        changed: false,
+                        working: true,
+                    });
+                }
+            }
+        }
+    }
+    marks
+}
+
+/// Whether a tool call's title (`Read crates/dove-git/src/watcher.rs`,
+/// `Read watcher.rs`) names the project file `relative` (`/` separated):
+/// one of its words is the file's path, or ends it after a `/`.
+fn names_file(activity: &str, relative: &str) -> bool {
+    activity
+        .split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | ',' | '(' | ')'))
+        .map(|word| word.trim_end_matches(':').trim_start_matches("./"))
+        .filter(|word| word.contains('.'))
+        .any(|word| {
+            let mut word = word.replace('\\', "/");
+            // `watcher.rs:12:4` names the file.
+            while let Some((head, tail)) = word.rsplit_once(':')
+                && !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_digit())
+            {
+                word = head.to_string();
+            }
+            relative == word
+                || (relative.ends_with(&word) && relative[..relative.len() - word.len()].ends_with('/'))
+                || (word.ends_with(relative) && word[..word.len() - relative.len()].ends_with('/'))
+        })
+}
+
+#[cfg(test)]
+mod file_mark_tests {
+    use super::names_file;
+
+    #[test]
+    fn a_title_names_a_file_by_its_path_or_its_tail() {
+        assert!(names_file("Read crates/dove-git/src/watcher.rs", "crates/dove-git/src/watcher.rs"));
+        assert!(names_file("Read `src/watcher.rs`:12", "crates/dove-git/src/watcher.rs"));
+        assert!(names_file("Read watcher.rs", "crates/dove-git/src/watcher.rs"));
+        assert!(!names_file("Read xwatcher.rs", "crates/dove-git/src/watcher.rs"));
+        assert!(!names_file("cargo test", "crates/dove-git/src/watcher.rs"));
+        assert!(!names_file("Read src", "crates/dove-git/src/watcher.rs"));
+        assert!(names_file("Read watcher.rs:12:4", "crates/dove-git/src/watcher.rs"));
+        assert!(names_file(r"Read C:\code\dove\crates\dove-git\src\watcher.rs", "crates/dove-git/src/watcher.rs"));
+    }
+}
+
+/// The task's plan as steps: the latest plan in its transcript (a step
+/// whose agent finished is done, as the plan card counts it, whatever the
+/// lead marked), else its agents' shared board. The step in progress waits
+/// on you when the task does.
+pub fn plan_steps(items: &[Item], agents: &[Subagent], board: &[dove_agents::BoardTask], needs_you: bool) -> Vec<StepState> {
+    let active = if needs_you { StepState::Needs } else { StepState::Active };
+    if items.iter().any(|item| matches!(item, Item::Plan { .. })) {
+        return plan_rows(items, agents)
+            .into_iter()
+            .map(|row| {
+                let finished = row.agent.and_then(|ix| agents.get(ix)).is_some_and(|agent| matches!(agent.status, Status::Done | Status::Exited));
+                match row.status {
+                    PlanStatus::Done => StepState::Done,
+                    _ if finished => StepState::Done,
+                    PlanStatus::InProgress => active,
+                    PlanStatus::Pending => StepState::Todo,
+                }
+            })
+            .collect();
+    }
+    board
+        .iter()
+        .filter(|task| task.status != TaskState::Dropped)
+        .map(|task| match task.status {
+            TaskState::Done => StepState::Done,
+            TaskState::Claimed => active,
+            TaskState::Open | TaskState::Dropped => StepState::Todo,
+        })
+        .collect()
+}
+
+/// How long ago, as cards print it: "now", "4m", "1h 12m", "3h"; `coarse`
+/// drops the minutes past an hour (done tasks).
+pub fn age(elapsed: Duration, coarse: bool) -> String {
+    let minutes = elapsed.as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => "now".into(),
+        (0, minutes) => format!("{minutes}m"),
+        (hours, 0) => format!("{hours}h"),
+        (hours, _) if coarse => format!("{hours}h"),
+        (hours, minutes) => format!("{hours}h {minutes}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, Status, TaskState};
+    use gpui_kit::SharedString;
+
+    use super::{
+        Answer, Column, ModelChoice, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words, menu_models,
+        model_note, option_for, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
+    };
+    use crate::changes::LineCounts;
+    use crate::kit::StepState;
+
+    #[test]
+    fn a_project_shows_its_own_tasks_and_not_another_projects() {
+        let p = std::path::Path::new;
+        let (root, trees) = (p("C:/code/dove"), p("C:/data/dove/task-trees/dove-1a2b3c4d"));
+        let ours = |cwd: &str| belongs(Some(root), Some(trees), p(cwd));
+        assert!(ours("C:/code/dove"));
+        assert!(ours("C:/code/dove/crates/dove-git"), "a task started in a folder of the project");
+        assert!(ours("C:/data/dove/task-trees/dove-1a2b3c4d/task-gutter"), "a task on a branch of its own");
+        assert!(!ours("C:/Users/me/Desktop/Voxel Game Engine"), "another project's task");
+        assert!(!ours("C:/code/dove-site"), "a folder that only starts with the project's name");
+        assert!(belongs(None, None, p("C:/anywhere")), "no project open: every task");
+    }
+
+    #[test]
+    fn lines_to_keep_count_only_the_agents_measured_files() {
+        let worker: Arc<str> = "Worker1".into();
+        let tester: Arc<str> = "Tester1".into();
+        let both = [worker.clone(), tester.clone()];
+        let counts = |added, removed| Some(LineCounts { added, removed });
+        let files = [
+            (std::slice::from_ref(&worker), counts(3, 1)),
+            (both.as_slice(), counts(2, 0)),
+            (std::slice::from_ref(&tester), counts(9, 9)),
+            (std::slice::from_ref(&worker), None),
+        ];
+        assert_eq!(pending_lines(files.iter().cloned(), "Worker1"), 6);
+        assert_eq!(pending_lines(files.iter().cloned(), "Tester1"), 20);
+        assert_eq!(pending_lines(files.iter().cloned(), "Reviewer1"), 0);
+    }
+
+    #[test]
+    fn a_task_waiting_on_you_needs_you_even_while_working() {
+        assert_eq!(column(&Status::Working, true, true, 3, false), Column::NeedsYou);
+        assert_eq!(column(&Status::NeedsYou, false, false, 0, false), Column::NeedsYou);
+    }
+
+    #[test]
+    fn a_finished_task_with_pending_files_is_ready_until_reviewed() {
+        assert_eq!(column(&Status::Done, false, false, 9, false), Column::ReadyToReview);
+        assert_eq!(column(&Status::Done, false, false, 9, true), Column::Done);
+        assert_eq!(column(&Status::Idle, false, false, 0, false), Column::Done);
+    }
+
+    #[test]
+    fn a_working_agent_keeps_an_idle_lead_working() {
+        assert_eq!(column(&Status::Idle, false, true, 2, false), Column::Working);
+    }
+
+    #[test]
+    fn the_latest_plan_gives_the_steps_and_the_step_in_progress_waits_on_you() {
+        let plan = |statuses: &[PlanStatus]| Item::Plan {
+            id: ItemId::from("p"),
+            entries: statuses.iter().map(|status| PlanEntry { text: String::new(), status: *status }).collect(),
+        };
+        let items = [
+            plan(&[PlanStatus::InProgress]),
+            plan(&[PlanStatus::Done, PlanStatus::InProgress, PlanStatus::Pending]),
+        ];
+        assert_eq!(plan_steps(&items, &[], &[], true), [StepState::Done, StepState::Needs, StepState::Todo]);
+        assert_eq!(plan_steps(&items, &[], &[], false)[1], StepState::Active);
+    }
+
+    #[test]
+    fn without_a_plan_the_board_gives_the_steps() {
+        let task = |status: TaskState| BoardTask {
+            id: "T-1".into(),
+            title: String::new(),
+            detail: None,
+            status,
+            claimed_by: None,
+            note: None,
+        };
+        let board = [task(TaskState::Done), task(TaskState::Dropped), task(TaskState::Claimed), task(TaskState::Open)];
+        assert_eq!(plan_steps(&[], &[], &board, false), [StepState::Done, StepState::Active, StepState::Todo]);
+    }
+
+    #[test]
+    fn ages_read_like_the_cards() {
+        assert_eq!(age(Duration::from_secs(20), false), "now");
+        assert_eq!(age(Duration::from_secs(12 * 60), false), "12m");
+        assert_eq!(age(Duration::from_secs(72 * 60), false), "1h 12m");
+        assert_eq!(age(Duration::from_secs(72 * 60), true), "1h");
+        assert_eq!(age(Duration::from_secs(180 * 60), false), "3h");
+    }
+
+    fn agent(id: &str, kind: &str, task: &str, status: Status) -> dove_agents::Subagent {
+        dove_agents::Subagent {
+            id: id.into(),
+            name: id.to_string(),
+            task: task.to_string(),
+            status,
+            usage: Default::default(),
+            role: None,
+            model: None,
+            activity: None,
+            parent: None,
+            agent: Some(kind.into()),
+            node: None,
+        }
+    }
+
+    fn plan(entries: &[(&str, PlanStatus)]) -> Item {
+        Item::Plan {
+            id: ItemId::from("p"),
+            entries: entries.iter().map(|(text, status)| PlanEntry { text: text.to_string(), status: *status }).collect(),
+        }
+    }
+
+    #[test]
+    fn plan_steps_find_their_agents_by_role_or_by_task() {
+        let agents = [
+            agent("Tester1", "runner", "Cover 0 ms and very large values", Status::Idle),
+            agent("Worker1", "worker", "Add gutter.debounce_ms and wire it in.\nDetails…", Status::Done),
+            agent("Reviewer1", "reviewer", "Look it over", Status::NeedsYou),
+            agent("Helper", "worker", "Rename the old setting", Status::Working),
+        ];
+        let items = [plan(&[
+            ("Read GutterWatcher and the settings", PlanStatus::Done),
+            ("Add gutter.debounce_ms and wire it in", PlanStatus::Done),
+            ("Reviewer: Check the fallback order", PlanStatus::InProgress),
+            ("cover 0 MS and very large values.", PlanStatus::Pending),
+            ("Tester: Try it on a big file", PlanStatus::Pending),
+        ])];
+        let rows = plan_rows(&items, &agents);
+        let row = |text: &str, status, agent, role| PlanRow { text: text.into(), status, agent, role };
+        assert_eq!(
+            rows,
+            [
+                row("Read GutterWatcher and the settings", PlanStatus::Done, None, None),
+                row("Add gutter.debounce_ms and wire it in", PlanStatus::Done, Some(1), None),
+                row("Check the fallback order", PlanStatus::InProgress, Some(2), Some(Role::Reviewer)),
+                row("cover 0 MS and very large values.", PlanStatus::Pending, Some(0), None),
+                // A role's step whose agent hasn't started keeps its role.
+                row("Try it on a big file", PlanStatus::Pending, None, Some(Role::Tester)),
+                // An agent no step names is a step of its own.
+                row("Rename the old setting", PlanStatus::InProgress, Some(3), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_roles_step_not_started_waits_for_the_worker_or_the_agent_at_work() {
+        let agents = [agent("Worker1", "worker", "Parse OSC 8 hyperlinks", Status::Working)];
+        let items = [plan(&[
+            ("Worker: Parse OSC 8 hyperlinks", PlanStatus::InProgress),
+            ("Tester: Test the links", PlanStatus::Pending),
+            ("Reviewer: Read it over", PlanStatus::Done),
+        ])];
+        let lines = planned(&items, &agents, None);
+        assert_eq!(lines.len(), 1, "the Worker's step has its agent and the Reviewer's is done: {lines:?}");
+        assert_eq!((lines[0].role, lines[0].activity.as_ref(), lines[0].working), (Role::Tester, "waits for Worker", false));
+        // The plan's Worker it waits for, done or not, a Reviewer at work
+        // or not (4315 and 7996: "Tester  after Worker").
+        let idle = [agent("Worker1", "worker", "Parse OSC 8 hyperlinks", Status::Done)];
+        assert_eq!(planned(&items, &idle, None)[0].activity.as_ref(), "waits for Worker");
+        let reviewing = [agent("Worker1", "worker", "Parse OSC 8 hyperlinks", Status::Done), agent("Reviewer1", "reviewer", "Read it over", Status::Working)];
+        assert_eq!(planned(&items, &reviewing, None)[0].activity.as_ref(), "waits for Worker");
+        // No Worker in the plan: the lines still to keep, else the agent at
+        // work; nothing at work, it reads as its step.
+        let review = [plan(&[("Reviewer: Read it over", PlanStatus::InProgress), ("Tester: Test the links", PlanStatus::Pending)])];
+        let reviewer = [agent("Reviewer1", "reviewer", "Read it over", Status::Working)];
+        assert_eq!(planned(&review, &reviewer, None)[0].activity.as_ref(), "waits for Reviewer");
+        assert_eq!(planned(&review, &reviewer, Some(Role::Worker))[0].activity.as_ref(), "waits for Worker");
+        let quiet = [agent("Reviewer1", "reviewer", "Read it over", Status::Done)];
+        assert_eq!(planned(&review, &quiet, None)[0].activity.as_ref(), "Test the links");
+        // A finished agent's step is done, though the lead still has it in
+        // progress (the plan card's "2 of 4 done").
+        assert_eq!(plan_steps(&items, &idle, &[], false), [StepState::Done, StepState::Todo, StepState::Done]);
+    }
+
+    #[test]
+    fn short_steps_dont_claim_an_agent_by_a_shared_start() {
+        let agents = [agent("Worker1", "worker", "Fix the tests in the parser", Status::Working)];
+        let rows = plan_rows(&[plan(&[("Fix", PlanStatus::Pending)])], &agents);
+        assert_eq!(rows[0].agent, None);
+        assert_eq!(rows[1].agent, Some(0));
+    }
+
+    #[test]
+    fn a_failure_stops_the_task_once_nothing_else_works() {
+        let failed = agent("Worker1", "worker", "a", Status::Failed("out of credits\nmore".into()));
+        let busy = agent("Tester1", "runner", "b", Status::Working);
+        assert_eq!(failure(&Status::Idle, &[failed.clone(), busy]), None);
+        let found = failure(&Status::Idle, std::slice::from_ref(&failed)).unwrap();
+        assert_eq!((found.who, found.agent.as_deref(), found.error.as_ref()), (Role::Worker, Some("Worker1"), "out of credits"));
+        assert_eq!(failure(&Status::Working, &[failed]), None, "the lead still works");
+        assert_eq!(failure(&Status::Failed("no key".into()), &[]).unwrap().agent, None);
+    }
+
+    #[test]
+    fn answers_pick_the_requests_options() {
+        use dove_agents::{Approval, ApprovalKind, ApprovalOption};
+        let option = |id: &str, kind| ApprovalOption { id: id.into(), label: id.into(), kind };
+        let mut approval = Approval {
+            id: "a1".into(),
+            title: "$ ls".into(),
+            detail: None,
+            tool: None,
+            options: vec![
+                option("allow", ApprovalKind::AllowOnce),
+                option("allow-always", ApprovalKind::AllowAlways),
+                option("deny", ApprovalKind::RejectOnce),
+            ],
+        };
+        assert_eq!(option_for(&approval, Answer::Allow).as_deref(), Some("allow"));
+        assert_eq!(option_for(&approval, Answer::AlwaysAllow).as_deref(), Some("allow-always"));
+        assert_eq!(option_for(&approval, Answer::Deny).as_deref(), Some("deny"));
+        // A dangerous command offers no session grant.
+        approval.options.remove(1);
+        assert_eq!(option_for(&approval, Answer::AlwaysAllow).as_deref(), Some("allow"));
+    }
+
+    #[test]
+    fn requests_read_as_their_cards_say_them() {
+        let run = request_parts("[Reviewer1] $ cargo test -p dove-git gutter::", None);
+        assert_eq!((run.agent.as_deref(), run.verb), (Some("Reviewer1"), "wants to run"));
+        assert_eq!(run.command.as_deref(), Some("cargo test -p dove-git gutter::"));
+        let detailed = request_parts("$ cargo test", Some("cargo test -p dove-git\n(in crates/)"));
+        assert_eq!((detailed.agent, detailed.command.as_deref()), (None, Some("cargo test -p dove-git")));
+        let delete = request_parts("[Worker1] Delete 3 old files in crates/dove/src/settings_v1/", None);
+        assert_eq!((delete.verb, delete.subject.as_deref()), ("wants to delete", Some("3 old files in crates/dove/src/settings_v1/")));
+        let edit = request_parts("[Worker1] edit: crates/a.rs +2 more", None);
+        assert_eq!((edit.verb, edit.subject.as_deref()), ("wants to edit", Some("crates/a.rs +2 more")));
+        // The call's arguments say what it does to which files (6110).
+        let files = r#"{"files":[{"op":"delete","path":"crates/dove/src/settings_v1/mod.rs"},{"op":"delete","path":"crates/dove/src/settings_v1/migrate.rs"},{"op":"delete","path":"crates/dove/src/settings_v1/defaults.rs"}]}"#;
+        let delete = request_parts("[Worker1] edit: crates/dove/src/settings_v1/mod.rs +2 more", Some(files));
+        assert_eq!((delete.verb, delete.subject.as_deref()), ("wants to delete", Some("3 files in crates/dove/src/settings_v1/")));
+        assert_eq!(file_request(r#"{"files":[]}"#), None);
+        assert_eq!(file_request(r#"{"path":"src\\a.rs","op":"move","to":"src/b.rs"}"#), Some(("move", "src/a.rs".to_string())));
+        assert_eq!(request_parts("Use the network?", None).verb, "asks");
+    }
+
+    #[test]
+    fn time_and_cost_read_like_the_plan_card() {
+        assert_eq!(spent(Duration::from_secs(6 * 60 + 5), Some(0.4061)), "6m · $0.41");
+        assert_eq!(spent(Duration::from_secs(10), None), "<1m");
+    }
+
+    #[test]
+    fn outcomes_say_what_became_of_a_task() {
+        assert_eq!(Outcome::Kept { files: 4 }.label(), "Kept · 4 files");
+        assert_eq!(Outcome::Kept { files: 1 }.label(), "Kept · 1 file");
+        assert_eq!(Outcome::Answered.label(), "Answered");
+        assert_eq!(Outcome::of(false, 6, true, false).label(), "Merged · 6 files");
+        assert_eq!(Outcome::of(false, 2, true, true).label(), "Undone · 2 files", "undoing wins over merging");
+        assert_eq!(Outcome::of(true, 0, false, false), Outcome::Answered);
+        // An answer that never changed a file can't be undone.
+        assert_eq!(Outcome::of(true, 0, false, true), Outcome::Answered);
+        assert_eq!(Outcome::of(false, 0, false, false), Outcome::Done);
+    }
+
+    #[test]
+    fn a_search_needs_every_word_somewhere() {
+        let lines = || ["gutter debounce".to_string(), "Worker 4 lines to keep".to_string()].into_iter();
+        assert!(matches_words(lines(), "Debounce worker"));
+        assert!(!matches_words(lines(), "debounce tester"));
+        assert!(matches_words(lines(), "  "));
+    }
+
+    #[test]
+    fn models_are_grouped_and_described() {
+        assert_eq!(provider_group("anthropic", "https://api.anthropic.com"), "Anthropic");
+        assert_eq!(provider_group("fake", "http://127.0.0.1:5000/v1"), "On this machine");
+        assert_eq!(provider_group("mistral", "https://api.mistral.ai"), "Mistral");
+        assert_eq!(model_note("anthropic", "claude-opus-5-5", ""), "hard problems");
+        assert_eq!(model_note("anthropic", "claude-haiku-5", ""), "quick questions");
+        assert_eq!(model_note("ollama", "qwen3-coder:32b", "http://localhost:11434"), "Ollama · free");
+        assert_eq!(model_note("openai", "gpt-5.5-codex", ""), "via API key");
+    }
+
+    #[test]
+    fn the_picker_lists_each_providers_newest_models_grouped() {
+        let choice = |id: &str, name: &str, group: &str| ModelChoice {
+            id: id.into(),
+            name: SharedString::from(name.to_string()),
+            provider: "p".into(),
+            note: SharedString::default(),
+            group: SharedString::from(group.to_string()),
+        };
+        let choices = [
+            choice("fake/qwen", "Qwen 3 Coder 32B", "On this machine"),
+            choice("anthropic/opus-4-5", "Claude Opus 4.5 (latest)", "Anthropic"),
+            choice("anthropic/opus-4-5-2025", "Claude Opus 4.5", "Anthropic"),
+            choice("anthropic/opus-5-5", "Claude Opus 5.5", "Anthropic"),
+            choice("openai/gpt-4o-2024", "GPT-4o (2024-08-06)", "OpenAI"),
+            choice("openai/gpt-5-4-mini", "GPT-5.4 mini", "OpenAI"),
+            choice("openai/gpt-5-5", "GPT-5.5", "OpenAI"),
+            choice("openai/gpt-5-10", "GPT-5.10", "OpenAI"),
+            choice("anthropic/sonnet-5", "Claude Sonnet 5", "Anthropic"),
+            choice("mistral/large", "Mistral Large", "Mistral"),
+        ];
+        let ids = |shown: Vec<ModelChoice>| shown.into_iter().map(|choice| choice.id.to_string()).collect::<Vec<_>>();
+        // 5.10 is newer than 5.5; "mini" is a family of its own.
+        assert_eq!(
+            ids(menu_models(&choices, None, "")),
+            ["anthropic/opus-5-5", "anthropic/sonnet-5", "openai/gpt-5-4-mini", "openai/gpt-5-10", "mistral/large", "fake/qwen"]
+        );
+        // The model in use shows even when a newer one replaced it.
+        assert!(ids(menu_models(&choices, Some("anthropic/opus-4-5-2025"), "")).contains(&"anthropic/opus-4-5-2025".to_string()));
+        // A search finds the old ones too.
+        assert_eq!(ids(menu_models(&choices, None, "opus 4.5")), ["anthropic/opus-4-5", "anthropic/opus-4-5-2025"]);
+    }
+
+    #[test]
+    fn resuming_all_resumes_agents_paused_one_by_one_as_the_runtime_does() {
+        let mut pause = Pause::default();
+        pause.hold(Some("Worker"));
+        pause.hold(Some("Worker"));
+        assert_eq!(pause.agents.len(), 1);
+        assert!(pause.holds("Worker") && !pause.holds("Tester"));
+        pause.hold(None);
+        assert!(pause.holds("Tester"));
+        pause.release(Some("Worker"));
+        assert!(pause.holds("Worker"), "one agent can't be resumed out of Pause all");
+        pause.release(None);
+        assert!(pause.is_empty());
+    }
+
+    #[test]
+    fn activities_read_as_what_the_agent_does() {
+        use super::short_activity;
+        assert_eq!(short_activity("$ cargo test -p dove-git gutter::"), "running cargo test");
+        assert_eq!(short_activity("$ ./bench.sh --runs 10"), "running ./bench.sh");
+        assert_eq!(short_activity("edit: crates/dove-terminal/src/vt/parser.rs"), "editing vt/parser.rs");
+        assert_eq!(short_activity("edit: crates/dove-ui/src/tree.rs"), "editing tree.rs");
+        assert_eq!(short_activity("write: crates/a/b.rs +2 more"), "editing a/b.rs +2 more");
+        assert_eq!(short_activity("read: Cargo.toml"), "reading Cargo.toml");
+        assert_eq!(short_activity("search: \"walk\" in src"), "searching for walk");
+        assert_eq!(short_activity("Benchmarking tree.rs, run 7 of 10"), "benchmarking tree.rs, run 7 of 10");
+        assert_eq!(short_activity("PR #42 notes"), "PR #42 notes");
+        assert_eq!(short_activity("plan: x"), "plan: x");
+    }
+
+    #[test]
+    fn a_local_model_reads_as_people_write_it() {
+        assert_eq!(super::local_name("llama3.3:70b"), "llama 3.3 70B");
+        assert_eq!(super::local_name("qwen2.5-coder:latest"), "qwen 2.5-coder");
+        assert_eq!(super::local_name("mistral"), "mistral");
+        assert_eq!(super::local_name("gemma3:4b-it-q4"), "gemma 3 4b-it-q4");
+    }
+}

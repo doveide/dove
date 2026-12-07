@@ -419,6 +419,65 @@ fn reconnect_everywhere(runtime: &Runtime, server: &str) {
     }
 }
 
+/// Ask `role`'s model (`"runner"`, `"worker"`, …; the lead's when that role
+/// has none) one question and return its answer as text: what the app's
+/// one-shot AI actions use ("Write it" for a commit message, "Combine with
+/// AI" in a conflict, a pull request's pre-review). Blocking: call it from a
+/// background executor, never on the UI thread.
+pub fn complete(role: &str, system: &str, prompt: &str) -> anyhow::Result<String> {
+    use dove_llm::CredentialSource as _;
+    let runtime = runtime()?;
+    let roles = dove_agent::resolve_roles(&runtime.catalog, &*runtime.auth, &runtime.agent_dir);
+    let model = pick_model(&roles, role).context("No model is set up. Sign in or add an API key in Settings.")?;
+    let auth = runtime
+        .auth
+        .resolve(&model.provider)?
+        .with_context(|| format!("Not signed in to {}.", model.provider))?;
+    let provider = runtime.providers.get(model.api).with_context(|| format!("dove can't talk to {}'s API.", model.provider))?;
+    let context = dove_llm::Context {
+        system: vec![system.to_owned()],
+        messages: vec![dove_llm::Message::User(dove_llm::UserMessage {
+            content: vec![dove_llm::Content::Text { text: prompt.to_owned(), text_signature: None }],
+            timestamp: 0,
+        })],
+        tools: Vec::new(),
+    };
+    let options = dove_llm::StreamOptions { max_tokens: Some(4096), ..dove_llm::StreamOptions::default() };
+    let mut reply = None;
+    provider.stream(&model, &context, &options, &auth, &mut |event| {
+        if let dove_llm::StreamEvent::Done(message) = event {
+            reply = Some(message);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    reply_text(reply.context("The model sent no answer.")?)
+}
+
+/// The model `role` runs on, else the lead's.
+fn pick_model(roles: &[RoleInfo], role: &str) -> Option<dove_llm::Model> {
+    let of = |name: &str| roles.iter().find(|info| info.role == name).and_then(|info| info.model.clone());
+    of(role).or_else(|| of("lead"))
+}
+
+/// The text of a finished answer, or why there is none.
+fn reply_text(message: dove_llm::AssistantMessage) -> anyhow::Result<String> {
+    if matches!(message.stop_reason, dove_llm::StopReason::Error | dove_llm::StopReason::Aborted) {
+        anyhow::bail!("{}", message.error_message.unwrap_or_else(|| "The model's answer failed.".into()));
+    }
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            dove_llm::Content::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    anyhow::ensure!(!text.is_empty(), "The model's answer was empty.");
+    Ok(text.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +492,35 @@ mod tests {
         let (state, signed_in) = install_state(Err(anyhow::anyhow!("no configuration directory")));
         assert_eq!((state, signed_in), (InstallState::Unavailable("no configuration directory".into()), None));
         assert!(agent_dir().is_some_and(|dir| dir.ends_with("dove/agent")));
+    }
+
+    fn answer(content: Vec<dove_llm::Content>, stop_reason: dove_llm::StopReason, error: Option<&str>) -> dove_llm::AssistantMessage {
+        dove_llm::AssistantMessage {
+            content,
+            api: dove_llm::Api::AnthropicMessages,
+            provider: "p".into(),
+            model: "m".into(),
+            usage: dove_llm::Usage::default(),
+            stop_reason,
+            error_message: error.map(str::to_owned),
+            response_id: None,
+            timestamp: 0,
+        }
+    }
+
+    #[test]
+    fn an_answer_is_its_text_without_the_thinking() {
+        let text = |text: &str| dove_llm::Content::Text { text: text.into(), text_signature: None };
+        let thinking = dove_llm::Content::Thinking { thinking: "hmm".into(), thinking_signature: None };
+        let reply = answer(vec![thinking, text("  Make the gutter"), text("debounce configurable\n")], dove_llm::StopReason::Stop, None);
+        assert_eq!(reply_text(reply).unwrap(), "Make the gutter\ndebounce configurable");
+    }
+
+    #[test]
+    fn a_failed_or_empty_answer_says_why() {
+        let failed = answer(Vec::new(), dove_llm::StopReason::Error, Some("rate limited"));
+        assert_eq!(reply_text(failed).unwrap_err().to_string(), "rate limited");
+        let empty = answer(vec![dove_llm::Content::Text { text: " \n".into(), text_signature: None }], dove_llm::StopReason::Stop, None);
+        assert_eq!(reply_text(empty).unwrap_err().to_string(), "The model's answer was empty.");
     }
 }

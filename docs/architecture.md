@@ -11,10 +11,8 @@ crates/
     settings.rs    settings.json (theme, pace, material, navigation) and layout files
     chrome/        navigation chrome, fed plain data + actions:
       top_strip.rs     dove mark and its menu, breadcrumb path, layout buttons, bell, caption buttons
-      path_popover.rs  folder browser under a path crumb
       flight_bar.rs    the floating bar: block chips, the agent stack and the flight sheet's input
       quick_fix.rs     the quick-fix popover under a squiggle: server fixes, explain with the agent
-      dock_menu.rs     a chip's menu: the block's tabs, recent files, block actions
       nest.rs          the nest overview of every block as cards
       agent_stack.rs   the bar's stack of running agents (shared agent UI helpers)
       agents_popover.rs  the running-agents popover over the stack

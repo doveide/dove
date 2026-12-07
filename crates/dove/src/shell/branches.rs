@@ -1,0 +1,398 @@
+//! What the branch menu and the status bar's branch popup show, read from
+//! git off the UI thread, and the git they run: switching (or stashing the
+//! changes and switching), starting a branch, pulling, syncing and pushing.
+//!
+//! A branch checked out in another worktree where an agent works is an
+//! agent's branch: the menu lists it apart, and going to it opens that
+//! worktree (git won't check one branch out twice).
+
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use anyhow::{Result, anyhow};
+
+use crate::panes::flow::run::{git, git_checked};
+
+/// One local branch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branch {
+    pub name: String,
+    /// Commits not on its upstream, and its upstream's not on it.
+    pub ahead: usize,
+    pub behind: usize,
+    pub upstream: Option<String>,
+    /// Merged into the default branch and holding nothing else.
+    pub merged: bool,
+    /// The other worktree it is checked out in.
+    pub worktree: Option<PathBuf>,
+    /// Its pull request, as the menu prints it ("PR #45 · draft").
+    pub pull_request: Option<String>,
+}
+
+/// The repository as the branch menu shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Branches {
+    /// The checked-out branch (None when HEAD is detached).
+    pub current: Option<Branch>,
+    /// Every other local branch: the default one, then latest commit first.
+    pub others: Vec<Branch>,
+    /// Files with uncommitted changes.
+    pub dirty: usize,
+    /// When the remote was last fetched.
+    pub fetched: Option<SystemTime>,
+}
+
+/// The `for-each-ref` fields, NUL-separated: name, upstream, upstream
+/// track ("ahead 2, behind 1", "gone"), tip.
+const REF_FORMAT: &str = "--format=%(refname:short)%00%(upstream:short)%00%(upstream:track,nobracket)%00%(objectname)";
+
+/// Read the branches of the repository at `root`.
+pub fn load(root: &Path) -> Result<Branches> {
+    let refs = git(root, &["for-each-ref", "--sort=-committerdate", REF_FORMAT, "refs/heads"])?;
+    let mut rows = parse_refs(&refs);
+    let current = git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty());
+    let worktrees = git(root, &["worktree", "list", "--porcelain"])
+        .map(|out| parse_worktrees(&out))
+        .unwrap_or_default();
+    let names: Vec<String> = rows.iter().map(|(branch, _)| branch.name.clone()).collect();
+    let origin_head = git(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
+    let default = crate::panes::flow::git::pick_default(origin_head.as_deref(), None, &names, current.as_deref());
+    let default_tip = rows.iter().find(|(branch, _)| branch.name == default).map(|(_, tip)| tip.clone());
+    let merged: Vec<String> = git(root, &["branch", "--merged", &default, "--format=%(refname:short)"])
+        .map(|out| out.lines().map(|line| line.trim().to_string()).collect())
+        .unwrap_or_default();
+    let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    for (branch, tip) in &mut rows {
+        branch.merged = branch.name != default
+            && merged.contains(&branch.name)
+            && default_tip.as_ref() != Some(tip);
+        branch.worktree = worktrees
+            .iter()
+            .find(|(path, name)| name.as_deref() == Some(branch.name.as_str()) && !same_dir(path, &here))
+            .map(|(path, _)| path.clone());
+    }
+    let mut branches: Vec<Branch> = rows.into_iter().map(|(branch, _)| branch).collect();
+    // The default branch first, then the latest commit first.
+    if let Some(ix) = branches.iter().position(|branch| branch.name == default) {
+        let branch = branches.remove(ix);
+        branches.insert(0, branch);
+    }
+    let current = current.and_then(|name| {
+        let ix = branches.iter().position(|branch| branch.name == name)?;
+        Some(branches.remove(ix))
+    });
+    let dirty = git(root, &["status", "--porcelain"]).map(|out| out.lines().filter(|line| !line.is_empty()).count()).unwrap_or(0);
+    let fetched = crate::projects::git_dir(root)
+        .and_then(|dir| std::fs::metadata(dir.join("FETCH_HEAD")).ok())
+        .and_then(|meta| meta.modified().ok());
+    Ok(Branches { current, others: branches, dirty, fetched })
+}
+
+/// Name each branch's pull request through gh, when it has one.
+pub fn add_pull_requests(root: &Path, branches: &mut Branches) {
+    if !dove_git::stack::gh_available(root) {
+        return;
+    }
+    let names: Vec<String> = branches.current.iter().chain(&branches.others).map(|branch| branch.name.clone()).collect();
+    let Ok(prs) = dove_git::stack::pull_requests(root, &names) else {
+        return;
+    };
+    for branch in branches.current.iter_mut().chain(branches.others.iter_mut()) {
+        if let Some(pr) = prs.get(&branch.name) {
+            branch.pull_request = Some(format!("PR #{} · {}", pr.number, pr.state.label()));
+        }
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    std::fs::canonicalize(a).map_or_else(|_| a == b, |a| a == b)
+}
+
+/// The rows of `for-each-ref` with [`REF_FORMAT`], each with its tip.
+fn parse_refs(out: &str) -> Vec<(Branch, String)> {
+    out.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\0');
+            let name = fields.next()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let upstream = fields.next().map(str::trim).filter(|upstream| !upstream.is_empty()).map(str::to_string);
+            let (ahead, behind) = parse_track(fields.next().unwrap_or_default());
+            let tip = fields.next().unwrap_or_default().trim().to_string();
+            Some((Branch { name, ahead, behind, upstream, ..Branch::default() }, tip))
+        })
+        .collect()
+}
+
+/// "ahead 2, behind 1" → (2, 1); "gone" or nothing → (0, 0).
+fn parse_track(track: &str) -> (usize, usize) {
+    let mut counts = (0, 0);
+    for part in track.split(',') {
+        let mut words = part.split_whitespace();
+        match (words.next(), words.next().and_then(|n| n.parse().ok())) {
+            (Some("ahead"), Some(n)) => counts.0 = n,
+            (Some("behind"), Some(n)) => counts.1 = n,
+            _ => {}
+        }
+    }
+    counts
+}
+
+/// `git worktree list --porcelain`: each worktree's folder and branch.
+fn parse_worktrees(out: &str) -> Vec<(PathBuf, Option<String>)> {
+    let mut trees = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    for line in out.lines().chain(std::iter::once("")) {
+        if line.is_empty() {
+            if let Some(path) = path.take() {
+                trees.push((path, branch.take()));
+            }
+            branch = None;
+        } else if let Some(rest) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(rest));
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            branch = Some(rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string());
+        }
+    }
+    trees
+}
+
+/// Check `branch` out, keeping the uncommitted changes (git refuses when
+/// they would be overwritten: then [`is_blocked_by_changes`]).
+pub fn switch(root: &Path, branch: &str) -> Result<()> {
+    git_checked(root, &["switch", branch]).map(drop)
+}
+
+/// Whether a failed switch failed because of uncommitted changes, so
+/// stashing them would let it through.
+pub fn is_blocked_by_changes(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.contains("would be overwritten") || error.contains("commit your changes or stash them")
+}
+
+/// Stash every uncommitted change (untracked files too), then check
+/// `branch` out. The stash is named after where it came from.
+pub fn stash_and_switch(root: &Path, from: Option<&str>, branch: &str) -> Result<()> {
+    let message = format!("dove: changes on {} before switching to {branch}", from.unwrap_or("HEAD"));
+    git_checked(root, &["stash", "push", "--include-untracked", "-m", &message])?;
+    git_checked(root, &["switch", branch]).map(drop)
+}
+
+/// Start `name` at HEAD and check it out, taking the changes along.
+pub fn create(root: &Path, name: &str) -> Result<()> {
+    let name = name.trim();
+    if !crate::panes::flow::git::is_valid_branch_name(name) {
+        return Err(anyhow!("“{name}” isn't a name git takes for a branch"));
+    }
+    git_checked(root, &["switch", "-c", name]).map(drop)
+}
+
+/// Start `name` at HEAD in a worktree of its own under `trees`, for a task
+/// to work in: the checkout at `root` and its changes stay as they are,
+/// and the branch menu lists it among the agents' branches. Its folder.
+pub fn create_worktree(root: &Path, name: &str, trees: &Path) -> Result<PathBuf> {
+    let name = name.trim();
+    if !crate::panes::flow::git::is_valid_branch_name(name) {
+        return Err(anyhow!("“{name}” isn't a name git takes for a branch"));
+    }
+    std::fs::create_dir_all(trees)?;
+    let tree = trees.join(name.replace('/', "-"));
+    git_checked(root, &["worktree", "add", "-q", "-b", name, &tree.to_string_lossy(), "HEAD"])?;
+    Ok(tree)
+}
+
+/// Where the project at `root` keeps its tasks' worktrees: in dove's local
+/// data, a folder per project.
+pub fn task_trees(root: &Path) -> PathBuf {
+    let key = root.to_string_lossy().replace('\\', "/").to_lowercase();
+    // FNV-1a: the same folder every launch.
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3));
+    let name = root.file_name().map_or_else(|| "project".into(), |name| name.to_string_lossy().into_owned());
+    dove_home::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("dove")
+        .join("task-trees")
+        .join(format!("{name}-{:08x}", hash as u32))
+}
+
+/// What the branch popup's buttons do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remote {
+    /// Bring the upstream's commits in (fast-forward, or rebase ours on them).
+    Pull,
+    /// Pull, then push.
+    Sync,
+    Push,
+}
+
+impl Remote {
+    pub fn label(self) -> &'static str {
+        match self {
+            Remote::Pull => "Pull",
+            Remote::Sync => "Sync",
+            Remote::Push => "Push",
+        }
+    }
+
+    /// What it says while it runs and once it's done.
+    pub fn progress(self) -> &'static str {
+        match self {
+            Remote::Pull => "Pulling…",
+            Remote::Sync => "Syncing…",
+            Remote::Push => "Pushing…",
+        }
+    }
+
+    pub fn done(self) -> &'static str {
+        match self {
+            Remote::Pull => "Pulled",
+            Remote::Sync => "Synced",
+            Remote::Push => "Pushed",
+        }
+    }
+}
+
+/// Run `op` on the checked-out `branch`: a branch with no upstream is
+/// pushed to `origin` and tracks it from then on.
+pub fn remote(root: &Path, branch: &str, has_upstream: bool, op: Remote) -> Result<()> {
+    let pull = || git_checked(root, &["pull", "--rebase", "--autostash"]).map(drop);
+    let push = || {
+        if has_upstream {
+            git_checked(root, &["push"]).map(drop)
+        } else {
+            git_checked(root, &["push", "-u", "origin", branch]).map(drop)
+        }
+    };
+    match op {
+        Remote::Pull => {
+            if !has_upstream {
+                return Err(anyhow!("{branch} has no upstream to pull from: push it first"));
+            }
+            pull()
+        }
+        Remote::Push => push(),
+        Remote::Sync => {
+            if has_upstream {
+                pull()?;
+            }
+            push()
+        }
+    }
+}
+
+/// "2 commits not pushed · fetched 4 min ago": what the popup says about
+/// the checked-out branch.
+pub fn summary(current: &Branch, fetched: Option<SystemTime>, now: SystemTime) -> String {
+    let mut parts = Vec::new();
+    match (current.upstream.is_some(), current.ahead, current.behind) {
+        (false, _, _) => parts.push("not pushed yet".to_string()),
+        (true, 0, 0) => parts.push("up to date".to_string()),
+        (true, ahead, behind) => {
+            if ahead > 0 {
+                parts.push(format!("{ahead} {} not pushed", if ahead == 1 { "commit" } else { "commits" }));
+            }
+            if behind > 0 {
+                parts.push(format!("{behind} to pull"));
+            }
+        }
+    }
+    if let Some(fetched) = fetched {
+        let minutes = now.duration_since(fetched).map_or(0, |age| age.as_secs() / 60);
+        parts.push(match minutes {
+            0 => "fetched just now".to_string(),
+            1..=59 => format!("fetched {minutes} min ago"),
+            60..=1439 => format!("fetched {} h ago", minutes / 60),
+            _ => format!("fetched {} d ago", minutes / 1440),
+        });
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn refs_read_their_upstream_and_how_far_apart_they_are() {
+        let out = "main\0origin/main\0\0aaa\nfeat/x\0origin/feat/x\0ahead 2, behind 1\0bbb\nlocal\0\0\0ccc\nold\0origin/old\0gone\0ddd\n";
+        let rows = parse_refs(out);
+        let names: Vec<&str> = rows.iter().map(|(branch, _)| branch.name.as_str()).collect();
+        assert_eq!(names, ["main", "feat/x", "local", "old"]);
+        assert_eq!((rows[1].0.ahead, rows[1].0.behind), (2, 1));
+        assert_eq!(rows[2].0.upstream, None);
+        assert_eq!((rows[3].0.ahead, rows[3].0.behind), (0, 0));
+        assert_eq!(rows[3].1, "ddd");
+    }
+
+    #[test]
+    fn worktrees_name_their_branch_and_skip_a_detached_one() {
+        let out = "worktree C:/code/dove\nHEAD 1\nbranch refs/heads/main\n\nworktree C:/code/dove-task\nHEAD 2\nbranch refs/heads/task/tabs-scroll\n\nworktree C:/tmp/x\nHEAD 3\ndetached\n";
+        let trees = parse_worktrees(out);
+        assert_eq!(trees.len(), 3);
+        assert_eq!(trees[1], (PathBuf::from("C:/code/dove-task"), Some("task/tabs-scroll".into())));
+        assert_eq!(trees[2].1, None);
+    }
+
+    #[test]
+    fn a_switch_refused_for_local_changes_can_be_stashed_through() {
+        assert!(is_blocked_by_changes(
+            "error: Your local changes to the following files would be overwritten by checkout:"
+        ));
+        assert!(is_blocked_by_changes("Please commit your changes or stash them before you switch branches."));
+        assert!(!is_blocked_by_changes("fatal: invalid reference: nope"));
+    }
+
+    #[test]
+    fn the_summary_says_what_is_not_pushed_and_when_it_was_fetched() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let branch = Branch { name: "b".into(), ahead: 2, upstream: Some("origin/b".into()), ..Branch::default() };
+        assert_eq!(
+            summary(&branch, Some(now - Duration::from_secs(4 * 60 + 10)), now),
+            "2 commits not pushed · fetched 4 min ago"
+        );
+        let new = Branch { name: "n".into(), ..Branch::default() };
+        assert_eq!(summary(&new, None, now), "not pushed yet");
+        let behind = Branch { behind: 3, upstream: Some("o/b".into()), ..Branch::default() };
+        assert_eq!(summary(&behind, Some(now), now), "3 to pull · fetched just now");
+    }
+
+    #[test]
+    fn a_new_branch_needs_a_name_git_takes() {
+        let dir = std::env::temp_dir();
+        let err = create(&dir, "bad..name").unwrap_err().to_string();
+        assert!(err.contains("isn't a name git takes"), "{err}");
+    }
+
+    #[test]
+    fn a_task_branch_gets_its_own_worktree_and_leaves_the_checkout_alone() {
+        let base = std::env::temp_dir().join(format!("dove-task-tree-{}", std::process::id()));
+        let (repo, trees) = (base.join("repo"), base.join("trees"));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| git_checked(&repo, args).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]);
+        // An uncommitted change stays in the checkout, not in the task's tree.
+        std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+        let tree = create_worktree(&repo, "task/tabs-scroll", &trees).unwrap();
+        assert_eq!(tree, trees.join("task-tabs-scroll"));
+        assert_eq!(std::fs::read_to_string(tree.join("a.txt")).unwrap().trim(), "a");
+        assert_eq!(git(&repo, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "main");
+        let branches = load(&repo).unwrap();
+        let task = branches.others.iter().find(|branch| branch.name == "task/tabs-scroll").unwrap();
+        let canonical = |path: &Path| std::fs::canonicalize(path).unwrap();
+        assert_eq!(task.worktree.as_deref().map(canonical), Some(canonical(&tree)));
+        assert!(create_worktree(&repo, "task/tabs-scroll", &trees).is_err(), "a branch can't be started twice");
+        let _ = git(&repo, &["worktree", "remove", "--force", &tree.to_string_lossy()]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

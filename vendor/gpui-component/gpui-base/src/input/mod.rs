@@ -21,6 +21,16 @@ mod change;
 mod cursor;
 #[path = "editor/decorations.rs"]
 mod decorations;
+// dove patch (line gaps)
+#[path = "editor/line_gaps.rs"]
+mod line_gaps;
+pub use line_gaps::LineGap;
+pub(crate) use line_gaps::{GapRow, GapRows};
+// dove patch (editor gutter)
+#[path = "editor/gutter_geometry.rs"]
+mod gutter_geometry;
+pub use gutter_geometry::GutterGeometry;
+pub(crate) use gutter_geometry::{NO_STRIP, number_digits};
 #[path = "editor/diagnostics.rs"]
 mod diagnostics;
 #[path = "editor/display_map/mod.rs"]
@@ -104,8 +114,8 @@ pub use decorations::{
 };
 // dove patch (debug gutter)
 pub use decorations::{
-    DebugLaneClick, DebugLaneClickHandler, DebugMark, DebugMarkCollection, DebugMarkKind,
-    InlineValue, InlineValueCollection,
+    DebugLaneClick, DebugLaneClickHandler, DebugLaneTooltip, DebugMark, DebugMarkCollection,
+    DebugMarkKind, InlineValue, InlineValueCollection,
 };
 // dove patch (line backgrounds)
 pub use decorations::{LineBackground, LineBackgroundCollection};
@@ -136,6 +146,8 @@ pub use lsp::{
     DocumentColorProvider, DocumentRangeSemanticTokensProvider, FuzzyMatch, HoverPopoverState,
     HoverProvider, InputOverlayKind, Lsp, ShowDocumentHandler, fuzzy_match, score_completion,
 };
+// dove patch (inline hint)
+pub use lsp::InlineCompletionHint;
 pub use lsp_types::Position;
 pub use mask_pattern::MaskPattern;
 #[cfg(target_os = "macos")]

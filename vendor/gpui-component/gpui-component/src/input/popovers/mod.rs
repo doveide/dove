@@ -8,6 +8,8 @@ mod hover_popover;
 pub(crate) use caret_anchored::*;
 pub(crate) use code_action_menu::*;
 pub(crate) use completion_menu::*;
+// dove patch (completion look)
+pub use completion_menu::CompletionLook;
 pub(crate) use diagnostic_popover::*;
 pub(crate) use hover_popover::*;
 

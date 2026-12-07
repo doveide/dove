@@ -51,6 +51,9 @@ pub struct ProjectEntry {
     pub cases: Vec<TestCase>,
     index: HashMap<String, usize>,
     pub packages: Vec<PackageNode>,
+    /// The packages discovery looked in and found no tests in, by name
+    /// (cargo's workspace members without tests).
+    pub untested: Vec<String>,
     pub states: Vec<State>,
     pub results: Vec<Option<Arc<TestResult>>>,
     pub discovery: Discovering,
@@ -62,6 +65,25 @@ pub struct ProjectEntry {
     pub running: bool,
     /// The last run's time, once it ended.
     pub duration: Option<Duration>,
+    /// While discovery compiles the tests: the build units done so far.
+    pub compiled: u32,
+    /// How many units the last discovery built in all (fresh ones count):
+    /// the next one's total, for "64%".
+    pub units: Option<u32>,
+    /// Cargo's progress bar while discovery builds: units done and in all,
+    /// this build's own total (ahead of `units`, which a first discovery
+    /// lacks).
+    pub bar: Option<(u32, u32)>,
+    /// The build log of the discovery in progress (or the last one):
+    /// "$ cargo test --no-run", then the build tool's lines.
+    pub discovery_log: Vec<SharedString>,
+}
+
+/// What a discovery reports from the thread it runs on.
+enum Reported {
+    Built(u32),
+    Bar(u32, u32),
+    Line(SharedString),
 }
 
 impl ProjectEntry {
@@ -72,6 +94,7 @@ impl ProjectEntry {
             cases: Vec::new(),
             index: HashMap::new(),
             packages: Vec::new(),
+            untested: Vec::new(),
             states: Vec::new(),
             results: Vec::new(),
             discovery: Discovering::Running,
@@ -79,6 +102,10 @@ impl ProjectEntry {
             command: None,
             running: false,
             duration: None,
+            compiled: 0,
+            units: None,
+            bar: None,
+            discovery_log: Vec::new(),
         }
     }
 
@@ -153,6 +180,18 @@ pub enum Request {
     Project(String),
     /// These tests of one project (by key and ids).
     Cases(String, Vec<String>),
+    /// Every test of one package of a project (by key and package name):
+    /// `cargo test -p dove-git`. It needs no discovered tests.
+    Package(String, String),
+}
+
+/// Which of a project's tests a run selects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cover {
+    All,
+    Cases(Vec<usize>),
+    /// One package's, by name.
+    Package(String),
 }
 
 /// A run of one project.
@@ -277,12 +316,55 @@ impl TestStore {
         self.detecting || self.projects.iter().any(|entry| entry.discovery == Discovering::Running)
     }
 
+    /// While discovery compiles the tests: the units built so far, and
+    /// how far along that is (0-99 %) when cargo's bar or the last
+    /// discovery's count says.
+    pub fn compiling(&self) -> Option<(u32, Option<u32>)> {
+        let building: Vec<&ProjectEntry> = self
+            .projects
+            .iter()
+            .filter(|entry| entry.discovery == Discovering::Running && (entry.compiled > 0 || entry.bar.is_some()))
+            .collect();
+        if building.is_empty() {
+            return None;
+        }
+        let done = building.iter().map(|entry| entry.compiled).sum();
+        let percent = match building.iter().map(|entry| entry.bar).collect::<Option<Vec<_>>>() {
+            Some(bars) => Some(percent_of(bars.iter().map(|bar| bar.0).sum(), bars.iter().map(|bar| bar.1).sum())),
+            None => building.iter().map(|entry| entry.units).sum::<Option<u32>>().map(|total| percent_of(done, total)),
+        };
+        Some((done, percent))
+    }
+
+    /// The build log of the discoveries in progress ("$ cargo test
+    /// --no-run", "   Compiling dove-git v0.1.0", …), for the Output tab.
+    pub fn discovery_log(&self) -> impl Iterator<Item = &SharedString> {
+        self.projects
+            .iter()
+            .filter(|entry| entry.discovery == Discovering::Running)
+            .flat_map(|entry| entry.discovery_log.iter())
+    }
+
     pub fn is_running(&self) -> bool {
         !self.runs.is_empty()
     }
 
     pub fn entry(&self, key: &str) -> Option<&ProjectEntry> {
         self.projects.iter().find(|entry| entry.key == key)
+    }
+
+    /// The project `file` is in (the innermost) and the package of it the
+    /// file belongs to, by key and name: what [`Request::Package`] runs
+    /// ("Run tests · dove-git"). Reads the manifests on disk, so it works
+    /// before discovery has listed any test.
+    pub fn package_of(&self, file: &Path) -> Option<(String, String)> {
+        let entry = self
+            .projects
+            .iter()
+            .filter(|entry| file.starts_with(&entry.project.root))
+            .max_by_key(|entry| entry.project.root.components().count())?;
+        let package = dove_tests::runner(entry.project.kind).package_of(&entry.project, file)?;
+        Some((entry.key.clone(), package))
     }
 
     fn entry_ix(&self, key: &str) -> Option<usize> {
@@ -317,17 +399,6 @@ impl TestStore {
             Some(started) if self.is_running() => Some(started.elapsed()),
             _ => self.last_duration,
         }
-    }
-
-    /// The runner labels of the projects ("cargo test · go test · ctest").
-    pub fn runner_labels(&self) -> String {
-        let mut labels: Vec<&'static str> = Vec::new();
-        for entry in &self.projects {
-            if !labels.contains(&entry.project.label) {
-                labels.push(entry.project.label);
-            }
-        }
-        labels.join(" · ")
     }
 
     /// The selected test: its project and index.
@@ -395,14 +466,47 @@ impl TestStore {
             let mut entry = old.remove(&project.key()).unwrap_or_else(|| ProjectEntry::new(project.clone()));
             entry.project = project;
             entry.discovery = Discovering::Running;
+            entry.compiled = 0;
+            entry.bar = None;
+            entry.discovery_log.clear();
             self.projects.push(entry);
         }
         for ix in 0..self.projects.len() {
             let project = self.projects[ix].project.clone();
             let key = self.projects[ix].key.clone();
-            let discover = cx
-                .background_executor()
-                .spawn(async move { dove_tests::runner(project.kind).discover(&project) });
+            let (sender, reports) = smol::channel::unbounded::<Reported>();
+            let discover = cx.background_executor().spawn(async move {
+                dove_tests::runner(project.kind).discover_reporting(&project, &|progress| {
+                    let _ = sender.try_send(match progress {
+                        dove_tests::Progress::Built(done) => Reported::Built(done),
+                        dove_tests::Progress::Bar { done, total } => Reported::Bar(done, total),
+                        dove_tests::Progress::Line(line) => Reported::Line(line.to_owned().into()),
+                    });
+                })
+            });
+            let count_key = key.clone();
+            self.discover_tasks.push(cx.spawn(async move |this, cx| {
+                // The units and lines come in while it builds; the channel
+                // closes when discovery is done.
+                while let Ok(report) = reports.recv().await {
+                    let updated = this.update(cx, |this, cx| {
+                        if generation == this.generation
+                            && let Some(ix) = this.entry_ix(&count_key)
+                        {
+                            let entry = &mut this.projects[ix];
+                            match report {
+                                Reported::Built(done) => entry.compiled = done,
+                                Reported::Bar(done, total) => entry.bar = Some((done, total)),
+                                Reported::Line(line) => entry.discovery_log.push(line),
+                            }
+                            cx.notify();
+                        }
+                    });
+                    if updated.is_err() {
+                        return;
+                    }
+                }
+            }));
             self.discover_tasks.push(cx.spawn(async move |this, cx| {
                 let discovery = discover.await;
                 let _ = this.update(cx, |this, cx| this.discovered(generation, &key, discovery, cx));
@@ -430,7 +534,11 @@ impl TestStore {
             Ok(discovery) => {
                 let entry = &mut self.projects[ix];
                 entry.set_cases(discovery.cases);
+                entry.untested = discovery.untested;
                 entry.discovery = Discovering::Ready;
+                if entry.compiled > 0 {
+                    entry.units = Some(entry.compiled);
+                }
                 if !discovery.diagnostics.is_empty() {
                     problems::store(cx).update(cx, |problems, cx| {
                         problems.extend(TESTS_ORIGIN, discovery.diagnostics, &root, cx)
@@ -509,18 +617,17 @@ impl TestStore {
         self.started = Some(Instant::now());
         self.planned = 0;
         self.done = 0;
-        for (ix, cases) in targets {
-            self.start_project(ix, cases, cx);
+        for (ix, cover) in targets {
+            self.start_project(ix, cover, cx);
         }
         self.start_ticker(cx);
         cx.notify();
     }
 
-    /// The projects a request covers, with the tests of each it selects
-    /// (`None`: all of them).
-    fn targets(&self, request: &Request) -> Vec<(usize, Option<Vec<usize>>)> {
+    /// The projects a request covers, with the tests of each it selects.
+    fn targets(&self, request: &Request) -> Vec<(usize, Cover)> {
         match request {
-            Request::All => (0..self.projects.len()).map(|ix| (ix, None)).collect(),
+            Request::All => (0..self.projects.len()).map(|ix| (ix, Cover::All)).collect(),
             Request::Failed => self
                 .projects
                 .iter()
@@ -531,33 +638,38 @@ impl TestStore {
                         .collect();
                     (!failed.is_empty()).then(|| {
                         // Custom commands can only run everything.
-                        let cases = (entry.project.kind != Kind::Custom).then_some(failed);
-                        (ix, cases)
+                        let cover = if entry.project.kind == Kind::Custom { Cover::All } else { Cover::Cases(failed) };
+                        (ix, cover)
                     })
                 })
                 .collect(),
-            Request::Project(key) => self.entry_ix(key).map(|ix| vec![(ix, None)]).unwrap_or_default(),
+            Request::Project(key) => self.entry_ix(key).map(|ix| vec![(ix, Cover::All)]).unwrap_or_default(),
             Request::Cases(key, ids) => self
                 .entry_ix(key)
                 .map(|ix| {
                     let entry = &self.projects[ix];
                     let cases: Vec<usize> = ids.iter().filter_map(|id| entry.case(id)).collect();
                     if entry.project.kind == Kind::Custom {
-                        vec![(ix, None)]
+                        vec![(ix, Cover::All)]
                     } else if cases.is_empty() {
                         Vec::new()
                     } else {
-                        vec![(ix, Some(cases))]
+                        vec![(ix, Cover::Cases(cases))]
                     }
                 })
                 .unwrap_or_default(),
+            Request::Package(key, package) => self.entry_ix(key).map(|ix| vec![(ix, Cover::Package(package.clone()))]).unwrap_or_default(),
         }
     }
 
-    fn start_project(&mut self, ix: usize, cases: Option<Vec<usize>>, cx: &mut Context<Self>) {
+    fn start_project(&mut self, ix: usize, cover: Cover, cx: &mut Context<Self>) {
         let entry = &mut self.projects[ix];
         let key = entry.key.clone();
-        let covered: Vec<usize> = cases.clone().unwrap_or_else(|| (0..entry.cases.len()).collect());
+        let covered: Vec<usize> = match &cover {
+            Cover::All => (0..entry.cases.len()).collect(),
+            Cover::Cases(cases) => cases.clone(),
+            Cover::Package(package) => (0..entry.cases.len()).filter(|&case| entry.cases[case].package == *package).collect(),
+        };
         let previous: HashMap<usize, State> = covered.iter().map(|&case| (case, entry.states[case])).collect();
         for &case in &covered {
             entry.states[case] = State::Queued;
@@ -567,14 +679,17 @@ impl TestStore {
         entry.log.clear();
         entry.duration = None;
         let project = entry.project.clone();
-        let selection: Option<Vec<TestCase>> =
-            cases.map(|cases| cases.iter().map(|&case| entry.cases[case].clone()).collect());
+        let selection: Option<Vec<TestCase>> = match &cover {
+            Cover::Cases(cases) => Some(cases.iter().map(|&case| entry.cases[case].clone()).collect()),
+            Cover::All | Cover::Package(_) => None,
+        };
         entry.command = None;
         let plan = cx.background_executor().spawn(async move {
             let runner = dove_tests::runner(project.kind);
-            match &selection {
-                Some(cases) => runner.plan(&project, Selection::Cases(cases)),
-                None => runner.plan(&project, Selection::All),
+            match (&cover, &selection) {
+                (Cover::Package(package), _) => runner.plan_package(&project, package),
+                (_, Some(cases)) => runner.plan(&project, Selection::Cases(cases)),
+                (_, None) => runner.plan(&project, Selection::All),
             }
         });
         let task_key = key.clone();
@@ -830,6 +945,15 @@ fn failure_diagnostic(case: &TestCase, result: &TestResult) -> Option<Diagnostic
     })
 }
 
+/// `done` of `total` as a percentage that stays under 100 until it is
+/// over: a build can take more units than the last one did.
+fn percent_of(done: u32, total: u32) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    ((u64::from(done) * 100 / u64::from(total)) as u32).min(99)
+}
+
 #[cfg(test)]
 mod tests {
     use dove_tests::{Failure, Location};
@@ -837,6 +961,14 @@ mod tests {
     use super::*;
     // `gpui_kit::*` brings gpui's `test`; these are plain tests.
     use core::prelude::v1::test;
+
+    #[test]
+    fn compiling_reads_as_a_percentage_under_a_hundred() {
+        assert_eq!(percent_of(64, 100), 64);
+        assert_eq!(percent_of(130, 100), 99);
+        assert_eq!(percent_of(100, 100), 99);
+        assert_eq!(percent_of(3, 0), 0);
+    }
 
     fn case(id: &str) -> TestCase {
         TestCase {

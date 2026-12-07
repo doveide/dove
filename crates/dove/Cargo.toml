@@ -53,9 +53,14 @@ ignore.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "tiff", "ico", "pnm", "jpeg"] }
 log.workspace = true
 nucleo-matcher.workspace = true
+# The sidebar's project search: case, whole word and regular expressions (src/panes/sidebar/find.rs).
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true
+# The Run view's CPU and memory of a running program; the version and
+# features dove-dap already builds.
+sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
 [features]
 # Test builds only (the automation harness): under DOVE_AUTOMATION=1,

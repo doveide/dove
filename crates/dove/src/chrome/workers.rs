@@ -8,9 +8,8 @@
 use std::collections::HashMap;
 
 use dove_agents::{MessageKind, Status, Subagent};
-use gpui_kit::Hsla;
 
-use crate::{agents::FlockMessage, panes::agent::flock::humanize_activity, theme::Tokens};
+use crate::{agents::FlockMessage, panes::agent::flock::humanize_activity};
 
 /// Longest line a row shows; the row truncates it to its width anyway.
 const LINE_MAX: usize = 120;
@@ -46,38 +45,6 @@ pub enum WorkerChip {
     Stopped,
     /// dove closed while it worked: it goes on when its lead is resumed.
     Interrupted,
-}
-
-impl WorkerChip {
-    /// The pill's word, lower case as the frame draws pills.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Working => "working",
-            Self::Editing => "editing",
-            Self::Running => "running",
-            Self::Reading => "reading",
-            Self::Tests => "tests",
-            Self::Waiting => "waiting",
-            Self::Review => "Review",
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Stopped => "stopped",
-            Self::Interrupted => "interrupted",
-        }
-    }
-
-    /// The frame's colours: clay while at work, amber for tests and for
-    /// you, green when done, red when failed, muted while waiting.
-    pub fn color(self, t: &Tokens) -> Hsla {
-        match self {
-            Self::Starting | Self::Working | Self::Editing | Self::Running | Self::Reading => t.accent,
-            Self::Tests | Self::Review | Self::Interrupted => t.warning,
-            Self::Done => t.status_done,
-            Self::Failed => t.danger,
-            Self::Waiting | Self::Stopped => t.text_muted,
-        }
-    }
 }
 
 /// One worker row, in display order.
@@ -189,27 +156,6 @@ pub fn workers(subagents: &[Subagent], messages: &[FlockMessage], collapse_done:
 /// Starting, working or waiting (on you or on others).
 pub fn is_running(status: &Status) -> bool {
     matches!(status, Status::Starting | Status::Working | Status::NeedsYou)
-}
-
-/// The dock chip's dots: one per running worker, `true` for one at work
-/// and `false` for one waiting, the working ones first.
-pub fn dots(subagents: &[Subagent]) -> Vec<bool> {
-    let mut dots: Vec<bool> = subagents
-        .iter()
-        .filter(|agent| is_running(&agent.status))
-        .map(|agent| state(agent).0 == Phase::Running)
-        .collect();
-    dots.sort_by_key(|working| !working);
-    dots
-}
-
-/// The lead row's line while workers run: "orchestrating 4 workers".
-pub fn orchestrating(running: usize) -> Option<String> {
-    match running {
-        0 => None,
-        1 => Some("orchestrating 1 worker".into()),
-        count => Some(format!("orchestrating {count} workers")),
-    }
 }
 
 /// A worker's phase and chip, from its status and latest tool call.
@@ -441,9 +387,7 @@ mod tests {
         let list = workers(&agents, &[], true);
         assert_eq!(names(&list, &agents), vec![("Cut", 1)]);
         assert_eq!((list.rows[0].chip, list.rows[0].line.as_str()), (WorkerChip::Interrupted, "interrupted · resumes with its lead"));
-        assert_eq!(WorkerChip::Interrupted.label(), "interrupted");
         assert_eq!((list.running, list.finished), (0, 1), "it is not at work, nor one of the finished");
-        assert!(dots(&agents).is_empty(), "no dot says it runs");
     }
 
     #[test]
@@ -471,19 +415,6 @@ mod tests {
         ];
         let list = workers(&agents, &[], false);
         assert_eq!(names(&list, &agents), vec![("C", 1), ("D", 1), ("A", 1), ("B", 2)]);
-    }
-
-    #[test]
-    fn dots_and_the_lead_line_count_running_workers() {
-        let agents = vec![
-            agent("Reviewer", Status::Working, Some("inbox"), None),
-            agent("Worker", Status::Working, Some("edit: a.rs"), None),
-            agent("Docs", Status::Done, None, None),
-        ];
-        assert_eq!(dots(&agents), vec![true, false]);
-        assert_eq!(orchestrating(2).as_deref(), Some("orchestrating 2 workers"));
-        assert_eq!(orchestrating(1).as_deref(), Some("orchestrating 1 worker"));
-        assert_eq!(orchestrating(0), None);
     }
 
     #[test]

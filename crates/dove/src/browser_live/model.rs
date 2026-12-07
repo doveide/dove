@@ -4,7 +4,7 @@
 //! after its op ends).
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -75,7 +75,6 @@ pub struct LiveModel {
     read: Option<(usize, String)>,
     aim: Option<Aim>,
     aims: u64,
-    calls: HashSet<String>,
 }
 
 impl LiveModel {
@@ -100,7 +99,6 @@ impl LiveModel {
                 changed
             }
             LiveEvent::Step(step) => {
-                self.calls.insert(step.call_id.clone());
                 let size = self.bursts.entry(step.burst).or_default();
                 *size = (*size).max(step.index);
                 self.steps.push(Step {
@@ -144,11 +142,6 @@ impl LiveModel {
                 changed
             }
         }
-    }
-
-    /// Whether `call_id` is one of this session's ops.
-    pub fn has_call(&self, call_id: &str) -> bool {
-        self.calls.contains(call_id)
     }
 
     pub fn running(&self) -> bool {
@@ -360,7 +353,6 @@ mod tests {
             Caption { text: "Clicking “Bump”".into(), detail: Some("step 2 of 2 · after: Clicks: 2".into()) }
         );
         assert_eq!(model.dots(), [Dot::Done; 5]);
-        assert!(model.has_call("c2") && !model.has_call("x"));
     }
 
     #[test]

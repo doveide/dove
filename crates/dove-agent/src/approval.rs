@@ -71,19 +71,24 @@ pub enum Decision {
 }
 
 /// The mode, per-tool policies and the session's grants. Clones share the
-/// grants: allowing a tool for the session from any agent of a session
-/// covers every agent of it.
+/// grants and the session's own mode: allowing a tool for the session from
+/// any agent of a session covers every agent of it, and so does the mode
+/// the user picked for the session.
 #[derive(Clone, Debug)]
 pub struct ApprovalPolicy {
     pub mode: ApprovalMode,
     pub per_tool: HashMap<String, Policy>,
     /// Tools allowed for the rest of the session.
     session_grants: Arc<Mutex<HashSet<String>>>,
+    /// The mode the user picked for this session (its task's Ask or Always
+    /// allow, [`Command::SetApprovalMode`](dove_agent_model::Command)),
+    /// over `mode` from the config; `None` follows the config.
+    session_mode: Arc<Mutex<Option<ApprovalMode>>>,
 }
 
 impl ApprovalPolicy {
     pub fn new(mode: ApprovalMode) -> Self {
-        Self { mode, per_tool: HashMap::new(), session_grants: Arc::default() }
+        Self { mode, per_tool: HashMap::new(), session_grants: Arc::default(), session_mode: Arc::default() }
     }
 
     /// Allow `tool` for the rest of the session.
@@ -93,6 +98,23 @@ impl ApprovalPolicy {
 
     pub fn is_granted(&self, tool: &str) -> bool {
         self.session_grants.lock().unwrap_or_else(PoisonError::into_inner).contains(tool)
+    }
+
+    /// The policy of a new session: these policies, its own mode not yet
+    /// picked (one session's Ask or Always allow is not another's).
+    pub fn for_session(&self) -> Self {
+        Self { session_mode: Arc::default(), ..self.clone() }
+    }
+
+    /// Decide by `mode` for every agent of the session from now on;
+    /// `None`: by the config's mode again.
+    pub fn set_session_mode(&self, mode: Option<ApprovalMode>) {
+        *self.session_mode.lock().unwrap_or_else(PoisonError::into_inner) = mode;
+    }
+
+    /// The mode decisions follow: the session's, else the config's.
+    pub fn effective_mode(&self) -> ApprovalMode {
+        self.session_mode.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(self.mode)
     }
 
     /// A `deny` policy wins; a safety override always asks, whatever was
@@ -111,7 +133,7 @@ impl ApprovalPolicy {
         if policy == Some(Policy::Prompt) {
             return Decision::Prompt { reason: None };
         }
-        let asks = match self.mode {
+        let asks = match self.effective_mode() {
             ApprovalMode::Yolo => false,
             ApprovalMode::Write => tier.tier == Tier::Exec,
             ApprovalMode::AlwaysAsk => tier.tier != Tier::Read,
@@ -187,6 +209,20 @@ mod tests {
         assert!(matches!(per_tool.decide("write", &tier(Tier::Write)), Decision::Deny(_)));
         per_tool.grant("edit");
         assert_eq!(per_tool.decide("edit", &tier(Tier::Write)), Decision::Allow);
+    }
+
+    #[test]
+    fn the_sessions_mode_wins_over_the_config_for_every_agent() {
+        let mut lead = ApprovalPolicy::new(ApprovalMode::Yolo);
+        let worker = lead.clone();
+        lead.set_session_mode(Some(ApprovalMode::Write));
+        let prompt = Decision::Prompt { reason: None };
+        assert_eq!(worker.decide("bash", &tier(Tier::Exec)), prompt, "a worker follows the session's mode");
+        // The config reloading keeps the session's pick.
+        lead.mode = ApprovalMode::AlwaysAsk;
+        assert_eq!(lead.decide("edit", &tier(Tier::Write)), Decision::Allow);
+        lead.set_session_mode(None);
+        assert_eq!(lead.decide("edit", &tier(Tier::Write)), prompt, "back to the config");
     }
 
     #[test]

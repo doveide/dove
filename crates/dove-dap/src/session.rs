@@ -23,8 +23,9 @@ use crate::{
     client::{Client, ClientError, ClientEvent, REQUEST_TIMEOUT},
     launch::{LaunchConfig, RequestKind},
     protocol::{
-        Breakpoint, Capabilities, EvaluateResponse, ExceptionInfoResponse, FunctionBreakpoint, Scope,
-        SetVariableResponse, Source, SourceBreakpoint, StackFrame, StartDebuggingArguments, Thread, Variable,
+        Breakpoint, Capabilities, DataBreakpoint, DataBreakpointInfo, EvaluateResponse, ExceptionInfoResponse,
+        FunctionBreakpoint, Scope, SetVariableResponse, Source, SourceBreakpoint, StackFrame, StartDebuggingArguments,
+        Thread, Variable,
         parse_body,
     },
 };
@@ -365,6 +366,35 @@ impl Session {
             .request("setExceptionBreakpoints", json!({ "filters": filters }))
             .await
             .map(drop)
+    }
+
+    /// Whether the adapter can stop when a value changes (data
+    /// breakpoints).
+    pub fn supports_data_breakpoints(&self) -> bool {
+        self.capabilities.supports_data_breakpoints
+    }
+
+    /// Ask whether variable `name` (a child of `reference`, or an
+    /// expression in `frame` when `reference` is 0) can be watched for
+    /// changes, and its data id.
+    pub async fn data_breakpoint_info(&self, reference: i64, name: &str, frame: Option<i64>) -> Result<DataBreakpointInfo, ClientError> {
+        let mut arguments = json!({ "name": name });
+        if reference > 0 {
+            arguments["variablesReference"] = json!(reference);
+        }
+        if let Some(frame) = frame {
+            arguments["frameId"] = json!(frame);
+        }
+        Ok(parse_body(&self.client.request("dataBreakpointInfo", arguments).await?))
+    }
+
+    /// Set the data breakpoints (replacing the previous ones).
+    pub async fn set_data_breakpoints(&self, breakpoints: &[DataBreakpoint]) -> Result<Vec<Breakpoint>, ClientError> {
+        let body = self
+            .client
+            .request("setDataBreakpoints", json!({ "breakpoints": breakpoints }))
+            .await?;
+        Ok(parse_list(&body, "breakpoints"))
     }
 
     pub async fn threads(&self) -> Result<Vec<Thread>, ClientError> {

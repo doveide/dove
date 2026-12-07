@@ -10,7 +10,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   model checks a candidate call). Each climbs a ladder for the same thing seen again: nudge,
   rewind before the call runs, pause and ask. Sources: built-in packs, `.dove/guards/*.md` and your
   personal folder; a guard saved meanwhile applies from the next
-  prompt. Chips in the chat, Settings › Guards (packs, files, editor with live test, stats,
+  prompt. Settings › Guards (packs, files, editor with live test, stats,
   latest firings with "This was wrong"), flow-node Guards sections. **Backtest**: the guard
   editor's "Backtest on my chats" (and `flock guards backtest GUARD [--sessions N] [--days N]
   [--project] [--json]`) replays a guard over your saved chats and their Flock workers without
@@ -22,8 +22,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Discard, `git restore`) before your next message, write "don't / stop / never / instead of"
   about something it did, or say the same thing twice, `@smol` (`guards.learnModel`) drafts
   a guard; it must parse, fire on the step you corrected and not fire across your recent
-  chats before a "Make this a guard?" card offers Save to project / Save personal / Edit /
-  Dismiss (also under Settings › Guards › Suggested). Its cost counts in the chat's spend;
+  chats before it shows under Settings › Guards › Suggested with Save to project / Save
+  personal / Edit / Dismiss. Its cost counts in the chat's spend;
   nothing is saved without your click; a dismissed suggestion never comes back for the same
   correction. Off: Settings › Guards › Learn from my corrections (`guards.learn: false`).
 - **Docking shell** — gpui-component `DockArea` drawn as rounded islands with a gap between
@@ -36,19 +36,18 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   working agent). A dock left without panes goes; with nothing left the window is empty (one
   muted line: "Empty. Add a block from the dock or Ctrl+K."), nothing is put back, and an
   empty layout is restored empty. A block opened or a tab dropped there takes the centre.
-  The docks follow the window: the left takes 18% of its width (200–256 pt), the right 26%
-  (280–400 pt) and the bottom 28% of its height (160–300 pt); a dock you drag keeps its share
-  of the window as it resizes. When the centre would get narrower than 480 pt (640 pt with a
-  watch view in it), the side dock used least recently closes to its chip in the flight bar,
-  and reopens once the window has room again; one you closed yourself stays closed.
+  The docks follow the window: in a window smaller than the design's 1440 × 900 the sidebar,
+  the agents panel and the bottom panel take their share of it (down to 200, 280 and 160 px)
+  instead of their design sizes; a dock you drag keeps its share of the window as it resizes.
+  Narrower still, the sidebar and the agents panel become rails (see Narrow windows).
 - **Views** — each project has a code view (the layout above, saved per folder) and
-  full-window views for the big tools: **Git** (History, Changes and Stack), **Flow** (the
+  full-window views for the big tools: **Changes** (one page, below), **Flow** (the
   board and its card pane), **Profiler** (Profile, Top functions and Source) and
   **Orchestration** (the latest run's lead, Workers and Needs you). Each view keeps its own
   live dock, so switching never reloads a pane, and the switch cross-fades at the Pace
   setting. A tool view opens in its frame's arrangement with no side docks; the top strip
-  reads "kestrel › Git", and the project crumb, Esc (in a pane with no use for it), the
-  view's shortcut again (Ctrl+Alt+G) or the palette's "Show code view" go back to Code.
+  reads "kestrel › Flow", and the project crumb, Esc (in a pane with no use for it), the
+  view's shortcut again or the palette's "Show code view" go back to Code.
   Opening a file, a terminal, an agent or a watch view from a tool view does it in the code
   view; closing a view's last pane closes the view. Tool views aren't saved: they are built
   again the next time they open.
@@ -246,7 +245,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     back (headless again); Stop fails the op in flight and closes the browser; ⟳ reloads the
     page. The view drags by its header, resizes from its corner (remembered in `browser_view`),
     maximizes over the panes, collapses to a chip (its LIVE pill), hides with × (the browser
-    keeps running; Show browser on the chat's browser rows brings it back) and closes with the
+    keeps running; Ctrl K "Show the agents' browser" brings it back) and closes with the
     session. A test instance (`DOVE_AUTOMATION=1`) opens a taken-over window at
     `DOVE_BROWSER_WINDOW_POSITION` (`x,y`).
   - **Web** — every agent has `web`. `fetch` GETs an http(s) URL (redirects followed, 30 s, 5 MB)
@@ -489,12 +488,15 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     chat shows them.
   - **Queue and steer** — a prompt sent while a turn runs never interrupts it: it waits and
     runs as a turn of its own once the turn ends (after a stop or a failure it stays in the
-    conversation without running). Ctrl+Enter, or *Send now* on a queued prompt, steers
+    conversation without running). Ctrl+Enter steers
     instead: the message is delivered at the next step boundary, calls of the current batch
     that haven't started are skipped, and a pending approval is declined. While a turn runs
     the composer says which is which: its hint names the two keys as the keymap binds them
     ("Enter queues", "Ctrl+Enter steers"; ⌘⏎ on macOS), and the send button sits beside Stop
-    as Queue, which is what Enter does then, with the key that steers in its tooltip. Each
+    as Queue, which is what Enter does then, with the key that steers in its tooltip. Queued
+    prompts show under the last turn of the task's chat as your own messages, dimmed, with
+    "Queued · sends when this turn ends", **Send now** (it steers the running turn instead)
+    and × (it leaves the queue). Each
     message sent meanwhile shows its state above the input: **Queued** (it waits for the turn
     to end), **Steering** (it is in the turn and goes in when the tool call that runs ends,
     or the reply being written), **Delivered** once the agent's loop has taken it into a turn
@@ -705,7 +707,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   settles, filtered by its outcome, and posts to MCP destinations (a Test run only shows what
   it would post). Other triggers fire runs with `Command::Fire` (queued behind a running one).
   The run's live state goes out as `Event::Flow` and its nodes' last states are kept with the
-  chat, so a resumed chat draws its last run.
+  chat, so a resumed chat draws its last run. **Flow per task**: the chat box's "+" menu ends
+  with a Flow row (its detail names the flow in use) whose submenu lists the default flow and
+  the saved ones, a flow a chat can't run greyed with why ("no On prompt", "2 problems",
+  "couldn't open"). In the new-task box it picks the flow the task starts on (first row "The
+  project's flow", Settings' mapping); in a task's chat the task runs on the pick from its
+  next prompt, keeping its history.
 - **Agent watch view** — double-click an agent (its logo in the stack, its row in the popover
   or the manager, its card in the nest) to see what it is working on: the files it changed
   (+/− counts, a live dot on the one it is editing) and read, a tab per changed file, and
@@ -741,16 +748,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     removed lines as `Before the change, …`), to the agent that made the change, whichever
     agent block has the focus. Each agent's tab has its own composer: what you wrote or
     quoted for one agent waits on its tab while you look at another's.
-- **Tool steps in the chat** — a command, search, fetch, delegation or other tool step of a
-  chat's work log opens with a click on its row: the full command (wrapping; other tools show
-  their arguments as `key: value` rows), its folder, how long it ran and how it ended
-  (`exit 0`, `exit 2`, `signal 9`, `timed out`, `aborted`, `killed`), and the last
-  20 lines of its output, selectable, while it runs too. Show all opens the whole output as a
-  read-only pane in the centre that follows the step while it runs; Copy command (Copy
-  arguments), Copy output, and Run in terminal, which types the command into a new terminal
-  in its folder without running it. A long command on its row ends in an ellipsis with the
-  whole of it in a tooltip, and the command on a folded log's summary line opens the log on
-  that step. Chats saved before dove kept a call's arguments show its title instead.
+- **A call's whole output** — under a finished command in a chat's work log, "Show full
+  output →" (when it printed more than the lines shown) opens everything it printed as a
+  read-only pane in the centre, and Run in terminal types the command into a new terminal
+  without running it. A row of the watch view's Activity for a command or another tool opens
+  the same pane for that call. The pane follows the call while it runs.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back
@@ -819,13 +821,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Nest overview** (Ctrl+Tab) — every block as a card with a schematic of its contents. Hold
   Ctrl and press Tab to step, release to jump; or set it to toggle.
 - **Settings sheet** (Ctrl+,; Up and Down move between its pages) — Appearance (theme, window material), Navigation (dock labels,
-  nest, pace, files drawer, folder popovers, keys: the Dove, VS Code, JetBrains or Vim
-  preset, switched live) and Toolchains (compilers, build tools, language servers and
-  debuggers found on this machine; one that is installed but can't start, such as an
-  `lldb-dap.exe` whose DLL is missing, counts as not found, and Windows shows no "System
-  Error" box for it or for any other program dove starts outside a terminal), Providers and
-  Models & roles (Flock's sign-ins and the model each role runs on), Live Share (your name,
-  the network, and what
+  nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
+  servers and debuggers found on this machine), Providers and Models & roles (Flock's
+  sign-ins and the model each role runs on), Live Share (your name, the network, and what
   agents do before changing a teammate's lines) and MCP (servers configured for the project),
   with search.
   - **Routing** in Models & roles keeps selected and hovered row backgrounds inside the
@@ -856,8 +854,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   or npm), the theme (Dusk, Ivory or matching Windows), the pace and the keys (Dove, VS Code,
   JetBrains, or Vim's window keys). Then open a folder, clone a repository or connect to a
   host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
-  is saved as it is made, and the keys can be changed later in Settings (Navigation, Keys);
-  settings from before the first run existed count as done.
+  is saved as it is made; settings from before the first run existed count as done.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder
@@ -977,22 +974,22 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Git** — gutter and scrollbar marks for added/modified/deleted lines vs the index,
   "N vs index" badge, git panel with branch and ahead/behind, staged/unstaged files with
   per-file and bulk stage/unstage, line counts, commit box with amend.
-- **Git graph & stacks** (Ctrl+Alt+G; again goes back) — the Git view's three blocks.
-  History: the commit graph in
-  coloured lanes (the checked-out branch's line and the trunk pinned as straight rails),
-  merges, branch/remote/tag pills, the uncommitted changes on top; All branches / This
-  stack / trunk scopes, search, virtualized rows that read further as you scroll. Changes:
-  what the history has selected on the Changes view's diff surface: a commit's message,
-  author and id over everything it changed, or the working tree's unstaged or staged
-  changes (a switch in the header, with each side's file count), staged (S or Space),
-  unstaged or discarded (U) a change, a selection of lines or a file at a time; a discard
-  can be put back. Its ⋯ menu steps between files and opens the same change in the Changes
-  view. Stack: the local branches the current one builds on and
-  that build on it, with each branch's pull request and review/check state (`gh`), a
-  warning when the trunk moved, Restack (one `git rebase --update-refs`, autostashed) and
-  Submit (push, `--force-with-lease` for rewritten branches, and a pull request per
-  branch into the one below); both ask first. The top strip shows the branch's place in
-  its stack.
+- **Changes view** (the Changes tab, Ctrl+Alt+G) — everything not committed yet on one
+  page. Left: the branch with Push (lit after a commit, red when rejected), Your changes
+  with a box per file (whole, part — "2 of 3 blocks" — or not staged), what agents
+  changed that nobody kept yet grouped by task with Keep all, the tasks ready to review,
+  and the commit box: Write it (the message written by AI from the staged diff), Amend,
+  and Commit with commit and push, commit to a new branch and undo last commit. Commits
+  that take files kept from agents name them in an `Assisted-by:` trailer. Middle: the
+  picked file's diff, Unified or Split, hunk by hunk under the code each is in, with Keep
+  and Undo for an agent's hunk and Stage, Unstage and Undo for yours, the same for one
+  line under the pointer or lines dragged over in the numbers. Right: History (the commit
+  rail, a commit's ⋯ menu: show, explain, check out, branch from here, revert, copy hash,
+  open on GitHub), Branches (find, new, switch, delete merged) and Pull requests (`gh`,
+  with Pre-review with AI). Reviewing a task goes through its files with Viewed and Next
+  file, Keep or Undo per file or all, and what the task was about; when every file is kept
+  or undone the task is reviewed. A pull that stops on a conflict shows the conflicts with
+  Yours, Theirs, Keep both or Combine with AI, and the steps to finish it.
 - **Changes** (`crates/dove-diff`, `panes/diff_surface`, `panes/changes_view`; the
   `dove::OpenChanges` action) — the complete diff of a change in one scroll: every file
   with a header that stays at the top while its file scrolls under it, every line of both
@@ -1079,8 +1076,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   workers' change", which has a review of its own beside each agent's in the menu above
   the diff. A pane open on the agent's change when it first hands work out moves on to
   everyone's, unless you commented there: then it stays and says where the other is. Show
-  full on a work log's edit opens it on that edit alone. The same diff surface is the watch view's Diff, the Git view's
-  Changes and an isolated worker's Review diff.
+  full on a work log's edit opens it on that edit alone. The same diff surface is the watch view's Diff
+  and an isolated worker's Review diff.
 - **Flow board** (palette: Flow board) — the Flow view (the board and its card pane):
   the project's work as cards in Backlog / In
   progress / Review / Merged. Cards come from GitHub issues and pull requests through `gh`
@@ -1097,7 +1094,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   the local Build/Check/Test results on that branch) and the agent sessions on their
   branch. The card pane shows the description, the checklist (checked in `TODO.md` or the
   issue body), the branch's commits, its checks with Open problems, its agents, and the
-  next step with buttons (Fix with agent, Move to Review, Mark ready, Merge…).
+  next step with buttons (Fix with agent, Move to Review, Mark ready, Merge…). The editor
+  group's ⋯ menu has Copy link while the card pane is in front (its issue or PR URL, else
+  the branch).
 - **Pull requests** (`github/`, `panes/pull_requests`; palette: Pull requests) — a block
   with the project's pull requests through `gh`, as the user signed in there (dove holds no
   token): Waiting for your review, Yours, Recently merged (folded). Rows show the review
@@ -1116,10 +1115,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   limited, the block says so and how to fix it.
 - **Flock on pull requests** (`pr_flock/`; `design/app/pr-3-flock.png`) — through `gh` as
   the signed-in user.
-  - **Open pull request** (the finished Flock card's Open PR, the Git panel's
-    pull-request button, the inbox's New, palette: Open pull request…): a sheet with From
-    and Into branch selects, the title, the description (after a Flock run written from it:
-    the lead's answer, a line per worker's result, "Made with dove · N agents · T"; else
+  - **Open pull request** (a task's review in the Changes view: "Open PR" beside "Open chat"
+    over About this task; the Git panel's pull-request button, the inbox's New, palette: Open
+    pull request…): a sheet with From
+    and Into branch selects, the title, the description (from a task's review written from
+    its run, marked "Written from the task's run": the task's last answer, a line per
+    worker's result, "Made with dove · N agents · T"; else
     from the branch's commits), all editable, Open as draft and reviewers picked from the
     repository's collaborators. Open PR ↵ (Enter, or Ctrl+Enter in the description) pushes
     the branch and runs `gh pr create`. Without `gh`, a sign-in or a GitHub remote a notice
@@ -1183,9 +1184,14 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   servers, builds, an agent's commands) exits quietly instead and is reported where it ran: a
   build's log says `could not start …: a DLL it needs was not found`. A terminal running
   without the daemon is quiet too.
+  **Settings › Terminal › Default shell** lists the shells found on this PC (PowerShell,
+  Command Prompt, Git Bash, each WSL distro; zsh, bash, fish elsewhere) and picks the one
+  new terminals run; the bottom panel's + menu marks it "default" and ends with Terminal
+  settings… to get there.
 - **Remote hosts** (`crates/dove-remote`) — a project can live on this PC, an SSH host from
   `~/.ssh/config` or a WSL distro (`wsl -l -v`). The host switcher (Ctrl+Shift+J, or the
-  host pill in the top strip on a remote host) lists every host with its transport and
+  host item in the status bar on a remote host: the host, a green or red dot and its
+  latency) lists every host with its transport and
   latency (a TCP connect; Tailscale addresses are named) and its sessions (folders with
   running blocks, "4 blocks · up 3 d"); "Add a host…" adds `user@host[:port]` to
   `~/.ssh/config`. On an SSH host terminals run the system `ssh -tt` (keys, agents and
@@ -1215,8 +1221,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   the file; where both change the same or touching lines differently the edit is stopped and
   the agent told whose work it would hit (their agent, its task, both sides' lines) and to
   agree with that agent first; once it has asked, the edit goes through. Settings › Live
-  Share › "Ask me first" pauses for you instead (`guards.teamAskFirst`). The top strip's
-  "Live · N" pill (green: every connection direct, amber: one is relayed) opens the **Team
+  Share › "Ask me first" pauses for you instead (`guards.teamAskFirst`). The status bar's
+  "Live Share · N" item (green dot: every connection direct, yellow: one is relayed, grey:
+  waiting for teammates) opens the **Team
   block**: the session (link, Copy, Stop or Leave), the people with their branch, files and
   agents, the conflicts predicted between your work and theirs, and a health check per
   teammate (same repository, dove version, connection, agents answering, conflicts) run when
@@ -1280,7 +1287,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   source line and its instructions share a colour band (in the editor too), jump arrows,
   register highlighting on hover, an instruction tooltip (what it does, latency and ports),
   the profiler's hot instructions, and Asm / LLVM IR / Opt remarks views (clang, GCC via
-  `compile_commands.json`, `cargo rustc`, `go build`); ⋯ picks another function or binary.
+  `compile_commands.json`, `cargo rustc`, `go build`); ⋯ picks another function or binary,
+  and the editor group's ⋯ menu has Reload the binary while the Assembly pane is in front.
   The **Loop analysis** pane under it runs llvm-mca on the loop around the selection
   (cycles per iteration, IPC, vector width, the bottleneck, branches and loads) and compares
   it with an -O3, -O2 or native-CPU build; the compiler's "not vectorized" remarks show as
@@ -1324,7 +1332,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+B | Toggle the files block (in a path popover: pin that folder) |
 | F2 / Del (files block) | Rename the selected file or folder / move it to the Recycle Bin (on macOS: the Trash, also with Cmd+Delete) |
 | Ctrl+Shift+G | Toggle git panel |
-| Ctrl+Alt+G | Git view: graph & stacks (history, line staging, stack); again: back to Code |
+| Ctrl+Alt+G | Changes view |
 | Esc (tool view) | Back to the code view (when the pane has no use for Esc) |
 | Ctrl+Shift+B / Ctrl+Alt+B | Build / check the project |
 | Ctrl+Shift+T / Ctrl+Alt+T | Run every test / rerun failed tests (test explorer) |

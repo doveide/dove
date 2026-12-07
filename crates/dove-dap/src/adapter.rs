@@ -464,6 +464,20 @@ fn find_file(dir: &Path, name: &str, depth: usize) -> Option<PathBuf> {
     subdirs.iter().find_map(|subdir| find_file(subdir, name, depth - 1))
 }
 
+/// Whether `line` is the adapter talking about itself rather than the
+/// program: lldb-dap's banner and setup echo (it sends the program's own
+/// output on the same `console` channel), and its warning that it has no
+/// Rust plugin (dove reads the variables either way; nothing to act on).
+pub fn is_chatter(line: &str) -> bool {
+    line.starts_with("To get started with the debug console")
+        || line.starts_with("For more information visit https://lldb.llvm.org")
+        || (line.starts_with("Running ") && line.ends_with("Commands:"))
+        || line.starts_with("(lldb) ")
+        || line.starts_with("Executable binary set to ")
+        || line.starts_with("Attached to process ")
+        || line.starts_with("warning: This version of LLDB has no plugin for the language")
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -477,6 +491,22 @@ mod tests {
     fn touch(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"").unwrap();
+    }
+
+    #[test]
+    fn lldb_talking_about_itself_is_told_apart() {
+        for line in [
+            "To get started with the debug console try \"<variable>\", \"<lldb-cmd>\" or \"help [<lldb-cmd>]\"",
+            "Running initCommands:",
+            "(lldb) settings set stop-disassembly-display no-source",
+            "Executable binary set to 'C:\\x\\crash.exe' (x86_64-pc-windows-gnu).",
+            "Attached to process 64476.",
+            "warning: This version of LLDB has no plugin for the language \"rust\". Inspection of frame variables will be limited.",
+        ] {
+            assert!(is_chatter(line), "{line}");
+        }
+        assert!(!is_chatter("summing 4 nodes"));
+        assert!(!is_chatter("Running tests"));
     }
 
     fn no_tools(_: &Path, _: &[&str]) -> Option<String> {

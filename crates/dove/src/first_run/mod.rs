@@ -147,8 +147,7 @@ const CHECK_IN: Duration = Duration::from_millis(200);
 
 const PACES: [Pace; 3] = [Pace::Calm, Pace::Balanced, Pace::Fast];
 const PACE_LABELS: [&str; 3] = ["Calm", "Balanced", "Fast"];
-/// In the order of `Keymap::ALL`; the settings sheet's Keys row shares them.
-pub(crate) const KEY_LABELS: [&str; 4] = ["Dove", "VS Code", "JetBrains", "Vim"];
+const KEY_LABELS: [&str; 4] = ["Dove", "VS Code", "JetBrains", "Vim"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visibility {
@@ -1249,11 +1248,11 @@ impl FirstRun {
         let mut row = h_flex().gap(px(THEME_GAP)).items_start();
         for (ix, choice) in ThemeChoice::ALL.into_iter().enumerate() {
             let preview_tokens = match choice {
-                ThemeChoice::Dusk => Tokens::dusk(),
-                ThemeChoice::Ivory => Tokens::ivory(),
+                ThemeChoice::Dark => Tokens::dark(),
+                ThemeChoice::Light => Tokens::light(),
                 ThemeChoice::System => match system {
-                    crate::theme::ThemeId::Dusk => Tokens::dusk(),
-                    crate::theme::ThemeId::Ivory => Tokens::ivory(),
+                    crate::theme::ThemeId::Dark => Tokens::dark(),
+                    crate::theme::ThemeId::Light => Tokens::light(),
                 },
             };
             let active = choice == selected;

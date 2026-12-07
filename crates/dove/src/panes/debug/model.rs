@@ -88,6 +88,15 @@ impl BreakpointField {
         }
     }
 
+    /// What the field does, at the right of its input.
+    pub fn hint(self) -> &'static str {
+        match self {
+            BreakpointField::Condition => "Stops only when this is true",
+            BreakpointField::HitCondition => "Stops only on these hits",
+            BreakpointField::LogMessage => "Prints this instead of stopping",
+        }
+    }
+
     pub fn get(self, spec: &BreakpointSpec) -> Option<&str> {
         match self {
             BreakpointField::Condition => spec.condition.as_deref(),

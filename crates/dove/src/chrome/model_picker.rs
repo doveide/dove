@@ -431,14 +431,6 @@ impl ModelPicker {
         this
     }
 
-    /// Follow the model button when the pane moves or resizes.
-    pub fn set_anchor(&mut self, anchor: Bounds<Pixels>, cx: &mut Context<Self>) {
-        if self.anchor != anchor {
-            self.anchor = anchor;
-            cx.notify();
-        }
-    }
-
     fn rebuild(&mut self, cx: &App) {
         let query = self.search.read(cx).value();
         let query = query.trim();

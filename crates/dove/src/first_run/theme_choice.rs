@@ -1,8 +1,8 @@
-//! The theme picked on the first run: Dusk, Ivory, or whichever of them
+//! The theme picked on the first run: Dark, Light, or whichever of them
 //! matches the system's light or dark appearance ("Match Windows").
 //!
-//! `settings.json` stores it in `theme` as `"Dusk"`, `"Ivory"` or
-//! `"System"`. Picking Dusk or Ivory anywhere else (the settings sheet, the
+//! `settings.json` stores it in `theme` as `"Dark"`, `"Light"` or
+//! `"System"`. Picking Dark or Light anywhere else (the settings sheet, the
 //! palette) stores that name, which ends following the system.
 
 use gpui_kit::*;
@@ -18,41 +18,41 @@ pub const SYSTEM: &str = "System";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeChoice {
-    Dusk,
-    Ivory,
+    Dark,
+    Light,
     /// Follow the system's light or dark appearance.
     System,
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Dusk, ThemeChoice::Ivory, ThemeChoice::System];
+    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System];
 
-    /// The choice stored in `settings.theme`: Dusk when nothing (or an
+    /// The choice stored in `settings.theme`: Dark when nothing (or an
     /// unknown name) is stored, as dove has always started.
     pub fn from_setting(stored: Option<&str>) -> Self {
         match stored {
             Some(SYSTEM) => ThemeChoice::System,
             Some(name) => match ThemeId::from_name(name) {
-                Some(ThemeId::Ivory) => ThemeChoice::Ivory,
-                _ => ThemeChoice::Dusk,
+                Some(ThemeId::Light) => ThemeChoice::Light,
+                _ => ThemeChoice::Dark,
             },
-            None => ThemeChoice::Dusk,
+            None => ThemeChoice::Dark,
         }
     }
 
     /// The value stored in `settings.theme`.
     pub fn setting(self) -> &'static str {
         match self {
-            ThemeChoice::Dusk => ThemeId::Dusk.name(),
-            ThemeChoice::Ivory => ThemeId::Ivory.name(),
+            ThemeChoice::Dark => ThemeId::Dark.name(),
+            ThemeChoice::Light => ThemeId::Light.name(),
             ThemeChoice::System => SYSTEM,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            ThemeChoice::Dusk => "Dusk",
-            ThemeChoice::Ivory => "Ivory",
+            ThemeChoice::Dark => "Dark",
+            ThemeChoice::Light => "Light",
             ThemeChoice::System => {
                 if cfg!(windows) {
                     "Match Windows"
@@ -66,11 +66,11 @@ impl ThemeChoice {
     /// The theme to draw with under the system `appearance`.
     pub fn resolve(self, appearance: WindowAppearance) -> ThemeId {
         match self {
-            ThemeChoice::Dusk => ThemeId::Dusk,
-            ThemeChoice::Ivory => ThemeId::Ivory,
+            ThemeChoice::Dark => ThemeId::Dark,
+            ThemeChoice::Light => ThemeId::Light,
             ThemeChoice::System => match appearance {
-                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeId::Ivory,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeId::Dusk,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeId::Light,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeId::Dark,
             },
         }
     }
@@ -86,7 +86,7 @@ pub fn apply_theme(id: ThemeId, cx: &mut App) {
     if theme::active_theme(cx) != id {
         theme::apply(id, cx);
     }
-    win_icon::set_light(id == ThemeId::Ivory);
+    win_icon::set_light(id == ThemeId::Light);
 }
 
 /// While the stored theme is "System", follow `window`'s appearance as the
@@ -113,15 +113,15 @@ mod tests {
         for choice in ThemeChoice::ALL {
             assert_eq!(ThemeChoice::from_setting(Some(choice.setting())), choice);
         }
-        assert_eq!(ThemeChoice::from_setting(None), ThemeChoice::Dusk);
-        assert_eq!(ThemeChoice::from_setting(Some("Dove Light")), ThemeChoice::Ivory);
-        assert_eq!(ThemeChoice::from_setting(Some("Solarized")), ThemeChoice::Dusk);
+        assert_eq!(ThemeChoice::from_setting(None), ThemeChoice::Dark);
+        assert_eq!(ThemeChoice::from_setting(Some("Dove Light")), ThemeChoice::Light);
+        assert_eq!(ThemeChoice::from_setting(Some("Solarized")), ThemeChoice::Dark);
     }
 
     #[test]
     fn system_follows_the_appearance() {
-        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::Light), ThemeId::Ivory);
-        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::VibrantDark), ThemeId::Dusk);
-        assert_eq!(ThemeChoice::Ivory.resolve(WindowAppearance::Dark), ThemeId::Ivory);
+        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::Light), ThemeId::Light);
+        assert_eq!(ThemeChoice::System.resolve(WindowAppearance::VibrantDark), ThemeId::Dark);
+        assert_eq!(ThemeChoice::Light.resolve(WindowAppearance::Dark), ThemeId::Light);
     }
 }

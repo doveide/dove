@@ -8,6 +8,7 @@
 //! and the builders registered in [`register`].
 
 pub mod agent;
+pub mod agents_panel;
 pub mod build;
 pub mod changes_view;
 pub mod debug;
@@ -17,14 +18,15 @@ pub mod explorer;
 pub mod file;
 pub mod flow;
 pub mod git;
-pub mod git_graph;
 pub(crate) mod image_view;
 pub(crate) mod line_fade;
 pub mod orchestration;
+pub mod output;
 pub mod problems;
 pub mod profiler;
 pub mod pull_requests;
 pub(crate) mod review;
+pub mod sidebar;
 pub mod skin;
 pub mod terminal;
 pub mod tests;
@@ -131,19 +133,33 @@ pub fn project_open(cx: &App) -> bool {
     cx.try_global::<PaneDeps>().is_some_and(|deps| !deps.project.read(cx).is_none())
 }
 
-/// One of a pane's header tools: a button in its toolbar, or an item in its
-/// ⋯ menu when the header is too narrow for the button. Built once per
-/// pane, so drawing a header allocates no tools.
+/// One of a pane's own tools: an item at the top of its editor group's ⋯
+/// menu while it is the active tab. Built once per pane, so opening the
+/// menu allocates no tools.
 pub(crate) struct Tool {
-    pub id: &'static str,
     pub icon: IconName,
-    /// The button's tooltip and the menu item's label.
+    /// The menu item's label.
     pub label: &'static str,
     pub run: Box<dyn Fn(&mut Window, &mut App)>,
 }
 
-/// A pane's header tools, left to right.
+/// A pane's tools, top to bottom.
 pub(crate) type Tools = Rc<[Tool]>;
+
+/// The tools of the pane `view`, if it is one that has any (the
+/// disassembly's reload, the Flow card's copy link, the watch view's page
+/// and pop out).
+pub(crate) fn tools_of(view: &AnyView, cx: &App) -> Option<Tools> {
+    if let Ok(asm) = view.clone().downcast::<disasm::asm::AsmPanel>() {
+        Some(asm.read(cx).tools().clone())
+    } else if let Ok(card) = view.clone().downcast::<flow::FlowCardPanel>() {
+        Some(card.read(cx).tools().clone())
+    } else if let Ok(watch) = view.clone().downcast::<watch::WatchPanel>() {
+        Some(watch.read(cx).tools().clone())
+    } else {
+        None
+    }
+}
 
 /// Persisted state of a file pane.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,12 +201,14 @@ fn read_info<T: for<'de> Deserialize<'de>>(info: &PanelInfo) -> Option<T> {
 ///
 /// They read [`PaneDeps`], which the workspace installs before loading a layout.
 pub fn register(cx: &mut App) {
-    explorer::register(cx);
+    sidebar::register(cx);
+    agents_panel::register(cx);
+    output::register(cx);
+    terminal::bind_keys(cx);
     register_panel(cx, git::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| git::GitPanel::new(deps, window, cx)))
     });
-    git_graph::register(cx);
     flow::register(cx);
     profiler::register(cx);
     disasm::register(cx);
@@ -216,18 +234,6 @@ pub fn register(cx: &mut App) {
         panel_handle(cx.new(|cx| {
             terminal::TerminalPanel::resume(deps, cwd, state.session, state.daemon, state.size, window, cx)
         }))
-    });
-    register_panel(cx, agent::PANEL_NAME, |context, window, cx| {
-        let deps = cx.global::<PaneDeps>().clone();
-        let root = deps.project.read(cx).root().to_path_buf();
-        let (cwd, reopen) = match read_info::<agent::AgentState>(context.info()) {
-            Some(state) => {
-                let reopen = state.reopen();
-                (state.cwd.filter(|cwd| cwd.is_dir()).unwrap_or(root), reopen)
-            }
-            None => (root, agent::Reopen::Nothing),
-        };
-        panel_handle(cx.new(|cx| agent::AgentPanel::restore(deps, cwd, reopen, window, cx)))
     });
     register_panel(cx, problems::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();

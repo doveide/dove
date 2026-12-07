@@ -135,10 +135,7 @@ impl TestRunner for NodeRunner {
             }
             _ => scan_files(project, &test_files(&project.root, is_node_test)),
         };
-        Ok(Discovery {
-            cases,
-            diagnostics: Vec::new(),
-        })
+        Ok(Discovery { cases, ..Discovery::default() })
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {

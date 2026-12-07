@@ -69,7 +69,7 @@ impl TestRunner for GoRunner {
             .into_iter()
             .map(|(package, test)| case(&module, &mut files, package, test))
             .collect();
-        Ok(Discovery { cases, diagnostics })
+        Ok(Discovery { cases, diagnostics, ..Discovery::default() })
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {

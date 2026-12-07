@@ -20,7 +20,7 @@ use crate::{
     theme::tokens,
 };
 
-const WIDTH: f32 = 380.;
+const WIDTH: f32 = 560.;
 const FIELDS: [BreakpointField; 3] = [
     BreakpointField::Condition,
     BreakpointField::HitCondition,
@@ -136,32 +136,35 @@ impl Render for ConditionEditor {
             );
             div()
                 .id(("bp-field", ix))
-                .h(px(22.))
-                .px(px(10.))
+                .py(px(2.))
+                .px(px(8.))
                 .flex()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(px(5.))
                 .cursor_pointer()
-                .bg(t.panel_bg.opacity(on))
-                .text_color(mix(t.text_muted, t.text, on))
-                .when(on > 0.5, |this| this.shadow_sm())
+                .bg(t.veil(0x1a).opacity(on))
+                .text_size(px(11.5))
+                .text_color(mix(t.text_secondary, t.text, on))
+                .when(on > 0.5, |this| this.font_weight(FontWeight::MEDIUM))
                 .child(field.label())
                 .on_click(cx.listener(move |this, _, window, cx| this.switch_field(field, window, cx)))
         });
         let segments: Vec<_> = segments.collect();
+        // Frame "Run tab · debugger", Breakpoint condition.
         v_flex()
             .id("bp-condition")
             .key_context("DoveBreakpointEditor")
             .track_focus(&self.focus_handle)
             .w(px(WIDTH))
-            .p(px(8.))
+            .pt(px(10.))
+            .pb(px(10.))
+            .px(px(12.))
             .gap(px(8.))
-            .rounded(t.radius_popover)
-            .backdrop_blur(t.popover_blur)
-            .bg(t.popover_bg)
+            .rounded(px(8.))
+            .bg(t.raised_bg)
             .border_1()
-            .border_color(t.glass_border)
-            .shadow(t.popover_shadows())
+            .border_color(t.veil(0x1f))
+            .shadow(vec![t.drop_shadow(8., 22., 0x90)])
             .font_family(t.ui_font.clone())
             .text_color(t.text)
             .capture_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
@@ -174,38 +177,34 @@ impl Render for ConditionEditor {
             .on_mouse_down_out(cx.listener(|_, _: &MouseDownEvent, _, cx| cx.emit(ConditionEvent::Closed)))
             .child(
                 h_flex()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(t.text_muted)
-                            .child(super::model::place(&self.path, self.line)),
-                    )
+                    .h(px(22.))
+                    .gap(px(8.))
+                    .child(div().flex_none().size(px(9.)).rounded_full().bg(t.red))
+                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Breakpoint on line {}", self.line)))
                     .child(div().flex_1())
-                    .child(
-                        h_flex()
-                            .p(px(2.))
-                            .gap(px(2.))
-                            .rounded(t.radius_control)
-                            .bg(t.raised_bg)
-                            .text_size(t.status_size)
-                            .children(segments),
-                    ),
+                    .child(h_flex().p(px(2.)).gap(px(2.)).rounded(px(6.)).bg(t.veil(0x0d)).children(segments)),
             )
             .child(
-                div()
-                    .h(px(30.))
-                    .px(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .bg(t.raised_bg)
-                    .border_1()
-                    .border_color(t.border)
-                    .font_family(t.mono_font.clone())
-                    .child(Input::new(&self.input).appearance(false).px_0().text_size(px(12.5))),
+                h_flex()
+                    .w_full()
+                    // 32 tall as the design's; the input's own height is
+                    // more than its line, so the row sets it.
+                    .h(px(32.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .bg(t.input_bg)
+                    .border(px(1.5))
+                    .border_color(t.blue)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(t.mono_font.clone())
+                            .child(Input::new(&self.input).appearance(false).px_0().text_size(px(12.5))),
+                    )
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(self.field.hint())),
             )
+            .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Enter to save · Esc to cancel"))
     }
 }
 

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::{
     self, BuildProject, CloseFile, CommandList, CommitStaged, FILE_CONTEXT, FileFinder, NewTerminal, NextProblem,
     OpenSettings, PreviousProblem, QuickFix, RenameSymbol, RunProject, ShowProblems, SplitDown, SplitRight, StopBuild,
-    TestProject, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
+    TestProject, ToggleBottomPanel, ToggleExplorer, ToggleGitPanel, ToggleTerminalDock, secondary,
 };
 
 /// Which shortcuts dove starts from.
@@ -85,7 +85,7 @@ fn preset(keymap: Keymap) -> Vec<Bound> {
         Keymap::VsCode => vec![
             bound("f1", CommandList, None),
             bound(secondary!("shift-e"), ToggleExplorer, None),
-            bound(secondary!("j"), ToggleTerminalDock, None),
+            bound(secondary!("j"), ToggleBottomPanel, None),
         ],
         Keymap::JetBrains => vec![
             bound(secondary!("shift-a"), CommandList, None),
@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(winner(&back, secondary!("f9"), None), Some("zed::NoAction"));
 
         let vscode = keymap_after(Keymap::Vim, &[Keymap::JetBrains, Keymap::VsCode]);
-        assert_eq!(winner(&vscode, secondary!("j"), None), Some("dove::ToggleTerminalDock"));
+        assert_eq!(winner(&vscode, secondary!("j"), None), Some("dove::ToggleBottomPanel"));
         assert_eq!(winner(&vscode, secondary!("k"), None), Some("dove::CommandPalette"));
         assert_eq!(winner(&vscode, "ctrl-w v", Some(FILE_CONTEXT)), Some("zed::NoAction"));
         // Dove's own close was never taken.

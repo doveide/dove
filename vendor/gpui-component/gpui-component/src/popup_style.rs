@@ -59,15 +59,18 @@ pub struct PopupStyle {
     /// popup menus in the window, in this look, instead of OS menus.
     pub draw_native_menus: bool,
 
-    // Key chips (menu shortcuts and tooltip keys).
-    pub key_background: Hsla,
-    pub key_border: Hsla,
+    // Shortcut keys (menu shortcuts and tooltip keys): one mono label,
+    // e.g. `Ctrl Shift P`, no keycaps.
     pub key_text: Hsla,
     pub key_font_family: SharedString,
     pub key_text_size: Pixels,
 
     // Tooltips.
     pub tooltip_radius: Pixels,
+    /// dove patch (popup style): tooltips are their own card, lighter than
+    /// menus.
+    pub tooltip_background: Hsla,
+    pub tooltip_border: Hsla,
     pub tooltip_padding_x: Pixels,
     pub tooltip_padding_y: Pixels,
     pub tooltip_text: Hsla,
@@ -103,32 +106,15 @@ impl PopupStyle {
             .is_some_and(|style| style.0.draw_native_menus)
     }
 
-    /// A keycap holding `label`.
-    pub(crate) fn keycap(&self, label: SharedString) -> Div {
+    /// The keys of a shortcut as one label, e.g. `Ctrl Shift P`.
+    pub(crate) fn keys(&self, keys: &[SharedString]) -> Div {
         div()
             .flex_none()
-            .h(px(18.))
-            .px(px(6.))
-            .flex()
-            .items_center()
-            .rounded(px(5.))
-            .bg(self.key_background)
-            .border_1()
-            .border_color(self.key_border)
             .font_family(self.key_font_family.clone())
             .text_size(self.key_text_size)
-            .line_height(px(14.))
+            .line_height(px(15.))
             .text_color(self.key_text)
-            .child(label)
-    }
-
-    /// One keycap per part of `keys`, e.g. `Ctrl` `Shift` `P`.
-    pub(crate) fn keycaps(&self, keys: &[SharedString]) -> Div {
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(3.))
-            .children(keys.iter().map(|key| self.keycap(key.clone())))
+            .whitespace_nowrap()
+            .child(SharedString::from(keys.join(" ")))
     }
 }

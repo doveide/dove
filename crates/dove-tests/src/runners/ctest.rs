@@ -73,10 +73,7 @@ impl TestRunner for CTestRunner {
     fn discover(&self, project: &Project) -> Result<Discovery, String> {
         let tests = list(project)?;
         let cases = tests.iter().map(|test| case(project, test)).collect();
-        Ok(Discovery {
-            cases,
-            diagnostics: Vec::new(),
-        })
+        Ok(Discovery { cases, ..Discovery::default() })
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {

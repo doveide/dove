@@ -9,31 +9,28 @@ use std::{
     f32::consts::FRAC_PI_2,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
-    rc::Rc,
 };
 
 use dove_build::{Diagnostic, Job, Severity};
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::{
-    Diagnostic as EditorDiagnostic, DiagnosticSeverity, LineAnnotation, LineAnnotationCollection, Position,
-};
+use gpui_kit::base::input::{Diagnostic as EditorDiagnostic, DiagnosticSeverity, Position};
 use gpui_kit::component::{
     Icon, Sizable as _,
-    dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
+    dock::{BasePanel, Panel, PanelEvent, PanelState},
     h_flex,
     input::{
-        EditorState, Input, InputEvent, InputState, OverviewRulerDecoration, OverviewRulerDecorationCollection,
-        OverviewRulerLane, RopeExt as _, TextDecoration, TextDecorationCollection,
+        EditorState, Input, InputEvent, InputState, RopeExt as _, TextDecoration, TextDecorationCollection,
     },
-    tooltip::Tooltip,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    panes::{HOVER_EASE, PaneDeps, SELECT_EASE, Tool, Tools, build, ease, ease_id, file_icon, home_relative, mix},
-    theme::{Tokens, tokens},
+    kit::Btn,
+    panes::{HOVER_EASE, PaneDeps, SELECT_EASE, build, ease, ease_id, file_icon, home_relative, mix},
+    theme::{Tokens, tokens, with_alpha},
 };
 
 pub const PANEL_NAME: &str = "dove.problems";
@@ -194,8 +191,8 @@ pub fn store(cx: &mut App) -> Entity<Problems> {
     store
 }
 
-/// How many errors and warnings the store holds (for the flight bar's
-/// problems chip).
+/// How many errors and warnings the store holds (for the status bar and the
+/// bottom panel's Problems tab count).
 pub fn counts(cx: &App) -> (usize, usize) {
     cx.try_global::<ProblemsStore>().map_or((0, 0), |store| {
         let store = store.0.read(cx);
@@ -497,39 +494,28 @@ pub(crate) fn tile(icon: IconName, color: Hsla) -> Div {
         .child(Icon::new(icon).size(px(14.)).text_color(color))
 }
 
-/// A file pane's share of the store: squiggles (with the message on hover),
-/// the message at the end of each problem's line, and overview-ruler marks.
+/// A file pane's share of the store: squiggles under each problem, nothing
+/// else in the code (13675, 16802 draw no line messages or ruler marks; the
+/// message is the hover card's).
 ///
-/// Squiggles are drawn twice over: as the editor's diagnostics, which give
-/// the message on hover but are dropped on the first edit, and as a text
-/// decoration, which follows edits, so a problem stays marked in the right
-/// place while the file is being fixed (until the next build says
-/// otherwise). The line messages follow edits too.
+/// Squiggles are drawn twice over: as the editor's diagnostics, which the
+/// hover card and quick fix read but are dropped on the first edit, and as a
+/// text decoration, which follows edits, so a problem stays marked in the
+/// right place while the file is being fixed (until the next build says
+/// otherwise).
 pub struct EditorProblems {
     revision: u64,
     squiggles: TextDecorationCollection,
-    annotations: LineAnnotationCollection,
-    ruler: OverviewRulerDecorationCollection,
 }
 
 impl EditorProblems {
     pub fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
-        let (squiggles, annotations, ruler) = editor.update(cx, |editor, cx| {
-            (
-                editor.create_decorations_collection(Vec::new(), cx),
-                editor.create_line_annotations_collection(Vec::new(), cx),
-                editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
-            )
-        });
-        Self {
-            revision: 0,
-            squiggles,
-            annotations,
-            ruler,
-        }
+        let squiggles = editor.update(cx, |editor, cx| editor.create_decorations_collection(Vec::new(), cx));
+        Self { revision: 0, squiggles }
     }
 
     /// Show `path`'s problems in `editor` if they changed since last time.
+    /// Cheap when nothing did.
     pub fn sync(&mut self, path: &Path, editor: &Entity<EditorState>, cx: &mut App) {
         let revision = store(cx).read(cx).file_revision(path);
         if revision == self.revision {
@@ -546,8 +532,6 @@ impl EditorProblems {
         let lines = rope.lines_len().max(1);
         let mut diagnostics = Vec::new();
         let mut squiggles = Vec::new();
-        let mut annotations = Vec::new();
-        let mut ruler = Vec::new();
         if let Some(file) = store.read(cx).file(path) {
             diagnostics.reserve(file.problems.len());
             for problem in &file.problems {
@@ -606,25 +590,19 @@ impl EditorProblems {
                     Some(code) => editor_diagnostic.with_code(code),
                     None => editor_diagnostic,
                 });
-                annotations.push(LineAnnotation::new(start..end.max(start), severity, problem.message.clone()));
                 if end > start {
                     squiggles.push(TextDecoration::new(
                         start..end,
                         HighlightStyle {
                             underline: Some(UnderlineStyle {
                                 color: Some(color),
-                                thickness: px(1.),
+                                thickness: px(1.2),
                                 wavy: true,
                             }),
                             ..Default::default()
                         },
                     ));
                 }
-                ruler.push(
-                    OverviewRulerDecoration::new(line_start..line_end.max(line_start + 1).min(rope.len()))
-                        .with_lane(OverviewRulerLane::Right)
-                        .with_color(color),
-                );
             }
         }
         editor.update(cx, |editor, cx| {
@@ -635,8 +613,6 @@ impl EditorProblems {
             cx.notify();
         });
         self.squiggles.set(squiggles, cx);
-        self.annotations.set(annotations, cx);
-        self.ruler.set(ruler, cx);
     }
 }
 
@@ -683,7 +659,6 @@ pub struct ProblemsPanel {
     selected: Option<(String, u32, u32)>,
     /// The error and warning counts the header last drew, and their labels.
     count_labels: [(usize, SharedString); 2],
-    tools: Tools,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -699,15 +674,6 @@ impl ProblemsPanel {
                 }
             }),
         ];
-        let weak = cx.weak_entity();
-        let tools: Tools = Rc::new([Tool {
-            id: "problems-search",
-            icon: IconName::Funnel,
-            label: "Search problems",
-            run: Box::new(move |window, cx| {
-                let _ = weak.update(cx, |this, cx| this.toggle_search(window, cx));
-            }),
-        }]);
         let mut this = Self {
             deps,
             store,
@@ -721,16 +687,10 @@ impl ProblemsPanel {
             hovered: None,
             selected: None,
             count_labels: [(0, "0".into()), (0, "0".into())],
-            tools,
             _subscriptions: subscriptions,
         };
         this.rebuild(cx);
         this
-    }
-
-    /// Search, for the header.
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.tools
     }
 
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -942,7 +902,7 @@ impl ProblemsPanel {
                     .gap(px(7.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .when(hover > 0.01, |this| this.bg(t.hover_bg.opacity(hover)))
+                    .when(hover > 0.01, |this| this.bg(t.veil(0x0a).opacity(hover)))
                     .child(
                         Icon::new(IconName::ChevronDown)
                             .size(px(12.))
@@ -975,7 +935,7 @@ impl ProblemsPanel {
                             .px(px(7.))
                             .py(px(2.))
                             .rounded(px(5.))
-                            .bg(t.raised_bg)
+                            .bg(t.veil(0x14))
                             .text_size(px(10.5))
                             .text_color(t.text_secondary)
                             .child(count.clone()),
@@ -1004,8 +964,8 @@ impl ProblemsPanel {
                     .gap(px(8.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .when(hover > 0.01 && !selected, |this| this.bg(t.hover_bg.opacity(hover)))
-                    .when(picked > 0.01, |this| this.bg(t.accent_tint.opacity(picked)))
+                    .when(hover > 0.01 && !selected, |this| this.bg(t.veil(0x0a).opacity(hover)))
+                    .when(picked > 0.01, |this| this.bg(with_alpha(t.blue, 0x24).opacity(picked)))
                     .child(
                         div()
                             .flex_none()
@@ -1034,7 +994,7 @@ impl ProblemsPanel {
                                     .child(problem.meta.clone()),
                             ),
                     )
-                    .tooltip(move |window, cx| {
+                    .managed_tooltip(move |window, cx| {
                         let text = tooltip_store
                             .read(cx)
                             .files()
@@ -1086,10 +1046,10 @@ impl ProblemsPanel {
                     .py(px(2.))
                     .rounded(px(20.))
                     .border_1()
-                    .border_color(t.border_strong.opacity(1. - on))
-                    .bg(t.accent_tint.opacity(on))
+                    .border_color(t.veil(0x24).opacity(1. - on))
+                    .bg(with_alpha(t.blue, 0x24).opacity(on))
                     .text_size(px(11.5))
-                    .text_color(mix(t.text_secondary, t.accent, on))
+                    .text_color(mix(t.text_secondary, t.blue, on))
                     .cursor_pointer()
                     .hover(|style| style.text_color(t.text))
                     .child(label)
@@ -1137,7 +1097,7 @@ impl ProblemsPanel {
             .text_color(t.text_secondary)
             .child(severity_icon(severity, &t).size(px(12.)))
             .child(label)
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 let mut filter = this.filter;
@@ -1148,6 +1108,45 @@ impl ProblemsPanel {
                 }
                 this.set_filter(filter, cx);
             }))
+    }
+
+    /// The pane's own bar: the error and warning counts (each hides its
+    /// kind when clicked) and the search.
+    fn render_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let store = self.store.read(cx);
+        for (slot, count) in self.count_labels.iter_mut().zip([store.errors(), store.warnings()]) {
+            if slot.0 != count {
+                *slot = (count, count.to_string().into());
+            }
+        }
+        let [(_, errors), (_, warnings)] = self.count_labels.clone();
+        let filter = self.filter;
+        let searching = self.searching;
+        h_flex()
+            .flex_none()
+            .gap(px(12.))
+            .px(px(16.))
+            .pt(px(4.))
+            .pb(px(6.))
+            .child(self.render_count(Severity::Error, errors, filter.hide_errors, window, cx))
+            .child(self.render_count(Severity::Warning, warnings, filter.hide_warnings, window, cx))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("problems-search-toggle")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(searching, |this| this.bg(t.veil(0x1f)))
+                    .hover(|this| this.bg(t.veil(0x14)))
+                    .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_secondary))
+                    .managed_tooltip(|window, cx| Tooltip::new("Search problems").build(window, cx))
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_search(window, cx))),
+            )
     }
 
     fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1168,8 +1167,8 @@ impl ProblemsPanel {
             .justify_center()
             .gap(px(8.))
             .p(px(16.))
-            .child(Icon::new(IconName::CircleCheck).size(px(22.)).text_color(t.text_muted))
-            .child(div().text_size(t.row_size).text_color(t.text_secondary).child(title))
+            .child(Icon::new(IconName::CircleCheck).size(px(22.)).text_color(t.green))
+            .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(detail))
             .when(store.is_empty() && !running, |this| {
                 this.child(
@@ -1178,19 +1177,7 @@ impl ProblemsPanel {
                         .pt(px(4.))
                         .children([Job::Build, Job::Check, Job::Test].into_iter().map(|job| {
                             let root = root.clone();
-                            div()
-                                .id(job.label())
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(t.border_strong)
-                                .text_size(px(12.))
-                                .text_color(t.text_secondary)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(t.hover_bg).text_color(t.text))
-                                .child(job.label())
-                                .on_click(move |_, _, cx| build::start(job, root.clone(), cx))
+                            Btn::new(job.label(), job.label()).on_click(move |_, _, cx| build::start(job, root.clone(), cx))
                         })),
                 )
             })
@@ -1249,28 +1236,9 @@ impl Panel for ProblemsPanel {
         Some("Problems".into())
     }
 
-    /// The tile, "Problems" and the error and warning counts (which filter
-    /// the list). Colour and weight of the name come from the tab.
-    fn title(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
-        let store = self.store.read(cx);
-        for (slot, count) in self.count_labels.iter_mut().zip([store.errors(), store.warnings()]) {
-            if slot.0 != count {
-                *slot = (count, count.to_string().into());
-            }
-        }
-        let [(_, errors), (_, warnings)] = self.count_labels.clone();
-        let filter = self.filter;
-        h_flex()
-            .gap(px(8.))
-            .child(tile(IconName::CircleAlert, t.danger))
-            .child("Problems")
-            .child(self.render_count(Severity::Error, errors, filter.hide_errors, window, cx))
-            .child(self.render_count(Severity::Warning, warnings, filter.hide_warnings, window, cx))
-    }
-
-    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        Some(PanelControl::Menu)
+    /// The bottom panel's tab draws "Problems" and the count itself.
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        "Problems"
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -1298,9 +1266,9 @@ impl Render for ProblemsPanel {
                             .px(px(8.))
                             .gap(px(8.))
                             .rounded(px(9.))
-                            .bg(t.raised_bg)
+                            .bg(t.input_bg)
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.veil(0x14))
                             .child(Icon::new(IconName::Search).small().text_color(t.text_muted))
                             .child(
                                 div().flex_1().min_w_0().child(
@@ -1315,6 +1283,7 @@ impl Render for ProblemsPanel {
                     ),
                 )
             })
+            .child(self.render_bar(window, cx))
             .when(!store_empty, |this| this.child(self.render_sources(window, cx)))
             .map(|this| {
                 if self.rows.is_empty() {

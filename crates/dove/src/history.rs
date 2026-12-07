@@ -52,6 +52,22 @@ impl History {
             self.files[self.at].as_path()
         })
     }
+
+    /// The files that were in front, the latest first, each once: Ctrl K's
+    /// "Where you were".
+    pub fn recent(&self, limit: usize) -> Vec<PathBuf> {
+        let mut recent: Vec<PathBuf> = Vec::with_capacity(limit);
+        let seen = if self.files.is_empty() { &[][..] } else { &self.files[..=self.at] };
+        for path in seen.iter().rev() {
+            if recent.len() == limit {
+                break;
+            }
+            if !recent.contains(path) {
+                recent.push(path.clone());
+            }
+        }
+        recent
+    }
 }
 
 #[cfg(test)]
@@ -66,6 +82,14 @@ mod tests {
             history.visit(Path::new(file));
         }
         history
+    }
+
+    #[test]
+    fn recent_files_come_latest_first_once_each() {
+        let history = visited(&["a", "b", "a", "c", "b"]);
+        let recent: Vec<PathBuf> = history.recent(3);
+        assert_eq!(recent, [PathBuf::from("b"), PathBuf::from("c"), PathBuf::from("a")]);
+        assert!(History::default().recent(3).is_empty());
     }
 
     #[test]

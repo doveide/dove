@@ -84,13 +84,13 @@ use crate::{
             activity_label, activity_line, agent_logo, context_bar, format_cost, format_elapsed, format_tokens,
             session_color, total_tokens, worker_logo,
         },
-        top_strip::{Crumb, TopStrip, TopStripInfo},
+        top_strip::{TopStrip, TopStripInfo},
     },
     motion,
     panes::{
         PaneDeps, SELECT_EASE, Tool, Tools,
+        agents_panel::{Host, TaskView},
         agent::{
-            AgentPanel,
             code_context::Quote,
             composer::{Composer, ComposerDeps, ComposerEvent, SteerBox},
             flock::{agent_color, short_model},
@@ -102,7 +102,6 @@ use crate::{
         review::{self, ReviewEvent, ReviewThreads},
     },
     project::{NoticeLevel, Project, ProjectEvent},
-    settings::Material,
     theme::{ThemeId, Tokens, tokens},
     win_icon,
     workspace::{Workspace, window_options},
@@ -299,6 +298,11 @@ pub(crate) struct AgentTab {
     pub ix: Option<usize>,
 }
 
+/// An agent's name as the UI shows it: dove's own agent is "AI".
+fn shown_name(name: &str) -> String {
+    if name == dove_agents::native::NAME { "AI".into() } else { name.to_string() }
+}
+
 /// The rail's agents: the lead, then the workers, those waiting on you
 /// first (`asks` names those with a question open, whatever their status
 /// says), then the working ones, then the rest, each group in the order
@@ -481,6 +485,8 @@ struct ActivityRow {
     status: Option<ToolStatus>,
     time: SystemTime,
     path: Option<PathBuf>,
+    /// The tool call; `None` for a message.
+    call: Option<dove_agents::ItemId>,
     /// The seconds the relative time was formatted for (`None`: a time of
     /// day, while the agent is idle), and the label.
     ago: (Option<u64>, SharedString),
@@ -514,8 +520,8 @@ pub struct WatchPanel {
     /// The session drawn: the lead's, or the selected worker's.
     shown: Option<Entity<AgentSession>>,
     shown_subscription: Option<Subscription>,
-    /// The shown agent's transcript, drawn by the agent block.
-    transcript: Option<Entity<AgentPanel>>,
+    /// The shown agent's transcript, drawn as a task's chat.
+    transcript: Option<Entity<TaskView>>,
     /// The shown worker's whole task shows under the header.
     task_open: bool,
     /// The inspector's tab.
@@ -694,7 +700,6 @@ impl WatchPanel {
         let (page, pop) = (cx.weak_entity(), cx.weak_entity());
         Rc::new([
             Tool {
-                id: "watch-page",
                 icon: if paged { IconName::Minimize2 } else { IconName::Maximize2 },
                 label: if paged { "Minimize to a tab" } else { "Open as a page" },
                 run: Box::new(move |window, cx| {
@@ -702,7 +707,6 @@ impl WatchPanel {
                 }),
             },
             Tool {
-                id: "watch-pop-out",
                 icon: IconName::AppWindow,
                 label: "Pop out",
                 run: Box::new(move |window, cx| {
@@ -802,9 +806,8 @@ impl WatchPanel {
         self.shown_subscription = agent
             .is_some()
             .then(|| cx.observe_in(&shown, window, |this, _, window, cx| this.sync(window, cx)));
-        let deps = self.deps.clone();
         let transcript = shown.clone();
-        self.transcript = Some(cx.new(|cx| AgentPanel::embedded(deps, transcript, window, cx)));
+        self.transcript = Some(cx.new(|cx| TaskView::new(transcript, Host::Transcript, window, cx)));
         self.shown = Some(shown);
         self.agent = agent;
         if let Some(ix) = tab_of(&self.agent_tabs(cx), self.agent.as_deref()) {
@@ -823,7 +826,7 @@ impl WatchPanel {
         let lead = lead.read(cx);
         let tab = AgentTab {
             agent: None,
-            name: SharedString::from(lead.info().name.clone()),
+            name: SharedString::from(shown_name(&lead.info().name)),
             state: if lead.needs_you() { TabState::NeedsYou } else { TabState::of(lead.status()) },
             ix: None,
         };
@@ -925,6 +928,13 @@ impl WatchPanel {
         });
     }
 
+    /// The whole output of the shown agent's tool call `call`, read-only,
+    /// in a pane of the code view.
+    fn open_output(&mut self, call: dove_agents::ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.shown.clone() else { return };
+        self.with_workspace(window, cx, move |workspace, window, cx| workspace.open_tool_output(session, call, window, cx));
+    }
+
     /// Stop the lead's turn (a worker can't be stopped on its own).
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.agent.is_none()
@@ -1020,8 +1030,8 @@ impl WatchPanel {
         let set = cx.new(|cx| ChangeSet::agent(lead.clone(), who.clone(), Span::Session, cx));
         let root = self.deps.project.read(cx).root().to_path_buf();
         let lookups = Lookups { root: root.clone(), workspace: self.deps.workspace.clone() };
-        // The agent by its name ("Flock"), as its thread cards have it.
-        let asked = self.agent.as_deref().map_or_else(|| SharedString::from(lead.read(cx).info().name.to_string()), |worker| SharedString::from(worker.to_owned()));
+        // The agent by its name ("AI", "Worker"), as its thread cards have it.
+        let asked = self.agent.as_deref().map_or_else(|| SharedString::from(shown_name(&lead.read(cx).info().name)), |worker| SharedString::from(worker.to_owned()));
         let surface = cx.new(|cx| {
             let mut surface = DiffSurface::new(set.clone(), cx);
             surface.set_lookups(Some(lookups), cx);
@@ -1256,6 +1266,7 @@ impl WatchPanel {
                     status: row.status,
                     time: row.time,
                     path: row.path.clone(),
+                    call: row.call.clone(),
                     ago: row_time(running, now, row.time),
                 })
                 .collect();
@@ -2693,11 +2704,11 @@ impl WatchPanel {
         let (icon, color, tinted) = activity_icon(row.kind, t);
         let failed = row.status == Some(ToolStatus::Failed);
         let mono = row.kind == ActivityKind::Command;
-        let path = row.path.clone();
+        let (path, call) = (row.path.clone(), row.call.clone());
         let tab = path
             .as_ref()
             .and_then(|path| self.tabs.iter().position(|tab| tab.path == *path));
-        let opens = path.is_some();
+        let opens = path.is_some() || call.is_some();
         h_flex()
             .id(("watch-activity-row", ix))
             .w_full()
@@ -2745,14 +2756,15 @@ impl WatchPanel {
                     }),
             )
             .child(time_label(row.ago.1.clone(), t))
-            // Its change, else its file.
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match (tab, &path) {
-                (Some(tab), _) => {
+            // Its change, else its file, else the call's whole output.
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match (tab, &path, &call) {
+                (Some(tab), _, _) => {
                     this.inspect = Inspect::Changes;
                     this.select_tab(tab, true, window, cx)
                 }
-                (None, Some(path)) => this.open_file(path.clone(), 0, window, cx),
-                (None, None) => {}
+                (None, Some(path), _) => this.open_file(path.clone(), 0, window, cx),
+                (None, None, Some(call)) => this.open_output(call.clone(), window, cx),
+                (None, None, None) => {}
             }))
             .into_any_element()
     }
@@ -3416,7 +3428,6 @@ impl Render for WatchPanel {
                         .w(width)
                         // A drawer's surface: opaque enough over the transcript.
                         .bg(t.popover_bg)
-                        .backdrop_blur(t.popover_blur)
                         .border_l_1()
                         .border_color(t.border)
                         .shadow_lg()
@@ -3441,7 +3452,6 @@ pub struct WatchWindow {
     panel: Entity<WatchPanel>,
     on_bell: Rc<dyn Fn(&mut App)>,
     on_clear: Rc<dyn Fn(&mut App)>,
-    on_crumb: Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -3455,20 +3465,12 @@ impl Render for WatchWindow {
             .session()
             .map(|session| session.read(cx).title())
             .unwrap_or_default();
-        let crumb = |label: SharedString, path: &Path| Crumb {
-            label,
-            path: path.to_path_buf(),
-            // Plain labels: no folder popovers out here.
-            is_dir: false,
-            selected: false,
-        };
         let info = TopStripInfo {
-            crumbs: vec![crumb(project.name(), project.root()), crumb(title, project.root())],
+            crumbs: vec![project.name(), title],
             notices: project.notices().to_vec(),
             unread: project.unread(),
             on_bell: self.on_bell.clone(),
             on_clear: self.on_clear.clone(),
-            on_crumb: self.on_crumb.clone(),
             right: Vec::new(),
             layout_buttons: false,
         };
@@ -3499,7 +3501,6 @@ pub fn open_window(
     session: Entity<AgentSession>,
     state: WatchState,
     home: AnyWindowHandle,
-    material: Material,
     cx: &mut App,
 ) -> anyhow::Result<(AnyWindowHandle, WeakEntity<WatchPanel>)> {
     let mut window_size = WINDOW_SIZE;
@@ -3508,9 +3509,9 @@ pub fn open_window(
         window_size.width = window_size.width.min(display_size.width * 0.85);
         window_size.height = window_size.height.min(display_size.height * 0.85);
     }
-    let options = window_options(window_size, material, cx);
+    let options = window_options(window_size, cx);
     let title = format!("Watching {}", session.read(cx).title());
-    let light = tokens(cx).id == ThemeId::Ivory;
+    let light = tokens(cx).id == ThemeId::Light;
     let opened: Rc<RefCell<Option<WeakEntity<WatchPanel>>>> = Rc::default();
     let slot = opened.clone();
     let (handle, _) = gpui_kit::open_window(options, cx, move |window, cx| {
@@ -3537,7 +3538,6 @@ pub fn open_window(
                 panel,
                 on_bell,
                 on_clear,
-                on_crumb: Rc::new(|_, _, _, _| {}),
             }
         })
     })?;
@@ -3571,7 +3571,7 @@ mod tests {
         let worker: Arc<str> = "Server".into();
         let window = cx.update(|cx| {
             gpui_kit::init(cx);
-            crate::theme::init(crate::theme::ThemeId::ALL[0], Default::default(), cx);
+            crate::theme::init(crate::theme::ThemeId::ALL[0], cx);
             crate::agents::tests::install_store(cx);
             let session = cx.new(|_| session);
             let deps = PaneDeps { project: cx.new(crate::project::Project::none), workspace: WeakEntity::new_invalid() };
@@ -3819,24 +3819,5 @@ mod tests {
         assert_eq!(tab_of(&tabs, Some("W38")), Some(40));
         assert_eq!(tab_of(&tabs, None), Some(0));
         assert_eq!(tab_of(&tabs, Some("Nobody")), None);
-    }
-
-    #[test]
-    fn a_flock_row_click_selects_that_workers_tab() {
-        // A row of the Flock card opens the watch view on its agent's name,
-        // which picks that agent's tab.
-        let mut workers = vec![
-            worker("Lead2", Status::Working),
-            worker("Child", Status::Working),
-            worker("Reviewer", Status::Done),
-        ];
-        workers[1].parent = Some("Lead2".into());
-        let rows = crate::panes::agent::flock::rows(&workers, false);
-        let tabs = agent_tabs(lead(), &workers, |_| false);
-        for row in &rows {
-            let ix = tab_of(&tabs, Some(&row.name)).expect("every row has a tab");
-            assert_eq!(tabs[ix].agent.as_deref(), Some(&*row.name));
-        }
-        assert_eq!(tab_of(&tabs, Some(&rows[1].name)), Some(2));
     }
 }

@@ -239,6 +239,9 @@ pub struct ProvidersPage {
     endpoint_key_field: Entity<InputState>,
     generation: u64,
     load_task: Option<Task<()>>,
+    /// A provider to connect once the providers are read: its id, and
+    /// whether by API key rather than signing in ([`Self::connect`]).
+    connect: Option<(Arc<str>, bool)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,6 +296,7 @@ impl ProvidersPage {
             endpoint_key_field,
             generation: 0,
             load_task: None,
+            connect: None,
             _subscriptions: subscriptions,
         }
     }
@@ -341,6 +345,34 @@ impl ProvidersPage {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.collapse(cx);
         self.failure = None;
+    }
+
+    /// Start connecting `provider` as soon as the providers are read: its
+    /// sign-in, or with `key` its API key field ("Connect a model" ›
+    /// Anthropic › Sign in, OpenAI › Add API key).
+    pub fn connect(&mut self, provider: &str, key: bool, cx: &mut Context<Self>) {
+        self.connect = Some((provider.into(), key));
+        cx.notify();
+    }
+
+    fn connect_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((provider, key)) = self.connect.take() else { return };
+        let Some(entry) = self.entry(&provider) else {
+            self.failure = Some((provider, "This provider isn't in the catalog".into()));
+            cx.notify();
+            return;
+        };
+        let method = entry.methods.iter().position(|method| if key { matches!(method, Method::Key(_)) } else { method.signs_in() });
+        let action = match method {
+            Some(method) if key => Action::AddKey(method),
+            Some(method) => Action::SignIn(method),
+            // No sign-in: its key, the way it connects.
+            None => match entry.methods.iter().position(|method| matches!(method, Method::Key(_))) {
+                Some(method) => Action::AddKey(method),
+                None => return,
+            },
+        };
+        self.act(provider, action, window, cx);
     }
 
     fn collapse(&mut self, cx: &mut Context<Self>) {
@@ -1028,7 +1060,10 @@ impl ProvidersPage {
 }
 
 impl Render for ProvidersPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.loading && self.loaded.is_some() && self.connect.is_some() {
+            cx.defer_in(window, |this, window, cx| this.connect_now(window, cx));
+        }
         let t = crate::theme::tokens(cx);
         let page = v_flex().track_focus(&self.focus_handle).w_full().flex_1().gap(px(14.));
         if self.loading {

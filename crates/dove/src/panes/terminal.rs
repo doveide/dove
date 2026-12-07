@@ -1,37 +1,128 @@
-//! A terminal pane: hosts a [`dove_terminal::TerminalView`] running the
-//! default shell, or a shell on the folder's remote host, kept by the
-//! persistence daemon (see [`crate::remote::terminal`]), or showing an
-//! agent's service ([`TerminalPanel::service`]).
+//! A terminal pane (frames "Dove IDE · Code view", "Terminal · interactions"
+//! and "Code tab · empty, loading and error states"): hosts a
+//! [`dove_terminal::TerminalView`] running the default shell (or another
+//! one), or a shell on the folder's remote host, kept by the persistence
+//! daemon (see [`crate::remote::terminal`]), or showing an agent's service
+//! ([`TerminalPanel::service`]).
+//!
+//! An agent's terminal says whose it is and that you are watching; typing
+//! in it asks first, because taking it over pauses the agent until you hand
+//! it back. When the agent's run ends the strip says how. A shell of yours
+//! says what it is starting and, when that is slow, why; when it exits
+//! badly, the code and the line that failed, with Restart and Explain.
+//! Right-click copies, pastes, clears and asks AI about the output.
+
+mod shells;
 
 use std::{
-    path::PathBuf,
+    cell::RefCell,
     rc::Rc,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError, mpsc},
+    time::Duration,
 };
 
-use dove_agent::tools::service::{FeedEvent, ServiceFeed};
-
-use dove_terminal::{StreamEvent, StreamLink, TerminalEvent, TerminalView};
+use dove_agent::tools::service::{FeedEvent, FeedStatus, ServiceFeed};
+use dove_agents::{Item, ToolCard};
+use dove_terminal::{AfterText, StreamEvent, StreamLink, TerminalEvent, TerminalView};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon, Sizable as _, Theme,
-    dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
-    h_flex,
-    tooltip::{ManagedTooltipExt as _, Tooltip},
-    v_flex,
+    Icon, Theme,
+    dock::{BasePanel, Panel, PanelEvent, PanelId, PanelState},
+    input,
+    kbd::Kbd,
 };
-
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+pub(crate) use shells::{Shell, default_command, frequent_commands, set_default_shell, shells, shells_found, warm_up_shells};
+
 use crate::{
-    actions::SplitDown,
-    panes::{PaneDeps, TerminalState, Tool, Tools, home_relative, panel_state},
-    theme::tokens,
+    agents::{AgentSession, AgentStore},
+    tasks,
+    kit::{self, Btn, MenuItem, Role},
+    panes::{PaneDeps, TerminalState, home_relative, panel_state, skin::menus},
+    theme::{Tokens, tokens, with_alpha},
 };
 
 pub const PANEL_NAME: &str = "dove.terminal";
 
+/// The design's terminal text: JetBrains Mono 12 on 20px lines.
+const FONT_SIZE: Pixels = px(12.);
+const LINE_HEIGHT: f32 = 20. / 12.;
+/// How long a shell may take to say anything before the pane says why it
+/// might be slow.
+const SLOW_START: Duration = Duration::from_secs(2);
+
+actions!(
+    terminal,
+    [
+        /// The selected output, into the agents panel's message.
+        AddToChat,
+        /// Ask AI what the selected output means.
+        ExplainOutput,
+        /// Clear the screen and the scrollback.
+        ClearTerminal,
+        SelectAllOutput,
+    ]
+);
+
+/// The terminal's own keys, in its key context.
+pub(crate) fn bind_keys(cx: &mut App) {
+    let context = Some(dove_terminal::KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-l", AddToChat, context),
+        KeyBinding::new("ctrl-k", ClearTerminal, context),
+    ]);
+}
+
+/// Where a shell of yours is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellState {
+    /// It has said nothing yet.
+    Starting,
+    Running,
+    Exited(i32),
+}
+
+/// How an agent's run is going, for its tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunStatus {
+    Running,
+    /// It, or its agent, waits for you.
+    Waiting,
+    Finished,
+    Failed,
+}
+
+/// An agent's run shown in this pane.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AgentRun {
+    pub role: Role,
+    pub status: RunStatus,
+}
+
+/// Who an agent's terminal belongs to.
+#[derive(Clone)]
+struct Owner {
+    session: Entity<AgentSession>,
+    role: Role,
+}
+
+/// Where the user is with an agent's terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Watch {
+    /// The agent has it; typing asks first.
+    Watching,
+    /// "Take over …'s terminal?" is open.
+    Asking,
+    /// The user has it. `paused`: the agent's turn was stopped for it, and
+    /// is told to go on when it is handed back.
+    Taken { paused: bool },
+}
+
 pub struct TerminalPanel {
+    deps: PaneDeps,
     cwd: PathBuf,
     view: Result<Entity<TerminalView>, SharedString>,
     /// The daemon block behind the view, when the daemon runs.
@@ -41,12 +132,30 @@ pub struct TerminalPanel {
     /// The folder the block belongs to.
     group: PathBuf,
     focus_handle: FocusHandle,
-    /// The grid size the header last drew, and its "120×14" label.
-    size_label: ((usize, usize), SharedString),
-    tools: Tools,
-    /// The process id of the agent service the pane shows.
-    service: Option<u32>,
+    /// The agent service the pane shows.
+    service: Option<ServiceFeed>,
+    /// Whose service it is, once found.
+    owner: RefCell<Option<Owner>>,
+    watch: Watch,
+    /// The task's request to run a command shown after the output, by id.
+    request_shown: Option<Arc<str>>,
+    /// The exited shell's card is shown after the output.
+    exit_shown: bool,
+    /// Redraws when the owner's task changes (a request comes or goes).
+    owner_watch: Option<Subscription>,
+    /// A shell other than the default, chosen from +.
+    shell: Option<Shell>,
+    /// Redraws while the shell starts, so its notice can say how long.
+    _ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The terminal style the design asks for, in the theme's colours.
+fn style(cx: &App) -> dove_terminal::TerminalStyle {
+    let mut style = tokens(cx).terminal_style();
+    style.font_size = FONT_SIZE;
+    style.line_height = LINE_HEIGHT;
+    style
 }
 
 impl TerminalPanel {
@@ -65,27 +174,38 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let style = tokens(cx).terminal_style();
         let group = deps.project.read(cx).root().to_path_buf();
-        let opened =
-            crate::remote::terminal::open(&cwd, &group, session, daemon.as_deref(), size, style, window, cx)
-                .map_err(|err| SharedString::from(format!("{err:#}")));
+        let opened = crate::remote::terminal::open(&cwd, &group, session, daemon.as_deref(), size, style(cx), window, cx)
+            .map_err(|err| SharedString::from(format!("{err:#}")));
         let (session, daemon) =
             opened.as_ref().ok().map(|opened| (opened.session, opened.daemon.clone())).unwrap_or_default();
         let view = opened.map(|opened| opened.view);
         Self::with_view(deps, cwd, group, view, session, daemon, cx)
     }
 
+    /// A pane running `shell` (one the + menu offered) in `cwd`, on a PTY
+    /// of its own.
+    pub(crate) fn with_shell(deps: PaneDeps, cwd: PathBuf, shell: Shell, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let group = deps.project.read(cx).root().to_path_buf();
+        let view = TerminalView::spawn_program(shell.program.clone(), shell.args.clone(), Some(cwd.clone()), style(cx), cx)
+            .map_err(|err| SharedString::from(format!("{err:#}")));
+        let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
+        panel.shell = Some(shell);
+        panel
+    }
+
     /// A pane showing an agent's service: its output so far and as it
-    /// comes, and a line typed here (Enter) goes to its stdin. The service
-    /// belongs to the agent's session; closing the pane leaves it running.
+    /// comes, and once taken over, a line typed here (Enter) goes to its
+    /// stdin. The service belongs to the agent's session; closing the pane
+    /// leaves it running.
     pub fn service(deps: PaneDeps, feed: ServiceFeed, cx: &mut Context<Self>) -> Self {
-        let style = tokens(cx).terminal_style();
         let group = deps.project.read(cx).root().to_path_buf();
         let cwd = feed.cwd().to_path_buf();
         let (sender, events) = mpsc::channel();
         let (replay, feed_events) = feed.subscribe();
-        let _ = sender.send(StreamEvent::Replay(crlf(&replay, &mut false)));
+        let mut first = command_line(&home_relative(&cwd), feed.command(), tokens(cx).text_muted).into_bytes();
+        first.extend(crlf(&replay, &mut false));
+        let _ = sender.send(StreamEvent::Replay(first));
         let forward = sender.clone();
         let forwarded = std::thread::Builder::new().name("dove-service-view".into()).spawn(move || {
             let mut after_cr = replay.last() == Some(&b'\r');
@@ -103,11 +223,23 @@ impl TerminalPanel {
         let view = forwarded
             .map_err(anyhow::Error::from)
             .and_then(|_| {
-                TerminalView::attach_stream(link, events.into_iter(), (120, 24), feed.name().to_owned().into(), Some(cwd.clone()), style, cx)
+                TerminalView::attach_stream(
+                    link,
+                    events.into_iter(),
+                    (120, 24),
+                    feed.name().to_owned().into(),
+                    Some(cwd.clone()),
+                    style(cx),
+                    cx,
+                )
             })
             .map_err(|err| SharedString::from(format!("{err:#}")));
+        if let Ok(view) = &view {
+            // Watched until taken over.
+            view.update(cx, |view, _| view.set_read_only(true));
+        }
         let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
-        panel.service = Some(feed.pid());
+        panel.service = Some(feed);
         panel
     }
 
@@ -120,57 +252,77 @@ impl TerminalPanel {
         daemon: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut subscriptions = Vec::new();
-        if let Ok(view) = &view {
-            subscriptions.push(cx.subscribe(view, |_, _, event: &TerminalEvent, cx| match event {
-                TerminalEvent::TitleChanged | TerminalEvent::Exited => cx.notify(),
-                TerminalEvent::Bell => {}
-            }));
-            // Follow theme switches.
-            subscriptions.push(cx.observe_global::<Theme>(|this, cx| {
-                let style = tokens(cx).terminal_style();
-                if let Ok(view) = &this.view {
-                    view.update(cx, |view, cx| view.set_style(style, cx));
-                }
-            }));
-        }
-        let weak = cx.weak_entity();
-        let workspace = deps.workspace.clone();
-        let id = cx.entity_id();
-        let tools: Tools = Rc::new([
-            Tool {
-                id: "terminal-new-tab",
-                icon: IconName::Plus,
-                label: "New terminal tab",
-                run: Box::new(move |window, cx| {
-                    let _ = workspace.update(cx, |workspace, cx| {
-                        workspace.new_terminal_tab_beside(id, window, cx)
-                    });
-                }),
-            },
-            Tool {
-                id: "terminal-split",
-                icon: IconName::Rows2,
-                label: "Split down",
-                run: Box::new(move |window, cx| {
-                    // Split this pane, not whichever one has focus.
-                    let _ = weak.update(cx, |this, cx| this.focus_handle(cx).focus(window, cx));
-                    window.dispatch_action(Box::new(SplitDown), cx);
-                }),
-            },
-        ]);
-        Self {
+        let mut panel = Self {
+            deps,
             cwd,
-            view,
+            view: Err(SharedString::default()),
             session,
             daemon,
             group,
             focus_handle: cx.focus_handle(),
-            size_label: ((0, 0), SharedString::default()),
-            tools,
             service: None,
-            _subscriptions: subscriptions,
+            owner: RefCell::new(None),
+            watch: Watch::Watching,
+            request_shown: None,
+            exit_shown: false,
+            owner_watch: None,
+            shell: None,
+            _ticker: None,
+            _subscriptions: Vec::new(),
+        };
+        panel.set_view(view, cx);
+        panel
+    }
+
+    /// Show `view`: follow its events and the theme, and redraw while it
+    /// starts.
+    fn set_view(&mut self, view: Result<Entity<TerminalView>, SharedString>, cx: &mut Context<Self>) {
+        let mut subscriptions = Vec::new();
+        self.exit_shown = false;
+        if let Ok(view) = &view {
+            view.update(cx, |view, cx| view.set_exit_note(false, cx));
+            subscriptions.push(cx.subscribe(view, |this, _, event: &TerminalEvent, cx| match event {
+                TerminalEvent::TitleChanged => cx.notify(),
+                TerminalEvent::Exited => {
+                    this.mark_failures(cx);
+                    cx.notify();
+                }
+                TerminalEvent::FirstOutput => {
+                    this._ticker = None;
+                    cx.notify();
+                }
+                TerminalEvent::InputRefused => {
+                    if this.watch == Watch::Watching && this.is_running(cx) {
+                        this.watch = Watch::Asking;
+                        cx.notify();
+                    }
+                }
+                TerminalEvent::Bell => {}
+            }));
+            subscriptions.push(cx.observe_global::<Theme>(|this, cx| {
+                let style = style(cx);
+                if let Ok(view) = &this.view {
+                    view.update(cx, |view, cx| view.set_style(style, cx));
+                }
+                this.mark_failures(cx);
+            }));
+            self._ticker = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    let Ok(starting) = this.update(cx, |this, cx| {
+                        cx.notify();
+                        this.shell_state(cx) == ShellState::Starting
+                    }) else {
+                        return;
+                    };
+                    if !starting {
+                        return;
+                    }
+                }
+            }));
         }
+        self.view = view;
+        self._subscriptions = subscriptions;
     }
 
     pub fn terminal(&self) -> Option<&Entity<TerminalView>> {
@@ -179,17 +331,793 @@ impl TerminalPanel {
 
     /// The process id of the agent service the pane shows, if it shows one.
     pub fn service_pid(&self) -> Option<u32> {
-        self.service
+        self.service.as_ref().map(ServiceFeed::pid)
+    }
+
+    /// The agent service's name ("cargo check"), else "Terminal".
+    pub(crate) fn service_label(&self) -> SharedString {
+        self.service.as_ref().map_or_else(|| "Terminal".into(), |feed| feed.name().to_string().into())
     }
 
     pub fn shell_name(&self, cx: &App) -> Option<SharedString> {
+        if let Some(shell) = &self.shell {
+            return Some(shell.name.clone());
+        }
         self.terminal().map(|view| view.read(cx).shell_name())
     }
 
-    /// New tab and split down, for the header.
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.tools
+    /// Type `line` into the shell and run it.
+    pub(crate) fn type_line(&self, line: &str, cx: &App) {
+        if let Some(view) = self.terminal() {
+            view.read(cx).write(format!("{line}\r").into_bytes());
+        }
     }
+
+    pub(crate) fn shell_state(&self, cx: &App) -> ShellState {
+        match self.terminal().map(|view| view.read(cx)) {
+            Some(view) => match view.exit_status() {
+                Some(code) => ShellState::Exited(code),
+                None if view.has_output() => ShellState::Running,
+                None => ShellState::Starting,
+            },
+            None => ShellState::Exited(-1),
+        }
+    }
+
+    fn is_running(&self, cx: &App) -> bool {
+        match &self.service {
+            Some(feed) => matches!(feed.status(), FeedStatus::Running { .. }),
+            None => !matches!(self.shell_state(cx), ShellState::Exited(_)),
+        }
+    }
+
+    /// An agent's run that failed shows its failing lines in red and the
+    /// rest in the secondary ink ("An agent's run failed").
+    fn mark_failures(&self, cx: &mut Context<Self>) {
+        let (Some(feed), Ok(view)) = (&self.service, &self.view) else {
+            return;
+        };
+        // A run the agent stopped did not fail; the view has the exit code
+        // as soon as it says the run ended.
+        let failed = !matches!(feed.status(), FeedStatus::Stopped { .. })
+            && view.read(cx).exit_status().is_some_and(|code| code != 0);
+        let t = tokens(cx);
+        let colors = failed.then(|| dove_terminal::FailureColors { failure: t.red, rest: t.text_secondary });
+        view.update(cx, |view, cx| view.mark_failures(colors, cx));
+    }
+
+    /// The task whose agent started the service, found in its transcript.
+    fn owner(&self, cx: &App) -> Option<Owner> {
+        let pid = self.service_pid()?;
+        if let Some(owner) = self.owner.borrow().clone() {
+            return Some(owner);
+        }
+        let session = AgentStore::read_global(cx).sessions().iter().find(|session| {
+            session.read(cx).items().iter().any(|item| {
+                matches!(item, Item::Tool(call) if matches!(&call.card, Some(ToolCard::Service(card)) if card.pid == pid))
+            })
+        })?;
+        let owner = Owner { session: session.clone(), role: Role::Worker };
+        *self.owner.borrow_mut() = Some(owner.clone());
+        Some(owner)
+    }
+
+    /// The agent's run this pane shows, if it shows one.
+    pub(crate) fn agent_run(&self, cx: &App) -> Option<AgentRun> {
+        let feed = self.service.as_ref()?;
+        let owner = self.owner(cx);
+        let role = owner.as_ref().map_or(Role::Worker, |owner| owner.role);
+        let status = match feed.status() {
+            FeedStatus::Running { .. } => {
+                let waits = feed.waits().is_some() || owner.is_some_and(|owner| owner.session.read(cx).needs_you());
+                if waits { RunStatus::Waiting } else { RunStatus::Running }
+            }
+            FeedStatus::Exited { code: Some(0), .. } | FeedStatus::Stopped { .. } => RunStatus::Finished,
+            FeedStatus::Exited { .. } => RunStatus::Failed,
+        };
+        Some(AgentRun { role, status })
+    }
+
+    /// Show the task's pending request to run a command right after the
+    /// output, as the shell line it would be and who asks ("Reviewer asked
+    /// to run this. Allow it in the Agents panel →", which opens it there);
+    /// take it away once it is answered.
+    fn sync_request(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let Some(owner) = self.owner(cx) else {
+            return;
+        };
+        if self.owner_watch.is_none() {
+            self.owner_watch = Some(cx.observe(&owner.session, |_, _, cx| cx.notify()));
+        }
+        let session = owner.session.read(cx);
+        let request = session.approvals().find_map(|approval| {
+            let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
+            let command = parts.command?;
+            let role = parts.agent.as_deref().map_or(Role::Worker, |agent| tasks::role_of(session, agent));
+            Some((approval.id.clone(), role, command))
+        });
+        let id = request.as_ref().map(|(id, ..)| id.clone());
+        if id == self.request_shown {
+            return;
+        }
+        self.request_shown = id;
+        let folder = self.service.as_ref().map(|feed| home_relative(feed.cwd())).unwrap_or_default();
+        let after = request.map(|(approval, role, command)| {
+            let session = owner.session.clone();
+            let render = move |_: &mut Window, cx: &mut App| {
+                let t = tokens(cx);
+                let row = (FONT_SIZE * LINE_HEIGHT).round();
+                let (session, approval) = (session.clone(), approval.clone());
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(row)
+                            .flex()
+                            .items_center()
+                            .font_family(t.mono_font.clone())
+                            .text_size(FONT_SIZE)
+                            .whitespace_nowrap()
+                            .child(div().text_color(t.text_muted).child(format!("{folder} $")))
+                            .child(div().text_color(t.text).child(format!("\u{a0}{command}"))),
+                    )
+                    .child(
+                        div()
+                            .id("dove-terminal-request")
+                            .h(row)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(12.))
+                            .text_color(t.yellow)
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .child(div().size(px(6.)).rounded_full().bg(t.yellow))
+                            .child(format!("{} asked to run this. Allow it in the Agents panel \u{2192}", role.label()))
+                            // Not a selection of the output under it.
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                crate::panes::agents_panel::show_request(session.clone(), approval.clone(), window, cx)
+                            }),
+                    )
+                    .into_any_element()
+            };
+            AfterText { lines: 2, render: Rc::new(render) }
+        });
+        view.update(cx, |view, cx| view.set_after_text(after, cx));
+    }
+
+    /// A shell that exited says so right under its last output (see
+    /// [`Self::render_exited`]), the output making room for the card. The
+    /// card's words are read here, once: it is drawn from inside the
+    /// terminal view's own render, where the view can't be read.
+    fn sync_exited(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
+        let code = match self.shell_state(cx) {
+            ShellState::Exited(code) if self.service.is_none() => Some(code),
+            _ => None,
+        };
+        if code.is_some() == self.exit_shown {
+            return;
+        }
+        self.exit_shown = code.is_some();
+        let after = code.map(|code| {
+            let failure = (code != 0).then(|| failed_line(&view.read(cx).last_lines(20))).flatten();
+            let card = Rc::new(ExitCard {
+                code,
+                shell: self.shell_name(cx).unwrap_or_else(|| "The shell".into()),
+                failure,
+            });
+            let panel = cx.entity().downgrade();
+            let workspace = self.deps.workspace.clone();
+            let render = move |_: &mut Window, cx: &mut App| Self::render_exited(&panel, &workspace, &card, cx);
+            // The card (95px at most) and its 8px gap, in 20px rows.
+            AfterText { lines: 6, render: Rc::new(render) }
+        });
+        view.update(cx, |view, cx| view.set_after_text(after, cx));
+    }
+
+    /// The selected output, else what is on screen.
+    fn output_text(&self, cx: &App) -> Option<String> {
+        let view = self.terminal()?.read(cx);
+        view.selection_text().or_else(|| Some(view.last_lines(60).join("\n"))).filter(|text| !text.trim().is_empty())
+    }
+
+    /// What "Add to chat" and the chat box's "+ Context › Terminal output"
+    /// put in the chat: what ran ("cargo check", else the shell) and its
+    /// selected output, else what is on screen.
+    pub(crate) fn chat_output(&self, cx: &App) -> Option<(SharedString, String)> {
+        let text = self.output_text(cx)?;
+        let source = self.service.as_ref().map_or_else(|| self.shell_name(cx).unwrap_or_else(|| "terminal".into()), |feed| feed.name().to_string().into());
+        Some((source, text))
+    }
+
+    fn add_to_chat(&mut self, _: &AddToChat, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((source, text)) = self.chat_output(cx) {
+            crate::panes::agents_panel::add_output(source, text, window, cx);
+        }
+    }
+
+    fn explain(&mut self, _: &ExplainOutput, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.output_text(cx) {
+            crate::panes::agents_panel::ask(format!("Explain this terminal output:\n\n```\n{text}\n```"), None, window, cx);
+        }
+    }
+
+    fn clear(&mut self, _: &ClearTerminal, _: &mut Window, cx: &mut Context<Self>) {
+        // A service reads its stdin: only a shell is asked to redraw.
+        let redraw = self.service.is_none();
+        if let Some(view) = self.terminal() {
+            view.update(cx, |view, cx| view.clear(redraw, cx));
+        }
+    }
+
+    fn select_all(&mut self, _: &SelectAllOutput, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self.terminal() {
+            view.update(cx, |view, cx| view.select_all(cx));
+        }
+    }
+
+    /// Take the agent's terminal: its turn stops (it is told to go on when
+    /// the terminal is handed back) and typing goes to the program.
+    fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paused = match self.owner(cx) {
+            Some(owner) if owner.session.read(cx).is_working() => {
+                owner.session.update(cx, |session, cx| session.cancel(cx));
+                true
+            }
+            _ => false,
+        };
+        self.watch = Watch::Taken { paused };
+        if let Some(view) = self.terminal() {
+            view.update(cx, |view, _| view.set_read_only(false));
+            view.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Give the terminal back to its agent.
+    fn hand_back(&mut self, cx: &mut Context<Self>) {
+        let Watch::Taken { paused } = self.watch else {
+            return;
+        };
+        self.watch = Watch::Watching;
+        if let Some(view) = self.terminal() {
+            view.update(cx, |view, _| view.set_read_only(true));
+        }
+        if paused && let Some(owner) = self.owner(cx) {
+            let name = self.service_label();
+            owner.session.update(cx, |session, cx| {
+                session.prompt(
+                    format!("I'm done with the terminal of `{name}` and handed it back to you. Go on where you left off."),
+                    Vec::new(),
+                    cx,
+                )
+            });
+        }
+        cx.notify();
+    }
+
+    /// Start the shell again in the same folder.
+    fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::remote::terminal::removed(self.session.take(), self.daemon.take(), &self.group, cx);
+        let view = match &self.shell {
+            Some(shell) => TerminalView::spawn_program(shell.program.clone(), shell.args.clone(), Some(self.cwd.clone()), style(cx), cx)
+                .map_err(|err| SharedString::from(format!("{err:#}"))),
+            None => match crate::remote::terminal::open(&self.cwd, &self.group, None, None, None, style(cx), window, cx) {
+                Ok(opened) => {
+                    self.session = opened.session;
+                    self.daemon = opened.daemon;
+                    Ok(opened.view)
+                }
+                Err(err) => Err(format!("{err:#}").into()),
+            },
+        };
+        self.set_view(view, cx);
+        if let Some(view) = self.terminal() {
+            view.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = gpui_kit::component::dock::PanelId::from(cx.entity_id());
+        let _ = self.deps.workspace.update(cx, |workspace, cx| workspace.close_panel(id, window, cx));
+    }
+
+    /// The strip over an agent's terminal: whose it is, and Take over; once
+    /// taken, Hand back; once the run ends, how it ended.
+    fn render_owner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let feed = self.service.as_ref()?;
+        let t = tokens(cx);
+        let run = self.agent_run(cx)?;
+        let role = run.role;
+        let who = role.label();
+        let in_worktree = !(feed.cwd().starts_with(&self.group) && self.group.starts_with(feed.cwd()));
+        let entity = cx.entity();
+        let (tint, title, detail, button): (Hsla, String, String, AnyElement) = match (feed.status(), self.watch) {
+            (FeedStatus::Running { .. }, Watch::Taken { .. }) => (
+                with_alpha(t.blue, 0x1a),
+                format!("You have {who}'s terminal"),
+                format!("{who} is paused until you hand it back"),
+                Btn::new("dove-terminal-hand-back", "Hand back")
+                    .small()
+                    .on_click(move |_, _, cx| entity.update(cx, |this, cx| this.hand_back(cx)))
+                    .into_any_element(),
+            ),
+            (FeedStatus::Running { .. }, _) => (
+                with_alpha(role.color(&t), 0x14),
+                format!("{who}'s terminal"),
+                format!(
+                    "you're watching \u{b7} it runs in {}",
+                    if in_worktree { "the task's worktree" } else { "the project folder" }
+                ),
+                Btn::new("dove-terminal-take-over", "Take over")
+                    .small()
+                    .on_click(move |_, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.watch = Watch::Asking;
+                            cx.notify();
+                        })
+                    })
+                    .into_any_element(),
+            ),
+            (FeedStatus::Exited { code: Some(0), after }, _) | (FeedStatus::Stopped { after }, _) => (
+                with_alpha(t.green, 0x14),
+                format!("{who}'s run finished"),
+                format!("exit 0 \u{b7} {} \u{b7} nothing left running", seconds(after)),
+                Btn::new("dove-terminal-close", "Close tab")
+                    .small()
+                    .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.close(window, cx)))
+                    .into_any_element(),
+            ),
+            (FeedStatus::Exited { code, after }, _) => {
+                let lines = self.terminal().map(|view| view.read(cx).last_lines(40)).unwrap_or_default();
+                let tests = failed_tests(&lines);
+                let code = code.map_or_else(|| "no exit code".to_string(), |code| format!("exit {code}"));
+                let detail = match tests {
+                    Some((failed, total)) => format!("{failed} of {total} tests \u{b7} {code}"),
+                    None => format!("{code} \u{b7} {}", seconds(after)),
+                };
+                (
+                    with_alpha(t.red, 0x14),
+                    format!("{who}'s run failed"),
+                    detail,
+                    // The strip's buttons are small outlines; this one
+                    // speaks in the AI's colour.
+                    div()
+                        .id("dove-terminal-explain")
+                        .flex_none()
+                        .px(px(9.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(t.veil(0x24))
+                        .text_size(px(11.5))
+                        .text_color(t.purple)
+                        .cursor_pointer()
+                        .hover(|button| button.bg(t.veil(0x0f)))
+                        .child("Explain")
+                        .on_click(move |_, window, cx| {
+                            entity.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx))
+                        })
+                        .into_any_element(),
+                )
+            }
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(8.))
+                .mx(px(16.))
+                .mt(px(10.))
+                .pl(px(10.))
+                .pr(px(8.))
+                .py(px(6.))
+                .rounded(px(7.))
+                .bg(tint)
+                .text_size(px(12.))
+                .whitespace_nowrap()
+                .child(kit::role_icon(role, if role == Role::Reviewer { 15. } else { 13. }, &t))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
+                .child(div().min_w_0().overflow_hidden().text_ellipsis().text_color(t.text_muted).child(detail))
+                .child(div().flex_1())
+                .child(button)
+                .into_any_element(),
+        )
+    }
+
+    /// "Take over …'s terminal?", hung above the strip over the panel's
+    /// tabs (drawn deferred so the panel's clip doesn't cut it).
+    fn render_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.watch != Watch::Asking {
+            return None;
+        }
+        let t = tokens(cx);
+        let role = self.agent_run(cx).map_or(Role::Worker, |run| run.role);
+        let who = role.label();
+        let cancel = cx.entity();
+        let take = cx.entity();
+        let popover = kit::popover(&t)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .pt(px(11.))
+                    .pb(px(10.))
+                    .px(px(12.))
+                    .child(
+                        div().flex().items_center().gap(px(7.)).child(kit::role_icon(role, 13., &t)).child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(format!("Take over {who}'s terminal?")),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(t.text_secondary)
+                            .child(format!("{who} pauses its current step until you hand the terminal back.")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .pt(px(6.))
+                    .pb(px(10.))
+                    .px(px(12.))
+                    .child(Btn::new("dove-take-over-cancel", "Cancel").on_click(move |_, _, cx| {
+                        cancel.update(cx, |this, cx| {
+                            this.watch = Watch::Watching;
+                            cx.notify();
+                        })
+                    }))
+                    .child(
+                        Btn::new("dove-take-over-confirm", "Take over")
+                            .primary()
+                            .on_click(move |_, window, cx| take.update(cx, |this, cx| this.take_over(window, cx))),
+                    ),
+            );
+        // A zero-height strip along the pane's top edge: the card hangs
+        // from it, its bottom 1px above the pane, over the panel's tabs.
+        Some(
+            deferred(
+                div()
+                    .absolute()
+                    .top(px(-1.))
+                    .right(px(27.))
+                    .w(px(300.))
+                    .h(px(0.))
+                    .child(div().absolute().bottom_0().left_0().w_full().occlude().child(popover)),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// While the shell starts: what it is starting, and after a while why
+    /// that might be slow.
+    fn render_starting(&self, cx: &App) -> Option<AnyElement> {
+        if self.service.is_some() || self.shell_state(cx) != ShellState::Starting {
+            return None;
+        }
+        let t = tokens(cx);
+        let view = self.terminal()?.read(cx);
+        let shell = self.shell_name(cx).unwrap_or_else(|| view.shell_name());
+        let waited = view.started().elapsed();
+        let program = self.shell.as_ref().map_or_else(|| shells::default_command().0, |shell| shell.program.clone());
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .px(px(16.))
+                .py(px(12.))
+                .bg(t.panel_bg)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary))
+                        .child(
+                            div()
+                                .font_family(t.mono_font.clone())
+                                .text_size(px(12.))
+                                .text_color(t.text_secondary)
+                                .child(format!("Starting {shell} in {}", home_relative(&self.cwd))),
+                        ),
+                )
+                .when(waited >= SLOW_START, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(7.))
+                            .bg(t.veil(0x0a))
+                            .child(Icon::new(IconName::RotateCcwClock).size(px(15.)).text_color(t.text_secondary))
+                            .child(
+                                div().flex_1().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!(
+                                    "Taking longer than usual: {} has been loading for {:.1} s. This is often nvm or conda.",
+                                    shells::startup_file(&program),
+                                    waited.as_secs_f32()
+                                )),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// After the shell exited: the code, the line that failed, and Restart,
+    /// the file, Explain.
+    fn render_exited(panel: &WeakEntity<Self>, workspace: &WeakEntity<crate::workspace::Workspace>, card: &ExitCard, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let ExitCard { code, shell, failure } = card;
+        let code = *code;
+        let (restart, explain) = (panel.clone(), panel.clone());
+        let workspace = workspace.clone();
+        let failed = code != 0;
+        div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(7.))
+                .mt(px(8.))
+                // Clicks on the card are not a selection of the output.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(9.))
+                .when(failed, |card| card.bg(with_alpha(t.red, 0x14)).border_1().border_color(with_alpha(t.red, 0x59)))
+                .when(!failed, |card| card.bg(t.veil(0x0a)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .when(failed, |row| row.child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red)))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text)
+                                .child(if failed { format!("{shell} exited with code {code}") } else { format!("{shell} exited") }),
+                        ),
+                )
+                .when_some(failure.as_ref().map(Failure::sentence), |card, sentence| {
+                    card.child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(sentence))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pt(px(2.))
+                        .child(
+                            Btn::new("dove-shell-restart", "Restart")
+                                .primary()
+                                .on_click(move |_, window, cx| {
+                                    let _ = restart.update(cx, |this, cx| this.restart(window, cx));
+                                }),
+                        )
+                        .when_some(failure.as_ref().and_then(|failure| failure.file.clone()), |row, (file, line)| {
+                            let label = format!("Open {}:{line}", home_relative(&file));
+                            row.child(Btn::new("dove-shell-open", label).on_click(move |_, window, cx| {
+                                let file = file.clone();
+                                let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(file, line, 0, window, cx));
+                            }))
+                        })
+                        .child(div().flex_1())
+                        .when(failed, |row| {
+                            row.child(
+                                explain_button("dove-shell-explain", &t)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = explain.update(cx, |this, cx| this.explain(&ExplainOutput, window, cx));
+                                    }),
+                            )
+                        }),
+                )
+                .into_any_element()
+    }
+
+    /// The right-click menu's rows. Its actions run on the terminal, with
+    /// the keys it takes them by.
+    fn menu_items(entity: &Entity<Self>, window: &Window, cx: &App) -> Vec<MenuItem> {
+        let this = entity.read(cx);
+        let focus = this.terminal().map(|view| view.read(cx).focus_handle(cx));
+        let selected = this.terminal().is_some_and(|view| view.read(cx).selection_text().is_some());
+        let id = PanelId::from(entity.entity_id());
+        let workspace = this.deps.workspace.clone();
+        let workspace_close = workspace.clone();
+        let run = |action: fn() -> Box<dyn Action>| {
+            let focus = focus.clone();
+            move |window: &mut Window, cx: &mut App| {
+                if let Some(focus) = &focus {
+                    focus.focus(window, cx);
+                }
+                window.dispatch_action(action(), cx);
+            }
+        };
+        let keys = |action: &dyn Action| focus.as_ref().and_then(|focus| keys_in(action, focus, window));
+        vec![
+            menus::with_keys(MenuItem::new("Copy"), keys(&input::Copy))
+                .disabled(!selected)
+                .on_select(run(|| Box::new(input::Copy))),
+            menus::with_keys(MenuItem::new("Paste"), keys(&input::Paste)).on_select(run(|| Box::new(input::Paste))),
+            MenuItem::new("Select all").on_select(run(|| Box::new(SelectAllOutput))),
+            MenuItem::separator(),
+            menus::with_keys(MenuItem::new("Add to chat").icon(IconName::Plus), keys(&AddToChat))
+                .on_select(run(|| Box::new(AddToChat))),
+            MenuItem::new("Explain this output").ai().on_select(run(|| Box::new(ExplainOutput))),
+            MenuItem::separator(),
+            menus::with_keys(MenuItem::new("Clear"), keys(&ClearTerminal)).on_select(run(|| Box::new(ClearTerminal))),
+            MenuItem::new("Split terminal").on_select(move |window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| workspace.terminal_in_split(id, window, cx));
+            }),
+            MenuItem::new("Close terminal").on_select(move |window, cx| {
+                let _ = workspace_close.update(cx, |workspace, cx| workspace.close_panel(id, window, cx));
+            }),
+        ]
+    }
+}
+
+/// The keys `action` takes in the terminal focused by `focus`, its first
+/// binding there ("Ctrl Shift C" rather than the later Shift Insert for
+/// Paste).
+fn keys_in(action: &dyn Action, focus: &FocusHandle, window: &Window) -> Option<SharedString> {
+    let binding = window.bindings_for_action_in(action, focus).into_iter().next()?;
+    let parts: Vec<SharedString> = binding.keystrokes().iter().flat_map(|key| Kbd::parts(key.as_keystroke())).collect();
+    Some(parts.join(" ").into())
+}
+
+/// The window-state key of a terminal's right-click menu.
+fn menus_key(entity: &Entity<TerminalPanel>) -> ElementId {
+    ElementId::NamedInteger("dove-terminal-menu".into(), entity.entity_id().as_u64())
+}
+
+/// A purple "Explain", as AI's buttons are.
+fn explain_button(id: &'static str, t: &Tokens) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .pl(px(9.))
+        .pr(px(10.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .bg(with_alpha(t.purple, 0x24))
+        .border_1()
+        .border_color(with_alpha(t.purple, 0x73))
+        .text_size(px(12.))
+        .text_color(t.purple)
+        .cursor_pointer()
+        .hover(|button| button.bg(with_alpha(t.purple, 0x33)))
+        .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+        .child("Explain")
+}
+
+/// "2.4 s", "3 min".
+fn seconds(duration: Duration) -> String {
+    let secs = duration.as_secs_f32();
+    if secs < 60. { format!("{secs:.1} s") } else { format!("{} min", (secs / 60.).round() as u32) }
+}
+
+/// `(failed, total)` from a test run's summary line ("test result:
+/// FAILED. 10 passed; 2 failed").
+fn failed_tests(lines: &[String]) -> Option<(usize, usize)> {
+    let summary = lines.iter().rev().find(|line| line.contains("test result:"))?;
+    let count = |word: &str| {
+        summary
+            .split([';', '.'])
+            .find_map(|part| part.trim().strip_suffix(word).and_then(|n| n.trim().parse::<usize>().ok()))
+    };
+    let passed = count("passed").unwrap_or(0);
+    let failed = count("failed")?;
+    (failed > 0).then_some((failed, passed + failed))
+}
+
+/// What the exited shell's card says, read once when the shell exits.
+struct ExitCard {
+    code: i32,
+    shell: SharedString,
+    failure: Option<Failure>,
+}
+
+/// What made a shell exit badly, from its last lines.
+#[derive(Debug, PartialEq, Eq)]
+struct Failure {
+    /// The startup file and line that ran it.
+    file: Option<(PathBuf, u32)>,
+    /// The command that isn't there, when that was it.
+    missing: Option<String>,
+    /// The line itself, when nothing better can be said.
+    line: String,
+}
+
+impl Failure {
+    fn sentence(&self) -> String {
+        match (&self.file, &self.missing) {
+            (Some((file, line)), Some(command)) => {
+                format!("Line {line} of {} runs {command}, which isn't installed.", home_relative(file))
+            }
+            _ => self.line.clone(),
+        }
+    }
+}
+
+/// The last line that reads like an error: `path:14: command not found:
+/// nvm` (zsh), `path: line 14: nvm: command not found` (bash), else the
+/// last line printed.
+fn failed_line(lines: &[String]) -> Option<Failure> {
+    let last = lines.iter().rev().find(|line| !line.trim().is_empty())?;
+    for line in lines.iter().rev() {
+        if let Some((head, command)) = line.split_once(": command not found: ") {
+            let mut parts = head.rsplitn(2, ':');
+            let number = parts.next().and_then(|n| n.trim().parse::<u32>().ok());
+            let path = parts.next();
+            if let (Some(number), Some(path)) = (number, path) {
+                return Some(Failure {
+                    file: Some((expand_home(path.trim()), number)),
+                    missing: Some(command.trim().to_string()),
+                    line: line.clone(),
+                });
+            }
+        }
+        if let Some(head) = line.strip_suffix(": command not found")
+            && let Some((path_and_line, command)) = head.rsplit_once(": ")
+            && let Some((path, number)) = path_and_line.split_once(": line ")
+            && let Ok(number) = number.trim().parse::<u32>()
+        {
+            return Some(Failure {
+                file: Some((expand_home(path.trim()), number)),
+                missing: Some(command.trim().to_string()),
+                line: line.clone(),
+            });
+        }
+    }
+    Some(Failure { file: None, missing: None, line: last.trim().to_string() })
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map_or_else(|| PathBuf::from(path), |home| Path::new(&home).join(rest)),
+        None => PathBuf::from(path),
+    }
+}
+
+/// The line an agent's service terminal starts with, as a shell would have
+/// shown it ("~/code/dove $ cargo check -p dove-git"): the folder and `$` in
+/// `muted`, then the command (its first line). Written to the terminal, so
+/// it scrolls with the output.
+fn command_line(folder: &str, command: &str, muted: Hsla) -> String {
+    let muted = Rgba::from(muted);
+    let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
+    let command = command.lines().next().unwrap_or_default();
+    format!(
+        "\x1b[38;2;{};{};{}m{folder} $\x1b[0m {command}\r\n",
+        channel(muted.r),
+        channel(muted.g),
+        channel(muted.b)
+    )
 }
 
 /// `\n` as `\r\n` (the service writes to a pipe, not a terminal, so nothing
@@ -285,64 +1213,14 @@ impl BasePanel for TerminalPanel {
 
 impl Panel for TerminalPanel {
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        self.shell_name(cx)
-    }
-
-    /// The shell, with its icon in clay while it runs. Colour and weight of
-    /// the name come from the tab.
-    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
-        let (name, exited) = match self.terminal() {
-            Some(view) => {
-                let view = view.read(cx);
-                (view.shell_name(), view.exit_status().is_some())
-            }
-            None => ("terminal".into(), true),
-        };
-        h_flex()
-            .gap(px(7.))
-            .max_w(px(260.))
-            .overflow_hidden()
-            .child(
-                Icon::new(IconName::SquareTerminal)
-                    .small()
-                    .text_color(if exited { t.text_muted } else { t.accent }),
-            )
-            .child(
-                div()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(name),
-            )
-    }
-
-    /// The grid size (what the status bar's shell entry became), with the
-    /// shell's title and working directory in its tooltip.
-    fn title_suffix(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let t = tokens(cx);
-        let view = self.terminal()?.read(cx);
-        let grid = view.grid_size();
-        let title = view.title();
-        let cwd = home_relative(view.working_directory().unwrap_or(&self.cwd));
-        if self.size_label.0 != grid {
-            self.size_label = (grid, format!("{}×{}", grid.0, grid.1).into());
+        match &self.service {
+            Some(feed) => Some(feed.name().to_string().into()),
+            None => self.shell_name(cx),
         }
-        Some(
-            div()
-                .id("terminal-size")
-                .font_family(t.mono_font.clone())
-                .text_size(t.status_size)
-                .text_color(t.text_muted)
-                .child(self.size_label.1.clone())
-                .managed_tooltip(move |window, cx| {
-                    Tooltip::new(format!("{title} · {cwd}")).build(window, cx)
-                }),
-        )
     }
 
-    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
-        Some(PanelControl::Menu)
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tab_name(cx).unwrap_or_else(|| "Terminal".into())
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -351,22 +1229,85 @@ impl Panel for TerminalPanel {
 }
 
 impl Render for TerminalPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
+        let entity = cx.entity();
         match &self.view {
-            // The view pads its body itself.
-            Ok(view) => div().size_full().child(view.clone()).into_any_element(),
-            Err(error) => v_flex()
+            Ok(view) => {
+                let view = view.clone();
+                self.sync_request(&view, cx);
+                self.sync_exited(&view, cx);
+                let owner = self.render_owner(cx);
+                let confirm = self.render_confirm(cx);
+                let starting = self.render_starting(cx);
+                // Keyed state is only reachable while drawing.
+                let slot = menus::slot(menus_key(&entity), window, cx);
+                div()
+                    .id("dove-terminal-pane")
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .bg(t.panel_bg)
+                    .on_action(cx.listener(Self::add_to_chat))
+                    .on_action(cx.listener(Self::explain))
+                    .on_action(cx.listener(Self::clear))
+                    .on_action(cx.listener(Self::select_all))
+                    .children(owner)
+                    // The view pads its sides itself; the design's 10px top.
+                    .child(div().relative().flex_1().min_h_0().pt(px(4.)).child(view).children(starting))
+                    .children(confirm)
+                    .on_mouse_down(MouseButton::Right, {
+                        let (entity, slot) = (entity.clone(), slot.clone());
+                        move |event, window, cx| {
+                            cx.stop_propagation();
+                            let items = Self::menu_items(&entity, window, cx);
+                            menus::open(&slot, 0, items, event.position, Anchor::TopLeft, 260., window, cx);
+                        }
+                    })
+                    .children(menus::overlay(&slot, cx))
+                    .into_any_element()
+            }
+            Err(error) => div()
                 .id("terminal-error")
                 .track_focus(&self.focus_handle)
                 .size_full()
-                .items_center()
-                .justify_center()
+                .flex()
+                .flex_col()
                 .gap(px(8.))
-                .text_color(t.text_muted)
-                .child(Icon::new(IconName::SquareTerminal).large())
-                .child("The shell could not be started")
-                .child(div().text_color(t.danger).child(error.clone()))
+                .px(px(16.))
+                .py(px(10.))
+                .bg(t.panel_bg)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(9.))
+                        .bg(with_alpha(t.red, 0x14))
+                        .border_1()
+                        .border_color(with_alpha(t.red, 0x59))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .child("The shell could not be started"),
+                                ),
+                        )
+                        .child(div().text_size(px(12.)).text_color(t.text_secondary).child(error.clone()))
+                        .child(div().flex().child(Btn::new("dove-shell-retry", "Restart").primary().on_click(move |_, window, cx| {
+                            entity.update(cx, |this, cx| this.restart(window, cx))
+                        }))),
+                )
                 .into_any_element(),
         }
     }
@@ -378,11 +1319,47 @@ mod tests {
 
     use super::*;
 
+    /// The prompt line shows the folder and the command's first line only,
+    /// and ends the colour before the command.
+    #[test]
+    fn a_service_starts_with_its_command_line() {
+        let line = command_line("~/code/dove", "cargo check -p dove-git\nsleep 600", hsla(0., 0., 0.5, 1.));
+        assert!(line.ends_with("~/code/dove $\x1b[0m cargo check -p dove-git\r\n"), "{line:?}");
+        assert!(line.starts_with("\x1b[38;2;128;128;128m"), "{line:?}");
+    }
+
     #[test]
     fn service_output_gets_carriage_returns_once() {
         let mut after_cr = false;
         assert_eq!(crlf(b"a\nb\r\nc\r", &mut after_cr), b"a\r\nb\r\nc\r");
         // The `\r` ended the last chunk: its `\n` is in this one.
         assert_eq!(crlf(b"\nd\n", &mut after_cr), b"\nd\r\n");
+    }
+
+    fn lines(text: &str) -> Vec<String> {
+        text.lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_failed_test_run_says_how_many_failed() {
+        let output = lines("running 12 tests\ntest a ... FAILED\ntest result: FAILED. 10 passed; 2 failed; 0 ignored");
+        assert_eq!(failed_tests(&output), Some((2, 12)));
+        assert_eq!(failed_tests(&lines("test result: ok. 12 passed; 0 failed")), None);
+    }
+
+    #[test]
+    fn a_missing_command_in_a_startup_file_is_named_with_its_line() {
+        let zsh = failed_line(&lines("Last login: Tue\n/Users/me/.zshrc:14: command not found: nvm")).unwrap();
+        assert_eq!(zsh.file, Some((PathBuf::from("/Users/me/.zshrc"), 14)));
+        assert_eq!(zsh.missing.as_deref(), Some("nvm"));
+        let bash = failed_line(&lines("/home/me/.bashrc: line 3: conda: command not found")).unwrap();
+        assert_eq!(bash.file, Some((PathBuf::from("/home/me/.bashrc"), 3)));
+        assert_eq!(bash.missing.as_deref(), Some("conda"));
+    }
+
+    #[test]
+    fn otherwise_the_last_line_is_the_failure() {
+        let failure = failed_line(&lines("starting\nsegmentation fault\n\n")).unwrap();
+        assert_eq!(failure, Failure { file: None, missing: None, line: "segmentation fault".into() });
     }
 }

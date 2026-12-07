@@ -322,7 +322,6 @@ impl FlowCardPanel {
         .detach();
         let link = store.clone();
         let tools: Tools = Rc::new([Tool {
-            id: "flow-card-link",
             icon: IconName::Link,
             label: "Copy link",
             run: Box::new(move |window, cx| {

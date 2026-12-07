@@ -70,7 +70,7 @@ impl TestRunner for PytestRunner {
             let text = if output.stderr.trim().is_empty() { &output.stdout } else { &output.stderr };
             return Err(format!("pytest could not list the tests:\n{}", tail(text, 20)));
         }
-        Ok(Discovery { cases, diagnostics })
+        Ok(Discovery { cases, diagnostics, ..Discovery::default() })
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {

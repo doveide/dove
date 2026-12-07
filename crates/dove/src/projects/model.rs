@@ -1,7 +1,6 @@
 //! The projects of a window as plain data: which are open and which one is
-//! shown, the recently opened ones, what settings keep of them, and how the
-//! Projects sheet groups and orders them. Nothing here touches GPUI, so it is
-//! tested without a window.
+//! shown, the recently opened ones and what settings keep of them. Nothing
+//! here touches GPUI, so it is tested without a window.
 
 use std::path::{Path, PathBuf};
 
@@ -9,8 +8,6 @@ use serde::{Deserialize, Serialize};
 
 /// Recently opened projects kept, most recent first.
 pub const MAX_RECENT: usize = 24;
-/// Open projects that get an Alt+N slot in the Projects sheet.
-pub const SLOTS: usize = 9;
 
 /// How the All projects view lays its projects out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,13 +71,14 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether `path` is `root` or inside it.
+/// Whether `path` is `root` or inside it. On Windows case and the slash
+/// don't matter: git names a worktree `C:/a/b` where dove made `C:\a\b`.
 pub fn contains(root: &Path, path: &Path) -> bool {
     if cfg!(windows) {
-        let root = root.to_string_lossy().to_lowercase();
-        let path = path.to_string_lossy().to_lowercase();
-        let root = root.trim_end_matches(['\\', '/']);
-        path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with(['\\', '/']))
+        let root = root.to_string_lossy().to_lowercase().replace('\\', "/");
+        let path = path.to_string_lossy().to_lowercase().replace('\\', "/");
+        let root = root.trim_end_matches('/');
+        path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
     } else {
         path.starts_with(root)
     }
@@ -241,13 +239,6 @@ pub fn touch_recent(recent: &mut Vec<RecentProject>, path: &Path, now: i64) {
     recent.truncate(MAX_RECENT);
 }
 
-/// Take `path` out of the recent projects. Whether it was there.
-pub fn forget_recent(recent: &mut Vec<RecentProject>, path: &Path) -> bool {
-    let before = recent.len();
-    recent.retain(|project| !same_path(&project.path, path));
-    recent.len() != before
-}
-
 /// Settings written before projects existed: the last folder is the one
 /// open project and the first recent one. Once, the recent projects are
 /// also seeded with every folder dove kept a layout for (`seed`, see
@@ -364,17 +355,6 @@ pub fn looks_like_path(text: &str) -> bool {
         || text.starts_with(dove_remote::host::SSH_PATH_SCHEME)
 }
 
-/// `text` as a path, `~` standing for `home`.
-pub fn expand_path(text: &str, home: Option<&Path>) -> PathBuf {
-    let text = text.trim();
-    match (text.strip_prefix('~'), home) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-            home.join(rest.trim_start_matches(['/', '\\']))
-        }
-        _ => PathBuf::from(text),
-    }
-}
-
 /// "Roblox Warfare 2" → "RW", "SAP - Non Profit" → "SN", "kestrel" → "K",
 /// "BL3.0" → "B": the first letters of the first two words that start with
 /// a letter (or the name's first character).
@@ -394,13 +374,14 @@ pub fn initials(name: &str) -> String {
 /// Which of the theme's avatar hues a project's tile takes: stable for its
 /// name across launches.
 pub fn hue(name: &str, hues: usize) -> usize {
-    // FNV-1a: the same everywhere, unlike the std hasher.
+    // FNV-1a: the same everywhere, unlike the std hasher. Its low bits mix
+    // poorly (short names collide), so the slot comes from the high half.
     let mut hash: u32 = 0x811c_9dc5;
     for byte in name.to_lowercase().bytes() {
         hash ^= u32::from(byte);
         hash = hash.wrapping_mul(0x0100_0193);
     }
-    hash as usize % hues.max(1)
+    (hash >> 16) as usize % hues.max(1)
 }
 
 /// "just now", "5 min ago", "2 h ago", "yesterday", "3 days ago", "2 weeks
@@ -433,56 +414,8 @@ pub fn short_ago(secs: u64) -> String {
     }
 }
 
-/// The sheet's groups, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Group {
-    /// An agent waits on an answer.
-    NeedsYou,
-    /// Agents at work or with news to look at, and the shown project.
-    Active,
-    /// Everything else, open or recent.
-    Idle,
-}
-
-impl Group {
-    pub fn label(self) -> &'static str {
-        match self {
-            Group::NeedsYou => "Needs you",
-            Group::Active => "Active",
-            Group::Idle => "Idle",
-        }
-    }
-}
-
-/// What the sheet knows of one project to place it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Facts {
-    pub name: String,
-    pub path: PathBuf,
-    /// Its pill index when open.
-    pub open: Option<usize>,
-    pub shown: bool,
-    pub needs_you: bool,
-    /// Agents at work, or news (finished agents) not looked at yet.
-    pub busy: bool,
-    /// When it was last opened, for ordering recents.
-    pub opened: i64,
-}
-
-impl Facts {
-    pub fn group(&self) -> Group {
-        if self.needs_you {
-            Group::NeedsYou
-        } else if self.busy || self.shown {
-            Group::Active
-        } else {
-            Group::Idle
-        }
-    }
-}
-
-/// The open projects, then the recent ones that are not open, as sheet
-/// facts (statuses come from `facts_of`).
+/// The open projects (with their index), then the recent ones that are not
+/// open, each with when it was last opened.
 pub fn candidates(open: &[PathBuf], recent: &[RecentProject]) -> Vec<(PathBuf, Option<usize>, i64)> {
     let mut out: Vec<(PathBuf, Option<usize>, i64)> = open
         .iter()
@@ -501,39 +434,6 @@ pub fn candidates(open: &[PathBuf], recent: &[RecentProject]) -> Vec<(PathBuf, O
         }
     }
     out
-}
-
-/// The sheet's rows for `query`: indexes into `facts` with their group, in
-/// group order. Within a group, open projects come in pill order and recent
-/// ones most recent first; with a query, projects whose name (or path)
-/// doesn't match are left out and the best matches lead each group.
-pub fn sheet_order(facts: &[Facts], query: &str) -> Vec<(Group, usize)> {
-    let query = query.trim();
-    let mut rows: Vec<(Group, usize, u32)> = if query.is_empty() {
-        (0..facts.len()).map(|ix| (facts[ix].group(), ix, 0)).collect()
-    } else {
-        let keys: Vec<String> = facts
-            .iter()
-            .map(|fact| format!("{} {}", fact.name, fact.path.to_string_lossy()))
-            .collect();
-        crate::fuzzy::rank_labeled(
-            query,
-            facts.iter().zip(&keys).map(|(fact, key)| (fact.name.as_str(), key.as_str())),
-            usize::MAX,
-        )
-        .into_iter()
-        .map(|hit| (facts[hit.ix].group(), hit.ix, hit.score))
-        .collect()
-    };
-    rows.sort_by(|a, b| {
-        let (fa, fb) = (&facts[a.1], &facts[b.1]);
-        a.0.cmp(&b.0)
-            .then(b.2.cmp(&a.2))
-            .then(fb.open.is_some().cmp(&fa.open.is_some()))
-            .then(fa.open.cmp(&fb.open))
-            .then(fb.opened.cmp(&fa.opened))
-    });
-    rows.into_iter().map(|(group, ix, _)| (group, ix)).collect()
 }
 
 /// Whether `text` looks like something `git clone` takes: an http(s), ssh
@@ -859,7 +759,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_paths_are_recognised_and_expanded() {
+    fn typed_paths_are_recognised() {
         assert!(looks_like_path(r"C:\Users\dev\code\kestrel-demo"));
         assert!(looks_like_path("c:/code"));
         assert!(looks_like_path("~/code/x"));
@@ -871,11 +771,6 @@ mod tests {
         assert!(!looks_like_path("rob"));
         assert!(!looks_like_path("https://github.com/o/r.git"));
         assert!(!looks_like_path("C:"));
-        let home = Path::new("/home/me");
-        assert_eq!(expand_path("~/code/x", Some(home)), home.join("code/x"));
-        assert_eq!(expand_path("~", Some(home)), home.to_path_buf());
-        assert_eq!(expand_path("~other", Some(home)), p("~other"));
-        assert_eq!(expand_path(" /srv ", None), p("/srv"));
     }
 
     #[test]
@@ -888,9 +783,6 @@ mod tests {
         let order: Vec<_> = recent.iter().map(|project| project.path.clone()).collect();
         assert_eq!(order, vec![p("/a"), p("/c"), p("/b")]);
         assert_eq!(recent[0].opened, 4);
-        assert!(forget_recent(&mut recent, Path::new("/c")));
-        assert!(!forget_recent(&mut recent, Path::new("/c")));
-        assert_eq!(recent.len(), 2);
         for n in 0..(MAX_RECENT as i64 + 5) {
             touch_recent(&mut recent, &p(&format!("/p{n}")), 10 + n);
         }
@@ -907,6 +799,7 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert!(contains(Path::new(r"C:\Code\Kestrel"), Path::new(r"c:\code\kestrel\src")));
         assert!(!contains(Path::new(r"C:\Code\Kestrel"), Path::new(r"c:\code\kestrel2")));
+        assert!(contains(Path::new("C:/Data/dove/task-trees/task-tabs"), Path::new(r"C:/Data\dove\task-trees\task-tabs")));
     }
 
     #[test]
@@ -921,54 +814,6 @@ mod tests {
         assert_eq!(list, vec![(p("/k"), Some(0), 3), (p("/c"), Some(1), 9), (p("/old"), None, 5)]);
     }
 
-    fn fact(name: &str, open: Option<usize>, shown: bool, needs_you: bool, busy: bool, opened: i64) -> Facts {
-        Facts {
-            name: name.into(),
-            path: p(&format!("/{name}")),
-            open,
-            shown,
-            needs_you,
-            busy,
-            opened,
-        }
-    }
-
-    #[test]
-    fn the_sheet_groups_needs_you_active_then_idle() {
-        let facts = vec![
-            fact("kestrel", Some(0), true, false, true, 0),
-            fact("roblox", Some(1), false, true, true, 0),
-            fact("comity", Some(2), false, false, true, 0),
-            fact("bl3", Some(3), false, false, false, 0),
-            fact("cs2", None, false, false, false, 10),
-            fact("sap", None, false, false, false, 20),
-        ];
-        let order = sheet_order(&facts, "");
-        let names: Vec<(Group, &str)> = order.iter().map(|(group, ix)| (*group, facts[*ix].name.as_str())).collect();
-        assert_eq!(
-            names,
-            vec![
-                (Group::NeedsYou, "roblox"),
-                (Group::Active, "kestrel"),
-                (Group::Active, "comity"),
-                (Group::Idle, "bl3"),
-                (Group::Idle, "sap"),
-                (Group::Idle, "cs2"),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_query_filters_by_fuzzy_name() {
-        let facts = vec![
-            fact("kestrel", Some(0), true, false, false, 0),
-            fact("roblox-warfare", None, false, false, false, 1),
-        ];
-        let order = sheet_order(&facts, "rob");
-        assert_eq!(order, vec![(Group::Idle, 1)]);
-        assert!(sheet_order(&facts, "zzzz").is_empty());
-    }
-
     #[test]
     fn initials_and_hues() {
         assert_eq!(initials("Roblox Warfare 2"), "RW");
@@ -979,6 +824,9 @@ mod tests {
         assert_eq!(initials("_"), "_");
         assert_eq!(hue("kestrel", 8), hue("Kestrel", 8));
         assert!(hue("anything", 8) < 8);
+        // The design's projects take different tiles (frame 7235).
+        let slots: std::collections::HashSet<usize> = ["dove", "blog", "sp-site", "new", "aracari"].iter().map(|name| hue(name, 8)).collect();
+        assert_eq!(slots.len(), 5);
     }
 
     #[test]

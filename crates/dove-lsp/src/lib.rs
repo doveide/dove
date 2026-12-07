@@ -42,7 +42,9 @@ use std::{fmt, sync::Arc, time::Duration};
 pub use client::{ApplyEditRequest, Client, ServerInfo};
 pub use lsp_types;
 pub use position::PositionEncoding;
-pub use server::{Backoff, Connection, LanguageServer, Launcher, ServerConfig, ServerState, spawn_process};
+pub use server::{
+    Backoff, Connection, LanguageServer, Launcher, ServerConfig, ServerState, StderrLog, spawn_process, spawn_process_logged,
+};
 pub use uri::{path_to_uri, uri_to_path};
 
 /// What a server (or its supervisor) reports, in order.

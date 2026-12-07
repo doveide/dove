@@ -3,7 +3,7 @@
 //! background thread, stoppable).
 
 use std::{
-    io::Read,
+    io::{BufRead as _, BufReader, Read},
     process::{Child, Stdio},
     sync::{
         Arc, Mutex,
@@ -55,28 +55,64 @@ fn command(spec: &Command) -> std::process::Command {
 /// Run `spec` to the end (blocking) and collect what it printed. An error
 /// when it could not start.
 pub fn output(spec: &Command) -> Result<Output, String> {
+    output_lines(spec, &mut |_| {}, &|_| {})
+}
+
+/// [`output`], handing each line of stdout to `on_line` and each line of
+/// stderr to `on_error_line` as they are printed (discovery counts what
+/// cargo built, and shows cargo's status lines, while it builds).
+pub fn output_lines(
+    spec: &Command,
+    on_line: &mut dyn FnMut(&str),
+    on_error_line: &(dyn Fn(&str) + Sync),
+) -> Result<Output, String> {
     let mut child = command(spec)
         .spawn()
         .map_err(|err| format!("could not start {}: {err}", spec.display()))?;
-    // Both pipes drain at once, so a chatty stderr can't block stdout.
-    let stderr = child.stderr.take().map(|mut pipe| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            bytes
-        })
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout, stderr) = thread::scope(|scope| {
+        // Both pipes drain at once, so a chatty stderr can't block stdout.
+        let stderr = stderr_pipe.map(|pipe| scope.spawn(move || read_lines(pipe, on_error_line)));
+        let stdout = stdout_pipe.map(|pipe| read_lines(pipe, on_line)).unwrap_or_default();
+        (stdout, stderr.and_then(|reader| reader.join().ok()).unwrap_or_default())
     });
-    let mut stdout = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_end(&mut stdout);
-    }
-    let stderr = stderr.and_then(|reader| reader.join().ok()).unwrap_or_default();
     let success = child.wait().is_ok_and(|status| status.success());
     Ok(Output {
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
         success,
     })
+}
+
+/// Everything `pipe` gives until it closes, each line handed to `on_line`
+/// (without its line break) as it comes. A bare `\r` draws over the line
+/// (cargo's progress bar does): only what follows the last one is the
+/// line, and a bar drawn before it goes first, as a line of its own.
+fn read_lines(pipe: impl Read, mut on_line: impl FnMut(&str)) -> Vec<u8> {
+    let mut reader = BufReader::new(pipe);
+    let mut all = Vec::new();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line).is_ok_and(|read| read > 0) {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim_end();
+        let Some((drawn, kept)) = text.rsplit_once('\r') else {
+            on_line(text);
+            all.append(&mut line);
+            continue;
+        };
+        if let Some(bar) = drawn.rsplit('\r').find(|segment| dove_build::cargo_progress_bar(segment).is_some()) {
+            on_line(bar.trim_end());
+        }
+        // What is left of a bar cleared at the end is no line.
+        if !kept.trim().is_empty() {
+            on_line(kept);
+            all.extend_from_slice(kept.as_bytes());
+            all.push(b'\n');
+        }
+        line.clear();
+    }
+    all
 }
 
 /// A running test command.
@@ -196,4 +232,18 @@ fn forward(events: &mut Vec<TestEvent>, sender: &Sender<TestEvent>) {
 
 fn wait(child: &mut Child) -> bool {
     child.wait().is_ok_and(|status| status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_lines;
+
+    #[test]
+    fn a_bar_drawn_over_a_line_comes_ahead_of_it_and_stays_out_of_the_output() {
+        let pipe = "\r    Building [=>  ] 1/4: dove-git\r                \r   Compiling dove v0.1.0\r\nplain\n";
+        let mut lines = Vec::new();
+        let all = read_lines(pipe.as_bytes(), |line| lines.push(line.to_owned()));
+        assert_eq!(lines, ["    Building [=>  ] 1/4: dove-git", "   Compiling dove v0.1.0", "plain"]);
+        assert_eq!(String::from_utf8(all).unwrap(), "   Compiling dove v0.1.0\nplain\n");
+    }
 }

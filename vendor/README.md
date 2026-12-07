@@ -209,13 +209,13 @@ A redraw marks every view up to the window's root dirty. A tool card's 12px spin
 
 ## gpui-component: popup style (menus and tooltips)
 
-- `gpui-component/src/popup_style.rs` (new, `gpui_component::popup_style::PopupStyle`): a global the host installs (`PopupStyle::install`, dove does it in `theme::apply`) with the look of drawn popup menus and tooltips: glass fill, hairline, backdrop blur, shadows, row and keycap geometry, colours, the entrance and highlight springs, and `draw_native_menus`. Unset, everything below keeps the stock look.
-- `menu/popup_menu.rs`: with a style, `PopupMenu` renders through `render_styled`/`render_styled_item` (so dropdown, tab and context menus all do): a blurred card (radius, padding), 30px rows at radius 8 with a 15px icon slot, nowrap labels (ending in "…" when wider than the menu's widest), one keycap per shortcut part (resolved once per item into `key_chips`), section labels, inset hairline separators, a spring-eased highlight for the hovered or selected row, disabled rows at reduced opacity, and a spring entrance (fade, 6px drop, widening from 94% of the width it measured on its first frame, `natural_width`). `rebuild` resets that state. The hover handler and the submenu layer are factored out (`hover_listener`, `render_submenu_layer`) and shared with the stock path; `render_key_binding` looks bindings up through `find_key_binding`.
+- `gpui-component/src/popup_style.rs` (new, `gpui_component::popup_style::PopupStyle`): a global the host installs (`PopupStyle::install`, dove does it in `theme::apply`) with the look of drawn popup menus and tooltips: glass fill, hairline, backdrop blur, shadows, row geometry, colours, the mono shortcut label, the entrance and highlight springs, and `draw_native_menus`. Unset, everything below keeps the stock look.
+- `menu/popup_menu.rs`: with a style, `PopupMenu` renders through `render_styled`/`render_styled_item` (so dropdown, tab and context menus all do): a blurred card (radius, padding), 30px rows at radius 8 with a 15px icon slot, nowrap labels (ending in "…" when wider than the menu's widest), the shortcut as one mono label (its parts resolved once per item into `key_chips`, joined with spaces), section labels, inset hairline separators, a spring-eased highlight for the hovered or selected row, disabled rows at reduced opacity, and a spring entrance (fade, 6px drop, widening from 94% of the width it measured on its first frame, `natural_width`). `rebuild` resets that state. The hover handler and the submenu layer are factored out (`hover_listener`, `render_submenu_layer`) and shared with the stock path; `render_key_binding` looks bindings up through `find_key_binding`.
 - `menu/menu_item.rs`: `MenuItemElement::bare()` skips its own hover, selected and disabled colours.
 - `kbd.rs`: `Kbd::parts` returns a keystroke's modifiers and key one per entry; `Kbd::format` joins them (same output as before).
 - `native_menu/mod.rs`, `native_menu/fallback.rs`: with `draw_native_menus`, `NativeMenu::show` draws the menu with the fallback `PopupMenu` overlay on every platform instead of the OS menu, and the focused input keeps its selection drawn while the menu has focus (`set_selection_focus`). The fallback's `dead_code` allowances are gone (it is reachable everywhere now).
 - `input/input.rs`: the default input context menu lists Go to Definition and Show Code Actions only when a language server provides them, and gives every item a Lucide icon (`gpui_kit_assets::IconName`).
-- `tooltip.rs`: with a style, `Tooltip` is a small glass card (radius, 5×9 padding, 12px text, hairline, shadow, keycaps, a margin that is the gap to its anchor) and `render_tooltip` uses its fade-and-rise duration and distance. `ManagedTooltipExt` is public, so the host can give any stateful element the trigger-anchored tooltip with `TooltipDefaults`' delay and grace-period switching (`.managed_tooltip(...)`).
+- `tooltip.rs`: with a style, `Tooltip` is a small glass card (radius, 5×9 padding, 12px text, hairline, shadow, its keys as one mono label, a margin that is the gap to its anchor) and `render_tooltip` uses its fade-and-rise duration and distance. `ManagedTooltipExt` is public, so the host can give any stateful element the trigger-anchored tooltip with `TooltipDefaults`' delay and grace-period switching (`.managed_tooltip(...)`).
 - `gpui-base/src/tooltip.rs`: `TooltipOverlay` keeps the view it built for the shown request (`view`) instead of building a new one on every frame of the enter animation.
 
 All marked `// dove patch (popup style)` (or `// dove patch` in `gpui-base/src/tooltip.rs`).
@@ -259,13 +259,17 @@ dove's file pane breadcrumb shows it as `{} Name`. Marked `// dove patch (breadc
 
 ## gpui-base, gpui-component: debug gutter
 
-- `gpui-component/gpui-base/src/input/editor/decorations.rs`: `DebugMarkKind` (`Breakpoint`, `ConditionalBreakpoint`, `Logpoint`, `DisabledBreakpoint`, `UnverifiedBreakpoint`, `ExecutionPointer`, `FramePointer`), `DebugMark { range, kind, color }` and `DebugMarkCollection` (`set`, `clear`, `dispose`, `get`, the marks with their tracked ranges), `InlineValue { range, text, color }` (line breaks become spaces; `with_color`) and `InlineValueCollection` (`set`, `clear`, `dispose`), `DebugLaneClick { line, button, position, modifiers }` and `DebugLaneClickHandler` (`Rc<dyn Fn(&DebugLaneClick, &mut Window, &mut App)>`). `EditorState::create_debug_marks_collection`, `create_inline_values_collection`, `set_debug_lane_click(Option<DebugLaneClickHandler>)` and `set_debug_lane_hover_color(Option<Hsla>)`. Both kinds implement `TrackedDecoration` (empty ranges kept) and are normalized like the other decorations.
+- `gpui-component/gpui-base/src/input/editor/decorations.rs`: `DebugMarkKind` (`Breakpoint`, `ConditionalBreakpoint`, `Logpoint`, `DisabledBreakpoint`, `UnverifiedBreakpoint`, `ExecutionPointer`, `FramePointer`), `DebugMark { range, kind, color }` and `DebugMarkCollection` (`set`, `clear`, `dispose`, `get`, the marks with their tracked ranges), `InlineValue { range, text, color }` (line breaks become spaces; `with_color`) and `InlineValueCollection` (`set`, `clear`, `dispose`), `DebugLaneClick { line, button, position, modifiers, row }` (`row`: the pressed row's piece of the lane in window coordinates, to place a menu or card by the line) and `DebugLaneClickHandler` (`Rc<dyn Fn(&DebugLaneClick, &mut Window, &mut App)>`). `EditorState::create_debug_marks_collection`, `create_inline_values_collection`, `set_debug_lane_click(Option<DebugLaneClickHandler>)` and `set_debug_lane_hover_color(Option<Hsla>)`. Both kinds implement `TrackedDecoration` (empty ranges kept) and are normalized like the other decorations.
 - `input/base/kind.rs`, `input/editor/mod.rs`: `EditorExtras::debug_marks`, `inline_values`, `debug_lane_click`, `debug_lane_hover`; `InputExtras::has_debug_lane` (any debug mark collection, even empty), `debug_marks` and `inline_values` (visible spans), `debug_lane_click`, `debug_lane_hover_color`; cleared and edit-adjusted with the other decorations. `input/mod.rs` exports the types, and `gpui-component/src/input/mod.rs` re-exports them (`gpui_component::input`, `gpui_kit::component::input`).
 - `input/base/element.rs`:
   - `layout_line_numbers` reserves a 14px debug lane right of the numbers and fold icons, left of the decoration strip (or the line number margin), while a debug mark collection exists, and keeps it off the numbers with the line number margin when there are no fold icons; `layout_fold_icons` moves the icons left of it; `debug_lane_offset` places it.
   - `layout_debug_lane` (prepaint, after the input's hitbox): each visible line's rows (folded and wrapped rows map to their buffer line) and an 11px box per mark on its line's first row, vertically centred (x+3; pointers 7×11 at x+5), breakpoints before pointers, culled to the viewport; with a click handler or hover colour, a `Normal` hitbox over the lane.
   - `paint_debug_lane` (after the fold icons): the hover circle (on a line without a breakpoint), then each mark (`paint_debug_mark`: circle; circle with a 5×1.5 `=` pair cut in the gutter background; diamond; 1.5px ring; the ring at 55% opacity; filled triangle; 1.5px triangle outline), a pointing hand, a capture-phase left/right press that stops propagation (no caret move, selection or fold toggle) and calls the handler, and a mouse-move repaint when the hovered line changes.
+  - With a host gutter geometry, an execution or frame pointer draws as a 13px `arrow-right` (shaft and open head, 1.25px stroke, in the mark's colour) 2px after the numbers' column, over the decoration strip, instead of the triangle in the lane (`DebugLaneMark::arrow`, `debug_arrow_path`).
+  - A pointer made `DebugMark::with_chip(color)` (getter `chip`) draws its arrow on a fill of that colour, as tall as the arrow and 2px past each side (`DebugLaneMark::chip`): the design's arrow on a panic's line.
+  - A tooltip (`DebugLaneTooltip`, `Rc<dyn Fn(usize, &Window, &App) -> Option<AnyElement>>`, set with `EditorState::set_debug_lane_tooltip`, read through `InputExtras::debug_lane_tooltip`): in `layout_debug_lane`, while the pointer is over the lane on a line without a breakpoint, the element it builds for that buffer line is kept (`DebugLaneLayout::tooltip`), and prepaint lays it out at its own size and defers it (priority 1, unclipped) 16px right of the hover circle's left edge and 17px below its top. Exported with the other debug gutter types.
   - `layout_inline_values`: each visible line's values joined by three spaces in insertion order, shaped in the editor's font, italic, at 12px (each in its colour, else `muted_foreground`), 18px after the line's last glyph on its last wrapped row; painted after the text, clipped to the text area. `layout_line_annotations` takes them and puts a line's pill 18px after its values.
+  - A value made `InlineValue::with_background(color)` (getter `background`) draws on a chip instead: upright at 11.5px, on a 15px-high fill of that colour with a 4px radius and 6px padding each side, centred on the row; the annotation pill moves past the chip's full width.
   - Tests: the lane is reserved only while a collection exists; marks track an inserted line and pointers draw last; a press on the lane reports its buffer line (with a fold above) and keeps the cursor and the fold; inline values follow the line end and push the annotation pill after them. gpui-base's manifest has no dev-dependencies and the workspace enables no `test-support`, so `cargo test -p gpui-base` from the root does not build its tests; they run from a scratch package outside the workspace whose `[lib] path` is `vendor/gpui-component/gpui-base/src/lib.rs`, with gpui-base's dependencies, the dev-dependencies `indoc = "2"` and `gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }`, the `[patch.crates-io]` of `gpui-pre`/`gpui-pre-windows` and an empty `[workspace]`: `cargo test --features test-support --lib`.
 
 Marked `// dove patch (debug gutter)`.
@@ -293,6 +297,12 @@ dove closes every pane through one path (`Workspace::close_panel`): the pane's `
 - `gpui-component/gpui-base/src/dock/dock_area.rs`: `DockAreaRenderer::render_empty_center(root, window, cx) -> Option<AnyElement>` (default `None`), which `DockArea::render` draws in place of the centre's root split while the centre holds no visible panel. `root` is the centre's root split, the node a panel dropped there is inserted beside.
 
 dove's skin draws its empty canvas line there and takes a dragged tab dropped on it into the centre. Marked `// dove patch (empty centre)`.
+
+## gpui-base, gpui-component: dock arrangement
+
+- `gpui-component/gpui-base/src/dock/dock_area.rs`: `DockArrangement { bottom_beside, bottom_maximized, closed_bottom_strip }`, read and set with `DockArea::arrangement` / `set_arrangement` and handed to renderers on `DockContext::arrangement`. With `bottom_beside` the centre's column is a row and the bottom dock's size is a width; with `bottom_maximized` (and the bottom dock open) the centre is not drawn and the bottom dock fills its column; without `closed_bottom_strip` a closed bottom dock takes no room (default: the 29px strip, as before). Exported from `gpui-base/src/dock/mod.rs` and `gpui-component/src/dock/mod.rs`.
+
+dove's Code view uses it for Settings › Layout's "Bottom panel sits right of the editor", the bottom panel's maximize (frame "Code tab · panes: resize, hide, split and move") and a bottom panel hidden without a strip. Marked `// dove patch (dock arrangement)`.
 
 ## gpui-base, gpui-component: hover cards
 
@@ -323,6 +333,76 @@ The editor's completion works like VS Code's suggest widget: the provider is ask
 - Tests: the scorer (camelCase and word starts, prefix before scattered matches, exact case, `sortText` ties, highlights in multibyte labels, preselect and recent picks), the position maps, the session (refiltering without asking again, incomplete lists asked again, the request going out after the edit is reported, deleting the word or moving away, commit characters, recent picks, resolving once, edits following the typed word, resolved edits shifted once, accepting before the resolve), the snippet parser and session (nesting, escapes, choices, mirrors, transforms, `$0` at the end, Tab and Shift+Tab, ranges after typing, nested snippets, multiple carets, one undo step), in `completion_filter.rs`, `completions.rs`, `snippet.rs`, `snippet_session.rs` and `base/state.rs`; `completion_rows.rs`, and in `src/input/overlay.rs` Tab accepting the highlighted item once. gpui-base's run from the scratch package described under "debug gutter"; gpui-component's from a scratch package outside the workspace made from its manifest (`[lib] path` into a copy of the upstream layout: `crates/component/src` and `crates/base/src` copied from `vendor/`, `crates/assets`, `examples/fixtures` and `themes` from the gpui-component checkout at the root's rev, which its `include_bytes!`/fixtures read), the `gpui-base` dependency at `vendor/gpui-component/gpui-base`, the same dev-dependencies and `[patch.crates-io]`, the root's `Cargo.lock` and `.cargo/config.toml`, `cargo +1.99.1-x86_64-pc-windows-msvc test --offline --features test-support --lib`.
 
 dove's side (`crates/dove-lsp/src/client.rs` capabilities, `completionItem/resolve` and `itemDefaults`; `crates/dove/src/lsp.rs` resolve, commands, `allCommitCharacters` and the open documents' words; Ctrl+Space in `crates/dove/src/actions.rs`) is ordinary dove code. Marked `// dove patch (completion)`.
+
+## gpui-base, gpui-component: line gaps
+
+- `gpui-component/gpui-base/src/input/editor/line_gaps.rs` (new): `LineGap { line, height, render }`, room above a buffer line for an element the application draws there, and `GapRows`, the gaps placed on a frame's display rows (`upto`, `row_at`, `total`).
+- `input/base/state.rs`: `EditorState::set_line_gaps(Vec<LineGap>)` replaces the gaps; `refresh_gap_rows` places them each frame (a gap with no height is kept: it moves no line and its element floats over the lines below, as the debugger's panic card); scrolling and the content height count them.
+- `input/editor/display_map/text_wrapper.rs`: each `LineLayout` carries its own `gap`, so hit testing, carets, selections and wrapped rows measure past it without knowing about it; a point in a gap is on the line's first row.
+- `input/base/element.rs`: rows are laid out with the gaps between them (line numbers, fold icons, the debug lane, inline values, annotations, folded-line marks, the visible-row range); each visible gap's element is prepainted across the editor's whole width, its horizontal paddings and gutter included, above the text. `input/editor/indent.rs`: indent guides skip the gaps. `input/mod.rs` and `gpui-component/src/input/mod.rs` export the types.
+
+dove's file panes draw an agent's change in them (the "Worker changed 4 lines here" bar and the lines it removed, struck through), Ctrl+I's change, and the file on disk while comparing (`crates/dove/src/panes/file/`). Marked `// dove patch (line gaps)`.
+
+## gpui-base: fold here
+
+- `gpui-component/gpui-base/src/input/editor/display_map/fold_map.rs`: `candidate_around(line)`, the start of the innermost fold candidate holding a buffer line; `display_map.rs`: `DisplayMap::fold_start_around`.
+- `input/base/state.rs`: `EditorState::toggle_fold_around(line)` folds that range, or unfolds it when folded; `false` when no range holds the line.
+
+dove's editor binds it to Ctrl Shift [ and the line-number menu's Fold. Marked `// dove patch (fold here)`.
+
+## gpui-base, gpui-component: editor gutter
+
+- `gpui-component/gpui-base/src/input/editor/gutter_geometry.rs` (new): `GutterGeometry { min_column, number_left, number_right, lane_left, text_gap }`, a gutter laid out to the host's numbers: right-aligned numbers in a column at least `min_column` wide, the decoration strip after it, then `text_gap` to the text; the debug lane at `lane_left`; no fold icons (folding stays on its keys). `columns()` and `number_digits()` with tests.
+- `input/base/state.rs`: `line_number_text_size(size)` (numbers smaller than the text), `set_gutter_geometry(Option<GutterGeometry>)` and its getter `gutter_geometry()` (the Run view places a breakpoint's menu by the debug lane), `set_padding_top(Option<Pixels>)` (room above the first line instead of what the input's size gives) and `set_scrollbar_track(Option<(width, right)>)` (where the host's scrollbar draws its track, for the overview ruler's marks).
+- `input/base/state.rs` + `element.rs`: `set_bright_line_numbers(Option<Vec<usize>>)`: those lines' numbers are drawn in the active line number colour instead of the cursor line's (dove lights the working agent's caret line, as every editor frame lights L44).
+- `input/base/element.rs`: `layout_line_numbers` returns the geometry's text x; numbers are painted right-aligned at the column's end; decoration-strip bars are full height and square; the debug lane sits at `lane_left`; overview-ruler marks are drawn on the host's track at its full width.
+- `input/editor/highlighting.rs`: `editor_line_number` / `editor_active_line_number` theme colours; `gpui-component/src/input/input.rs` passes them. `input/mod.rs` and `gpui-component/src/input/mod.rs` export `GutterGeometry`, `EditorScrollbarContext` and `EditorScrollbarRenderer`.
+- `gpui-component/editor-gutter.patch` holds the whole dove patch of gpui-base's and gpui-component's input (editor) code, their Cargo.tomls and the go highlights against upstream gpui-component@39ab849, to re-apply on an update (regenerated with `git diff --no-index` of the upstream and vendored trees).
+
+dove's file panes set it (`crates/dove/src/panes/file/gutter.rs`): a 44px column with 12px right padding, the 3px role bar, code at 57px, 4px top padding, a 6px scrollbar track 2px from the right. Marked `// dove patch (editor gutter)`.
+
+## gpui-base: match chips
+
+- `gpui-component/gpui-base/src/input/editor/decorations.rs`: `RangeDecorationStyle::Chip { height, radius }`, a fill drawn as one rounded box per row piece of the range, `height` tall and centred on the row.
+- `input/base/element.rs`: `layout_range_decorations` lays it out; `rounded_box` builds the path.
+
+dove's find bar marks its matches with it, 18px tall with radius 3 as "Editor · more interactions" draws them (`crates/dove/src/panes/file/find.rs`). Marked `// dove patch (match chips)`.
+
+## gpui-base: line selection
+
+- `gpui-component/gpui-base/src/input/base/element.rs`: under a gutter geometry, the lines a selection covers whole (from their start through their line break) are one band across the whole editor, gutter included (`layout_whole_lines`); the partial lines before and after are drawn as before.
+
+dove's code editor draws a selection of whole lines that way ("Dove IDE · Code view", lines 46-48). Marked `// dove patch (line selection)`.
+
+## gpui-base: hover chip
+
+- `gpui-component/gpui-base/src/input/base/state.rs`: `EditorState::{set_hover_highlight, hover_highlight}`, whether the editor lights the symbol its hover is about (on by default).
+- `input/base/element.rs`: `layout_hover_highlight` draws nothing when it is off.
+
+dove's code editor turns it off: its hover card draws the word as a rounded chip, 18px tall and 1px wider than the word on each side, as "Dove IDE · Hover on a symbol" does (`crates/dove/src/chrome/hover_card/mod.rs`, `CardAnchor`). Marked `// dove patch (hover chip)`.
+
+## gpui-component: popup gap
+
+- `gpui-component/src/input/input.rs`: a code editor's frame lays its children out without the input's 6px gap. An open popup (the completion menu) is an in-flow child of that frame, and the gap before it made the editor 6px narrower while the menu was open (its right edge, change bars and scrollbar moved left). Marked `// dove patch (popup gap)`.
+
+## gpui-component: completion look
+
+- `gpui-component/src/input/popovers/completion_menu.rs`: `CompletionLook` (background, border, shadow, radius, width, the selected row, label/detail/kind colours, the docs band's colours, the UI font, and `nudge`: margins that move the menu from its caret point), read as a global the app sets; without one the menu follows the theme. With it: 12 rows of 24px with a 1px gap in a 5px inset, and the highlighted item's documentation (its first paragraph) in a band under the rows.
+- `popovers/completion_rows.rs`: `kind_word(kind)`, the word a row shows for its kind ("method", "field", at most six letters), tested. `popovers/mod.rs` and `input/mod.rs` export `CompletionLook`.
+
+dove installs it from its theme (`panes::file::install_completion_look`), drawn as "Typing: completions and AI suggestion". Marked `// dove patch (completion look)`.
+
+## gpui-base, gpui-component: inline hint
+
+- `gpui-component/gpui-base/src/input/editor/lsp/completions.rs`: `InlineCompletionHint { ghost, key, key_font, key_text, key_background, label, label_font, label_text }` and `EditorState::set_inline_completion_hint(Option<…>)`; the inline suggestion shows beside the completion menu too (only the code-action menu holds it back).
+- `input/base/kind.rs`, `input/editor/mod.rs`: `InputModeKind::inline_completion_hint`, kept in `EditorExtras::inline_hint`.
+- `input/base/element.rs`: the ghost text in the hint's colour, then "Tab accept" after it with the key in a small box. `input/editor/indent.rs`: Tab takes the suggestion first and closes the completion menu beside it. `input/mod.rs` and `gpui-component/src/input/mod.rs` export the type.
+
+dove's AI suggestion (`crates/dove/src/lsp/suggest.rs`) uses it. Marked `// dove patch (inline hint)`.
+
+## gpui-component: Go's `nil`
+
+- `gpui-component/src/highlighter/languages/go/highlights.scm`: `nil` is highlighted as a keyword, as dove's design colours it. Marked `; dove patch (go nil)`.
 
 ## gpui-pre: frame and entity counters
 
@@ -363,6 +443,20 @@ dove's confirmation card (`crates/dove/src/chrome/confirm.rs`) blocks tooltips w
 - `gpui-component/src/menu/popup_menu.rs`, `menu/mod.rs`: the menu's key context, crate-visible as `menu::POPUP_MENU_CONTEXT`.
 
 Without it a button with a tooltip and a menu (the top strip's bell) showed its tooltip over its own open menu once the pointer came back to it, and a right-click menu opened under a tooltip already showing. Marked `// dove patch (menu holds tooltips)`.
+
+## gpui-component, gpui-base: tooltip alignment
+
+- `gpui-base/src/tooltip.rs`: `TooltipRequest::with_align(Align)` and `TooltipPositioner::align(Align)` hand the shared `Positioner`'s alignment along the chosen side (start, centre, end) to the tooltip; unset, it stays centred on its trigger.
+- `gpui-component/src/tooltip.rs`: `ManagedTooltipExt::managed_tooltip_aligned(placement, align, build)` (and `managed_tooltip_full`, which `managed_tooltip_with` now calls with no alignment).
+
+The design's Stop tooltip over the agents panel's send button sits right-aligned to the button; centred, the window edge pushed it in elsewhere. Marked `// dove patch (tooltip align)`.
+
+## gpui-component: an input's placeholder colour
+
+- `gpui-component/src/input/input.rs`: `Input::placeholder_color(color)` paints that input's placeholder in `color` instead of the theme's muted foreground (it sets the projected `muted_foreground`, which a single-line input uses for nothing else).
+- `gpui-component/src/input/textarea.rs`: `Textarea::placeholder_color(color)` passes the same colour to the input it renders (a textarea's ghost text of an inline suggestion takes it too).
+
+The design greys some placeholders more than others (the sidebar Search's "Replace" and file filters are `#636366`, its Outline's "Filter symbols" `#8e8e93`); the theme has one muted colour for every input. Marked `// dove patch (placeholder colour)`.
 
 ## gpui-component: a button's own hover style
 

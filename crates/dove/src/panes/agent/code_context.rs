@@ -1,27 +1,23 @@
 //! A prompt about code: the question, and the code it carries as typed
 //! parts.
 //!
-//! The editor's Ask actions (hover › Ask Flock, a problem's Explain, the
-//! quick fix's Explain, Ask about the selection) build their message from
-//! [`Part`]s: the question as text, the language server's declaration, the
-//! lines of a file. The model gets [`text`] of them, the markdown dove always
-//! sent; the chat shows the question with the code folded into chips.
+//! The editor's Ask actions (hover › Ask AI, a problem's Explain, the
+//! quick fix's Explain, Ask about the selection) and the chat box's quotes
+//! build their message from [`Part`]s: the question as text, the language
+//! server's declaration, the lines of a file. The model gets [`text`] of
+//! them, the markdown dove always sent.
 //!
 //! That text is what the chat history keeps, so [`parse`] reads the same
-//! parts back from a user message (live, after `/resume` and restore, and
-//! for messages saved before): the declaration and "Lines a-b of `path`:"
-//! blocks, and a fence right after a "`path:a-b`:" that names its lines.
-//! Any other fenced block is a [`Part::Code`], drawn as a code block rather
-//! than as raw markdown; the rest stays text.
+//! parts back from a user message: the declaration and "Lines a-b of
+//! `path`:" blocks, and a fence right after a "`path:a-b`:" that names its
+//! lines. Any other fenced block is a [`Part::Code`]; the rest stays text.
+//! [`sent`] turns them back into the words and the quotes, which the chat
+//! shows as chips.
 
 use std::ops::Range;
 
-use super::prose::{fence_closes, fence_open};
-
 /// What leads the declaration's fence.
 const DECLARATION_LABEL: &str = "\nThe language server's declaration:\n\n";
-/// Lines of a long block shown before "Show all".
-pub(crate) const SHOWN_LINES: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
@@ -123,29 +119,6 @@ impl Part {
             }
         }
     }
-
-    /// A declaration's or excerpt's code, or a block's.
-    pub(crate) fn code(&self) -> Option<&str> {
-        match self {
-            Part::Text(_) => None,
-            Part::Declaration { code, .. } | Part::Code { code, .. } => Some(code),
-            Part::Lines(excerpt) => Some(&excerpt.code),
-        }
-    }
-
-    pub(crate) fn language(&self) -> &str {
-        match self {
-            Part::Text(_) => "",
-            Part::Declaration { language, .. } | Part::Code { language, .. } => language,
-            Part::Lines(excerpt) => &excerpt.language,
-        }
-    }
-
-    /// Folded into a chip under the question (the declaration, lines of a
-    /// file), rather than drawn where it is.
-    pub(crate) fn is_context(&self) -> bool {
-        matches!(self, Part::Declaration { .. } | Part::Lines(_))
-    }
 }
 
 /// The message the model gets for `parts`.
@@ -157,14 +130,34 @@ pub(crate) fn text(parts: &[Part]) -> String {
     out
 }
 
+/// What a quote in the chat box holds: its chip and the words the agent
+/// gets before it follow from it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// Lines of a file.
+    #[default]
+    File,
+    /// A terminal's last output; the excerpt's `path` names what ran
+    /// ("cargo check").
+    Output,
+    /// The problems the editor reports, one a line.
+    Problems,
+    /// The code of the symbol called this, lines of its file.
+    Symbol(String),
+    /// The language server's declaration of what an editor Ask was about.
+    Declaration,
+}
+
 /// Lines picked in a diff to ask an agent about: lines of a file as a change
 /// left it, or as they were before it (lines the change removed, which the
-/// file no longer holds).
+/// file no longer holds). Also a terminal's output, the problems, or a
+/// symbol's code put in the chat box ([`Source`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Quote {
     pub excerpt: Excerpt,
     /// The lines are the file's before the change.
     pub before: bool,
+    pub source: Source,
 }
 
 impl Quote {
@@ -186,18 +179,44 @@ impl Quote {
                 labelled: !before,
             },
             before,
+            source: Source::File,
         })
     }
 
+    /// `text` that something other than a file gave (`source`, named by
+    /// `name`: the command that printed it).
+    pub(crate) fn text(name: &str, text: &str, source: Source) -> Self {
+        let code = text.trim_end_matches('\n');
+        Self {
+            excerpt: Excerpt {
+                path: name.to_owned(),
+                first: 1,
+                last: code.lines().count().max(1),
+                language: String::new(),
+                code: code.to_owned(),
+                marked: None,
+                labelled: false,
+            },
+            before: false,
+            source,
+        }
+    }
+
     /// As the agent gets it: "Lines a-b of `path`:" and the lines, or for
-    /// removed ones "Before the change, `path:a-b`:".
+    /// removed ones "Before the change, `path:a-b`:"; a terminal's output,
+    /// the problems and a symbol say what they are.
     pub(crate) fn parts(&self) -> Vec<Part> {
-        let lines = Part::Lines(self.excerpt.clone());
-        if self.before {
-            let Excerpt { path, first, last, .. } = &self.excerpt;
-            vec![Part::Text(format!("\nBefore the change, `{path}:{first}-{last}`:\n\n")), lines]
-        } else {
-            vec![lines]
+        let Excerpt { path, first, last, language, code, .. } = &self.excerpt;
+        let block = |language: &str| Part::Code { language: language.to_owned(), code: code.clone() };
+        match &self.source {
+            Source::Output => vec![Part::Text(format!("\nThe last output of `{path}` in the terminal:\n\n")), block("text")],
+            Source::Problems => vec![Part::Text("\nThe problems the editor reports:\n\n".into()), block("text")],
+            Source::Symbol(name) => vec![Part::Text(format!("\n`{name}`, lines {first}-{last} of `{path}`:\n\n")), block(language)],
+            Source::File if self.before => {
+                vec![Part::Text(format!("\nBefore the change, `{path}:{first}-{last}`:\n\n")), Part::Lines(self.excerpt.clone())]
+            }
+            Source::File => vec![Part::Lines(self.excerpt.clone())],
+            Source::Declaration => vec![Part::Declaration { language: language.clone(), code: code.clone() }],
         }
     }
 }
@@ -211,6 +230,84 @@ pub(crate) fn with_quotes(mut typed: String, quotes: &[Quote]) -> String {
         typed.push_str(&text(&quote.parts()));
     }
     typed
+}
+
+/// What a line before a quote's code says it is, as [`Quote::parts`] wrote it.
+enum Lead {
+    Output(String),
+    Problems,
+    Symbol { name: String, path: String, first: usize, last: usize },
+    Before,
+}
+
+/// `text` split before its last line when that line is a quote's lead
+/// ("The last output of `cargo check` in the terminal:"): the words before
+/// it and what it leads.
+fn lead_in(text: &str) -> Option<(&str, Lead)> {
+    let trimmed = text.trim_end_matches('\n');
+    let start = trimmed.rfind('\n').map_or(0, |ix| ix + 1);
+    let line = &trimmed[start..];
+    let lead = if line == "The problems the editor reports:" {
+        Lead::Problems
+    } else if let Some(name) = line.strip_prefix("The last output of `").and_then(|rest| rest.strip_suffix("` in the terminal:")) {
+        Lead::Output(name.to_owned())
+    } else if let Some(file) = line.strip_prefix("Before the change, `").and_then(|rest| rest.strip_suffix("`:")) {
+        file_ref(file)?;
+        Lead::Before
+    } else {
+        let (name, rest) = line.strip_prefix('`')?.split_once("`, lines ")?;
+        let (range, path) = rest.strip_suffix("`:")?.split_once(" of `")?;
+        let (first, last) = range.split_once('-')?;
+        Lead::Symbol { name: name.to_owned(), path: path.to_owned(), first: first.parse().ok()?, last: last.parse().ok()? }
+    };
+    Some((&text[..start], lead))
+}
+
+/// A sent message read back as it was put together: the words typed, and
+/// the quotes [`with_quotes`] put under them (lines of a file, a
+/// terminal's output, the problems, a symbol, a declaration), so the chat
+/// shows each as a chip rather than as its code. A block the words
+/// themselves held stays in the words.
+pub(crate) fn sent(text: &str) -> (String, Vec<Quote>) {
+    let parts = parse(text);
+    let mut said = String::new();
+    let mut quotes = Vec::new();
+    let mut lead = None;
+    for (ix, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(text) => {
+                let quoted = matches!(parts.get(ix + 1), Some(Part::Code { .. } | Part::Lines(_)));
+                match quoted.then(|| lead_in(text)).flatten() {
+                    Some((words, found)) => {
+                        said.push_str(words);
+                        lead = Some(found);
+                    }
+                    None => said.push_str(text),
+                }
+            }
+            Part::Lines(excerpt) => quotes.push(Quote {
+                excerpt: Excerpt { marked: None, ..excerpt.clone() },
+                before: matches!(lead.take(), Some(Lead::Before)),
+                source: Source::File,
+            }),
+            Part::Declaration { language, code } => quotes.push(Quote {
+                excerpt: Excerpt { language: language.clone(), ..Quote::text("declaration", code, Source::Declaration).excerpt },
+                before: false,
+                source: Source::Declaration,
+            }),
+            Part::Code { language, code } => match lead.take() {
+                Some(Lead::Output(name)) => quotes.push(Quote::text(&name, code, Source::Output)),
+                Some(Lead::Problems) => quotes.push(Quote::text("Problems", code, Source::Problems)),
+                Some(Lead::Symbol { name, path, first, last }) => quotes.push(Quote {
+                    excerpt: Excerpt { path, first, last, language: language.clone(), code: code.clone(), marked: None, labelled: false },
+                    before: false,
+                    source: Source::Symbol(name),
+                }),
+                Some(Lead::Before) | None => part.write(&mut said),
+            },
+        }
+    }
+    (said.trim().to_owned(), quotes)
 }
 
 /// Mark in each excerpt the line the question names (`used at
@@ -243,6 +340,20 @@ fn mark(parts: &mut [Part]) {
 fn marked(mut parts: Vec<Part>) -> Vec<Part> {
     mark(&mut parts);
     parts
+}
+
+/// A fence opener: its character, its length and its info string.
+fn fence_open(line: &str) -> Option<(char, usize, &str)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = trimmed.chars().take_while(|c| *c == marker).count();
+    (len >= 3).then(|| (marker, len, trimmed[len..].trim()))
+}
+
+/// Whether `line` closes a fence opened by `len` of `marker`.
+fn fence_closes(line: &str, marker: char, len: usize) -> bool {
+    let trimmed = line.trim();
+    trimmed.len() >= len && trimmed.chars().all(|c| c == marker)
 }
 
 /// The parts of a user message: see the module docs.
@@ -407,84 +518,6 @@ pub(crate) fn inlines(line: &str) -> Vec<Inline<'_>> {
     out
 }
 
-/// clangd's scope line leading a declaration (`// In main`,
-/// `// In namespace render`): the scope, and the code after it.
-pub(crate) fn declaration_scope(code: &str) -> (Option<&str>, &str) {
-    let (first, rest) = code.split_once('\n').unwrap_or((code, ""));
-    let scope = first
-        .trim()
-        .strip_prefix("// In namespace ")
-        .or_else(|| first.trim().strip_prefix("// In "))
-        .map(str::trim)
-        .filter(|scope| !scope.is_empty());
-    match scope {
-        Some(scope) => (Some(scope), rest),
-        None => (None, code),
-    }
-}
-
-/// Where the symbol a declaration is for is used: the question's first
-/// `path:line`, and the column of the symbol's name (its first inline code
-/// that names no file, the last segment of a qualified name) on that line of
-/// the excerpt from the same file. Opening there and going to its definition
-/// lands on the declaration.
-pub(crate) fn usage(parts: &[Part]) -> Option<FileRef> {
-    let inlines: Vec<Inline> = parts
-        .iter()
-        .filter_map(|part| match part {
-            Part::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .flat_map(|text| text.lines().flat_map(inlines))
-        .collect();
-    let mut place = inlines.iter().find_map(|inline| match inline {
-        Inline::File(file) if file.last.is_none() => Some(file.clone()),
-        _ => None,
-    })?;
-    if place.col > 0 {
-        return Some(place);
-    }
-    let name = inlines.iter().find_map(|inline| match inline {
-        Inline::Code(code) => Some(*code),
-        _ => None,
-    });
-    let name = name.and_then(|name| name.rsplit([':', '.']).next()).filter(|name| !name.is_empty());
-    let line = parts.iter().find_map(|part| match part {
-        Part::Lines(excerpt) if excerpt.path == place.path && (excerpt.first..=excerpt.last).contains(&place.line) => {
-            excerpt.code.split('\n').nth(place.line - excerpt.first)
-        }
-        _ => None,
-    });
-    if let (Some(name), Some(line)) = (name, line) {
-        place.col = word_at(line, name).map_or(0, |ix| line[..ix].chars().count() + 1);
-    }
-    Some(place)
-}
-
-/// The byte offset of `word` standing alone in `line`.
-fn word_at(line: &str, word: &str) -> Option<usize> {
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    line.match_indices(word).map(|(ix, _)| ix).find(|&ix| {
-        let before = line[..ix].chars().next_back().is_none_or(|c| !is_word(c));
-        let after = line[ix + word.len()..].chars().next().is_none_or(|c| !is_word(c));
-        before && after
-    })
-}
-
-/// The rows of a block of `count` lines shown before "Show all": all of a
-/// short one; [`SHOWN_LINES`] of a long one, from the top unless that
-/// leaves out `marked` (0-based), then around it.
-pub(crate) fn shown_rows(count: usize, marked: Option<usize>, all: bool) -> Range<usize> {
-    if all || count <= SHOWN_LINES {
-        return 0..count;
-    }
-    let start = match marked {
-        Some(marked) if marked >= SHOWN_LINES => marked.saturating_sub(SHOWN_LINES / 2).min(count - SHOWN_LINES),
-        _ => 0,
-    };
-    start..start + SHOWN_LINES
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,26 +664,6 @@ mod tests {
         assert_eq!(inlines("an `` a`b `` and `open"), [Inline::Plain("an "), Inline::Code("a`b"), Inline::Plain(" and `open")]);
     }
 
-    #[test]
-    fn the_declaration_opens_at_the_name_where_it_is_used() {
-        let usage = usage(&hover_parts()).unwrap();
-        assert_eq!((usage.path.as_str(), usage.line, usage.col), ("tests/queue_test.cpp", 6, 19));
-        assert_eq!(declaration_scope("// In main\nrender::Queue queue"), (Some("main"), "render::Queue queue"));
-        assert_eq!(declaration_scope("// In namespace render\nclass Queue {}"), (Some("render"), "class Queue {}"));
-        assert_eq!(declaration_scope("class Queue {}"), (None, "class Queue {}"));
-    }
-
-    #[test]
-    fn long_blocks_show_twelve_lines_with_the_marked_one() {
-        assert_eq!(shown_rows(9, Some(4), false), 0..9);
-        assert_eq!(shown_rows(12, None, false), 0..12);
-        assert_eq!(shown_rows(30, None, false), 0..12);
-        assert_eq!(shown_rows(30, Some(11), false), 0..12);
-        assert_eq!(shown_rows(30, Some(20), false), 14..26);
-        assert_eq!(shown_rows(30, Some(29), false), 18..30);
-        assert_eq!(shown_rows(30, Some(20), true), 0..30);
-    }
-
     const FILE: &str = "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}\n\nfn main() {}\n";
 
     #[test]
@@ -673,12 +686,35 @@ mod tests {
     #[test]
     fn removed_lines_say_they_are_from_before_the_change() {
         let quote = Quote::of("src/area.rs", FILE, 1..2, true, "rust").unwrap();
-        let sent = with_quotes(String::new(), std::slice::from_ref(&quote));
-        assert_eq!(sent, "\nBefore the change, `src/area.rs:2-2`:\n\n```rust\n    w * h\n```\n");
-        assert_eq!(parse(&sent), [Part::Text("\nBefore the change, `src/area.rs:2-2`:\n\n".into()), Part::Lines(quote.excerpt.clone())]);
-        // Several quotes follow one another, each under its own label.
+        let message = with_quotes(String::new(), std::slice::from_ref(&quote));
+        assert_eq!(message, "\nBefore the change, `src/area.rs:2-2`:\n\n```rust\n    w * h\n```\n");
+        assert_eq!(parse(&message), [Part::Text("\nBefore the change, `src/area.rs:2-2`:\n\n".into()), Part::Lines(quote.excerpt.clone())]);
+        // Several quotes follow one another, each under its own label, and
+        // the chat reads them back as chips under the words.
         let after = Quote::of("src/area.rs", FILE, 4..5, false, "rust").unwrap();
         let both = with_quotes("Keep this?".into(), &[quote.clone(), after.clone()]);
-        assert_eq!(parse(&both).iter().filter(|part| part.is_context()).collect::<Vec<_>>(), [&Part::Lines(quote.excerpt), &Part::Lines(after.excerpt)]);
+        assert_eq!(sent(&both), ("Keep this?".to_string(), vec![quote, after]));
+    }
+
+    #[test]
+    fn a_message_reads_back_as_its_words_and_the_quotes_it_carried() {
+        let output = Quote::text("cargo check", "error[E0308]\n  --> src/a.rs:3\n", Source::Output);
+        let problems = Quote::text("Problems", "src/a.rs:3 error mismatched types", Source::Problems);
+        let symbol = Quote {
+            excerpt: Excerpt { path: "src/area.rs".into(), first: 1, last: 3, language: "rust".into(), code: "fn area(w: u32, h: u32) -> u32 {\n    w * h\n}".into(), marked: None, labelled: false },
+            before: false,
+            source: Source::Symbol("area".into()),
+        };
+        let lines = Quote::of("src/area.rs", FILE, 4..5, false, "rust").unwrap();
+        let quotes = vec![output, problems, symbol, lines];
+        assert_eq!(sent(&with_quotes("Why does this fail?".into(), &quotes)), ("Why does this fail?".to_string(), quotes));
+        // A block typed in the words stays in them; plain words are all words.
+        let typed = "Is this right?\n\n```rust\nlet a = 1;\n```\n";
+        assert_eq!(sent(typed), (typed.trim().to_string(), vec![]));
+        assert_eq!(sent("just words"), ("just words".to_string(), vec![]));
+        // An editor Ask's declaration is a chip too.
+        let (said, quotes) = sent(&text(&hover_parts()));
+        assert_eq!(said, "Explain `queue` (local), used at `tests/queue_test.cpp:6`.");
+        assert_eq!(quotes.iter().map(|quote| quote.source.clone()).collect::<Vec<_>>(), [Source::Declaration, Source::File]);
     }
 }

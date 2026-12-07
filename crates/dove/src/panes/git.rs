@@ -1,7 +1,7 @@
 //! The git panel: branch, staged and unstaged files with per-file stage and
 //! unstage, and a commit box.
 
-use std::{path::PathBuf, rc::Rc};
+use std::path::PathBuf;
 
 use dove_git::{ChangeKind, FileStatus, LineStat};
 use gpui_kit::assets::IconName;
@@ -19,8 +19,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{COMMIT_CONTEXT, CommitStaged, OpenGitGraph},
-    panes::{HOVER_EASE, PaneDeps, Tool, Tools, ease, ease_id, git_color},
+    actions::{COMMIT_CONTEXT, CommitStaged},
+    panes::{HOVER_EASE, PaneDeps, ease, ease_id, git_color},
     project::NoticeLevel,
     theme::tokens,
     workspace::notify,
@@ -47,16 +47,10 @@ pub struct GitPanel {
     /// The section header under the pointer, which shows its bulk action.
     hovered_header: Option<&'static str>,
     task: Option<Task<()>>,
-    tools: Tools,
     _subscriptions: Vec<Subscription>,
 }
 
 impl GitPanel {
-    /// The git graph and Refresh, for the header.
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.tools
-    }
-
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -64,27 +58,6 @@ impl GitPanel {
                 .placeholder("Commit message")
         });
         let subscriptions = vec![cx.observe(&deps.project, |_, _, cx| cx.notify())];
-        let project = deps.project.clone();
-        let tools: Tools = Rc::new([
-            Tool {
-                id: "git-graph",
-                icon: IconName::GitCommitHorizontal,
-                label: concat!("Git graph & stacks (", crate::actions::secondary_name!(), "+Alt+G)"),
-                run: Box::new(|window, cx| window.dispatch_action(Box::new(OpenGitGraph), cx)),
-            },
-            Tool {
-                id: "git-open-pr",
-                icon: IconName::GitPullRequest,
-                label: "Open pull request",
-                run: Box::new(|window, cx| window.dispatch_action(Box::new(crate::github::NewPullRequest), cx)),
-            },
-            Tool {
-                id: "git-refresh",
-                icon: IconName::RefreshCw,
-                label: "Refresh",
-                run: Box::new(move |_, cx| project.update(cx, |project, cx| project.refresh_git(cx))),
-            },
-        ]);
         Self {
             deps,
             focus_handle: cx.focus_handle(),
@@ -94,7 +67,6 @@ impl GitPanel {
             hovered: None,
             hovered_header: None,
             task: None,
-            tools,
             _subscriptions: subscriptions,
         }
     }

@@ -70,8 +70,6 @@ pub enum AgentStackEvent {
     /// bounds (window coordinates). `logo` is the session whose logo was
     /// under the click.
     Open { bounds: Bounds<Pixels>, logo: Option<EntityId> },
-    /// The stack moved while pressed (its popover is open): re-anchor it.
-    Moved(Bounds<Pixels>),
 }
 
 /// A logo in one of the visible slots, snapshotted so it can still be drawn
@@ -95,8 +93,6 @@ struct Pulse {
 
 pub struct AgentStack {
     store: Entity<AgentStore>,
-    /// The popover is open: drawn with the pressed tint.
-    pressed: bool,
     hovered: bool,
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The visible logos last frame, in slot order.
@@ -140,11 +136,10 @@ impl AgentStack {
                 );
                 cx.notify();
             }
-            AgentStoreEvent::ChatDeleted(_) => {}
+            AgentStoreEvent::ChatDeleted => {}
         });
         let mut stack = Self {
             store,
-            pressed: false,
             hovered: false,
             bounds: Rc::default(),
             shown: Vec::new(),
@@ -162,20 +157,6 @@ impl AgentStack {
         };
         stack.observe_sessions(cx);
         stack
-    }
-
-    /// Draw the stack pressed while its popover is open. While pressed, the
-    /// stack reports [`AgentStackEvent::Moved`] when the bar relays it out.
-    pub fn set_pressed(&mut self, pressed: bool, cx: &mut Context<Self>) {
-        if self.pressed != pressed {
-            self.pressed = pressed;
-            cx.notify();
-        }
-    }
-
-    /// Where the stack was laid out last frame, in window coordinates.
-    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
-        self.bounds.get()
     }
 
     fn observe_sessions(&mut self, cx: &mut Context<Self>) {
@@ -433,16 +414,11 @@ impl Render for AgentStack {
 
         let probe = {
             let slot = self.bounds.clone();
-            let pressed = self.pressed;
-            let this = cx.entity().downgrade();
             canvas(
-                move |bounds, window, cx| {
+                move |bounds, window, _| {
                     if slot.get() != Some(bounds) {
                         slot.set(Some(bounds));
                         window.request_animation_frame();
-                        if pressed {
-                            let _ = this.update(cx, |_, cx| cx.emit(AgentStackEvent::Moved(bounds)));
-                        }
                     }
                 },
                 |_, _, _, _| {},
@@ -478,13 +454,9 @@ impl Render for AgentStack {
                 .h(px(CHIP_HEIGHT))
                 .px(px(CHIP_PAD - 1.))
                 .rounded(px(CHIP_RADIUS))
-                // A transparent stroke keeps the size fixed when the pressed stroke shows.
                 .border_1()
-                .border_color(if self.pressed { t.accent_border } else { transparent_black() })
+                .border_color(transparent_black())
                 .child(Icon::new(IconName::Bot).size(px(17.)).text_color(t.text_secondary));
-            if self.pressed {
-                return chip.bg(t.accent_tint).into_any_element();
-            }
             let hover_bg = t.hover_bg;
             return chip
                 .with_spring(
@@ -855,28 +827,6 @@ pub fn status_pill(label: &'static str, color: Hsla, t: &Tokens) -> Div {
                 .text_color(color)
                 .child(label),
         )
-}
-
-/// The button an interrupted session shows instead of its status pill:
-/// "Resume", which goes on with the session and every agent under it.
-/// Amber and filled, like Review: the session waits on the user.
-pub fn resume_pill(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
-    let hover = t.warning.opacity(0.88);
-    h_flex()
-        .id(id)
-        .relative()
-        .flex_none()
-        .px(px(10.))
-        .py(px(3.))
-        .rounded(px(8.))
-        .bg(t.warning)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .text_size(t.status_size)
-        .font_weight(FontWeight::SEMIBOLD)
-        .whitespace_nowrap()
-        .text_color(t.on_primary)
-        .child("Resume")
 }
 
 /// A 4px bar of how much of the context window is used, eased to its value.

@@ -465,16 +465,6 @@ pub fn store(project: &Entity<Project>, cx: &mut App) -> Entity<FlowStore> {
     store
 }
 
-/// The board's sprint (GitHub's next open milestone) once `project`'s board
-/// is read: the Flow view's crumb.
-pub fn sprint(project: &Entity<Project>, cx: &App) -> Option<String> {
-    let store = cx.try_global::<FlowGlobal>()?.0.read(cx);
-    if store.project != *project {
-        return None;
-    }
-    store.board()?.milestone.clone()
-}
-
 fn signature(project: &Project) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

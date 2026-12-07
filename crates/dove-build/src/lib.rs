@@ -19,8 +19,8 @@ mod targets;
 
 use std::{path::PathBuf, time::Duration};
 
-pub use detect::{Job, Plan, Project, Step, System, detect};
-pub use parse::{Parser, Tool};
+pub use detect::{CARGO_PROGRESS, Job, Plan, Project, Step, System, detect};
+pub use parse::{Parser, Tool, cargo_progress_bar};
 pub use paths::{RootTrimmer, which};
 pub use run::{BuildHandle, kill_tree, read_lines, spawn};
 pub use targets::{Config, RunCommand, RunOptions, Scope, Selection, Target};

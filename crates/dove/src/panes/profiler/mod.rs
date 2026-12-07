@@ -128,7 +128,6 @@ impl Mode {
 /// A profile read from disk.
 pub struct Loaded {
     pub profile: Arc<Profile>,
-    pub path: PathBuf,
     /// CPU over time, relative to the busiest moment.
     pub timeline: Vec<f32>,
     /// Frames carry source lines.
@@ -200,14 +199,6 @@ pub fn store(cx: &mut App) -> Entity<Profiler> {
     let store = cx.new(Profiler::new);
     cx.set_global(ProfilerGlobal(store.clone()));
     store
-}
-
-/// The loaded profile's file name ("cpu-30s.pb.gz"): the Profiler view's
-/// crumb.
-pub fn loaded_file(cx: &App) -> Option<String> {
-    let profiler = cx.try_global::<ProfilerGlobal>()?.0.read(cx);
-    let name = profiler.loaded.as_ref()?.path.file_name()?;
-    Some(name.to_string_lossy().into_owned())
 }
 
 /// Register the panes so saved layouts restore them.
@@ -732,7 +723,6 @@ impl Profiler {
                     this.show(
                         Loaded {
                             profile: Arc::new(profile),
-                            path,
                             timeline,
                             has_lines,
                             label,
@@ -778,7 +768,6 @@ impl Profiler {
                         timeline: Vec::new(),
                         has_lines: false,
                         profile: Arc::new(profile),
-                        path,
                         label: label.into(),
                     }));
                     this.mode = Mode::Diff;

@@ -84,15 +84,30 @@ pub(super) fn message(parser: &mut Parser, line: &str, out: &mut Vec<BuildEvent>
         }
         "compiler-artifact" => {
             parser.artifacts += 1;
-            out.push(BuildEvent::Progress {
-                done: parser.artifacts,
-                total: None,
-            });
+            // Once the bar gave the total, it counts (artifacts leave out
+            // build scripts' runs, so the two counts differ).
+            if parser.cargo_total.is_none() {
+                out.push(BuildEvent::Progress {
+                    done: parser.artifacts,
+                    total: None,
+                });
+            }
         }
         // build-script-executed, build-finished: nothing to show.
         _ => {}
     }
     true
+}
+
+/// `Building [=====>     ] 148/212: dove-git, gpui`: crates built and in
+/// all.
+pub fn progress_bar(line: &str) -> Option<(u32, u32)> {
+    let rest = line.trim_start().strip_prefix("Building [")?;
+    let (_, counts) = rest.split_once(']')?;
+    let counts = counts.trim_start();
+    let counts = counts.split_once(':').map_or(counts, |(counts, _)| counts);
+    let (done, total) = counts.trim().split_once('/')?;
+    Some((done.parse().ok()?, total.parse().ok()?))
 }
 
 fn level_severity(level: &str) -> Option<Severity> {
@@ -265,5 +280,26 @@ running 1 test"#;
         assert!(lines[0].contains("error[E0425]"));
         assert!(lines.iter().any(|line| line.contains("aborting due to")));
         assert_eq!(lines.last().map(String::as_str), Some("running 1 test"));
+    }
+
+    #[test]
+    fn the_progress_bar_gives_the_total_and_leaves_the_log() {
+        let output = concat!(
+            "\u{1b}[1m\u{1b}[36m    Building\u{1b}[0m [=====>     ] 148/212: dove-git, gpui\n",
+            "{\"reason\":\"compiler-artifact\"}\n",
+            "   Compiling dove v0.1.0\n",
+            "    Building [==========> ] 211/212: dove(bin)\n",
+        );
+        let (lines, _, progress) = run(Tool::Cargo, &cwd(), output);
+        // An artifact after the bar doesn't count over it.
+        assert_eq!(progress, vec![(148, Some(212)), (211, Some(212))]);
+        assert_eq!(lines, vec!["   Compiling dove v0.1.0"]);
+    }
+
+    #[test]
+    fn only_cargo_s_bar_is_progress() {
+        assert_eq!(super::progress_bar("    Building [ ] 0/3"), Some((0, 3)));
+        assert_eq!(super::progress_bar("   Compiling building [x] 1/2"), None);
+        assert_eq!(super::progress_bar("    Building [===] waiting"), None);
     }
 }

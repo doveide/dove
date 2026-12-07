@@ -1,0 +1,87 @@
+//! What the Changes view reads from the repository beyond the files'
+//! status (which the project keeps): how many commits Push sends, a merge
+//! that stopped, when it last fetched, a lock another git program left, the
+//! history with who helped make each commit, what waits on the remote, and
+//! how much of each partly staged file is staged. Read off the UI thread
+//! whenever git's state changes.
+
+use std::{collections::HashMap, path::Path, time::SystemTime};
+
+use dove_diff::{Diff, DiffOptions};
+use dove_git::{
+    compare::{self, Content},
+    log::{CommitInfo, LogScope, RefMap},
+    sync::{self, MergeState},
+};
+
+/// Commits the history lists.
+pub const HISTORY: usize = 60;
+
+#[derive(Clone, Debug, Default)]
+pub struct Snapshot {
+    pub push: usize,
+    pub upstream: Option<String>,
+    pub merge: Option<MergeState>,
+    pub fetched: Option<SystemTime>,
+    /// When the index lock another git program left was made.
+    pub lock: Option<SystemTime>,
+    pub log: Vec<CommitInfo>,
+    pub refs: RefMap,
+    /// `user.email`, to call your commits "you".
+    pub me: Option<String>,
+    /// The agents each commit names as having helped, by id.
+    pub assisted: HashMap<String, Vec<String>>,
+    /// Commits on the upstream not merged yet.
+    pub incoming: Vec<CommitInfo>,
+    /// For a partly staged file: its blocks staged and its blocks in all.
+    pub blocks: HashMap<String, (usize, usize)>,
+    /// The repository has no commit yet.
+    pub unborn: bool,
+    /// Local branches all in the trunk already (Branches says they can go):
+    /// History doesn't label commits with them.
+    pub done: Vec<String>,
+}
+
+/// Read the repository at `root`. `partly`: the files with both staged and
+/// unstaged changes; `file`: the history of this file only (of one line of
+/// it, when a line is given).
+pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>) -> anyhow::Result<Snapshot> {
+    let log = dove_git::log::read_log(root, &LogScope::Revisions(vec!["HEAD".into()]), HISTORY)?;
+    let unborn = log.refs.head.is_none();
+    let commits = match file {
+        Some((path, Some(line))) if !unborn => sync::line_log(root, path, line, HISTORY)?,
+        Some((path, None)) if !unborn => sync::file_log(root, path, HISTORY)?,
+        _ => log.commits,
+    };
+    let ids: Vec<String> = commits.iter().map(|commit| commit.id.clone()).collect();
+    Ok(Snapshot {
+        push: sync::push_count(root).unwrap_or(0),
+        upstream: sync::upstream(root),
+        merge: sync::merge_state(root)?,
+        fetched: sync::last_fetch(root),
+        lock: sync::index_lock(root).map(|(_, made)| made),
+        assisted: sync::assisted(root, &ids).unwrap_or_default(),
+        log: commits,
+        refs: log.refs,
+        me: log.me,
+        incoming: sync::incoming(root).unwrap_or_default(),
+        blocks: partly.iter().filter_map(|path| Some((path.clone(), staged_blocks(root, path)?))).collect(),
+        unborn,
+        done: sync::branches(root).map(|branches| branches.local.into_iter().filter(|branch| branch.merged).map(|branch| branch.name).collect()).unwrap_or_default(),
+    })
+}
+
+/// How many of a file's changed blocks are staged, of how many it has
+/// against `HEAD`.
+fn staged_blocks(root: &Path, path: &str) -> Option<(usize, usize)> {
+    let text = |content: Option<Content>| match content {
+        Some(Content::Text(text)) => Some(text),
+        None => Some(String::new()),
+        Some(Content::Binary { .. }) => None,
+    };
+    let head = text(compare::revision_content(root, "HEAD", path).ok()?)?;
+    let index = text(compare::index_content(root, path).ok()?)?;
+    let disk = std::fs::read_to_string(root.join(path)).ok()?;
+    let blocks = |old: &str, new: &str| Diff::new(old, new, &DiffOptions::default()).blocks().len();
+    Some((blocks(&head, &index), blocks(&head, &disk)))
+}

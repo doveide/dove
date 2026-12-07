@@ -215,6 +215,17 @@ pub(crate) fn apply_part(root: &Path, act: Act, patch: &PartPatch) -> anyhow::Re
     }
 }
 
+/// Stage (`Act::Stage`) or discard (`Act::Discard`) the changed lines
+/// `part` of the working tree's file `relative` (with `/`), where `index`
+/// is its text in the index and `worktree` its text on disk: the editor's
+/// "Stage this change" and "Revert this change". Blocking.
+pub(crate) fn apply_working_part(git_root: &Path, relative: &str, index: &str, worktree: &str, part: &Part, act: Act) -> anyhow::Result<()> {
+    if !matches!(act, Act::Stage | Act::Discard) {
+        anyhow::bail!("only staging or discarding acts on the working tree");
+    }
+    apply_part(git_root, act, &part_patch(index, worktree, Some(relative), Some(relative), part, Onto::Index))
+}
+
 /// `new` with the changed lines of `part` as they were in `old`: its
 /// removed lines back, its added lines gone. `None` when the part holds no
 /// changed line.

@@ -7,6 +7,7 @@
 //! a dock area of its own.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
@@ -16,11 +17,10 @@ use std::{
 
 use dove_agents::AgentInfo;
 use dove_build::{Job, RunCommand};
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Placement, TitleBar, WindowExt as _,
     dock::{
-        BasePanelView, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin,
+        BasePanelView, DockArea, DockArrangement, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin,
         InsertTarget, NodeId, PaneRef, PanelHandle, PanelId, panel_handle,
     },
     notification::{Notification, NotificationType},
@@ -32,67 +32,64 @@ use gpui_kit::*;
 use dove_flow::{model::FlowId, store::FlowStore};
 use crate::{
     actions::*,
-    agents::{AgentSession, AgentSessionEvent, AgentStore, AgentStoreEvent},
+    agents::{AgentSession, AgentStore, AgentStoreEvent},
     chrome::{
-        agent_stack::{AgentStack, AgentStackEvent, activity_label, is_flock, session_color},
+        agent_stack::{activity_label, session_color},
         agents_manager::{AgentsManager, AgentsManagerEvent},
-        agents_popover::{AgentsPopover, AgentsPopoverEvent},
-        dock_menu::{DockMenu, DockMenuEvent, DockMenuItem},
-        flight_bar::{BlockChip, ChipClick, ChipIcon, FlightBar},
         nest::{NestCard, NestEvent, NestKind, NestView},
-        path_popover::{PathPopover, PathPopoverEvent},
-        top_strip::{self, Crumb, TopStrip, TopStripInfo, crumbs_for},
-        workers,
+        top_strip,
     },
     first_run::{FirstRun, FirstRunEvent},
+    pages::{agents::AgentsPage, run::RunPage},
     history::History,
     motion,
     palette::{Palette, PaletteEvent, PaletteMode},
     panes::{
         PaneDeps,
-        agent::{AgentPanel, Reopen},
+        skin,
         build::{self, BuildPanel, BuildsEvent},
         changes_view::{ChangesView, OpenChanges},
-        explorer::ExplorerPanel,
+        sidebar::{SidebarPanel, SidebarTab},
         file::FilePanel,
         flow::{FlowCardPanel, FlowPanel, FlowState},
         git::GitPanel,
-        git_graph,
         home_relative,
         problems::{self, ProblemsPanel},
         pull_requests::PullRequestsPanel,
         terminal::TerminalPanel,
-        tool_output::{self, ToolOutputPanel},
+        tool_output::ToolOutputPanel,
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
         watch::{self, WatchPanel},
         welcome::WelcomePanel,
     },
     project::{NoticeLevel, Project, ProjectEvent},
-    settings::{self, Material, NestMode, Settings},
+    settings::{self, NestMode, Settings},
     settings_sheet::{SettingsPage, SettingsSheet, SettingsSheetEvent},
+    shell::{Popup, ShellPopups, StatusBar, StatusInfo, TopBar, TopBarInfo, ViewTab},
+    tasks,
     flow_editor::{FlowEditor, FlowEditorEvent},
     theme::{self, ThemeId, tokens},
     views::{self, Emptied, ViewKind, Views},
     win_icon,
 };
 
+mod code_layout;
+
 /// Bumped when the default layout changes incompatibly; older saved layouts
 /// are then replaced by the default.
-const LAYOUT_VERSION: usize = 1;
+const LAYOUT_VERSION: usize = 2;
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 /// Recently opened files kept for the dock menu.
 const MAX_RECENT: usize = 10;
 /// The cross-fade between two views.
 const VIEW_FADE: Duration = Duration::from_millis(200);
+/// dove's documentation, and where feedback goes: a new issue.
+const DOCS_URL: &str = "https://github.com/doveide/dove/tree/main/docs";
+const FEEDBACK_URL: &str = "https://github.com/doveide/dove/issues/new";
 /// The panes of the tool views at their frames' sizes (a 1440 × 900
 /// window). Every slot of a split gets its frame size, so the split keeps
 /// the frame's proportions in any window (a slot left unsized would start
 /// at the dock's minimum).
-/// Git graph (frame 12326): History beside the Changes and Stack column.
-const GIT_HISTORY_WIDTH: Pixels = px(760.);
-const GIT_SIDE_WIDTH: Pixels = px(652.);
-const GIT_CHANGES_HEIGHT: Pixels = px(470.);
-const GIT_STACK_HEIGHT: Pixels = px(296.);
 /// Flow board (frame 9791): the board and the card pane.
 const FLOW_BOARD_WIDTH: Pixels = px(960.);
 const FLOW_CARD_WIDTH: Pixels = px(452.);
@@ -111,30 +108,10 @@ const ORCHESTRATION_NEEDS_HEIGHT: Pixels = px(266.);
 const ORCHESTRATION_FLOW_NEEDS_WIDTH: Pixels = px(340.);
 /// The design frames' window width, which the sizes above are for.
 const FRAME_WIDTH: Pixels = px(1440.);
-/// The share of the window's width (height, for the bottom dock) a dock
-/// takes while the user hasn't dragged it, held between its theme's
-/// minimum and design size (see [`DockRule`]).
-const LEFT_DOCK_SHARE: f32 = 0.18;
-const RIGHT_DOCK_SHARE: f32 = 0.26;
-const BOTTOM_DOCK_SHARE: f32 = 0.28;
-/// The narrowest the code view's centre gets before a side dock closes to
-/// make room ([`fit_sides`]); wider with a watch view in it, whose columns
-/// need it.
-const CENTRE_FLOOR: Pixels = px(480.);
-const WATCH_CENTRE_FLOOR: Pixels = px(640.);
-/// The side docks, which close to keep the centre's floor.
-const SIDES: [DockPlacement; 2] = [DockPlacement::Left, DockPlacement::Right];
 /// The docks sized against the window.
 const DOCKS: [DockPlacement; 3] = [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom];
-/// A crumb click this soon after its popover closed (the press outside the
-/// popover closed it) closes rather than reopens it.
-const REOPEN_GUARD: Duration = Duration::from_millis(300);
 /// The empty window's one line, while no project is open.
 const NO_PROJECT: &str = concat!("No project open. Open a folder with + or ", crate::actions::secondary_name!(), "+O.");
-/// Where the path popover's card sits relative to the crumb pill: 14px further
-/// left (so the rows line up with the pill text) and 8px below, as in the design.
-const POPOVER_INSET: Pixels = px(14.);
-const POPOVER_GAP: Pixels = px(8.);
 /// Regions in the order their blocks appear in the flight bar.
 const BAR_ORDER: [DockPlacement; 4] = [
     DockPlacement::Left,
@@ -181,13 +158,6 @@ struct Block {
     active: PanelId,
 }
 
-/// The id a block's chip carries. Tab groups are identified by their layout
-/// node, which survives every edit, so the chip keeps its identity (and the
-/// bar its slide animation) when tabs move or switch.
-fn chip_id(node: NodeId) -> EntityId {
-    EntityId::from(node.as_u64())
-}
-
 /// A design frame's `size` in a window `width` across: scaled down with a
 /// window narrower than the frame. A split whose every slot has its frame
 /// size rescales by itself; a slot beside one left to flex needs this.
@@ -195,124 +165,11 @@ fn frame_size(size: Pixels, width: Pixels) -> Pixels {
     size * (width / FRAME_WIDTH).min(1.)
 }
 
-/// How a dock is sized against the window while the user hasn't dragged
-/// it: `share` of the window's width (height, for the bottom dock), held
-/// between `min` and `max` (the design frame's size).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DockRule {
-    min: Pixels,
-    share: f32,
-    max: Pixels,
-}
-
-impl DockRule {
-    fn of(placement: DockPlacement, t: &theme::Tokens) -> Option<Self> {
-        let (min, share, max) = match placement {
-            DockPlacement::Left => (t.left_dock_min_width, LEFT_DOCK_SHARE, t.left_dock_width),
-            DockPlacement::Right => (t.right_dock_min_width, RIGHT_DOCK_SHARE, t.right_dock_width),
-            DockPlacement::Bottom => (t.bottom_dock_min_height, BOTTOM_DOCK_SHARE, t.bottom_dock_height),
-            DockPlacement::Center => return None,
-        };
-        Some(Self { min, share, max })
-    }
-
-    /// The dock's size in a window `extent` along its axis: the share the
-    /// user `dragged` it to, or the rule's.
-    fn size(self, extent: Pixels, dragged: Option<f32>) -> Pixels {
-        match dragged {
-            Some(share) => extent * share,
-            None => (extent * self.share).max(self.min).min(self.max),
-        }
-    }
-
-    /// Whether the rule could have given `size`. A restored dock at such a
-    /// size follows the window; one outside the range was dragged there.
-    fn fits(self, size: Pixels) -> bool {
-        size >= self.min - px(0.5) && size <= self.max + px(0.5)
-    }
-}
-
-/// The window's extent along a dock's axis: its height for the bottom dock,
-/// its width for the others.
-fn extent(placement: DockPlacement, window: Size<Pixels>) -> Pixels {
-    match placement {
-        DockPlacement::Bottom => window.height,
-        _ => window.width,
-    }
-}
-
-/// A side dock as [`fit_sides`] weighs it.
-#[derive(Clone, Copy, Debug)]
-struct SideDock {
-    placement: DockPlacement,
-    size: Pixels,
-    open: bool,
-    /// Closed by [`fit_sides`] rather than by the user: it comes back when
-    /// there is room.
-    collapsed: bool,
-    /// When it was last used, as a count: higher is later.
-    used: u64,
-}
-
-/// The side docks to close (`false`) or reopen (`true`) so the centre keeps
-/// at least `floor` of `width`, the dock area's width. The dock used least
-/// recently closes first (the right, the wider, when neither was used), and
-/// the next only when that is not enough; a dock that still fits once the
-/// other closed stays open. The one used most recently comes back first,
-/// once the centre keeps its floor with it. A dock the user closed stays
-/// closed.
-fn fit_sides(width: Pixels, floor: Pixels, sides: &[SideDock]) -> Vec<(DockPlacement, bool)> {
-    let mut centre = sides
-        .iter()
-        .filter(|side| side.open)
-        .fold(width, |centre, side| centre - side.size);
-    let mut by_use: Vec<&SideDock> = sides.iter().collect();
-    by_use.sort_by_key(|side| (side.used, side.placement == DockPlacement::Left));
-    let mut changes = Vec::new();
-    if centre < floor {
-        let mut closing = Vec::new();
-        for side in by_use.into_iter().filter(|side| side.open) {
-            if centre >= floor {
-                break;
-            }
-            centre += side.size;
-            closing.push(side);
-        }
-        // Closing the second may have been enough on its own.
-        let mut kept = Vec::new();
-        for side in closing.iter().rev() {
-            if centre - side.size >= floor {
-                centre -= side.size;
-                kept.push(side.placement);
-            }
-        }
-        changes.extend(
-            closing
-                .into_iter()
-                .filter(|side| !kept.contains(&side.placement))
-                .map(|side| (side.placement, false)),
-        );
-    } else {
-        for side in by_use.into_iter().rev().filter(|side| !side.open && side.collapsed) {
-            if centre - side.size >= floor {
-                centre -= side.size;
-                changes.push((side.placement, true));
-            }
-        }
-    }
-    changes
-}
-
-/// The narrowest `dock`'s centre should get: [`WATCH_CENTRE_FLOOR`] with a
-/// watch view in it.
-fn centre_floor(dock: &DockArea) -> Pixels {
-    let watching = dock.layout(DockPlacement::Center).is_some_and(|tree| {
-        tree.panels().any(|id| {
-            dock.panel(id)
-                .is_some_and(|panel| panel.view().entity_type() == std::any::TypeId::of::<WatchPanel>())
-        })
-    });
-    if watching { WATCH_CENTRE_FLOOR } else { CENTRE_FLOOR }
+/// The window's extent along a dock's axis: its height for the bottom dock
+/// under the editor, its width for the others (and for the bottom dock
+/// beside the editor).
+fn extent(placement: DockPlacement, arrangement: DockArrangement, window: Size<Pixels>) -> Pixels {
+    if placement == DockPlacement::Bottom && !arrangement.bottom_beside { window.height } else { window.width }
 }
 
 /// How the code view's docks follow the window (see
@@ -323,27 +180,11 @@ struct DockFit {
     /// first fit.
     window: Option<Size<Pixels>>,
     /// The share of the window the user dragged a dock to, kept as the
-    /// window changes; the other docks follow their [`DockRule`].
+    /// window changes; the other docks take their default size for the
+    /// window (`skin::default_dock_size`).
     dragged: HashMap<DockPlacement, f32>,
     /// The size each dock was last given: one found at another was dragged.
     applied: HashMap<DockPlacement, Pixels>,
-    /// Side docks closed to keep the centre's floor, which reopen when the
-    /// window has room again.
-    collapsed: Vec<DockPlacement>,
-    /// When each side dock was last used (focused or opened).
-    used: HashMap<DockPlacement, u64>,
-    clock: u64,
-    /// The side docks open at the last look.
-    open: Vec<DockPlacement>,
-    /// The centre's floor at the last fit.
-    floor: Pixels,
-}
-
-impl DockFit {
-    fn touch(&mut self, placement: DockPlacement) {
-        self.clock += 1;
-        self.used.insert(placement, self.clock);
-    }
 }
 
 /// The tab a block shows in place of `panel`: the displayed tab of the
@@ -415,30 +256,19 @@ fn load_layout(
     Ok(Some(state))
 }
 
-/// What a pane shows, for chips, the dock menu and nest cards.
+/// What a pane shows, for nest cards and the automation state.
 struct PanelSummary {
     kind: NestKind,
-    icon: ChipIcon,
     label: SharedString,
-    path: Option<PathBuf>,
     dirty: bool,
-    /// An agent block's running workers: the chip's dots (see
-    /// [`BlockChip::workers`]).
-    workers: Vec<bool>,
-    /// What the chip's tooltip names: an agent block's agent and title.
-    tooltip: Option<SharedString>,
 }
 
 fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     let view = panel.view();
-    let simple = |kind: NestKind, icon: IconName, label: &'static str| PanelSummary {
+    let simple = |kind: NestKind, label: &'static str| PanelSummary {
         kind,
-        icon: ChipIcon::Lucide(icon),
         label: SharedString::new_static(label),
-        path: None,
         dirty: false,
-        workers: Vec::new(),
-        tooltip: None,
     };
     if let Ok(file) = view.clone().downcast::<FilePanel>() {
         let file = file.read(cx);
@@ -455,12 +285,8 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
         };
         return PanelSummary {
             kind,
-            icon: ChipIcon::File(path.clone()),
             label,
-            path: Some(path),
             dirty: file.is_dirty(),
-            workers: Vec::new(),
-            tooltip: None,
         };
     }
     if let Ok(terminal) = view.clone().downcast::<TerminalPanel>() {
@@ -470,79 +296,57 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
             .unwrap_or_else(|| SharedString::new_static("Terminal"));
         return PanelSummary {
             label,
-            ..simple(NestKind::Terminal, IconName::SquareTerminal, "")
+            ..simple(NestKind::Terminal, "")
         };
     }
     if view.clone().downcast::<GitPanel>().is_ok() {
-        return simple(NestKind::Git, IconName::GitBranch, "Git");
+        return simple(NestKind::Git, "Git");
     }
-    if view.clone().downcast::<git_graph::HistoryPanel>().is_ok() {
-        return simple(NestKind::Git, IconName::GitBranch, "Git");
-    }
-    if let Ok(changes) = view.clone().downcast::<git_graph::ChangesPanel>() {
-        return match changes.read(cx).file_path(cx) {
-            Some(path) => PanelSummary {
-                kind: NestKind::File(path.clone()),
-                icon: ChipIcon::File(path.clone()),
-                label: path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-                    .into(),
-                path: Some(path),
-                ..simple(NestKind::Welcome, IconName::FileDiff, "")
-            },
-            None => simple(NestKind::Welcome, IconName::FileDiff, "Changes"),
-        };
-    }
-    if view.clone().downcast::<git_graph::StackPanel>().is_ok() {
-        return simple(NestKind::Welcome, IconName::Workflow, "Stack");
-    }
-    if view.clone().downcast::<ExplorerPanel>().is_ok() {
-        return simple(NestKind::Explorer, IconName::FolderTree, "Files");
+    if view.clone().downcast::<SidebarPanel>().is_ok() {
+        return simple(NestKind::Explorer, "Files");
     }
     if view.clone().downcast::<WelcomePanel>().is_ok() {
-        return simple(NestKind::Welcome, IconName::House, "Welcome");
+        return simple(NestKind::Welcome, "Welcome");
     }
     if view.clone().downcast::<ProblemsPanel>().is_ok() {
-        return simple(NestKind::Problems, IconName::CircleAlert, "Problems");
+        return simple(NestKind::Problems, "Problems");
     }
     if view.clone().downcast::<crate::live_share::panel::TeamPanel>().is_ok() {
-        return simple(NestKind::Welcome, IconName::Users, "Team");
+        return simple(NestKind::Welcome, "Team");
     }
     if view.clone().downcast::<PullRequestsPanel>().is_ok() {
-        return simple(NestKind::Git, IconName::GitPullRequest, "Pull requests");
+        return simple(NestKind::Git, "Pull requests");
     }
     if view.clone().downcast::<crate::panes::profiler::flame::ProfilePanel>().is_ok() {
-        return simple(NestKind::Build, IconName::Flame, "Profile");
+        return simple(NestKind::Build, "Profile");
     }
     if view.clone().downcast::<crate::panes::profiler::top::TopFunctionsPanel>().is_ok() {
-        return simple(NestKind::Build, IconName::ListChecks, "Top functions");
+        return simple(NestKind::Build, "Top functions");
     }
     if let Ok(source) = view.clone().downcast::<crate::panes::profiler::source::HotSourcePanel>() {
         let label = gpui_kit::component::dock::Panel::tab_name(source.read(cx), cx).unwrap_or_else(|| SharedString::new_static("Source"));
         return PanelSummary {
             label,
-            ..simple(NestKind::Build, IconName::FileCode, "")
+            ..simple(NestKind::Build, "")
         };
     }
     // The frame's chips: "asm", and the loop analysis's gauge.
     if view.clone().downcast::<crate::panes::disasm::asm::AsmPanel>().is_ok() {
-        return simple(NestKind::Build, IconName::Binary, "asm");
+        return simple(NestKind::Build, "asm");
     }
     if view.clone().downcast::<crate::panes::disasm::loops::LoopPanel>().is_ok() {
-        return simple(NestKind::Build, IconName::Gauge, "Loop analysis");
+        return simple(NestKind::Build, "Loop analysis");
     }
     // The debugger's chip says what the program does ("paused", "running").
     if view.clone().downcast::<crate::panes::debug::panel::DebugPanel>().is_ok() {
         let label = crate::panes::debug::activity(cx).unwrap_or_else(|| SharedString::new_static("Debug"));
         return PanelSummary {
             label,
-            ..simple(NestKind::Terminal, IconName::Bug, "")
+            ..simple(NestKind::Terminal, "")
         };
     }
     if view.clone().downcast::<crate::panes::debug::console::ConsolePanel>().is_ok() {
-        return simple(NestKind::Terminal, IconName::MessageSquare, "Debug console");
+        return simple(NestKind::Terminal, "Debug console");
     }
     if view.clone().downcast::<TestsPanel>().is_ok() {
         // The chip counts the tests while they run ("37/142").
@@ -552,11 +356,11 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
         };
         return PanelSummary {
             label,
-            ..simple(NestKind::Tests, IconName::FlaskConical, "")
+            ..simple(NestKind::Tests, "")
         };
     }
     if view.clone().downcast::<TestDetailPanel>().is_ok() {
-        return simple(NestKind::Tests, IconName::FlaskConical, "Test result");
+        return simple(NestKind::Tests, "Test result");
     }
     if view.clone().downcast::<BuildPanel>().is_ok() {
         // The chip counts the steps while a build runs ("142/388").
@@ -568,16 +372,16 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
         };
         return PanelSummary {
             label,
-            ..simple(NestKind::Build, IconName::Hammer, "")
+            ..simple(NestKind::Build, "")
         };
     }
     if view.clone().downcast::<ChangesView>().is_ok() {
-        return simple(NestKind::Welcome, IconName::GitCompare, "Changes");
+        return simple(NestKind::Welcome, "Changes");
     }
     if let Ok(output) = view.clone().downcast::<ToolOutputPanel>() {
         return PanelSummary {
             label: output.read(cx).label(),
-            ..simple(NestKind::Terminal, IconName::SquareTerminal, "")
+            ..simple(NestKind::Terminal, "")
         };
     }
     if let Ok(watch) = view.clone().downcast::<WatchPanel>() {
@@ -585,115 +389,42 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
         let label = session.map_or_else(|| SharedString::new_static("Watching"), |session| session.title());
         return PanelSummary {
             kind: NestKind::Agent,
-            icon: session.map_or(ChipIcon::Lucide(IconName::Eye), |session| {
-                if is_flock(session.info()) { ChipIcon::Flock } else { ChipIcon::Lucide(IconName::Sparkles) }
-            }),
-            tooltip: Some(format!("Watching {label}").into()),
             label,
-            path: None,
             dirty: false,
-            workers: Vec::new(),
-        };
-    }
-    if let Ok(agent) = view.clone().downcast::<AgentPanel>() {
-        let agent = agent.read(cx);
-        let name = SharedString::new_static(dove_agents::native::NAME);
-        let (label, workers) = match agent.session() {
-            Some(session) => {
-                let session = session.read(cx);
-                (session.title(), workers::dots(session.subagents()))
-            }
-            None => (name.clone(), Vec::new()),
-        };
-        return PanelSummary {
-            kind: NestKind::Agent,
-            icon: ChipIcon::Flock,
-            tooltip: Some(agent_tooltip(&name, &label)),
-            label,
-            path: None,
-            dirty: false,
-            workers,
         };
     }
     // The orchestration view's chips, as frame 16520's flight bar names them.
     if view.clone().downcast::<crate::panes::orchestration::lead::LeadPanel>().is_ok() {
-        return PanelSummary { icon: ChipIcon::Flock, ..simple(NestKind::Welcome, IconName::Sparkles, "orchestrator") };
+        return simple(NestKind::Welcome, "orchestrator");
     }
     if view.clone().downcast::<crate::panes::orchestration::workers::WorkersPanel>().is_ok() {
-        return simple(NestKind::Welcome, IconName::Workflow, "Workers");
+        return simple(NestKind::Welcome, "Workers");
     }
     if view.clone().downcast::<crate::panes::orchestration::needs::NeedsPanel>().is_ok() {
-        return simple(NestKind::Welcome, IconName::ListChecks, "Needs you");
+        return simple(NestKind::Welcome, "Needs you");
     }
     if view.clone().downcast::<crate::flow_editor::run_view::FlowRunPanel>().is_ok() {
-        return simple(NestKind::Welcome, IconName::Workflow, "Flock flow");
+        return simple(NestKind::Welcome, "Flock flow");
     }
     if view.clone().downcast::<FlowPanel>().is_ok() {
-        return simple(NestKind::Git, IconName::Workflow, "Flow");
+        return simple(NestKind::Git, "Flow");
     }
     if let Ok(card) = view.clone().downcast::<FlowCardPanel>() {
         let label = card.read(cx).label(cx);
         return PanelSummary {
             label,
-            ..simple(NestKind::Git, IconName::SquareKanban, "")
+            ..simple(NestKind::Git, "")
         };
     }
-    // A pane from a saved layout this build cannot restore.
-    simple(NestKind::Welcome, IconName::File, panel.panel_name(cx))
-}
-
-/// An agent chip's tooltip: "Flock", or "Flock · <the session's title>".
-fn agent_tooltip(name: &str, title: &str) -> SharedString {
-    if title.is_empty() || title == name {
-        SharedString::from(name.to_string())
-    } else {
-        format!("{name} · {title}").into()
+    // The agents panel, the Output tab and the views' pages, by name.
+    match panel.panel_name(cx) {
+        crate::panes::agents_panel::PANEL_NAME | crate::pages::agents::PANEL_NAME => simple(NestKind::Agent, "Agents"),
+        crate::panes::output::PANEL_NAME => simple(NestKind::Build, "Output"),
+        crate::pages::changes::PANEL_NAME => simple(NestKind::Git, "Changes"),
+        crate::pages::run::PANEL_NAME => simple(NestKind::Build, "Run"),
+        // A pane from a saved layout this build cannot restore.
+        name => simple(NestKind::Welcome, name),
     }
-}
-
-/// Number the labels and tooltips of agent chips that would read the same
-/// ("Flock", "Flock 2"), so no two agent chips are indistinguishable.
-fn number_alike(chips: &mut [(bool, SharedString, Option<SharedString>)]) {
-    for ix in 0..chips.len() {
-        if !chips[ix].0 {
-            continue;
-        }
-        let earlier = chips[..ix]
-            .iter()
-            .filter(|(agent, label, _)| *agent && label.split(" #").next() == Some(chips[ix].1.as_ref()))
-            .count();
-        if earlier > 0 {
-            let n = earlier + 1;
-            let chip = &mut chips[ix];
-            chip.1 = format!("{} #{n}", chip.1).into();
-            chip.2 = chip.2.as_ref().map(|tooltip| format!("{tooltip} #{n}").into());
-        }
-    }
-}
-
-/// The open path popover and the crumb it belongs to.
-struct PopoverOverlay {
-    entity: Entity<PathPopover>,
-    /// The crumb's folder (drawn selected while the popover is open).
-    dir: PathBuf,
-    restore_focus: Option<FocusHandle>,
-    _subscription: Subscription,
-}
-
-/// The open dock menu and the chip it rose from.
-struct MenuOverlay {
-    entity: Entity<DockMenu>,
-    chip: EntityId,
-    /// The block's tabs and active tab the menu last showed.
-    panels: Vec<PanelId>,
-    active: PanelId,
-    _subscription: Subscription,
-}
-
-/// The open agents popover over the dock's agent stack.
-struct AgentsPopoverOverlay {
-    entity: Entity<AgentsPopover>,
-    _subscription: Subscription,
 }
 
 /// What an open view keeps: its own dock area, live while another view
@@ -728,40 +459,28 @@ pub struct Workspace {
     nest: Entity<NestView>,
     settings_sheet: Entity<SettingsSheet>,
     first_run: Entity<FirstRun>,
-    agent_stack: Entity<AgentStack>,
-    agents_popover: Option<AgentsPopoverOverlay>,
+    /// The top bar's and status bar's popups.
+    shell_popups: Entity<ShellPopups>,
     agents_manager: Entity<AgentsManager>,
     /// The Flock flow editor, over everything while open.
     flow_editor: Entity<FlowEditor>,
-    path_popover: Option<PopoverOverlay>,
-    /// The folder whose popover just closed, and when.
-    popover_closed: Option<(PathBuf, Instant)>,
-    dock_menu: Option<MenuOverlay>,
     settings: Settings,
     /// The dock's tab groups in bar order, rebuilt when the layout changes.
     blocks: Vec<Block>,
-    /// The flight bar's chips, rebuilt with the blocks, on focus moving to
-    /// another block, and when the git badge changes.
-    chips: Rc<[BlockChip]>,
     /// The block that last held focus (kept while an overlay has focus).
     focused_block: Option<NodeId>,
     /// The focus the chips were last checked against.
     last_focus: Option<FocusHandle>,
     git_changes: usize,
     /// The running build's progress, the problem counts and the tests' state
-    /// (running, failed, progress, watching) the chips and strip were last
-    /// built with.
-    chip_signals: (bool, Option<(u32, Option<u32>)>, (usize, usize), test_panes::Signals),
-    /// Each agent session, followed for its workers, and the dots its chip
-    /// last showed.
-    agent_workers: HashMap<EntityId, (Subscription, Vec<bool>)>,
+    /// (running, failed, progress, watching) the status bar was last drawn
+    /// with.
+    bar_signals: (bool, Option<(u32, Option<u32>)>, (usize, usize), test_panes::Signals),
     /// Whether the dock had a problems block at the last layout change.
     problems_present: bool,
     /// The build run during which the user closed the problems block: its
     /// failure doesn't open it again.
     problems_closed_run: Option<u64>,
-    /// The top strip's path, rebuilt when the active file or folder changes.
-    crumbs: Vec<Crumb>,
     /// Recently opened files, most recent first.
     recent: VecDeque<PathBuf>,
     /// The nest was opened by holding Ctrl: releasing it opens the selection.
@@ -772,17 +491,11 @@ pub struct Workspace {
     watch_armed: Option<WeakEntity<AgentSession>>,
     /// Watch views popped out into windows of their own.
     watch_windows: Vec<(WeakEntity<AgentSession>, AnyWindowHandle, WeakEntity<WatchPanel>)>,
-    on_bell: Rc<dyn Fn(&mut App)>,
-    on_clear: Rc<dyn Fn(&mut App)>,
-    on_crumb: Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)>,
+    /// Where the top bar's command field was laid out: the palette hangs
+    /// under it.
+    field_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     active_file: Option<WeakEntity<FilePanel>>,
     active_terminal: Option<WeakEntity<TerminalPanel>>,
-    /// The terminal Run last ran the target in, used again while open.
-    run_terminal: Option<WeakEntity<TerminalPanel>>,
-    /// The build Run started, whose success runs the target.
-    pending_run: Option<u64>,
-    /// The run controls' [`build::run_generation`] the strip last drew.
-    run_generation: u64,
     last_saved: Option<DockAreaState>,
     save_task: Option<Task<()>>,
     /// No project open (crate::projects): the window's empty state. No
@@ -790,6 +503,8 @@ pub struct Workspace {
     blank: bool,
     /// The files that were in front, for Back and Forward.
     history: History,
+    /// The Code view's arrangement: hidden panels, closed tabs.
+    code: code_layout::State,
     /// How the code view's docks follow the window.
     dock_fit: DockFit,
     _subscriptions: Vec<Subscription>,
@@ -819,6 +534,7 @@ impl Workspace {
         let dock_area = code.dock.clone();
         let weak = cx.weak_entity();
         let palette = cx.new(|cx| Palette::new(weak.clone(), window, cx));
+        let shell_popups = cx.new(|cx| ShellPopups::new(weak.clone(), window, cx));
         let nest = cx.new(NestView::new);
         let settings_chips = binding_chips(&cx.key_bindings().borrow(), &OpenSettings);
         let settings_sheet = cx.new(|cx| {
@@ -827,7 +543,6 @@ impl Workspace {
             sheet
         });
         let first_run = cx.new(|cx| FirstRun::new(window, cx));
-        let agent_stack = cx.new(AgentStack::new);
         let agents_manager = cx.new(AgentsManager::new);
         let flow_editor = cx.new(|cx| FlowEditor::new(window, cx));
         let agent_store = AgentStore::global(cx);
@@ -842,25 +557,20 @@ impl Workspace {
             cx.subscribe(&project, |this, _, event: &ProjectEvent, cx| match event {
                 ProjectEvent::GitChanged => this.git_changed(cx),
                 ProjectEvent::RootChanged => {
-                    this.refresh_crumbs(cx);
                     // The run pill shows the shown project's targets only.
                     if crate::projects::is_shown(this.weak.entity_id(), cx) {
                         build::load_targets(this.root(cx), cx);
                     }
                 }
-                ProjectEvent::FilesChanged => {
-                    if let Some(popover) = &this.path_popover {
-                        let files = this.project.read(cx).files().clone();
-                        popover.entity.update(cx, |popover, cx| popover.set_index(files, cx));
-                    }
-                }
-                ProjectEvent::Tick => {}
+                ProjectEvent::FilesChanged | ProjectEvent::Tick => {}
             }),
             // The bar draws the sheet's input while it is open.
             cx.observe(&palette, |_, _, cx| cx.notify()),
             cx.subscribe(&palette, |_, _, event: &PaletteEvent, cx| match event {
                 PaletteEvent::Dismissed => cx.notify(),
             }),
+            // The bars press the item whose popup is open.
+            cx.observe(&shell_popups, |_, _, cx| cx.notify()),
             cx.subscribe_in(&nest, window, |this, nest, event: &NestEvent, window, cx| {
                 this.nest_held = false;
                 nest.update(cx, |nest, cx| nest.hide(cx));
@@ -891,25 +601,6 @@ impl Workspace {
                 FirstRunEvent::OpenSettings(page) => this.open_settings(*page, window, cx),
                 FirstRunEvent::ConnectHost => crate::remote::toggle_switcher(window, cx),
             }),
-            cx.subscribe_in(&agent_stack, window, |this, _, event: &AgentStackEvent, window, cx| match event {
-                AgentStackEvent::Open { bounds, logo } => {
-                    this.open_agents_popover(bounds.center().x, window, cx);
-                    let session = logo.and_then(|logo| {
-                        AgentStore::read_global(cx)
-                            .sessions()
-                            .iter()
-                            .find(|session| session.entity_id() == logo)
-                            .cloned()
-                    });
-                    this.arm_watch(session);
-                }
-                AgentStackEvent::Moved(bounds) => {
-                    if let Some(popover) = &this.agents_popover {
-                        let x = bounds.center().x;
-                        popover.entity.update(cx, |popover, cx| popover.set_anchor_x(x, cx));
-                    }
-                }
-            }),
             cx.subscribe_in(
                 &agents_manager,
                 window,
@@ -930,23 +621,13 @@ impl Workspace {
                 FlowEditorEvent::TestRun { flow, post } => this.test_run_flow(flow.clone(), *post, window, cx),
                 FlowEditorEvent::OpenMcpSettings => this.open_settings(SettingsPage::Mcp, window, cx),
             }),
-            // Agent chips show the session's title and the agent's name and
-            // logo, which arrive with the catalog and the first turns, and
-            // dots for its running workers.
-            cx.subscribe(&agent_store, |this, _, _: &AgentStoreEvent, cx| {
-                this.watch_agent_workers(cx);
-                this.rebuild_chips(cx);
-                cx.notify();
-            }),
-            // The build chip shows the build's progress and the problems
-            // chip the error count.
-            cx.observe(&builds, |this, _, cx| {
-                this.refresh_build_chips(cx);
-                this.refresh_run_controls(cx);
-            }),
-            cx.observe(&problem_store, |this, _, cx| this.refresh_build_chips(cx)),
-            // The Tests chip shows the run's progress and the failed count.
-            cx.observe(&test_store, |this, _, cx| this.refresh_build_chips(cx)),
+            // The top bar and the status bar count the agents' tasks.
+            cx.subscribe(&agent_store, |_, _, _: &AgentStoreEvent, cx| cx.notify()),
+            // The status bar shows the build's progress, the problem counts
+            // and the tests' state.
+            cx.observe(&builds, |this, _, cx| this.refresh_bar_signals(cx)),
+            cx.observe(&problem_store, |this, _, cx| this.refresh_bar_signals(cx)),
+            cx.observe(&test_store, |this, _, cx| this.refresh_bar_signals(cx)),
             cx.subscribe_in(&builds, window, |this, _, event: &BuildsEvent, window, cx| {
                 this.build_finished(*event, window, cx)
             }),
@@ -954,10 +635,9 @@ impl Workspace {
             cx.subscribe_in(&service_tabs, window, |this, _, event: &crate::tool_watch::ServiceStarted, window, cx| {
                 this.open_service(event.0.clone(), window, cx)
             }),
-            // The debugger's state shows in Run's place and on its chip.
-            cx.subscribe(&debug_store, |this, _, event: &crate::panes::debug::store::DebugEvent, cx| {
+            // The debugger's state shows in the status bar.
+            cx.subscribe(&debug_store, |_, _, event: &crate::panes::debug::store::DebugEvent, cx| {
                 if matches!(event, crate::panes::debug::store::DebugEvent::Activity) {
-                    this.rebuild_chips(cx);
                     cx.notify();
                 }
             }),
@@ -985,21 +665,6 @@ impl Workspace {
             }),
         ];
 
-        let on_bell: Rc<dyn Fn(&mut App)> = {
-            let project = project.clone();
-            Rc::new(move |cx| project.update(cx, |project, cx| project.mark_read(cx)))
-        };
-        let on_clear: Rc<dyn Fn(&mut App)> = {
-            let project = project.clone();
-            Rc::new(move |cx| project.update(cx, |project, cx| project.clear_notices(cx)))
-        };
-        let on_crumb: Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)> = {
-            let weak = weak.clone();
-            Rc::new(move |ix, bounds, window, cx| {
-                let _ = weak.update(cx, |this, cx| this.crumb_clicked(ix, bounds, window, cx));
-            })
-        };
-
         let mut this = Self {
             focus_handle: cx.focus_handle(),
             weak,
@@ -1011,40 +676,29 @@ impl Workspace {
             nest,
             settings_sheet,
             first_run,
-            agent_stack,
-            agents_popover: None,
+            shell_popups,
             agents_manager,
             flow_editor,
-            path_popover: None,
-            popover_closed: None,
-            dock_menu: None,
             settings: Settings::load(),
             blocks: Vec::new(),
-            chips: Rc::from([]),
             focused_block: None,
             last_focus: None,
             git_changes: 0,
-            chip_signals: (false, None, (0, 0), test_panes::Signals::default()),
-            agent_workers: HashMap::new(),
+            bar_signals: (false, None, (0, 0), test_panes::Signals::default()),
             problems_present: false,
             problems_closed_run: None,
-            crumbs: Vec::new(),
             recent: VecDeque::with_capacity(MAX_RECENT),
             nest_held: false,
             watch_armed: None,
             watch_windows: Vec::new(),
-            on_bell,
-            on_clear,
-            on_crumb,
+            field_bounds: Rc::default(),
             active_file: None,
             active_terminal: None,
-            run_terminal: None,
-            pending_run: None,
-            run_generation: 0,
             last_saved: None,
             save_task: None,
             blank,
             history: History::default(),
+            code: code_layout::State::default(),
             dock_fit: DockFit::default(),
             _subscriptions: subscriptions,
         };
@@ -1057,7 +711,6 @@ impl Workspace {
             let focus = this.focus_handle.clone();
             this.first_run.update(cx, |first_run, cx| first_run.show(focus, window, cx));
         }
-        this.watch_agent_workers(cx);
         if !blank {
             build::load_targets(this.root(cx), cx);
         }
@@ -1076,6 +729,21 @@ impl Workspace {
         &self.project
     }
 
+    /// The top bar's and status bar's popups.
+    pub(crate) fn shell_popups(&self) -> &Entity<ShellPopups> {
+        &self.shell_popups
+    }
+
+    /// Close Ctrl K's dropdown (a popup of the bars opens instead).
+    pub(crate) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette.update(cx, |palette, cx| palette.close(window, cx));
+    }
+
+    /// Where the top bar's command field was laid out.
+    pub(crate) fn command_field_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.field_bounds.get()
+    }
+
     /// This project became the one its window shows (crate::projects sets
     /// `PaneDeps` first): catch up on settings, run targets and git that
     /// changed while it was in the background, and take the focus back.
@@ -1088,8 +756,6 @@ impl Workspace {
         }
         build::load_targets(self.root(cx), cx);
         self.git_changed(cx);
-        self.refresh_crumbs(cx);
-        self.rebuild_chips(cx);
         if self.blocks.is_empty() {
             self.focus_handle.focus(window, cx);
         } else {
@@ -1107,11 +773,8 @@ impl Workspace {
     /// A new view's slot: its dock area, followed for layout changes, whose
     /// panes close through [`Self::close_panel`].
     fn view_slot(kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) -> ViewSlot {
-        let workspace = cx.weak_entity();
-        let close: crate::panes::skin::CloseHandler = Rc::new(move |panel, window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| workspace.close_panel(panel, window, cx));
-        });
-        let (dock, skin) = crate::panes::skin::dock_area(kind.dock_id(), Some(LAYOUT_VERSION), close, window, cx);
+        let (dock, skin) =
+            crate::panes::skin::dock_area(kind.dock_id(), Some(LAYOUT_VERSION), cx.weak_entity(), window, cx);
         let subscription = cx.subscribe_in(&dock, window, |this, dock, event: &DockEvent, window, cx| {
             if matches!(event, DockEvent::LayoutChanged) {
                 this.dock_changed(dock, window, cx);
@@ -1133,143 +796,112 @@ impl Workspace {
             self.layout_changed(window, cx);
         }
         if *dock == self.views.code().dock {
-            self.code_docks_changed(window, cx);
             self.schedule_save(window, cx);
         }
     }
 
     // Fitting the docks to the window.
 
-    /// The size a dock of the shown view starts at in this window: the share
-    /// the user dragged it to, or its [`DockRule`]'s.
-    fn dock_start_size(&self, placement: DockPlacement, window: &Window, cx: &App) -> Option<Pixels> {
-        let rule = DockRule::of(placement, &tokens(cx))?;
-        let dragged = self.dock_fit.dragged.get(&placement).copied();
-        Some(rule.size(extent(placement, window.viewport_size()), dragged))
+    /// The code view's `placement` dock's size in a window `window` big:
+    /// the share of the window the user dragged it to, or its default size
+    /// for the window and what it holds (`skin::default_dock_size`).
+    fn dock_size_in(&self, placement: DockPlacement, area: &DockArea, window: Size<Pixels>, cx: &App) -> Pixels {
+        match self.dock_fit.dragged.get(&placement) {
+            Some(share) => extent(placement, area.arrangement(), window) * *share,
+            None => skin::default_dock_size(placement, area.arrangement(), skin::holds(area, placement, cx), window, &tokens(cx)),
+        }
     }
 
-    /// Take a restored layout's dock sizes as the user's: a size its
-    /// [`DockRule`] could have given follows the window from now on, one
-    /// outside the rule's range was dragged there and is kept as that share
-    /// of this window.
+    /// Take a restored layout's dock sizes as the user's: a size the window
+    /// could have given the dock (from its minimum up to its design size)
+    /// follows the window from now on, one outside that range was dragged
+    /// there and is kept as that share of this window.
     fn adopt_dock_sizes(&mut self, window: &Window, cx: &App) {
         let t = tokens(cx);
         let viewport = window.viewport_size();
-        let dock = self.views.code().dock.read(cx);
+        let area = self.views.code().dock.read(cx);
         self.dock_fit.dragged.clear();
         self.dock_fit.applied.clear();
         for placement in DOCKS {
-            if let (Some(rule), Some(size)) = (DockRule::of(placement, &t), dock.dock_size(placement))
-                && !rule.fits(size)
-            {
-                self.dock_fit.dragged.insert(placement, size / extent(placement, viewport));
+            let Some(size) = area.dock_size(placement).filter(|_| area.has_dock(placement)) else {
+                continue;
+            };
+            let holds = skin::holds(area, placement, cx);
+            let smallest = skin::default_dock_size(placement, area.arrangement(), holds, Size::default(), &t);
+            let largest = skin::default_dock_size(placement, area.arrangement(), holds, skin::DESIGN_FRAME, &t);
+            if size < smallest - px(0.5) || size > largest + px(0.5) {
+                self.dock_fit.dragged.insert(placement, size / extent(placement, area.arrangement(), viewport));
             }
         }
     }
 
     /// Fit the code view's docks to the window: each to its size in it
-    /// ([`Self::dock_start_size`], after keeping the share of a dock the
-    /// user dragged since the last fit), then close the least recently used
-    /// side dock while the centre is under its floor, or reopen one closed
-    /// that way once there is room again ([`fit_sides`]). A closed side dock
-    /// stays a chip in the flight bar, which opens it.
+    /// ([`Self::dock_size_in`]), after keeping the share of a dock the user
+    /// dragged since the last fit. In a narrow window the sidebar and the
+    /// agents panel leave their docks for rails (`code_layout::fit_width`),
+    /// which keeps the editor its room.
     fn fit_docks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.blank {
             return;
         }
         let viewport = window.viewport_size();
-        let gap = tokens(cx).pane_gap;
         let dock = self.views.code().dock.clone();
-        // A drag happened in the window of the last fit.
-        if let Some(before) = self.dock_fit.window {
+        let sizes: Vec<(DockPlacement, Pixels)> = {
             let area = dock.read(cx);
-            for placement in DOCKS {
-                if let (Some(applied), Some(size)) =
-                    (self.dock_fit.applied.get(&placement).copied(), area.dock_size(placement))
-                    && (size - applied).abs() > px(0.5)
-                {
-                    self.dock_fit.dragged.insert(placement, size / extent(placement, before));
+            // A dock away from the size the last fit gave it was dragged in
+            // that fit's window; one back at its default size there follows
+            // the window again.
+            if let Some(before) = self.dock_fit.window {
+                for placement in DOCKS {
+                    let (Some(applied), Some(size)) = (self.dock_fit.applied.get(&placement).copied(), area.dock_size(placement)) else {
+                        continue;
+                    };
+                    if (size - applied).abs() <= px(0.5) {
+                        continue;
+                    }
+                    let holds = skin::holds(area, placement, cx);
+                    let default = skin::default_dock_size(placement, area.arrangement(), holds, before, &tokens(cx));
+                    if (size - default).abs() <= px(0.5) {
+                        self.dock_fit.dragged.remove(&placement);
+                    } else {
+                        self.dock_fit.dragged.insert(placement, size / extent(placement, area.arrangement(), before));
+                    }
                 }
             }
-        }
-        let sizes: Vec<(DockPlacement, Pixels)> = DOCKS
-            .into_iter()
-            .filter_map(|placement| Some((placement, self.dock_start_size(placement, window, cx)?)))
-            .collect();
-        let floor = centre_floor(dock.read(cx));
-        let fit = &mut self.dock_fit;
+            DOCKS
+                .into_iter()
+                .filter(|placement| area.has_dock(*placement))
+                .map(|placement| (placement, self.dock_size_in(placement, area, viewport, cx)))
+                .collect()
+        };
+        let applied = &mut self.dock_fit.applied;
         dock.update(cx, |area, cx| {
             for (placement, size) in sizes {
                 area.set_dock_size(placement, size, window, cx);
                 // gpui-kit holds a dock at its minimum.
                 if let Some(size) = area.dock_size(placement) {
-                    fit.applied.insert(placement, size);
+                    applied.insert(placement, size);
                 }
             }
-            // A dock reopened by the user, or gone, is theirs again.
-            fit.collapsed
-                .retain(|placement| area.has_dock(*placement) && !area.is_dock_open(*placement));
-            let sides: Vec<SideDock> = SIDES
-                .into_iter()
-                .filter(|placement| area.has_dock(*placement) && !area.is_empty(*placement, cx))
-                .filter_map(|placement| {
-                    Some(SideDock {
-                        placement,
-                        size: area.dock_size(placement)?,
-                        open: area.is_dock_open(placement),
-                        collapsed: fit.collapsed.contains(&placement),
-                        used: fit.used.get(&placement).copied().unwrap_or(0),
-                    })
-                })
-                .collect();
-            // The dock area sits inside half a pane gap on either side.
-            for (placement, open) in fit_sides(viewport.width - gap, floor, &sides) {
-                area.toggle_dock(placement, window, cx);
-                if open {
-                    fit.collapsed.retain(|side| *side != placement);
-                } else {
-                    fit.collapsed.push(placement);
-                }
-            }
-            fit.open = SIDES.into_iter().filter(|placement| area.is_dock_open(*placement)).collect();
         });
         self.dock_fit.window = Some(viewport);
-        self.dock_fit.floor = floor;
-    }
-
-    /// The code view's layout changed: a side dock that opened counts as
-    /// used, and the docks are fitted again when one opened (another may
-    /// have to make room) or the centre's floor changed (a watch view came
-    /// or went).
-    fn code_docks_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Not fitted yet: the layout is still being restored.
-        if self.dock_fit.window.is_none() {
-            return;
-        }
-        let area = self.views.code().dock.read(cx);
-        let open: Vec<DockPlacement> = SIDES.into_iter().filter(|placement| area.is_dock_open(*placement)).collect();
-        let opened: Vec<DockPlacement> = open
-            .iter()
-            .copied()
-            .filter(|placement| !self.dock_fit.open.contains(placement))
-            .collect();
-        let floor = centre_floor(area);
-        self.dock_fit.open = open;
-        // A dock made again starts at its own size, not a drag of the last.
-        self.dock_fit.applied.retain(|placement, _| area.has_dock(*placement));
-        if opened.is_empty() && floor == self.dock_fit.floor {
-            return;
-        }
-        for placement in opened {
-            self.dock_fit.touch(placement);
-        }
-        self.fit_docks(window, cx);
     }
 
     /// The shown view, for the automation harness's `state`.
     #[cfg(automation)]
     pub(crate) fn view(&self) -> ViewKind {
         self.views.current()
+    }
+
+    /// The view in front (the Run view shows debugger stops in its own
+    /// editor while it is).
+    pub(crate) fn shown_view(&self) -> ViewKind {
+        self.views.current()
+    }
+
+    /// The Run view, opened the first time (Run from anywhere).
+    pub(crate) fn show_run_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_page_view(ViewKind::Run, window, cx);
     }
 
     /// Show the open view `kind`: its dock area cross-fades in over the
@@ -1304,7 +936,6 @@ impl Workspace {
             duration,
         });
         self.layout_changed(window, cx);
-        self.refresh_crumbs(cx);
         if self.blocks.is_empty() {
             self.focus_handle.focus(window, cx);
         } else {
@@ -1341,7 +972,6 @@ impl Workspace {
         self.dock_area = shown;
         self.blocks = blocks;
         self.focused_block = focused_block;
-        self.rebuild_chips(cx);
         Some(result)
     }
 
@@ -1417,7 +1047,7 @@ impl Workspace {
             ViewKind::Code => {
                 self.enter_code(window, cx);
             }
-            ViewKind::Git => self.open_git_graph(window, cx),
+            kind @ (ViewKind::Agents | ViewKind::Run | ViewKind::Changes) => self.open_page_view(kind, window, cx),
             ViewKind::Flow => self.open_flow(window, cx),
             ViewKind::Profiler => self.open_profiler(window, cx),
             ViewKind::Orchestration => self.open_latest_orchestration(window, cx),
@@ -1428,8 +1058,8 @@ impl Workspace {
         }
     }
 
-    /// Reset layout: the code layout's default panes, or the shown tool
-    /// view built again in its frame's arrangement.
+    /// Reset layout: the code layout's default arrangement (its panes
+    /// kept), or the shown tool view built again in its frame's arrangement.
     fn reset_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = self.views.current();
         let session = self
@@ -1439,10 +1069,10 @@ impl Workspace {
             .as_ref()
             .and_then(WeakEntity::upgrade);
         match kind {
-            ViewKind::Code => self.reset_layout(window, cx),
-            ViewKind::Git => {
+            ViewKind::Code => self.reset_code_arrangement(window, cx),
+            ViewKind::Agents | ViewKind::Run | ViewKind::Changes => {
                 self.close_view(kind, window, cx);
-                self.open_git_graph(window, cx);
+                self.open_page_view(kind, window, cx);
             }
             ViewKind::Flow => {
                 self.close_view(kind, window, cx);
@@ -1482,48 +1112,17 @@ impl Workspace {
         self.enter_code(window, cx);
     }
 
-    /// Whether anything floats over the panes: a sheet, a popover, the dock
-    /// menu, the nest, or the Projects sheet or host switcher.
-    pub(crate) fn overlay_open(&self, window: &Window, cx: &App) -> bool {
+    /// Whether anything floats over the panes: a sheet, a popup, the nest,
+    /// or the Projects sheet or host switcher.
+    pub(crate) fn overlay_open(&self, _window: &Window, cx: &App) -> bool {
         self.palette.read(cx).is_open()
             || self.settings_sheet.read(cx).is_visible()
             || self.nest.read(cx).is_visible()
             || self.agents_manager.read(cx).is_visible()
             || self.flow_editor.read(cx).is_visible()
-            || self.agents_popover.is_some()
-            || self.path_popover.is_some()
-            || self.dock_menu.is_some()
-            || crate::projects::bar_input(window, cx).is_some()
+            || self.shell_popups.read(cx).open_popup().is_some()
             || crate::remote::overlay(cx).is_some()
             || crate::live_share::overlay(cx).is_some()
-    }
-
-    /// Follow every agent session's workers, so its chip's dots change as
-    /// they start, wait and finish.
-    fn watch_agent_workers(&mut self, cx: &mut Context<Self>) {
-        let sessions: Vec<Entity<AgentSession>> = AgentStore::read_global(cx).sessions().to_vec();
-        self.agent_workers
-            .retain(|id, _| sessions.iter().any(|session| session.entity_id() == *id));
-        for session in sessions {
-            if self.agent_workers.contains_key(&session.entity_id()) {
-                continue;
-            }
-            let subscription = cx.subscribe(&session, |this, session, event: &AgentSessionEvent, cx| {
-                if !matches!(event, AgentSessionEvent::FlockChanged | AgentSessionEvent::StatusChanged) {
-                    return;
-                }
-                let dots = workers::dots(session.read(cx).subagents());
-                if let Some((_, last)) = this.agent_workers.get_mut(&session.entity_id())
-                    && *last != dots
-                {
-                    *last = dots;
-                    this.rebuild_chips(cx);
-                    cx.notify();
-                }
-            });
-            let dots = workers::dots(session.read(cx).subagents());
-            self.agent_workers.insert(session.entity_id(), (subscription, dots));
-        }
     }
 
     // Layout persistence. Only the code view's layout is saved; tool views
@@ -1531,9 +1130,9 @@ impl Workspace {
 
     /// Load the root's saved layout into the code view, or make the default
     /// one when there is none. A restored layout comes back as it was saved,
-    /// an empty one empty; it is brought in line with the files drawer
-    /// setting without adding an explorer the user closed, and loses the
-    /// tool panes saved in it before views had them (their views build them).
+    /// an empty one empty; it is brought in line with Settings › Layout
+    /// (what is hidden, where the bottom panel sits), and loses the tool
+    /// panes saved in it before views had them (their views build them).
     fn restore_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path = settings::layout_path(&self.root(cx));
         let loaded = std::fs::read_to_string(&path).ok().and_then(|json| {
@@ -1548,111 +1147,31 @@ impl Workspace {
                 self.last_saved = Some(state);
                 self.adopt_dock_sizes(window, cx);
                 self.drop_tool_panes(window, cx);
-                self.apply_files_drawer_setting(window, cx);
+                self.dock_area.update(cx, |dock, cx| {
+                    for placement in [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom] {
+                        dock.set_dock_collapsible(placement, true, window, cx);
+                    }
+                });
+                self.apply_code_layout(window, cx);
             }
-            // The default layout already docks the explorer when pinned.
             None => self.reset_layout(window, cx),
         }
-        self.dock_area.update(cx, |dock, cx| {
-            for placement in [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom] {
-                dock.set_dock_collapsible(placement, true, window, cx);
-            }
-        });
         self.fit_docks(window, cx);
         // Also takes away docks a layout was saved with empty.
         self.layout_changed(window, cx);
     }
 
-    /// Replace every pane of the code view with the default arrangement,
-    /// its docks at their [`DockRule`] sizes for the window. The explorer is
-    /// docked on the left only while the files drawer is pinned.
+    /// Replace every pane of the code view with the default arrangement
+    /// (see `code_layout`), everything shown, its docks at their default
+    /// sizes for the window.
     pub fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let deps = self.deps();
-        let root = self.root(cx);
-
-        let starter = STARTER_FILES
-            .iter()
-            .map(|relative| root.join(relative))
-            .find(|path| path.is_file());
-        let center_panel = match &starter {
-            Some(path) => {
-                panel_handle(cx.new(|cx| FilePanel::new(deps.clone(), path.clone(), false, window, cx)))
-            }
-            None => panel_handle(cx.new(|cx| WelcomePanel::new(deps.clone(), cx))),
-        };
-        let explorer = self
-            .settings
-            .files_drawer_pinned
-            .then(|| panel_handle(cx.new(|cx| ExplorerPanel::new(deps.clone(), window, cx))));
-        let git = panel_handle(cx.new(|cx| GitPanel::new(deps.clone(), window, cx)));
-        let terminal = panel_handle(cx.new(|cx| TerminalPanel::new(deps.clone(), root.clone(), window, cx)));
-        let readme = ["README.md", "readme.md", "Readme.md"]
-            .iter()
-            .map(|name| root.join(name))
-            .find(|path| path.is_file());
-
-        let mut right = DockLayout::v_split().child(DockLayout::tabs().panel_view(git, cx), None);
-        if let Some(readme) = readme {
-            let markdown = panel_handle(cx.new(|cx| FilePanel::new(deps.clone(), readme, true, window, cx)));
-            right = right.child(DockLayout::tabs().panel_view(markdown, cx), None);
-        }
-
-        self.dock_area.update(cx, |dock, cx| {
-            dock.set_center(
-                DockLayout::v_split().child(DockLayout::tabs().panel_view(center_panel, cx), None),
-                window,
-                cx,
-            );
-            match explorer {
-                Some(explorer) => dock.set_dock(
-                    DockPlacement::Left,
-                    DockLayout::v_split().child(DockLayout::tabs().panel_view(explorer, cx), None),
-                    window,
-                    cx,
-                ),
-                None => dock.remove_dock(DockPlacement::Left, window, cx),
-            }
-            dock.set_dock(DockPlacement::Right, right, window, cx);
-            dock.set_dock(
-                DockPlacement::Bottom,
-                DockLayout::v_split().child(DockLayout::tabs().panel_view(terminal, cx), None),
-                window,
-                cx,
-            );
-        });
-        // Dragged sizes go with the layout; the docks closed for room stay
-        // closed until there is some.
+        self.reset_code_layout(window, cx);
+        // Dragged sizes go with the layout.
         self.dock_fit.dragged.clear();
-        self.dock_fit.applied.clear();
         self.fit_docks(window, cx);
         self.save_layout_now(cx);
         self.layout_changed(window, cx);
-    }
-
-    /// Bring a restored layout in line with the "pin the files drawer"
-    /// setting: pinned opens the dock holding the explorer, unpinned removes
-    /// explorers. An explorer the user closed stays closed.
-    fn apply_files_drawer_setting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let explorers = self.panels_of::<ExplorerPanel>(cx);
-        if self.settings.files_drawer_pinned {
-            let Some(explorer) = explorers.into_iter().next() else {
-                return;
-            };
-            if let Some((placement, _)) = self.locate(PanelId::from(explorer.entity_id()), cx) {
-                self.dock_area.update(cx, |dock, cx| {
-                    if placement != DockPlacement::Center && !dock.is_dock_open(placement) {
-                        dock.toggle_dock(placement, window, cx);
-                    }
-                });
-            }
-        } else {
-            self.dock_area.update(cx, |dock, cx| {
-                for explorer in explorers {
-                    dock.remove_panel(explorer, window, cx);
-                }
-            });
-        }
     }
 
     /// Take the tool panes out of a restored code layout (it was saved
@@ -1660,7 +1179,6 @@ impl Workspace {
     fn drop_tool_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::panes::{
             flow::{FlowCardPanel, FlowPanel},
-            git_graph::{ChangesPanel, HistoryPanel, StackPanel},
             orchestration::{lead::LeadPanel, needs::NeedsPanel, workers::WorkersPanel},
             profiler::{flame::ProfilePanel, source::HotSourcePanel, top::TopFunctionsPanel},
         };
@@ -1689,10 +1207,7 @@ impl Workspace {
         }
         self.dock_area.update(cx, |dock, cx| {
             for view in &strays {
-                let _ = remove::<HistoryPanel>(dock, view, window, cx)
-                    || remove::<ChangesPanel>(dock, view, window, cx)
-                    || remove::<StackPanel>(dock, view, window, cx)
-                    || remove::<FlowPanel>(dock, view, window, cx)
+                let _ = remove::<FlowPanel>(dock, view, window, cx)
                     || remove::<FlowCardPanel>(dock, view, window, cx)
                     || remove::<ProfilePanel>(dock, view, window, cx)
                     || remove::<TopFunctionsPanel>(dock, view, window, cx)
@@ -1706,15 +1221,6 @@ impl Workspace {
 
     fn schedule_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(SAVE_DEBOUNCE).await;
-            let _ = this.update(cx, |this, cx| this.save_layout_now(cx));
-        }));
-    }
-
-    /// A pane's saved state changed while the layout didn't (an agent
-    /// block's chat got its id): save the layout soon.
-    pub(crate) fn pane_state_changed(&mut self, cx: &mut Context<Self>) {
-        self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| this.save_layout_now(cx));
         }));
@@ -1766,7 +1272,6 @@ impl Workspace {
                     Some(file) => self.set_active_file(&file, cx),
                     None => {
                         self.active_file = None;
-                        self.refresh_crumbs(cx);
                     }
                 }
             }
@@ -1796,8 +1301,6 @@ impl Workspace {
         {
             self.focused_block = None;
         }
-        self.rebuild_chips(cx);
-        self.sync_dock_menu(window, cx);
         cx.notify();
     }
 
@@ -1834,86 +1337,14 @@ impl Workspace {
         self.blocks = blocks;
     }
 
-    fn rebuild_chips(&mut self, cx: &App) {
-        let t = tokens(cx);
-        let dock = self.dock_area.read(cx);
-        let changes = self.git_changes;
-        let problem_badge = match problems::counts(cx) {
-            (0, 0) => None,
-            (0, warnings) => Some((warnings, t.warning)),
-            (errors, _) => Some((errors, t.danger)),
-        };
-        // The count goes on the problems chip; on the build chip while no
-        // chip shows the problems block.
-        let problems_chip = self.blocks.iter().any(|block| {
-            dock.panel(block.active)
-                .is_some_and(|panel| panel.view().downcast::<ProblemsPanel>().is_ok())
-        });
-        let building = build::is_running(cx);
-        let testing = test_panes::is_running(cx);
-        let failed_tests = test_panes::failed_count(cx);
-        let mut agent_chips = Vec::new();
-        let mut chips: Vec<BlockChip> = self
-            .blocks
-            .iter()
-            .filter_map(|block| {
-                let summary = summarize(dock.panel(block.active)?, cx);
-                agent_chips.push(matches!(summary.kind, NestKind::Agent));
-                let badge = match summary.kind {
-                    NestKind::Git => (changes > 0).then_some((changes, t.accent)),
-                    NestKind::Problems => problem_badge,
-                    NestKind::Tests => (failed_tests > 0).then_some((failed_tests, t.danger)),
-                    NestKind::Build if !problems_chip => problem_badge,
-                    _ => None,
-                };
-                Some(BlockChip {
-                    id: chip_id(block.node),
-                    icon: summary.icon,
-                    label: summary.label,
-                    tooltip: summary.tooltip,
-                    active: self.focused_block == Some(block.node),
-                    badge,
-                    // The design's build chip: "142/388" and a clay hammer
-                    // while it runs, whichever block is focused; an agent
-                    // chip lights with a dot per running worker.
-                    live: building && matches!(summary.kind, NestKind::Build)
-                        || testing && matches!(summary.kind, NestKind::Tests)
-                        || !summary.workers.is_empty(),
-                    workers: summary.workers,
-                })
-            })
-            .collect();
-        let mut named: Vec<(bool, SharedString, Option<SharedString>)> = chips
-            .iter()
-            .zip(&agent_chips)
-            .map(|(chip, agent)| (*agent, chip.label.clone(), chip.tooltip.clone()))
-            .collect();
-        number_alike(&mut named);
-        for (chip, (_, label, tooltip)) in chips.iter_mut().zip(named) {
-            chip.label = label;
-            chip.tooltip = tooltip;
-        }
-        self.chips = chips.into();
-    }
-
-    /// Rebuild the chips when the build's progress or the problem counts
-    /// changed (the build notifies every tick while it runs).
-    fn refresh_build_chips(&mut self, cx: &mut Context<Self>) {
+    /// Redraw the status bar when the build's progress, the problem counts
+    /// or the tests' state changed (the build notifies every tick while it
+    /// runs).
+    fn refresh_bar_signals(&mut self, cx: &mut Context<Self>) {
         let tests = test_panes::signals(cx);
         let signals = (build::is_running(cx), build::progress(cx), problems::counts(cx), tests);
-        if signals != self.chip_signals {
-            self.chip_signals = signals;
-            self.rebuild_chips(cx);
-            cx.notify();
-        }
-    }
-
-    /// Redraw the top strip when what the project can run changed (its run
-    /// configuration pill, Run and Test).
-    fn refresh_run_controls(&mut self, cx: &mut Context<Self>) {
-        let generation = build::run_generation(cx);
-        if generation != self.run_generation {
-            self.run_generation = generation;
+        if signals != self.bar_signals {
+            self.bar_signals = signals;
             cx.notify();
         }
     }
@@ -1935,16 +1366,9 @@ impl Workspace {
                     .then(|| (block.node, block.active, panel.view()))
             })
         };
-        let Some((node, active, view)) = hit else {
+        let Some((node, _, view)) = hit else {
             return false;
         };
-        // A side dock in use is the last to close for room.
-        if self.dock_area == self.views.code().dock
-            && let Some((placement, _)) = self.locate(active, cx)
-            && SIDES.contains(&placement)
-        {
-            self.dock_fit.touch(placement);
-        }
         if let Ok(file) = view.clone().downcast::<FilePanel>() {
             self.set_active_file(&file, cx);
         } else if let Ok(terminal) = view.downcast::<TerminalPanel>() {
@@ -1960,10 +1384,6 @@ impl Workspace {
         let changes = git.as_ref().map_or(0, |git| git.files.len());
         if changes != self.git_changes {
             self.git_changes = changes;
-            self.rebuild_chips(cx);
-        }
-        if let Some(popover) = &self.path_popover {
-            popover.entity.update(cx, |popover, cx| popover.set_git(git, cx));
         }
     }
 
@@ -1977,8 +1397,7 @@ impl Workspace {
         }
         self.active_file = Some(file.downgrade());
         self.history.visit(file.read(cx).path());
-        self.push_recent(file.read(cx).path().to_path_buf(), cx);
-        self.refresh_crumbs(cx);
+        self.push_recent(file.read(cx).path().to_path_buf());
     }
 
     /// The file pane in front, if any.
@@ -1986,22 +1405,26 @@ impl Workspace {
         self.active_file.as_ref().and_then(WeakEntity::upgrade)
     }
 
-    fn push_recent(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    /// The files open in editor tabs (the agents panel's "+ Context ›
+    /// Open tabs").
+    pub fn open_file_paths(&self, cx: &App) -> Vec<PathBuf> {
+        self.panels_of::<FilePanel>(cx).iter().map(|file| file.read(cx).path().to_path_buf()).collect()
+    }
+
+    /// The terminal's last output for the agents panel's "+ Context ›
+    /// Terminal output": what ran and its lines, from the terminal last
+    /// used, else the first that has output.
+    pub fn terminal_output(&self, cx: &App) -> Option<(SharedString, String)> {
+        let active = self.active_terminal.as_ref().and_then(WeakEntity::upgrade);
+        active
+            .and_then(|terminal| terminal.read(cx).chat_output(cx))
+            .or_else(|| self.panels_of::<TerminalPanel>(cx).iter().find_map(|terminal| terminal.read(cx).chat_output(cx)))
+    }
+
+    fn push_recent(&mut self, path: PathBuf) {
         self.recent.retain(|recent| !same_path(recent, &path));
         self.recent.push_front(path);
         self.recent.truncate(MAX_RECENT);
-        if let Some(menu) = &self.dock_menu {
-            let recent = self.recent.iter().cloned().collect();
-            menu.entity.update(cx, |menu, cx| menu.set_recent(recent, cx));
-        }
-    }
-
-    fn refresh_crumbs(&mut self, cx: &App) {
-        let file = self.active_file.as_ref().and_then(WeakEntity::upgrade);
-        self.crumbs = crumbs_for(
-            self.project.read(cx).root(),
-            file.as_ref().map(|file| file.read(cx).path()),
-        );
     }
 
     /// Select `panel` in its block and focus it, opening its dock and
@@ -2025,18 +1448,24 @@ impl Workspace {
         view.focus_handle(cx).focus(window, cx);
     }
 
-    /// Focus the block of the `ix`th chip (Alt+1..9).
+    /// Bring the `ix`th tab of the editor group last focused (or the first
+    /// one) forward and focus it (Alt+1..9).
     fn focus_block(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self
-            .chips
-            .get(ix)
-            .and_then(|chip| self.blocks.iter().find(|block| chip_id(block.node) == chip.id))
-            .map(|block| block.active)
-        else {
+        let panel = {
+            let dock = self.dock_area.read(cx);
+            let in_centre =
+                |node: NodeId| dock.layout(DockPlacement::Center).is_some_and(|tree| tree.find_node(node).is_some());
+            self.focused_block
+                .filter(|node| in_centre(*node))
+                .and_then(|node| self.blocks.iter().find(|block| block.node == node))
+                .or_else(|| self.blocks.iter().find(|block| in_centre(block.node)))
+                .and_then(|block| block.panels.get(ix).copied())
+        };
+        let Some(panel) = panel else {
             return;
         };
         self.close_transient(window, cx);
-        self.focus_panel(active, window, cx);
+        self.focus_panel(panel, window, cx);
     }
 
     /// Give focus back to the last focused block.
@@ -2051,52 +1480,12 @@ impl Workspace {
         }
     }
 
-    fn chip_clicked(
-        &mut self,
-        id: EntityId,
-        click: ChipClick,
-        bounds: Bounds<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ix) = self.blocks.iter().position(|block| chip_id(block.node) == id) else {
-            return;
-        };
-        let block = &self.blocks[ix];
-        if click == ChipClick::Primary && self.focused_block != Some(block.node) {
-            let active = block.active;
-            self.close_transient(window, cx);
-            self.focus_panel(active, window, cx);
-        } else {
-            self.open_dock_menu(ix, bounds.center().x, window, cx);
-        }
-    }
-
-    /// A chip moved or resized: keep the open menu's caret on its chip.
-    /// Runs during the bar's prepaint; the menu redraws on the next frame.
-    fn chip_laid_out(&mut self, id: EntityId, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
-        if let Some(menu) = self.dock_menu.as_ref().filter(|menu| menu.chip == id) {
-            menu.entity.update(cx, |menu, cx| menu.set_anchor_x(bounds.center().x, cx));
-        }
-    }
-
     // Overlays.
 
-    /// Close the path popover, the dock menu and the agents popover, giving
-    /// focus back.
+    /// Close the top bar's and status bar's popups.
     fn close_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popover) = self.path_popover.take() {
-            if let Some(focus) = popover.restore_focus {
-                focus.focus(window, cx);
-            }
-            cx.notify();
-        }
-        if let Some(menu) = &self.dock_menu {
-            menu.entity.update(cx, |menu, cx| menu.dismiss(window, cx));
-        }
-        if let Some(popover) = &self.agents_popover {
-            popover.entity.update(cx, |popover, cx| popover.dismiss(window, cx));
-        }
+        let popups = self.shell_popups.clone();
+        popups.update(cx, |popups, cx| popups.close(window, cx));
     }
 
     /// Close everything floating, before a sheet or the nest takes over.
@@ -2108,140 +1497,6 @@ impl Workspace {
             self.nest_held = false;
             self.nest.update(cx, |nest, cx| nest.hide(cx));
             self.refocus(window, cx);
-        }
-    }
-
-    /// The dock menu's "Open in this block" rows for `block`.
-    fn menu_group(&self, block: &Block, cx: &App) -> Vec<DockMenuItem> {
-        let dock = self.dock_area.read(cx);
-        block
-            .panels
-            .iter()
-            .filter_map(|id| {
-                let panel = dock.panel(*id)?;
-                let summary = summarize(panel, cx);
-                Some(DockMenuItem {
-                    panel: panel.view().entity_id(),
-                    path: summary.path,
-                    label: summary.label,
-                    dirty: summary.dirty,
-                    active: *id == block.active,
-                })
-            })
-            .collect()
-    }
-
-    /// Keep an open dock menu in step with its block after the dock changed:
-    /// show its new tabs, or dismiss the menu when the block is gone.
-    fn sync_dock_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = &self.dock_menu else {
-            return;
-        };
-        let Some(block) = self.blocks.iter().find(|block| chip_id(block.node) == menu.chip) else {
-            menu.entity.update(cx, |menu, cx| menu.dismiss(window, cx));
-            return;
-        };
-        if block.active == menu.active && block.panels == menu.panels {
-            return;
-        }
-        let (panels, active) = (block.panels.clone(), block.active);
-        let group = self.menu_group(block, cx);
-        menu.entity.update(cx, |menu, cx| menu.set_group(group, cx));
-        if let Some(menu) = &mut self.dock_menu {
-            menu.panels = panels;
-            menu.active = active;
-        }
-    }
-
-    /// Open the menu of block `ix`, its caret at `anchor_x` (the chip's
-    /// centre, in window coordinates).
-    fn open_dock_menu(&mut self, ix: usize, anchor_x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        let block = &self.blocks[ix];
-        let chip = chip_id(block.node);
-        let Some(chip_data) = self.chips.iter().find(|candidate| candidate.id == chip).cloned() else {
-            return;
-        };
-        let group = self.menu_group(block, cx);
-        let (panels, active) = (block.panels.clone(), block.active);
-        let digit = (ix < 9).then(|| ix as u8 + 1);
-        let recent: Vec<PathBuf> = self.recent.iter().cloned().collect();
-        let root = self.root(cx);
-        let git = self.project.read(cx).git().cloned();
-
-        self.close_transient(window, cx);
-        let menu = cx.new(|cx| {
-            let mut menu = DockMenu::new(chip_data.label, chip_data.icon, group, recent, anchor_x, window, cx);
-            menu.set_root(Some(root), cx);
-            if let Some(git) = &git {
-                menu.set_git_status(
-                    git.files.iter().filter_map(|file| {
-                        Some((git.root.join(&file.path), file.unstaged.or(file.staged)?))
-                    }),
-                    cx,
-                );
-            }
-            menu.set_shortcut(digit, cx);
-            menu
-        });
-        let subscription = cx.subscribe_in(&menu, window, |this, menu, event: &DockMenuEvent, window, cx| {
-            if this.dock_menu.as_ref().is_some_and(|open| open.entity == *menu) {
-                this.dock_menu = None;
-                cx.notify();
-            }
-            this.dock_menu_event(event, window, cx);
-        });
-        self.dock_menu = Some(MenuOverlay {
-            entity: menu,
-            chip,
-            panels,
-            active,
-            _subscription: subscription,
-        });
-        cx.notify();
-    }
-
-    fn dock_menu_event(&mut self, event: &DockMenuEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            DockMenuEvent::ActivatePanel(id) => self.focus_panel(PanelId::from(*id), window, cx),
-            DockMenuEvent::OpenPath(path) => self.open_file(path.clone(), window, cx),
-            DockMenuEvent::ClosePanel(id) => {
-                let panel = PanelId::from(*id);
-                // Close it from focus so the dock hands focus to its neighbour.
-                self.focus_panel(panel, window, cx);
-                self.close_panel(panel, window, cx);
-            }
-            DockMenuEvent::Split(id) => {
-                self.split_beside(Some(PanelId::from(*id)), Placement::Right, window, cx)
-            }
-            DockMenuEvent::Focus(id) => {
-                let panel = PanelId::from(*id);
-                if let Some((_, node)) = self.locate(panel, cx) {
-                    self.dock_area.update(cx, |dock, cx| {
-                        if dock.zoomed_group() == Some(node) {
-                            dock.set_zoomed_out(window, cx);
-                        } else {
-                            dock.set_zoomed_in(node, window, cx);
-                        }
-                    });
-                }
-                self.focus_panel(panel, window, cx);
-            }
-            DockMenuEvent::CloseBlock(id) => {
-                let panel = PanelId::from(*id);
-                let Some(panels) = self
-                    .blocks
-                    .iter()
-                    .find(|block| block.panels.contains(&panel))
-                    .map(|block| block.panels.clone())
-                else {
-                    return;
-                };
-                self.focus_panel(panel, window, cx);
-                for panel in panels {
-                    self.close_panel(panel, window, cx);
-                }
-            }
-            DockMenuEvent::Dismissed => {}
         }
     }
 
@@ -2264,138 +1519,24 @@ impl Workspace {
             return;
         };
         if may_close(&view, window, cx) {
+            self.note_closed(&view, cx);
             self.remove_panel_id(panel, window, cx);
         }
     }
 
-    fn crumb_clicked(&mut self, ix: usize, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        // A tool view's crumbs ("kestrel › Git"): the project's goes back
-        // to Code (the others aren't buttons).
-        if self.views.current() != ViewKind::Code {
-            self.enter_code(window, cx);
-            return;
-        }
-        if !self.settings.folder_popovers {
-            return;
-        }
-        let Some(dir) = self.crumbs.get(ix).filter(|crumb| crumb.is_dir).map(|crumb| crumb.path.clone()) else {
-            return;
-        };
-        if self
-            .popover_closed
-            .take()
-            .is_some_and(|(closed, at)| closed == dir && at.elapsed() < REOPEN_GUARD)
-        {
-            return;
-        }
-        let restore_focus = match self.path_popover.take() {
-            Some(open) => open.restore_focus,
-            None => window.focused(cx),
-        };
-        if let Some(menu) = &self.dock_menu {
-            menu.entity.update(cx, |menu, cx| menu.dismiss(window, cx));
-        }
-
-        let (root, git, files) = {
-            let project = self.project.read(cx);
-            (project.root().to_path_buf(), project.git().cloned(), project.files().clone())
-        };
-        let current = self
-            .active_file
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .map(|file| file.read(cx).path().to_path_buf());
-        let anchor = point(bounds.left() - POPOVER_INSET, bounds.bottom() + POPOVER_GAP);
-        let popover = cx.new(|cx| {
-            let mut popover = PathPopover::new(dir.clone(), root, current, git, window, cx);
-            popover.set_anchor(anchor);
-            popover.set_index(files, cx);
-            popover
-        });
-        let subscription = cx.subscribe_in(&popover, window, |this, popover, event: &PathPopoverEvent, window, cx| {
-            if !this.path_popover.as_ref().is_some_and(|open| open.entity == *popover) {
-                return;
-            }
-            let Some(open) = this.path_popover.take() else {
-                return;
-            };
-            cx.notify();
-            match event {
-                PathPopoverEvent::Open(path) => this.open_file(path.clone(), window, cx),
-                PathPopoverEvent::OpenSplit(path) => this.open_file_split(path.clone(), window, cx),
-                PathPopoverEvent::PinAsFilesBlock(dir) => this.pin_files(dir, window, cx),
-                PathPopoverEvent::Dismissed => {
-                    this.popover_closed = Some((open.dir, Instant::now()));
-                    if let Some(focus) = open.restore_focus {
-                        focus.focus(window, cx);
-                    }
-                }
-            }
-        });
-        self.path_popover = Some(PopoverOverlay {
-            entity: popover,
-            dir,
-            restore_focus,
-            _subscription: subscription,
-        });
-        cx.notify();
-    }
-
-    fn open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_settings(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays(window, cx);
         self.settings_sheet.update(cx, |sheet, cx| sheet.show(page, window, cx));
     }
 
+    /// Settings › Providers, starting `provider`'s sign-in (or with `key`
+    /// its API key field): the agents panel's "Connect a model".
+    pub fn connect_provider(&mut self, provider: &str, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        self.settings_sheet.update(cx, |sheet, cx| sheet.connect(provider, key, window, cx));
+    }
+
     // Agents.
-
-    /// Open the agents popover with its caret at `anchor_x` (the stack's
-    /// centre, in window coordinates), replacing one still fading out.
-    fn open_agents_popover(&mut self, anchor_x: Pixels, window: &mut Window, cx: &mut Context<Self>) {
-        self.agents_popover = None;
-        self.close_transient(window, cx);
-        let popover = cx.new(|cx| AgentsPopover::new(anchor_x, window, cx));
-        let subscription = cx.subscribe_in(&popover, window, |this, popover, event: &AgentsPopoverEvent, window, cx| {
-            if !this.agents_popover.as_ref().is_some_and(|open| open.entity == *popover) {
-                return;
-            }
-            this.agents_popover = None;
-            this.agent_stack.update(cx, |stack, cx| stack.set_pressed(false, cx));
-            cx.notify();
-            match event {
-                AgentsPopoverEvent::OpenSession(session) => {
-                    this.open_session(session.clone(), window, cx);
-                    this.arm_watch(Some(session.clone()));
-                }
-                // The worker's own tab of its lead's watch view.
-                AgentsPopoverEvent::OpenWorker { session, worker } => {
-                    this.open_watch_on(session.clone(), Some(worker.clone()), window, cx);
-                }
-                AgentsPopoverEvent::NewAgent => this.new_agent(window, cx),
-                AgentsPopoverEvent::OpenManager => this.show_agents_manager(window, cx),
-                AgentsPopoverEvent::Dismissed => {}
-            }
-        });
-        self.agent_stack.update(cx, |stack, cx| stack.set_pressed(true, cx));
-        self.agents_popover = Some(AgentsPopoverOverlay {
-            entity: popover,
-            _subscription: subscription,
-        });
-        cx.notify();
-    }
-
-    /// Alt+A: open the agents popover over the stack, or close it.
-    fn toggle_agents_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popover) = &self.agents_popover {
-            popover.entity.update(cx, |popover, cx| popover.dismiss(window, cx));
-            return;
-        }
-        let anchor_x = self
-            .agent_stack
-            .read(cx)
-            .bounds()
-            .map_or_else(|| window.viewport_size().width / 2., |bounds| bounds.center().x);
-        self.open_agents_popover(anchor_x, window, cx);
-    }
 
     fn show_agents_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays(window, cx);
@@ -2470,23 +1611,18 @@ impl Workspace {
         self.open_session(session, window, cx);
     }
 
-    /// Focus the agent block showing `session`, or open one in the centre.
+    /// Show `session`'s task in the Code view's agents panel.
     pub(crate) fn open_session(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter_code(window, cx);
-        let existing = self
-            .panels_of::<AgentPanel>(cx)
-            .into_iter()
-            .find(|panel| panel.read(cx).session() == Some(&session));
-        if let Some(existing) = existing {
-            self.focus_panel(PanelId::from(existing.entity_id()), window, cx);
-            return;
+        if let Some(panel) = self.reveal_agents_panel(window, cx) {
+            panel.update(cx, |panel, cx| {
+                panel.open(session, window, cx);
+            });
         }
-        let panel = cx.new(|cx| AgentPanel::new(self.deps(), session, window, cx));
-        self.add_to_center(panel_handle(panel), window, cx);
     }
 
     /// The whole output of tool call `call` of `session`, read-only, in the
-    /// centre: a chat step's Show all. Focuses the pane already showing it.
+    /// centre: a command's Show full output in the chat, a row of the watch
+    /// view's Activity. Focuses the pane already showing it.
     pub(crate) fn open_tool_output(
         &mut self,
         session: Entity<AgentSession>,
@@ -2561,12 +1697,9 @@ impl Workspace {
         }
     }
 
-    /// The session of the agent block or watch view `panel`.
+    /// The session of the watch view `panel`.
     fn session_of_panel(&self, panel: PanelId, cx: &App) -> Option<Entity<AgentSession>> {
         let view = self.dock_area.read(cx).panel(panel)?.view();
-        if let Ok(agent) = view.clone().downcast::<AgentPanel>() {
-            return agent.read(cx).session().cloned();
-        }
         view.downcast::<WatchPanel>().ok()?.read(cx).session().cloned()
     }
 
@@ -2673,18 +1806,11 @@ impl Workspace {
         self.show_watch_page(&session, page, window, cx);
     }
 
-    /// From the watch page back to the code layout, on `session`'s chat
-    /// when it has a block there (else on the block that last had focus).
-    /// The page stays open behind it.
+    /// From the watch page back to the code layout, on `session`'s task in
+    /// the agents panel. The page stays open behind it.
     pub(crate) fn leave_watch(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        let chat = self
-            .panels_of::<AgentPanel>(cx)
-            .into_iter()
-            .find(|chat| chat.read(cx).session() == Some(&session));
-        if let Some(chat) = chat {
-            self.focus_panel(PanelId::from(chat.entity_id()), window, cx);
-        }
+        self.open_session(session, window, cx);
     }
 
     /// The multi-agent orchestration view of `session` (a Flock
@@ -2763,7 +1889,7 @@ impl Workspace {
             None if self.views.is_open(ViewKind::Orchestration) => {
                 self.show_view(ViewKind::Orchestration, window, cx);
             }
-            None => notify(window, cx, NoticeLevel::Info, "No Flock run to orchestrate: start one first"),
+            None => notify(window, cx, NoticeLevel::Info, "No task with agents to orchestrate: start one first"),
         }
     }
 
@@ -2775,7 +1901,7 @@ impl Workspace {
         };
         let state = panel.read(cx).state();
         let home = window.window_handle();
-        match watch::open_window(self.deps(), session.clone(), state, home, self.settings.material, cx) {
+        match watch::open_window(self.deps(), session.clone(), state, home, cx) {
             Ok((handle, watching)) => {
                 self.watch_windows.push((session.downgrade(), handle, watching));
                 self.remove_panel(panel, window, cx);
@@ -2805,9 +1931,9 @@ impl Workspace {
         let flock = store.startable().cloned();
         if flock.is_none() {
             let text = if store.flock().is_none() {
-                "Flock is still loading"
+                "Agents are still loading"
             } else {
-                "Flock can't start yet: sign in or add an API key in Settings > Providers"
+                "Agents can't start yet: sign in or add an API key in Settings > Providers"
             };
             notify(window, cx, NoticeLevel::Info, text);
         }
@@ -2819,31 +1945,10 @@ impl Workspace {
         self.start_flock(None, window, cx);
     }
 
-    /// The palette's "Chat history": over the focused agent block, else the
-    /// first one, else a new Flock block.
+    /// The palette's "Chat history": over the agents panel.
     fn show_chat_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_transient(window, cx);
-        self.enter_code(window, cx);
-        let dock = self.dock_area.read(cx);
-        let focused = self
-            .focused_block
-            .and_then(|node| self.blocks.iter().find(|block| block.node == node))
-            .and_then(|block| dock.panel(block.active))
-            .and_then(|panel| panel.view().downcast::<AgentPanel>().ok());
-        let panel = match focused.or_else(|| self.panels_of::<AgentPanel>(cx).into_iter().next()) {
-            Some(panel) => {
-                self.focus_panel(PanelId::from(panel.entity_id()), window, cx);
-                panel
-            }
-            None => {
-                let root = self.root(cx);
-                let deps = self.deps();
-                let panel = cx.new(|cx| AgentPanel::restore(deps, root, Reopen::Nothing, window, cx));
-                self.add_to_center(panel_handle(panel.clone()), window, cx);
-                panel
-            }
-        };
-        panel.update(cx, |panel, cx| panel.show_history(window, cx));
+        crate::panes::agents_panel::show_history(window, cx);
     }
 
     /// `prompt` to a new Flock session (the flight sheet's Ask row, the
@@ -2869,7 +1974,7 @@ impl Workspace {
             return;
         };
         let root: PathBuf = self.project.read(cx).git_root().map_or_else(|| self.root(cx), Into::into);
-        notify(window, cx, NoticeLevel::Info, format!("Getting #{number} ready for Flock\u{2026}"));
+        notify(window, cx, NoticeLevel::Info, format!("Getting #{number} ready for a task\u{2026}"));
         let work = cx.background_executor().spawn({
             let root = root.clone();
             async move { crate::pr_flock::run::prepare(&root, number) }
@@ -2886,24 +1991,19 @@ impl Workspace {
                     session.update(cx, |session, cx| session.prompt(prompt, vec![dove_agents::Attachment::from_path(brief)], cx));
                     this.open_session(session, window, cx);
                 }
-                Err(err) => notify(window, cx, NoticeLevel::Error, format!("Can't ask Flock about #{number}: {err:#}")),
+                Err(err) => notify(window, cx, NoticeLevel::Error, format!("Can't start a task for #{number}: {err:#}")),
             });
         })
         .detach();
     }
 
-    fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn settings_changed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.settings = Settings::load();
         self.settings.apply_motion(cx);
         if !self.settings.nest_enabled && self.nest.read(cx).is_visible() {
             self.nest_held = false;
             self.nest.update(cx, |nest, cx| nest.hide(cx));
         }
-        if !self.settings.folder_popovers && self.path_popover.is_some() {
-            self.close_transient(window, cx);
-        }
-        // Theme switches change chip badge colours.
-        self.rebuild_chips(cx);
         cx.notify();
     }
 
@@ -3085,8 +2185,12 @@ impl Workspace {
             return;
         }
         let id = panel.panel_id(cx);
-        // Seeds a dock the panel creates; one already there keeps its size.
-        let size = self.dock_start_size(placement, window, cx);
+        let size = match placement {
+            DockPlacement::Left => Some(tokens(cx).left_dock_width),
+            DockPlacement::Right => Some(tokens(cx).right_dock_width),
+            DockPlacement::Bottom => Some(tokens(cx).bottom_dock_height),
+            DockPlacement::Center => None,
+        };
         let focus = panel.focus_handle(cx);
         self.dock_area.update(cx, |dock, cx| {
             dock.add_panel_view(panel, placement, size, window, cx);
@@ -3187,7 +2291,6 @@ impl Workspace {
                 *recent = path;
             }
         }
-        self.refresh_crumbs(cx);
         cx.notify();
     }
 
@@ -3272,23 +2375,30 @@ impl Workspace {
     }
 
     fn reveal_in_explorer(&self, path: &Path, cx: &mut Context<Self>) {
-        for explorer in self.panels_of::<ExplorerPanel>(cx) {
-            explorer.update(cx, |explorer, cx| explorer.reveal(path, cx));
+        for sidebar in self.panels_of::<SidebarPanel>(cx) {
+            sidebar.update(cx, |sidebar, cx| sidebar.reveal(path, cx));
         }
     }
 
-    /// Dock the files block on the left (if it is not there yet), showing
-    /// `path` (a folder, or a file: a file pane's Reveal in Files) selected
-    /// in it.
+    /// Show the sidebar's Files tab (docking the sidebar on the left if it
+    /// is not there yet), with `path` (a folder, or a file: a file pane's
+    /// Reveal in Files) selected in it.
     pub(crate) fn pin_files(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
-        match self.panels_of::<ExplorerPanel>(cx).into_iter().next() {
-            Some(explorer) => self.focus_panel(PanelId::from(explorer.entity_id()), window, cx),
-            None => {
-                let explorer = cx.new(|cx| ExplorerPanel::new(self.deps(), window, cx));
-                self.add_panel(panel_handle(explorer), DockPlacement::Left, None, window, cx);
+        let sidebar = match self.panels_of::<SidebarPanel>(cx).into_iter().next() {
+            Some(sidebar) => {
+                if sidebar.read(cx).is_collapsed() {
+                    window.dispatch_action(Box::new(crate::actions::ToggleSidebar), cx);
+                }
+                sidebar
             }
-        }
+            None => {
+                let sidebar = cx.new(|cx| SidebarPanel::new(self.deps(), window, cx));
+                self.add_panel(panel_handle(sidebar.clone()), DockPlacement::Left, None, window, cx);
+                sidebar
+            }
+        };
+        sidebar.update(cx, |sidebar, cx| sidebar.show_tab(SidebarTab::Files, window, cx));
         self.reveal_in_explorer(path, cx);
     }
 
@@ -3330,7 +2440,9 @@ impl Workspace {
     }
 
     /// A terminal tab in the code view's bottom dock showing an agent's
-    /// service, when the service runs in this workspace's folder.
+    /// service, when the service runs in this workspace's folder. It goes
+    /// to the Code view whichever view shows (a task is often started from
+    /// Agents), and the shown view and focus stay.
     fn open_service(
         &mut self,
         feed: dove_agent::tools::service::ServiceFeed,
@@ -3345,66 +2457,16 @@ impl Workspace {
             return;
         }
         let terminal = cx.new(|cx| TerminalPanel::service(self.deps(), feed, cx));
-        let target = self
-            .active_terminal
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .and_then(|terminal| self.locate(PanelId::from(terminal.entity_id()), cx))
-            .filter(|(placement, _)| *placement == DockPlacement::Bottom)
-            .map(|(_, node)| InsertTarget::Tabs {
-                node,
-                ix: None,
-                activate: true,
-            });
-        // The user may be typing to the agent: the tab shows, focus stays.
         let focused = window.focused(cx);
-        self.add_panel(panel_handle(terminal), DockPlacement::Bottom, target, window, cx);
+        self.add_to_code_bottom(panel_handle(terminal), window, cx);
         if let Some(focused) = focused {
             focused.focus(window, cx);
         }
     }
 
-    /// Show the terminal tab of the agent service with process id `pid`,
-    /// opening it again when it was closed.
-    pub(crate) fn show_service(&mut self, pid: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self
-            .panels_of::<TerminalPanel>(cx)
-            .into_iter()
-            .find(|terminal| terminal.read(cx).service_pid() == Some(pid));
-        if let Some(terminal) = shown {
-            self.enter_code(window, cx);
-            self.focus_panel(PanelId::from(terminal.entity_id()), window, cx);
-            return;
-        }
-        let feed = crate::tool_watch::service_tabs(cx).read(cx).find(pid);
-        if let Some(feed) = feed {
-            self.enter_code(window, cx);
-            self.open_service(feed, window, cx);
-        }
-    }
-
-    /// Open a terminal tab in the same group as the panel `beside`.
-    pub fn new_terminal_tab_beside(&mut self, beside: EntityId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((placement, node)) = self.locate(PanelId::from(beside), cx) else {
-            self.new_terminal(window, cx);
-            return;
-        };
-        let terminal = self.new_terminal_panel(window, cx);
-        self.active_terminal = Some(terminal.downgrade());
-        self.add_panel(
-            panel_handle(terminal),
-            placement,
-            Some(InsertTarget::Tabs {
-                node,
-                ix: None,
-                activate: true,
-            }),
-            window,
-            cx,
-        );
-    }
-
-    /// Split the focused pane with a new terminal.
+    /// Split the focused pane: a file opens again beside its group, another
+    /// editor tab splits off its group; anything else gets a new terminal
+    /// beside it.
     fn split(&mut self, side: Placement, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self
             .focused_panel(window, cx)
@@ -3415,6 +2477,12 @@ impl Workspace {
                     .and_then(WeakEntity::upgrade)
                     .map(|file| PanelId::from(file.entity_id()))
             });
+        if let Some(anchor) = anchor
+            && self.can_split(anchor, cx)
+        {
+            self.split_tab(anchor, side, window, cx);
+            return;
+        }
         self.split_beside(anchor, side, window, cx);
     }
 
@@ -3439,26 +2507,9 @@ impl Workspace {
         }
     }
 
-    /// Ctrl+B. From a tool view it shows the code view's explorer rather
-    /// than taking it away.
+    /// The palette's Toggle explorer: the sidebar, as Ctrl B.
     fn toggle_explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let from_view = self.enter_code(window, cx);
-        if let Some(explorer) = self.panels_of::<ExplorerPanel>(cx).into_iter().next() {
-            let id = PanelId::from(explorer.entity_id());
-            let hidden = self
-                .locate(id, cx)
-                .is_some_and(|(placement, _)| {
-                    placement != DockPlacement::Center && !self.dock_area.read(cx).is_dock_open(placement)
-                });
-            if hidden || from_view {
-                self.focus_panel(id, window, cx);
-            } else {
-                self.remove_panel(explorer, window, cx);
-            }
-        } else {
-            let explorer = cx.new(|cx| ExplorerPanel::new(self.deps(), window, cx));
-            self.add_panel(panel_handle(explorer), DockPlacement::Left, None, window, cx);
-        }
+        self.toggle_sidebar(window, cx);
     }
 
     /// Ctrl+Shift+G. From a tool view it shows the code view's git block
@@ -3477,17 +2528,12 @@ impl Workspace {
         }
     }
 
-    /// Show or hide the dock at `side`; with nothing in it, open what
-    /// belongs there (the explorer on the left, the git panel on the right).
+    /// Show or hide the left (the sidebar) or right (the agents panel) side
+    /// of the Code view.
     fn toggle_side(&mut self, side: DockPlacement, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter_code(window, cx);
-        if !self.dock_area.read(cx).is_empty(side, cx) {
-            self.dock_area.update(cx, |dock, cx| dock.toggle_dock(side, window, cx));
-        } else if side == DockPlacement::Left {
-            self.toggle_explorer(window, cx);
-        } else if self.panels_of::<GitPanel>(cx).is_empty() {
-            let git = cx.new(|cx| GitPanel::new(self.deps(), window, cx));
-            self.add_panel(panel_handle(git), side, None, window, cx);
+        match side {
+            DockPlacement::Left => self.toggle_sidebar(window, cx),
+            _ => self.toggle_agents_panel(window, cx),
         }
     }
 
@@ -3539,34 +2585,6 @@ impl Workspace {
                 focus.focus(window, cx);
             }
         });
-    }
-
-    /// The Git view (frame 12326): the history, its changes beside it and
-    /// the stack under those.
-    fn open_git_graph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.views.is_open(ViewKind::Git) {
-            let gap = tokens(cx).pane_gap;
-            let history = cx.new(|cx| git_graph::HistoryPanel::new(self.deps(), window, cx));
-            let changes = cx.new(|cx| git_graph::ChangesPanel::new(self.deps(), window, cx));
-            let stack = cx.new(|cx| git_graph::StackPanel::new(self.deps(), window, cx));
-            let primary = PanelId::from(history.entity_id());
-            let layout = DockLayout::h_split()
-                .child(DockLayout::tabs().panel_view(panel_handle(history), cx), Some(GIT_HISTORY_WIDTH + gap))
-                .child(
-                    DockLayout::v_split()
-                        .child(
-                            DockLayout::tabs().panel_view(panel_handle(changes), cx),
-                            Some(GIT_CHANGES_HEIGHT + gap),
-                        )
-                        .child(
-                            DockLayout::tabs().panel_view(panel_handle(stack), cx),
-                            Some(GIT_STACK_HEIGHT + gap),
-                        ),
-                    Some(GIT_SIDE_WIDTH + gap),
-                );
-            self.build_view(ViewKind::Git, layout, primary, None, window, cx);
-        }
-        self.show_view(ViewKind::Git, window, cx);
     }
 
     /// The Profiler view (frame 12720): the profile across the top, the
@@ -3798,65 +2816,11 @@ impl Workspace {
         self.focus_panel(PanelId::from(pane.entity_id()), window, cx);
     }
 
-    /// Run (F5): build the selected run target in the selected
-    /// configuration, then run it in the run terminal once it built.
+    /// Run (Ctrl+F5): the Run view builds the selected run target in the
+    /// selected configuration and runs it, with its output, input and what
+    /// it uses.
     fn run_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match build::build_for_run(self.root(cx), cx) {
-            Ok(run) => {
-                self.pending_run = Some(run);
-                self.show_build_block(window, cx);
-            }
-            Err(message) => notify(window, cx, NoticeLevel::Info, message),
-        }
-    }
-
-    /// The build Run started ended: when it succeeded, run the target.
-    fn launch_pending_run(&mut self, event: BuildsEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let BuildsEvent::Finished { run, success, .. } = event;
-        if self.pending_run != Some(run) {
-            return;
-        }
-        self.pending_run = None;
-        if !success {
-            return;
-        }
-        match build::run_command(cx) {
-            Ok(command) => self.run_in_terminal(&command, window, cx),
-            Err(message) => notify(window, cx, NoticeLevel::Error, message),
-        }
-    }
-
-    /// Type `command` into the run terminal: the one Run opened before
-    /// (focused, with whatever still runs in it interrupted), else a new
-    /// terminal tab in the command's folder.
-    fn run_in_terminal(&mut self, command: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
-        self.enter_code(window, cx);
-        let open = self
-            .run_terminal
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .filter(|terminal| self.locate(PanelId::from(terminal.entity_id()), cx).is_some());
-        let (terminal, interrupt) = match open {
-            Some(terminal) => {
-                self.focus_panel(PanelId::from(terminal.entity_id()), window, cx);
-                (terminal, true)
-            }
-            None => {
-                let terminal = self.new_terminal_in(command.cwd.clone(), window, cx);
-                self.run_terminal = Some(terminal.downgrade());
-                (terminal, false)
-            }
-        };
-        let Some(view) = terminal.read(cx).terminal().cloned() else {
-            return;
-        };
-        let view = view.read(cx);
-        let cwd = view.working_directory().cloned().unwrap_or_else(|| command.cwd.clone());
-        let mut line = shell_line(&view.shell_name(), command, &cwd);
-        if interrupt {
-            line.insert(0, '\u{3}');
-        }
-        view.write(line.into_bytes());
+        crate::pages::run::run_from_anywhere(self, window, cx);
     }
 
     /// Type `command` into a new terminal tab in its folder, as that
@@ -3866,15 +2830,6 @@ impl Workspace {
         if let Some(view) = terminal.read(cx).terminal().cloned() {
             let view = view.read(cx);
             view.write(shell_line(&view.shell_name(), command, &command.cwd).into_bytes());
-        }
-    }
-
-    /// Type `command` into a new terminal tab in `cwd` without running it: a
-    /// chat step's Run in terminal.
-    pub(crate) fn type_unrun_in_new_terminal(&mut self, cwd: PathBuf, command: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let terminal = self.new_terminal_in(cwd, window, cx);
-        if let Some(view) = terminal.read(cx).terminal().cloned() {
-            view.read(cx).write(tool_output::typed_command(command).into_bytes());
         }
     }
 
@@ -3980,7 +2935,6 @@ impl Workspace {
         if self.blank {
             return;
         }
-        self.launch_pending_run(event, window, cx);
         // Another project's build (crate::projects) isn't this one's to show.
         if !build::run_status(cx).is_some_and(|run| same_path(&run.root, &self.root(cx))) {
             return;
@@ -4031,8 +2985,7 @@ impl Workspace {
         if has_terminals {
             let open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
             if !(open && from_view) {
-                self.dock_area
-                    .update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Bottom, window, cx));
+                self.toggle_bottom_panel(window, cx);
             }
             if self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom)
                 && let Some(terminal) = self.active_terminal.as_ref().and_then(WeakEntity::upgrade)
@@ -4126,13 +3079,12 @@ impl Workspace {
             return;
         };
         theme::apply(id, cx);
-        win_icon::set_light(id == ThemeId::Ivory);
+        win_icon::set_light(id == ThemeId::Light);
         let mut stored = Settings::load();
         stored.theme = Some(id.name().to_string());
         if let Err(err) = stored.save() {
             log::warn!("could not save settings: {err:#}");
         }
-        self.rebuild_chips(cx);
         cx.notify();
     }
 
@@ -4156,163 +3108,192 @@ impl Workspace {
             .and_then(|terminal| terminal.read(cx).shell_name(cx))
             .map(|shell| format!("{shell} in {}", home_relative(&self.root(cx))))
             .unwrap_or_else(|| format!("in {}", home_relative(&self.root(cx))));
-        let nest = self.settings.nest_enabled;
-        let (files, root) = {
-            let project = self.project.read(cx);
-            (project.files().clone(), project.root().to_path_buf())
+        let project = self.project.read(cx);
+        let new_files = project
+            .git()
+            .map(|git| {
+                git.files
+                    .iter()
+                    .filter(|file| {
+                        matches!(file.unstaged, Some(dove_git::ChangeKind::Untracked))
+                            || matches!(file.staged, Some(dove_git::ChangeKind::Added))
+                    })
+                    .map(|file| file.path.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let context = crate::palette::PaletteContext {
+            shell,
+            nest: self.settings.nest_enabled,
+            project: !self.blank,
+            project_name: project.name(),
+            // `@` lists the file that is (or was last) in front.
+            symbol_doc: self.active_file().and_then(|file| file.read(cx).language_server()),
+            files: project.files().clone(),
+            root: project.root().to_path_buf(),
+            recent: self.history.recent(3),
+            new_files,
+            branch: project.git().map(|git| SharedString::from(git.branch.name.clone())),
+            active: self.active_file().map(|file| file.read(cx).path().to_path_buf()),
         };
-        // Flock works in a project's folder: with none open, no Ask row.
-        let ask_agent = AgentStore::read_global(cx)
-            .startable()
-            .filter(|_| !self.blank)
-            .map(|info| SharedString::from(info.name.clone()));
-        let project = !self.blank;
-        // The Symbols tab lists the file that is (or was last) in front.
-        let symbol_doc = self.active_file().and_then(|file| file.read(cx).language_server());
-        self.palette.update(cx, |palette, cx| {
-            palette.open(mode, &shell, nest, project, ask_agent, symbol_doc, files, root, window, cx)
-        });
+        self.palette.update(cx, |palette, cx| palette.open(mode, context, window, cx));
     }
 
-    fn top_strip_info(&self, cx: &App) -> TopStripInfo {
-        let project = self.project.read(cx);
-        // No project: no path, no run controls, no split buttons; the bell
-        // stays.
+    /// The top bar: the project, the shown view, what waits in the Agents
+    /// and Changes views, the branch, and the palette's input while Ctrl K
+    /// is open.
+    fn top_bar_info(&self, cx: &App) -> TopBarInfo {
+        let palette = self.palette.read(cx);
+        let input = palette.is_open().then(|| palette.input_element());
+        let popups = self.shell_popups.read(cx);
+        let (anchors, open) = (popups.anchors(), popups.open_popup());
         if self.blank {
-            return TopStripInfo {
-                crumbs: Vec::new(),
-                notices: project.notices().to_vec(),
-                unread: project.unread(),
-                on_bell: self.on_bell.clone(),
-                on_clear: self.on_clear.clone(),
-                on_crumb: self.on_crumb.clone(),
-                layout_buttons: false,
-                right: Vec::new(),
+            return TopBarInfo {
+                project: None,
+                view: None,
+                needs_you: 0,
+                changes: 0,
+                branch: None,
+                input,
+                field_bounds: self.field_bounds.clone(),
+                popups: self.shell_popups.downgrade(),
+                anchors,
+                open,
             };
         }
-        let (crumbs, mut right, mut layout_buttons) = match self.views.current() {
-            ViewKind::Code => {
-                let selected = self.path_popover.as_ref().map(|popover| popover.dir.as_path());
-                let crumbs = self
-                    .crumbs
-                    .iter()
-                    .map(|crumb| Crumb {
-                        selected: crumb.is_dir && selected == Some(crumb.path.as_path()),
-                        ..crumb.clone()
-                    })
-                    .collect();
-                let mut right = top_strip::run_controls(
-                    build::run_labels(cx).as_deref(),
-                    build::has_build_system(cx),
-                    crate::panes::debug::top_strip_state(cx),
-                    &tokens(cx),
-                );
-                // The run controls stand in for the split buttons, as in
-                // the frames.
-                let layout_buttons = right.is_empty();
-                // Watch mode's runners ("cargo test · go test · ctest"), first.
-                if let Some(pill) = test_panes::watch_pill(&tokens(cx), cx) {
-                    right.insert(0, pill);
-                }
-                (crumbs, right, layout_buttons)
-            }
-            // A tool view: "project › Git" and the view's own controls (the
-            // Git view's stack chip), no split buttons (frames 12326, 9791,
-            // 12720, 16520).
-            kind => {
-                let right = match kind {
-                    ViewKind::Git => git_graph::stack::stack_chip(&self.project, cx).into_iter().collect(),
-                    _ => Vec::new(),
-                };
-                (self.view_crumbs(kind, cx), right, false)
-            }
+        let project = self.project.read(cx);
+        let name = project.name();
+        let letter: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
+        let t = tokens(cx);
+        let color = t.avatars[crate::projects::model::hue(&name, t.avatars.len())];
+        let view = match self.views.current() {
+            ViewKind::Code => Some(ViewTab::Code),
+            ViewKind::Agents | ViewKind::Orchestration | ViewKind::Watch => Some(ViewTab::Agents),
+            ViewKind::Changes => Some(ViewTab::Changes),
+            ViewKind::Run => Some(ViewTab::Run),
+            ViewKind::Flow | ViewKind::Profiler => None,
         };
-        // While a Live Share session is on, its pill, before the host's.
-        if let Some(pill) = crate::live_share::pill(cx) {
-            right.push(pill);
-        }
-        // On a remote host, the host switcher pill sits before the bell and
-        // stands in for the split buttons (frame 13047).
-        if let Some(pill) = crate::remote::host_pill(project.root(), cx) {
-            right.push(pill);
-            layout_buttons = false;
-        }
-        TopStripInfo {
-            crumbs,
-            notices: project.notices().to_vec(),
-            unread: project.unread(),
-            on_bell: self.on_bell.clone(),
-            on_clear: self.on_clear.clone(),
-            on_crumb: self.on_crumb.clone(),
-            layout_buttons,
-            right,
+        let (_, needs_you) = tasks::counts(cx);
+        let branch = project.git().map(|git| SharedString::from(git.branch.name.clone()));
+        TopBarInfo {
+            project: Some((name, letter, color)),
+            view,
+            needs_you,
+            changes: crate::pages::changes::tab_count(self.git_changes, cx),
+            branch,
+            input,
+            field_bounds: self.field_bounds.clone(),
+            popups: self.shell_popups.downgrade(),
+            anchors,
+            open,
         }
     }
 
-    /// A tool view's breadcrumb: the project (a button back to Code), then
-    /// what the view's frame names: "kestrel › Git", "kestrel › Flow ›
-    /// sprint 14", "orders › Profile › cpu-30s.pb.gz", "kestrel ›
-    /// feat/144-bench › orchestrator".
-    fn view_crumbs(&self, kind: ViewKind, cx: &App) -> Vec<Crumb> {
+    /// The status bar: the branch, problems, agents, and the active file's
+    /// caret, indentation, encoding and language.
+    fn status_info(&self, cx: &App) -> StatusInfo {
+        let popups = self.shell_popups.read(cx);
+        let (anchors, open) = (popups.anchors(), popups.open_popup());
+        if self.blank {
+            return StatusInfo::empty(self.shell_popups.downgrade(), anchors, open);
+        }
         let project = self.project.read(cx);
-        let root = project.root();
-        // The host (on a remote one) and the project.
-        let mut crumbs = crumbs_for(root, None);
-        let mut push = |label: SharedString| {
-            crumbs.push(Crumb {
-                label,
-                path: root.to_path_buf(),
-                is_dir: false,
-                selected: false,
-            })
+        let branch = project
+            .git()
+            .map(|git| (SharedString::from(git.branch.name.clone()), git.branch.ahead, git.branch.behind));
+        let (working, needs_you) = tasks::counts(cx);
+        let file = self.active_file.as_ref().and_then(WeakEntity::upgrade);
+        let (cursor, indent, encoding, language) = match file {
+            Some(file) => {
+                let indent = crate::shell::indent::indent_of(file.read(cx), cx);
+                let language = crate::shell::indent::language_of(file.read(cx), cx);
+                let file = file.read(cx);
+                let (line, column) = file.cursor(cx);
+                (
+                    Some(SharedString::from(format!("Ln {line}, Col {column}"))),
+                    Some(SharedString::from(indent.label())),
+                    Some(SharedString::new_static("UTF-8")),
+                    Some(SharedString::new_static(language.label)),
+                )
+            }
+            None => (None, None, None, None),
         };
-        if kind == ViewKind::Orchestration
-            && let Some(git) = project.git()
-        {
-            push(git.branch.name.clone().into());
+        StatusInfo {
+            branch,
+            problems: problems::counts(cx),
+            working,
+            needs_you,
+            // The caret shows in the Code and Changes views, as the design has it.
+            cursor: cursor.filter(|_| matches!(self.views.current(), ViewKind::Code | ViewKind::Changes)),
+            indent,
+            encoding,
+            language,
+            // The Run view says what the debugger is doing in the caret's place.
+            debug: (self.views.current() == ViewKind::Run).then(|| crate::pages::run::debug_status(cx)).flatten(),
+            extras: crate::live_share::status_item(cx).into_iter().chain(crate::remote::status_item(project.root(), cx)).collect(),
+            popups: self.shell_popups.downgrade(),
+            anchors,
+            open,
         }
-        if let Some(label) = kind.crumb() {
-            push(label.into());
-        }
-        match kind {
-            ViewKind::Flow => {
-                if let Some(sprint) = crate::panes::flow::sprint(&self.project, cx) {
-                    push(sprint.into());
+    }
+
+    /// Show the top bar's `tab`, opening its view the first time.
+    fn show_tab(&mut self, tab: ViewTab, window: &mut Window, cx: &mut Context<Self>) {
+        match tab {
+            ViewTab::Code => {
+                if !self.enter_code(window, cx) {
+                    self.refocus(window, cx);
                 }
             }
-            ViewKind::Profiler => {
-                if let Some(file) = crate::panes::profiler::loaded_file(cx) {
-                    push(file.into());
-                }
-            }
-            ViewKind::Watch => {
-                let watched = self.views.get(ViewKind::Watch).and_then(|slot| slot.session.as_ref()?.upgrade());
-                if let Some(session) = watched {
-                    push(session.read(cx).title());
-                }
-            }
-            _ => {}
+            ViewTab::Agents => self.open_page_view(ViewKind::Agents, window, cx),
+            ViewTab::Changes => self.open_page_view(ViewKind::Changes, window, cx),
+            ViewTab::Run => self.open_page_view(ViewKind::Run, window, cx),
         }
-        crumbs
+    }
+
+    /// Open `kind` (Agents or Run): one page filling the view, built the
+    /// first time.
+    fn open_page_view(&mut self, kind: ViewKind, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.views.is_open(kind) {
+            let (page, primary) = match kind {
+                ViewKind::Agents => {
+                    let page = cx.new(|cx| AgentsPage::new(self.deps(), window, cx));
+                    let primary = PanelId::from(page.entity_id());
+                    (panel_handle(page), primary)
+                }
+                ViewKind::Run => {
+                    let page = cx.new(|cx| RunPage::new(self.deps(), window, cx));
+                    let primary = PanelId::from(page.entity_id());
+                    (panel_handle(page), primary)
+                }
+                ViewKind::Changes => {
+                    let page = cx.new(|cx| crate::pages::changes::ChangesPage::new(self.deps(), window, cx));
+                    let primary = PanelId::from(page.entity_id());
+                    (panel_handle(page), primary)
+                }
+                _ => return,
+            };
+            let layout = DockLayout::v_split().child(DockLayout::tabs().panel_view(page, cx), None);
+            self.build_view(kind, layout, primary, None, window, cx);
+        }
+        self.show_view(kind, window, cx);
+    }
+
+    /// Show the Changes view and its page (built the first time).
+    pub(crate) fn show_changes_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<crate::pages::changes::ChangesPage>> {
+        self.open_page_view(ViewKind::Changes, window, cx);
+        self.panels_of::<crate::pages::changes::ChangesPage>(cx).into_iter().next()
     }
 }
 
 /// How dove opens a window of `size`, centred: its own title bar (with
-/// macOS's window buttons centred in the top strip), and the
-/// blurred desktop behind the translucent `window_bg` the window paints when
-/// the material is Glass or Clear (opaque for Solid, and for any `material`
-/// on Windows 10 or under the lean look, `crate::lean::material`).
-pub fn window_options(size: Size<Pixels>, material: Material, cx: &App) -> WindowOptions {
-    let material = crate::lean::material(material, cx);
+/// macOS's window buttons centred in the top strip), opaque.
+pub fn window_options(size: Size<Pixels>, cx: &App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size, cx))),
         window_min_size: Some(gpui_kit::size(px(720.), px(480.))),
         app_id: Some("dove".into()),
-        window_background: if material.is_translucent() {
-            WindowBackgroundAppearance::Blurred
-        } else {
-            WindowBackgroundAppearance::Opaque
-        },
+        window_background: WindowBackgroundAppearance::Opaque,
         titlebar: Some(TitlebarOptions {
             traffic_light_position: Some(top_strip::TRAFFIC_LIGHTS),
             ..TitleBar::title_bar_options()
@@ -4411,13 +3392,12 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Flock's `screenshot` tool captures this window.
         AgentStore::read_global(cx).capture_target().set_window(window);
-        // Chips follow focus; check only when focus actually moved.
+        // The focused block follows focus; check only when focus actually
+        // moved.
         let focused = window.focused(cx);
         if focused != self.last_focus {
             self.last_focus = focused;
-            if self.note_focus(window, cx) {
-                self.rebuild_chips(cx);
-            }
+            self.note_focus(window, cx);
         }
         let t = tokens(cx);
         // A view switch cross-fades: the view shown before fades out under
@@ -4463,38 +3443,10 @@ impl Render for Workspace {
             view_layers.into_any_element()
         };
 
-        let flight_bar = {
-            let palette = self.palette.read(cx);
-            let on_chip = self.weak.clone();
-            let on_input = self.weak.clone();
-            let bar = FlightBar::new(self.chips.clone())
-                .labels(self.settings.dock_labels)
-                .pressed(self.dock_menu.as_ref().map(|menu| menu.chip))
-                .input(
-                    palette
-                        .is_open()
-                        .then(|| palette.input_element())
-                        .or_else(|| crate::projects::bar_input(window, cx)),
-                )
-                // Agents run in a project: none open, no stack.
-                .agents((!self.blank).then(|| self.agent_stack.clone().into_any_element()))
-                .on_chip(move |id, click, bounds, window, cx| {
-                    let _ = on_chip.update(cx, |this, cx| this.chip_clicked(id, click, bounds, window, cx));
-                })
-                .on_input(move |window, cx| {
-                    let _ = on_input.update(cx, |this, cx| this.open_palette(PaletteMode::All, window, cx));
-                });
-            // Only an open menu follows its chip.
-            if self.dock_menu.is_some() {
-                let on_layout = self.weak.clone();
-                bar.on_chip_layout(move |id, bounds, _, cx| {
-                    let _ = on_layout.update(cx, |this, cx| this.chip_laid_out(id, bounds, cx));
-                })
-            } else {
-                bar
-            }
-        };
-        let bar_top = t.dock_bar_bottom + t.dock_bar_height;
+        let top_bar = TopBar::new(self.top_bar_info(cx));
+        let status_bar = self.settings.code_layout.status_bar.then(|| StatusBar::new(self.status_info(cx)));
+        // Ctrl K's dropdown hangs centred under the command field.
+        let field = self.field_bounds.get();
 
         div()
             .id("dove-workspace")
@@ -4502,7 +3454,8 @@ impl Render for Workspace {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
-            .bg(t.window_bg)
+            // The window's own colour shows between its regions as 1px lines.
+            .bg(t.hairline)
             .text_color(t.text)
             .font_family(t.ui_font.clone())
             // The designs use the font's own line height (~1.21 for Inter), not GPUI's 1.618.
@@ -4548,6 +3501,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenToolchainsSettings, window, cx| {
                 this.open_settings(SettingsPage::Toolchains, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenProvidersSettings, window, cx| {
+                this.open_settings(SettingsPage::Providers, window, cx)
+            }))
+            .on_action(|_: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
+            .on_action(|_: &SendFeedback, _, cx| cx.open_url(FEEDBACK_URL))
             .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| {
                 this.close_overlays(window, cx);
                 let focus = this.focus_handle.clone();
@@ -4582,14 +3540,25 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go(true, window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go(false, window, cx)))
             .on_action(cx.listener(|this, _: &OpenFlowBoard, window, cx| this.toggle_view(ViewKind::Flow, window, cx)))
-            .on_action(cx.listener(|this, _: &OpenGitGraph, window, cx| this.toggle_view(ViewKind::Git, window, cx)))
             .on_action(cx.listener(|this, open: &OpenChanges, window, cx| this.open_changes(open.clone(), window, cx)))
             .on_action(cx.listener(|this, _: &OpenPullRequests, window, cx| this.show_pull_requests(window, cx)))
             .on_action(cx.listener(|this, open: &crate::github::OpenPullRequest, window, cx| this.open_pull_request(open.number, open.review, window, cx)))
-            .on_action(cx.listener(|this, _: &ShowCodeView, window, cx| {
-                if !this.enter_code(window, cx) {
-                    this.refocus(window, cx);
-                }
+            .on_action(cx.listener(|this, _: &ShowCodeView, window, cx| this.show_tab(ViewTab::Code, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAgentsView, window, cx| this.show_tab(ViewTab::Agents, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowChangesView, window, cx| this.show_tab(ViewTab::Changes, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowRunView, window, cx| this.show_tab(ViewTab::Run, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowBranches, window, cx| {
+                let popups = this.shell_popups.clone();
+                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Branches, window, cx)));
+            }))
+            .on_action(cx.listener(|this, _: &NewBranch, window, cx| {
+                let popups = this.shell_popups.clone();
+                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.new_branch(window, cx)));
+            }))
+            .on_action(|_: &NewTask, window, cx| crate::panes::agents_panel::new_task_with(Vec::new(), window, cx))
+            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+                let popups = this.shell_popups.clone();
+                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::GoToLine, window, cx)));
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminalDock, window, cx| {
                 this.toggle_terminal_dock(window, cx)
@@ -4598,11 +3567,24 @@ impl Render for Workspace {
                 this.open_markdown_preview(window, cx)
             }))
             .on_action(|_: &crate::remote::SwitchHost, window, cx| crate::remote::toggle_switcher(window, cx))
+            .on_action(|_: &crate::browser_live::ShowBrowser, window, cx| crate::browser_live::show_all(window, cx))
             .on_action(cx.listener(|this, _: &ResetLayout, window, cx| this.reset_view(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleBottomPanel, window, cx| this.toggle_bottom_panel(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleAgentsPanel, window, cx| this.toggle_agents_panel(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStatusBar, _, cx| this.toggle_status_bar(cx)))
+            .on_action(cx.listener(|this, _: &BottomPanelBelow, window, cx| this.set_bottom_right(false, window, cx)))
+            .on_action(cx.listener(|this, _: &BottomPanelRight, window, cx| this.set_bottom_right(true, window, cx)))
+            .on_action(cx.listener(|this, _: &AgentsPanelRight, window, cx| this.set_agents_left(false, window, cx)))
+            .on_action(cx.listener(|this, _: &AgentsPanelLeft, window, cx| this.set_agents_left(true, window, cx)))
+            .on_action(cx.listener(|this, _: &MaximizeBottomPanel, window, cx| this.toggle_bottom_maximized(window, cx)))
             .on_action(cx.listener(|this, _: &CommitStaged, window, cx| this.commit_staged(window, cx)))
             .on_action(cx.listener(|this, _: &NewAgent, window, cx| this.new_agent(window, cx)))
             .on_action(cx.listener(|this, _: &ShowChatHistory, window, cx| this.show_chat_history(window, cx)))
-            .on_action(cx.listener(|this, _: &ShowAgents, window, cx| this.toggle_agents_popover(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowAgents, window, cx| {
+                let popups = this.shell_popups.clone();
+                window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Agents, window, cx)));
+            }))
             .on_action(cx.listener(|this, _: &OrchestrationView, window, cx| {
                 this.toggle_view(ViewKind::Orchestration, window, cx)
             }))
@@ -4689,44 +3671,41 @@ impl Render for Workspace {
             .child(
                 v_flex()
                     .size_full()
-                    .child(TopStrip::new(self.top_strip_info(cx)).leading(crate::projects::strip_pills(window, cx)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .px(t.pane_gap / 2.)
-                            // Room for the floating bar, so it never covers a pane.
-                            .pb(bar_top + t.pane_gap)
-                            .child(canvas),
-                    ),
+                    .gap(px(1.))
+                    .child(top_bar)
+                    .child(div().flex_1().min_h_0().child(canvas))
+                    .children(status_bar),
             )
-            // Agents' live browsers float over the panes, under the bar and sheets.
-            .children(crate::browser_live::overlay(t.top_strip_height, bar_top + t.pane_gap, cx))
-            // The Projects sheet's scrim, under the flight bar.
+            // Agents' live browsers float over the panes, under the sheets.
+            .children(crate::browser_live::overlay(
+                crate::shell::top_bar::HEIGHT + px(1.),
+                crate::shell::status_bar::HEIGHT + px(1.),
+                cx,
+            ))
+            // A task that needs you, while you are in another view (but not
+            // the one the open agents panel shows, with its own Allow).
+            .children(crate::pages::agents::needs_you_notice(
+                self.views.current() != ViewKind::Agents
+                    && !(self.views.current() == ViewKind::Code && self.settings.code_layout.agents_panel && crate::panes::agents_panel::lists_tasks(cx)),
+                (self.views.current() == ViewKind::Code && self.settings.code_layout.agents_panel)
+                    .then(|| crate::panes::agents_panel::shown_task(cx))
+                    .flatten()
+                    .map(|task| task.session.entity_id()),
+                cx,
+            ))
+            // The Projects sheet's scrim.
             .children(crate::projects::overlays(true, window, cx))
             .child(
                 div()
                     .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(t.dock_bar_bottom)
-                    .flex()
-                    .justify_center()
-                    .child(flight_bar),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom(bar_top + crate::chrome::flight_bar::SHEET_GAP)
-                    .flex()
-                    .justify_center()
+                    .top(crate::shell::top_bar::HEIGHT - px(4.))
+                    .map(|this| match field {
+                        Some(field) => this.left(field.center().x - crate::palette::WIDTH / 2.),
+                        None => this.left_0().right_0().flex().justify_center(),
+                    })
                     .child(self.palette.clone()),
             )
-            .children(self.dock_menu.as_ref().map(|menu| menu.entity.clone()))
-            .children(self.path_popover.as_ref().map(|popover| popover.entity.clone()))
-            .children(self.agents_popover.as_ref().map(|popover| popover.entity.clone()))
+            .child(self.shell_popups.clone())
             .children(crate::remote::overlay(cx))
             .children(crate::live_share::overlay(cx))
             .children(crate::projects::overlays(false, window, cx))
@@ -4743,10 +3722,14 @@ impl Workspace {
     /// The folder, dock blocks, active file and open overlays, for the
     /// automation harness's `state` (src/automation).
     pub(crate) fn automation_state(&self, cx: &App) -> serde_json::Value {
+        let dock = self.dock_area.read(cx);
         let blocks: Vec<_> = self
-            .chips
+            .blocks
             .iter()
-            .map(|chip| serde_json::json!({ "label": chip.label.as_ref(), "focused": chip.active }))
+            .filter_map(|block| {
+                let label = summarize(dock.panel(block.active)?, cx).label;
+                Some(serde_json::json!({ "label": label.as_ref(), "focused": self.focused_block == Some(block.node) }))
+            })
             .collect();
         serde_json::json!({
             // `null` while no project is open (the empty window).
@@ -4757,17 +3740,16 @@ impl Workspace {
             "open_views": self.views.iter().map(|(kind, _)| kind.name()).collect::<Vec<_>>(),
             "blocks": blocks,
             "active_file": self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| file.read(cx).path().to_path_buf()),
-            // The files block's rows, selection and name field.
-            "explorer": self.panels_of::<ExplorerPanel>(cx).first().map(|explorer| explorer.read(cx).automation_state(cx)),
+            // The sidebar: its tab, the tree's rows, selection and name
+            // field, the search and the outline.
+            "sidebar": self.panels_of::<SidebarPanel>(cx).first().map(|sidebar| sidebar.read(cx).automation_state(cx)),
             "overlays": {
                 "palette": self.palette.read(cx).is_open(),
                 "settings": self.settings_sheet.read(cx).is_visible(),
                 "nest": self.nest.read(cx).is_visible(),
                 "agents_manager": self.agents_manager.read(cx).is_visible(),
                 "flow_editor": self.flow_editor.read(cx).is_visible(),
-                "agents_popover": self.agents_popover.is_some(),
-                "path_popover": self.path_popover.as_ref().map(|popover| popover.dir.clone()),
-                "dock_menu": self.dock_menu.is_some(),
+                "shell_popup": self.shell_popups.read(cx).open_popup().map(|popup| format!("{popup:?}")),
             },
             // The Flock flow editor: its graph, selection, problems, and
             // its ports' window positions (for scripted drags).
@@ -4822,86 +3804,6 @@ mod tests {
         assert_eq!(shown_instead(blocks(), panel(1)), Some(panel(2)), "main.cpp gave way to queue.cpp");
         assert_eq!(shown_instead(blocks(), panel(2)), None, "already in front");
         assert_eq!(shown_instead(blocks(), panel(9)), None, "not in any block");
-    }
-
-    #[test]
-    fn agent_chips_never_read_the_same() {
-        let mut chips = vec![
-            (true, SharedString::from("Flock"), Some(SharedString::from("Flock"))),
-            (false, SharedString::from("Flock"), None),
-            (true, SharedString::from("Fix the queue"), Some(SharedString::from("Fix the queue"))),
-            (true, SharedString::from("Flock"), Some(SharedString::from("Flock"))),
-            (true, SharedString::from("Flock"), Some(SharedString::from("Flock"))),
-        ];
-        number_alike(&mut chips);
-        let labels: Vec<&str> = chips.iter().map(|(_, label, _)| label.as_ref()).collect();
-        assert_eq!(labels, ["Flock", "Flock", "Fix the queue", "Flock #2", "Flock #3"]);
-        assert_eq!(chips[3].2.as_deref(), Some("Flock #2"));
-        assert_eq!(agent_tooltip("Flock", "Fix the queue").as_ref(), "Flock · Fix the queue");
-        assert_eq!(agent_tooltip("Flock", "Flock").as_ref(), "Flock");
-    }
-
-    #[test]
-    fn docks_take_a_share_of_the_window_between_their_bounds() {
-        let t = theme::Tokens::dusk();
-        let left = DockRule::of(DockPlacement::Left, &t).unwrap();
-        let right = DockRule::of(DockPlacement::Right, &t).unwrap();
-        let bottom = DockRule::of(DockPlacement::Bottom, &t).unwrap();
-        assert_eq!(DockRule::of(DockPlacement::Center, &t), None);
-        // The 14" MacBook of #145: 1392 × 904.
-        assert!((left.size(px(1392.), None) - px(250.56)).abs() < px(0.01));
-        assert!((right.size(px(1392.), None) - px(361.92)).abs() < px(0.01));
-        assert!((bottom.size(px(904.), None) - px(253.12)).abs() < px(0.01));
-        // Never under the minimum, never over the design size.
-        assert_eq!(left.size(px(720.), None), px(200.));
-        assert_eq!(right.size(px(720.), None), px(280.));
-        assert_eq!(bottom.size(px(480.), None), px(160.));
-        assert_eq!(left.size(px(2560.), None), px(256.));
-        assert_eq!(right.size(px(2560.), None), px(400.));
-        assert_eq!(bottom.size(px(1440.), None), px(300.));
-        // A dragged dock keeps its share of the window, past the bounds.
-        assert_eq!(left.size(px(2000.), Some(0.25)), px(500.));
-        assert_eq!(left.size(px(1000.), Some(0.25)), px(250.));
-        // A restored size the rule could have given follows the window.
-        assert!(left.fits(px(256.)) && right.fits(px(400.)) && bottom.fits(px(300.)));
-        assert!(!left.fits(px(320.)) && !right.fits(px(240.)));
-    }
-
-    #[test]
-    fn the_least_recently_used_side_dock_closes_for_the_centre() {
-        let side = |placement, size: f32, open, collapsed, used| SideDock {
-            placement,
-            size: px(size),
-            open,
-            collapsed,
-            used,
-        };
-        let (left, right) = (DockPlacement::Left, DockPlacement::Right);
-        // Room for both: nothing changes.
-        let both = [side(left, 250., true, false, 0), side(right, 360., true, false, 0)];
-        assert!(fit_sides(px(1376.), WATCH_CENTRE_FLOOR, &both).is_empty());
-        // Neither used: the right, the wider, goes.
-        assert_eq!(fit_sides(px(1000.), WATCH_CENTRE_FLOOR, &both), [(right, false)]);
-        // The right used last: the left goes, and then the right too when
-        // that is not enough.
-        let used = [side(left, 200., true, false, 1), side(right, 280., true, false, 2)];
-        assert_eq!(fit_sides(px(1000.), WATCH_CENTRE_FLOOR, &used), [(left, false)]);
-        assert_eq!(fit_sides(px(600.), CENTRE_FLOOR, &used), [(left, false), (right, false)]);
-        // The right's closing is enough on its own: the left stays.
-        assert_eq!(fit_sides(px(704.), CENTRE_FLOOR, &used), [(right, false)]);
-        // Growing back, the one used last returns first, each only once the
-        // centre keeps its floor with it.
-        let closed = [side(left, 200., false, true, 1), side(right, 280., false, true, 2)];
-        assert!(fit_sides(px(600.), CENTRE_FLOOR, &closed).is_empty());
-        assert_eq!(fit_sides(px(800.), CENTRE_FLOOR, &closed), [(right, true)]);
-        assert_eq!(fit_sides(px(704.), CENTRE_FLOOR, &closed), [(left, true)]);
-        assert_eq!(fit_sides(px(1000.), CENTRE_FLOOR, &closed), [(right, true), (left, true)]);
-        // A dock the user closed stays closed.
-        let theirs = [side(left, 200., false, false, 1), side(right, 280., true, false, 2)];
-        assert!(fit_sides(px(1600.), CENTRE_FLOOR, &theirs).is_empty());
-        // What closed at a width does not reopen at the same width.
-        let after = [side(left, 200., false, true, 1), side(right, 280., true, false, 2)];
-        assert!(fit_sides(px(1000.), WATCH_CENTRE_FLOOR, &after).is_empty());
     }
 
     #[test]
@@ -5114,7 +4016,7 @@ mod tests {
             panes.extend(here);
         }
         // The panes of the code view and of the tool views.
-        for name in ["FilePanel", "AgentPanel", "TerminalPanel", "DebugPanel", "WelcomePanel", "FlowPanel", "LeadPanel"] {
+        for name in ["FilePanel", "AgentsPanel", "TerminalPanel", "DebugPanel", "WelcomePanel", "FlowPanel", "LeadPanel"] {
             assert!(panes.contains(&name), "{name} was found: {panes:?}");
         }
         assert!(panes.len() >= 27, "{panes:?}");

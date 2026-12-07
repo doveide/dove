@@ -192,7 +192,9 @@ fn unloadable(code: i32, windows: bool) -> Option<&'static str> {
 }
 
 /// Read `pipe` a line at a time (`\n` or `\r\n`; a bare `\r` rewrites the
-/// line, so only what follows the last one is kept).
+/// line, so only what follows the last one is kept). Cargo's progress bar
+/// draws over itself with `\r` between its lines: its last state is sent
+/// as a line of its own, ahead of the line it was drawn over.
 pub fn read_lines(pipe: impl Read + Send + 'static, lines: mpsc::Sender<String>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut reader = BufReader::new(pipe);
@@ -207,7 +209,21 @@ pub fn read_lines(pipe: impl Read + Send + 'static, lines: mpsc::Sender<String>)
                 buffer.pop();
             }
             let start = buffer.iter().rposition(|&b| b == b'\r').map_or(0, |at| at + 1);
+            let bar = buffer[..start]
+                .split(|&b| b == b'\r')
+                .rev()
+                .map(String::from_utf8_lossy)
+                .find(|segment| is_cargo_progress(segment));
+            if let Some(bar) = bar
+                && lines.send(bar.trim_end().to_owned()).is_err()
+            {
+                break;
+            }
             let mut line = String::from_utf8_lossy(&buffer[start..]).into_owned();
+            // What is left of a bar cleared at the end is no line.
+            if start > 0 && line.trim().is_empty() {
+                continue;
+            }
             // A JSON message (cargo's, `go test -json`) is only read whole:
             // a linker error's carries the whole link command.
             let max = if line.starts_with('{') { MAX_JSON_LINE } else { MAX_LINE };
@@ -224,6 +240,11 @@ pub fn read_lines(pipe: impl Read + Send + 'static, lines: mpsc::Sender<String>)
             }
         }
     })
+}
+
+/// `    Building [=====>     ] 148/212: dove-git`, coloured or not.
+pub(crate) fn is_cargo_progress(segment: &str) -> bool {
+    crate::ansi::strip(segment).trim_start().starts_with("Building [")
 }
 
 /// Kill process `pid` and every process it started.
@@ -363,5 +384,18 @@ mod tests {
         let lines: Vec<String> = received.into_iter().collect();
         assert_eq!(lines[0], json);
         assert_eq!(lines[1].chars().count(), MAX_LINE + 1);
+    }
+
+    #[test]
+    fn cargo_s_bar_drawn_over_a_line_is_read_as_its_own() {
+        let (sender, received) = mpsc::channel();
+        let input = concat!(
+            "\r    Building [=>   ] 3/10: a\r    Building [==>  ] 4/10: b\r                    \r   Compiling c v0.1.0\n",
+            "plain\r rewritten\n",
+            "\r    Building [====>] 9/10: d\r                    \r",
+        );
+        read_lines(std::io::Cursor::new(input.as_bytes().to_vec()), sender).join().unwrap();
+        let lines: Vec<String> = received.into_iter().collect();
+        assert_eq!(lines, ["    Building [==>  ] 4/10: b", "   Compiling c v0.1.0", " rewritten", "    Building [====>] 9/10: d"]);
     }
 }

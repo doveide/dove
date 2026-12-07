@@ -1,11 +1,13 @@
-//! The title and description Flock writes for a pull request from its run
-//! (`design/app/pr-3-flock.png`, right): what the run was asked and what
-//! the lead answered, a line per worker with what it handed back, and
-//! "Made with dove · N agents · T". Pure, so it is tested on a recorded run.
+//! The title and description written for a pull request from a task's run:
+//! what the task was asked and what its agent answered, a line per worker
+//! with what it handed back, and "Made with dove · N agents · T". Pure but
+//! for [`RunFacts::of`] and [`open_for_task`], so it is tested on a
+//! recorded run. The Changes view's task review opens it ("Open PR").
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dove_agents::{Item, MessageKind};
+use gpui_kit::{App, Entity, Window};
 
 use crate::{agents::AgentSession, panes::agent::flock::plain_line};
 
@@ -39,6 +41,9 @@ pub struct RunFacts {
 }
 
 impl RunFacts {
+    /// What `session` recorded of its run: the first prompt, the title,
+    /// the last answer, each worker's result (else its task's first line)
+    /// and how long the workers took.
     pub fn of(session: &AgentSession) -> Self {
         let items = session.items();
         let prompt = items
@@ -76,9 +81,26 @@ impl RunFacts {
             prompt,
             answer,
             workers,
-            elapsed: crate::panes::agent::flock::run_span(session),
+            elapsed: run_span(session),
         }
     }
+}
+
+/// How long the run took: from the first worker's start to now while any
+/// works, else to the last one's end; `None` with no workers.
+fn run_span(session: &AgentSession) -> Option<Duration> {
+    let spans: Vec<(Instant, Option<Instant>)> = session.subagents().iter().filter_map(|agent| session.subagent_span(&agent.id)).collect();
+    let start = spans.iter().map(|(start, _)| *start).min()?;
+    let end = if spans.iter().any(|(_, end)| end.is_none()) { Instant::now() } else { spans.iter().filter_map(|(_, end)| *end).max()? };
+    Some(end.saturating_duration_since(start))
+}
+
+/// Open the pull request sheet for the task `session` ran, from the
+/// checkout it worked in, its title and description written from the run.
+pub fn open_for_task(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) {
+    let session = session.read(cx);
+    let (root, facts) = (session.cwd().to_path_buf(), RunFacts::of(session));
+    super::sheet::open(root, Some(facts), window, cx);
 }
 
 /// `text` cut to `max` characters at a word, with an ellipsis.
@@ -126,6 +148,30 @@ fn first_paragraph(text: &str, max: usize) -> String {
     clip(&lines.join(" "), max)
 }
 
+/// What the run did, from its answer: the first paragraph; one that only
+/// leads into a list ("Done:") is followed by the list's items, the lead
+/// dropped when it is a single word.
+fn what(answer: &str) -> String {
+    let lead = first_paragraph(answer, WHAT_MAX);
+    if !lead.ends_with(':') {
+        return lead;
+    }
+    let items: Vec<&str> = answer
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.starts_with('#') || !line.ends_with(':'))
+        .skip(1)
+        .skip_while(|line| line.is_empty())
+        .map_while(|line| line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")))
+        .collect();
+    if items.is_empty() {
+        return lead;
+    }
+    let mut out = if lead.contains(' ') { format!("{lead}\n") } else { String::new() };
+    out.push_str(&items.iter().map(|item| format!("- {}", item.trim())).collect::<Vec<_>>().join("\n"));
+    clip(&out, WHAT_MAX)
+}
+
 /// `31 s`, `4 min 10 s`, `1 h 5 min`, as the description's last line says.
 pub fn span_words(span: Duration) -> String {
     let secs = span.as_secs().max(1);
@@ -141,7 +187,7 @@ pub fn span_words(span: Duration) -> String {
 /// The PR's description, in Markdown: `## What` (the lead's answer, else
 /// the prompt), `## Changes` (a line per worker), then the dove line.
 pub fn description(facts: &RunFacts) -> String {
-    let mut what = first_paragraph(&facts.answer, WHAT_MAX);
+    let mut what = what(&facts.answer);
     if what.trim().is_empty() {
         what = clip(&facts.prompt, WHAT_MAX);
     }
@@ -211,7 +257,7 @@ mod tests {
     }
 
     /// What a session recorded of the run: the prompt, the workers and
-    /// their results (wrapped as the bus delivers them), the lead's answer.
+    /// their results (wrapped as the bus delivers them), the last answer.
     #[test]
     fn facts_are_read_off_the_session() {
         use crate::agents::tests::{apply, session};
@@ -286,6 +332,18 @@ mod tests {
         let facts = RunFacts { prompt: "Fix the off-by-one in the pager.\nIt skips the last page.".into(), ..RunFacts::default() };
         assert_eq!(title(&facts), "Fix the off-by-one in the pager");
         assert_eq!(description(&facts), "## What\nFix the off-by-one in the pager.\nIt skips the last page.\n\nMade with dove \u{b7} 1 agent");
+    }
+
+    /// An answer that only leads into a list ("Done:" and its points)
+    /// says what through the list, a lead of more than a word kept.
+    #[test]
+    fn a_list_after_a_lead_in_says_what() {
+        let done = RunFacts { answer: "Done:\n- Dragging a tab shows five drop zones.\n- Esc cancels a drag.\n\nAsk if you want more.".into(), ..RunFacts::default() };
+        assert!(description(&done).starts_with("## What\n- Dragging a tab shows five drop zones.\n- Esc cancels a drag.\n\nMade with"), "{}", description(&done));
+        let lead = RunFacts { answer: "Two things changed:\n\n* The tree sorts lazily.\n".into(), ..RunFacts::default() };
+        assert!(description(&lead).starts_with("## What\nTwo things changed:\n- The tree sorts lazily.\n\n"), "{}", description(&lead));
+        let plain = RunFacts { answer: "Works now: the pager stops at the last page.".into(), ..RunFacts::default() };
+        assert!(description(&plain).starts_with("## What\nWorks now: the pager stops at the last page.\n\n"));
     }
 
     #[test]

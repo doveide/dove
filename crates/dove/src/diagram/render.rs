@@ -1,6 +1,6 @@
-//! Drawing a laid-out diagram: the canvas of the chat's diagram card (Flock
-//! v2 frame, FigCraft 29737). Nodes, frames and lines are painted on one
-//! canvas; text is laid over it as absolutely placed labels.
+//! Drawing a laid-out diagram: the canvas of a ```` ```mermaid ```` block in
+//! a chat reply. Nodes, frames and lines are painted on one canvas; text is
+//! laid over it as absolutely placed labels.
 
 use std::rc::Rc;
 
@@ -12,12 +12,13 @@ use super::{
     layout::{self, Align, Cap, CYLINDER_RY, Frame, FrameKind, Measure, NodeBox, Pt, Rect, SUBROUTINE_INSET, Scene, Text, TextRole, Wire, WireKind, pt, slant},
     parse::{Body, LineStyle, Shape},
 };
-use crate::theme::Tokens;
+use crate::theme::{Tokens, with_alpha};
 
-/// The card canvas's padding (frame: `10 16 12`).
-const PAD_TOP: f32 = 10.;
-const PAD_X: f32 = 16.;
-const PAD_BOTTOM: f32 = 12.;
+/// The canvas's padding under the card's header; the card pads the sides
+/// and the bottom (as the chat's code blocks do).
+const PAD_TOP: f32 = 6.;
+const PAD_X: f32 = 0.;
+const PAD_BOTTOM: f32 = 0.;
 /// Node corner radii: the frame's rounded node, a `(round)` node and a
 /// `[[subroutine]]`.
 const NODE_RADIUS: f32 = 9.;
@@ -52,14 +53,20 @@ pub fn render(diagram: &Diagram, t: &Tokens, cx: &App) -> AnyElement {
                 .size_full(),
         )
         .children(texts);
+    // A diagram wider than the chat scrolls sideways (shift-wheel, a
+    // trackpad's sideways swipe); an up/down wheel goes on to the chat.
     div()
         .id(("mermaid", diagram.0.id))
         .w_full()
         .flex()
         .overflow_x_scroll()
+        .restrict_scroll_to_axis()
         .child(
+            // As wide as the graph, at least the card: centred when it
+            // fits, and its left edge reachable when it doesn't.
             div()
                 .flex_none()
+                .w(px(width + 2. * PAD_X))
                 .min_w_full()
                 .flex()
                 .justify_center()
@@ -122,10 +129,10 @@ impl Measure for TextMeasure<'_> {
 fn text_element(text: &Text, t: &Tokens) -> AnyElement {
     let role = text.role;
     let color = match role {
-        TextRole::NodeTitle => t.text,
-        TextRole::NodeCaption if text.accent => t.accent,
+        TextRole::NodeTitle => t.code_text,
+        TextRole::NodeCaption if text.accent => t.blue,
         TextRole::NodeCaption | TextRole::ClusterTitle | TextRole::BlockLabel => t.text_muted,
-        TextRole::EdgeLabel => t.line_number,
+        TextRole::EdgeLabel => t.text_faint,
         TextRole::Message | TextRole::Note | TextRole::BlockTag => t.text_secondary,
     };
     let r = text.rect;
@@ -166,17 +173,17 @@ struct Palette {
 impl Palette {
     fn new(t: &Tokens) -> Self {
         Self {
-            // The frame's node: a 3% wash of the ink (pill_bg is 5%) in a 13%
-            // hairline; the highlighted node in the accent.
-            node_fill: t.pill_bg.opacity(0.6),
-            node_stroke: t.border_strong,
-            hot_fill: t.accent_tint,
-            hot_stroke: t.accent.opacity(0.6),
-            edge: t.line_number,
+            // A node is the chat card's wash (white 4%) in its 12% hairline;
+            // a highlighted (`classDef`/`style`) node is blue, like a link.
+            node_fill: t.veil(0x0a),
+            node_stroke: t.veil(0x1f),
+            hot_fill: with_alpha(t.blue, 0x1f),
+            hot_stroke: with_alpha(t.blue, 0x99),
+            edge: t.text_faint,
             message: t.text_muted,
-            rule: t.border_strong,
-            cluster: t.border,
-            tint: t.pill_bg,
+            rule: t.veil(0x1f),
+            cluster: t.veil(0x14),
+            tint: t.veil(0x0a),
             note_fill: t.raised_bg,
         }
     }

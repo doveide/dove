@@ -90,8 +90,6 @@ pub struct GuardsPage {
     /// Packs open to their guards.
     open_packs: HashSet<Arc<str>>,
     editor: Option<Editor>,
-    /// A suggestion to open the editor on at the next draw.
-    pending: Option<GuardSuggestion>,
     /// Where the controls a script clicks were painted (automation).
     targets: Rc<RefCell<Vec<(SharedString, Bounds<Pixels>)>>>,
     _subscriptions: Vec<Subscription>,
@@ -114,7 +112,6 @@ impl GuardsPage {
             generation: 0,
             open_packs: HashSet::new(),
             editor: None,
-            pending: None,
             targets: Rc::default(),
             _subscriptions: subscriptions,
         }
@@ -129,7 +126,6 @@ impl GuardsPage {
             library.reload(root, cx);
             library.check(ids, cx);
         });
-        self.pending = self.library.update(cx, |library, _| library.take_editing());
         cx.notify();
     }
 
@@ -1528,9 +1524,6 @@ impl Render for GuardsPage {
         }
         if !self.library.read(cx).is_loaded() {
             return v_flex().w_full().child(page_status("Looking for guards…", true, &t));
-        }
-        if let Some(draft) = self.pending.take() {
-            cx.defer_in(window, move |this, window, cx| this.open_editor(None, Some(draft), window, cx));
         }
         let mut parts: Vec<AnyElement> = vec![self.render_master(&t, cx).into_any_element()];
         parts.extend(self.render_suggested(&t, cx));

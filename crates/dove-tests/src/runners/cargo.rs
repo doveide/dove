@@ -25,7 +25,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::{
-    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Project, RunPlan, Selection,
+    Command, DebugTarget, Discovery, Failure, Kind, Location, OutputParser, Outcome, Progress, Project, RunPlan, Selection,
     TestCase, TestEvent, TestResult, TestRunner,
 };
 
@@ -73,9 +73,28 @@ impl TestRunner for CargoRunner {
     }
 
     fn discover(&self, project: &Project) -> Result<Discovery, String> {
+        self.discover_reporting(project, &|_| {})
+    }
+
+    fn discover_reporting(&self, project: &Project, progress: &(dyn Fn(Progress<'_>) + Sync)) -> Result<Discovery, String> {
         let root = &project.root;
         let workspace = workspace_root(root);
-        let build = crate::output(&build_command(project, None))?;
+        progress(Progress::Line(&shown_build_command(project)));
+        // Every unit cargo builds (or finds fresh) says `compiler-artifact`.
+        let mut done = 0;
+        let build = crate::output_lines(
+            &build_command(project, None).args(dove_build::CARGO_PROGRESS),
+            &mut |line| {
+                if line.contains("\"reason\":\"compiler-artifact\"") {
+                    done += 1;
+                    progress(Progress::Built(done));
+                }
+            },
+            &|line| match dove_build::cargo_progress_bar(line) {
+                Some((done, total)) => progress(Progress::Bar { done, total }),
+                None => progress(Progress::Line(status_line(line, &workspace))),
+            },
+        )?;
         let built = parse_build(&build.stdout, root);
         if built.binaries.is_empty() && built.diagnostics.is_empty() && !build.success {
             return Err(tail(&build.stderr));
@@ -129,9 +148,11 @@ impl TestRunner for CargoRunner {
                 }
             }
         }
+        let untested = untested(&built.binaries, &cases);
         Ok(Discovery {
             cases,
             diagnostics: built.diagnostics,
+            untested,
         })
     }
 
@@ -201,6 +222,23 @@ impl TestRunner for CargoRunner {
         Ok(RunPlan {
             steps,
             parser: Box::new(CargoParser::new(root, modes)),
+        })
+    }
+
+    fn plan_package(&self, project: &Project, package: &str) -> Result<RunPlan, String> {
+        // libtest for one package, doc tests included: its output reads the
+        // same whether or not nextest is installed.
+        let step = cargo_test(project).args(["-p", package, "--no-fail-fast", MESSAGE_FORMAT]);
+        Ok(RunPlan {
+            steps: vec![step],
+            parser: Box::new(CargoParser::new(&project.root, vec![Mode::Libtest])),
+        })
+    }
+
+    fn package_of(&self, project: &Project, file: &Path) -> Option<String> {
+        file.ancestors().skip(1).take_while(|dir| dir.starts_with(&project.root)).find_map(|dir| {
+            let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+            package_name_in(&manifest).map(str::to_owned)
         })
     }
 
@@ -322,6 +360,33 @@ fn build_command(project: &Project, target: Option<(&str, &str)>) -> Command {
     command.args(["--no-run", MESSAGE_FORMAT])
 }
 
+/// The discovery's build as one would type it, for its log: `$ cargo test
+/// --no-run`, without the JSON format dove reads, and without
+/// `--workspace` at a virtual manifest, whose `cargo test` already builds
+/// every member.
+fn shown_build_command(project: &Project) -> String {
+    let program = project.program.file_stem().unwrap_or(project.program.as_os_str()).to_string_lossy();
+    let manifest = std::fs::read_to_string(project.root.join("Cargo.toml")).unwrap_or_default();
+    let whole = scope(&project.root).filter(|_| manifest.lines().any(|line| line.trim() == "[package]"));
+    let mut words = vec![program.into_owned(), "test".to_owned()];
+    words.extend(whole.map(str::to_owned));
+    words.push("--no-run".to_owned());
+    format!("$ {}", words.join(" "))
+}
+
+/// One of cargo's status lines for the discovery's log, without the folder
+/// of a package of the workspace: `   Compiling dove-git v0.1.0
+/// (C:\code\dove\crates\dove-git)` reads `   Compiling dove-git v0.1.0`.
+fn status_line<'a>(line: &'a str, workspace: &Path) -> &'a str {
+    if let Some(inner) = line.strip_suffix(')')
+        && let Some(at) = inner.rfind(" (")
+        && Path::new(&inner[at + 2..]).starts_with(workspace)
+    {
+        return &line[..at];
+    }
+    line
+}
+
 fn nextest_command(project: &Project) -> Command {
     Command::new(&project.program, &project.root)
         .args(["nextest", "run"])
@@ -398,6 +463,19 @@ fn package_name_in(manifest: &str) -> Option<&str> {
 
 fn folder_name(dir: &Path) -> String {
     dir.file_name().map_or_else(|| dir.display().to_string(), |name| name.to_string_lossy().into_owned())
+}
+
+/// The packages with a test binary built and no test listed, in build
+/// order.
+fn untested(binaries: &[(Target, PathBuf)], cases: &[TestCase]) -> Vec<String> {
+    let tested: HashSet<&str> = cases.iter().map(|case| case.package.as_str()).collect();
+    let mut untested: Vec<String> = Vec::new();
+    for (target, _) in binaries {
+        if !tested.contains(target.package.as_str()) && !untested.contains(&target.package) {
+            untested.push(target.package.clone());
+        }
+    }
+    untested
 }
 
 /// The last lines of a failed command's stderr, as its error.
@@ -1361,6 +1439,18 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn status_lines_drop_the_folder_of_the_workspaces_own_packages() {
+        let root = workspace();
+        let own = format!(r"   Compiling falcon v0.1.0 ({WORKSPACE}\crates\falcon)");
+        assert_eq!(status_line(&own, &root), "   Compiling falcon v0.1.0");
+        // A dependency from elsewhere keeps where it came from.
+        let other = r"   Compiling shared v0.2.0 (C:\Users\dev\shared)";
+        assert_eq!(status_line(other, &root), other);
+        let finished = "    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.20s";
+        assert_eq!(status_line(finished, &root), finished);
+    }
+
     const WORKSPACE: &str = r"C:\Users\dev\AppData\Local\Temp\dt-native\cargo\ws";
 
     fn workspace() -> PathBuf {
@@ -1695,6 +1785,43 @@ mod tests {
                 location: None,
             })
             .collect()
+    }
+
+    #[test]
+    fn one_package_runs_through_libtest_and_files_name_their_package() {
+        for nextest in [false, true] {
+            let plan = CargoRunner.plan_package(&project(nextest), "dove-git").expect("plan");
+            let args: Vec<Vec<String>> = plan.steps.iter().map(|step| step.args.clone()).collect();
+            assert_eq!(args, [["test", "-p", "dove-git", "--no-fail-fast", MESSAGE_FORMAT].map(str::to_owned).to_vec()]);
+        }
+        let root = std::env::temp_dir().join(format!("dove-tests-package-of-{}", std::process::id()));
+        let member = root.join("crates").join("dove-git");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n").unwrap();
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"dove-git\"\n").unwrap();
+        let mut project = project(false);
+        project.root = root.clone();
+        assert_eq!(CargoRunner.package_of(&project, &member.join("src").join("gutter.rs")).as_deref(), Some("dove-git"));
+        // The workspace's own files belong to no package, and nothing
+        // above the project counts.
+        assert_eq!(CargoRunner.package_of(&project, &root.join("build.rs")), None);
+        project.root = member.join("src");
+        assert_eq!(CargoRunner.package_of(&project, &member.join("src").join("gutter.rs")), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn packages_without_tests_are_named_once() {
+        let target = |package: &str, key: &str| {
+            (
+                Target { package: package.into(), dir: workspace(), key: key.into(), src: None },
+                PathBuf::new(),
+            )
+        };
+        let binaries = [target("dove", "bin/dove"), target("dove-git", "lib"), target("dove-ui", "lib"), target("dove-ui", "test/tree")];
+        let mut listed = cases(&[id("dove-git", "lib", "gutter::works")]);
+        listed[0].package = "dove-git".into();
+        assert_eq!(untested(&binaries, &listed), ["dove", "dove-ui"]);
     }
 
     #[test]

@@ -1837,7 +1837,7 @@ impl PopupMenu {
                     )
                 })
                 .when_some(self.key_chips.get(ix).and_then(Option::as_ref), |this, keys| {
-                    this.child(style.keycaps(keys))
+                    this.child(style.keys(keys))
                 })
                 .children(trailing_check),
             PopupMenuItem::ElementItem { render, .. } => row

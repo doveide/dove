@@ -16,6 +16,10 @@ pub enum RangeDecorationStyle {
     /// Draw a continuous one-pixel frame around the visual range.
     #[default]
     Frame,
+    /// dove patch (match chips): fill each row's piece of the range as a
+    /// box `height` tall, centred on the row, with corners of `radius` (the
+    /// design's find matches: 18px, radius 3).
+    Chip { height: Pixels, radius: Pixels },
 }
 
 /// A geometric decoration over a UTF-8 byte range.
@@ -670,12 +674,27 @@ pub struct DebugMark {
     range: Range<usize>,
     kind: DebugMarkKind,
     color: Hsla,
+    /// dove patch (debug gutter): a fill behind a pointer's arrow.
+    chip: Option<Hsla>,
 }
 
 impl DebugMark {
     /// A mark for the line `range` (UTF-8 byte offsets) starts on.
     pub fn new(range: Range<usize>, kind: DebugMarkKind, color: Hsla) -> Self {
-        Self { range, kind, color }
+        Self { range, kind, color, chip: None }
+    }
+
+    /// dove patch (debug gutter): draw a pointer's arrow (with a host
+    /// geometry) on a box of `color` reaching past the arrow's sides, as the
+    /// design's arrow on a panic's line.
+    pub fn with_chip(mut self, color: Hsla) -> Self {
+        self.chip = Some(color);
+        self
+    }
+
+    /// dove patch (debug gutter): the fill behind a pointer's arrow.
+    pub fn chip(&self) -> Option<Hsla> {
+        self.chip
     }
 
     /// The tracked UTF-8 byte range.
@@ -756,12 +775,21 @@ pub struct DebugLaneClick {
     /// Where the press was, in window coordinates, for a context menu.
     pub position: gpui::Point<Pixels>,
     pub modifiers: gpui::Modifiers,
+    /// dove patch (debug gutter): the pressed row's piece of the lane, in
+    /// window coordinates, to place a menu or card by the line.
+    pub row: gpui::Bounds<Pixels>,
 }
 
 /// dove patch (debug gutter): what a press on the debug lane runs. See
 /// [`InputBaseState::set_debug_lane_click`].
 pub type DebugLaneClickHandler =
     std::rc::Rc<dyn Fn(&DebugLaneClick, &mut gpui::Window, &mut App)>;
+
+/// dove patch (debug gutter): what shows beside the hover circle on the
+/// debug lane, for the hovered buffer line. See
+/// [`InputBaseState::set_debug_lane_tooltip`].
+pub type DebugLaneTooltip =
+    std::rc::Rc<dyn Fn(usize, &gpui::Window, &App) -> Option<gpui::AnyElement>>;
 
 /// dove patch (debug gutter): a value the editor draws after a line's text
 /// while the debugger is stopped, such as a variable's current value.
@@ -773,6 +801,8 @@ pub struct InlineValue {
     range: Range<usize>,
     text: SharedString,
     color: Option<Hsla>,
+    /// dove patch (debug gutter): a chip under the value.
+    background: Option<Hsla>,
 }
 
 impl InlineValue {
@@ -790,12 +820,20 @@ impl InlineValue {
             range,
             text,
             color: None,
+            background: None,
         }
     }
 
     /// Draw the value in `color`.
     pub fn with_color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
+        self
+    }
+
+    /// dove patch (debug gutter): draw the value on a chip of `color`,
+    /// upright (values without one are italic).
+    pub fn with_background(mut self, color: Hsla) -> Self {
+        self.background = Some(color);
         self
     }
 
@@ -810,6 +848,10 @@ impl InlineValue {
 
     pub fn color(&self) -> Option<Hsla> {
         self.color
+    }
+
+    pub fn background(&self) -> Option<Hsla> {
+        self.background
     }
 }
 
@@ -1595,6 +1637,14 @@ impl InputBaseState<EditorMode> {
     /// breakpoint already marks that line. `None` (the default) draws none.
     pub fn set_debug_lane_hover_color(&mut self, color: Option<Hsla>) {
         self.extras.debug_lane_hover = color;
+    }
+
+    /// dove patch (debug gutter): show what `tooltip` builds below and right
+    /// of the circle under the pointer on the debug lane, on a line no
+    /// breakpoint marks, over everything else. `None` (the default) shows
+    /// nothing.
+    pub fn set_debug_lane_tooltip(&mut self, tooltip: Option<DebugLaneTooltip>) {
+        self.extras.debug_lane_tooltip = tooltip;
     }
 
     /// Set the width of the strip that [gutter decorations](Self::create_gutter_decorations_collection)

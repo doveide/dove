@@ -209,6 +209,33 @@ pub struct FunctionBreakpoint {
     pub hit_condition: Option<String>,
 }
 
+/// What `dataBreakpointInfo` says about watching a value: the id to set a
+/// data breakpoint with, or `None` (and why, in `description`) when the
+/// value can't be watched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DataBreakpointInfo {
+    pub data_id: Option<String>,
+    pub description: String,
+    /// `read`, `write`, `readWrite`.
+    pub access_types: Option<Vec<String>>,
+    pub can_persist: Option<bool>,
+}
+
+/// A data breakpoint (a watchpoint): stop when the value of `data_id`
+/// is accessed as `access_type`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DataBreakpoint {
+    pub data_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hit_condition: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Thread {

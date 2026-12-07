@@ -94,6 +94,40 @@ pub(crate) fn row_kind_style(kind: Option<CompletionItemKind>) -> (IconName, Kin
         .unwrap_or((IconName::WholeWord, KindGroup::Other))
 }
 
+/// dove patch (completion look): the word a row shows for its kind
+/// ("method", "field"), at most six letters so it fits the kind column.
+/// A missing kind reads as a property, like the icon.
+pub(crate) fn kind_word(kind: Option<CompletionItemKind>) -> &'static str {
+    match kind.unwrap_or(CompletionItemKind::PROPERTY) {
+        CompletionItemKind::TEXT => "text",
+        CompletionItemKind::METHOD => "method",
+        CompletionItemKind::FUNCTION => "fn",
+        CompletionItemKind::CONSTRUCTOR => "new",
+        CompletionItemKind::FIELD => "field",
+        CompletionItemKind::VARIABLE => "var",
+        CompletionItemKind::CLASS => "class",
+        CompletionItemKind::INTERFACE => "trait",
+        CompletionItemKind::MODULE => "mod",
+        CompletionItemKind::PROPERTY => "prop",
+        CompletionItemKind::UNIT => "unit",
+        CompletionItemKind::VALUE => "value",
+        CompletionItemKind::ENUM => "enum",
+        CompletionItemKind::KEYWORD => "kw",
+        CompletionItemKind::SNIPPET => "snip",
+        CompletionItemKind::COLOR => "color",
+        CompletionItemKind::FILE => "file",
+        CompletionItemKind::REFERENCE => "ref",
+        CompletionItemKind::FOLDER => "dir",
+        CompletionItemKind::ENUM_MEMBER => "member",
+        CompletionItemKind::CONSTANT => "const",
+        CompletionItemKind::STRUCT => "struct",
+        CompletionItemKind::EVENT => "event",
+        CompletionItemKind::OPERATOR => "op",
+        CompletionItemKind::TYPE_PARAMETER => "type",
+        _ => "",
+    }
+}
+
 /// Whether the item is drawn struck through.
 pub(crate) fn is_deprecated(item: &CompletionItem) -> bool {
     item.deprecated.unwrap_or(false)
@@ -242,6 +276,16 @@ mod tests {
         assert_eq!(group(CompletionItemKind::KEYWORD), KindGroup::Other);
         // A missing kind is drawn as a property.
         assert_eq!(row_kind_style(None).1, KindGroup::Value);
+    }
+
+    #[test]
+    fn every_kind_has_a_short_word() {
+        for kind in ALL_KINDS {
+            let word = kind_word(Some(kind));
+            assert!(!word.is_empty() && word.len() <= 6, "{kind:?}: {word:?}");
+        }
+        assert_eq!(kind_word(Some(CompletionItemKind::METHOD)), "method");
+        assert_eq!(kind_word(None), "prop");
     }
 
     #[test]

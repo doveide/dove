@@ -1,42 +1,26 @@
-//! The agent composer (Flock chat v2): the prompt input and everything
-//! docked around it, as the frames draw them —
-//! `design/dove-agent-chat-flock-v2-{dusk,ivory}.png`,
-//! `…-v2-background-dusk.png`, `design/dove-composer-voice-dusk.png` and
-//! `design/dove-context-ring-compaction-dusk.png`.
+//! The agent composer: the prompt input and what is docked around it.
 //!
 //! - Chips over the input: the current file and selection, offered by the
 //!   pane and removable, then attachments: pasted images (saved to disk),
 //!   files pasted from the file manager, dropped files and files picked
 //!   with the paperclip, images as thumbnails.
-//! - The bar: the Ask / Edit / Auto approval mode, the model pill with its
-//!   context ring (hover for what fills it and "Compact now", Ctrl+Shift+K),
-//!   a "91% full · Compact now" chip from 85%, the key hint, paperclip, mic,
-//!   and send. While a turn runs Stop sits beside send, send is Queue
-//!   (what Enter does then) and the hint names the key that queues and the
-//!   key that steers as the keymap binds them ([`keys::send_keys`]). While
-//!   compacting the pill spins.
-//! - Above the input: the messages sent while the agent worked, each with
-//!   its state ([`Delivery`]): steers on their way (Steering, then
-//!   Delivered until the agent goes on, or Not read when the turn ended
-//!   first) and queued prompts (Queued, with Send now / edit / remove);
-//!   then the approval dock (Enter takes the
-//!   first allow, Esc denies). A guard's pause docks there as Continue /
-//!   Change approach / Stop; Change approach opens a field for the new
-//!   direction. An `ask` question docks with its choices, ticks and Send
-//!   when it takes several, and "Other…", which opens a field for the
-//!   user's own answer.
 //! - Dictation: the mic or Ctrl+Space held; see [`voice`].
+//! - Ctrl+Shift+K compacts the context.
+//!
+//! The agents panel's tasks use the redesign's chat box
+//! ([`Composer::for_task`], [`TaskLook`], drawn in `task_look`): context
+//! chips with "+ Context" and the context ring over the prompt, then Ask /
+//! Always allow, the model, the mic and send (Stop while the task works),
+//! and above the box the reply a message answers. It takes slash commands
+//! ([`slash`]): `/resume [text]` asks for the chat history instead of
+//! being sent.
 //!
 //! Every other place that writes to an agent (a watch view's lead, the
 //! orchestration view, the desktop dock, a review thread's reply) uses the
-//! same composer as a [`SteerBox`] ([`Composer::steer_box`]): the chips,
-//! paste, drop, the paperclip, the mic and the keys are the chat's; the
-//! approval mode, the model pill, the queue and Stop are left out, and a
-//! send goes at once (a steer while the agent works). With names given
+//! composer as a [`SteerBox`] ([`Composer::steer_box`]): the chips, paste,
+//! drop, the paperclip, the mic and the keys, and a send goes at once (a
+//! steer while the agent works). With names given
 //! ([`Composer::set_mentions`]) an `@` typed first offers them.
-//!
-//! The chat's composer (not a steer box) takes slash commands ([`slash`]):
-//! `/resume [text]` asks for the chat history instead of being sent.
 //!
 //! The composer owns no session. It reports what the user does as
 //! [`ComposerEvent`]s and is told the session's state through its setters.
@@ -44,47 +28,35 @@
 mod attach;
 mod keys;
 mod mention;
-mod ring;
 mod slash;
+mod task_look;
 mod view;
 mod voice;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use dove_agent::ApprovalMode;
-use dove_agents::{ApprovalKind, ApprovalOption, Attachment, ContextBreakdown, GuardAnswer, ask_reply};
+use dove_agents::{Attachment, ContextBreakdown};
 use dove_voice::VoiceEvent;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEvent, InputState, Paste, TextareaState};
+use gpui_kit::component::input::{InputEvent, Paste, TextareaState};
 use gpui_kit::*;
 
 use self::{
     attach::Paste as Pasted,
-    keys::{Key, KeyAction, KeyState, SendKeys, SendKind},
+    keys::{Key, KeyAction, KeyState, SendKind},
     voice::Dictation,
 };
 use super::code_context::{self, Quote};
-use crate::{
-    agents::{Delivery, Route, Sent},
-    project::NoticeLevel,
-    theme::Tokens,
-    workspace::notify,
-};
+use crate::tasks::Permission;
+use crate::{project::NoticeLevel, theme::Tokens, workspace::notify};
 
 /// The composer's key context.
 const COMPOSER_CONTEXT: &str = "DoveComposer";
 /// The key context of gpui-component's inputs, the prompt among them.
 const INPUT_CONTEXT: &str = "Input";
-
-/// How long the context card waits under the pointer before showing.
-const TIP_DELAY: Duration = Duration::from_millis(350);
-/// How long it stays after the pointer leaves, so the pointer can cross
-/// from the pill to the card.
-const TIP_GRACE: Duration = Duration::from_millis(250);
 
 /// How a steer box is drawn: chips over one row of the prompt, the
 /// paperclip, the mic and send.
@@ -102,13 +74,25 @@ pub struct SteerBox {
     pub icon: Option<(IconName, fn(&Tokens) -> Hsla)>,
 }
 
+/// What the redesign's chat box shows besides what every composer has.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TaskLook {
+    /// Ask or Always allow, for the task.
+    pub permission: Permission,
+    /// The model's name and its provider's logo ("Opus 5.5").
+    pub model: Option<(SharedString, Option<&'static str>)>,
+    /// The reply the next message answers, quoted above the box: a short
+    /// preview, and the whole text sent with the message.
+    pub reply: Option<(SharedString, String)>,
+}
+
 /// What the composer needs from its pane.
 #[derive(Clone)]
 pub struct ComposerDeps {
     /// The session's folder: chip tooltips and selection mentions are
     /// relative to it.
     pub cwd: PathBuf,
-    /// For the default placeholder, "Ask Flock…".
+    /// For the steer box's placeholder, "Steer Worker…".
     pub agent_name: SharedString,
 }
 
@@ -117,22 +101,6 @@ pub struct ComposerDeps {
 pub struct QueuedPrompt {
     pub text: String,
     pub attachments: Vec<Attachment>,
-}
-
-/// A pending approval, docked above the input.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ApprovalView {
-    pub id: Arc<str>,
-    /// The agent asking ("Worker"); `None` for the session's own agent.
-    pub agent: Option<SharedString>,
-    /// What it wants ("wants to run").
-    pub title: SharedString,
-    pub detail: Option<SharedString>,
-    pub options: Vec<ApprovalOption>,
-    /// A guard's pause ("Guard · same failing command ×5"): its options
-    /// are Continue / Change approach / Stop, and Change approach takes a
-    /// direction.
-    pub guard: Option<SharedString>,
 }
 
 /// The context window as the ring shows it.
@@ -145,32 +113,6 @@ pub struct ContextView {
     pub breakdown: Option<ContextBreakdown>,
     /// Where the session compacts itself (0..=1), when it does.
     pub compact_at: Option<f32>,
-}
-
-/// What the model pill shows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ModelPill {
-    /// The model's short id ("opus-5-5").
-    pub label: SharedString,
-    /// Its effort ("high").
-    pub effort: Option<SharedString>,
-    /// Its provider's logo, inside the context ring.
-    pub logo: Option<&'static str>,
-}
-
-/// What the Flock flow chip shows (flow-design.md §2.4): the flow the chat
-/// runs, "· this chat" when the chat picked it itself, and the menu.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FlowPill {
-    /// "Reverse engineering", "Flock (default)".
-    pub name: SharedString,
-    pub this_chat: bool,
-    /// The flow's id (`flock` for the built-in).
-    pub current: Arc<str>,
-    /// The menu: the built-in first, then the user's flows (id, name, and
-    /// why a chat can't run it: no On prompt, problems, a file that doesn't
-    /// open; such rows are disabled).
-    pub flows: Vec<(Arc<str>, SharedString, Option<SharedString>)>,
 }
 
 /// The current file, or a selection in it (1-based first and last line),
@@ -188,23 +130,8 @@ pub enum ComposerEvent {
     /// or queues behind the running one.
     Submit { text: String, attachments: Vec<Attachment>, steer: bool },
     Stop,
-    ModeChanged(ApprovalMode),
-    /// Send queued prompt `ix` into the running turn now (a steer).
-    QueueSendNow(usize),
-    /// Queued prompt `ix` is back in the composer for editing; drop it from
-    /// the queue.
-    QueueEdit(usize),
-    QueueRemove(usize),
-    ApprovalChosen { approval: Arc<str>, option: Arc<str> },
-    /// The user answered a guard's pause (Change approach with its text).
-    GuardAnswer { approval: Arc<str>, answer: GuardAnswer },
     /// Open the model picker at [`Composer::model_anchor`].
     ModelPicker,
-    /// Run the chat on the Flock flow `id` (`flock`: the built-in) from
-    /// the next prompt.
-    FlowPicked(Arc<str>),
-    /// Open the Flock flow editor on flow `id`.
-    EditFlow(Arc<str>),
     /// Compact the context now.
     Compact,
     /// The prompt (or the dictation holding the keys) took focus, or lost it.
@@ -214,6 +141,16 @@ pub enum ComposerEvent {
     Resume(Option<String>),
     /// Enter on `/resume [text]`: open the chat the history highlights.
     ResumePick,
+    /// The task box's Ask / Always allow was switched.
+    PermissionPicked(Permission),
+    /// "+ Context" was pressed: the menu of what can be attached, at
+    /// [`Composer::add_anchor`].
+    AddContext,
+    /// The context ring was pressed: what fills the context, at
+    /// [`Composer::ring_anchor`].
+    ContextDetails,
+    /// "Change the default" under the Ask / Always allow card.
+    ChangeDefaultPermission,
 }
 
 /// A chip over the input.
@@ -224,6 +161,9 @@ struct Chip {
     lines: Option<SharedString>,
     /// Drawn as a thumbnail.
     image: Option<PathBuf>,
+    /// Its mark when it is not a file's: a terminal, the problems, a
+    /// symbol.
+    icon: Option<IconName>,
     path: PathBuf,
     tooltip: SharedString,
     /// The hover group that shows its remove button.
@@ -237,44 +177,17 @@ enum ChipSource {
     Quoted(usize),
 }
 
-/// The context card's text, formatted when the context changes.
-#[derive(Default)]
-struct ContextLabels {
-    /// "Context 42%".
-    title: SharedString,
-    /// "91% full".
-    full: SharedString,
-    /// "418k of 1M tokens".
-    tokens: Option<SharedString>,
-    rows: Vec<(&'static str, SharedString)>,
-    note: SharedString,
-}
-
-/// What the bar says about the prompt's keys, formatted when they are read.
+/// The key that sends, as the keymap binds it, read when the keymap
+/// changes.
 #[derive(Default)]
 struct KeyHints {
-    keys: SendKeys,
-    /// The keymap they were read from; `None` before the first reading.
+    /// Named in the send button's tooltip; `None` when no key sends.
+    send: Option<Keystroke>,
+    /// The keymap it was read from; `None` before the first reading.
     version: Option<KeymapVersion>,
     /// Read with the prompt's key contexts in the window (it had the
     /// focus), not with the composer's alone.
     exact: bool,
-    /// "Enter to send · Shift+Enter for a new line".
-    idle: SharedString,
-    /// While a turn runs: "Enter queues", "Ctrl+Enter steers", each with
-    /// its key's length in bytes.
-    busy: Vec<(SharedString, usize)>,
-    /// The Queue button's tooltip while a turn runs.
-    queue_tip: SharedString,
-}
-
-/// The context card's hover state.
-#[derive(Default)]
-struct Tip {
-    over_pill: bool,
-    over_card: bool,
-    shown: bool,
-    pending: Option<Task<()>>,
 }
 
 pub struct Composer {
@@ -296,36 +209,12 @@ pub struct Composer {
     /// Enter and the Ctrl+Space release still arrive.
     focus: FocusHandle,
     empty: bool,
-    /// Messages handed to the agent while it worked, until it goes on from
-    /// them, oldest first.
-    sent: Vec<Sent>,
-    sent_labels: Vec<SharedString>,
-    /// A steer among them waits for a tool call that runs (else for the
-    /// reply being written).
-    steer_waits_for_tool: bool,
-    /// The prompt's keys, and what the bar says about them.
+    /// The send key, read from the keymap.
     key_hints: KeyHints,
     busy: bool,
     /// Since when the context is being compacted.
     compacting: Option<Instant>,
-    mode: ApprovalMode,
-    /// The Ask / Edit / Auto control shows (not in a steer box).
-    modes_available: bool,
-    /// The model pill; `None` hides it.
-    model: Option<ModelPill>,
-    /// The Flock flow chip; `None` hides it (and it never shows in a steer box).
-    flow: Option<FlowPill>,
     context: Option<ContextView>,
-    context_labels: ContextLabels,
-    queue: Vec<QueuedPrompt>,
-    queue_labels: Vec<SharedString>,
-    approval: Option<ApprovalView>,
-    /// The open field of the docked approval: a guard pause's "Change
-    /// approach", or an `ask` question's own answer ("Other…"), with its
-    /// subscription.
-    direction: Option<(Entity<InputState>, Subscription)>,
-    /// The options ticked in the docked `ask` question that takes several.
-    picked: Vec<Arc<str>>,
     attachments: Vec<Attachment>,
     /// Lines picked in a diff, sent under the text ([`Self::attach_lines`]).
     quotes: Vec<Quote>,
@@ -334,15 +223,17 @@ pub struct Composer {
     dismissed: Vec<PinnedChip>,
     chips: Vec<Chip>,
     dictation: Option<Dictation>,
-    tip: Tip,
-    /// The model pill's window bounds, written at layout.
+    /// The model's window bounds, written at layout.
     model_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
-    /// The bottom bar's width at the last layout: in a narrow block the
-    /// effort label goes, then the mode segments fold to the active one.
-    bar_width: std::rc::Rc<std::cell::Cell<Pixels>>,
-    /// The flow chip's width with the bar's gap, at its last layout (a
-    /// guess before the first): while a turn runs the bar folds for it.
-    flow_width: std::rc::Rc<std::cell::Cell<Pixels>>,
+    /// Drawn as the agents panel's task box; `None` in a steer box.
+    task: Option<TaskLook>,
+    /// "+ Context" and the context ring's window bounds, written at layout:
+    /// the menu and the context card open from them.
+    add_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    ring_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// The pointer is over Ask / Always allow: the card saying what each
+    /// does shows.
+    permission_tip: [bool; 2],
     _subscriptions: Vec<Subscription>,
 }
 
@@ -355,14 +246,20 @@ impl Focusable for Composer {
 }
 
 impl Composer {
-    pub fn new(deps: ComposerDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(deps, None, window, cx)
-    }
-
     /// The composer of everywhere else you write to an agent: see the
     /// module docs. Its placeholder says "Steer <name>…".
     pub fn steer_box(deps: ComposerDeps, look: SteerBox, window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(deps, Some(look), window, cx)
+    }
+
+    /// The agents panel's task box: see [`TaskLook`]. `placeholder` is the
+    /// prompt's ("Ask AI, or describe a task").
+    pub fn for_task(deps: ComposerDeps, placeholder: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::build(deps, None, window, cx);
+        this.task = Some(TaskLook::default());
+        let placeholder = SharedString::from(placeholder.to_string());
+        this.input.update(cx, |input, cx| input.set_placeholder(placeholder, window, cx));
+        this
     }
 
     fn build(deps: ComposerDeps, steer_box: Option<SteerBox>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -418,33 +315,69 @@ impl Composer {
             empty: true,
             busy: false,
             compacting: None,
-            sent: Vec::new(),
-            sent_labels: Vec::new(),
-            steer_waits_for_tool: false,
             key_hints: KeyHints::default(),
-            mode: ApprovalMode::Write,
-            modes_available: steer_box.is_none(),
-            model: None,
-            flow: None,
             context: None,
-            context_labels: ContextLabels::default(),
-            queue: Vec::new(),
-            queue_labels: Vec::new(),
-            approval: None,
-            direction: None,
-            picked: Vec::new(),
             attachments: Vec::new(),
             quotes: Vec::new(),
             pinned: Vec::new(),
             dismissed: Vec::new(),
             chips: Vec::new(),
             dictation: None,
-            tip: Tip::default(),
             model_bounds: Default::default(),
-            bar_width: std::rc::Rc::new(std::cell::Cell::new(px(f32::MAX))),
-            flow_width: std::rc::Rc::new(std::cell::Cell::new(px(128.))),
+            task: None,
+            add_bounds: Default::default(),
+            ring_bounds: Default::default(),
+            permission_tip: [false; 2],
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The task box's permission, model and reply.
+    pub fn set_task_look(&mut self, look: TaskLook, cx: &mut Context<Self>) {
+        if self.task.as_ref() != Some(&look) {
+            self.task = Some(look);
+            cx.notify();
+        }
+    }
+
+    /// The task box's look as it stands.
+    pub fn task_look(&self) -> Option<&TaskLook> {
+        self.task.as_ref()
+    }
+
+    /// Quote `reply` above the box: the next message answers it.
+    pub fn set_reply(&mut self, reply: Option<(SharedString, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(look) = &mut self.task {
+            look.reply = reply;
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Attach `paths` (files, folders), as a drop does.
+    pub fn attach_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_paths(paths, cx);
+        self.focus(window, cx);
+    }
+
+    /// Ask for files to attach (the file picker).
+    pub fn choose_files(&mut self, cx: &mut Context<Self>) {
+        self.pick_files(cx);
+    }
+
+    /// What is typed, as it stands.
+    pub fn text(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    /// "+ Context"'s window bounds, for its menu.
+    pub fn add_anchor(&self) -> Bounds<Pixels> {
+        self.add_bounds.get()
+    }
+
+    /// The context ring's window bounds, for the card of what fills it.
+    pub fn ring_anchor(&self) -> Bounds<Pixels> {
+        self.ring_bounds.get()
     }
 
     // Setters.
@@ -526,167 +459,19 @@ impl Composer {
         }
     }
 
-    /// The context is being compacted: the pill spins and sends queue.
+    /// The context is being compacted: sends queue.
     pub fn set_compacting(&mut self, compacting: bool, cx: &mut Context<Self>) {
         if compacting != self.compacting.is_some() {
             self.compacting = compacting.then(Instant::now);
-            if compacting {
-                self.hide_tip();
-            }
-            cx.notify();
-        }
-    }
-
-    pub fn set_queue(&mut self, queue: Vec<QueuedPrompt>, cx: &mut Context<Self>) {
-        if self.queue != queue {
-            self.queue_labels = queue.iter().map(|prompt| queue_label(&prompt.text, prompt.attachments.len())).collect();
-            self.queue = queue;
-            cx.notify();
-        }
-    }
-
-    /// The messages handed to the agent while it worked, and whether a
-    /// steer among them waits for a tool call that runs.
-    pub fn set_sent(&mut self, sent: Vec<Sent>, waits_for_tool: bool, cx: &mut Context<Self>) {
-        if self.sent != sent || self.steer_waits_for_tool != waits_for_tool {
-            self.sent_labels = sent.iter().map(|sent| queue_label(&sent.text, sent.attachments)).collect();
-            self.sent = sent;
-            self.steer_waits_for_tool = waits_for_tool;
-            cx.notify();
-        }
-    }
-
-    pub fn set_approval(&mut self, approval: Option<ApprovalView>, cx: &mut Context<Self>) {
-        if self.approval != approval {
-            if self.approval.as_ref().map(|old| &old.id) != approval.as_ref().map(|new| &new.id) {
-                self.direction = None;
-                self.picked.clear();
-            }
-            self.approval = approval;
-            cx.notify();
-        }
-    }
-
-    /// Open the docked approval's field, focused: a guard pause's "Change
-    /// approach", or the user's own answer to an `ask` question.
-    fn open_direction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(approval) = &self.approval else { return };
-        let placeholder = if approval.guard.is_some() {
-            "What should it do instead?"
-        } else if approval.options.iter().any(|option| option.kind == ApprovalKind::Typed) {
-            "Your answer…"
-        } else {
-            return;
-        };
-        if let Some((field, _)) = &self.direction {
-            field.read(cx).focus_handle(cx).focus(window, cx);
-            return;
-        }
-        let field = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let subscription = cx.subscribe_in(&field, window, |this, _, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                this.send_direction(window, cx);
-            }
-        });
-        field.read(cx).focus_handle(cx).focus(window, cx);
-        self.direction = Some((field, subscription));
-        cx.notify();
-    }
-
-    /// Close the field, focus back on the prompt.
-    fn close_direction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.direction.take().is_some() {
-            self.focus(window, cx);
-            cx.notify();
-        }
-    }
-
-    /// Send the field: a guard's pause answered with Change approach and
-    /// its text, or an `ask` question with the text (and the options
-    /// ticked). An empty answer to a question sends nothing.
-    fn send_direction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(approval), Some((field, _))) = (&self.approval, &self.direction) else {
-            return;
-        };
-        let text = field.read(cx).value().trim().to_string();
-        let (id, guard) = (approval.id.clone(), approval.guard.is_some());
-        if !guard && text.is_empty() {
-            return;
-        }
-        self.direction = None;
-        self.focus(window, cx);
-        if guard {
-            cx.emit(ComposerEvent::GuardAnswer { approval: id, answer: GuardAnswer::ChangeApproach(text) });
-        } else {
-            let picked: Vec<&str> = self.picked.iter().map(|id| &**id).collect();
-            cx.emit(ComposerEvent::ApprovalChosen { approval: id, option: ask_reply(&picked, Some(&text)) });
-        }
-        cx.notify();
-    }
-
-    /// Tick or untick option `id` of the docked question.
-    fn toggle_pick(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
-        match self.picked.iter().position(|picked| *picked == id) {
-            Some(at) => {
-                self.picked.remove(at);
-            },
-            None => self.picked.push(id),
-        }
-        cx.notify();
-    }
-
-    /// Answer the docked question with the options ticked (and the field's
-    /// text, when it is open and filled).
-    fn send_picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(approval) = &self.approval else { return };
-        let typed = self.direction.as_ref().map(|(field, _)| field.read(cx).value().trim().to_string()).filter(|text| !text.is_empty());
-        if self.picked.is_empty() && typed.is_none() {
-            return;
-        }
-        let picked: Vec<&str> = self.picked.iter().map(|id| &**id).collect();
-        let option = ask_reply(&picked, typed.as_deref());
-        let id = approval.id.clone();
-        if self.direction.take().is_some() {
-            self.focus(window, cx);
-        }
-        cx.emit(ComposerEvent::ApprovalChosen { approval: id, option });
-        cx.notify();
-    }
-
-    /// The model pill ("opus-5-5", "high", the Anthropic logo); `None`
-    /// hides it (an agent without models).
-    pub fn set_model(&mut self, model: Option<ModelPill>, cx: &mut Context<Self>) {
-        if self.model != model {
-            self.model = model;
-            cx.notify();
-        }
-    }
-
-    /// The Flock flow chip; `None` hides it.
-    pub fn set_flow(&mut self, flow: Option<FlowPill>, cx: &mut Context<Self>) {
-        if self.flow != flow {
-            self.flow = flow;
-            cx.notify();
-        }
-    }
-
-    pub fn set_mode(&mut self, mode: ApprovalMode, cx: &mut Context<Self>) {
-        if self.mode != mode {
-            self.mode = mode;
             cx.notify();
         }
     }
 
     pub fn set_context(&mut self, context: Option<ContextView>, cx: &mut Context<Self>) {
-        if self.context == context {
-            return;
+        if self.context != context {
+            self.context = context;
+            cx.notify();
         }
-        self.context_labels = context.as_ref().map(context_labels).unwrap_or_default();
-        self.context = context;
-        if context.is_none() {
-            self.hide_tip();
-        }
-        cx.notify();
     }
 
     /// The current file and selection, offered as chips.
@@ -766,38 +551,20 @@ impl Composer {
                 })
                 .into();
         }
-        let keys = keys::send_keys(&keymap, &contexts);
-        self.key_hints = KeyHints {
-            idle: keys::idle_hint(&keys),
-            busy: keys::busy_hint(&keys)
-                .into_iter()
-                .map(|(key, does)| (format!("{key} {does}").into(), key.len()))
-                .collect(),
-            queue_tip: keys::queue_tooltip(&keys, false),
-            keys,
-            version,
-            exact,
-        };
+        self.key_hints = KeyHints { send: keys::send_key(&keymap, &contexts), version, exact };
     }
 
     /// Act on `key`; false when it isn't the composer's to take.
     fn key(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let options = self.approval.as_ref().map(|approval| approval.options.as_slice()).unwrap_or_default();
-        let allow = keys::allow_option(options);
-        let deny = keys::deny_option(options);
         let state = KeyState {
             busy: self.busy,
             has_content: self.has_content(),
-            can_allow: allow.is_some(),
-            can_deny: deny.is_some(),
             dictating: self.dictation.is_some(),
             sends_now: self.steer_box.is_some(),
         };
         match keys::key_action(key, state) {
             KeyAction::Ignore => return false,
             KeyAction::Submit { steer } => self.submit(steer, window, cx),
-            KeyAction::Allow => self.choose(allow, cx),
-            KeyAction::Deny => self.choose(deny, cx),
             KeyAction::FinishVoice => self.finish_dictation(false, cx),
             KeyAction::CancelVoice => self.cancel_dictation(window, cx),
         }
@@ -837,6 +604,11 @@ impl Composer {
             text.push_str(&mentions.join("\n"));
         }
         let text = code_context::with_quotes(text, &std::mem::take(&mut self.quotes));
+        // A reply goes with the passage it answers, quoted first.
+        let text = match self.task.as_mut().and_then(|look| look.reply.take()) {
+            Some((_, quoted)) => format!("{}\n\n{text}", quote_block(&quoted)),
+            None => text,
+        };
         self.input.update(cx, |input, cx| input.clean(window, cx));
         self.empty = true;
         self.mention_matches.clear();
@@ -846,27 +618,8 @@ impl Composer {
         cx.notify();
     }
 
-    /// Take the docked approval's option `ix`.
-    fn choose(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
-        let Some(approval) = &self.approval else {
-            return;
-        };
-        if let Some(option) = ix.and_then(|ix| approval.options.get(ix)) {
-            cx.emit(ComposerEvent::ApprovalChosen { approval: approval.id.clone(), option: option.id.clone() });
-        }
-    }
-
-    fn set_mode_from_user(&mut self, mode: ApprovalMode, cx: &mut Context<Self>) {
-        if self.mode != mode {
-            self.mode = mode;
-            cx.emit(ComposerEvent::ModeChanged(mode));
-            cx.notify();
-        }
-    }
-
     fn compact(&mut self, cx: &mut Context<Self>) {
         if self.can_compact() {
-            self.hide_tip();
             cx.emit(ComposerEvent::Compact);
             cx.notify();
         }
@@ -884,12 +637,8 @@ impl Composer {
                 cx.stop_propagation();
                 self.compact(cx);
             }
-        } else if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 && self.direction.is_some() {
-            // Esc in "Change approach" closes the field, not the pause.
-            cx.stop_propagation();
-            self.close_direction(window, cx);
         } else if keystroke.key == "escape" && keystroke.modifiers.number_of_modifiers() == 0 {
-            if self.key(Key::Escape, window, cx) {
+            if self.key(Key::Escape, window, cx) || self.task_escape(cx) {
                 cx.stop_propagation();
             }
         } else if keystroke.key == "enter" && self.dictation.is_some() {
@@ -956,47 +705,6 @@ impl Composer {
         self.set_text(mention::complete(&name), window, cx);
     }
 
-    // The queue.
-
-    fn send_queued_now(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.queue.len() {
-            cx.emit(ComposerEvent::QueueSendNow(ix));
-        }
-    }
-
-    /// Bring queued prompt `ix` back into the composer (before anything
-    /// typed meanwhile) and drop it from the queue.
-    fn edit_queued(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.queue.len() {
-            return;
-        }
-        let prompt = self.queue.remove(ix);
-        self.queue_labels.remove(ix);
-        let typed = self.input.read(cx).value();
-        let text = if typed.trim().is_empty() {
-            prompt.text
-        } else {
-            format!("{}\n{}", prompt.text, typed)
-        };
-        for attachment in prompt.attachments {
-            if !self.attachments.iter().any(|attached| attached.path == attachment.path) {
-                self.attachments.push(attachment);
-            }
-        }
-        self.rebuild_chips();
-        self.set_text(text, window, cx);
-        cx.emit(ComposerEvent::QueueEdit(ix));
-    }
-
-    fn remove_queued(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.queue.len() {
-            self.queue.remove(ix);
-            self.queue_labels.remove(ix);
-            cx.emit(ComposerEvent::QueueRemove(ix));
-            cx.notify();
-        }
-    }
-
     // Chips and attachments.
 
     fn rebuild_chips(&mut self) {
@@ -1022,6 +730,7 @@ impl Composer {
                 source,
                 name: name.into(),
                 lines: lines.map(lines_label),
+                icon: None,
                 image: image.then(|| path.clone()),
                 path: path.clone(),
                 tooltip: relative(cwd, path).into(),
@@ -1029,16 +738,15 @@ impl Composer {
             });
         }
         for (ix, quote) in self.quotes.iter().enumerate() {
-            let Quote { excerpt, before } = quote;
-            let path = PathBuf::from(&excerpt.path);
-            let lines = (excerpt.first as u32, excerpt.last as u32);
+            let (name, label, icon, tooltip) = quote_chip(quote);
             chips.push(Chip {
                 source: ChipSource::Quoted(ix),
-                name: path.file_name().map_or_else(|| excerpt.path.clone(), |name| name.to_string_lossy().into_owned()).into(),
-                lines: Some(lines_label(lines)),
+                name: name.into(),
+                lines: Some(label.into()),
+                icon,
                 image: None,
-                tooltip: quote_tooltip(&excerpt.path, lines, *before).into(),
-                path,
+                tooltip: tooltip.into(),
+                path: PathBuf::from(&quote.excerpt.path),
                 group: format!("composer-chip-{}", chips.len()).into(),
             });
         }
@@ -1177,7 +885,6 @@ impl Composer {
                 }
             }
         });
-        self.hide_tip();
         self.dictation = Some(Dictation {
             stream,
             started: Instant::now(),
@@ -1257,46 +964,6 @@ impl Composer {
             self.start_dictation(false, window, cx);
         }
     }
-
-    // The context card.
-
-    fn hover_tip(&mut self, pill: Option<bool>, card: Option<bool>, cx: &mut Context<Self>) {
-        if let Some(pill) = pill {
-            self.tip.over_pill = pill;
-        }
-        if let Some(card) = card {
-            self.tip.over_card = card;
-        }
-        let want = (self.tip.over_pill || self.tip.over_card)
-            && self.context.is_some()
-            && self.compacting.is_none()
-            && self.dictation.is_none();
-        if want == self.tip.shown {
-            self.tip.pending = None;
-            return;
-        }
-        let delay = if want { TIP_DELAY } else { TIP_GRACE };
-        self.tip.pending = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            this.update(cx, |this, cx| {
-                this.tip.shown = want;
-                this.tip.pending = None;
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    fn hide_tip(&mut self) {
-        self.tip.shown = false;
-        self.tip.pending = None;
-    }
-
-    fn open_model_picker(&mut self, cx: &mut Context<Self>) {
-        self.hide_tip();
-        cx.emit(ComposerEvent::ModelPicker);
-        cx.notify();
-    }
 }
 
 /// `path` relative to `cwd`, with forward slashes; absolute outside it.
@@ -1304,6 +971,37 @@ fn relative(cwd: &Path, path: &Path) -> String {
     match path.strip_prefix(cwd) {
         Ok(relative) => relative.to_string_lossy().replace('\\', "/"),
         Err(_) => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// `text` as a markdown quote: every line led by "> " (blank lines a bare
+/// ">"), so the passage a reply answers reaches the model marked as such.
+pub(crate) fn quote_block(text: &str) -> String {
+    text.trim().lines().map(|line| if line.trim().is_empty() { ">".to_string() } else { format!("> {line}") }).collect::<Vec<_>>().join("\n")
+}
+
+/// A quote's chip: its name, what follows the name, its icon (a file's
+/// when `None`) and its tooltip. "cargo check · 12 lines", "Problems · 3",
+/// "spawn L39-58", "gutter.rs L46-48". The chat's sent messages show the
+/// same chips.
+pub(crate) fn quote_chip(quote: &Quote) -> (String, String, Option<IconName>, String) {
+    let Quote { excerpt, before, source } = quote;
+    let lines = (excerpt.first as u32, excerpt.last as u32);
+    match source {
+        code_context::Source::Output => {
+            let count = excerpt.last;
+            let label = if count == 1 { "· 1 line".to_string() } else { format!("· {count} lines") };
+            (excerpt.path.clone(), label, Some(IconName::Terminal), format!("The last output of {}", excerpt.path))
+        }
+        code_context::Source::Problems => {
+            (excerpt.path.clone(), format!("· {}", excerpt.last), Some(IconName::TriangleAlert), "The problems the editor reports".to_string())
+        }
+        code_context::Source::Symbol(symbol) => (symbol.clone(), lines_label(lines).to_string(), Some(IconName::Braces), quote_tooltip(&excerpt.path, lines, false)),
+        code_context::Source::Declaration => (excerpt.path.clone(), String::new(), Some(IconName::Braces), "The language server's declaration".to_string()),
+        code_context::Source::File => {
+            let name = Path::new(&excerpt.path).file_name().map_or_else(|| excerpt.path.clone(), |name| name.to_string_lossy().into_owned());
+            (name, lines_label(lines).to_string(), None, quote_tooltip(&excerpt.path, lines, *before))
+        }
     }
 }
 
@@ -1329,104 +1027,20 @@ fn selection_mention(path: &str, (first, last): (u32, u32)) -> String {
     }
 }
 
-/// A waiting message's row text: its first line, or its attachment count.
-fn queue_label(text: &str, attachments: usize) -> SharedString {
-    match text.lines().map(str::trim).find(|line| !line.is_empty()) {
-        Some(line) => SharedString::from(line.to_string()),
-        None => match attachments {
-            1 => "1 attachment".into(),
-            n => format!("{n} attachments").into(),
-        },
-    }
-}
-
-/// A waiting message's state, as its row names it.
-fn state_name(state: Delivery) -> &'static str {
-    match state {
-        Delivery::Queued => "Queued",
-        Delivery::Steering => "Steering",
-        Delivery::Delivered => "Delivered",
-        Delivery::Unread => "Not read",
-    }
-}
-
-/// What queued prompt `ix` waits for.
-fn queued_note(ix: usize, busy: bool, compacting: bool) -> &'static str {
-    match ix {
-        0 if compacting => "sends when compaction ends",
-        0 if busy => "sends when this answer ends",
-        0 => "sends next",
-        _ => "sends after the one above",
-    }
-}
-
-/// What a message handed to the agent waits for, or what became of it.
-/// `waits_for_tool`: a tool call runs, which a steer waits for.
-fn sent_note(state: Delivery, route: Route, waits_for_tool: bool) -> &'static str {
-    match (state, route) {
-        // Sent as a steer and held by the loop: its flow's run has no
-        // agent to steer now.
-        (Delivery::Queued, Route::Steer) => "starts the next run when this one ends",
-        // Out of dove's queue, its turn starting.
-        (Delivery::Queued, _) => "sending",
-        (Delivery::Steering, _) if waits_for_tool => "goes in when the tool call ends",
-        (Delivery::Steering, _) => "goes in at the agent's next step",
-        (Delivery::Delivered, _) => "the agent has it",
-        (Delivery::Unread, _) => "the turn ended first; the agent reads it with your next message",
-    }
-}
-
-fn context_labels(context: &ContextView) -> ContextLabels {
-    let percent = ring::percent(context.used);
-    let tokens = match (context.tokens, context.window) {
-        (Some(tokens), Some(window)) => Some(format!(
-            "{} of {} tokens",
-            ring::format_tokens(tokens),
-            ring::format_tokens(window)
-        )),
-        (Some(tokens), None) => Some(format!("{} tokens", ring::format_tokens(tokens))),
-        _ => None,
-    };
-    let rows = context
-        .breakdown
-        .map(|breakdown| {
-            vec![
-                ("System & tools", ring::format_tokens(breakdown.system).into()),
-                ("Conversation", ring::format_tokens(breakdown.conversation).into()),
-                ("Files read", ring::format_tokens(breakdown.files).into()),
-            ]
-        })
-        .unwrap_or_default();
-    let note = match context.compact_at {
-        Some(at) => format!(
-            "Compacts on its own at {}%. Older turns become a summary; the last ones stay word for word.",
-            ring::percent(at)
-        ),
-        None => "Compacting turns older turns into a summary; the last ones stay word for word.".to_string(),
-    };
-    ContextLabels {
-        title: format!("Context {percent}%").into(),
-        full: format!("{percent}% full").into(),
-        tokens: tokens.map(Into::into),
-        rows,
-        note: note.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     // Not `super::*`: the gpui glob brings its own `test` attribute.
     use std::path::Path;
 
-    use dove_agents::ContextBreakdown;
-
-    use super::{
-        ContextView, Delivery, Route, context_labels, lines_label, queue_label, queued_note, quote_tooltip, relative,
-        selection_mention, sent_note, state_name,
-    };
+    use super::{lines_label, quote_block, quote_tooltip, relative, selection_mention};
 
     #[test]
-    fn labels_selections_and_queued_prompts() {
+    fn a_reply_quotes_every_line_of_what_it_answers() {
+        assert_eq!(quote_block("I split it into 4 steps.\n\nI'll ask first.\n"), "> I split it into 4 steps.\n>\n> I'll ask first.");
+    }
+
+    #[test]
+    fn labels_selections() {
         assert_eq!(lines_label((36, 46)), "L36-46");
         assert_eq!(lines_label((7, 7)), "L7");
         assert_eq!(selection_mention("src/gutter.rs", (36, 46)), "`src/gutter.rs:36-46`");
@@ -1434,55 +1048,5 @@ mod tests {
         assert_eq!(quote_tooltip("src/gutter.rs", (7, 7), true), "src/gutter.rs, line 7 before the change");
         let cwd = Path::new("C:/code/dove");
         assert_eq!(relative(cwd, &cwd.join("crates").join("gutter.rs")), "crates/gutter.rs");
-        assert_eq!(queue_label("\n  also make the corners rounder\nand more", 0), "also make the corners rounder");
-        assert_eq!(queue_label("", 1), "1 attachment");
-        assert_eq!(queue_label(" ", 2), "2 attachments");
-    }
-
-    #[test]
-    fn a_waiting_message_says_its_state_and_what_it_waits_for() {
-        assert_eq!(
-            [Delivery::Queued, Delivery::Steering, Delivery::Delivered, Delivery::Unread].map(state_name),
-            ["Queued", "Steering", "Delivered", "Not read"]
-        );
-        // In the queue: the first waits for the turn (or the compaction),
-        // the others for the one before.
-        assert_eq!(queued_note(0, true, false), "sends when this answer ends");
-        assert_eq!(queued_note(0, true, true), "sends when compaction ends");
-        assert_eq!(queued_note(0, false, false), "sends next");
-        assert_eq!(queued_note(1, true, false), "sends after the one above");
-        // Handed to the agent: a steer waits for the step that runs.
-        assert_eq!(sent_note(Delivery::Steering, Route::Steer, true), "goes in when the tool call ends");
-        assert_eq!(sent_note(Delivery::Steering, Route::Steer, false), "goes in at the agent's next step");
-        assert_eq!(sent_note(Delivery::Delivered, Route::Steer, true), "the agent has it");
-        assert_eq!(sent_note(Delivery::Delivered, Route::Queue, false), "the agent has it");
-        // Out of dove's queue, and held in the loop for its flow's next run.
-        assert_eq!(sent_note(Delivery::Queued, Route::Queue, false), "sending");
-        assert_eq!(sent_note(Delivery::Queued, Route::Steer, true), "starts the next run when this one ends");
-        // The turn was stopped, or failed, with it waiting.
-        assert_eq!(
-            sent_note(Delivery::Unread, Route::Steer, false),
-            "the turn ended first; the agent reads it with your next message"
-        );
-    }
-
-    #[test]
-    fn formats_the_context_card() {
-        let context = ContextView {
-            used: 0.42,
-            tokens: Some(418_000),
-            window: Some(1_000_000),
-            breakdown: Some(ContextBreakdown { system: 18_000, conversation: 362_000, files: 38_000 }),
-            compact_at: Some(0.85),
-        };
-        let labels = context_labels(&context);
-        assert_eq!(labels.title, "Context 42%");
-        assert_eq!(labels.full, "42% full");
-        assert_eq!(labels.tokens.as_ref().map(|tokens| tokens.as_ref()), Some("418k of 1M tokens"));
-        let rows: Vec<_> = labels.rows.iter().map(|(label, value)| (*label, value.as_ref())).collect();
-        assert_eq!(rows, [("System & tools", "18k"), ("Conversation", "362k"), ("Files read", "38k")]);
-        assert!(labels.note.starts_with("Compacts on its own at 85%."));
-        let bare = context_labels(&ContextView { tokens: None, breakdown: None, compact_at: None, ..context });
-        assert!(bare.tokens.is_none() && bare.rows.is_empty());
     }
 }

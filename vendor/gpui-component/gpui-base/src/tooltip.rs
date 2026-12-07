@@ -7,7 +7,7 @@ use gpui::{
     px,
 };
 
-use crate::{Placement, Positioner};
+use crate::{Align, Placement, Positioner};
 
 const TOOLTIP_PRIORITY: usize = 200;
 const WINDOW_MARGIN: Pixels = px(4.);
@@ -119,6 +119,8 @@ pub struct TooltipRequest {
     build: TooltipBuilder,
     trigger_bounds: Bounds<Pixels>,
     preferred_placement: Option<Placement>,
+    /// dove patch (tooltip align): where along its side the tooltip sits.
+    align: Option<Align>,
     show_delay: Option<Duration>,
 }
 
@@ -131,6 +133,7 @@ impl TooltipRequest {
             build: Rc::new(build),
             trigger_bounds,
             preferred_placement: None,
+            align: None,
             show_delay: None,
         }
     }
@@ -138,6 +141,13 @@ impl TooltipRequest {
     /// Prefers a side for the tooltip, falling back when it does not fit.
     pub fn with_placement(mut self, placement: Placement) -> Self {
         self.preferred_placement = Some(placement);
+        self
+    }
+
+    /// dove patch (tooltip align): lines the tooltip up with the trigger's
+    /// start or end edge instead of centring it on the trigger.
+    pub fn with_align(mut self, align: Align) -> Self {
+        self.align = Some(align);
         self
     }
 
@@ -344,6 +354,8 @@ impl Render for TooltipOverlay {
                 .when_some(content.preferred_placement, |this, placement| {
                     this.placement(placement)
                 })
+                // dove patch (tooltip align)
+                .when_some(content.align, |this, align| this.align(align))
                 .child(rendered),
         )
         .with_priority(TOOLTIP_PRIORITY)
@@ -364,6 +376,12 @@ impl TooltipPositioner {
 
     pub fn placement(mut self, placement: Placement) -> Self {
         self.0 = self.0.placement(placement);
+        self
+    }
+
+    /// dove patch (tooltip align): the alignment along the chosen side.
+    pub fn align(mut self, align: Align) -> Self {
+        self.0 = self.0.align(align);
         self
     }
 }

@@ -161,8 +161,9 @@ impl LaunchConfig {
 
 /// lldb shows the disassembly of a frame whose source file is missing, as
 /// of one without debug information (its default, `no-debuginfo`, opens a
-/// path that isn't there).
-const LLDB_DISASSEMBLY_SETTING: &str = "settings set stop-disassembly-display no-source";
+/// path that isn't there). The `?` keeps lldb-dap from echoing it into the
+/// debug console unless it fails.
+const LLDB_DISASSEMBLY_SETTING: &str = "?settings set stop-disassembly-display no-source";
 
 /// Debug the target `selection` picks in `project`: a go package under
 /// Delve, else the executable cargo or CMake builds, under the preferred
