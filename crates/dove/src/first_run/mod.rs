@@ -147,7 +147,8 @@ const CHECK_IN: Duration = Duration::from_millis(200);
 
 const PACES: [Pace; 3] = [Pace::Calm, Pace::Balanced, Pace::Fast];
 const PACE_LABELS: [&str; 3] = ["Calm", "Balanced", "Fast"];
-const KEY_LABELS: [&str; 4] = ["Dove", "VS Code", "JetBrains", "Vim"];
+/// In the order of `Keymap::ALL`; the settings sheet's Keys row shares them.
+pub(crate) const KEY_LABELS: [&str; 4] = ["Dove", "VS Code", "JetBrains", "Vim"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Visibility {

@@ -809,9 +809,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Nest overview** (Ctrl+Tab) — every block as a card with a schematic of its contents. Hold
   Ctrl and press Tab to step, release to jump; or set it to toggle.
 - **Settings sheet** (Ctrl+,; Up and Down move between its pages) — Appearance (theme, window material), Navigation (dock labels,
-  nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
-  servers and debuggers found on this machine; one that is installed but can't start, such as
-  an `lldb-dap.exe` whose DLL is missing, counts as not found, and Windows shows no "System
+  nest, pace, files drawer, folder popovers, keys: the Dove, VS Code, JetBrains or Vim
+  preset, switched live) and Toolchains (compilers, build tools, language servers and
+  debuggers found on this machine; one that is installed but can't start, such as an
+  `lldb-dap.exe` whose DLL is missing, counts as not found, and Windows shows no "System
   Error" box for it or for any other program dove starts outside a terminal), Providers and
   Models & roles (Flock's sign-ins and the model each role runs on), Live Share (your name,
   the network, and what
@@ -845,7 +846,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   or npm), the theme (Dusk, Ivory or matching Windows), the pace and the keys (Dove, VS Code,
   JetBrains, or Vim's window keys). Then open a folder, clone a repository or connect to a
   host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
-  is saved as it is made; settings from before the first run existed count as done.
+  is saved as it is made, and the keys can be changed later in Settings (Navigation, Keys);
+  settings from before the first run existed count as done.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder
