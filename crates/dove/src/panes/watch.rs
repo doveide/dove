@@ -364,7 +364,8 @@ struct FollowScroll {
     last: Instant,
 }
 
-/// What a popped-out view carries over.
+/// What a view moved between its page, a tab and a window of its own
+/// carries over.
 #[derive(Clone)]
 pub struct WatchState {
     following: bool,
@@ -434,7 +435,11 @@ pub struct WatchPanel {
     /// The centre's width at the last layout (0 before the first), for
     /// whether its header has room for labels.
     centre_width: Rc<Cell<Pixels>>,
+    /// Minimize to a tab (on the page) or Open as a page (in a tab), and
+    /// Pop out.
     tools: Tools,
+    /// The view is its run's page (crate::views::ViewKind::Watch).
+    paged: bool,
     /// Redraws once a [`TICK`] while the shown agent works.
     ticker: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -452,6 +457,27 @@ impl WatchPanel {
         let mut this = Self::build(deps, Some(session), None, window, cx);
         this.select_agent(agent, window, cx);
         this
+    }
+
+    /// A view of `session` going on from `state`: one moved between its
+    /// page, a tab and a window of its own (`home`, the workspace's window,
+    /// for that).
+    pub fn restore(
+        deps: PaneDeps,
+        session: Entity<AgentSession>,
+        state: WatchState,
+        home: Option<AnyWindowHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut panel = Self::build(deps, Some(session), home, window, cx);
+        panel.following = state.following;
+        panel.mode = state.mode;
+        panel.select_agent(state.agent, window, cx);
+        if let Some(ix) = state.active.and_then(|active| panel.tabs.iter().position(|tab| tab.path == active)) {
+            panel.select_tab(ix, false, window, cx);
+        }
+        panel
     }
 
     /// A view restored from a saved layout, with no session to watch.
@@ -476,15 +502,7 @@ impl WatchPanel {
                 cx.notify();
             }));
         }
-        let weak = cx.weak_entity();
-        let tools: Tools = Rc::new([Tool {
-            id: "watch-pop-out",
-            icon: IconName::AppWindow,
-            label: "Pop out",
-            run: Box::new(move |window, cx| {
-                let _ = weak.update(cx, |this, cx| this.pop_out(window, cx));
-            }),
-        }]);
+        let tools = Self::tools_for(false, cx);
         Self {
             deps,
             session,
@@ -522,9 +540,58 @@ impl WatchPanel {
             activity_scroll: ScrollHandle::new(),
             centre_width: Rc::new(Cell::new(px(0.))),
             tools,
+            paged: false,
             ticker: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The header's tools: Minimize to a tab on the page, Open as a page in
+    /// a tab; then Pop out.
+    fn tools_for(paged: bool, cx: &Context<Self>) -> Tools {
+        let (page, pop) = (cx.weak_entity(), cx.weak_entity());
+        Rc::new([
+            Tool {
+                id: "watch-page",
+                icon: if paged { IconName::Minimize2 } else { IconName::Maximize2 },
+                label: if paged { "Minimize to a tab" } else { "Open as a page" },
+                run: Box::new(move |window, cx| {
+                    let _ = page.update(cx, |this, cx| this.toggle_page(window, cx));
+                }),
+            },
+            Tool {
+                id: "watch-pop-out",
+                icon: IconName::AppWindow,
+                label: "Pop out",
+                run: Box::new(move |window, cx| {
+                    let _ = pop.update(cx, |this, cx| this.pop_out(window, cx));
+                }),
+            },
+        ])
+    }
+
+    /// Whether the view is its run's page (else a tab of the code view).
+    pub(crate) fn set_paged(&mut self, paged: bool, cx: &mut Context<Self>) {
+        if self.paged != paged {
+            self.paged = paged;
+            self.tools = Self::tools_for(paged, cx);
+            cx.notify();
+        }
+    }
+
+    /// Minimize the page to a tab, or open the tab as the run's page.
+    fn toggle_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home.is_some() {
+            return;
+        }
+        let (this, paged) = (cx.entity(), self.paged);
+        self.with_workspace(window, cx, move |workspace, window, cx| {
+            if paged {
+                workspace.minimize_watch(this, window, cx);
+            } else {
+                workspace.page_watch(this, window, cx);
+            }
+        });
     }
 
     /// The steer box of `agent` (a worker by name, `None`: the lead), and
@@ -2841,19 +2908,7 @@ pub fn open_window(
         window.set_window_title(&title);
         win_icon::attach(window, light);
         let project = deps.project.clone();
-        let panel = cx.new(|cx| {
-            let mut panel = WatchPanel::build(deps, Some(session), Some(home), window, cx);
-            panel.following = state.following;
-            panel.mode = state.mode;
-            panel.select_agent(state.agent, window, cx);
-            if let Some(ix) = state
-                .active
-                .and_then(|active| panel.tabs.iter().position(|tab| tab.path == active))
-            {
-                panel.select_tab(ix, false, window, cx);
-            }
-            panel
-        });
+        let panel = cx.new(|cx| WatchPanel::restore(deps, session, state, Some(home), window, cx));
         *slot.borrow_mut() = Some(panel.downgrade());
         cx.new(|cx| {
             let on_bell: Rc<dyn Fn(&mut App)> = {
