@@ -139,65 +139,6 @@ pub(crate) fn turns(shapes: &[Shape]) -> Vec<Turn> {
     turns
 }
 
-/// What a step of a work log is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StepKind {
-    Thought,
-    Read,
-    Search,
-    Edit,
-    Run,
-    Fetch,
-    Task,
-    /// Mail from other agents or a runtime reminder.
-    Briefing,
-    Other,
-}
-
-/// One row of an open work log, by item index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Step {
-    pub kind: StepKind,
-    pub items: Vec<usize>,
-}
-
-fn step_kind(shape: Shape) -> StepKind {
-    match shape {
-        Shape::Thinking => StepKind::Thought,
-        Shape::Injected => StepKind::Briefing,
-        Shape::Tool(ToolKind::Read) => StepKind::Read,
-        Shape::Tool(ToolKind::Search) => StepKind::Search,
-        Shape::Tool(ToolKind::Edit | ToolKind::Delete | ToolKind::Move) => StepKind::Edit,
-        Shape::Tool(ToolKind::Execute) => StepKind::Run,
-        Shape::Tool(ToolKind::Fetch) => StepKind::Fetch,
-        Shape::Tool(ToolKind::Task) => StepKind::Task,
-        _ => StepKind::Other,
-    }
-}
-
-/// Group a work log's items (`range` of `shapes`) into steps.
-pub(crate) fn steps(shapes: &[Shape], range: Range<usize>) -> Vec<Step> {
-    let mut steps: Vec<Step> = Vec::new();
-    for ix in range {
-        let Some(&shape) = shapes.get(ix) else { break };
-        if matches!(shape, Shape::Blank | Shape::Covered) {
-            continue;
-        }
-        let kind = step_kind(shape);
-        match steps.last_mut() {
-            Some(last) if kind == StepKind::Read && last.kind == StepKind::Read => last.items.push(ix),
-            _ => steps.push(Step { kind, items: vec![ix] }),
-        }
-    }
-    steps
-}
-
-/// Whether turn `ix` of `count` folds to one line on its own: every turn
-/// with a prompt but the latest does.
-pub(crate) fn folds_by_default(turn: &Turn, ix: usize, count: usize) -> bool {
-    turn.user.is_some() && ix + 1 < count
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,41 +171,6 @@ mod tests {
                     parts: vec![Part::User(1), Part::Work(2..5), Part::Prose(5), Part::Work(6..7), Part::Image(7)],
                 },
                 Turn { user: Some(8), range: 8..10, parts: vec![Part::User(8), Part::Prose(9)] },
-            ]
-        );
-        assert!(!folds_by_default(&turns[0], 0, 3), "no prompt, nothing to fold to");
-        assert!(folds_by_default(&turns[1], 1, 3));
-        assert!(!folds_by_default(&turns[2], 2, 3), "the latest turn stays open");
-    }
-
-    #[test]
-    fn consecutive_reads_merge_into_one_step() {
-        let shapes = [
-            User,
-            Thinking,
-            Tool(ToolKind::Read),
-            Tool(ToolKind::Read),
-            Tool(ToolKind::Read),
-            Tool(ToolKind::Search),
-            Tool(ToolKind::Read),
-            Tool(ToolKind::Edit),
-            Tool(ToolKind::Delete),
-            Tool(ToolKind::Execute),
-            Tool(ToolKind::Other),
-        ];
-        let steps = steps(&shapes, 1..shapes.len());
-        let grouped: Vec<(StepKind, Vec<usize>)> = steps.into_iter().map(|step| (step.kind, step.items)).collect();
-        assert_eq!(
-            grouped,
-            vec![
-                (StepKind::Thought, vec![1]),
-                (StepKind::Read, vec![2, 3, 4]),
-                (StepKind::Search, vec![5]),
-                (StepKind::Read, vec![6]),
-                (StepKind::Edit, vec![7]),
-                (StepKind::Edit, vec![8]),
-                (StepKind::Run, vec![9]),
-                (StepKind::Other, vec![10]),
             ]
         );
     }
@@ -349,8 +255,6 @@ mod tests {
             turns[0].parts,
             vec![Part::User(0), Part::Work(1..2), Part::Prose(2), Part::Work(3..7), Part::Prose(7)]
         );
-        let kinds: Vec<StepKind> = steps(&shapes, 3..7).into_iter().map(|step| step.kind).collect();
-        assert_eq!(kinds, [StepKind::Task, StepKind::Briefing, StepKind::Read]);
     }
 
     #[test]

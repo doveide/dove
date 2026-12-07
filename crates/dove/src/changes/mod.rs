@@ -34,6 +34,7 @@ mod facts;
 mod git;
 mod held;
 mod parts;
+pub mod sessions;
 
 use std::{
     collections::HashMap,
@@ -46,13 +47,15 @@ use dove_diff::{Diff, DiffOptions};
 use dove_git::compare::{self, Content, Reader};
 use gpui_kit::{App, Context, EventEmitter, SharedString, Task};
 
-pub use agent::EditRange;
+pub use agent::{EditRange, KeepMark};
 pub use dove_diff::Generated;
 pub use edits::UndoPlan;
 // How a view names what to open.
 pub use git::GitCompare;
-pub use agent::{Span, Who, edit_number, session_who};
+pub use agent::{Span, Who, session_who};
 pub use parts::{Act, Discarded, Part};
+pub(crate) use parts::apply_working_part;
+pub(crate) use facts::tree_order;
 
 /// A file of a change set. The same file keeps its id for as long as the set
 /// lives, whatever happens to its content, and gets it back if it leaves the

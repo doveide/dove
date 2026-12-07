@@ -23,8 +23,8 @@ use dove_dap::{
     AdapterCommand, AdapterId, LaunchConfig, RequestKind, install, launch,
     process::ProcessInfo,
     protocol::{
-        EvaluateResponse, ExceptionBreakpointsFilter, OutputEvent, Scope, Source, SourceBreakpoint, StackFrame,
-        StoppedEvent, Variable,
+        DataBreakpoint, EvaluateResponse, ExceptionBreakpointsFilter, OutputEvent, Scope, Source,
+        SourceBreakpoint, StackFrame, StoppedEvent, Variable,
     },
     session::{Granularity, Session, SessionEvent, StartOptions, Started},
 };
@@ -42,6 +42,11 @@ use crate::{
 const MAX_CONSOLE: usize = 5000;
 /// Frames read per stop (deeper stacks show "N more").
 const STACK_LEVELS: u32 = 64;
+/// The function the Rust panic hook calls after printing the message:
+/// lldb-dap stops there (see [`stop_on_panics`]).
+const PANIC_FUNCTION: &str = "rust_panic";
+/// Console lines looked back through for what the panic hook printed.
+const PANIC_LOOKBACK: usize = 40;
 
 /// Where a session is.
 pub enum Phase {
@@ -83,6 +88,17 @@ pub enum Status {
         /// The adapter's description or exception text, when it gave one.
         text: Option<SharedString>,
     },
+}
+
+/// An execution line in the code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    /// Where the program stopped (yellow).
+    Stop,
+    /// Where it stopped on a panic (red, with the panic's card under it).
+    Panic,
+    /// The frame picked in the call stack, away from the stop (grey).
+    Picked,
 }
 
 /// Which way a step goes.
@@ -180,11 +196,31 @@ pub struct Live {
     /// How many frames the thread has in all, when more than were read.
     pub total_frames: Option<u32>,
     pub frame: usize,
+    /// The frame picked when the program stopped (where it is looked at:
+    /// the first of the project's frames on a panic); `frame` moves off
+    /// it when another is picked in the call stack.
+    pub stop_frame: usize,
     pub scopes: Vec<Scope>,
     pub children: HashMap<i64, Children>,
     pub watches: Vec<WatchValue>,
+    /// "Stop when it changes": the values watched for changes, in the
+    /// order they were asked for. They live as long as the session.
+    pub watchpoints: Vec<Watchpoint>,
     /// Counts stops and resumes: an answer for an older one is dropped.
     epoch: u64,
+}
+
+/// A value the program stops at when it changes (a DAP data breakpoint).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watchpoint {
+    /// What the user picked ("edits.pending").
+    pub name: SharedString,
+    /// The adapter's id for the value.
+    pub data_id: String,
+    /// The adapter's description of it ("edits.pending (4 bytes)").
+    pub description: SharedString,
+    /// Whether the adapter could set it (`None` until it answers).
+    pub verified: Option<bool>,
 }
 
 impl Live {
@@ -204,6 +240,14 @@ impl Live {
         matches!(self.status, Status::Paused { .. })
     }
 
+    /// The panic's message while the program is paused on a panic.
+    pub fn panic(&self) -> Option<SharedString> {
+        match &self.status {
+            Status::Paused { reason, text } if reason.as_ref() == "panic" => Some(text.clone().unwrap_or_else(|| "a panic".into())),
+            _ => None,
+        }
+    }
+
     pub fn selected_frame(&self) -> Option<&StackFrame> {
         self.frames.get(self.frame)
     }
@@ -213,14 +257,24 @@ impl Live {
         self.code.get(self.frame).unwrap_or(&FrameCode::Missing)
     }
 
-    /// `g18` (a goroutine) or the thread's short name ("Thread 1"), for the
-    /// toolbar.
-    pub fn thread_short(&self) -> Option<SharedString> {
-        let id = self.thread?;
-        Some(match self.config.adapter {
-            AdapterId::Delve => format!("g{id}").into(),
-            _ => self.thread_name(id),
-        })
+    /// Whether the selected frame is Rust code, whose values read as Rust.
+    pub fn is_rust(&self) -> bool {
+        matches!(self.selected_code(), FrameCode::File(path) if path.extension().is_some_and(|ext| ext == "rs"))
+    }
+
+    /// A variable's value and type as shown: in Rust code, Rust's way
+    /// (`150ms`, `EditStream { pending: 3 }`, `u32`) from its children.
+    pub fn shown(&self, variable: &dove_dap::protocol::Variable) -> (String, Option<String>) {
+        let type_ = variable.type_.clone().filter(|type_| !type_.is_empty());
+        if !self.is_rust() {
+            return (variable.value.clone(), type_);
+        }
+        let children = |reference: i64| match self.children.get(&reference) {
+            Some(Children::Loaded(variables)) => Some(variables.as_slice()),
+            _ => None,
+        };
+        let value = super::rust_values::summary(variable, &children).unwrap_or_else(|| variable.value.clone());
+        (value, type_.map(|type_| super::rust_values::short_type(&type_)))
     }
 
     /// "goroutine 18", or the thread's short name, for the console.
@@ -295,6 +349,12 @@ pub struct VarRow {
     pub header: bool,
     /// For a watch row: its index in the watches.
     pub watch: Option<usize>,
+    /// The reference of the scope or value it belongs to (0 for a watch's
+    /// own row): where Set value writes it.
+    pub parent: i64,
+    /// How to read it again as an expression ("self.timer.deadline"),
+    /// when the adapter says.
+    pub expression: Option<SharedString>,
 }
 
 /// What the store tells the workspace beyond `cx.notify()`.
@@ -361,6 +421,11 @@ impl EventEmitter<DebugEvent> for DebugStore {}
 struct StoreGlobal(Entity<DebugStore>);
 
 impl Global for StoreGlobal {}
+
+/// The app's debugger, when anything has used it yet.
+pub fn try_store(cx: &App) -> Option<Entity<DebugStore>> {
+    cx.try_global::<StoreGlobal>().map(|store| store.0.clone())
+}
 
 /// The app's debugger (created on first use).
 pub fn store(cx: &mut App) -> Entity<DebugStore> {
@@ -548,10 +613,10 @@ impl DebugStore {
     }
 
     /// The execution lines in `path` (a source file, or the scratch file of
-    /// a frame's disassembly): the top frame's line, and the selected
-    /// frame's when another frame is selected, with whether each is the top
-    /// frame (1-based lines).
-    pub fn pointers(&self, path: &Path) -> Vec<(u32, bool)> {
+    /// a frame's disassembly), 1-based: where the program stopped (on a
+    /// panic, the line of the project's code that panicked), and the
+    /// picked frame's when another frame is picked in the call stack.
+    pub fn pointers(&self, path: &Path) -> Vec<(u32, Pointer)> {
         let Some(live) = self.live().filter(|live| live.is_paused()) else {
             return Vec::new();
         };
@@ -563,13 +628,14 @@ impl DebugStore {
                 .is_some_and(|shown| path_key(shown) == key)
         };
         let mut pointers = Vec::new();
-        if let Some(top) = live.frames.first().filter(|_| shown_here(0)) {
-            pointers.push((top.line, true));
+        if let Some(stop) = live.frames.get(live.stop_frame).filter(|_| shown_here(live.stop_frame)) {
+            let kind = if live.panic().is_some() { Pointer::Panic } else { Pointer::Stop };
+            pointers.push((stop.line, kind));
         }
-        if live.frame > 0
+        if live.frame != live.stop_frame
             && let Some(frame) = live.selected_frame().filter(|_| shown_here(live.frame))
         {
-            pointers.push((frame.line, false));
+            pointers.push((frame.line, Pointer::Picked));
         }
         pointers
     }
@@ -586,11 +652,12 @@ impl DebugStore {
         let mut values = Vec::new();
         for scope in live.scopes.iter().filter(|scope| !closed_by_default(scope)) {
             if let Some(Children::Loaded(variables)) = live.children.get(&scope.variables_reference) {
+                // A value the adapter couldn't read says nothing in the code.
                 values.extend(
                     variables
                         .iter()
-                        .filter(|variable| !variable.name.is_empty())
-                        .map(|variable| (variable.name.clone(), variable.value.clone())),
+                        .filter(|variable| !variable.name.is_empty() && !variable.value.starts_with("<error"))
+                        .map(|variable| (variable.name.clone(), live.shown(variable).0)),
                 );
             }
         }
@@ -890,7 +957,7 @@ impl DebugStore {
             active_file,
             generation: build::run_generation(cx),
         });
-        self.with_workspace(cx, |workspace, window, cx| workspace.show_build_block(window, cx));
+        self.show_build(cx);
     }
 
     /// The build runner changed: once the configuring build's targets are
@@ -1069,7 +1136,7 @@ impl DebugStore {
             match build::build_for_run(root, cx) {
                 Ok(run) => {
                     self.phase = Phase::Building { run, config, command };
-                    self.with_workspace(cx, |workspace, window, cx| workspace.show_build_block(window, cx));
+                    self.show_build(cx);
                     cx.notify();
                     return;
                 }
@@ -1142,8 +1209,14 @@ impl DebugStore {
             RequestKind::Attach => "Attaching to",
         };
         let what = if config.description.is_empty() { config.name.clone() } else { config.description.clone() };
-        self.push_console(LineKind::Info, format!("{verb} {what} with {}", command.id.label()), cx);
+        self.push_console(LineKind::Info, format!("{verb} {what} …"), cx);
         cx.notify();
+        // A Rust program under lldb-dap (which has no panic filter of its
+        // own) pauses on a panic instead of ending.
+        let mut config = config;
+        if config.adapter == AdapterId::LldbDap && self.root.as_deref().is_some_and(|root| root.join("Cargo.toml").is_file()) {
+            stop_on_panics(&mut config);
+        }
         let options = self.start_options(config.adapter);
         let started = cx.background_executor().spawn(async move {
             let started = Session::start(&command, config, &options).await;
@@ -1213,9 +1286,11 @@ impl DebugStore {
                     code: Vec::new(),
                     total_frames: None,
                     frame: 0,
+                    stop_frame: 0,
                     scopes: Vec::new(),
                     children: HashMap::new(),
                     watches: Vec::new(),
+                    watchpoints: Vec::new(),
                     epoch: 0,
                 });
             }
@@ -1346,6 +1421,11 @@ impl DebugStore {
             Some("stderr") => LineKind::Stderr,
             Some("stdout") => LineKind::Stdout,
             Some("important") => LineKind::Error,
+            // lldb-dap on Windows hands the program its own stdio and
+            // forwards it as console output: past the adapter's chatter
+            // (below) that is the program's, drawn as its output (frame
+            // "Dove IDE · Run tab", the debug console).
+            Some("console") | None => LineKind::Stdout,
             _ => LineKind::Info,
         };
         if self.partial.as_ref().is_some_and(|(pending, _)| *pending != kind) {
@@ -1357,7 +1437,12 @@ impl DebugStore {
         text.push_str(&output.output);
         let mut rest = text.as_str();
         while let Some(end) = rest.find('\n') {
-            self.push_console(kind, rest[..end].trim_end_matches('\r').to_owned(), cx);
+            let line = rest[..end].trim_end_matches('\r');
+            // lldb-dap's banner and setup echo are about itself, not the
+            // program: the console shows the program.
+            if !dove_dap::adapter::is_chatter(line) {
+                self.push_console(kind, line.to_owned(), cx);
+            }
             rest = &rest[end + 1..];
         }
         if !rest.is_empty() {
@@ -1468,23 +1553,61 @@ impl DebugStore {
         let task = cx.spawn(async move |this, cx| {
             let result = session.stack_trace(thread, STACK_LEVELS).await;
             let _ = this.update(cx, |this, cx| {
+                // What the panic hook printed, read before the stack takes
+                // the session (a stop in `rust_panic` follows it).
+                let printed = panic_message(this.console.iter().rev().take(PANIC_LOOKBACK).map(|line| line.text.as_ref()));
+                let printed_place = this
+                    .console
+                    .iter()
+                    .rev()
+                    .take(PANIC_LOOKBACK)
+                    .find_map(|line| crate::pages::run::log::panic_place(&line.text))
+                    .map(|(_, place)| place);
+                let root = this.root.as_deref().map(path_key);
                 let Some(live) = this.live_mut().filter(|live| live.epoch == epoch) else { return };
                 match result {
                     Ok((frames, total)) => {
                         live.total_frames = total.filter(|total| *total as usize > frames.len());
                         live.code = frames.iter().map(FrameCode::of).collect();
+                        // A stop in the panic hook's `rust_panic` (the
+                        // function breakpoint dove sets for Rust) is a panic.
+                        if let Status::Paused { reason, text } = &mut live.status
+                            && frames.first().is_some_and(|frame| is_panic_frame(&frame.name))
+                        {
+                            *reason = "panic".into();
+                            *text = Some(printed.map(Into::into).unwrap_or_else(|| "a panic".into()));
+                        }
+                        let panicked = matches!(&live.status, Status::Paused { reason, .. } if reason.as_ref() == "panic");
                         // The first frame with a source file is where the
                         // user looks (not inside a runtime without sources),
-                        // unless a step stopped where it went.
+                        // unless a step stopped where it went. A panic shows
+                        // the first frame of the project's own code, however
+                        // deep the panic machinery above it is.
                         let stepped = matches!(&live.status, Status::Paused { reason, .. } if reason.as_ref() == "step");
-                        live.frame = live
-                            .code
-                            .iter()
-                            .position(FrameCode::is_file)
-                            .filter(|ix| *ix < 3 && !stepped)
-                            .unwrap_or(0);
+                        let own = |code: &FrameCode| match (code, root.as_deref()) {
+                            (FrameCode::File(path), Some(root)) => path_key(path).starts_with(root),
+                            _ => false,
+                        };
+                        live.frame = if panicked {
+                            printed_place
+                                .as_ref()
+                                .and_then(|place| printed_frame(live.code.iter().map(FrameCode::path).zip(frames.iter().map(|frame| frame.line)), place))
+                                .or_else(|| live.code.iter().position(own))
+                                .or_else(|| live.code.iter().position(FrameCode::is_file))
+                                .unwrap_or(0)
+                        } else {
+                            live.code.iter().position(FrameCode::is_file).filter(|ix| *ix < 3 && !stepped).unwrap_or(0)
+                        };
+                        live.stop_frame = live.frame;
                         live.frames = frames;
+                        // "Breakpoint hit · gutter.rs:47 · thread 'main'" in the console.
+                        let stop = (reveal && !stepped)
+                            .then(|| stop_line(&live.status, live.frames.get(live.frame), live.thread_long().as_deref()))
+                            .flatten();
                         this.frame_selected(reveal, cx);
+                        if let Some(stop) = stop {
+                            this.push_console(LineKind::Info, stop, cx);
+                        }
                     }
                     Err(err) => this.push_console(LineKind::Error, format!("Reading the stack: {err}"), cx),
                 }
@@ -1549,7 +1672,10 @@ impl DebugStore {
                 if reveal && frame.line > 0 {
                     let line = frame.line;
                     self.with_workspace(cx, move |workspace, window, cx| {
-                        workspace.open_file_at(path, line, frame.column.max(1), window, cx)
+                        // In front, the Run view shows the stop in its own editor.
+                        if !crate::pages::run::reveal(workspace, &path, line, frame.column.max(1), false, window, cx) {
+                            workspace.open_file_at(path, line, frame.column.max(1), window, cx)
+                        }
                     });
                 }
             }
@@ -1645,6 +1771,9 @@ impl DebugStore {
                     }
                 };
                 this.with_workspace(cx, move |workspace, window, cx| {
+                    if crate::pages::run::reveal(workspace, &path, line, 1, changed, window, cx) {
+                        return;
+                    }
                     if changed && let Some(file) = workspace.open_file_panel(&path, cx) {
                         file.update(cx, |file, cx| file.reload(window, cx));
                     }
@@ -1677,9 +1806,41 @@ impl DebugStore {
                 cx.notify();
                 // Children the user had open last time open again.
                 this.reopen_expanded(cx);
+                this.read_for_summaries(reference, cx);
             });
         });
         self.tasks.push(task);
+    }
+
+    /// In Rust code, read the children a summary is made of (a struct's
+    /// fields, a `Duration`'s) for the frame's variables and their fields,
+    /// once `reference`'s are read.
+    fn read_for_summaries(&mut self, reference: i64, cx: &mut Context<Self>) {
+        let Some(live) = self.live().filter(|live| live.is_rust()) else { return };
+        let loaded = |reference: i64| match live.children.get(&reference) {
+            Some(Children::Loaded(variables)) => Some(variables.as_slice()),
+            _ => None,
+        };
+        let scope = |reference: i64| live.scopes.iter().any(|scope| scope.variables_reference == reference);
+        let near = scope(reference)
+            || live
+                .scopes
+                .iter()
+                .filter_map(|scope| loaded(scope.variables_reference))
+                .flatten()
+                .any(|variable| variable.variables_reference == reference);
+        if !near {
+            return;
+        }
+        let wanted: Vec<i64> = loaded(reference)
+            .into_iter()
+            .flatten()
+            .filter(|variable| super::rust_values::needs_children(variable))
+            .map(|variable| variable.variables_reference)
+            .collect();
+        for reference in wanted {
+            self.load_children(reference, cx);
+        }
     }
 
     /// Load the children of every open row whose own children are not read.
@@ -1695,6 +1856,143 @@ impl DebugStore {
         for reference in wanted {
             self.load_children(reference, cx);
         }
+    }
+
+    /// Why "Stop when it changes" can't be used now ("Pause first"), or
+    /// `None` when it can: it needs a paused session whose adapter has
+    /// data breakpoints. Short, for the menu row's detail.
+    pub fn watch_changes_unavailable(&self) -> Option<SharedString> {
+        let Some(session) = self.live().and_then(Live::session) else { return Some("Debug first".into()) };
+        if !session.supports_data_breakpoints() {
+            return Some(format!("Not in {}", session.adapter().label()).into());
+        }
+        if !self.live().is_some_and(Live::is_paused) {
+            return Some("Pause first".into());
+        }
+        None
+    }
+
+    /// "Stop when it changes": watch `row`'s value with a data breakpoint;
+    /// the program stops ("Value changed") when it is written.
+    pub fn stop_when_changes(&mut self, row: &VarRow, cx: &mut Context<Self>) {
+        if row.header || self.watch_changes_unavailable().is_some() {
+            return;
+        }
+        let Some(live) = self.live() else { return };
+        let Some(session) = live.session().cloned() else { return };
+        let frame = live.selected_frame().map(|frame| frame.id);
+        // A watch's own row is an expression in the frame; any other row is
+        // a child of its parent's reference.
+        let (reference, name) = match (row.watch, row.depth) {
+            (Some(_), 0) => (0, row.expression.clone().unwrap_or_else(|| row.name.clone()).to_string()),
+            _ => (row.parent, row.name.to_string()),
+        };
+        let shown: SharedString = row.expression.clone().unwrap_or_else(|| row.name.clone());
+        let task = cx.spawn(async move |this, cx| {
+            let info = session.data_breakpoint_info(reference, &name, frame).await;
+            let _ = this.update(cx, |this, cx| {
+                let info = match info {
+                    Ok(info) => info,
+                    Err(err) => {
+                        this.push_console(LineKind::Error, format!("Watching {shown}: {err}"), cx);
+                        return;
+                    }
+                };
+                let Some(data_id) = info.data_id.filter(|id| !id.is_empty()) else {
+                    let why = if info.description.is_empty() { "the debugger can't watch it".to_owned() } else { info.description };
+                    this.push_console(LineKind::Error, format!("Can't stop when {shown} changes: {why}"), cx);
+                    return;
+                };
+                let Some(live) = this.live_mut() else { return };
+                if live.watchpoints.iter().any(|watchpoint| watchpoint.data_id == data_id) {
+                    return;
+                }
+                live.watchpoints.push(Watchpoint {
+                    name: shown.clone(),
+                    data_id,
+                    description: info.description.into(),
+                    verified: None,
+                });
+                this.send_watchpoints(cx);
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Stop watching watchpoint `ix`.
+    pub fn remove_watchpoint(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(live) = self.live_mut() else { return };
+        if ix < live.watchpoints.len() {
+            live.watchpoints.remove(ix);
+            self.send_watchpoints(cx);
+        }
+    }
+
+    /// Send the watchpoints to the adapter and keep what it says of each.
+    fn send_watchpoints(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        cx.notify();
+        let Some(live) = self.live() else { return };
+        let Some(session) = live.session().cloned() else { return };
+        let breakpoints: Vec<DataBreakpoint> = live
+            .watchpoints
+            .iter()
+            .map(|watchpoint| DataBreakpoint {
+                data_id: watchpoint.data_id.clone(),
+                access_type: Some("write".to_owned()),
+                ..Default::default()
+            })
+            .collect();
+        let ids: Vec<String> = breakpoints.iter().map(|breakpoint| breakpoint.data_id.clone()).collect();
+        let task = cx.spawn(async move |this, cx| {
+            let result = session.set_data_breakpoints(&breakpoints).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(live) = this.live_mut() else { return };
+                match result {
+                    Ok(set) => {
+                        let mut failed = Vec::new();
+                        for (id, breakpoint) in ids.iter().zip(set) {
+                            if let Some(watchpoint) = live.watchpoints.iter_mut().find(|watchpoint| &watchpoint.data_id == id) {
+                                watchpoint.verified = Some(breakpoint.verified);
+                                if !breakpoint.verified {
+                                    failed.push(format!("{}: {}", watchpoint.name, breakpoint.message.unwrap_or_else(|| "not set".to_owned())));
+                                }
+                            }
+                        }
+                        this.revision += 1;
+                        cx.notify();
+                        for failure in failed {
+                            this.push_console(LineKind::Error, format!("Can't stop when {failure}"), cx);
+                        }
+                    }
+                    Err(err) => this.push_console(LineKind::Error, format!("Watching for changes: {err}"), cx),
+                }
+            });
+        });
+        self.tasks.push(task);
+    }
+
+    /// Whether the adapter can change a variable's value (Set value…).
+    pub fn can_set_values(&self) -> bool {
+        self.live().and_then(Live::session).is_some_and(|session| session.capabilities().supports_set_variable)
+    }
+
+    /// Set variable `row` to `value` (an expression in the program's
+    /// language), then read the frame again.
+    pub fn set_value(&mut self, row: &VarRow, value: String, cx: &mut Context<Self>) {
+        if row.parent <= 0 || row.header {
+            return;
+        }
+        let Some(session) = self.live().filter(|live| live.is_paused()).and_then(Live::session).cloned() else { return };
+        let (reference, name) = (row.parent, row.name.to_string());
+        let task = cx.spawn(async move |this, cx| {
+            let result = session.set_variable(reference, &name, &value).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(_) => this.reload_frame(cx),
+                Err(err) => this.push_console(LineKind::Error, format!("Setting {name}: {err}"), cx),
+            });
+        });
+        self.tasks.push(task);
     }
 
     /// Open or close a variables, watch or scope row.
@@ -1755,6 +2053,16 @@ impl DebugStore {
     /// The variables tree as rows: the selected frame's scopes (a lone
     /// scope's variables at the top level), and the open rows' children.
     pub fn variable_rows(&self) -> Vec<VarRow> {
+        self.rows_of_scopes(true)
+    }
+
+    /// The frame's own variables only, without the Globals and Registers
+    /// scopes: the Run view's VARIABLES lists those, as the design does.
+    pub fn local_rows(&self) -> Vec<VarRow> {
+        self.rows_of_scopes(false)
+    }
+
+    fn rows_of_scopes(&self, others: bool) -> Vec<VarRow> {
         let Some(live) = self.live().filter(|live| live.is_paused()) else {
             return Vec::new();
         };
@@ -1770,7 +2078,7 @@ impl DebugStore {
         for scope in &live.scopes {
             let key = scope_key(scope);
             let default_open = !closed_by_default(scope);
-            if flat && default_open {
+            if (flat && default_open) || (!others && !default_open) {
                 continue;
             }
             let open = if default_open {
@@ -1791,6 +2099,8 @@ impl DebugStore {
                 loading: matches!(live.children.get(&scope.variables_reference), Some(Children::Loading)),
                 header: true,
                 watch: None,
+                parent: 0,
+                expression: None,
             });
             if open {
                 self.push_children(live, scope.variables_reference, &key, 1, None, &mut rows);
@@ -1858,6 +2168,8 @@ impl DebugStore {
                 loading: false,
                 header: false,
                 watch: Some(ix),
+                parent: 0,
+                expression: Some(expression.clone().into()),
             });
             if expanded && let Some(live) = live {
                 self.push_children(live, reference, &key, 1, Some(ix), &mut rows);
@@ -1882,26 +2194,31 @@ impl DebugStore {
                     loading: false,
                     header: false,
                     watch,
+                    parent: reference,
+                    expression: None,
                 });
             }
             return;
         };
         for variable in variables {
             let key: SharedString = format!("{parent}/{}", variable.name).into();
+            let (shown_value, shown_type) = live.shown(variable);
             let expanded = variable.variables_reference > 0 && self.expanded.contains(&key);
             rows.push(VarRow {
                 key: key.clone(),
                 depth,
                 name: variable.name.clone().into(),
-                type_: variable.type_.clone().filter(|type_| !type_.is_empty()).map(Into::into),
-                value: variable.value.clone().into(),
+                type_: shown_type.map(Into::into),
+                kind: value_kind(&shown_value),
+                value: shown_value.into(),
                 tooltip: None,
-                kind: value_kind(&variable.value),
                 reference: variable.variables_reference,
                 expanded,
                 loading: matches!(live.children.get(&variable.variables_reference), Some(Children::Loading)),
                 header: false,
                 watch,
+                parent: reference,
+                expression: variable.evaluate_name.clone().map(Into::into),
             });
             if expanded && depth < 32 {
                 self.push_children(live, variable.variables_reference, &key, depth + 1, watch, rows);
@@ -2082,10 +2399,134 @@ impl DebugStore {
         });
     }
 
-    /// The Debug pane and the debug console, docked.
+    /// The Debug pane and the debug console, docked; not while the Run
+    /// view is in front, which is the debugger itself.
     fn show_panes(&self, cx: &mut Context<Self>) {
-        self.with_workspace(cx, super::show_panes);
+        self.with_workspace(cx, |workspace, window, cx| {
+            if workspace.shown_view() != crate::views::ViewKind::Run {
+                super::show_panes(workspace, window, cx);
+            }
+        });
     }
+
+    /// The build's output in the code view's bottom dock; the Run view, in
+    /// front, shows it itself.
+    fn show_build(&self, cx: &mut Context<Self>) {
+        self.with_workspace(cx, |workspace, window, cx| {
+            if workspace.shown_view() != crate::views::ViewKind::Run {
+                workspace.show_build_block(window, cx);
+            }
+        });
+    }
+}
+
+/// What a stop says in the console: "Breakpoint hit · gutter.rs:47 ·
+/// thread 'main'", "Paused · gutter.rs:47 · thread 'main'". `None` for a
+/// step (the editor shows where it went) or a stop without a frame.
+fn stop_line(status: &Status, frame: Option<&StackFrame>, thread: Option<&str>) -> Option<String> {
+    let Status::Paused { reason, text } = status else { return None };
+    let place = frame.and_then(|frame| {
+        let path = frame.source.as_ref()?.path.as_deref()?;
+        let name = path.rsplit(['/', '\\']).next()?;
+        Some(format!("{name}:{}", frame.line))
+    });
+    let what = match reason.as_ref() {
+        "step" | "goto" => return None,
+        "breakpoint" | "function breakpoint" | "instruction breakpoint" => "Breakpoint hit".to_owned(),
+        "data breakpoint" | "watchpoint" => "Value changed".to_owned(),
+        "exception" | "panic" => match text {
+            Some(text) => format!("Stopped on {text}"),
+            None => "Stopped on an error".to_owned(),
+        },
+        "entry" => "Stopped at the start".to_owned(),
+        _ => "Paused".to_owned(),
+    };
+    let mut line = what;
+    if let Some(place) = place {
+        line.push_str(&format!(" · {place}"));
+    }
+    if let Some(thread) = thread {
+        line.push_str(&format!(" · thread '{thread}'"));
+    }
+    Some(line)
+}
+
+/// Whether a console line is a stop's (see [`stop_line`]), which the
+/// console shows in the paused yellow.
+pub fn is_stop_line(text: &str) -> bool {
+    ["Breakpoint hit", "Value changed", "Stopped on ", "Stopped at the start", "Paused · "].iter().any(|start| text.starts_with(start))
+}
+
+/// Have lldb stop where the panic hook calls `rust_panic` (after it
+/// printed the message), so a panic pauses where it happened. Set as an
+/// lldb command before the program starts, at the function's first
+/// instruction: lldb's usual spot past the prologue lands, in the PDB's
+/// line table, inside an inlined abort that a panic never reaches. The
+/// `?` keeps lldb-dap from echoing it into the console unless it fails.
+fn stop_on_panics(config: &mut LaunchConfig) {
+    let command = serde_json::Value::from(format!("?breakpoint set --name {PANIC_FUNCTION} --skip-prologue false"));
+    let commands = match config.extra.remove("preRunCommands") {
+        Some(serde_json::Value::Array(mut own)) => {
+            own.insert(0, command);
+            own
+        }
+        Some(own) => vec![command, own],
+        None => vec![command],
+    };
+    config.extra.insert("preRunCommands".to_owned(), serde_json::Value::Array(commands));
+}
+
+/// The frame at the place the panic hook printed, of `(file, line)` frames
+/// top first. A `#[track_caller]` function (`unwrap`, an index, or the
+/// project's own) panics in the name of its caller, and the caller's line is
+/// where the user looks, not the line inside the function.
+fn printed_frame<'a>(frames: impl IntoIterator<Item = (Option<&'a Path>, u32)>, place: &crate::pages::run::log::Place) -> Option<usize> {
+    let wanted = path_key(&place.path);
+    frames
+        .into_iter()
+        .position(|(path, line)| line == place.line && path.is_some_and(|path| Path::new(&path_key(path)).ends_with(&wanted)))
+}
+
+/// Whether a frame (by its name) is the panic hook's `rust_panic`
+/// ("std::panicking::rust_panic", "rust_panic").
+fn is_panic_frame(name: &str) -> bool {
+    let name = name.split('(').next().unwrap_or(name).trim();
+    name == PANIC_FUNCTION || name.ends_with("::rust_panic")
+}
+
+/// The message of the last panic the Rust panic hook printed, from
+/// console lines newest first: "attempt to subtract with overflow" of
+///
+/// ```text
+/// thread 'main' panicked at src/gutter.rs:88:5:
+/// attempt to subtract with overflow
+/// note: run with `RUST_BACKTRACE=1` ...
+/// ```
+///
+/// and of the older one-line form, `panicked at 'boom', src/main.rs:2:5`.
+fn panic_message<'a>(newest_first: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut after: Vec<&str> = Vec::new();
+    for line in newest_first {
+        let line = line.trim_end();
+        if let Some(at) = line.find(" panicked at ") {
+            let rest = &line[at + " panicked at ".len()..];
+            if let Some(quoted) = rest.strip_prefix('\'')
+                && let Some(end) = quoted.rfind("', ")
+            {
+                return Some(quoted[..end].to_owned());
+            }
+            let message: Vec<&str> = after
+                .iter()
+                .rev()
+                .take_while(|line| !line.starts_with("note: ") && !line.starts_with("stack backtrace:"))
+                .copied()
+                .collect();
+            let message = message.join("\n").trim().to_owned();
+            return (!message.is_empty()).then_some(message);
+        }
+        after.push(line);
+    }
+    None
 }
 
 /// Whether an adapter's exception filter applies to programs on this
@@ -2187,6 +2628,35 @@ mod tests {
     }
 
     #[test]
+    fn the_panic_message_is_what_the_hook_printed_last() {
+        let console = [
+            "Launching target/debug/dove",
+            "thread 'main' panicked at src/old.rs:1:1:",
+            "an older panic",
+            "thread 'main' panicked at crates/dove-git/src/gutter.rs:88:5:",
+            "attempt to subtract with overflow",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        ];
+        assert_eq!(panic_message(console.iter().rev().copied()).as_deref(), Some("attempt to subtract with overflow"));
+        let multi = ["thread 'w' panicked at src/a.rs:2:3:\r", "first line", "second line"];
+        assert_eq!(panic_message(multi.iter().rev().copied()).as_deref(), Some("first line\nsecond line"));
+        let old = ["thread 'main' panicked at 'boom, it's gone', src/main.rs:2:5"];
+        assert_eq!(panic_message(old.iter().rev().copied()).as_deref(), Some("boom, it's gone"));
+        assert_eq!(panic_message(["just output"].into_iter()), None);
+    }
+
+    #[test]
+    fn only_the_panic_hook_frame_is_a_panic() {
+        assert!(is_panic_frame("std::panicking::rust_panic"));
+        assert!(is_panic_frame("rust_panic"));
+        // How the MSVC toolchain's PDB names it.
+        assert!(is_panic_frame("__rustc::rust_panic"));
+        assert!(is_panic_frame("std::panicking::rust_panic(void*)"));
+        assert!(!is_panic_frame("std::panicking::rust_panic_with_hook"));
+        assert!(!is_panic_frame("dove_git::gutter::not_rust_panic_here"));
+    }
+
+    #[test]
     fn frames_show_their_file_or_the_code_the_adapter_serves() {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let file = frame(serde_json::json!({"name": "Cargo.toml", "path": manifest}));
@@ -2212,5 +2682,36 @@ mod tests {
         let crt = frame(serde_json::json!({"name": "crtexe.c", "path": "/home/runner/work/crt/crtexe.c"}));
         assert_eq!(FrameCode::of(&crt), FrameCode::Missing);
         assert_eq!(FrameCode::of(&StackFrame::default()), FrameCode::Missing);
+    }
+
+    #[test]
+    fn a_stop_says_why_where_and_on_which_thread() {
+        let paused = |reason: &str, text: Option<&str>| Status::Paused { reason: reason.to_owned().into(), text: text.map(|text| text.to_owned().into()) };
+        let mut top = frame(serde_json::json!({"name": "gutter.rs", "path": "/code/dove/crates/dove-git/src/gutter.rs"}));
+        top.line = 47;
+        let line = stop_line(&paused("breakpoint", None), Some(&top), Some("main")).expect("a breakpoint says so");
+        assert_eq!(line, "Breakpoint hit · gutter.rs:47 · thread 'main'");
+        assert!(is_stop_line(&line));
+        assert_eq!(
+            stop_line(&paused("exception", Some("panic: attempt to subtract with overflow")), Some(&top), None).as_deref(),
+            Some("Stopped on panic: attempt to subtract with overflow · gutter.rs:47")
+        );
+        assert_eq!(stop_line(&paused("pause", None), None, Some("main")).as_deref(), Some("Paused · thread 'main'"));
+        // Steps don't repeat themselves in the console, and running is no stop.
+        assert_eq!(stop_line(&paused("step", None), Some(&top), Some("main")), None);
+        assert_eq!(stop_line(&Status::Running, Some(&top), None), None);
+        assert!(!is_stop_line("The program exited with code 0"));
+    }
+
+    #[test]
+    fn a_panic_in_a_track_caller_function_pauses_at_its_caller() {
+        let place = crate::pages::run::log::panic_place("thread 'main' (22768) panicked at crates/dove-git/src/gutter.rs:47:17:").expect("a panic line").1;
+        let gutter = Path::new("C:/code/dove/crates/dove-git/src/gutter.rs");
+        let other = Path::new("C:/code/dove/crates/dove-git/src/xgutter.rs");
+        // rust_panic, then the function that panicked (line 93), then its caller.
+        let frames = [(None, 0), (Some(gutter), 93), (Some(other), 47), (Some(gutter), 47), (Some(gutter), 20)];
+        assert_eq!(printed_frame(frames, &place), Some(3));
+        // A place no frame is at picks none, and the first own frame is used.
+        assert_eq!(printed_frame([(Some(gutter), 93)], &place), None);
     }
 }

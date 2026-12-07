@@ -22,16 +22,43 @@ actions!(
         SplitDown,
         ToggleExplorer,
         ToggleGitPanel,
-        /// The git graph view: history, line staging and the branch stack.
-        OpenGitGraph,
         /// The Flow board: issues, branches and pull requests by stage.
         OpenFlowBoard,
         /// The Pull requests block: waiting for your review, yours and
         /// the recently merged, through gh.
         OpenPullRequests,
-        /// Back to the code view from the Git, Flow, Profiler or
-        /// Orchestration view.
+        /// The Code view: files, the editor, terminals and the agents panel.
         ShowCodeView,
+        /// The Agents view: every task on a board, by what it needs.
+        ShowAgentsView,
+        /// The Changes view: your changes and the agents', history,
+        /// branches and pull requests.
+        ShowChangesView,
+        /// The Run view: tasks, tests, the debugger and what runs in the
+        /// background.
+        ShowRunView,
+        /// The branch menu: switch, create, or go to an agent's branch.
+        ShowBranches,
+        /// The branch menu, asking for a new branch's name.
+        NewBranch,
+        /// The agents panel's new-task box (Ctrl N).
+        NewTask,
+        /// The status bar's go to line popup (Ctrl G).
+        GoToLine,
+        /// Show or hide the Code view's sidebar (Files, Search, Outline),
+        /// its bottom panel, its agents panel, and the status bar.
+        ToggleSidebar,
+        ToggleBottomPanel,
+        ToggleAgentsPanel,
+        ToggleStatusBar,
+        /// Where the bottom panel sits: below the editor, or right of it.
+        BottomPanelBelow,
+        BottomPanelRight,
+        /// Which side the agents panel sits on.
+        AgentsPanelRight,
+        AgentsPanelLeft,
+        /// The bottom panel takes the editor's height, or gives it back.
+        MaximizeBottomPanel,
         ToggleTerminalDock,
         /// Show or hide the dock left of the centre (with nothing in it,
         /// the explorer opens there), and the one to its right (the git
@@ -55,6 +82,12 @@ actions!(
         /// The settings sheet, on MCP servers (an agent's "needs sign-in"
         /// notice).
         OpenMcpSettings,
+        /// The settings sheet, on Providers (models and who serves them).
+        OpenProvidersSettings,
+        /// dove's documentation, in the browser.
+        OpenDocs,
+        /// Tell dove's makers something: a new GitHub issue, in the browser.
+        SendFeedback,
         /// The settings sheet, on Guards (packs, guard files, stats, the
         /// guard editor).
         OpenGuardsSettings,
@@ -306,13 +339,18 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-`", ToggleTerminalDock, None),
         KeyBinding::new(secondary!("\\"), SplitRight, None),
         KeyBinding::new(secondary!("shift-\\"), SplitDown, None),
+        // Ctrl B shows as the sidebar's key; ToggleExplorer (the same
+        // toggle) stays bound after it for the path popover's pin.
+        KeyBinding::new(secondary!("b"), ToggleSidebar, None),
         KeyBinding::new(secondary!("b"), ToggleExplorer, None),
+        KeyBinding::new(secondary!("j"), ToggleBottomPanel, None),
+        KeyBinding::new(secondary!("l"), ToggleAgentsPanel, None),
         KeyBinding::new("ctrl-alt--", GoBack, None),
         KeyBinding::new("ctrl-shift--", GoForward, None),
         KeyBinding::new(secondary!("shift-g"), ToggleGitPanel, None),
-        KeyBinding::new(secondary!("alt-g"), OpenGitGraph, None),
+        KeyBinding::new(secondary!("alt-g"), ShowChangesView, None),
         KeyBinding::new(secondary!("o"), OpenFolder, None),
-        KeyBinding::new(secondary!("shift-j"), crate::remote::SwitchHost, None),
+        KeyBinding::new(secondary!("shift-j"), MaximizeBottomPanel, None),
         KeyBinding::new("shift-escape", ToggleZoom, None),
         KeyBinding::new(secondary!("s"), SaveFile, Some(FILE_CONTEXT)),
         KeyBinding::new(secondary!("shift-v"), OpenMarkdownPreview, Some(FILE_CONTEXT)),
@@ -366,7 +404,14 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("-"), FlowZoomOut, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("f", FlowFrameSelection, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("enter"), CommitStaged, Some(COMMIT_CONTEXT)),
-        KeyBinding::new(secondary!("shift-b"), BuildProject, None),
+        KeyBinding::new(secondary!("shift-b"), NewBranch, None),
+        KeyBinding::new(secondary!("n"), NewTask, None),
+        // After NewTask: a binding without a context ties with the innermost
+        // context, and the later binding wins the tie.
+        KeyBinding::new(secondary!("n"), crate::panes::explorer::NewFile, Some("DoveEmptyEditor")),
+        KeyBinding::new("ctrl-g", GoToLine, None),
+        // Settings ▸ Quit Dove says Ctrl Q (macOS binds Cmd Q itself too).
+        KeyBinding::new(secondary!("q"), crate::app_menu::Quit, None),
         KeyBinding::new(secondary!("alt-b"), CheckProject, None),
         KeyBinding::new(secondary!("shift-t"), TestProject, None),
         KeyBinding::new(secondary!("alt-t"), RerunFailedTests, None),
@@ -376,9 +421,6 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f8", NextProblem, None),
         KeyBinding::new("shift-f8", PreviousProblem, None),
         KeyBinding::new("ctrl-alt-d", ShowDisassembly, None),
-        // In the agent block; over its composer's own keys too.
-        KeyBinding::new(secondary!("y"), KeepChanges, Some(crate::panes::agent::AGENT_CONTEXT)),
-        KeyBinding::new(secondary!("y"), KeepChanges, Some("DoveAgent > Input")),
         // In the watch view, over its composer's keys too.
         KeyBinding::new("alt-up", WatchPreviousAgent, Some(crate::panes::watch::WATCH_CONTEXT)),
         KeyBinding::new("alt-down", WatchNextAgent, Some(crate::panes::watch::WATCH_CONTEXT)),
@@ -406,8 +448,11 @@ pub fn default_bindings() -> Vec<KeyBinding> {
 
 /// The key chips for an action's most recent binding, in the platform's
 /// names and order: `["Ctrl", "Shift", "P"]`, or `["⇧", "⌘", "P"]` on macOS.
+/// A binding that holds everywhere wins over one only a pane's context has
+/// (Close is Ctrl W, not the terminal's Ctrl Shift W).
 pub fn binding_chips(keymap: &Keymap, action: &dyn Action) -> Vec<SharedString> {
-    let Some(binding) = keymap.bindings_for_action(action).next_back() else {
+    let everywhere = keymap.bindings_for_action(action).rfind(|binding| binding.predicate().is_none());
+    let Some(binding) = everywhere.or_else(|| keymap.bindings_for_action(action).next_back()) else {
         return Vec::new();
     };
     binding.keystrokes().iter().flat_map(|keystroke| Kbd::parts(keystroke.as_keystroke())).collect()
@@ -427,7 +472,7 @@ pub enum CommandGroup {
 impl CommandGroup {
     pub fn label(self) -> &'static str {
         match self {
-            CommandGroup::Blocks => "Blocks",
+            CommandGroup::Blocks => "Panes",
             CommandGroup::Agents => "Agents",
             CommandGroup::View => "View",
             CommandGroup::Git => "Git",
@@ -497,6 +542,9 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<CloseWindow>(),
         TypeId::of::<OpenSettings>(),
         TypeId::of::<OpenMcpSettings>(),
+        TypeId::of::<OpenProvidersSettings>(),
+        TypeId::of::<OpenDocs>(),
+        TypeId::of::<SendFeedback>(),
         TypeId::of::<OpenGuardsSettings>(),
         TypeId::of::<OpenToolchainsSettings>(),
         TypeId::of::<StopLiveShare>(),
@@ -541,6 +589,7 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::BookOpen,
             OpenMarkdownPreview,
         ),
+        spec(Agents, "New task", None, IconName::Plus, NewTask),
         spec(
             Agents,
             "New agent",
@@ -602,6 +651,13 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(Agents, "Copy Live Share link", None, IconName::Copy, CopyLiveShareLink),
         spec(Agents, "Stop Live Share", Some("end the session you host, or leave"), IconName::LogOut, StopLiveShare),
+        spec(
+            Agents,
+            "Show the agents' browser",
+            Some("bring back the live browser windows you closed"),
+            IconName::Globe,
+            crate::browser_live::ShowBrowser,
+        ),
         spec(File, "Open file…", None, IconName::FileSearch, FileFinder),
         spec(File, "Open folder…", Some("as a project of this window"), IconName::FolderOpen, OpenFolder),
         spec(
@@ -691,8 +747,8 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
     if nest {
         commands.push(spec(
             View,
-            "Nest overview",
-            Some("every block as a card"),
+            "All panes",
+            Some("every open pane as a card"),
             IconName::LayoutGrid,
             NestOverview,
         ));
@@ -702,10 +758,10 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         spec(View, "Toggle git panel", None, IconName::GitBranch, ToggleGitPanel),
         spec(
             View,
-            "Git graph & stacks",
-            Some("history, line staging, stacked branches"),
-            IconName::GitCommitHorizontal,
-            OpenGitGraph,
+            "Show changes view",
+            Some("your changes, the agents', history, branches and pull requests"),
+            IconName::GitCompare,
+            ShowChangesView,
         ),
         spec(
             View,
@@ -721,6 +777,8 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::Workflow,
             OpenFlowBoard,
         ),
+        spec(Git, "Switch branch…", Some("the branch menu: switch, stash and switch, agents' branches"), IconName::GitBranch, ShowBranches),
+        spec(Git, "New branch…", Some("from here, taking your changes along"), IconName::GitBranch, NewBranch),
         spec(
             Git,
             "Pull requests",
@@ -775,9 +833,9 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(
             Build,
-            "Test",
-            Some("run every test in the test explorer"),
-            IconName::FlaskConical,
+            "Run tests",
+            Some("every test, in the test explorer"),
+            IconName::Play,
             TestProject,
         ),
         spec(
@@ -874,8 +932,8 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
     ]);
     for theme in ThemeId::ALL {
         let (icon, description) = match theme {
-            ThemeId::Dusk => (IconName::Moon, "warm charcoal"),
-            ThemeId::Ivory => (IconName::Sun, "warm light"),
+            ThemeId::Dark => (IconName::Moon, "dark grey"),
+            ThemeId::Light => (IconName::Sun, "light grey"),
         };
         commands.push(spec(
             View,
@@ -951,6 +1009,14 @@ mod tests {
         assert_eq!(action_for(secondary!("o"), &editor), Some("dove::OpenFolder"));
         assert_eq!(action_for(secondary!("shift-t"), &editor), Some("dove::TestProject"));
         assert_eq!(action_for("shift-f12", &editor), Some("dove::FindReferences"));
+    }
+
+    #[test]
+    fn ctrl_n_makes_a_file_in_the_empty_editor_and_a_task_elsewhere() {
+        let empty = ["Root", "DoveWorkspace", "DoveEmptyEditor"];
+        let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
+        assert_eq!(action_for(secondary!("n"), &empty), Some(crate::panes::explorer::NewFile.name()));
+        assert_eq!(action_for(secondary!("n"), &file), Some(NewTask.name()));
     }
 }
 

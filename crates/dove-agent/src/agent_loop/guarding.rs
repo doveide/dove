@@ -379,7 +379,7 @@ impl Agent {
                 ..StreamOptions::default()
             };
             let request = judge::request(&ask.rule, &ask.tool, &ask.args);
-            let Some(replies) = self.complete_all(&model, vec![(request, options)], &auth) else { return };
+            let Some(replies) = self.complete_all(&model, vec![(request, options)], &auth, None) else { return };
             let Some(reply) = replies.into_iter().next() else { continue };
             if matches!(reply.stop_reason, StopReason::Error | StopReason::Aborted) {
                 continue;

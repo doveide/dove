@@ -18,13 +18,15 @@ use lsp_types::{
     ApplyWorkspaceEditParams, ApplyWorkspaceEditResponse, CodeAction, CodeActionContext, CodeActionKind,
     CodeActionParams, CodeActionResponse, CompletionContext, CompletionItem, CompletionParams, CompletionResponse, Diagnostic,
     DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
-    DocumentFormattingParams, DocumentSymbolParams, DocumentSymbolResponse, ExecuteCommandParams, FormattingOptions,
+    DocumentFormattingParams, DocumentRangeFormattingParams, DocumentSymbolParams, DocumentSymbolResponse,
+    ExecuteCommandParams, FormattingOptions,
     GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverParams, Location, PartialResultParams, Position,
     PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceContext, ReferenceParams, RenameParams,
     ServerCapabilities, SignatureHelp, SignatureHelpContext, SignatureHelpParams, TextDocumentContentChangeEvent,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, TextDocumentSyncCapability,
     TextDocumentSyncKind, TextDocumentSyncSaveOptions, TextEdit, Uri, VersionedTextDocumentIdentifier,
     WorkDoneProgressParams, WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
+    FileOperationFilter, FileRename, RenameFilesParams,
     notification::{self, Notification},
     request::{self, Request},
 };
@@ -145,6 +147,15 @@ impl ServerInfo {
         })
     }
 
+    /// Whether the server formats a part of a document
+    /// (`textDocument/rangeFormatting`), for Format Selection.
+    pub fn has_range_formatting(&self) -> bool {
+        self.capabilities.document_range_formatting_provider.as_ref().is_some_and(|formatting| match formatting {
+            lsp_types::OneOf::Left(on) => *on,
+            lsp_types::OneOf::Right(_) => true,
+        })
+    }
+
     pub fn has_signature_help(&self) -> bool {
         self.capabilities.signature_help_provider.is_some()
     }
@@ -211,6 +222,17 @@ impl ServerInfo {
             .completion_provider
             .as_ref()
             .is_some_and(|completion| completion.resolve_provider == Some(true))
+    }
+
+    /// Which renamed files and folders the server wants to hear about before
+    /// they move (`workspace/willRenameFiles`); empty when it doesn't ask.
+    pub fn will_rename_filters(&self) -> &[FileOperationFilter] {
+        self.capabilities
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.file_operations.as_ref())
+            .and_then(|operations| operations.will_rename.as_ref())
+            .map_or(&[], |options| options.filters.as_slice())
     }
 }
 
@@ -550,6 +572,16 @@ impl Client {
         })
     }
 
+    /// `workspace/willRenameFiles`: the edits that keep the project working
+    /// once `files` (and folders) are renamed or moved: imports, `mod`
+    /// declarations. Asked before the rename; nothing changes on disk.
+    pub fn will_rename_files(
+        &self,
+        files: Vec<FileRename>,
+    ) -> impl Future<Output = Result<Option<WorkspaceEdit>>> + Send + 'static + use<> {
+        self.request::<request::WillRenameFiles>(RenameFilesParams { files })
+    }
+
     /// `textDocument/documentSymbol`: a tree of `DocumentSymbol`s, or a
     /// flat list of `SymbolInformation` from servers that send those.
     pub fn document_symbols(
@@ -584,6 +616,22 @@ impl Client {
     ) -> impl Future<Output = Result<Option<Vec<TextEdit>>>> + Send + 'static + use<> {
         self.request::<request::Formatting>(DocumentFormattingParams {
             text_document: TextDocumentIdentifier::new(uri),
+            options,
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        })
+    }
+
+    /// `textDocument/rangeFormatting`: the edits that format `range` of the
+    /// document, all against the text as it is now.
+    pub fn range_formatting(
+        &self,
+        uri: Uri,
+        range: Range,
+        options: FormattingOptions,
+    ) -> impl Future<Output = Result<Option<Vec<TextEdit>>>> + Send + 'static + use<> {
+        self.request::<request::RangeFormatting>(DocumentRangeFormattingParams {
+            text_document: TextDocumentIdentifier::new(uri),
+            range,
             options,
             work_done_progress_params: WorkDoneProgressParams::default(),
         })
@@ -1069,6 +1117,8 @@ fn initialize_params(root_uri: &Uri, folder_name: &str, root_path: &str, options
                 "configuration": true,
                 "didChangeConfiguration": { "dynamicRegistration": false },
                 "executeCommand": { "dynamicRegistration": false },
+                // Imports follow a file the tree renames or moves.
+                "fileOperations": { "dynamicRegistration": false, "willRename": true },
             },
             "textDocument": {
                 "synchronization": {
@@ -1101,6 +1151,7 @@ fn initialize_params(root_uri: &Uri, folder_name: &str, root_path: &str, options
                     "prepareSupportDefaultBehavior": 1,
                 },
                 "formatting": { "dynamicRegistration": false },
+                "rangeFormatting": { "dynamicRegistration": false },
                 "signatureHelp": {
                     "signatureInformation": {
                         "documentationFormat": ["markdown", "plaintext"],
@@ -1750,6 +1801,7 @@ mod tests {
         assert_eq!(text["rename"]["prepareSupport"], true);
         assert_eq!(text["documentSymbol"]["hierarchicalDocumentSymbolSupport"], true);
         assert_eq!(text["formatting"]["dynamicRegistration"], false);
+        assert_eq!(text["rangeFormatting"]["dynamicRegistration"], false);
         assert_eq!(text["signatureHelp"]["signatureInformation"]["parameterInformation"]["labelOffsetSupport"], true);
         assert_eq!(text["signatureHelp"]["signatureInformation"]["activeParameterSupport"], true);
         assert_eq!(text["signatureHelp"]["contextSupport"], true);
@@ -1765,7 +1817,7 @@ mod tests {
         let none = client.info().unwrap();
         assert!(!none.has_rename() && !none.prepares_rename());
         assert!(!none.has_document_symbols() && !none.has_workspace_symbols());
-        assert!(!none.has_formatting() && !none.has_signature_help());
+        assert!(!none.has_formatting() && !none.has_range_formatting() && !none.has_signature_help());
         assert!(!none.has_type_definition() && !none.has_implementation());
         assert!(none.signature_triggers().is_empty() && none.signature_retriggers().is_empty());
 
@@ -1774,6 +1826,7 @@ mod tests {
             "documentSymbolProvider": true,
             "workspaceSymbolProvider": true,
             "documentFormattingProvider": true,
+            "documentRangeFormattingProvider": true,
             "typeDefinitionProvider": true,
             "implementationProvider": true,
             "signatureHelpProvider": {},
@@ -1781,6 +1834,7 @@ mod tests {
         let on = client.info().unwrap();
         assert!(on.has_rename() && !on.prepares_rename());
         assert!(on.has_document_symbols() && on.has_workspace_symbols() && on.has_formatting());
+        assert!(on.has_range_formatting());
         assert!(on.has_type_definition() && on.has_implementation());
         assert!(on.has_signature_help());
         assert!(on.signature_triggers().is_empty());
@@ -1790,18 +1844,21 @@ mod tests {
             "documentSymbolProvider": false,
             "workspaceSymbolProvider": false,
             "documentFormattingProvider": false,
+            "documentRangeFormattingProvider": false,
             "typeDefinitionProvider": false,
             "implementationProvider": false,
         }));
         let off = client.info().unwrap();
         assert!(!off.has_rename() && !off.has_document_symbols() && !off.has_workspace_symbols());
         assert!(!off.has_formatting() && !off.has_type_definition() && !off.has_implementation());
+        assert!(!off.has_range_formatting());
 
         let (client, _server, _events) = initialized(json!({
             "renameProvider": { "prepareProvider": true },
             "documentSymbolProvider": { "label": "Rust" },
             "workspaceSymbolProvider": { "resolveProvider": false },
             "documentFormattingProvider": { "workDoneProgress": false },
+            "documentRangeFormattingProvider": { "workDoneProgress": false },
             "typeDefinitionProvider": { "documentSelector": null },
             "implementationProvider": { "documentSelector": null, "id": "impl" },
             "signatureHelpProvider": { "triggerCharacters": ["(", ","], "retriggerCharacters": [")"] },
@@ -1809,6 +1866,7 @@ mod tests {
         let options = client.info().unwrap();
         assert!(options.has_rename() && options.prepares_rename());
         assert!(options.has_document_symbols() && options.has_workspace_symbols() && options.has_formatting());
+        assert!(options.has_range_formatting());
         assert!(options.has_type_definition() && options.has_implementation());
         assert_eq!(options.signature_triggers(), ["(", ","]);
         assert_eq!(options.signature_retriggers(), [")"]);

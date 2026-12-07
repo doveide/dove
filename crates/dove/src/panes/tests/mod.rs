@@ -7,7 +7,7 @@
 //! The runners, their discovery and their output parsers live in
 //! `dove_tests`; [`store::TestStore`] holds what they report.
 
-mod debug;
+pub mod debug;
 pub mod detail;
 pub mod explorer;
 mod form;
@@ -18,7 +18,7 @@ use std::{path::Path, time::Duration};
 
 use dove_tests::{Kind, tree::State};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip};
+use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use crate::{motion, panes::file_icon, theme::Tokens};
@@ -72,37 +72,6 @@ pub fn signals(cx: &App) -> Signals {
         progress: store.progress(),
         watching: store.watch,
     })
-}
-
-/// The top strip's watch pill while watch mode is on: an eye and the
-/// runners being watched ("cargo test · go test · ctest"); clicking it
-/// turns watch mode off.
-pub fn watch_pill(t: &Tokens, cx: &App) -> Option<AnyElement> {
-    let store = store::read_store(cx).filter(|store| store.watch)?;
-    let labels = store.runner_labels();
-    let label = SharedString::from(if labels.is_empty() { "tests".to_owned() } else { labels });
-    Some(
-        h_flex()
-            .id("tests-watch-pill")
-            .flex_none()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(20.))
-            .bg(t.pill_bg)
-            .cursor_pointer()
-            .hover(|style| style.bg(t.hover_bg))
-            .text_size(px(12.5))
-            .text_color(t.text_secondary)
-            .child(Icon::new(IconName::Eye).size(px(14.)).text_color(t.text_secondary))
-            .child(label)
-            .tooltip(|window, cx| Tooltip::new("Watching: saving a file reruns its tests. Click to stop watching").build(window, cx))
-            .on_click(|_, _, cx| {
-                let store = store::store(cx);
-                store.update(cx, |store, cx| store.set_watch(false, cx));
-            })
-            .into_any_element(),
-    )
 }
 
 /// The icon of a runner's projects: its language's file icon.

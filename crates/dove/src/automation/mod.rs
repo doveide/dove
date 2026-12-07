@@ -553,7 +553,7 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
             with_window(handle, cx, |window, cx| mouse_move(window, position, None, modifiers, cx))?;
             Ok(json!({ "settled": settle(handle, cx).await }))
         },
-        Command::Drag { from, to, steps, button, modifiers } => {
+        Command::Drag { from, to, steps, button, modifiers, hold } => {
             let modifiers = protocol::parse_modifiers(&modifiers)?;
             let (from_x, from_y) = from.xy();
             let (to_x, to_y) = to.xy();
@@ -571,12 +571,23 @@ async fn run(command: Command, handle: AnyWindowHandle, cx: &mut AsyncApp) -> Re
                 with_window(handle, cx, |window, cx| mouse_move(window, at, Some(button), modifiers, cx))?;
                 settled &= settle(handle, cx).await;
             }
+            if hold {
+                return Ok(json!({ "settled": settled }));
+            }
             with_window(handle, cx, |window, cx| {
                 mouse_up(window, end, button, modifiers, 1, cx);
                 set_modifiers(window, Modifiers::none(), cx);
             })?;
             settled &= settle(handle, cx).await;
             Ok(json!({ "settled": settled }))
+        },
+        Command::Release { x, y, button } => {
+            let position = position(handle, cx, x, y)?;
+            with_window(handle, cx, |window, cx| {
+                mouse_up(window, position, button.to_gpui(), Modifiers::none(), 1, cx);
+                set_modifiers(window, Modifiers::none(), cx);
+            })?;
+            Ok(json!({ "settled": settle(handle, cx).await }))
         },
         Command::Scroll { x, y, dx, dy, modifiers } => {
             let modifiers = protocol::parse_modifiers(&modifiers)?;

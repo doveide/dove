@@ -1,0 +1,245 @@
+//! The new-task box: the chat box under the tasks list ("Describe a new
+//! task, or ask AI"), and the one at the bottom of the Agents tab. Sending
+//! starts a task on the box's Ask / Always allow and model
+//! ([`tasks::start`]) and reports it ([`NewTaskEvent::Started`]).
+
+use std::sync::Arc;
+
+use gpui_kit::*;
+
+use super::{
+    CodeRef,
+    model_menu::{ModelMenu, ModelMenuEvent},
+    symbol_picker::{SymbolPicker, SymbolPickerEvent},
+    task_view::{add_code, context_items},
+};
+use crate::{
+    agents::AgentSession,
+    kit::{Menu, MenuEvent, MenuItem, menu_overlay},
+    panes::{
+        PaneDeps,
+        agent::composer::{Composer, ComposerDeps, ComposerEvent, TaskLook},
+    },
+    tasks::{self, Permission},
+};
+
+const PLACEHOLDER: &str = "Describe a new task, or ask AI";
+
+#[derive(Clone, Debug)]
+pub enum NewTaskEvent {
+    /// A task started from the box.
+    Started(Entity<AgentSession>),
+    /// The box's `/resume [text]`, as [`super::TaskViewEvent::Resume`].
+    Resume(Option<String>),
+    ResumePick,
+}
+
+pub struct NewTask {
+    composer: Entity<Composer>,
+    permission: Permission,
+    /// Picked in the box; `None` runs the configured model.
+    model: Option<Arc<str>>,
+    effort: Option<Arc<str>>,
+    /// Picked in the box's "+" › Flow; `None` runs the project's flow.
+    flow: Option<dove_agents::FlowChoice>,
+    menu: Option<(Entity<Menu>, Subscription)>,
+    model_menu: Option<(Entity<ModelMenu>, Subscription)>,
+    symbol_picker: Option<(Entity<SymbolPicker>, Subscription)>,
+    /// What a follow-up or branched task carries from the task it came
+    /// from (its brief and a summary), put before the typed prompt when
+    /// the task starts.
+    carried: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<NewTaskEvent> for NewTask {}
+
+impl Focusable for NewTask {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.composer.focus_handle(cx)
+    }
+}
+
+impl NewTask {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        tasks::init(cx);
+        let cwd = cx.try_global::<PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf()).unwrap_or_default();
+        let composer = cx.new(|cx| Composer::for_task(ComposerDeps { cwd, agent_name: "AI".into() }, PLACEHOLDER, window, cx));
+        let subscriptions = vec![cx.subscribe_in(&composer, window, Self::on_composer_event)];
+        let mut this = Self {
+            composer,
+            permission: tasks::default_permission(cx),
+            model: None,
+            effort: None,
+            flow: None,
+            menu: None,
+            model_menu: None,
+            symbol_picker: None,
+            carried: None,
+            _subscriptions: subscriptions,
+        };
+        this.sync(cx);
+        this
+    }
+
+    /// Put `text` in the box and focus it (an idea, "Start a follow-up
+    /// task").
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_string();
+        self.composer.update(cx, |composer, cx| composer.set_text(text, window, cx));
+    }
+
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync(cx);
+        self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// Put `code` in the box.
+    pub fn add_context(&mut self, code: Vec<CodeRef>, window: &mut Window, cx: &mut Context<Self>) {
+        add_code(&self.composer, code, window, cx);
+    }
+
+    /// Carry `context` into the next task started from the box (the Agents
+    /// tab's "Start a follow-up task" / "Branch into a new task"); `None`
+    /// drops it.
+    pub fn carry(&mut self, context: Option<String>, cx: &mut Context<Self>) {
+        self.carried = context;
+        cx.notify();
+    }
+
+    /// "+ Context › Symbols…": the picker over the box.
+    fn open_symbol_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let anchor = self.composer.read(cx).add_anchor();
+        let picker = cx.new(|cx| SymbolPicker::new(anchor, window, cx));
+        let subscription = cx.subscribe_in(&picker, window, |this, _, event: &SymbolPickerEvent, window, cx| {
+            if let SymbolPickerEvent::Picked(quote) = event {
+                this.add_quote(quote.clone(), window, cx);
+            }
+            this.symbol_picker = None;
+            this.composer.update(cx, |composer, cx| composer.focus(window, cx));
+            cx.notify();
+        });
+        self.symbol_picker = Some((picker, subscription));
+        cx.notify();
+    }
+
+    /// Put `quote` (a terminal's output, the problems, a symbol) in the box.
+    pub fn add_quote(&mut self, quote: crate::panes::agent::code_context::Quote, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| {
+            composer.attach_lines(quote, window, cx);
+            composer.focus(window, cx);
+        });
+    }
+
+    /// What a task started from the box starts with.
+    pub fn options(&self, _: &App) -> tasks::StartOptions {
+        tasks::StartOptions { permission: self.permission, model: self.model.clone() }
+    }
+
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.clone().or_else(|| tasks::default_model(cx));
+        let model = model.map(|model| {
+            let name = tasks::model_choices(cx)
+                .into_iter()
+                .find(|choice| choice.id == model)
+                .map_or_else(|| SharedString::from(model.rsplit('/').next().unwrap_or(&model).to_string()), |choice| {
+                    SharedString::from(super::model_menu::short_name(&choice.name).to_string())
+                });
+            let logo = crate::chrome::provider_logo::logo(&model, model.split_once('/').map(|(provider, _)| provider));
+            (name, logo)
+        });
+        let look = TaskLook { permission: self.permission, model, reply: None };
+        self.composer.update(cx, |composer, cx| composer.set_task_look(look, cx));
+    }
+
+    fn on_composer_event(&mut self, _: &Entity<Composer>, event: &ComposerEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ComposerEvent::Submit { text, attachments, .. } => {
+                let options = self.options(cx);
+                let effort = self.effort.clone();
+                let prompt = match self.carried.take() {
+                    Some(context) => format!("{context}\n\n{text}"),
+                    None => text.clone(),
+                };
+                if let Some(session) = tasks::start_on_flow(prompt, attachments.clone(), options, self.flow.clone(), window, cx) {
+                    if effort.is_some() {
+                        session.update(cx, |session, cx| {
+                            session.command(dove_agents::Command::SetThinking { level: effort }, cx);
+                        });
+                    }
+                    cx.emit(NewTaskEvent::Started(session));
+                }
+            }
+            ComposerEvent::PermissionPicked(permission) => {
+                self.permission = *permission;
+                self.sync(cx);
+            }
+            ComposerEvent::AddContext => {
+                let this = cx.weak_entity();
+                let symbols: std::rc::Rc<dyn Fn(&mut Window, &mut App)> = std::rc::Rc::new(move |window, cx| {
+                    let _ = this.update(cx, |this, cx| this.open_symbol_picker(window, cx));
+                });
+                let mut items = context_items(&self.composer, symbols, cx);
+                let this = cx.weak_entity();
+                let pick: super::flow_pick::OnPick = std::rc::Rc::new(move |flow, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.flow = flow;
+                        cx.notify();
+                    });
+                });
+                items.push(MenuItem::separator());
+                items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of), true, pick, cx));
+                let anchor = self.composer.read(cx).add_anchor();
+                let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
+                let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
+                    if let MenuEvent::Dismissed = event {
+                        this.menu = None;
+                        cx.notify();
+                    }
+                });
+                self.menu = Some((menu, subscription));
+                cx.notify();
+            }
+            ComposerEvent::ModelPicker => {
+                if self.model_menu.take().is_some() {
+                    cx.notify();
+                    return;
+                }
+                let current = self.model.clone().or_else(|| tasks::default_model(cx));
+                let anchor = self.composer.read(cx).model_anchor();
+                let effort = self.effort.clone();
+                let menu = cx.new(|cx| ModelMenu::new(current, effort, anchor, window, cx));
+                let subscription = cx.subscribe_in(&menu, window, |this, _, event: &ModelMenuEvent, window, cx| {
+                    match event {
+                        ModelMenuEvent::Picked(id) => {
+                            this.model = Some(id.clone());
+                            this.model_menu = None;
+                            this.sync(cx);
+                        }
+                        ModelMenuEvent::Effort(level) => this.effort = level.clone(),
+                        ModelMenuEvent::Dismissed => this.model_menu = None,
+                    }
+                    this.composer.update(cx, |composer, cx| composer.focus(window, cx));
+                    cx.notify();
+                });
+                self.model_menu = Some((menu, subscription));
+                cx.notify();
+            }
+            ComposerEvent::ChangeDefaultPermission => window.dispatch_action(Box::new(crate::actions::OpenProvidersSettings), cx),
+            ComposerEvent::Resume(query) => cx.emit(NewTaskEvent::Resume(query.clone())),
+            ComposerEvent::ResumePick => cx.emit(NewTaskEvent::ResumePick),
+            _ => {}
+        }
+    }
+}
+
+impl Render for NewTask {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .child(self.composer.clone())
+            .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
+            .children(self.model_menu.as_ref().map(|(menu, _)| deferred(menu.clone()).with_priority(2)))
+            .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
+    }
+}

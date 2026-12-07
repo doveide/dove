@@ -964,11 +964,17 @@ pub(crate) struct LineLayout {
     /// Whether any run of this line carries a background color, so [`Self::paint_background`]
     /// can skip the glyph walk for the common case of a line without highlights.
     has_background: bool,
+    /// dove patch (line gaps): space above the line's first row for the
+    /// application's [`crate::input::LineGap`]. Sizes, positions and painting
+    /// all start below it, so code that walks line layouts top to bottom
+    /// keeps working unchanged.
+    pub(crate) gap: Pixels,
 }
 
 impl LineLayout {
     pub(crate) fn new() -> Self {
         Self {
+            gap: px(0.),
             len: 0,
             longest_width: px(0.),
             wrapped_lines: SmallVec::new(),
@@ -1075,7 +1081,8 @@ impl LineLayout {
         line_end_affinity: bool,
     ) -> Option<Point<Pixels>> {
         let mut acc_len = 0;
-        let mut offset_y = px(0.);
+        // dove patch (line gaps)
+        let mut offset_y = self.gap;
 
         let x_offset = last_layout.alignment_offset(self.longest_width);
 
@@ -1144,7 +1151,9 @@ impl LineLayout {
         let x_offset = last_layout.alignment_offset(self.longest_width);
 
         for (i, line) in self.wrapped_lines.iter().enumerate() {
-            let line_bottom = line_top + last_layout.line_height;
+            // dove patch (line gaps): a point in the gap is on the first row.
+            let gap = if i == 0 { self.gap } else { px(0.) };
+            let line_bottom = line_top + last_layout.line_height + gap;
             if pos.y >= line_top && pos.y < line_bottom {
                 return Some((i, offset, pos.x - x_offset - self.line_indent(i)));
             }
@@ -1228,7 +1237,8 @@ impl LineLayout {
             .map(|(ix, line)| line.width + self.line_indent(ix))
             .max()
             .unwrap_or(self.longest_width);
-        size(width, self.wrapped_lines.len() * line_height)
+        // dove patch (line gaps)
+        size(width, self.wrapped_lines.len() * line_height + self.gap)
     }
 
     /// Paint only the glyph background quads of this line.
@@ -1250,6 +1260,8 @@ impl LineLayout {
             return;
         }
 
+        // dove patch (line gaps)
+        let pos = pos + point(px(0.), self.gap);
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             _ = line.paint_background(
                 pos + point(self.line_indent(ix), ix * line_height),
@@ -1271,6 +1283,8 @@ impl LineLayout {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // dove patch (line gaps)
+        let pos = pos + point(px(0.), self.gap);
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             _ = line.paint(
                 pos + point(self.line_indent(ix), ix * line_height),
@@ -1316,6 +1330,8 @@ impl LineLayout {
         color: Hsla,
         window: &mut Window,
     ) {
+        // dove patch (line gaps)
+        let pos = pos + point(px(0.), self.gap);
         let mut start = 0;
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             let end = start + line.len;

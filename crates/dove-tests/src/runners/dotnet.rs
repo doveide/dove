@@ -85,7 +85,7 @@ impl TestRunner for DotnetRunner {
             .iter()
             .map(|name| test_case(name, &project.name, &index))
             .collect();
-        Ok(Discovery { cases, diagnostics })
+        Ok(Discovery { cases, diagnostics, ..Discovery::default() })
     }
 
     fn plan(&self, project: &Project, selection: Selection<'_>) -> Result<RunPlan, String> {

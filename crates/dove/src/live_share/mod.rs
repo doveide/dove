@@ -12,7 +12,7 @@
 //! session's events into the team (`dove_agent::team::state`) and the
 //! bridge, publishes this dove's work as it changes ([`work`]), runs the
 //! health check ([`health`]), asks the host to let people in, and draws the
-//! top strip's pill, the join overlay ([`join`]) and the Team block
+//! status bar's item, the join overlay ([`join`]) and the Team block
 //! ([`panel`]). Networking calls, git and the checks run on the background
 //! executor.
 
@@ -36,13 +36,13 @@ use dove_agent::team::{
     wire::{AgentInfo, TeamPayload, WorkState},
 };
 use dove_share::{Identity, PeerId, PeerInfo, Role, Session, ShareEvent};
-use gpui_kit::component::{dock::DockPlacement, h_flex};
+use gpui_kit::component::{dock::DockPlacement, tooltip::Tooltip};
 use gpui_kit::*;
 
 use crate::{
     actions::{CopyLiveShareLink, JoinLiveShare, ShowTeam, StartLiveShare, StopLiveShare},
     chrome::confirm::Confirm,
-    panes::{HOVER_EASE, PaneDeps, ease, ease_id},
+    panes::PaneDeps,
     project::{NoticeLevel, Project, ProjectEvent},
     settings::{self, LiveShareSettings, Settings},
     theme::tokens,
@@ -165,7 +165,7 @@ enum Incoming {
     Closed,
 }
 
-/// The pill's dot.
+/// The connection, as the status bar item's dot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Waiting,
@@ -181,7 +181,7 @@ impl Global for LiveShareGlobal {}
 pub fn init(cx: &mut App) {
     let service = cx.new(|_| LiveShare { identity: None, state: State::Off, generation: 0, join: None });
     cx.set_global(LiveShareGlobal(service.clone()));
-    // The pill in the top strip shows what's here.
+    // The status bar's item shows what's here.
     cx.observe(&service, |_, cx| cx.refresh_windows()).detach();
 
     // An agent changed a file in a shared repository: publish soon. The
@@ -385,54 +385,29 @@ pub(crate) fn overlay(cx: &App) -> Option<AnyElement> {
     Some(overlay.clone().into_any_element())
 }
 
-/// The top strip's pill while a session is on: the connection's dot and
-/// "Live · N" (people, this dove too). It opens the Team block.
-pub(crate) fn pill(cx: &App) -> Option<AnyElement> {
+/// The status bar's item while a session is on: the connection's dot and
+/// "Live Share · N" (people, this dove too). It opens the Team block.
+pub(crate) fn status_item(cx: &App) -> Option<AnyElement> {
     let service = service(cx)?;
     let (count, tone) = match &service.read(cx).state {
         State::Starting { .. } => (1, Tone::Waiting),
         State::On(live) => (live.persons.len() + 1, live.tone()),
         State::Off | State::Ended(_) => return None,
     };
-    Some(LivePill { label: format!("Live · {count}").into(), tone }.into_any_element())
-}
-
-#[derive(IntoElement)]
-struct LivePill {
-    label: SharedString,
-    tone: Tone,
-}
-
-impl RenderOnce for LivePill {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = tokens(cx);
-        let hovered = window.use_keyed_state("live-share-pill-hover", cx, |_, _| false);
-        let hover = ease(ease_id("live-share-pill-hover", 0), if *hovered.read(cx) { 1f32 } else { 0. }, HOVER_EASE, window, cx);
-        let dot = match self.tone {
-            Tone::Waiting => t.text_muted,
-            Tone::Direct => t.status_done,
-            Tone::Relayed => t.warning,
-        };
-        h_flex()
-            .id("live-share-pill")
-            .flex_none()
-            .h(px(25.))
-            .gap(px(7.))
-            .px(px(10.))
-            .rounded(px(9.))
-            .bg(t.accent_tint.opacity(1. + hover * 0.5))
-            .border_1()
-            .border_color(t.accent.opacity(0.4))
-            .cursor_pointer()
-            .on_hover(move |over, _, cx| hovered.update(cx, |hovered, cx| {
-                *hovered = *over;
-                cx.notify();
-            }))
-            .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
-            .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(self.label))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    let t = tokens(cx);
+    let (dot, tip) = match tone {
+        Tone::Waiting => (t.text_faint, "Live Share: waiting for teammates"),
+        Tone::Direct => (t.green, "Live Share: connected directly"),
+        Tone::Relayed => (t.yellow, "Live Share: connected through a relay"),
+    };
+    Some(
+        crate::kit::status_item("status-live-share", &t)
+            .tooltip(move |window, cx| Tooltip::new(tip).action(&ShowTeam, None).build(window, cx))
+            .child(crate::kit::dot(dot))
+            .child(format!("Live Share · {count}"))
             .on_click(|_, _, cx| show_team(cx))
-    }
+            .into_any_element(),
+    )
 }
 
 impl LiveShare {

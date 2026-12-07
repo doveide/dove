@@ -1,38 +1,25 @@
 //! The top strip: the dove mark (the button for dove's menu), the
-//! breadcrumb path of the focused file, optional extra controls (the run
-//! configuration, Run and Test), the layout buttons, the notification bell,
-//! the caption buttons, and window dragging. It has no background of its
-//! own; it sits on the translucent window.
-//!
-//! Folder crumbs are buttons: clicking one reports its index and on-screen
-//! bounds through [`TopStripInfo::on_crumb`], so the workspace can open a
-//! [`PathPopover`](super::path_popover::PathPopover) anchored under it.
+//! breadcrumb path of the focused file, optional extra controls, the layout
+//! buttons, the notification bell, the caption buttons, and window dragging.
+//! It has no background of its own; it sits on the translucent window.
 
-use std::{
-    cell::Cell,
-    path::{Path, PathBuf},
-    rc::Rc,
-    time::Duration,
-};
+use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Transition, transition};
 use gpui_kit::component::{
     Icon, InteractiveElementExt as _, Sizable as _,
     badge::Badge,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
-    tooltip::Tooltip,
     window_corner_radii,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{SplitDown, SplitRight, TestProject},
-    app_menu, motion,
-    panes::{build, file_icon},
+    actions::{SplitDown, SplitRight},
+    app_menu,
     project::{Notice, NoticeLevel},
     theme::{Tokens, tokens},
 };
@@ -64,91 +51,22 @@ const BUTTON_ICON: Pixels = px(15.);
 const CAPTION_LEAD: Pixels = px(6.);
 /// The same, and the space before the bell, beside extra controls.
 const CONTEXT_LEAD: Pixels = px(4.);
-/// The run configuration pill: 4px × 10px × 4px × 8px around 15px lines,
-/// in a 1px stroke; Run is the same without the stroke.
-const PILL_HEIGHT: Pixels = px(25.);
-const RUN_HEIGHT: Pixels = px(23.);
-const PILL_RADIUS: Pixels = px(9.);
 /// Caption buttons span the strip's height.
 const CAPTION_WIDTH: Pixels = px(46.);
 
-/// Hover and selection fades of a crumb.
-const CRUMB_FADE: Duration = Duration::from_millis(140);
-/// Height and corner radius of a crumb's pill.
-const CRUMB_HEIGHT: Pixels = px(22.);
-const CRUMB_RADIUS: Pixels = px(6.);
-/// Horizontal padding of a crumb's pill. It is cancelled by an equal negative
-/// margin, so the pill grows into the gaps and the labels keep the strip's
-/// 8px rhythm.
+/// The last label's room before the clip (it once grew a pill).
 const CRUMB_PAD: Pixels = px(10.);
-
-/// One breadcrumb segment.
-#[derive(Clone, Debug)]
-pub struct Crumb {
-    pub label: SharedString,
-    pub path: PathBuf,
-    pub is_dir: bool,
-    /// Drawn with the accent pill, e.g. while its path popover is open.
-    pub selected: bool,
-}
-
-/// The crumbs for `file` inside the project at `root`: the project name, then
-/// each folder down to the file, then the file. Without a file (or for a file
-/// outside `root`) the project comes first and the file, if any, last.
-pub fn crumbs_for(root: &Path, file: Option<&Path>) -> Vec<Crumb> {
-    let project_label = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.to_string_lossy().into_owned());
-    // A project on a remote host: the host comes first.
-    let mut crumbs: Vec<Crumb> = crate::remote::host_crumb(root).into_iter().collect();
-    crumbs.push(Crumb {
-        label: project_label.into(),
-        path: root.to_path_buf(),
-        is_dir: true,
-        selected: false,
-    });
-    let Some(file) = file else {
-        return crumbs;
-    };
-    if let Ok(relative) = file.strip_prefix(root)
-        && let Some(parent) = relative.parent()
-    {
-        let mut path = root.to_path_buf();
-        for component in parent.components() {
-            path.push(component);
-            crumbs.push(Crumb {
-                label: component.as_os_str().to_string_lossy().into_owned().into(),
-                path: path.clone(),
-                is_dir: true,
-                selected: false,
-            });
-        }
-    }
-    if let Some(name) = file.file_name() {
-        crumbs.push(Crumb {
-            label: name.to_string_lossy().into_owned().into(),
-            path: file.to_path_buf(),
-            is_dir: false,
-            selected: false,
-        });
-    }
-    crumbs
-}
 
 /// What the top strip shows.
 pub struct TopStripInfo {
-    pub crumbs: Vec<Crumb>,
+    /// The path, as labels: the last one in front.
+    pub crumbs: Vec<SharedString>,
     pub notices: Vec<Notice>,
     pub unread: usize,
     /// Called when the bell menu opens, to mark notices read.
     pub on_bell: Rc<dyn Fn(&mut App)>,
     pub on_clear: Rc<dyn Fn(&mut App)>,
-    /// A folder crumb was clicked: its index in `crumbs` and its bounds in
-    /// window coordinates.
-    pub on_crumb: Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)>,
-    /// Extra controls placed before the layout buttons (which they stand in
-    /// for: see [`run_controls`]).
+    /// Extra controls placed before the layout buttons.
     pub right: Vec<AnyElement>,
     /// Show the split buttons (the workspace has a dock to split).
     pub layout_buttons: bool,
@@ -157,19 +75,11 @@ pub struct TopStripInfo {
 #[derive(IntoElement)]
 pub struct TopStrip {
     info: TopStripInfo,
-    /// Drawn between the mark and the crumbs (the project pills).
-    leading: Option<AnyElement>,
 }
 
 impl TopStrip {
     pub fn new(info: TopStripInfo) -> Self {
-        Self { info, leading: None }
-    }
-
-    /// Put `element` between the mark and the crumbs.
-    pub fn leading(mut self, element: Option<AnyElement>) -> Self {
-        self.leading = element;
-        self
+        Self { info }
     }
 }
 
@@ -255,118 +165,6 @@ fn layout_button(
     let action: Box<dyn Action> = Box::new(action);
     strip_button(id, icon, tooltip, t)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-}
-
-/// The run controls: the run configuration pill (the build system's icon,
-/// the target, its configuration and the toolchain; a menu of targets and
-/// configurations), Run (F5: build and debug; Ctrl+F5 runs without the
-/// debugger), and Test when the folder has a build system. While a debug
-/// session runs, `debugging` ("Debugging", "Building") takes Run's place.
-/// Empty when there is neither.
-pub fn run_controls(
-    labels: Option<&build::RunLabels>,
-    test: bool,
-    debugging: Option<SharedString>,
-    t: &Tokens,
-) -> Vec<AnyElement> {
-    let mut controls = Vec::new();
-    if let Some(labels) = labels {
-        let config = h_flex()
-            .gap(px(7.))
-            .child(file_icon(&labels.manifest, t.text_secondary, t).size(px(14.)).flex_none())
-            .child(
-                div()
-                    .text_size(t.row_size)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text)
-                    .child(labels.target.clone()),
-            )
-            .when_some(labels.config.clone(), |this, config| {
-                this.child(div().text_size(px(12.)).text_color(t.text_secondary).child(config))
-            })
-            .when_some(labels.toolchain.clone(), |this, toolchain| {
-                this.child(div().text_size(px(12.)).text_color(t.text_muted).child(toolchain))
-            })
-            .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted));
-        controls.push(
-            Button::new("run-config")
-                .ghost()
-                .rounded(PILL_RADIUS)
-                .h(PILL_HEIGHT)
-                .pl(px(8.))
-                .pr(px(10.))
-                .py_0()
-                .bg(t.pill_bg)
-                .border_1()
-                .border_color(t.border)
-                .tooltip("Run configuration")
-                .child(config)
-                .dropdown_menu(|menu, _, cx| build::run_menu(menu.min_w(px(220.)), cx))
-                .anchor(Anchor::TopRight)
-                .into_any_element(),
-        );
-        let tooltip = labels.run_tooltip.clone();
-        controls.push(match debugging {
-            Some(state) => h_flex()
-                .id("debugging")
-                .flex_none()
-                .h(RUN_HEIGHT)
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded(PILL_RADIUS)
-                .bg(t.warning.opacity(0.14))
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.85))
-                .child(div().flex_none().size(px(7.)).rounded_full().bg(t.warning))
-                .child(
-                    div()
-                        .text_size(t.row_size)
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.warning)
-                        .child(state),
-                )
-                .tooltip(|window, cx| Tooltip::new("Show the debugger (Shift+F5 stops)").build(window, cx))
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::panes::debug::ShowDebug), cx))
-                .into_any_element(),
-            None => h_flex()
-                .id("run")
-                .flex_none()
-                .h(RUN_HEIGHT)
-                .px(px(10.))
-                .gap(px(6.))
-                .rounded(PILL_RADIUS)
-                .bg(t.primary)
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.9))
-                .active(|style| style.opacity(0.8))
-                .child(Icon::new(IconName::Play).size(px(13.)).text_color(t.on_primary))
-                .child(
-                    div()
-                        .text_size(t.row_size)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.on_primary)
-                        .child("Run"),
-                )
-                .child(
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_size(px(11.))
-                        .text_color(t.on_primary.opacity(0.667))
-                        .child("F5"),
-                )
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .on_click(|_, window, cx| {
-                    window.dispatch_action(Box::new(crate::panes::debug::StartDebugging), cx)
-                })
-                .into_any_element(),
-        });
-    }
-    if test {
-        controls.push(
-            layout_button("test", IconName::FlaskConical, concat!("Test (", crate::actions::secondary_name!(), "+Shift+T)"), TestProject, t).into_any_element(),
-        );
-    }
-    controls
 }
 
 /// A window caption button.
@@ -513,89 +311,13 @@ pub(crate) fn leading_inset(window: &Window) -> Pixels {
     }
 }
 
-fn render_crumb(
-    ix: usize,
-    crumb: Crumb,
-    last: bool,
-    on_crumb: &Rc<dyn Fn(usize, Bounds<Pixels>, &mut Window, &mut App)>,
-    t: &Tokens,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    let base_color = if last { t.text } else { t.text_muted };
-    let label = div()
-        .relative()
+fn render_crumb(label: SharedString, last: bool, t: &Tokens) -> AnyElement {
+    div()
         .whitespace_nowrap()
         .text_size(t.row_size)
-        .when(last || crumb.selected, |this| this.font_weight(FontWeight::MEDIUM))
-        .child(crumb.label);
-    if !crumb.is_dir {
-        return label.text_color(base_color).into_any_element();
-    }
-
-    let hovered = window.use_keyed_state(("top-strip-crumb-hover", ix), cx, |_, _| false);
-    let fade = Transition::new(motion::duration(CRUMB_FADE, cx));
-    let hover = transition(
-        (("top-strip-crumb", ix), "hover"),
-        if *hovered.read(cx) { 1f32 } else { 0. },
-        fade.clone(),
-        window,
-        cx,
-    );
-    let selected = transition(
-        (("top-strip-crumb", ix), "selected"),
-        if crumb.selected { 1f32 } else { 0. },
-        fade,
-        window,
-        cx,
-    );
-
-    // Layout writes the crumb's bounds here; the click reads them to anchor
-    // the popover.
-    let bounds = Rc::new(Cell::new(Bounds::default()));
-    let recorder = {
-        let bounds = bounds.clone();
-        canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-            .absolute()
-            .size_full()
-    };
-    let on_crumb = on_crumb.clone();
-
-    div()
-        .id(("top-strip-crumb", ix))
-        .relative()
-        .flex()
-        .items_center()
-        .flex_none()
-        .h(CRUMB_HEIGHT)
-        .px(CRUMB_PAD)
-        .mx(-CRUMB_PAD)
-        .rounded(CRUMB_RADIUS)
-        .cursor_pointer()
-        .bg(t.hover_bg.opacity(hover * (1. - selected)))
-        .when(selected > 0., |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(CRUMB_RADIUS)
-                    .bg(t.accent_tint.opacity(selected)),
-            )
-        })
-        .child(label.text_color(base_color.blend(t.accent.opacity(selected))))
-        .child(recorder)
-        .on_hover(move |is_hovered, _, cx| {
-            let is_hovered = *is_hovered;
-            hovered.update(cx, |state, cx| {
-                if *state != is_hovered {
-                    *state = is_hovered;
-                    cx.notify();
-                }
-            });
-        })
-        // Keep the press from starting a window drag.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, window, cx| on_crumb(ix, bounds.get(), window, cx))
+        .when(last, |this| this.font_weight(FontWeight::MEDIUM))
+        .text_color(if last { t.text } else { t.text_muted })
+        .child(label)
         .into_any_element()
 }
 
@@ -608,11 +330,9 @@ impl RenderOnce for TopStrip {
             unread,
             on_bell,
             on_clear,
-            on_crumb,
             right,
             layout_buttons,
         } = self.info;
-        let leading = self.leading;
         let notices = Rc::new(notices);
         let contextual = !right.is_empty();
         let last = crumbs.len().saturating_sub(1);
@@ -636,7 +356,7 @@ impl RenderOnce for TopStrip {
                         .text_color(t.line_number),
                 );
             }
-            path = path.child(render_crumb(ix, crumb, ix == last, &on_crumb, &t, window, cx));
+            path = path.child(render_crumb(crumb, ix == last, &t));
         }
 
         let captions = caption_buttons(window, cx, &t);
@@ -671,7 +391,6 @@ impl RenderOnce for TopStrip {
                     .flex_1()
                     .gap(GAP)
                     .child(mark(&t, window, cx))
-                    .children(leading)
                     .child(path),
             )
             .child(

@@ -181,6 +181,30 @@ pub(crate) fn stem_len(name: &str, is_dir: bool) -> usize {
     }
 }
 
+/// Where each of `paths` goes when dragged into `folder` (`from`, `to`),
+/// leaving out those already there; or why the move can't happen: a folder
+/// into itself or one of its own folders, or a name `folder` already has
+/// (`exists` says which paths are taken).
+pub(crate) fn move_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path) -> bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mut plan = Vec::new();
+    for path in paths {
+        let name = path.file_name().ok_or_else(|| "The project folder can't be moved.".to_string())?;
+        if folder.starts_with(path) {
+            return Err(format!("{} can't go into itself.", name.to_string_lossy()));
+        }
+        if path.parent() == Some(folder) {
+            continue;
+        }
+        let to = folder.join(name);
+        if exists(&to) || plan.iter().any(|(_, taken): &(PathBuf, PathBuf)| *taken == to) {
+            let into = folder.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            return Err(format!("{into} already has {}.", name.to_string_lossy()));
+        }
+        plan.push((path.clone(), to));
+    }
+    Ok(plan)
+}
+
 /// Move `path` (a file, or a folder with everything in it) to the Recycle
 /// Bin. Where it can't go there (a drive without one), the shell asks before
 /// deleting it for good.
@@ -257,15 +281,6 @@ pub(crate) fn recycle(_: &Path) -> io::Result<()> {
 /// Where Delete moves an item, as the system names it.
 pub(crate) const BIN: &str = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
 
-/// The menu item that shows an item in the system's file manager.
-pub(crate) const REVEAL: &str = if cfg!(windows) {
-    "Reveal in File Explorer"
-} else if cfg!(target_os = "macos") {
-    "Reveal in Finder"
-} else {
-    "Open containing folder"
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,6 +305,20 @@ mod tests {
         assert_eq!(target_folder(None, root), root);
         // A file outside the folder (a filter result can't be, but still).
         assert_eq!(target_folder(Some((Path::new(r"D:\other\x.rs"), false)), root), root);
+    }
+
+    #[test]
+    fn a_move_skips_what_is_there_and_refuses_clashes_and_loops() {
+        let root = Path::new(r"C:\work\app");
+        let (src, tests) = (root.join("src"), root.join("tests"));
+        let (a, b) = (src.join("a.rs"), tests.join("b.rs"));
+        let none = |_: &Path| false;
+        assert_eq!(move_plan(&[a.clone(), b.clone()], &tests, none), Ok(vec![(a.clone(), tests.join("a.rs"))]));
+        assert!(move_plan(std::slice::from_ref(&src), &src.join("deep"), none).unwrap_err().contains("itself"));
+        let taken = tests.join("a.rs");
+        assert!(move_plan(std::slice::from_ref(&a), &tests, |path| path == taken).unwrap_err().contains("already has a.rs"));
+        let other = root.join("x").join("a.rs");
+        assert!(move_plan(&[a, other], &tests, none).is_err());
     }
 
     #[test]

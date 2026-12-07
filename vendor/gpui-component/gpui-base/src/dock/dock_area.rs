@@ -113,6 +113,28 @@ pub struct DockArea {
     zoomed: Option<Zoomed>,
     focus_handle: FocusHandle,
     renderer: Rc<dyn DockAreaRenderer>,
+    // dove patch (dock arrangement)
+    arrangement: DockArrangement,
+}
+
+// dove patch (dock arrangement)
+/// Where the bottom dock sits and how it is drawn while closed or maximized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockArrangement {
+    /// The bottom dock sits right of the centre instead of below it, its
+    /// size a width.
+    pub bottom_beside: bool,
+    /// The bottom dock fills the centre's column and the centre is not drawn.
+    pub bottom_maximized: bool,
+    /// A closed bottom dock keeps a strip for its tab bar
+    /// ([`CLOSED_BOTTOM_STRIP`]); without it a closed bottom dock takes nothing.
+    pub closed_bottom_strip: bool,
+}
+
+impl Default for DockArrangement {
+    fn default() -> Self {
+        Self { bottom_beside: false, bottom_maximized: false, closed_bottom_strip: true }
+    }
 }
 
 impl DockArea {
@@ -145,6 +167,30 @@ impl DockArea {
             zoomed: None,
             focus_handle: cx.focus_handle(),
             renderer: Rc::new(BareDockArea),
+            arrangement: DockArrangement::default(),
+        }
+    }
+
+    // dove patch (dock arrangement)
+    pub fn arrangement(&self) -> DockArrangement {
+        self.arrangement
+    }
+
+    // dove patch (dock arrangement)
+    /// Whether the bottom dock is drawn maximized: asked for, and the dock
+    /// is there and open.
+    fn bottom_maximized(&self) -> bool {
+        self.arrangement.bottom_maximized && self.is_dock_open(DockPlacement::Bottom)
+    }
+
+    // dove patch (dock arrangement)
+    /// Change where the bottom dock sits and how it is drawn. Emits
+    /// [`DockEvent::LayoutChanged`] when anything changed.
+    pub fn set_arrangement(&mut self, arrangement: DockArrangement, cx: &mut Context<Self>) {
+        if self.arrangement != arrangement {
+            self.arrangement = arrangement;
+            cx.notify();
+            cx.emit(DockEvent::LayoutChanged);
         }
     }
 
@@ -1510,6 +1556,7 @@ impl DockArea {
 
         DockContext {
             placement,
+            arrangement: self.arrangement,
             size: dock.live_size().unwrap_or(dock.size()),
             open: dock.is_open(),
             collapsible: dock.is_collapsible(),
@@ -1581,11 +1628,18 @@ impl Render for DockArea {
                             // shrinks to its content.
                             .flex()
                             .flex_1()
-                            .flex_col()
+                            // dove patch (dock arrangement): a row when the
+                            // bottom dock sits beside the centre.
+                            .map(|column| match self.arrangement.bottom_beside {
+                                true => column.flex_row(),
+                                false => column.flex_col(),
+                            })
                             .overflow_hidden()
                             // dove patch (empty centre): the renderer may
                             // draw something in an empty centre.
-                            .child(
+                            // dove patch (dock arrangement): a maximized
+                            // bottom dock has the column to itself.
+                            .when(!self.bottom_maximized(), |column| column.child(
                                 self.is_empty(DockPlacement::Center, cx)
                                     .then(|| {
                                         renderer.render_empty_center(
@@ -1598,7 +1652,7 @@ impl Render for DockArea {
                                     .unwrap_or_else(|| {
                                         self.render_node(self.center.root(), window, cx)
                                     }),
-                            )
+                            ))
                             .when_some(
                                 self.render_dock(DockPlacement::Bottom, window, cx),
                                 ParentElement::child,
@@ -1838,6 +1892,8 @@ type DockResizeHandler = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 #[derive(Clone)]
 pub struct DockContext {
     placement: DockPlacement,
+    // dove patch (dock arrangement)
+    arrangement: DockArrangement,
     size: Pixels,
     open: bool,
     collapsible: bool,
@@ -1849,6 +1905,11 @@ pub struct DockContext {
 impl DockContext {
     pub fn placement(&self) -> DockPlacement {
         self.placement
+    }
+
+    // dove patch (dock arrangement)
+    pub fn arrangement(&self) -> DockArrangement {
+        self.arrangement
     }
 
     /// The dock's extent along its own axis: width for left/right, height for
@@ -1891,7 +1952,8 @@ pub const CLOSED_BOTTOM_STRIP: Pixels = px(29.);
 pub fn dock_extent(dock: &DockContext) -> Pixels {
     match (dock.is_open(), dock.placement()) {
         (true, _) => dock.size(),
-        (false, DockPlacement::Bottom) => CLOSED_BOTTOM_STRIP,
+        // dove patch (dock arrangement)
+        (false, DockPlacement::Bottom) if dock.arrangement.closed_bottom_strip => CLOSED_BOTTOM_STRIP,
         (false, _) => px(0.),
     }
 }
@@ -1909,6 +1971,9 @@ pub fn dock_frame(dock: &DockContext, size: Pixels) -> Div {
         .overflow_hidden()
         .map(|this| match dock.placement() {
             DockPlacement::Left | DockPlacement::Right => this.flex_row().h_full().w(size),
+            // dove patch (dock arrangement)
+            DockPlacement::Bottom if dock.arrangement.bottom_maximized => this.flex_1().size_full(),
+            DockPlacement::Bottom if dock.arrangement.bottom_beside => this.flex_row().h_full().w(size),
             DockPlacement::Bottom => this.w_full().h(size),
             // Base never builds a dock for the centre.
             DockPlacement::Center => this,

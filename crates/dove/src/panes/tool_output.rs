@@ -1,6 +1,7 @@
-//! A tool call's whole output, read-only, in an editor: Show all of a step
-//! in the chat's work log. It follows the call while it runs. Calls don't
-//! outlive dove, so a pane restored from a layout removes itself.
+//! A tool call's whole output, read-only, in an editor: "Show full output →"
+//! under a command in the chat's work log, or a row of the watch view's
+//! Activity. It follows the call while it runs. Calls don't outlive dove,
+//! so a pane restored from a layout removes itself.
 
 use dove_agents::{Item, ItemId, ToolCall};
 use gpui_kit::assets::IconName;
@@ -148,18 +149,6 @@ fn label_of(call: &ToolCall) -> SharedString {
     }
 }
 
-/// What a terminal is sent to have `command` typed in but not run: one line
-/// as it is, several as one bracketed paste, so their line breaks don't run
-/// them.
-pub(crate) fn typed_command(command: &str) -> String {
-    let command = command.trim_end_matches(['\n', '\r']);
-    if command.contains('\n') {
-        format!("\u{1b}[200~{command}\u{1b}[201~")
-    } else {
-        command.to_owned()
-    }
-}
-
 impl EventEmitter<PanelEvent> for ToolOutputPanel {}
 
 impl Focusable for ToolOutputPanel {
@@ -224,17 +213,5 @@ impl Render for ToolOutputPanel {
                     .line_height(t.editor_line_height)
                     .h_full(),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::prelude::rust_2024::test;
-
-    #[test]
-    fn a_command_is_typed_in_but_not_run() {
-        assert_eq!(typed_command("cargo test\n"), "cargo test");
-        assert_eq!(typed_command("cd web &&\nnpm test"), "\u{1b}[200~cd web &&\nnpm test\u{1b}[201~");
     }
 }

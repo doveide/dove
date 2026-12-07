@@ -28,7 +28,9 @@ dove-ctl list                             # pids serving automation
 ```
 
 Commands: `key {keys}` (GPUI keystrokes, sequences separated by spaces), `type {text}`,
-`click {x,y,button?,count?,modifiers?}`, `move {x,y}`, `drag {from,to,steps?}`,
+`click {x,y,button?,count?,modifiers?}`, `move {x,y}`, `drag {from,to,steps?,hold?}` (with
+`hold` the button stays down at `to`, so later requests see the drag in progress: a screenshot,
+Esc), `release {x,y}` (the held button let go there),
 `scroll {x,y,dx?,dy}` (lines, positive down/right), `drop {x,y,paths}` (files dropped there,
 as from the file manager), `action {name,data?}` (e.g.
 `dove::OpenSettings`), `screenshot {path}`, `state` (window, focus contexts, the shown view,

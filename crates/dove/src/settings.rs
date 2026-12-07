@@ -5,8 +5,8 @@
 //! `~/Library/Application Support/dove` on macOS; under `DOVE_HOME` in a
 //! test instance, see `dove_home::config_dir`):
 //!
-//! - `settings.json`: theme, last folder, motion pace and smoothing, window
-//!   material, navigation preferences, the default agent, the recently
+//! - `settings.json`: theme, last folder, motion pace and smoothing, the
+//!   lean look's switch, navigation preferences, the recently
 //!   picked agent models, each project's run configuration and the test
 //!   commands set up for projects no test runner serves, and the desktop
 //!   dock's settings with where it was left on each monitor, the open and
@@ -27,73 +27,6 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 pub use crate::motion::Pace;
 
-/// What the window is made of.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Material {
-    /// Translucent, blurred window with glass surfaces.
-    #[default]
-    Glass,
-    /// Translucent, blurred window with lighter frosting.
-    Clear,
-    /// Opaque window.
-    Solid,
-}
-
-impl Material {
-    /// Whether the window shows the blurred desktop behind it.
-    pub fn is_translucent(self) -> bool {
-        matches!(self, Material::Glass | Material::Clear)
-    }
-
-    /// The material a window can have on this system: `self`, or Solid where
-    /// [`translucency_available`] says Glass and Clear are not.
-    pub fn on_this_system(self) -> Material {
-        if self.is_translucent() && !translucency_available() {
-            Material::Solid
-        } else {
-            self
-        }
-    }
-}
-
-/// Whether this system offers Glass and Clear. Not Windows 10: there a window
-/// over the blurred desktop lags behind the mouse while it is dragged or
-/// resized, with either of the system's blurs (acrylic or blur-behind), so
-/// dove's window is Solid whatever Material says. The setting is kept.
-pub fn translucency_available() -> bool {
-    translucent_on(windows_build())
-}
-
-/// Windows 11 is build 22000 and later; `None` is not Windows (or a Windows
-/// that didn't say), which keeps the translucent materials.
-fn translucent_on(windows_build: Option<u32>) -> bool {
-    windows_build.is_none_or(|build| build >= 22_000)
-}
-
-/// The Windows build dove runs on (19045 for Windows 10 22H2), read once.
-#[cfg(windows)]
-fn windows_build() -> Option<u32> {
-    use windows::{Wdk::System::SystemServices::RtlGetVersion, Win32::System::SystemInformation::OSVERSIONINFOW};
-
-    static BUILD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    *BUILD.get_or_init(|| {
-        let mut version = OSVERSIONINFOW {
-            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-            ..Default::default()
-        };
-        // RtlGetVersion, unlike GetVersionEx, reports the real build whatever
-        // the exe's manifest says.
-        unsafe { RtlGetVersion(&mut version) }
-            .is_ok()
-            .then_some(version.dwBuildNumber)
-    })
-}
-
-#[cfg(not(windows))]
-fn windows_build() -> Option<u32> {
-    None
-}
-
 /// How the nest (project overview) opens from its key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NestMode {
@@ -102,16 +35,6 @@ pub enum NestMode {
     Hold,
     /// Press to open, press again to close.
     Toggle,
-}
-
-/// Which dock bar items show their text label.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum DockLabels {
-    /// Only the active item.
-    #[default]
-    Active,
-    All,
-    None,
 }
 
 /// How Live Share finds teammates' doves.
@@ -145,6 +68,43 @@ pub struct LiveShareSettings {
     pub network: ShareNetwork,
 }
 
+/// Which parts of the Code view show and where its panels sit (Settings ›
+/// Layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodeLayout {
+    /// The sidebar (Files, Search, Outline); hidden, a thin strip of its
+    /// tabs stays.
+    #[serde(deserialize_with = "lenient_true")]
+    pub sidebar: bool,
+    #[serde(deserialize_with = "lenient_true")]
+    pub bottom_panel: bool,
+    #[serde(deserialize_with = "lenient_true")]
+    pub agents_panel: bool,
+    #[serde(deserialize_with = "lenient_true")]
+    pub status_bar: bool,
+    /// The bottom panel sits right of the editor instead of below it.
+    #[serde(deserialize_with = "lenient")]
+    pub bottom_right: bool,
+    /// The agents panel sits left of the editor instead of right of it.
+    #[serde(deserialize_with = "lenient")]
+    pub agents_left: bool,
+}
+
+impl Default for CodeLayout {
+    fn default() -> Self {
+        Self { sidebar: true, bottom_panel: true, agents_panel: true, status_bar: true, bottom_right: false, agents_left: false }
+    }
+}
+
+/// The shell new terminals run (Settings › Terminal › Default shell).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalShell {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// Deserialize a field, falling back to its default when the stored value is
 /// missing, of the wrong type or an unknown variant, so old or hand-edited
 /// settings never fail to load.
@@ -171,11 +131,9 @@ pub struct Settings {
     pub last_folder: Option<PathBuf>,
     #[serde(deserialize_with = "lenient")]
     pub pace: Pace,
-    #[serde(deserialize_with = "lenient")]
-    pub material: Material,
     /// Whether dove takes the lean look by itself where no graphics card
-    /// draws it (`crate::lean`): an opaque window, no motion and a steady
-    /// caret, whatever `material` and the motion settings say.
+    /// draws it (`crate::lean`): no motion and a steady caret, whatever the
+    /// motion settings say.
     #[serde(deserialize_with = "lenient_true")]
     pub lean_look: bool,
     /// Whether the nest overview is available.
@@ -183,14 +141,6 @@ pub struct Settings {
     pub nest_enabled: bool,
     #[serde(deserialize_with = "lenient")]
     pub nest_opens_as: NestMode,
-    /// Whether the files drawer starts pinned open.
-    #[serde(deserialize_with = "lenient_true")]
-    pub files_drawer_pinned: bool,
-    /// Whether path segments open folder popovers.
-    #[serde(deserialize_with = "lenient_true")]
-    pub folder_popovers: bool,
-    #[serde(deserialize_with = "lenient")]
-    pub dock_labels: DockLabels,
     /// Whether the text caret glides between positions instead of jumping.
     #[serde(deserialize_with = "lenient_true")]
     pub smooth_caret: bool,
@@ -262,6 +212,12 @@ pub struct Settings {
     /// Live Share's name and network.
     #[serde(deserialize_with = "lenient")]
     pub live_share: LiveShareSettings,
+    /// The Code view's layout preferences.
+    #[serde(deserialize_with = "lenient")]
+    pub code_layout: CodeLayout,
+    /// The shell new terminals run; `None`: the system's default.
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub terminal_shell: Option<TerminalShell>,
 }
 
 impl Default for Settings {
@@ -270,13 +226,9 @@ impl Default for Settings {
             theme: None,
             last_folder: None,
             pace: Pace::default(),
-            material: Material::default(),
             lean_look: true,
             nest_enabled: true,
             nest_opens_as: NestMode::default(),
-            files_drawer_pinned: true,
-            folder_popovers: true,
-            dock_labels: DockLabels::default(),
             smooth_caret: true,
             smooth_scroll: true,
             typing_animation: true,
@@ -296,6 +248,8 @@ impl Default for Settings {
             browser_view: None,
             language_servers: BTreeMap::new(),
             live_share: LiveShareSettings::default(),
+            code_layout: CodeLayout::default(),
+            terminal_shell: None,
         }
     }
 }
@@ -418,18 +372,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glass_and_clear_need_windows_11() {
-        assert!(!translucent_on(Some(19045)), "Windows 10 22H2");
-        assert!(!translucent_on(Some(21999)));
-        assert!(translucent_on(Some(22000)), "Windows 11 21H2");
-        assert!(translucent_on(Some(26100)));
-        assert!(translucent_on(None), "not Windows");
+    fn layout_preferences_missing_from_the_file_show_everything() {
+        let layout: CodeLayout = serde_json::from_str(r#"{"sidebar": false, "bottom_right": "yes"}"#).unwrap();
+        assert_eq!(layout, CodeLayout { sidebar: false, ..CodeLayout::default() });
     }
 
-    #[cfg(windows)]
     #[test]
-    fn reads_the_windows_build() {
-        // Windows 10's first build is 10240.
-        assert!(windows_build().is_some_and(|build| build >= 10240), "{:?}", windows_build());
+    fn settings_written_with_the_old_chrome_still_load() {
+        let old = r#"{"theme": "Light", "material": "Glass", "dock_labels": "All", "folder_popovers": false,
+            "files_drawer_pinned": false, "format_on_save": true}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(settings.theme.as_deref(), Some("Light"));
+        assert!(settings.format_on_save, "what is still a setting keeps its value");
+    }
+
+    #[test]
+    fn the_default_shell_survives_a_save_and_a_broken_one_falls_back_to_the_system_s() {
+        let chosen = TerminalShell { program: r"C:\Windows\System32\wsl.exe".into(), args: vec!["-d".into(), "Ubuntu".into()] };
+        let settings = Settings { terminal_shell: Some(chosen.clone()), ..Settings::default() };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.terminal_shell, Some(chosen));
+        let broken: Settings = serde_json::from_str(r#"{"terminal_shell": "pwsh"}"#).unwrap();
+        assert_eq!(broken.terminal_shell, None);
+        let unset = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(!unset.contains("terminal_shell"), "no choice writes nothing");
     }
 }

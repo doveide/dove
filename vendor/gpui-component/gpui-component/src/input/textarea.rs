@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, DefiniteLength, Entity, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled,
+    App, DefiniteLength, Entity, Hsla, IntoElement, RenderOnce, SharedString, StyleRefinement, Styled,
     Window, prelude::FluentBuilder as _,
 };
 
@@ -34,6 +34,10 @@ pub struct Textarea {
     context_menu_builder: Option<Rc<dyn Fn(NativeMenu, &mut Window, &mut App) -> NativeMenu>>,
 
     paste_handler: Option<Rc<dyn Fn(&gpui::ClipboardItem, &mut Window, &mut App) -> bool>>,
+
+    // dove patch (placeholder colour): the textarea's own placeholder ink,
+    // instead of the theme's muted foreground.
+    placeholder_color: Option<Hsla>,
 }
 
 impl Textarea {
@@ -86,6 +90,7 @@ impl Textarea {
             token_renderer: None,
             token_click_listener: None,
             token_hover_listener: None,
+            placeholder_color: None,
         }
     }
 
@@ -96,6 +101,13 @@ impl Textarea {
 
     pub fn appearance(mut self, appearance: bool) -> Self {
         self.appearance = appearance;
+        self
+    }
+
+    /// dove patch (placeholder colour): paint the placeholder in `color`
+    /// instead of the theme's muted foreground.
+    pub fn placeholder_color(mut self, color: Hsla) -> Self {
+        self.placeholder_color = Some(color);
         self
     }
 
@@ -204,6 +216,7 @@ impl Textarea {
             .role(self.role)
             .with_size(self.size)
             .when_some(self.height, |this, height| this.h(height))
+            .when_some(self.placeholder_color, |this, color| this.placeholder_color(color))
             .when_some(self.accessibility_id, |this, id| this.accessibility_id(id))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
             .when_some(self.context_menu_builder, |this, build| {

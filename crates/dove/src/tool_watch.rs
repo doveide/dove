@@ -17,7 +17,7 @@ use std::{
 use dove_agent::tools::{
     Watch,
     build::{BuildMirror, BuildWatch},
-    service::{FeedStatus, ServiceFeed, ServiceWatch, WeakServiceFeed},
+    service::{ServiceFeed, ServiceWatch},
 };
 use dove_build::{BuildEvent, Job, Scope};
 use gpui_kit::*;
@@ -25,19 +25,9 @@ use gpui_kit::*;
 /// How long a build waits for the UI to say which configuration to use.
 const SCOPE_WAIT: Duration = Duration::from_secs(2);
 
-/// Emits [`ServiceStarted`] for the workspaces, and knows the services the
-/// agents started (for their cards); notifies when one starts or ends.
-#[derive(Default)]
-pub struct ServiceTabs {
-    services: Vec<WeakServiceFeed>,
-}
-
-impl ServiceTabs {
-    /// The service with process id `pid`, while anything still holds it.
-    pub fn find(&self, pid: u32) -> Option<ServiceFeed> {
-        self.services.iter().filter_map(WeakServiceFeed::upgrade).find(|feed| feed.pid() == pid)
-    }
-}
+/// Emits [`ServiceStarted`] for the workspaces and the Run view's
+/// background processes.
+pub struct ServiceTabs;
 
 /// An agent started (or restarted) a service.
 pub struct ServiceStarted(pub ServiceFeed);
@@ -59,25 +49,13 @@ impl Global for ToolWatchGlobal {}
 
 fn global(cx: &mut App) -> &ToolWatchGlobal {
     if !cx.has_global::<ToolWatchGlobal>() {
-        let tabs = cx.new(|_| ServiceTabs::default());
+        let tabs = cx.new(|_| ServiceTabs);
         let (services, started) = smol::channel::unbounded::<ServiceFeed>();
         let (builds, requests) = smol::channel::unbounded::<BuildRequest>();
         let emitter = tabs.clone();
         cx.spawn(async move |cx| {
             while let Ok(feed) = started.recv().await {
-                emitter.update(cx, |tabs, cx| {
-                    tabs.services.retain(|service| service.upgrade().is_some());
-                    tabs.services.push(feed.downgrade());
-                    cx.emit(ServiceStarted(feed.clone()));
-                    cx.notify();
-                });
-                // Its card says when it ends.
-                let ended = emitter.downgrade();
-                cx.spawn(async move |cx| {
-                    smol::unblock(move || feed.wait_end()).await;
-                    let _ = ended.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
+                emitter.update(cx, |_, cx| cx.emit(ServiceStarted(feed)));
             }
         })
         .detach();
@@ -102,21 +80,6 @@ fn global(cx: &mut App) -> &ToolWatchGlobal {
 /// The emitter the workspaces subscribe to.
 pub fn service_tabs(cx: &mut App) -> Entity<ServiceTabs> {
     global(cx).tabs.clone()
-}
-
-/// Where the agent service with process id `pid` is, while anything still
-/// holds it (its session runs, or a pane shows it).
-pub fn service_status(pid: u32, cx: &App) -> Option<FeedStatus> {
-    let global = cx.try_global::<ToolWatchGlobal>()?;
-    global.tabs.read(cx).find(pid).map(|feed| feed.status())
-}
-
-/// What the agent service with process id `pid` waits for now, as its
-/// card's state: asked of the service, so a card drawn when it stopped for
-/// a person says so only while it still does.
-pub fn service_waits(pid: u32, cx: &App) -> Option<dove_agents::ServiceState> {
-    let global = cx.try_global::<ToolWatchGlobal>()?;
-    global.tabs.read(cx).find(pid).and_then(|feed| feed.waits())
 }
 
 /// What a Flock session started now gives the app to watch.

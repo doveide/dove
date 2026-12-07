@@ -60,6 +60,7 @@ impl MenuHold {
         }
     }
 
+    #[cfg(test)]
     pub fn is_menu_open(&self) -> bool {
         self.menu_open
     }

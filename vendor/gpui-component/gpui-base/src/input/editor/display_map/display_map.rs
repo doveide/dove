@@ -158,6 +158,12 @@ impl DisplayMap {
         self.fold_map.is_fold_candidate(start_line)
     }
 
+    /// dove patch (fold here): the start line of the innermost fold
+    /// candidate that holds buffer `line`.
+    pub fn fold_start_around(&self, line: usize) -> Option<usize> {
+        self.fold_map.candidate_around(line)
+    }
+
     /// Get all currently folded ranges
     #[inline]
     pub fn folded_ranges(&self) -> &[FoldRange] {

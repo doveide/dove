@@ -31,16 +31,9 @@ struct ReviewRuns(HashMap<EntityId, Entity<ReviewRun>>);
 
 impl Global for ReviewRuns {}
 
-/// The review run `session` belongs to, if it is one.
-pub fn of(session: &Entity<AgentSession>, cx: &App) -> Option<Entity<ReviewRun>> {
-    cx.try_global::<ReviewRuns>()?.0.get(&session.entity_id()).cloned()
-}
-
 /// What [`prepare`] made ready for a run.
 pub struct Prepared {
     pub pr: PrRef,
-    /// Who `gh` is signed in as (the replies are theirs).
-    pub login: String,
     pub jobs: Vec<Job>,
     /// The detached worktree of the PR's head.
     pub tree: PathBuf,
@@ -78,7 +71,7 @@ pub fn prepare(root: &Path, number: u64) -> Result<Prepared> {
     jobs::checkout(root, &tree, &head)?;
     let brief = dir.join(format!("pr-{number}-review.md"));
     std::fs::write(&brief, jobs::brief(&pr, &jobs)).context("writing the brief")?;
-    Ok(Prepared { pr, login: detail.login, jobs, tree, remote, brief })
+    Ok(Prepared { pr, jobs, tree, remote, brief })
 }
 
 /// Where the project at `root` keeps its review runs' worktrees and briefs:
@@ -98,10 +91,7 @@ fn runs_dir(root: &Path) -> PathBuf {
 
 pub struct ReviewRun {
     pub pr: PrRef,
-    pub login: String,
     pub jobs: Vec<Job>,
-    /// Jobs in the order they were pushed (their replies show in it).
-    pub pushed: Vec<usize>,
     root: PathBuf,
     tree: PathBuf,
     remote: String,
@@ -118,16 +108,14 @@ pub struct ReviewRun {
 }
 
 impl ReviewRun {
-    /// The run of `prepared` in `session`, registered so its agent block
-    /// draws it.
+    /// The run of `prepared` in `session`, kept alive as long as the
+    /// session is.
     pub fn register(root: PathBuf, prepared: Prepared, session: &Entity<AgentSession>, cx: &mut App) -> Entity<Self> {
         let run = cx.new(|cx| {
             let subscriptions = vec![cx.subscribe(session, |this: &mut Self, _, _: &crate::agents::AgentSessionEvent, cx| this.sync(cx))];
             Self {
                 pr: prepared.pr,
-                login: prepared.login,
                 jobs: prepared.jobs,
-                pushed: Vec::new(),
                 root,
                 tree: prepared.tree,
                 remote: prepared.remote,
@@ -146,16 +134,6 @@ impl ReviewRun {
         })
         .detach();
         run
-    }
-
-    /// The PR's branch, where the fixes go.
-    pub fn branch(&self) -> &str {
-        &self.pr.head
-    }
-
-    /// Jobs pushed or failed.
-    pub fn done(&self) -> usize {
-        self.jobs.iter().filter(|job| job.state.done()).count()
     }
 
     /// Follow the session: tie its workers to jobs and move each job on.
@@ -189,10 +167,10 @@ impl ReviewRun {
         }
         // The lead stopped with jobs nobody took.
         let lead_stopped = match session.status() {
-            Status::Failed(error) => Some(format!("Flock stopped: {error}")),
-            Status::Exited => Some("Flock stopped".to_string()),
+            Status::Failed(error) => Some(format!("The task stopped: {error}")),
+            Status::Exited => Some("The task stopped".to_string()),
             _ if self.started && !session.is_busy() && crate::panes::agent::flock::running_workers(session.subagents()) == 0 => {
-                Some("Flock didn't start a worker for this thread".to_string())
+                Some("No worker was started for this thread".to_string())
             }
             _ => None,
         };
@@ -256,9 +234,6 @@ impl ReviewRun {
         self.finishing = Some(cx.spawn(async move |this, cx| {
             let state = work.await;
             let _ = this.update(cx, |this, cx| {
-                if matches!(state, JobState::Pushed { .. }) {
-                    this.pushed.push(ix);
-                }
                 if let JobState::Failed(reason) = &state {
                     log::warn!("review job {} of #{}: {reason}", ix + 1, this.pr.number);
                 }

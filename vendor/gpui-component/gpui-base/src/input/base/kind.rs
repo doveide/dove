@@ -168,6 +168,12 @@ pub trait InputExtras: Default + 'static {
         None
     }
 
+    /// dove patch (debug gutter): what shows beside the circle under the
+    /// pointer on the debug lane, when anything does.
+    fn debug_lane_tooltip(&self) -> Option<&crate::input::DebugLaneTooltip> {
+        None
+    }
+
     /// Semantic-token styles for a visible range, when an LSP supplies them.
     fn semantic_token_styles(
         &self,
@@ -194,6 +200,11 @@ pub trait InputExtras: Default + 'static {
 
     /// The inline completion to paint as ghost text.
     fn inline_completion_item(&self) -> Option<&lsp_types::InlineCompletionItem> {
+        None
+    }
+
+    /// dove patch (inline hint): how the inline suggestion is drawn.
+    fn inline_completion_hint(&self) -> Option<&crate::input::InlineCompletionHint> {
         None
     }
 
@@ -475,9 +486,12 @@ pub struct EditorExtras {
     pub(crate) inline_values: DecorationCollections<crate::input::InlineValue>,
     pub(crate) debug_lane_click: Option<crate::input::DebugLaneClickHandler>,
     pub(crate) debug_lane_hover: Option<gpui::Hsla>,
+    pub(crate) debug_lane_tooltip: Option<crate::input::DebugLaneTooltip>,
     // dove patch (line backgrounds)
     pub(crate) line_backgrounds: DecorationCollections<crate::input::LineBackground>,
     pub(crate) inline_completion: InlineCompletion,
+    // dove patch (inline hint)
+    pub(crate) inline_hint: Option<crate::input::InlineCompletionHint>,
     pub(crate) context_menu_content: ContextMenuContent,
     pub(crate) hover_popover: Option<HoverPopoverState>,
     pub(crate) hover_definition: HoverDefinition,
@@ -501,8 +515,10 @@ impl Default for EditorExtras {
             inline_values: DecorationCollections::default(),
             debug_lane_click: None,
             debug_lane_hover: None,
+            debug_lane_tooltip: None,
             line_backgrounds: DecorationCollections::default(),
             inline_completion: InlineCompletion::default(),
+            inline_hint: None,
             context_menu_content: ContextMenuContent::default(),
             hover_popover: None,
             hover_definition: HoverDefinition::default(),

@@ -62,14 +62,10 @@ use crate::{
     desktop_dock::DesktopDockPage,
     lean, lsp, motion,
     panes::{PaneDeps, file_icon, home_relative},
-    settings::{self, DockLabels, Material, NestMode, Pace, Settings, ShareNetwork},
+    settings::{self, NestMode, Pace, Settings, ShareNetwork},
     theme::{Tokens, tokens},
     toolchains::{self, Toolchain},
-    first_run::{
-        KEY_LABELS,
-        keymap::{self, Keymap},
-        theme_choice::{ThemeChoice, apply_theme},
-    },
+    first_run::theme_choice::{ThemeChoice, apply_theme},
 };
 
 use self::{
@@ -87,6 +83,7 @@ pub enum SettingsPage {
     Navigation,
     DesktopDock,
     Toolchains,
+    Terminal,
     Providers,
     Models,
     Guards,
@@ -94,7 +91,7 @@ pub enum SettingsPage {
     Mcp,
 }
 
-const PAGE_COUNT: usize = 9;
+const PAGE_COUNT: usize = 10;
 
 impl SettingsPage {
     const ALL: [SettingsPage; PAGE_COUNT] = [
@@ -102,6 +99,7 @@ impl SettingsPage {
         SettingsPage::Navigation,
         SettingsPage::DesktopDock,
         SettingsPage::Toolchains,
+        SettingsPage::Terminal,
         SettingsPage::Providers,
         SettingsPage::Models,
         SettingsPage::Guards,
@@ -127,6 +125,7 @@ impl SettingsPage {
             SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => "Notifications",
             SettingsPage::DesktopDock => "Desktop dock",
             SettingsPage::Toolchains => "Toolchains",
+            SettingsPage::Terminal => "Terminal",
             SettingsPage::Providers => "Providers",
             SettingsPage::Models => "Models & roles",
             SettingsPage::Guards => "Guards",
@@ -140,7 +139,7 @@ impl SettingsPage {
             SettingsPage::Appearance => {
                 "How dove looks: its theme, what the window is made of and how it moves."
             }
-            SettingsPage::Navigation => "How you move between blocks, files and workspaces.",
+            SettingsPage::Navigation => "How you move between panes, files and workspaces.",
             SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => {
                 "Notifications when an agent needs you, finishes or fails while Dove is in the background."
             }
@@ -151,6 +150,7 @@ impl SettingsPage {
             SettingsPage::Toolchains => {
                 "Compilers, build tools, language servers and debuggers found on this machine."
             }
+            SettingsPage::Terminal => "The shell new terminals open in. The + menu still offers every shell found.",
             SettingsPage::Providers => {
                 "Where Flock gets its models. Sign in with a plan you already pay for, or add an API key. \
                  Every Flock agent shares these logins."
@@ -175,6 +175,7 @@ impl SettingsPage {
             SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => IconName::Bell,
             SettingsPage::DesktopDock => IconName::PictureInPicture2,
             SettingsPage::Toolchains => IconName::Wrench,
+            SettingsPage::Terminal => IconName::SquareTerminal,
             SettingsPage::Providers => IconName::Lock,
             SettingsPage::Models => IconName::Layers,
             SettingsPage::Guards => IconName::ShieldCheck,
@@ -200,14 +201,9 @@ pub enum SettingsSheetEvent {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Setting {
     Theme,
-    Material,
-    DockLabels,
     NestEnabled,
     NestOpensAs,
     Pace,
-    FilesDrawerPinned,
-    FolderPopovers,
-    Keymap,
     SmoothCaret,
     SmoothScroll,
     TypingAnimation,
@@ -237,13 +233,9 @@ struct RowSpec {
 /// Option labels, in the order of the value arrays below.
 /// In the order of `ThemeChoice::ALL`; the last follows the system.
 #[cfg(windows)]
-const THEME_LABELS: &[&str] = &["Dusk", "Ivory", "Match Windows"];
+const THEME_LABELS: &[&str] = &["Dark", "Light", "Match Windows"];
 #[cfg(not(windows))]
-const THEME_LABELS: &[&str] = &["Dusk", "Ivory", "Match system"];
-const MATERIALS: [Material; 3] = [Material::Glass, Material::Clear, Material::Solid];
-const MATERIAL_LABELS: &[&str] = &["Glass", "Clear", "Solid"];
-const DOCK_LABELS: [DockLabels; 3] = [DockLabels::Active, DockLabels::All, DockLabels::None];
-const DOCK_LABEL_LABELS: &[&str] = &["Active", "All", "None"];
+const THEME_LABELS: &[&str] = &["Dark", "Light", "Match system"];
 const NEST_MODES: [NestMode; 2] = [NestMode::Hold, NestMode::Toggle];
 const NEST_MODE_LABELS: &[&str] = &["Hold", "Toggle"];
 const PACES: [Pace; 3] = [Pace::Calm, Pace::Balanced, Pace::Fast];
@@ -253,23 +245,14 @@ const SHARE_NETWORK_LABELS: &[&str] = &["Public", "Local"];
 const TEAM_CONFLICT_LABELS: &[&str] = &["Coordinate", "Ask me first"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 18] = [
+static ROWS: [RowSpec; 13] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
         group: "Theme",
         title: "Theme",
-        description: "Dusk is warm charcoal, Ivory is warm light; or follow the system's light or dark.",
+        description: "Dark or light; or follow the system's light or dark.",
         control: Control::Choice(THEME_LABELS),
-    },
-    RowSpec {
-        setting: Setting::Material,
-        page: SettingsPage::Appearance,
-        group: "Window",
-        title: "Material",
-        description: "Glass shows the blurred desktop through the window, Clear frosts it lighter, \
-            Solid is opaque. Applies on next launch.",
-        control: Control::Choice(MATERIAL_LABELS),
     },
     RowSpec {
         setting: Setting::SmoothCaret,
@@ -302,24 +285,16 @@ static ROWS: [RowSpec; 18] = [
         page: SettingsPage::Appearance,
         group: "Graphics",
         title: "Lean look",
-        description: "Without a graphics card: an opaque window, no motion and a caret that does not blink, \
-            whatever Material and Motion say. Applies on next launch.",
+        description: "Without a graphics card: no motion and a caret that does not blink, \
+            whatever Motion says. Applies on next launch.",
         control: Control::Switch,
-    },
-    RowSpec {
-        setting: Setting::DockLabels,
-        page: SettingsPage::Navigation,
-        group: "Dock",
-        title: "Labels",
-        description: "Name the active block, every block, or none.",
-        control: Control::Choice(DOCK_LABEL_LABELS),
     },
     RowSpec {
         setting: Setting::NestEnabled,
         page: SettingsPage::Navigation,
         group: "Overview",
-        title: "Nest overview",
-        description: "Zoom out to every block in the workspace as cards, to jump or rearrange fast.",
+        title: "All panes",
+        description: "Zoom out to every open pane in the workspace as cards, to jump fast.",
         control: Control::Switch,
     },
     RowSpec {
@@ -337,31 +312,6 @@ static ROWS: [RowSpec; 18] = [
         title: "Pace",
         description: "How fast motion runs. Calm slows every animation down, Fast cuts them to 80 ms.",
         control: Control::Choice(PACE_LABELS),
-    },
-    RowSpec {
-        setting: Setting::FilesDrawerPinned,
-        page: SettingsPage::Navigation,
-        group: "Files",
-        title: "Pin the files drawer at launch",
-        description: concat!("Start with the tree docked on the left. ", crate::actions::secondary_name!(), "+B still hides it."),
-        control: Control::Switch,
-    },
-    RowSpec {
-        setting: Setting::FolderPopovers,
-        page: SettingsPage::Navigation,
-        group: "Files",
-        title: "Folder popovers in the path",
-        description: "Click any folder in the path bar to browse it in place.",
-        control: Control::Switch,
-    },
-    RowSpec {
-        setting: Setting::Keymap,
-        page: SettingsPage::Navigation,
-        group: "Keyboard",
-        title: "Keys",
-        description: "Start from shortcuts you know: on top of dove's own, VS Code's, JetBrains' \
-            or Vim's window keys. Switches at once.",
-        control: Control::Choice(&KEY_LABELS),
     },
     RowSpec {
         setting: Setting::OpenProblemsOnFailure,
@@ -902,6 +852,13 @@ impl SettingsSheet {
         cx.notify();
     }
 
+    /// Open Providers and start connecting `provider` there: its sign-in,
+    /// or with `key` its API key field.
+    pub fn connect(&mut self, provider: &str, key: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(SettingsPage::Providers, window, cx);
+        self.providers.update(cx, |providers, cx| providers.connect(provider, key, cx));
+    }
+
     /// Read the data a page shows when it opens.
     fn page_opened(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         match page {
@@ -913,6 +870,7 @@ impl SettingsSheet {
                 self.guards.update(cx, |page, cx| page.reload(root, cx))
             }
             SettingsPage::Mcp => self.refresh_mcp_auth(cx),
+            SettingsPage::Terminal => self.wait_for_shells(cx),
             _ => {}
         }
     }
@@ -1292,6 +1250,7 @@ impl SettingsSheet {
             (SettingsPage::Models, true),
             (SettingsPage::DesktopDock, true),
             (SettingsPage::Guards, true),
+            (SettingsPage::Terminal, true),
             (SettingsPage::Mcp, self.mcp_matches.is_empty()),
         ];
         for (page, none) in listed {
@@ -1344,24 +1303,13 @@ impl SettingsSheet {
                 apply_theme(choice.resolve(cx.window_appearance()), cx);
                 stored.theme = Some(choice.setting().to_string());
             }
-            Setting::Material => stored.material = MATERIALS[index],
-            Setting::DockLabels => stored.dock_labels = DOCK_LABELS[index],
             Setting::NestOpensAs => stored.nest_opens_as = NEST_MODES[index],
             Setting::Pace => {
                 motion::set_pace(PACES[index], cx);
                 stored.pace = PACES[index];
             }
             Setting::ShareNetwork => stored.live_share.network = SHARE_NETWORKS[index],
-            Setting::Keymap => {
-                // `from` is what is bound now: the value on disk, not the
-                // sheet's cached copy, which first run may have changed.
-                let to = Keymap::ALL[index];
-                keymap::switch(stored.keymap, to, cx);
-                stored.keymap = to;
-            }
             Setting::NestEnabled
-            | Setting::FilesDrawerPinned
-            | Setting::FolderPopovers
             | Setting::SmoothCaret
             | Setting::SmoothScroll
             | Setting::TypingAnimation
@@ -1376,8 +1324,6 @@ impl SettingsSheet {
     fn flip(&mut self, setting: Setting, cx: &mut Context<Self>) {
         self.update_settings(cx, |stored, _| match setting {
             Setting::NestEnabled => stored.nest_enabled = !stored.nest_enabled,
-            Setting::FilesDrawerPinned => stored.files_drawer_pinned = !stored.files_drawer_pinned,
-            Setting::FolderPopovers => stored.folder_popovers = !stored.folder_popovers,
             Setting::SmoothCaret => stored.smooth_caret = !stored.smooth_caret,
             Setting::SmoothScroll => stored.smooth_scroll = !stored.smooth_scroll,
             Setting::TypingAnimation => stored.typing_animation = !stored.typing_animation,
@@ -1386,12 +1332,9 @@ impl SettingsSheet {
             Setting::FormatOnSave => stored.format_on_save = !stored.format_on_save,
             Setting::ResumeInterrupted => stored.resume_interrupted_agents = !stored.resume_interrupted_agents,
             Setting::Theme
-            | Setting::Material
-            | Setting::DockLabels
             | Setting::NestOpensAs
             | Setting::Pace
             | Setting::ShareNetwork
-            | Setting::Keymap
             | Setting::TeamAskFirst => {}
         });
     }
@@ -1403,16 +1346,11 @@ impl SettingsSheet {
             Setting::Theme => ThemeChoice::ALL
                 .iter()
                 .position(|choice| *choice == ThemeChoice::from_setting(s.theme.as_deref())),
-            Setting::Material => MATERIALS.iter().position(|m| *m == s.material.on_this_system()),
-            Setting::DockLabels => DOCK_LABELS.iter().position(|l| *l == s.dock_labels),
             Setting::NestOpensAs => NEST_MODES.iter().position(|m| *m == s.nest_opens_as),
             Setting::Pace => PACES.iter().position(|p| *p == motion::pace(cx)),
             Setting::ShareNetwork => SHARE_NETWORKS.iter().position(|n| *n == s.live_share.network),
             Setting::TeamAskFirst => Some(usize::from(self.team_ask_first)),
-            Setting::Keymap => Keymap::ALL.iter().position(|k| *k == s.keymap),
             Setting::NestEnabled
-            | Setting::FilesDrawerPinned
-            | Setting::FolderPopovers
             | Setting::SmoothCaret
             | Setting::SmoothScroll
             | Setting::TypingAnimation
@@ -1428,8 +1366,6 @@ impl SettingsSheet {
         let s = &self.settings;
         match setting {
             Setting::NestEnabled => s.nest_enabled,
-            Setting::FilesDrawerPinned => s.files_drawer_pinned,
-            Setting::FolderPopovers => s.folder_popovers,
             Setting::SmoothCaret => s.smooth_caret,
             Setting::SmoothScroll => s.smooth_scroll,
             Setting::TypingAnimation => s.typing_animation,
@@ -1438,22 +1374,17 @@ impl SettingsSheet {
             Setting::FormatOnSave => s.format_on_save,
             Setting::ResumeInterrupted => s.resume_interrupted_agents,
             Setting::Theme
-            | Setting::Material
-            | Setting::DockLabels
             | Setting::NestOpensAs
             | Setting::Pace
             | Setting::ShareNetwork
-            | Setting::Keymap
             | Setting::TeamAskFirst => false,
         }
     }
 
-    /// Whether a row can be changed: "Opens as" needs the nest overview on,
-    /// and Material a system with Glass and Clear (not Windows 10).
+    /// Whether a row can be changed: "Opens as" needs the nest overview on.
     fn row_enabled(&self, setting: Setting) -> bool {
         match setting {
             Setting::NestOpensAs => self.settings.nest_enabled,
-            Setting::Material => settings::translucency_available(),
             _ => true,
         }
     }
@@ -1779,6 +1710,8 @@ impl SettingsSheet {
             } else {
                 content.child(page_status("No MCP server is set up yet.", false, t))
             };
+        } else if self.page == SettingsPage::Terminal {
+            content = content.child(self.render_shells(&mut index, t, cx));
         } else {
             let rows = self.page_rows();
             if self.page == SettingsPage::LiveShare {
@@ -1902,6 +1835,92 @@ impl SettingsSheet {
         section(section_label("You", t), card(t).child(self.enter(row, index, cx)))
     }
 
+    /// Terminal lists the shells this PC has. The search takes a moment,
+    /// once; until it is done, look again shortly.
+    fn wait_for_shells(&mut self, cx: &mut Context<Self>) {
+        if !crate::panes::terminal::shells_found().is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            // Ten seconds at most; the page says it is still looking.
+            for _ in 0..100 {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if !crate::panes::terminal::shells_found().is_empty() {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+
+    /// Terminal › Default shell: the shells found, in the order found, the
+    /// one new terminals run ticked (the system's default until one is
+    /// chosen). A click chooses another.
+    fn render_shells(&self, index: &mut usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let shells = crate::panes::terminal::shells_found();
+        if shells.is_empty() {
+            return page_status("Looking for shells…", true, t).into_any_element();
+        }
+        let ticked = self
+            .settings
+            .terminal_shell
+            .as_ref()
+            .and_then(|chosen| shells.iter().position(|shell| shell.program == chosen.program && shell.args == chosen.args))
+            .unwrap_or(0);
+        let last = shells.len() - 1;
+        let mut list = card(t);
+        for (ix, shell) in shells.into_iter().enumerate() {
+            let command: SharedString = std::iter::once(shell.program.as_str())
+                .chain(shell.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .into();
+            let title = h_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_size(px(ROW_TITLE_SIZE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.text)
+                        .child(shell.name.clone()),
+                )
+                .when(ix == 0, |title| title.child(div().text_size(t.row_size).text_color(t.text_muted).child("system default")));
+            let row = h_flex()
+                .id(ElementId::NamedInteger("settings-shell".into(), ix as u64))
+                .w_full()
+                .gap(px(20.))
+                .py(px(12.))
+                .px(px(16.))
+                .items_center()
+                .when(ix != last, |row| row.border_b_1().border_color(t.border))
+                .when(ix != ticked, |row| row.cursor_pointer().hover(|style| style.bg(t.veil(0x08))))
+                .child(
+                    v_flex().flex_1().min_w_0().gap(px(3.)).child(title).child(
+                        div()
+                            .text_size(t.row_size)
+                            .line_height(px(18.))
+                            .text_color(t.text_muted)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(command),
+                    ),
+                )
+                .when(ix == ticked, |row| row.child(Icon::new(IconName::Check).size(px(16.)).text_color(t.accent)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_shell(&shell, cx)));
+            list = list.child(self.enter(row, index, cx));
+        }
+        section(section_label("Default shell", t), list)
+    }
+
+    /// New terminals run `shell` from now on.
+    fn choose_shell(&mut self, shell: &crate::panes::terminal::Shell, cx: &mut Context<Self>) {
+        let chosen = settings::TerminalShell { program: shell.program.clone(), args: shell.args.clone() };
+        crate::panes::terminal::set_default_shell(Some(chosen.clone()));
+        self.update_settings(cx, |stored, _| stored.terminal_shell = Some(chosen));
+    }
+
     /// Cards of `rows` (indices into `ROWS`), one per consecutive group.
     fn render_groups(
         &self,
@@ -1938,7 +1957,7 @@ impl SettingsSheet {
     fn render_row(&self, ix: usize, last: bool, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let spec = &ROWS[ix];
         let enabled = self.row_enabled(spec.setting);
-        let held = held_by_system(spec.setting).or_else(|| held_by_lean(spec.setting).filter(|_| lean::is_on(cx)));
+        let held = held_by_lean(spec.setting).filter(|_| lean::is_on(cx));
         let control = match spec.control {
             Control::Choice(labels) => self
                 .render_choice(ix, labels, enabled, t, cx)
@@ -2571,19 +2590,11 @@ fn team_ask_first() -> bool {
     dove_agents::native::agent_dir().is_some_and(|dir| dove_agent::guards::team_ask_first(&dir))
 }
 
-/// What a row says when the system holds its setting: Material is Solid on
-/// Windows 10 (`Material::on_this_system`), and can't be changed there.
-fn held_by_system(setting: Setting) -> Option<&'static str> {
-    (setting == Setting::Material && !settings::translucency_available())
-        .then_some("Solid on Windows 10: a blurred window lags behind the mouse there while you move it.")
-}
-
 /// What a row says while the lean look (`crate::lean`) holds its setting:
-/// the window opaque and nothing moving, whatever the setting says. The
-/// setting can still be changed, for a session without the lean look.
+/// nothing moving, whatever the setting says. The setting can still be
+/// changed, for a session without the lean look.
 fn held_by_lean(setting: Setting) -> Option<&'static str> {
     match setting {
-        Setting::Material => Some("The lean look keeps the window Solid for now (Graphics, below)."),
         Setting::SmoothCaret | Setting::SmoothScroll | Setting::TypingAnimation => {
             Some("Off for now: the lean look holds all motion (Graphics, below).")
         }
@@ -2885,14 +2896,6 @@ mod tests {
 
     fn remote(signed_in: bool, status: Option<McpStatus>) -> McpServerAuth {
         McpServerAuth { name: "apollo".into(), url: Some("https://mcp.apollo.io/mcp".into()), signed_in, status, needs_approval: None }
-    }
-
-    #[test]
-    fn the_keys_row_offers_every_preset_in_order() {
-        let row = ROWS.iter().find(|row| row.setting == Setting::Keymap).expect("a Keys row");
-        let Control::Choice(labels) = row.control else { panic!("Keys is a choice") };
-        let presets: Vec<&str> = Keymap::ALL.iter().map(|keymap| keymap.label()).collect();
-        assert_eq!(labels, presets.as_slice());
     }
 
     #[test]

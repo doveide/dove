@@ -3,8 +3,8 @@
 //! primitives for the renderer.
 //!
 //! Text is measured through [`Measure`], so the layout runs (and is tested)
-//! without a window. Sizes follow the diagram card of the Flock v2 frame
-//! (FigCraft 29737): 12px mono labels with 10.5px captions in nodes padded
+//! without a window. Sizes match the chat's code blocks: 12px mono labels
+//! with 10.5px captions in nodes padded
 //! 7/12, 56px between ranks left to right, and edges that start 6px from a
 //! node and end in a chevron about 10px before the next.
 

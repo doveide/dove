@@ -70,14 +70,6 @@ impl Job {
             None => name.to_owned(),
         }
     }
-
-    /// The thread's first comment, its first line in quotes:
-    /// `“Read the setting once, not on every edit.”`.
-    pub fn quote(&self) -> String {
-        let first = self.thread.comments.first().map_or("", |comment| comment.body.as_str());
-        let line = first.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-        format!("\u{201c}{}\u{201d}", clip(line, 90))
-    }
 }
 
 /// `text` cut to `max` characters, with an ellipsis.
@@ -438,7 +430,6 @@ mod tests {
         assert!(jobs.iter().all(|job| job.state == JobState::Queued));
         assert_eq!(jobs[0].place(), "gutter.rs:38");
         assert_eq!(jobs[0].author(), "jonas");
-        assert_eq!(jobs[1].quote(), "\u{201c}The project file should win over the user setting.\u{201d}");
     }
 
     #[test]

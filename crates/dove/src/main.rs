@@ -35,6 +35,8 @@ mod fuzzy;
 mod github;
 mod guards;
 mod history;
+mod kit;
+mod pages;
 mod lean;
 mod live_share;
 mod lsp;
@@ -47,8 +49,10 @@ mod projects;
 mod remote;
 mod settings;
 mod settings_sheet;
+mod shell;
 #[cfg(target_os = "macos")]
 mod shell_env;
+mod tasks;
 mod theme;
 mod tool_watch;
 mod toolchains;
@@ -182,8 +186,6 @@ fn main() {
             (projects::model::OpenSet::new(folder.unwrap_or_else(|| fallback.clone())), false)
         }
     };
-    // Solid on Windows 10 whatever the setting says (`Material::on_this_system`).
-    let material = settings.material.on_this_system();
     let pace = settings.pace;
     // The crash that ended dove last time, said once in the first window.
     let last_crash = crash::take_last();
@@ -210,7 +212,7 @@ fn main() {
             automation::force_reduced_motion(cx);
             // A stored "System" theme follows the system's light or dark.
             let theme_id = first_run::theme_choice::startup_theme(settings.theme.as_deref(), cx);
-            theme::init(theme_id, material, cx);
+            theme::init(theme_id, cx);
             // Before any settings sheet: it reads the store when built.
             agents::AgentStore::init(cx);
             // The saved Flock flows (the composer's chip) and their triggers.
@@ -225,6 +227,7 @@ fn main() {
             remote::init(cx);
             live_share::init(cx);
             panes::debug::init(cx);
+            panes::file::init(cx);
             // After every key binding: the menu items show their shortcuts.
             app_menu::install(cx);
 

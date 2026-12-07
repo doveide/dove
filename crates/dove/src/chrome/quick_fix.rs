@@ -1,15 +1,19 @@
-//! The quick-fix popover: the glass menu under a squiggle with the
-//! language server's fixes for it, and "Explain with the agent" last.
+//! The quick-fix menu ("Editor · more interactions", Quick fix): under the
+//! line with a problem, the problem as its bold first line, the language
+//! server's fixes, then "Fix with AI", "Wait for Worker" while an agent is
+//! working on the file, and "Ignore on this line" where the language has a
+//! way to say so. The same card and rows as every drawn menu (`kit::menu`).
 //!
-//! Opened from a file pane (Ctrl+., the inline diagnostic pill, or Show
-//! code actions). It reads the problem under the cursor from the problems
-//! store, asks the file's server for code actions there, applies the one
-//! picked, or starts the default agent on the problem with its code.
+//! Opened from a file pane (Ctrl+., the lightbulb, the inline diagnostic
+//! pill, or Show code actions). It reads the problem under the cursor from
+//! the problems store, asks the file's server for code actions there and
+//! applies the one picked; the AI rows go back to the pane as events.
 
 use std::{
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -26,19 +30,17 @@ use gpui_kit::*;
 
 use crate::{
     chrome::floating::{self, Afloat},
+    kit::Role,
     lsp::LspDocument,
     motion,
     panes::{
-        agent::code_context::{self, Part},
+        agent::code_context::Part,
         problems,
     },
     theme::{Tokens, tokens},
-    workspace::Workspace,
 };
 
-const WIDTH: f32 = 400.;
-const HEADER_HEIGHT: f32 = 28.;
-const ROW_HEIGHT: f32 = 34.;
+const WIDTH: f32 = 330.;
 /// The most fixes listed.
 const MAX_ACTIONS: usize = 8;
 const FADE_IN: Duration = Duration::from_millis(120);
@@ -68,23 +70,60 @@ pub struct QuickFixRequest {
     /// The fence language for the code ("cpp").
     pub language: &'static str,
     pub doc: Option<Rc<LspDocument>>,
-    pub workspace: WeakEntity<Workspace>,
+}
+
+/// An agent working on the file right now, for "Wait for Worker".
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkingAgent {
+    pub role: Role,
+    /// The runtime's name for it.
+    pub agent: Arc<str>,
+    /// What it is doing ("editing gutter.rs"), for "it's editing gutter.rs
+    /// now".
+    pub activity: Option<SharedString>,
 }
 
 pub enum QuickFixEvent {
-    /// Closed; `refocus` when the editor should get focus back (not after
-    /// an agent was started).
+    /// Closed; `refocus` when the editor should get focus back.
     Dismissed { refocus: bool },
+    /// Fix with AI: change 0-based `lines` by `instruction`, in place.
+    FixWithAi { lines: Range<usize>, instruction: String },
+    /// Wait for the agent: leave the problem on 0-based `line` to it.
+    Wait { agent: WorkingAgent, line: usize, message: SharedString },
+}
+
+/// A row of the menu, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    /// The server's fix at this index.
+    Action(usize),
+    FixWithAi,
+    Wait,
+    Ignore,
+}
+
+/// How a language says "ignore this problem on this line".
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ignore {
+    /// What is written: on its own line above (indented like the line), or
+    /// at the end of the line.
+    text: String,
+    above: bool,
+    /// The muted hint after the row's label ("#[allow]").
+    hint: &'static str,
 }
 
 pub struct QuickFix {
     focus_handle: FocusHandle,
     request: QuickFixRequest,
     target: Option<Target>,
-    /// "clangd" in the header.
-    source: SharedString,
     actions: Vec<lsp::CodeAction>,
-    /// Over the actions, then the explain row.
+    /// Fix with AI is offered (the file pane takes it).
+    ai: bool,
+    /// The agent working on the file, for Wait.
+    agent: Option<WorkingAgent>,
+    ignore: Option<Ignore>,
+    /// Over `rows()`.
     highlight: usize,
     /// Window coordinates of the popover's top left.
     anchor: Point<Pixels>,
@@ -102,8 +141,9 @@ impl Focusable for QuickFix {
 }
 
 impl QuickFix {
-    /// A popover for the problem under the editor's cursor (or the
-    /// selection when there is none). It takes focus.
+    /// A menu for the problem under the editor's cursor (or the selection
+    /// when there is none), under its line from the gutter's edge. It takes
+    /// focus.
     pub fn new(request: QuickFixRequest, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let target = target_at(&request.path, &request.editor, cx);
         let (rope, range, anchor) = {
@@ -113,21 +153,19 @@ impl QuickFix {
                 .as_ref()
                 .map(|target| target.range.clone())
                 .unwrap_or_else(|| editor.selected_range());
+            let row = rope.offset_to_point(range.start).row;
+            let line_start = rope.line_start_offset(row);
             // Off screen (scrolled away): the editor's top left.
             let bounds = editor
-                .range_to_bounds(&range)
-                .or_else(|| editor.range_to_bounds(&(range.start..range.start)))
+                .range_to_bounds(&(line_start..line_start))
                 .unwrap_or_else(|| Bounds::new(editor.input_bounds().origin, size(px(0.), px(0.))));
-            // The rows' text lines up just right of the squiggle's start.
-            (rope, range, point(bounds.left() - px(10.), bounds.bottom() + px(4.)))
+            // The card starts 24px into the gutter (33 left of the code),
+            // 2px under the line.
+            (rope, range, point(bounds.left() - px(33.), bounds.bottom() + px(2.)))
         };
-        let server = request.doc.as_ref().and_then(|doc| doc.server_name(cx));
-        let source = match (&target, server) {
-            (Some(target), Some(server)) if target.source == "build" => server,
-            (Some(target), _) => target.source,
-            (None, Some(server)) => server,
-            (None, None) => "dove",
-        };
+        let ignore = target
+            .as_ref()
+            .and_then(|target| ignore_for(request.language, target.source, target.code.as_deref()));
         let fetch = request.doc.as_ref().map(|doc| {
             let actions = doc.code_actions(&rope, range, cx);
             cx.spawn(async move |this, cx| {
@@ -151,8 +189,10 @@ impl QuickFix {
             focus_handle,
             request,
             target,
-            source: SharedString::new_static(source),
             actions: Vec::new(),
+            ai: false,
+            agent: None,
+            ignore,
             highlight: 0,
             anchor,
             closed: false,
@@ -161,12 +201,30 @@ impl QuickFix {
         }
     }
 
+    /// Offer Fix with AI, and Wait for `agent` when one is working on the
+    /// file; the pane that opened the menu takes their events.
+    pub fn offer(&mut self, agent: Option<WorkingAgent>, cx: &mut Context<Self>) {
+        self.ai = true;
+        self.agent = agent.filter(|_| self.target.is_some());
+        cx.notify();
+    }
+
     pub fn anchor(&self) -> Point<Pixels> {
         self.anchor
     }
 
-    fn rows(&self) -> usize {
-        self.actions.len() + 1
+    fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = (0..self.actions.len()).map(Row::Action).collect();
+        if self.ai {
+            rows.push(Row::FixWithAi);
+        }
+        if self.agent.is_some() {
+            rows.push(Row::Wait);
+        }
+        if self.ignore.is_some() {
+            rows.push(Row::Ignore);
+        }
+        rows
     }
 
     fn dismiss(&mut self, refocus: bool, cx: &mut Context<Self>) {
@@ -177,13 +235,32 @@ impl QuickFix {
         cx.emit(QuickFixEvent::Dismissed { refocus });
     }
 
-    fn activate(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         if self.closed {
             return;
         }
-        match self.actions.get(row).cloned() {
-            Some(action) => self.apply(action, cx),
-            None => self.explain(window, cx),
+        match row {
+            Row::Action(ix) => {
+                if let Some(action) = self.actions.get(ix).cloned() {
+                    self.apply(action, cx);
+                }
+            }
+            Row::FixWithAi => {
+                let (lines, instruction) = self.fix_instruction(cx);
+                cx.emit(QuickFixEvent::FixWithAi { lines, instruction });
+                self.dismiss(false, cx);
+            }
+            Row::Wait => {
+                if let (Some(agent), Some(target)) = (self.agent.clone(), self.target.as_ref()) {
+                    let event = QuickFixEvent::Wait { agent, line: target.line as usize - 1, message: target.message.clone() };
+                    cx.emit(event);
+                }
+                self.dismiss(true, cx);
+            }
+            Row::Ignore => {
+                self.write_ignore(window, cx);
+                self.dismiss(true, cx);
+            }
         }
     }
 
@@ -202,101 +279,131 @@ impl QuickFix {
         self.dismiss(true, cx);
     }
 
-    /// Start the default agent on the problem and its code.
-    fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.prompt(cx);
-        let workspace = self.request.workspace.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = workspace.update(cx, |workspace, cx| workspace.ask_agent(prompt, window, cx));
-        });
-        self.dismiss(false, cx);
-    }
-
-    fn prompt(&self, cx: &App) -> String {
+    /// The lines to fix and what the model is told: the problem with its
+    /// source and code, or the selection without one.
+    fn fix_instruction(&self, cx: &App) -> (Range<usize>, String) {
         let editor = self.request.editor.read(cx);
         let rope = editor.text();
-        let place = &self.request.place;
-        let (first_row, last_row, intro) = match &self.target {
+        match &self.target {
             Some(target) => {
-                let row = target.line.saturating_sub(1) as usize;
-                let at = if target.col > 0 {
-                    format!("{place}:{}:{}", target.line, target.col)
-                } else {
-                    format!("{place}:{}", target.line)
-                };
+                let row = target.line as usize - 1;
                 let code = target.code.as_deref().map(|code| format!(" {code}")).unwrap_or_default();
-                let intro = format!(
-                    "Explain this {}{code} from {} at `{at}` and how to fix it:\n\n> {}\n",
+                let place = &self.request.place;
+                let at = if target.col > 0 { format!("{place}:{}:{}", target.line, target.col) } else { format!("{place}:{}", target.line) };
+                let instruction = format!(
+                    "Fix this {}{code} from {} at `{at}`: {}",
                     target.severity.label(),
                     target.source,
-                    target.message.replace('\n', "\n> "),
+                    target.message
                 );
-                (row, row, intro)
+                (row..row + 1, instruction)
             }
             None => {
-                let start = rope.offset_to_point(editor.selected_range().start).row;
-                let end = rope.offset_to_point(editor.selected_range().end).row;
-                (start, end, format!("Explain this code from `{place}:{}`:\n", start + 1))
+                let first = rope.offset_to_point(editor.selected_range().start).row;
+                let last = rope.offset_to_point(editor.selected_range().end).row;
+                (first..last + 1, "Fix what is wrong with these lines".to_string())
             }
+        }
+    }
+
+    /// Ignore on this line: the language's marker above the line or at its
+    /// end.
+    fn write_ignore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(ignore), Some(target)) = (self.ignore.clone(), self.target.as_ref()) else {
+            return;
         };
-        code_context::text(&[Part::Text(intro), code_lines(rope, first_row, last_row, place, self.request.language)])
+        let row = target.line as usize - 1;
+        self.request.editor.update(cx, |editor, cx| {
+            let rope = editor.text().clone();
+            let (at, text) = if ignore.above {
+                let line = rope.slice_line(row).to_string();
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                (rope.line_start_offset(row), format!("{indent}{}\n", ignore.text))
+            } else {
+                (rope.line_end_offset(row), format!("  {}", ignore.text))
+            };
+            editor.set_selected_range(at..at, cx);
+            editor.replace(text, window, cx);
+        });
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.rows();
+        let count = rows.len().max(1);
         match event.keystroke.key.as_str() {
             "escape" => self.dismiss(true, cx),
             "down" => {
-                self.highlight = (self.highlight + 1) % rows;
+                self.highlight = (self.highlight + 1) % count;
                 cx.notify();
             }
             "up" => {
-                self.highlight = (self.highlight + rows - 1) % rows;
+                self.highlight = (self.highlight + count - 1) % count;
                 cx.notify();
             }
-            "enter" => self.activate(self.highlight, window, cx),
-            "tab" => self.explain(window, cx),
+            "enter" => {
+                if let Some(row) = rows.get(self.highlight) {
+                    self.activate(*row, window, cx);
+                }
+            }
+            "tab" if self.ai => self.activate(Row::FixWithAi, window, cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
-    fn render_row(
-        &self,
-        row: usize,
-        icon: IconName,
-        title: SharedString,
-        key: Option<&'static str>,
-        t: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let highlighted = self.highlight == row;
-        let fix = row < self.actions.len();
-        let icon_color = if highlighted && fix { t.accent } else { t.text_secondary };
+    fn render_row(&self, ix: usize, row: Row, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let highlighted = self.highlight == ix;
+        let (icon, icon_size, icon_color, label, label_color, hint): (Option<IconName>, f32, Hsla, SharedString, Hsla, Option<SharedString>) =
+            match row {
+                Row::Action(action) => {
+                    let title = self.actions.get(action).map(|action| action.title.clone()).unwrap_or_default();
+                    (Some(IconName::WandSparkles), 14., t.text_secondary, title.into(), t.text, None)
+                }
+                Row::FixWithAi => (Some(IconName::Sparkles), 13., t.purple, "Fix with AI".into(), t.purple, None),
+                Row::Wait => {
+                    let agent = self.agent.as_ref();
+                    let role = agent.map_or(Role::Worker, |agent| agent.role);
+                    let hint = agent.and_then(|agent| agent.activity.as_ref()).map(|activity| format!("it's {} now", lower_first(activity)));
+                    let label = format!("Wait for {}", role.label());
+                    (Some(role.icon()), if role == Role::Worker { 13. } else { 15. }, role.color(t), label.into(), t.text, hint.map(Into::into))
+                }
+                Row::Ignore => {
+                    let hint = self.ignore.as_ref().map(|ignore| SharedString::new_static(ignore.hint));
+                    (None, 14., t.text_secondary, "Ignore on this line".into(), t.text, hint)
+                }
+            };
         h_flex()
-            .id(("quick-fix-row", row))
+            .id(("quick-fix-row", ix))
             .w_full()
             .flex_none()
-            .h(px(ROW_HEIGHT))
-            .px(px(10.))
-            .gap(px(8.))
-            .rounded(px(8.))
+            .h(px(26.))
+            .px(px(9.))
+            .gap(px(9.))
+            .rounded(px(6.))
             .cursor_pointer()
-            .when(highlighted, |this| this.bg(t.accent_tint))
-            .child(Icon::new(icon).size(px(14.)).text_color(icon_color))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(t.text)
-                    .child(title),
-            )
+            .when(highlighted, |this| this.bg(t.veil(0x17)))
+            .child(match icon {
+                Some(icon) => Icon::new(icon).flex_none().size(px(icon_size)).text_color(icon_color).into_any_element(),
+                None => div().flex_none().w(px(14.)).into_any_element(),
+            })
+            .child(div().flex_none().text_size(px(12.5)).text_color(label_color).whitespace_nowrap().child(label))
+            .when_some(hint, |this, hint| {
+                this.child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(hint))
+            })
             .child(div().flex_1())
-            .when_some(key, |this, key| this.child(kbd(t).child(key)))
+            .when(highlighted, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(11.))
+                        .text_color(t.text_muted)
+                        .child("Enter"),
+                )
+            })
             .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                if *hovering && this.highlight != row {
-                    this.highlight = row;
+                if *hovering && this.highlight != ix {
+                    this.highlight = ix;
                     cx.notify();
                 }
             }))
@@ -311,43 +418,66 @@ impl QuickFix {
 impl Render for QuickFix {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
+        let (icon, color, title) = match &self.target {
+            Some(target) => {
+                let color = match target.severity {
+                    Severity::Error => t.red,
+                    Severity::Warning => t.yellow,
+                    _ => t.text_secondary,
+                };
+                (IconName::TriangleAlert, color, SharedString::from(crate::chrome::hover_card::problem_title(&target.message)))
+            }
+            None => (IconName::Lightbulb, t.yellow, SharedString::new_static("Code actions")),
+        };
         let header = h_flex()
             .w_full()
             .flex_none()
-            .h(px(HEADER_HEIGHT))
-            .px(px(8.))
+            .h(px(26.))
+            .pt(px(6.))
+            .pb(px(5.))
+            .px(px(9.))
             .gap(px(7.))
-            .child(Icon::new(IconName::Lightbulb).size(px(14.)).text_color(t.warning))
+            .child(Icon::new(icon).flex_none().size(px(12.)).text_color(color))
             .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_muted)
-                    .child("Quick fix"),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(t.line_number)
-                    .child(self.source.clone()),
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .child(title),
             );
-
-        let explain_row = self.actions.len();
-        let mut rows: Vec<AnyElement> = Vec::with_capacity(self.rows());
-        for (ix, action) in self.actions.iter().enumerate() {
-            let key = (ix == self.highlight).then_some("↵");
-            let title = SharedString::from(action.title.clone());
-            rows.push(self.render_row(ix, IconName::WandSparkles, title, key, &t, cx));
+        let rows = self.rows();
+        let mut children: Vec<AnyElement> = Vec::with_capacity(rows.len() + 1);
+        for (ix, row) in rows.iter().enumerate() {
+            if *row == Row::Ignore && ix > 0 {
+                children.push(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(9.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .child(div().w_full().h(px(1.)).bg(t.veil(0x14)))
+                        .into_any_element(),
+                );
+            }
+            children.push(self.render_row(ix, *row, &t, cx));
         }
-        rows.push(self.render_row(
-            explain_row,
-            IconName::Sparkles,
-            SharedString::new_static("Explain with the agent"),
-            Some("Tab"),
-            &t,
-            cx,
-        ));
+        if rows.is_empty() {
+            children.push(
+                div()
+                    .h(px(26.))
+                    .px(px(9.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.5))
+                    .text_color(t.text_muted)
+                    .child("No fixes here")
+                    .into_any_element(),
+            );
+        }
 
         let fade = motion::duration(FADE_IN, cx);
         v_flex()
@@ -355,21 +485,20 @@ impl Render for QuickFix {
             .key_context("DoveQuickFix")
             .track_focus(&self.focus_handle)
             .w(px(WIDTH))
-            .p(px(6.))
+            .p(px(5.))
             .gap(px(1.))
-            .rounded(t.radius_popover)
-            .backdrop_blur(t.popover_blur)
-            .bg(t.popover_bg)
+            .rounded(px(10.))
+            .bg(t.raised_bg)
             .border_1()
-            .border_color(t.glass_border)
-            .shadow(t.popover_shadows())
+            .border_color(t.veil(0x1f))
+            .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
             .font_family(t.ui_font.clone())
             .text_color(t.text)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.dismiss(true, cx)))
             .child(header)
-            .children(rows)
+            .children(children)
             .with_animation("quick-fix-in", Animation::new(fade), |popover, t| popover.opacity(t))
     }
 }
@@ -393,6 +522,52 @@ pub(crate) fn kbd(t: &Tokens) -> Div {
         .font_family(t.mono_font.clone())
         .text_size(px(10.5))
         .text_color(t.text_secondary)
+}
+
+/// "Editing gutter.rs" → "editing gutter.rs".
+pub(crate) fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// How `language` silences the problem `code` from `source` on one line,
+/// if it can: a Rust lint (not a compile error) takes `#[allow(...)]`
+/// above it, TypeScript `// @ts-expect-error`, ESLint its disable comment,
+/// Python `# noqa` or `# type: ignore`, clang-tidy `// NOLINTNEXTLINE`.
+fn ignore_for(language: &str, source: &str, code: Option<&str>) -> Option<Ignore> {
+    let code = code.filter(|code| !code.is_empty());
+    match language {
+        "rust" => {
+            let code = code?;
+            // E0599 and the like are errors; no attribute silences them.
+            let error = code.len() == 5 && code.starts_with('E') && code[1..].chars().all(|c| c.is_ascii_digit());
+            (!error).then(|| Ignore { text: format!("#[allow({code})]"), above: true, hint: "#[allow]" })
+        }
+        "typescript" | "tsx" | "javascript" | "jsx" => {
+            if source.eq_ignore_ascii_case("eslint") {
+                let rule = code.map(|code| format!(" {code}")).unwrap_or_default();
+                Some(Ignore { text: format!("// eslint-disable-next-line{rule}"), above: true, hint: "eslint-disable" })
+            } else {
+                Some(Ignore { text: "// @ts-expect-error".into(), above: true, hint: "@ts-expect-error" })
+            }
+        }
+        "python" => {
+            if matches!(source.to_ascii_lowercase().as_str(), "pyright" | "mypy" | "pylance" | "basedpyright") {
+                Some(Ignore { text: "# type: ignore".into(), above: false, hint: "# type: ignore" })
+            } else {
+                let rule = code.map(|code| format!(": {code}")).unwrap_or_default();
+                Some(Ignore { text: format!("# noqa{rule}"), above: false, hint: "# noqa" })
+            }
+        }
+        "c" | "cpp" => {
+            let check = code.filter(|_| source.eq_ignore_ascii_case("clang-tidy"))?;
+            Some(Ignore { text: format!("// NOLINTNEXTLINE({check})"), above: true, hint: "NOLINT" })
+        }
+        _ => None,
+    }
 }
 
 /// `CONTEXT_LINES` around rows `first_row..=last_row` of `rope`, for the
@@ -459,4 +634,36 @@ fn target_at(path: &Path, editor: &Entity<EditorState>, cx: &mut App) -> Option<
         source: diagnostic.source,
         code: diagnostic.code.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ignore, ignore_for, lower_first};
+
+    #[test]
+    fn a_rust_lint_is_allowed_above_the_line_but_an_error_is_not() {
+        let lint = ignore_for("rust", "rustc", Some("unused_variables")).unwrap();
+        assert_eq!(lint, Ignore { text: "#[allow(unused_variables)]".into(), above: true, hint: "#[allow]" });
+        assert_eq!(ignore_for("rust", "clippy", Some("clippy::needless_return")).unwrap().text, "#[allow(clippy::needless_return)]");
+        assert_eq!(ignore_for("rust", "rustc", Some("E0599")), None);
+        assert_eq!(ignore_for("rust", "rust-analyzer", None), None);
+    }
+
+    #[test]
+    fn each_language_silences_its_own_way() {
+        assert_eq!(ignore_for("typescript", "eslint", Some("no-unused-vars")).unwrap().text, "// eslint-disable-next-line no-unused-vars");
+        assert_eq!(ignore_for("typescript", "ts", Some("2304")).unwrap().text, "// @ts-expect-error");
+        let python = ignore_for("python", "Ruff", Some("F401")).unwrap();
+        assert_eq!((python.text.as_str(), python.above), ("# noqa: F401", false));
+        assert_eq!(ignore_for("python", "Pyright", None).unwrap().text, "# type: ignore");
+        assert_eq!(ignore_for("cpp", "clang-tidy", Some("bugprone-use-after-move")).unwrap().text, "// NOLINTNEXTLINE(bugprone-use-after-move)");
+        assert_eq!(ignore_for("cpp", "clangd", Some("unused-includes")), None);
+        assert_eq!(ignore_for("go", "gopls", Some("x")), None);
+    }
+
+    #[test]
+    fn an_activity_reads_inside_a_sentence() {
+        assert_eq!(lower_first("Editing gutter.rs"), "editing gutter.rs");
+        assert_eq!(lower_first(""), "");
+    }
 }

@@ -164,6 +164,11 @@ impl ServiceFeed {
         self.0.pid
     }
 
+    /// The port it was started to serve on, when the start named one.
+    pub fn port(&self) -> Option<u16> {
+        self.0.spec.port
+    }
+
     pub fn status(&self) -> FeedStatus {
         let state = self.0.lock();
         let after = state.ended_after.unwrap_or_default();

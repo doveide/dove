@@ -85,6 +85,9 @@ pub struct Deliveries {
 }
 
 impl Deliveries {
+    /// What was sent, oldest first; only the tests look (the chat shows no
+    /// delivery states).
+    #[cfg(test)]
     pub fn list(&self) -> &[Sent] {
         &self.sent
     }

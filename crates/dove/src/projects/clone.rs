@@ -76,7 +76,7 @@ impl CloneJob {
                                 job.phase = phase.into();
                                 job.progress = progress;
                             }
-                            this.sync_sheet(cx);
+                            this.shown_workspace().update(cx, |_, cx| cx.notify());
                             cx.notify();
                         });
                         None

@@ -737,6 +737,39 @@ fn cancel_stops_the_background_workers_without_waking_the_lead() {
 }
 
 #[test]
+fn a_lead_held_for_its_agents_says_so_and_takes_the_users_next_message_at_once() {
+    let mut h = Harness::start(
+        scratch(),
+        None,
+        |ctx| match me(ctx).as_str() {
+            "Sleeper" => tool("inbox", json!({ "wait_seconds": 60 })),
+            _ if !ran(ctx, "task") => tool("task", json!({ "context": "", "tasks": [{ "name": "Sleeper", "task": "wait" }] })),
+            _ => say("waiting"),
+        },
+        lead_tools,
+    );
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    // Its turn ends with the Sleeper still at work: held, still Working.
+    h.until("the hold", |e| matches!(e, Event::Held(true)));
+    assert!(!h.seen.iter().any(|e| matches!(e, Event::Status(Status::Done))));
+    h.send(Command::Prompt { text: "how is it going?".into(), attachments: Vec::new() });
+    h.until("the hold ends", |e| matches!(e, Event::Held(false)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let asked = |h: &Harness| {
+        h.requests().iter().any(|ctx| me(ctx).starts_with("Flock") && user_texts(ctx).iter().any(|u| u.contains("how is it going?")))
+    };
+    while !asked(&h) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(asked(&h), "the message ran at once, not after the Sleeper");
+    let last = subagent_lists(&h).pop().unwrap();
+    assert!(last.iter().any(|s| &*s.id == "Sleeper" && s.status == Status::Working), "{last:#?}");
+    h.send(Command::Cancel);
+    h.until_status(Status::Idle);
+}
+
+#[test]
 fn the_user_stops_one_workers_turn_its_lead_reads_why_and_can_resume_it() {
     const WHY: &str = "Stopped by the user: they pressed Stop while it drove.";
     let mut h = Harness::start(

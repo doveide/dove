@@ -3,7 +3,7 @@
 //! goroutine 18…"), with the expressions echoed and their values coloured.
 //! Up and Down walk the history.
 
-use std::{ops::Range, rc::Rc};
+use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -21,7 +21,7 @@ use super::{
     store::{DebugStore, LineKind, Phase, store},
 };
 use crate::{
-    panes::{PaneDeps, Tool, Tools},
+    panes::PaneDeps,
     theme::tokens,
 };
 
@@ -41,7 +41,6 @@ pub struct ConsolePanel {
     /// Where Up/Down are in the history (`history.len()`: a new line).
     cursor: usize,
     placeholder: SharedString,
-    tools: Tools,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -68,25 +67,6 @@ impl ConsolePanel {
                 }
             }),
         ];
-        let weak = store.downgrade();
-        let tools: Tools = Rc::new([Tool {
-            id: "debug-console-copy",
-            icon: IconName::Copy,
-            label: "Copy the console",
-            run: Box::new(move |_, cx| {
-                let Some(store) = weak.upgrade() else { return };
-                let text: String = store
-                    .read(cx)
-                    .console()
-                    .iter()
-                    .map(|line| match line.kind {
-                        LineKind::Input => format!("› {}\n", line.text),
-                        _ => format!("{}\n", line.text),
-                    })
-                    .collect();
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }),
-        }]);
         let mut this = Self {
             store,
             focus_handle: cx.focus_handle(),
@@ -96,15 +76,10 @@ impl ConsolePanel {
             history: Vec::new(),
             cursor: 0,
             placeholder: SharedString::new_static("Evaluate…"),
-            tools,
             _subscriptions: subscriptions,
         };
         this.store_changed(window, cx);
         this
-    }
-
-    pub(crate) fn tools(&self) -> &Tools {
-        &self.tools
     }
 
     fn store_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {

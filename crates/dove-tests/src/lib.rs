@@ -18,7 +18,7 @@ pub use model::{
     CustomConfig, CustomFormat, Discovery, Failure, Kind, Location, Outcome, Project, TestCase, TestEvent, TestResult,
     resolve,
 };
-pub use process::{Output, RunHandle, output, spawn};
+pub use process::{Output, RunHandle, output, output_lines, spawn};
 pub use runner::{
-    Command, DebugTarget, OutputParser, RunPlan, Selection, TestRunner, all, candidate_dirs, detect, runner,
+    Command, DebugTarget, OutputParser, Progress, RunPlan, Selection, TestRunner, all, candidate_dirs, detect, runner,
 };

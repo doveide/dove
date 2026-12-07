@@ -1322,7 +1322,7 @@ fn resolve(
         None => build_outputs(root, request.source.as_ref().map(|(path, _)| path.as_path()), selected, cancel),
     };
     if candidates.is_empty() {
-        return Err("No build output found: build the project first (or choose a binary from ⋯)".to_owned());
+        return Err("No build output found: build the project first, or choose a binary".to_owned());
     }
     let mut first_binary = None;
     for path in &candidates {

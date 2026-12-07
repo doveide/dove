@@ -12,16 +12,13 @@
 
 pub mod agent_stack;
 pub mod agents_manager;
-pub mod agents_popover;
 pub mod confirm;
-pub mod dock_menu;
 pub mod flight_bar;
 pub mod floating;
 pub mod hover_card;
 pub mod menu_hold;
 pub mod model_picker;
 pub mod nest;
-pub mod path_popover;
 pub mod provider_logo;
 pub mod quick_fix;
 pub mod references;

@@ -45,7 +45,6 @@ pub use card::{CARD_PANEL_NAME, FlowCardPanel};
 use gh::GhStatus;
 use model::{Card, Column, WORKFLOW_FILE, Workflow};
 use store::{Board, FlowStore, Plan};
-pub use store::sprint;
 use view::{CardExtras, card_body, dot, stage_color};
 
 use crate::{

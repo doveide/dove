@@ -24,11 +24,19 @@ pub use gpui_base::input::CursorBlink;
 pub use gpui_base::input::InputMotion;
 // dove patch (debug gutter)
 pub use gpui_base::input::{
-    DebugLaneClick, DebugLaneClickHandler, DebugMark, DebugMarkCollection, DebugMarkKind,
-    InlineValue, InlineValueCollection,
+    DebugLaneClick, DebugLaneClickHandler, DebugLaneTooltip, DebugMark, DebugMarkCollection,
+    DebugMarkKind, InlineValue, InlineValueCollection,
 };
 // dove patch (line backgrounds)
 pub use gpui_base::input::{LineBackground, LineBackgroundCollection};
+// dove patch (line gaps)
+pub use gpui_base::input::LineGap;
+// dove patch (editor gutter)
+pub use gpui_base::input::{EditorScrollbarContext, EditorScrollbarRenderer, GutterGeometry};
+// dove patch (completion look)
+pub use popovers::CompletionLook;
+// dove patch (inline hint)
+pub use gpui_base::input::InlineCompletionHint;
 /// The shared editing engine. Internal to the framework: components reach it
 /// through the concrete state of their control, never across the public API.
 pub(crate) use gpui_base::input::InputBaseState;

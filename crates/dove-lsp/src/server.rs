@@ -21,6 +21,51 @@ const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// How much of a stderr line is kept for a crash message.
 const STDERR_TAIL: usize = 300;
+/// Lines of a server's stderr kept for its log, oldest dropped first.
+const LOG_LINES: usize = 2000;
+
+/// What a server wrote to stderr, across its restarts: the last
+/// [`LOG_LINES`] lines (its log, for "Show log"), and the last line of the
+/// current run (for crash messages). Clones share it.
+#[derive(Clone, Default)]
+pub struct StderrLog(Arc<Mutex<LogLines>>);
+
+#[derive(Default)]
+struct LogLines {
+    lines: std::collections::VecDeque<String>,
+    /// The last line since the process started.
+    run_tail: Option<String>,
+}
+
+impl StderrLog {
+    fn lock(&self) -> MutexGuard<'_, LogLines> {
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// A new process starts writing: its crash message starts empty.
+    fn begin_run(&self) {
+        self.lock().run_tail = None;
+    }
+
+    fn push(&self, line: &str) {
+        let mut log = self.lock();
+        if log.lines.len() == LOG_LINES {
+            log.lines.pop_front();
+        }
+        log.lines.push_back(line.to_owned());
+        log.run_tail = Some(line[..line.floor_char_boundary(STDERR_TAIL)].to_owned());
+    }
+
+    /// The lines kept, oldest first.
+    pub fn lines(&self) -> Vec<String> {
+        self.lock().lines.iter().cloned().collect()
+    }
+
+    /// The current run's last line.
+    fn run_tail(&self) -> Option<String> {
+        self.lock().run_tail.clone()
+    }
+}
 
 /// How often a crashing server is restarted.
 #[derive(Clone, Copy, Debug)]
@@ -77,16 +122,28 @@ pub struct Connection {
     pub writer: Box<dyn Write + Send>,
     /// The process, killed and reaped when the connection ends.
     pub child: Option<Child>,
-    /// The last line the server wrote to stderr, for crash messages.
-    pub stderr_tail: Option<Arc<Mutex<String>>>,
+    /// What the server writes to stderr: its log and the last line, for
+    /// crash messages.
+    pub stderr: Option<StderrLog>,
 }
 
 /// Starts the server, once per (re)start.
 pub type Launcher = Box<dyn FnMut() -> io::Result<Connection> + Send>;
 
 /// Run `program` with piped stdio and no console window. Its stderr is
-/// logged at debug level.
+/// logged at debug level and kept in a fresh [`StderrLog`].
 pub fn spawn_process(name: &str, program: &Path, args: &[String], cwd: &Path) -> io::Result<Connection> {
+    spawn_process_logged(name, program, args, cwd, StderrLog::default())
+}
+
+/// [`spawn_process`], its stderr added to `log` (kept across restarts).
+pub fn spawn_process_logged(
+    name: &str,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    log: StderrLog,
+) -> io::Result<Connection> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -109,8 +166,8 @@ pub fn spawn_process(name: &str, program: &Path, args: &[String], cwd: &Path) ->
         let _ = child.wait();
         return Err(io::Error::other("the server's stdio was not piped"));
     };
-    let tail = Arc::new(Mutex::new(String::new()));
-    let log_tail = tail.clone();
+    log.begin_run();
+    let log_lines = log.clone();
     let log_name = name.to_owned();
     thread::Builder::new()
         .name(format!("lsp-{name}-stderr"))
@@ -124,16 +181,14 @@ pub fn spawn_process(name: &str, program: &Path, args: &[String], cwd: &Path) ->
                     continue;
                 }
                 log::debug!("{log_name}: {line}");
-                let mut tail = log_tail.lock().unwrap_or_else(|poison| poison.into_inner());
-                tail.clear();
-                tail.push_str(&line[..line.floor_char_boundary(STDERR_TAIL)]);
+                log_lines.push(line);
             }
         })?;
     Ok(Connection {
         reader: Box::new(stdout),
         writer: Box::new(stdin),
         child: Some(child),
-        stderr_tail: Some(tail),
+        stderr: Some(log),
     })
 }
 
@@ -155,6 +210,8 @@ struct Slot {
     client: Option<Client>,
     child: Option<Child>,
     stopping: bool,
+    /// The running (or last) process's stderr.
+    log: Option<StderrLog>,
 }
 
 struct Shared {
@@ -276,7 +333,9 @@ impl LanguageServer {
     pub fn start(config: ServerConfig) -> io::Result<(Self, smol::channel::Receiver<Event>)> {
         let (name, program, args, root) =
             (config.name.clone(), config.program.clone(), config.args.clone(), config.root.clone());
-        Self::start_with(config, Box::new(move || spawn_process(&name, &program, &args, &root)))
+        // One log across restarts: a crash's lines stay readable.
+        let log = StderrLog::default();
+        Self::start_with(config, Box::new(move || spawn_process_logged(&name, &program, &args, &root, log.clone())))
     }
 
     /// [`LanguageServer::start`] with a custom way of starting the server.
@@ -291,6 +350,7 @@ impl LanguageServer {
                 client: None,
                 child: None,
                 stopping: false,
+                log: None,
             }),
             changed: Condvar::new(),
         });
@@ -313,6 +373,12 @@ impl LanguageServer {
 
     pub fn state(&self) -> ServerState {
         self.handle.0.lock().state.clone()
+    }
+
+    /// What the server wrote to stderr, oldest line first (across
+    /// restarts when started with [`LanguageServer::start`]).
+    pub fn log(&self) -> Vec<String> {
+        self.handle.0.lock().log.as_ref().map(StderrLog::lines).unwrap_or_default()
     }
 
     /// The connection while the server runs.
@@ -408,16 +474,19 @@ fn run_once(
         reader,
         writer,
         child,
-        stderr_tail,
+        stderr,
     } = connection;
     let client = Client::new(config.name.clone(), reader, writer, events.clone());
-    shared.lock().child = child;
+    {
+        let mut slot = shared.lock();
+        slot.child = child;
+        if stderr.is_some() {
+            slot.log = stderr.clone();
+        }
+    }
     let ended = |what: String| -> String {
         let status = reap(shared);
-        let tail = stderr_tail
-            .as_ref()
-            .map(|tail| tail.lock().unwrap_or_else(|poison| poison.into_inner()).clone())
-            .filter(|tail| !tail.is_empty());
+        let tail = stderr.as_ref().and_then(StderrLog::run_tail);
         let mut reason = what;
         if let Some(status) = status {
             reason.push_str(&format!(" ({status})"));
@@ -552,10 +621,29 @@ mod tests {
                 reader: Box::new(reader),
                 writer: Box::new(writer),
                 child: None,
-                stderr_tail: None,
+                stderr: None,
             })
         });
         (launcher, launches)
+    }
+
+    #[test]
+    fn the_log_outlives_a_restart_but_a_crash_names_only_its_own_last_line() {
+        let log = StderrLog::default();
+        log.begin_run();
+        log.push("loading workspace");
+        log.push("thread 'main' panicked: out of memory");
+        assert_eq!(log.run_tail().as_deref(), Some("thread 'main' panicked: out of memory"));
+        log.begin_run();
+        assert_eq!(log.run_tail(), None);
+        log.push("restarted");
+        assert_eq!(log.lines(), ["loading workspace", "thread 'main' panicked: out of memory", "restarted"]);
+        for n in 0..LOG_LINES {
+            log.push(&format!("line {n}"));
+        }
+        let lines = log.lines();
+        assert_eq!(lines.len(), LOG_LINES);
+        assert_eq!(lines[0], "line 0");
     }
 
     fn next(events: &smol::channel::Receiver<Event>) -> Event {

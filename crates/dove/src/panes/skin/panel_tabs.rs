@@ -1,0 +1,484 @@
+//! The bottom panel's tabs (frames "Dove IDE · Code view", "Terminal ·
+//! interactions" and "Code tab · empty, loading and error states"): 36px on
+//! the chrome's fill; Terminal, Problems with its count and Output, then
+//! after a divider the agents' terminals with their role's mark and how
+//! their run is going ("waiting for you", a check, "failed"); + (new
+//! terminals, shells and tasks) and maximize at the right. The shown tab is
+//! underlined (in the agent's colour for an agent's terminal, red when its
+//! run failed); a double-click on the tabs maximizes the panel and the same
+//! again restores it. With no terminal open, a Terminal tab still offers to
+//! start one.
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon,
+    dock::{BasePanelView, DockArea, PanelHandle, TabGroupContext},
+    kbd::Kbd,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::menus::{self, MenuSlot, with_keys};
+use crate::{
+    actions::{BuildProject, CheckProject, MaximizeBottomPanel, NewTerminal, RunProject, TestProject, ToggleTerminalDock},
+    kit::{self, Btn, MenuItem, Role},
+    palette::keys_for,
+    panes::{
+        problems::{self, ProblemsPanel},
+        terminal::{self, RunStatus, ShellState, TerminalPanel},
+    },
+    theme::tokens,
+    workspace::Workspace,
+};
+
+/// The tab strip's height.
+const BAR_HEIGHT: Pixels = px(36.);
+
+/// What one tab shows.
+enum Look {
+    /// A shell of yours: "Terminal", or its shell's name while it starts or
+    /// after it exited.
+    Shell { label: SharedString, state: ShellState },
+    /// An agent's run.
+    Agent { name: SharedString, role: Role, status: RunStatus },
+    Problems(usize),
+    Other(SharedString),
+}
+
+fn look(panel: &std::sync::Arc<dyn BasePanelView>, shells: usize, cx: &App) -> Look {
+    let view = panel.view();
+    if let Ok(terminal) = view.clone().downcast::<TerminalPanel>() {
+        let terminal = terminal.read(cx);
+        return match terminal.agent_run(cx) {
+            Some(run) => Look::Agent { name: terminal.service_label(), role: run.role, status: run.status },
+            None => {
+                let state = terminal.shell_state(cx);
+                let label = match state {
+                    ShellState::Running if shells == 1 => "Terminal".into(),
+                    _ => terminal.shell_name(cx).unwrap_or_else(|| "Terminal".into()),
+                };
+                Look::Shell { label, state }
+            }
+        };
+    }
+    if view.clone().downcast::<ProblemsPanel>().is_ok() {
+        let (errors, warnings) = problems::counts(cx);
+        return Look::Problems(errors + warnings);
+    }
+    Look::Other(
+        PanelHandle::of(panel)
+            .and_then(|handle| handle.tab_name(cx))
+            .unwrap_or_else(|| SharedString::new_static(panel.panel_name(cx))),
+    )
+}
+
+/// The "no terminals" cover: whether this group shows it, and when it does.
+#[derive(Default)]
+struct Cover {
+    /// The Terminal tab is picked while no terminal is open.
+    shown: bool,
+    /// How many terminals the group had last frame.
+    terminals: usize,
+}
+
+fn cover_state(group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Entity<Cover> {
+    window.use_keyed_state(
+        ElementId::NamedInteger("dove-panel-cover".into(), group.node().as_u64()),
+        cx,
+        |_, _| Cover::default(),
+    )
+}
+
+fn terminals(group: &TabGroupContext, _: &App) -> usize {
+    group.panels().iter().filter(|panel| panel.view().downcast::<TerminalPanel>().is_ok()).count()
+}
+
+/// Whether the group shows the "no terminals" cover instead of its panel:
+/// its Terminal tab is picked with none open, as it is when the last
+/// terminal closes.
+pub(super) fn covered(group: &TabGroupContext, window: &mut Window, cx: &mut App) -> bool {
+    let count = terminals(group, cx);
+    let cover = cover_state(group, window, cx);
+    cover.update(cx, |cover, _| {
+        if count > 0 {
+            cover.shown = false;
+        } else if cover.terminals > 0 {
+            cover.shown = true;
+        }
+        cover.terminals = count;
+        cover.shown
+    })
+}
+
+/// The strip of one bottom-panel group.
+pub(super) fn render(
+    group: &TabGroupContext,
+    area: &WeakEntity<DockArea>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let t = tokens(cx);
+    let node = group.node();
+    terminal::warm_up_shells();
+    let cover = cover_state(group, window, cx);
+    let menu = menus::slot(ElementId::NamedInteger("dove-panel-menu".into(), node.as_u64()), window, cx);
+    let covered = cover.read(cx).shown && terminals(group, cx) == 0;
+    let shown = (!covered).then(|| group.active_panel().map(|panel| panel.panel_id(cx))).flatten();
+    let maximized = area.upgrade().is_some_and(|area| area.read(cx).arrangement().bottom_maximized);
+    let shells = group
+        .panels()
+        .iter()
+        .filter(|panel| {
+            panel.view().downcast::<TerminalPanel>().is_ok_and(|terminal| terminal.read(cx).agent_run(cx).is_none())
+        })
+        .count();
+
+    let mut plain = Vec::new();
+    let mut agents = Vec::new();
+    for (ix, panel) in group.panels().iter().enumerate() {
+        if !panel.visible(cx) {
+            continue;
+        }
+        let look = look(panel, shells, cx);
+        let selected = shown == Some(panel.panel_id(cx));
+        let tab = render_tab(group, ix, &look, selected, &cover, cx);
+        match look {
+            Look::Agent { .. } => agents.push(tab),
+            _ => plain.push(tab),
+        }
+    }
+    // With no terminal open, a Terminal tab still starts one.
+    if shells == 0 && agents.is_empty() {
+        plain.push(placeholder_tab(&cover, covered, cx));
+    }
+
+    div()
+        .id(("dove-panel-bar", node.as_u64() as usize))
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(BAR_HEIGHT)
+        .w_full()
+        .pl(px(4.))
+        .pr(px(8.))
+        .bg(t.chrome_bg)
+        .on_click({
+            let workspace = workspace.clone();
+            move |event, window, cx| {
+                if event.click_count() == 2 {
+                    let _ = workspace.update(cx, |workspace, cx| workspace.toggle_bottom_maximized(window, cx));
+                }
+            }
+        })
+        .child(
+            div()
+                .id(("dove-panel-tabs", node.as_u64() as usize))
+                .flex()
+                .items_center()
+                .h_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .children(plain)
+                .when(!agents.is_empty(), |this| {
+                    this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1a))).children(agents)
+                }),
+        )
+        .child(div().flex_1())
+        .child(new_button(node.as_u64() as usize, workspace, &menu, cx))
+        .child(maximize_button(node.as_u64() as usize, maximized, workspace, cx))
+        .children(menus::overlay(&menu, cx))
+        .into_any_element()
+}
+
+fn render_tab(
+    group: &TabGroupContext,
+    ix: usize,
+    look: &Look,
+    selected: bool,
+    cover: &Entity<Cover>,
+    cx: &App,
+) -> AnyElement {
+    let t = tokens(cx);
+    let (underline, filled) = match look {
+        Look::Agent { status: RunStatus::Failed, .. } => (t.red, true),
+        Look::Agent { role, .. } => (role.color(&t), true),
+        _ => (t.text, false),
+    };
+    div()
+        .id(("dove-panel-tab", ix))
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(7.))
+        .h_full()
+        .px(px(11.))
+        .when(selected && filled, |tab| tab.bg(t.veil(0x0a)))
+        .text_size(px(12.5))
+        .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .text_color(if selected { t.text } else { t.text_secondary })
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(|tab| tab.text_color(t.text))
+        .map(|tab| match look {
+            Look::Shell { label, state } => tab
+                .when_some(state_icon(*state, &t), |tab, icon| tab.child(icon))
+                .child(label.clone()),
+            Look::Agent { name, role, status } => tab
+                .child(kit::role_icon(*role, if *role == Role::Reviewer { 15. } else { 13. }, &t))
+                .child(name.clone())
+                .map(|tab| match status {
+                    RunStatus::Waiting => tab.child(
+                        div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.yellow).child("waiting for you"),
+                    ),
+                    RunStatus::Failed => tab.child(
+                        div().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(t.red).child("failed"),
+                    ),
+                    RunStatus::Finished => {
+                        tab.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
+                    }
+                    RunStatus::Running => tab,
+                }),
+            Look::Problems(count) => tab.child("Problems").child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(t.text_muted)
+                    .child(count.to_string()),
+            ),
+            Look::Other(name) => tab.child(name.clone()),
+        })
+        .when(selected, |tab| {
+            tab.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(underline))
+        })
+        .on_click({
+            let group = group.clone();
+            let cover = cover.clone();
+            move |event, window, cx| {
+                if event.click_count() == 1 {
+                    cover.update(cx, |cover, cx| {
+                        cover.shown = false;
+                        cx.notify();
+                    });
+                    group.select_tab(ix, window, cx);
+                }
+            }
+        })
+        .into_any_element()
+}
+
+/// The spinner of a shell that is starting, the warning of one that
+/// exited badly.
+fn state_icon(state: ShellState, t: &crate::theme::Tokens) -> Option<Icon> {
+    match state {
+        ShellState::Starting => Some(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary)),
+        ShellState::Exited(code) if code != 0 => {
+            Some(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
+        }
+        _ => None,
+    }
+}
+
+/// The Terminal tab shown while no terminal is open.
+fn placeholder_tab(cover: &Entity<Cover>, selected: bool, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let cover = cover.clone();
+    div()
+        .id("dove-panel-tab-terminal")
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h_full()
+        .px(px(11.))
+        .text_size(px(12.5))
+        .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+        .text_color(if selected { t.text } else { t.text_secondary })
+        .cursor_pointer()
+        .child("Terminal")
+        .when(selected, |tab| tab.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(t.text)))
+        .on_click(move |_, _, cx| {
+            cover.update(cx, |cover, cx| {
+                cover.shown = true;
+                cx.notify();
+            })
+        })
+        .into_any_element()
+}
+
+/// The + button's tag in the bar's [`menus::MenuSlot`].
+const MENU_NEW: u64 = 0;
+
+/// +: a terminal, one in each shell this PC has, the project's tasks. Its
+/// menu opens upward, its right edge on the button's.
+fn new_button(key: usize, workspace: &WeakEntity<Workspace>, menu: &Entity<MenuSlot>, cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
+    let workspace = workspace.clone();
+    let pressed = menus::is_open(menu, MENU_NEW, cx);
+    let slot = menu.clone();
+    div()
+        .id(("dove-panel-new", key))
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .map(|button| if pressed { button.bg(t.veil(0x14)) } else { button.hover(|style| style.bg(t.veil(0x0f))) })
+        .child(menus::probe(menu, MENU_NEW, cx))
+        .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let mut items = vec![
+                with_keys(MenuItem::new("New terminal").icon(IconName::Terminal), keys_for(&ToggleTerminalDock, cx))
+                    .on_select(|window, cx| window.dispatch_action(Box::new(NewTerminal), cx)),
+            ];
+            let shells = terminal::shells();
+            if !shells.is_empty() {
+                items.push(MenuItem::separator());
+                items.push(MenuItem::section("Shells"));
+                for (ix, shell) in shells.iter().enumerate() {
+                    let workspace = workspace.clone();
+                    let row = MenuItem::new(shell.name.clone());
+                    let row = if ix == 0 { row.detail("default") } else { row };
+                    items.push(row.on_select(move |window, cx| {
+                        let shell = terminal::shells()[ix].clone();
+                        let _ = workspace.update(cx, |workspace, cx| workspace.new_terminal_with(shell, window, cx));
+                    }));
+                }
+            }
+            let task = |label: &'static str, action: fn() -> Box<dyn Action>, cx: &App| {
+                with_keys(MenuItem::new(label), keys_for(action().as_ref(), cx))
+                    .on_select(move |window, cx| window.dispatch_action(action(), cx))
+            };
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Run a task").icon(IconName::Play).submenu(vec![
+                task("Build", || Box::new(BuildProject), cx),
+                task("Check", || Box::new(CheckProject), cx),
+                task("Test", || Box::new(TestProject), cx),
+                task("Run", || Box::new(RunProject), cx),
+            ]));
+            let settings = workspace.clone();
+            items.push(MenuItem::new("Terminal settings…").icon(IconName::Settings).on_select(move |window, cx| {
+                let _ = settings.update(cx, |workspace, cx| {
+                    workspace.open_settings(crate::settings_sheet::SettingsPage::Terminal, window, cx)
+                });
+            }));
+            let button = menus::trigger(&slot, MENU_NEW, cx);
+            menus::open(&slot, MENU_NEW, items, button.top_right(), Anchor::BottomRight, 250., window, cx);
+        })
+}
+
+/// Maximize: the bottom panel takes the editor's height; the same again
+/// restores it.
+fn maximize_button(key: usize, maximized: bool, workspace: &WeakEntity<Workspace>, cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
+    let workspace = workspace.clone();
+    div()
+        .id(("dove-panel-max", key))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.))
+                .rounded(px(5.))
+                .when(maximized, |this| this.bg(t.veil(0x1f)))
+                .hover(|this| this.bg(t.veil(0x14)))
+                .child(
+                    Icon::new(if maximized { IconName::Minimize2 } else { IconName::Maximize2 })
+                        .size(px(17.))
+                        .text_color(if maximized { t.text } else { t.text_secondary }),
+                ),
+        )
+        .cursor_pointer()
+        // Under the button, its right edge on the button's (it sits at the
+        // panel's right edge), with Ctrl Shift J.
+        .managed_tooltip_aligned(gpui_kit::component::Placement::Bottom, gpui_kit::base::Align::End, move |window, cx| {
+            Tooltip::new(if maximized { "Restore size" } else { "Maximize" })
+                .key_binding(Kbd::global_binding_for_action(&MaximizeBottomPanel, window))
+                .build(window, cx)
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            let _ = workspace.update(cx, |workspace, cx| workspace.toggle_bottom_maximized(window, cx));
+        })
+}
+
+/// "No terminals open": one button to start, and the commands you ran most.
+pub(super) fn render_cover(
+    group: &TabGroupContext,
+    workspace: &WeakEntity<Workspace>,
+    _: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let t = tokens(cx);
+    let commands = terminal::frequent_commands(2);
+    let key = group.node().as_u64() as usize;
+    let workspace_new = workspace.clone();
+    div()
+        .id(("dove-panel-cover", key))
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(10.))
+        .bg(t.panel_bg)
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text)
+                .child("No terminals open"),
+        )
+        .child(
+            Btn::new("dove-cover-new", "New terminal")
+                .primary()
+                .large()
+                .icon(IconName::Plus)
+                .kbd("Ctrl `")
+                .on_click(move |_, window, cx| {
+                    let _ = workspace_new.update(cx, |workspace, cx| workspace.new_terminal_here(window, cx));
+                }),
+        )
+        .when(!commands.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_size(px(12.)).text_color(t.text_muted).child("Run again:"))
+                    .children(commands.into_iter().enumerate().map(|(ix, command)| {
+                        let workspace = workspace.clone();
+                        let run = command.clone();
+                        div()
+                            .id(("dove-cover-again", ix))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(t.veil(0x0f))
+                            .hover(|chip| chip.bg(t.veil(0x1a)))
+                            .cursor_pointer()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.5))
+                            .text_color(t.text_secondary)
+                            .child(command)
+                            .on_click(move |_, window, cx| {
+                                let command = run.clone();
+                                let _ = workspace.update(cx, |workspace, cx| workspace.run_in_new_terminal(command, window, cx));
+                            })
+                    })),
+            )
+        })
+        .into_any_element()
+}

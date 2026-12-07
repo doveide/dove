@@ -124,6 +124,11 @@ const DEBUG_POINTER_WIDTH: Pixels = px(7.);
 /// Stroke of a ring, of a pointer's outline and of the bars of a conditional
 /// breakpoint's `=`.
 const DEBUG_MARK_STROKE: Pixels = px(1.5);
+/// dove patch (debug gutter): a pointer's arrow right of the numbers: its
+/// box, its start after the numbers' column and its stroke.
+const DEBUG_ARROW_SIZE: Pixels = px(13.);
+const DEBUG_ARROW_INSET: Pixels = px(2.);
+const DEBUG_ARROW_STROKE: Pixels = px(1.25);
 /// Width of the bars of a conditional breakpoint's `=`.
 const DEBUG_CONDITION_BAR_WIDTH: Pixels = px(5.);
 /// An unverified breakpoint's ring: its colour at this opacity.
@@ -131,6 +136,11 @@ const DEBUG_UNVERIFIED_OPACITY: f32 = 0.55;
 /// Size of inline values, and what joins several on one line.
 const INLINE_VALUE_TEXT_SIZE: Pixels = px(12.);
 const INLINE_VALUE_SEPARATOR: &str = "   ";
+// dove patch (debug gutter): the chip under inline values that have one.
+const INLINE_VALUE_CHIP_TEXT_SIZE: Pixels = px(11.5);
+const INLINE_VALUE_CHIP_HEIGHT: Pixels = px(15.);
+const INLINE_VALUE_CHIP_PADDING: Pixels = px(6.);
+const INLINE_VALUE_CHIP_RADIUS: Pixels = px(4.);
 
 // dove patch (debug gutter)
 /// Where the debug lane starts, from the gutter's left edge: right before
@@ -646,8 +656,10 @@ fn layout_overview_ruler<M: InputModeKind>(
         return Vec::new();
     }
 
+    // dove patch (editor gutter): the host's track, when it draws its own.
+    let (track_width, right) = state.scrollbar_track.unwrap_or((track_width, px(0.)));
     let track = Bounds::new(
-        point(layout.bounds.right() - track_width, layout.bounds.top()),
+        point(layout.bounds.right() - right - track_width, layout.bounds.top()),
         size(track_width, layout.bounds.size.height),
     );
     let scale = track.size.height / content_height;
@@ -841,6 +853,11 @@ struct DebugLaneMark {
     kind: crate::input::DebugMarkKind,
     color: Hsla,
     bounds: Bounds<Pixels>,
+    /// dove patch (debug gutter): a pointer drawn as an arrow right of the
+    /// numbers (with a host geometry) instead of a triangle in the lane.
+    arrow: bool,
+    /// dove patch (debug gutter): the arrow's chip, see [`DebugMark::with_chip`].
+    chip: Option<Hsla>,
 }
 
 /// The debug lane of the visible lines.
@@ -855,6 +872,9 @@ struct DebugLaneLayout {
     hitbox: Option<Hitbox>,
     hover: Option<Hsla>,
     clickable: bool,
+    /// dove patch (debug gutter): the tooltip of the hovered line without a
+    /// breakpoint and where it goes, for prepaint to lay out and defer.
+    tooltip: Option<(AnyElement, Point<Pixels>)>,
 }
 
 /// The line of the debug lane at window height `y`.
@@ -876,6 +896,24 @@ fn debug_mark_path(points: &[Point<Pixels>], stroke: Option<Pixels>) -> Option<P
         builder.line_to(*point);
     }
     builder.close();
+    builder.build().ok()
+}
+
+/// dove patch (debug gutter): an arrow pointing right across `bounds`, as
+/// the design's `arrow-right` icon: a shaft and an open head, stroked.
+fn debug_arrow_path(bounds: Bounds<Pixels>) -> Option<Path<Pixels>> {
+    let at = |x: f32, y: f32| {
+        point(
+            bounds.left() + bounds.size.width * (x / 24.),
+            bounds.top() + bounds.size.height * (y / 24.),
+        )
+    };
+    let mut builder = gpui::PathBuilder::stroke(DEBUG_ARROW_STROKE);
+    builder.move_to(at(5., 12.));
+    builder.line_to(at(19., 12.));
+    builder.move_to(at(12., 5.));
+    builder.line_to(at(19., 12.));
+    builder.line_to(at(12., 19.));
     builder.build().ok()
 }
 
@@ -923,6 +961,22 @@ fn paint_debug_mark(mark: &DebugLaneMark, background: Hsla, window: &mut Window)
         DebugMarkKind::UnverifiedBreakpoint => {
             window.paint_quad(ring(mark.color.opacity(DEBUG_UNVERIFIED_OPACITY)))
         }
+        DebugMarkKind::ExecutionPointer | DebugMarkKind::FramePointer if mark.arrow => {
+            // dove patch (debug gutter): the chip reaches the arrow's inset
+            // past each side, as tall as the arrow.
+            if let Some(chip) = mark.chip {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.left() - DEBUG_ARROW_INSET, bounds.top()),
+                        size(bounds.size.width + DEBUG_ARROW_INSET * 2., bounds.size.height),
+                    ),
+                    chip,
+                ));
+            }
+            if let Some(path) = debug_arrow_path(bounds) {
+                window.paint_path(path, mark.color);
+            }
+        }
         DebugMarkKind::ExecutionPointer | DebugMarkKind::FramePointer => {
             // The outline's stroke stays inside the triangle's box.
             let (stroke, inset) = match mark.kind {
@@ -947,6 +1001,16 @@ struct InlineValuesLayout {
     line: usize,
     text: ShapedLine,
     origin: Point<Pixels>,
+    /// dove patch (debug gutter): the chip drawn under the text, when its
+    /// values have one.
+    chip: Option<Hsla>,
+}
+
+impl InlineValuesLayout {
+    /// How wide it draws: the text, and the chip's padding around it.
+    fn width(&self) -> Pixels {
+        self.text.width + if self.chip.is_some() { INLINE_VALUE_CHIP_PADDING * 2. } else { px(0.) }
+    }
 }
 
 /// The buffer spans of the visible lines, merged where they touch, so a query
@@ -1195,8 +1259,11 @@ impl<M: InputModeKind> TextElement<M> {
         // Resolve a cursor or selection endpoint to a content-space position.
         let visible_buffer_lines = &last_layout.visible_buffer_lines;
         let caret_for = |row: usize, offset: usize, affinity: bool| -> Point<Pixels> {
-            // y of the top of buffer line `row` in content space.
-            let top = line_height * state.display_map.buffer_line_to_display_row(row);
+            // y of the top of buffer line `row` in content space, above its
+            // own gap (dove patch (line gaps)): the line layout's positions
+            // start below that gap.
+            let display_row = state.display_map.buffer_line_to_display_row(row);
+            let top = line_height * display_row + state.gap_rows.before(display_row);
             let line_origin = point(px(0.), top);
 
             if let Some(vi) = visible_buffer_lines.iter().position(|&bl| bl == row) {
@@ -1210,10 +1277,8 @@ impl<M: InputModeKind> TextElement<M> {
             if state.masked {
                 return line_origin;
             }
-            point(
-                px(0.),
-                line_height * state.display_map.offset_to_display_row(offset, affinity),
-            )
+            let display_row = state.display_map.offset_to_display_row(offset, affinity);
+            point(px(0.), line_height * display_row + state.gap_rows.upto(display_row))
         };
 
         let cursor_height = 0.85 * line_height;
@@ -1434,6 +1499,7 @@ impl<M: InputModeKind> TextElement<M> {
             .zip(last_layout.lines.iter())
         {
             let mut offset = line_offset;
+            y += line.gap; // dove patch (line gaps)
             let alignment = last_layout.alignment_offset(line.longest_width);
             for (row, shaped) in line.wrapped_lines.iter().enumerate() {
                 let end = offset + shaped.len;
@@ -1492,6 +1558,25 @@ impl<M: InputModeKind> TextElement<M> {
                         Self::layout_match_range(decoration.range().clone(), last_layout, bounds)
                     {
                         fills.push((path, color));
+                    }
+                }
+                // dove patch (match chips): a rounded box per row piece.
+                RangeDecorationStyle::Chip { height, radius } => {
+                    let color = decoration
+                        .color()
+                        .unwrap_or(state.editor_style.foreground.opacity(0.12));
+                    let Some(corners) = Self::layout_range_corners(decoration.range(), last_layout)
+                    else {
+                        continue;
+                    };
+                    let origin = bounds.origin + point(last_layout.line_number_width, px(0.));
+                    let inset = ((last_layout.line_height - height) / 2.).max(px(0.));
+                    for row in &corners {
+                        let top_left = origin + row.top_left + point(px(0.), inset);
+                        let bottom_right = origin + row.bottom_right - point(px(0.), inset);
+                        if let Some(path) = rounded_box(Bounds::from_corners(top_left, bottom_right), radius) {
+                            fills.push((path, color));
+                        }
                     }
                 }
                 RangeDecorationStyle::Frame => {
@@ -1566,6 +1651,10 @@ impl<M: InputModeKind> TextElement<M> {
         cx: &mut App,
     ) -> Option<Path<Pixels>> {
         let state = self.state.read(cx);
+        // dove patch (hover chip): the host draws its own mark.
+        if !state.hover_highlight {
+            return None;
+        }
         let Some(symbol_range) = state.extras.hover_symbol_range() else {
             return None;
         };
@@ -1661,15 +1750,71 @@ impl<M: InputModeKind> TextElement<M> {
                 }
             }
             if start < range.end {
-                paths.extend(Self::layout_match_range(
-                    start..range.end,
-                    last_layout,
-                    bounds,
-                ));
+                // dove patch (line selection): under a gutter geometry (dove's
+                // code editor), lines selected whole are bands across the
+                // whole editor, gutter included; the rest as usual.
+                let (band, pieces) = if state.gutter_geometry.is_some() {
+                    Self::layout_whole_lines(start..range.end, last_layout, bounds, state.editor_paddings)
+                } else {
+                    (None, vec![start..range.end])
+                };
+                paths.extend(band);
+                for piece in pieces {
+                    paths.extend(Self::layout_match_range(piece, last_layout, bounds));
+                }
             }
         }
 
         paths
+    }
+
+    /// dove patch (line selection): the band over the visible lines `range`
+    /// covers whole (from their start through their line break), across the
+    /// editor from edge to edge, and the pieces of `range` before and after
+    /// those lines.
+    fn layout_whole_lines(
+        range: Range<usize>,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        paddings: Edges<Pixels>,
+    ) -> (Option<Path<Pixels>>, Vec<Range<usize>>) {
+        let mut y = last_layout.visible_top;
+        // The first whole line's start offset and top, the last's end offset
+        // (after its break) and bottom.
+        let mut whole: Option<(usize, Pixels, usize, Pixels)> = None;
+        for (&offset, line) in last_layout.visible_line_byte_offsets.iter().zip(last_layout.lines.iter()) {
+            y += line.gap; // dove patch (line gaps)
+            let len: usize = line.wrapped_lines.iter().map(|shaped| shaped.len).sum();
+            let height = last_layout.line_height * line.wrapped_lines.len().max(1) as f32;
+            let end = offset + len;
+            if range.start <= offset && range.end > end {
+                whole = Some(match whole {
+                    Some((first, top, _, _)) => (first, top, end + 1, y + height),
+                    None => (offset, y, end + 1, y + height),
+                });
+            }
+            y += height;
+        }
+        let Some((first, top, after, bottom)) = whole else {
+            return (None, vec![range]);
+        };
+        // `bounds` moves left with a horizontal scroll: the band starts at
+        // or before the editor's edge and runs a width past its right one;
+        // the editor's frame clips both.
+        let left = bounds.left() - paddings.left;
+        let right = bounds.right() + paddings.right + bounds.size.width;
+        let origin_y = bounds.origin.y;
+        let mut builder = gpui::PathBuilder::fill();
+        builder.move_to(point(left, origin_y + top));
+        builder.line_to(point(right, origin_y + top));
+        builder.line_to(point(right, origin_y + bottom));
+        builder.line_to(point(left, origin_y + bottom));
+        builder.close();
+        let pieces = [range.start..first, after.min(range.end)..range.end]
+            .into_iter()
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        (builder.build().ok(), pieces)
     }
 
     /// Calculate the visible range of lines in the viewport.
@@ -1706,7 +1851,9 @@ impl<M: InputModeKind> TextElement<M> {
         // Clamp as `layout_cursors` does, so we lay out the rows we paint.
         // Ghost lines are left out: a tighter clamp only lays out extra rows
         // above, and the last row stays in range.
+        let gaps = &state.gap_rows;
         let scroll_height = line_height * total_lines
+            + gaps.total() // dove patch (line gaps)
             + empty_bottom_height(
                 state.is_code_editor(),
                 state.scroll_beyond_last_line,
@@ -1728,11 +1875,9 @@ impl<M: InputModeKind> TextElement<M> {
             ),
             None => (viewport_top, viewport_bottom),
         };
-        let line_height_f = f32::from(line_height);
-        let first_display =
-            ((f32::from(viewport_top) / line_height_f).floor() as usize).min(display_count - 1);
-        let last_display =
-            ((f32::from(viewport_bottom) / line_height_f).ceil() as usize).min(display_count - 1);
+        // dove patch (line gaps): rows past the gaps above them.
+        let first_display = gaps.row_at(viewport_top, line_height).min(display_count - 1);
+        let last_display = (gaps.row_at(viewport_bottom, line_height) + 1).min(display_count - 1);
 
         let start_line = state.display_map.display_row_to_buffer_line(first_display);
         let end_line = state.display_map.display_row_to_buffer_line(last_display);
@@ -1742,8 +1887,8 @@ impl<M: InputModeKind> TextElement<M> {
             .display_map
             .buffer_line_to_display_row_range(start_line)
         {
-            Some(range) => line_height * range.start,
-            None => line_height * first_display,
+            Some(range) => line_height * range.start + gaps.before(range.start),
+            None => line_height * first_display + gaps.before(first_display),
         };
 
         let visible_range = start_line..(end_line + 1 + extra_rows).min(buffer_line_count);
@@ -1775,7 +1920,11 @@ impl<M: InputModeKind> TextElement<M> {
             Some(labels) => labels.iter().copied().max().unwrap_or(0) as usize,
             None => total_lines,
         };
-        let line_number_len = line_number_len(widest);
+        let line_number_len = match state.gutter_geometry {
+            // dove patch (editor gutter): two digits are enough under a geometry.
+            Some(_) => crate::input::number_digits(widest),
+            None => line_number_len(widest),
+        };
 
         // dove patch (editor gutter): the numbers may be drawn smaller than
         // the text, and the decoration strip follows them (and the fold
@@ -1800,6 +1949,16 @@ impl<M: InputModeKind> TextElement<M> {
         } else {
             px(0.)
         };
+        // dove patch (editor gutter): with a geometry, the column, strip and
+        // gap are the host's, measured from the gutter's left edge.
+        if let Some(geometry) = state.gutter_geometry.filter(|_| state.mode.line_number()) {
+            let strip = state
+                .extras
+                .gutter_decorations_width()
+                .unwrap_or(crate::input::NO_STRIP);
+            let columns = geometry.columns(line_number_width, strip);
+            return (columns.text - state.editor_paddings.left, line_number_len);
+        }
         let has_gutter = state.mode.line_number() || state.is_code_editor();
         let folding = state.mode.is_folding();
 
@@ -1911,7 +2070,11 @@ impl<M: InputModeKind> TextElement<M> {
         }
 
         let completion_text = &completion_item.insert_text;
-        let completion_color = state.editor_style.muted_foreground.opacity(0.5);
+        // dove patch (inline hint): the app's ghost colour.
+        let completion_color = state
+            .extras
+            .inline_completion_hint()
+            .map_or(state.editor_style.muted_foreground.opacity(0.5), |hint| hint.ghost);
 
         let text_style = window.text_style();
         let font = text_style.font();
@@ -1991,24 +2154,30 @@ impl<M: InputModeKind> TextElement<M> {
         let line_height = last_layout.line_height;
         // dove patch (editor gutter): the strip ends `GUTTER_DECORATION_GAP`
         // before the text, and a bar stops short of its rows' edges.
-        let origin_x = origin_x + last_layout.line_number_width - gutter_tail(Some(width));
+        // dove patch (editor gutter): under the host's geometry the strip ends
+        // its gap before the text, and its bars fill their rows, square.
+        let (origin_x, inset, radius) = match state.gutter_geometry {
+            Some(geometry) => (origin_x + last_layout.line_number_width - geometry.text_gap - width, px(0.), px(0.)),
+            None => (origin_x + last_layout.line_number_width - gutter_tail(Some(width)), GUTTER_MARK_INSET, width.half()),
+        };
         let span = visible_buffer_span(&state.text, &state.display_map, &last_layout.visible_range);
         let top = |row: usize| {
             let ghost = ghost_rows
                 .filter(|(after, _)| row > *after)
                 .map_or(px(0.), |(_, height)| height);
-            bounds.origin.y + line_height * row as f32 + ghost
+            // dove patch (line gaps): below the gaps above the row's line.
+            bounds.origin.y + line_height * row as f32 + ghost + state.gap_rows.upto(row)
         };
         let bar = |rows: Range<usize>, color: Hsla| {
             let bottom = top(rows.end.saturating_sub(1).max(rows.start)) + line_height;
             fill(
                 Bounds::from_corners(
-                    point(origin_x, top(rows.start) + GUTTER_MARK_INSET),
-                    point(origin_x + width, bottom - GUTTER_MARK_INSET),
+                    point(origin_x, top(rows.start) + inset),
+                    point(origin_x + width, bottom - inset),
                 ),
                 color,
             )
-            .corner_radii(width.half())
+            .corner_radii(radius)
         };
 
         let foreground = state.editor_style.foreground;
@@ -2086,7 +2255,8 @@ impl<M: InputModeKind> TextElement<M> {
 
         let fold_infos: Vec<FoldInfo> = {
             let state = self.state.read(cx);
-            if !state.mode.is_folding() {
+            // dove patch (editor gutter): the host's geometry has no fold icons.
+            if !state.mode.is_folding() || state.gutter_geometry.is_some() {
                 return icon_layout;
             }
 
@@ -2098,6 +2268,7 @@ impl<M: InputModeKind> TextElement<M> {
                 .iter()
                 .zip(last_layout.visible_buffer_lines.iter())
             {
+                offset_y += line.gap; // dove patch (line gaps)
                 if state.display_map.is_fold_candidate(buffer_line) {
                     let is_folded = state.display_map.is_folded_at(buffer_line);
                     infos.push(FoldInfo {
@@ -2237,6 +2408,7 @@ impl<M: InputModeKind> TextElement<M> {
                 .zip(last_layout.visible_buffer_lines.iter())
             {
                 let rows = line.wrapped_lines.len();
+                offset_y += line.gap; // dove patch (line gaps)
                 if state.display_map.is_folded_at(buffer_line)
                     && let Some(last) = line.wrapped_lines.last()
                 {
@@ -2363,6 +2535,7 @@ impl<M: InputModeKind> TextElement<M> {
                 break;
             };
             let rows = line.wrapped_lines.len();
+            top += line.gap; // dove patch (line gaps)
             if shown_ix == ix {
                 shown.next();
                 if let Some(last) = line.wrapped_lines.last() {
@@ -2401,7 +2574,7 @@ impl<M: InputModeKind> TextElement<M> {
                     let after_values = inline_values
                         .iter()
                         .find(|values| values.line == ix)
-                        .map_or(px(0.), |values| values.text.width + ANNOTATION_GAP);
+                        .map_or(px(0.), |values| values.width() + ANNOTATION_GAP);
                     let left = origin.x + end + ANNOTATION_GAP + after_values;
                     let row_top = origin.y + top + (rows - 1) * line_height;
                     let pill = Bounds::new(
@@ -2485,10 +2658,12 @@ impl<M: InputModeKind> TextElement<M> {
 
         let line_height = last_layout.line_height;
         let muted = state.editor_style.muted_foreground;
-        let font = window.text_style().font().italic();
-        let run = |len: usize, color: Hsla| TextRun {
+        // dove patch (debug gutter): values on a chip read upright, smaller.
+        let font = window.text_style().font();
+        let italic = font.clone().italic();
+        let run = |len: usize, color: Hsla, chip: bool| TextRun {
             len,
-            font: font.clone(),
+            font: if chip { font.clone() } else { italic.clone() },
             color,
             background_color: None,
             underline: None,
@@ -2508,23 +2683,28 @@ impl<M: InputModeKind> TextElement<M> {
                 break;
             }
             let rows = line.wrapped_lines.len();
+            top += line.gap; // dove patch (line gaps)
             let mut text = String::new();
             let mut runs = Vec::new();
+            let mut chip = None;
             while let Some((_, order)) = shown.next_if(|(shown_ix, _)| *shown_ix == ix) {
                 let value = values[order];
+                chip = chip.or(value.background());
+                let on_chip = value.background().is_some();
                 if !text.is_empty() {
                     text.push_str(INLINE_VALUE_SEPARATOR);
-                    runs.push(run(INLINE_VALUE_SEPARATOR.len(), muted));
+                    runs.push(run(INLINE_VALUE_SEPARATOR.len(), muted, on_chip));
                 }
                 text.push_str(value.text());
-                runs.push(run(value.text().len(), value.color().unwrap_or(muted)));
+                runs.push(run(value.text().len(), value.color().unwrap_or(muted), on_chip));
             }
             if !text.is_empty()
                 && let Some(last) = line.wrapped_lines.last()
             {
+                let text_size = if chip.is_some() { INLINE_VALUE_CHIP_TEXT_SIZE } else { INLINE_VALUE_TEXT_SIZE };
                 let shaped = window.text_system().shape_line(
                     text.into(),
-                    INLINE_VALUE_TEXT_SIZE,
+                    text_size,
                     &runs,
                     None,
                 );
@@ -2537,6 +2717,7 @@ impl<M: InputModeKind> TextElement<M> {
                         origin.x + end + ANNOTATION_GAP,
                         origin.y + top + (rows - 1) * line_height,
                     ),
+                    chip,
                 });
             }
             top += rows * line_height;
@@ -2571,11 +2752,31 @@ impl<M: InputModeKind> TextElement<M> {
             return None;
         }
         let line_height = last_layout.line_height;
-        let left = origin_x
-            + debug_lane_offset(
-                last_layout.line_number_width,
-                state.extras.gutter_decorations_width(),
-            );
+        // dove patch (editor gutter): at the host's place, left of the numbers.
+        let left = match state.gutter_geometry {
+            Some(geometry) => origin_x + geometry.lane_left - state.editor_paddings.left,
+            None => {
+                origin_x
+                    + debug_lane_offset(
+                        last_layout.line_number_width,
+                        state.extras.gutter_decorations_width(),
+                    )
+            }
+        };
+        // dove patch (debug gutter): with a host geometry, the left edge of
+        // a pointer's arrow: just after the numbers' column, over the
+        // decoration strip (the text starts the strip and the gap after it).
+        let arrow_left = state
+            .gutter_geometry
+            .filter(|_| state.mode.line_number())
+            .map(|geometry| {
+                let strip = state
+                    .extras
+                    .gutter_decorations_width()
+                    .unwrap_or(crate::input::NO_STRIP);
+                origin_x + last_layout.line_number_width - strip - geometry.text_gap
+                    + DEBUG_ARROW_INSET
+            });
         let mut lines = Vec::with_capacity(last_layout.lines.len());
         let mut top = last_layout.visible_top;
         for (line, &buffer_line) in last_layout
@@ -2583,6 +2784,7 @@ impl<M: InputModeKind> TextElement<M> {
             .iter()
             .zip(last_layout.visible_buffer_lines.iter())
         {
+            top += line.gap; // dove patch (line gaps)
             let height = line.wrapped_lines.len().max(1) * line_height;
             lines.push(DebugLaneLine {
                 top: bounds.origin.y + top,
@@ -2618,20 +2820,32 @@ impl<M: InputModeKind> TextElement<M> {
             let kind = mark.kind();
             let line = &mut lines[ix];
             line.marked |= !kind.is_pointer();
-            let (inset, width) = if kind.is_pointer() {
-                (DEBUG_POINTER_INSET, DEBUG_POINTER_WIDTH)
-            } else {
-                (DEBUG_BREAKPOINT_INSET, DEBUG_MARK_SIZE)
+            // dove patch (debug gutter): with a host geometry a pointer is
+            // an arrow right of the numbers, over the decoration strip.
+            let bounds = match arrow_left.filter(|_| kind.is_pointer()) {
+                Some(arrow_left) => Bounds::new(
+                    point(arrow_left, line.top + (line_height - DEBUG_ARROW_SIZE).half()),
+                    size(DEBUG_ARROW_SIZE, DEBUG_ARROW_SIZE),
+                ),
+                None => {
+                    let (inset, width) = if kind.is_pointer() {
+                        (DEBUG_POINTER_INSET, DEBUG_POINTER_WIDTH)
+                    } else {
+                        (DEBUG_BREAKPOINT_INSET, DEBUG_MARK_SIZE)
+                    };
+                    Bounds::new(
+                        point(left + inset, line.top + (line_height - DEBUG_MARK_SIZE).half()),
+                        size(width, DEBUG_MARK_SIZE),
+                    )
+                }
             };
-            let bounds = Bounds::new(
-                point(left + inset, line.top + (line_height - DEBUG_MARK_SIZE).half()),
-                size(width, DEBUG_MARK_SIZE),
-            );
             if bounds.bottom() >= viewport.top() && bounds.top() <= viewport.bottom() {
                 marks.push(DebugLaneMark {
                     kind,
                     color: mark.color(),
                     bounds,
+                    arrow: arrow_left.is_some() && kind.is_pointer(),
+                    chip: mark.chip(),
                 });
             }
         }
@@ -2648,6 +2862,29 @@ impl<M: InputModeKind> TextElement<M> {
                 HitboxBehavior::Normal,
             )
         });
+        // dove patch (debug gutter): the tooltip of a line without a
+        // breakpoint under the pointer, 16px right of the hover circle's
+        // left edge and 17px below its top (clear of the pointer), over
+        // everything else. Prepaint can't ask the hitbox (hover is known
+        // only after it), so the pointer's place over the lane decides.
+        let tooltip = state
+            .extras
+            .debug_lane_tooltip()
+            .filter(|_| {
+                hitbox
+                    .as_ref()
+                    .is_some_and(|hitbox| hitbox.bounds.contains(&window.mouse_position()))
+            })
+            .and_then(|tooltip| {
+                let line = debug_lane_line_at(&lines, window.mouse_position().y)
+                    .filter(|line| !line.marked)?;
+                let element = tooltip(line.buffer_line, window, cx)?;
+                let circle_top = line.top + (line_height - DEBUG_MARK_SIZE).half();
+                Some((
+                    element,
+                    point(left + DEBUG_BREAKPOINT_INSET + px(16.), circle_top + px(17.)),
+                ))
+            });
         Some(DebugLaneLayout {
             left,
             line_height,
@@ -2656,6 +2893,7 @@ impl<M: InputModeKind> TextElement<M> {
             hitbox,
             hover,
             clickable,
+            tooltip,
         })
     }
 
@@ -2716,6 +2954,7 @@ impl<M: InputModeKind> TextElement<M> {
         if lane.clickable {
             window.set_cursor_style(gpui::CursorStyle::PointingHand, &hitbox);
             let lines = lane.lines;
+            let left = lane.left;
             let state = self.state.clone();
             window.on_mouse_event(move |event: &gpui::MouseDownEvent, phase, window, cx| {
                 if !phase.capture()
@@ -2736,6 +2975,10 @@ impl<M: InputModeKind> TextElement<M> {
                     button: event.button,
                     position: event.position,
                     modifiers: event.modifiers,
+                    row: Bounds::new(
+                        point(left, line.top),
+                        size(DEBUG_LANE_WIDTH, line.bottom - line.top),
+                    ),
                 };
                 handler(&click, window, cx);
             });
@@ -3379,6 +3622,54 @@ impl<M: InputModeKind> TextElement<M> {
         out
     }
 
+    /// dove patch (line gaps): prepaint the element of each gap on a line
+    /// laid out this frame, `input_bounds` wide, at its place in the
+    /// scrolled `bounds`. Gaps on one row stack in the order they were set.
+    fn prepaint_line_gaps(
+        &self,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        input_bounds: &Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<AnyElement> {
+        // The gap spans the editor's horizontal paddings too, so its
+        // columns line up with the gutter (measured from the editor's edge).
+        let (gaps, rows, paddings) = {
+            let state = self.state.read(cx);
+            (state.line_gaps.clone(), state.gap_rows.clone(), state.editor_paddings)
+        };
+        let line_height = last_layout.line_height;
+        let mut elements = Vec::new();
+        let mut stacked = (usize::MAX, px(0.));
+        for row in rows.rows() {
+            if stacked.0 != row.row {
+                stacked = (row.row, px(0.));
+            }
+            let top = bounds.origin.y + line_height * row.row as f32 + rows.before(row.row) + stacked.1;
+            stacked.1 += row.height;
+            let shown = top + row.height > input_bounds.top() && top < input_bounds.bottom();
+            if !shown || last_layout.visible_buffer_lines.binary_search(&row.line).is_err() {
+                continue;
+            }
+            let Some(gap) = gaps.get(row.gap) else {
+                continue;
+            };
+            let mut element = gap.render(window, cx);
+            element.prepaint_as_root(
+                point(input_bounds.origin.x - paddings.left, top),
+                size(
+                    gpui::AvailableSpace::Definite(input_bounds.size.width + paddings.left + paddings.right),
+                    gpui::AvailableSpace::Definite(row.height),
+                ),
+                window,
+                cx,
+            );
+            elements.push(element);
+        }
+        elements
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layout_lines(
         state: &InputBaseState<M>,
@@ -3707,6 +3998,8 @@ pub(super) struct PrepaintState {
     /// First line of inline completion (painted after cursor on same line)
     ghost_first_line: Option<ShapedLine>,
     ghost_lines_height: Pixels,
+    /// dove patch (line gaps): the elements in the gaps between lines.
+    line_gaps: Vec<AnyElement>,
     /// dove patch (line annotations): the pills drawn after annotated lines.
     line_annotations: Vec<LineAnnotationLayout>,
     /// dove patch (debug gutter): the values drawn after lines' text, and
@@ -3786,6 +4079,28 @@ fn print_points_as_svg_path(
             println!("L{},{}", p.x.as_f32() as i32, p.y.as_f32() as i32);
         }
     }
+}
+
+/// dove patch (match chips): a filled box with corners of `radius` (less
+/// for a box too small for them); `None` for an empty box.
+fn rounded_box(bounds: Bounds<Pixels>, radius: Pixels) -> Option<Path<Pixels>> {
+    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        return None;
+    }
+    let r = radius.min(bounds.size.width / 2.).min(bounds.size.height / 2.);
+    let (left, top, right, bottom) = (bounds.left(), bounds.top(), bounds.right(), bounds.bottom());
+    let mut builder = gpui::PathBuilder::fill();
+    builder.move_to(point(left + r, top));
+    builder.line_to(point(right - r, top));
+    builder.curve_to(point(right, top + r), point(right, top));
+    builder.line_to(point(right, bottom - r));
+    builder.curve_to(point(right - r, bottom), point(right, bottom));
+    builder.line_to(point(left + r, bottom));
+    builder.curve_to(point(left, bottom - r), point(left, bottom));
+    builder.line_to(point(left, top + r));
+    builder.curve_to(point(left + r, top), point(left, top));
+    builder.close();
+    builder.build().ok()
 }
 
 fn frame_outline_points(corners: &[Corners<Point<Pixels>>]) -> Vec<Point<Pixels>> {
@@ -4047,6 +4362,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
             window,
             cx,
         );
+        // dove patch (line gaps): place the gaps on this frame's rows.
+        self.state.update(cx, |state, _| state.refresh_gap_rows());
         let state = self.state.read(cx);
 
         let (visible_range, visible_buffer_lines, visible_top) =
@@ -4218,7 +4535,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         let whitespace_indicators =
             Self::layout_whitespace_indicators(&state, text_size, &text_style, window, cx);
 
-        let lines = Self::layout_lines(
+        let mut lines = Self::layout_lines(
             &state,
             &display_text,
             &last_layout,
@@ -4228,6 +4545,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
             whitespace_indicators,
             window,
         );
+        // dove patch (line gaps): each line carries the room above it.
+        if !state.gap_rows.is_empty() {
+            for (line, &buffer_line) in lines.iter_mut().zip(last_layout.visible_buffer_lines.iter()) {
+                line.gap = state.gap_rows.of_line(buffer_line);
+            }
+        }
+        let gaps_total = state.gap_rows.total();
 
         let mut longest_line_width = wrap_width.unwrap_or(px(0.));
         // 1. Single line
@@ -4330,6 +4654,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 longest_line_width
             },
             (total_wrapped_lines as f32 * line_height
+                + gaps_total // dove patch (line gaps)
                 + empty_bottom_height.max(ghost_lines_height))
             .max(bounds.size.height),
         );
@@ -4522,7 +4847,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     format!("{:>width$}", displayed_line_number(number), width = line_number_len).into()
                 };
 
-                let runs = if current_row == Some(buffer_line) {
+                // dove patch (editor gutter): the host's bright lines instead
+                // of the cursor's, when it has some.
+                let bright = match &state.bright_line_numbers {
+                    Some(lines) => lines.contains(&buffer_line),
+                    None => current_row == Some(buffer_line),
+                };
+                let runs = if bright {
                     &current_line_runs
                 } else {
                     &other_line_runs
@@ -4618,7 +4949,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         }
         // dove patch (debug gutter): above the input's hitbox, so the lane
         // takes the presses on it.
-        let debug_lane = self.layout_debug_lane(
+        let mut debug_lane = self.layout_debug_lane(
             original_x,
             &bounds,
             &input_bounds,
@@ -4627,6 +4958,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
             window,
             cx,
         );
+        // dove patch (debug gutter): the lane's tooltip, laid out at its own
+        // size (a deferred draw is only prepainted and painted), over
+        // everything else.
+        if let Some((mut element, origin)) = debug_lane.as_mut().and_then(|lane| lane.tooltip.take()) {
+            element.layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+            window.defer_draw(element, origin, 1, None);
+        }
         self.request_reveal(
             input_bounds,
             &cursor_infos,
@@ -4637,6 +4975,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
         );
 
         let token_elements = self.prepaint_tokens(&last_layout, bounds, token_elements, window, cx);
+        // dove patch (line gaps): each visible gap's element, across the
+        // whole editor and above its hitbox.
+        let line_gaps = self.prepaint_line_gaps(&last_layout, &bounds, &input_bounds, window, cx);
 
         // The layout is published here, at the end of prepaint, not in paint.
         // Under GPUI Fast a view drawn again from the last frame around a view
@@ -4730,6 +5071,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             ghost_first_line,
             ghost_lines,
             ghost_lines_height,
+            line_gaps,
             caret_glide,
             rising_glyphs,
         }
@@ -4745,7 +5087,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (focus_handle, (caret_opacity, caret_fading), disabled, editor_style, editor_paddings) = {
+        let (focus_handle, (caret_opacity, caret_fading), disabled, editor_style, editor_paddings, gutter) = {
             let state = self.state.read(cx);
             (
                 state.focus_handle.clone(),
@@ -4754,6 +5096,11 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 state.disabled,
                 state.editor_style.clone(),
                 state.editor_paddings,
+                // dove patch (editor gutter): the host's column, for the numbers.
+                state.gutter_geometry.map(|geometry| {
+                    let strip = state.extras.gutter_decorations_width().unwrap_or(crate::input::NO_STRIP);
+                    (geometry, strip)
+                }),
             )
         };
         let focused = focus_handle.is_focused(window);
@@ -4816,6 +5163,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .iter()
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
             {
+                // dove patch (line gaps)
+                offset_y += prepaint.last_layout.line(buffer_line).map_or(px(0.), |line| line.gap);
                 let is_active = prepaint.current_row == Some(buffer_line);
                 let p = point(input_bounds.origin.x, origin.y + offset_y);
                 let height = line_height * lines.len() as f32;
@@ -5027,8 +5376,18 @@ impl<M: InputModeKind> Element for TextElement<M> {
             let line_height = prepaint.last_layout.line_height;
             window.with_content_mask(Some(gpui::ContentMask { bounds: text_area }), |window| {
                 for values in inline_values {
+                    let mut text_origin = values.origin;
+                    // dove patch (debug gutter): the chip, centred on the row.
+                    if let Some(chip) = values.chip {
+                        let bounds = Bounds::new(
+                            point(values.origin.x, values.origin.y + (line_height - INLINE_VALUE_CHIP_HEIGHT).half()),
+                            size(values.width(), INLINE_VALUE_CHIP_HEIGHT),
+                        );
+                        window.paint_quad(fill(bounds, chip).corner_radii(INLINE_VALUE_CHIP_RADIUS));
+                        text_origin.x += INLINE_VALUE_CHIP_PADDING;
+                    }
                     _ = values.text.paint(
-                        values.origin,
+                        text_origin,
                         line_height,
                         TextAlign::Left,
                         None,
@@ -5141,6 +5500,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .iter()
                 .zip(prepaint.last_layout.visible_buffer_lines.iter())
             {
+                // dove patch (line gaps)
+                offset_y += prepaint.last_layout.line(buffer_line).map_or(px(0.), |line| line.gap);
                 let p = point(input_bounds.origin.x, origin.y + offset_y);
                 let is_active = prepaint.current_row == Some(buffer_line);
 
@@ -5169,6 +5530,14 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 }
 
                 for line in lines {
+                    // dove patch (editor gutter): right-aligned in the host's column.
+                    let p = match gutter {
+                        Some((geometry, strip)) => point(
+                            p.x + geometry.columns(line.width, strip).numbers_end - editor_paddings.left - line.width,
+                            p.y,
+                        ),
+                        None => p,
+                    };
                     _ = line.paint(p, line_height, TextAlign::Left, None, window, cx);
                     offset_y += line_height;
                 }
@@ -5193,6 +5562,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 .editor_gutter_background
                 .unwrap_or(editor_background);
             self.paint_debug_lane(lane, background, window);
+        }
+        // dove patch (line gaps): over the gutter and the text.
+        for element in &mut prepaint.line_gaps {
+            element.paint(window, cx);
         }
 
         if let Some(hitbox) = prepaint.hover_definition_hitbox.as_ref()
@@ -5219,6 +5592,36 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
                     // Paint first line completion text
                     _ = first_line.paint(p, line_height, text_align, None, window, cx);
+
+                    // dove patch (inline hint): "Tab accept" after the
+                    // ghost text, the key in its box.
+                    if let Some(hint) = self.state.read(cx).extras.inline_completion_hint().cloned() {
+                        let run = |len: usize, family: &SharedString, color: Hsla| TextRun {
+                            len,
+                            font: gpui::font(family.clone()),
+                            color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let key_run = run(hint.key.len(), &hint.key_font, hint.key_text);
+                        let label_run = run(hint.label.len(), &hint.label_font, hint.label_text);
+                        let key = window.text_system().shape_line(hint.key.clone(), px(10.5), &[key_run], None);
+                        let label = window.text_system().shape_line(hint.label.clone(), px(11.), &[label_run], None);
+                        let box_height = px(14.);
+                        let top = cursor_row_y + (line_height - box_height) / 2.;
+                        let key_x = p.x + first_line.width + px(10.);
+                        let key_bounds = Bounds::new(point(key_x, top), size(key.width + px(10.), box_height));
+                        let label_x = key_bounds.right() + px(6.);
+                        let cover = Bounds::new(
+                            point(p.x + first_line.width, cursor_row_y),
+                            size(label_x + label.width + px(6.) - (p.x + first_line.width), line_height),
+                        );
+                        window.paint_quad(fill(cover, editor_background));
+                        window.paint_quad(fill(key_bounds, hint.key_background).corner_radii(px(4.)));
+                        _ = key.paint(point(key_x + px(5.), top), box_height, TextAlign::Left, None, window, cx);
+                        _ = label.paint(point(label_x, top), box_height, TextAlign::Left, None, window, cx);
+                    }
                 }
             }
         }
