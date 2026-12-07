@@ -1,6 +1,7 @@
-//! The prompt card: the user's photo (or initial), the question and its age. Inline
-//! code in the question shows as small mono chips, a `path:line` as a file
-//! chip that opens there. The code the question carries ([`code_context`]:
+//! The prompt card: the user's photo (or initial), the question, its age and
+//! a Copy (on hover) that copies the message as it was sent. The question is
+//! markdown, selectable like the agent's answers; a `path:line` in inline
+//! code shows as a file chip that opens there. The code the question carries ([`code_context`]:
 //! the language server's declaration, lines of a file) folds into chips under
 //! it, beside the attached files and images; a click unfolds one in place
 //! into a code block (header with Open and Copy, the editor's syntax colours,
@@ -16,6 +17,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, h_flex,
     highlighter::HighlightTheme,
     input::GoToDefinition,
+    text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, TextView, markdown_ast},
     tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
@@ -25,7 +27,7 @@ use gpui_kit::*;
 use super::{
     AgentPanel, BLOCK_ENTER, Block,
     cards::file_chip,
-    code_context::{self, FileRef, Inline, Part},
+    code_context::{self, FileRef, Part},
     format_age,
 };
 use crate::{
@@ -42,6 +44,10 @@ const CODE_ROW: f32 = 19.;
 const USER_AVATAR: f32 = 20.;
 /// How far an unfolded block rises while it fades in.
 const RISE: f32 = 4.;
+/// The card's hover group: its Copy shows while the card is hovered.
+const CARD_GROUP: &str = "agent-prompt-card";
+/// The markdown node of a file chip in the question.
+const FILE_REF: &str = "dove-file-ref";
 
 /// A prompt's parts, read from its text, with the code highlighted.
 pub(super) struct PromptRow {
@@ -116,11 +122,100 @@ fn part_id(name: &'static str, item: usize, part: usize) -> ElementId {
     ElementId::NamedInteger(name.into(), ((item as u64) << 16) | part as u64)
 }
 
-/// A piece of a line of the question: a word, inline code or a file.
-enum Piece<'a> {
-    Word(String),
-    Code(&'a str),
-    File(FileRef),
+/// The message as it was sent, for its Copy: the question and its own code
+/// blocks, without the code folded into chips under it.
+fn message_text(parts: &[Part]) -> String {
+    let own: Vec<Part> = parts.iter().filter(|part| !part.is_context()).cloned().collect();
+    code_context::text(&own).trim().to_owned()
+}
+
+/// `text` with its line breaks kept as markdown hard breaks: a question is
+/// shown as typed, where markdown would join the lines of a paragraph.
+fn hard_breaks(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len() + 2 * lines.len());
+    for (ix, line) in lines.iter().enumerate() {
+        out.push_str(line);
+        if let Some(next) = lines.get(ix + 1) {
+            if !line.trim().is_empty() && !next.trim().is_empty() && !line.ends_with("  ") && !line.ends_with('\\') {
+                out.push_str("  ");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// `queue_test.cpp :6` in the question.
+fn file_ref_chip(id: ElementId, file: &FileRef, t: &Tokens) -> Stateful<Div> {
+    let at = match file.last {
+        Some(last) => format!(":{}\u{2013}{last}", file.line),
+        None => format!(":{}", file.line),
+    };
+    let hover = t.hover_bg;
+    let path = file.path.clone();
+    h_flex()
+        .id(id)
+        .flex_none()
+        .mx(px(1.))
+        .gap(px(4.))
+        .pl(px(5.))
+        .pr(px(6.))
+        .h(px(20.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(t.border_strong)
+        .cursor_pointer()
+        .hover(move |this| this.bg(hover))
+        .child(file_icon(Path::new(&file.path), t.text_muted, t).size(px(12.)))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(t.text_secondary)
+                .child(SharedString::from(file_name(&file.path).to_owned())),
+        )
+        .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(at)))
+        .managed_tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
+}
+
+/// Draws inline code in the question that names a `path:line` as a file
+/// chip that opens the file there. Selected with the text around it, it
+/// copies as written.
+struct FileRefs {
+    panel: WeakEntity<AgentPanel>,
+    item: usize,
+    /// The text run of the question the chips are in.
+    run: usize,
+}
+
+impl MarkdownPlugin for FileRefs {
+    fn name(&self) -> &str {
+        FILE_REF
+    }
+
+    fn parse(&self, node: &markdown_ast::Node, _: &MarkdownParseContext<'_>) -> Option<MarkdownNode> {
+        let markdown_ast::Node::InlineCode(code) = node else {
+            return None;
+        };
+        let file = code_context::file_ref(code.value.trim())?;
+        let label = format!("{} line {}", file_name(&file.path), file.line);
+        Some(MarkdownNode::new(FILE_REF, file).accessibility_label(label))
+    }
+
+    fn render(&self, node: &MarkdownNode, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(file) = node.data::<FileRef>().cloned() else {
+            return div().into_any_element();
+        };
+        let at = node.source_range().map_or(0, |range| range.start);
+        let id = ElementId::Name(format!("prompt-file-ref-{}-{}-{at}", self.item, self.run).into());
+        let t = crate::theme::tokens(cx);
+        let panel = self.panel.clone();
+        file_ref_chip(id, &file, &t)
+            .on_click(move |_, window, cx| {
+                let _ = panel.update(cx, |this, cx| this.open_path_at(&file.path, file.line, file.col, window, cx));
+            })
+            .into_any_element()
+    }
 }
 
 impl AgentPanel {
@@ -158,6 +253,19 @@ impl AgentPanel {
         let parts = prompt.parts.clone();
 
         let head = self.render_question(item, &parts, &lines, t, cx);
+        let message = message_text(&parts);
+        let (muted, hover) = (t.text_muted, t.text);
+        let copy = div()
+            .id(ElementId::NamedInteger("prompt-copy".into(), item as u64))
+            .flex_none()
+            .cursor_pointer()
+            .text_color(muted)
+            .invisible()
+            .group_hover(CARD_GROUP, |style| style.visible())
+            .hover(move |this| this.text_color(hover))
+            .child(Icon::new(IconName::Copy).size(px(12.)))
+            .managed_tooltip(|window, cx| Tooltip::new("Copy the message").build(window, cx))
+            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(message.clone())));
         let mut chips: Vec<AnyElement> = parts
             .iter()
             .enumerate()
@@ -219,6 +327,7 @@ impl AgentPanel {
             .text_color(t.text_secondary)
             .child(user::letter());
         v_flex()
+            .group(CARD_GROUP)
             .w_full()
             .gap(px(8.))
             .px(px(12.))
@@ -234,7 +343,14 @@ impl AgentPanel {
                     .gap(px(10.))
                     .child(face)
                     .child(head)
-                    .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(age)),
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .h(px(21.))
+                            .gap(px(8.))
+                            .child(copy)
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(age)),
+                    ),
             )
             .when(!chips.is_empty(), |this| {
                 this.child(h_flex().flex_wrap().gap(px(6.)).pl(px(30.)).children(chips))
@@ -243,8 +359,8 @@ impl AgentPanel {
             .into_any_element()
     }
 
-    /// The question: its text line by line, and the message's own code
-    /// blocks where they are.
+    /// The question: its text, and the message's own code blocks where they
+    /// are.
     fn render_question(
         &self,
         item: usize,
@@ -261,30 +377,21 @@ impl AgentPanel {
             .line_height(px(21.))
             .text_color(t.text);
         let mut text = String::new();
-        let mut line_key = 0;
-        let flush = |text: &mut String, column: Div, line_key: &mut usize| -> Div {
-            let mut column = column;
-            let mut blank = false;
-            for line in text.trim_matches('\n').lines() {
-                if line.trim().is_empty() {
-                    blank = true;
-                    continue;
-                }
-                if blank {
-                    column = column.child(div().h(px(6.)));
-                    blank = false;
-                }
-                column = column.child(self.text_line(item, *line_key, line, t, cx));
-                *line_key += 1;
-            }
+        let mut run = 0;
+        let flush = |text: &mut String, column: Div, run: &mut usize| -> Div {
+            let source = hard_breaks(text.trim_matches('\n'));
             text.clear();
-            column
+            if source.trim().is_empty() {
+                return column;
+            }
+            *run += 1;
+            column.child(self.question_text(item, *run, source, cx))
         };
         for (ix, part) in parts.iter().enumerate() {
             match part {
                 Part::Text(part) => text.push_str(part),
                 Part::Code { .. } => {
-                    column = flush(&mut text, column, &mut line_key);
+                    column = flush(&mut text, column, &mut run);
                     if let Some(lines) = &lines[ix] {
                         column = column.child(div().py(px(4.)).child(self.code_block(item, ix, part, parts, lines, t, cx)));
                     }
@@ -292,133 +399,24 @@ impl AgentPanel {
                 Part::Declaration { .. } | Part::Lines(_) => {}
             }
         }
-        flush(&mut text, column, &mut line_key)
+        flush(&mut text, column, &mut run)
     }
 
-    /// One line of the question: plain text wraps as it is; inline code
-    /// and files make chips, words wrapping around them.
-    fn text_line(&self, item: usize, key: usize, line: &str, t: &Tokens, cx: &Context<Self>) -> AnyElement {
-        let (quote, line) = match line.strip_prefix("> ") {
-            Some(rest) => (true, rest),
-            None if line == ">" => (true, ""),
-            None => (false, line),
-        };
-        let inlines = code_context::inlines(line);
-        let body = if inlines.iter().all(|inline| matches!(inline, Inline::Plain(_))) {
-            div().min_w_0().child(SharedString::from(line.to_owned())).into_any_element()
-        } else {
-            let mut groups: Vec<Vec<Piece>> = Vec::new();
-            let mut group: Vec<Piece> = Vec::new();
-            let mut word = String::new();
-            for inline in inlines {
-                match inline {
-                    Inline::Plain(text) => {
-                        for c in text.chars() {
-                            if c.is_whitespace() {
-                                if !word.is_empty() {
-                                    group.push(Piece::Word(std::mem::take(&mut word)));
-                                }
-                                if !group.is_empty() {
-                                    groups.push(std::mem::take(&mut group));
-                                }
-                            } else {
-                                word.push(c);
-                            }
-                        }
-                    }
-                    Inline::Code(code) => {
-                        if !word.is_empty() {
-                            group.push(Piece::Word(std::mem::take(&mut word)));
-                        }
-                        group.push(Piece::Code(code));
-                    }
-                    Inline::File(file) => {
-                        if !word.is_empty() {
-                            group.push(Piece::Word(std::mem::take(&mut word)));
-                        }
-                        group.push(Piece::File(file));
-                    }
-                }
-            }
-            if !word.is_empty() {
-                group.push(Piece::Word(word));
-            }
-            if !group.is_empty() {
-                groups.push(group);
-            }
-            let mut chip = 0;
-            h_flex()
-                .min_w_0()
-                .flex_wrap()
-                .items_center()
-                .gap_x(px(3.5))
-                .children(groups.into_iter().map(|group| {
-                    h_flex().flex_none().items_center().children(group.into_iter().map(|piece| match piece {
-                        Piece::Word(word) => div().child(SharedString::from(word)).into_any_element(),
-                        Piece::Code(code) => div()
-                            .mx(px(1.))
-                            .px(px(5.))
-                            .rounded(px(5.))
-                            .bg(t.pill_bg)
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(12.))
-                            .line_height(px(19.))
-                            .child(SharedString::from(code.to_owned()))
-                            .into_any_element(),
-                        Piece::File(file) => {
-                            chip += 1;
-                            self.file_ref_chip(item, key * 64 + chip, file, t, cx)
-                        }
-                    }))
-                }))
-                .into_any_element()
-        };
-        if quote {
-            h_flex()
-                .pl(px(10.))
-                .border_l_2()
-                .border_color(t.border_strong)
-                .text_color(t.text_secondary)
-                .child(body)
-                .into_any_element()
-        } else {
-            body
-        }
-    }
-
-    /// `queue_test.cpp :6` in the question: opens the file there.
-    fn file_ref_chip(&self, item: usize, key: usize, file: FileRef, t: &Tokens, cx: &Context<Self>) -> AnyElement {
-        let at = match file.last {
-            Some(last) => format!(":{}\u{2013}{last}", file.line),
-            None => format!(":{}", file.line),
-        };
-        let hover = t.hover_bg;
-        let path = file.path.clone();
-        h_flex()
-            .id(part_id("prompt-file-ref", item, key))
-            .flex_none()
-            .mx(px(1.))
-            .gap(px(4.))
-            .pl(px(5.))
-            .pr(px(6.))
-            .h(px(21.))
-            .rounded(px(6.))
-            .border_1()
-            .border_color(t.border_strong)
-            .cursor_pointer()
-            .hover(move |this| this.bg(hover))
-            .child(file_icon(Path::new(&file.path), t.text_muted, t).size(px(12.)))
+    /// Run `run` of the question's text, as markdown that selects and copies
+    /// like the agent's answers.
+    fn question_text(&self, item: usize, run: usize, source: String, cx: &Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .min_w_0()
             .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(t.text_secondary)
-                    .child(SharedString::from(file_name(&file.path).to_owned())),
+                TextView::markdown(part_id("prompt-text", item, run), SharedString::from(source))
+                    .selectable(true)
+                    .plugin(FileRefs {
+                        panel: cx.entity().downgrade(),
+                        item,
+                        run,
+                    }),
             )
-            .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(at)))
-            .managed_tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.open_path_at(&file.path, file.line, file.col, window, cx)
-            }))
             .into_any_element()
     }
 
@@ -758,5 +756,34 @@ impl AgentPanel {
                 window.on_next_frame(|window, cx| window.dispatch_action(Box::new(GoToDefinition), cx));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn copy_takes_the_message_without_the_folded_code() {
+        let sent = code_context::text(&[
+            Part::Text("Explain `queue`, used at `src/a.cpp:6`.\n".into()),
+            Part::Code { language: "rust".into(), code: "fn a() {}".into() },
+            Part::Text("Thanks".into()),
+            Part::Declaration { language: "cpp".into(), code: "int queue;".into() },
+        ]);
+        assert_eq!(
+            message_text(&code_context::parse(&sent)),
+            "Explain `queue`, used at `src/a.cpp:6`.\n```rust\nfn a() {}\n```\nThanks"
+        );
+        assert_eq!(message_text(&code_context::parse("  just text\n")), "just text");
+    }
+
+    #[test]
+    fn typed_lines_stay_lines() {
+        assert_eq!(hard_breaks("one\ntwo\n\nthree"), "one  \ntwo\n\nthree");
+        assert_eq!(hard_breaks("kept  \nas\\\nis"), "kept  \nas\\\nis");
+        assert_eq!(hard_breaks("- a\r\n- b"), "- a  \n- b");
+        assert_eq!(hard_breaks(""), "");
     }
 }

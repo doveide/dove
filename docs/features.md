@@ -199,9 +199,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     model see it. Shown images and attachments come back when a session is resumed.
   - **Code you send** — hover › Ask Flock, a problem's Explain and Ask about the selection
     send the question with its code (the language server's declaration, the lines around
-    it) as markdown fences, unchanged for the model; the prompt card shows the question with
-    inline code as mono chips and `path:line` as file chips that open there, and the code
-    folded into chips under it. A click unfolds one in place: a code block with Open (the
+    it) as markdown fences, unchanged for the model; the prompt card shows the question as
+    selectable markdown (drag and Cmd/Ctrl+C, like the agent's answers) with `path:line` as
+    file chips that open there, a Copy on hover that copies the message as it was sent, and
+    the code folded into chips under it. A click unfolds one in place: a code block with Open (the
     lines at the line asked about; a declaration from where the symbol is used, through go to
     definition) and Copy, the editor's syntax colours, the file's line numbers, the line
     asked about marked, and long ranges cut at 12 lines with Show all. The chips come from
