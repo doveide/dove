@@ -2253,6 +2253,16 @@ impl Render for AgentPanel {
         let ended = self.session.clone().and_then(|session| self.render_ended(session.read(cx), &t, cx));
         let interrupted = self.session.clone().and_then(|session| self.render_interrupted(session.read(cx), &t, cx));
         root.pb(px(12.))
+            // Files dropped anywhere on the panel attach to the composer. The
+            // popovers (model picker, history) occlude, so a drop on them is
+            // refused on purpose; the zoom overlay lets it through.
+            .group(DROP_GROUP)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.add_paths(paths.paths().to_vec(), cx);
+                    composer.focus(window, cx);
+                });
+            }))
             // ↑/↓ in a prompt holding `/resume` move the history's highlight.
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step_resume(false, cx)))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step_resume(true, cx)))
@@ -2264,7 +2274,33 @@ impl Render for AgentPanel {
             .children(self.model_picker.as_ref().map(|(picker, _)| picker.clone()))
             .children(self.history.as_ref().map(|(history, _, _)| history.clone()))
             .children(zoom)
+            .child(render_drop_target(&t))
     }
+}
+
+/// The group the panel's drop highlight follows.
+const DROP_GROUP: &str = "agent-drop";
+
+/// The panel's one drop highlight: hidden until files are dragged over the
+/// panel, then an accent outline over all of it saying a drop attaches them.
+/// It has no handlers, so it never takes the pointer from what is under it.
+fn render_drop_target(t: &Tokens) -> Div {
+    let (border, tint) = (t.accent_border, t.accent_tint);
+    div().absolute().inset_0().p(px(6.)).child(
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(t.radius_pane)
+            .border_2()
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(t.accent)
+            .invisible()
+            .group_drag_over::<ExternalPaths>(DROP_GROUP, move |style| style.visible().bg(tint).border_color(border))
+            .child("Drop to attach"),
+    )
 }
 
 /// Whether two blocks are the same thing (an old one moved or changed its

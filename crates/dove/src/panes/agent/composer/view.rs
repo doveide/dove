@@ -731,7 +731,9 @@ impl Composer {
                 .into_any_element()
         };
         let bar = self.render_bar(t, window, cx);
-        let (accent, accent_border, accent_tint) = (t.accent, t.accent_border, t.accent_tint);
+        let accent = t.accent;
+        // No drop target of its own: the chat panel around it takes drops
+        // anywhere and shows the one highlight.
         v_flex()
             .id("composer-card")
             .w_full()
@@ -757,8 +759,6 @@ impl Composer {
                     card.border_1().border_color(t.border_strong).bg(t.pill_bg.opacity(0.8))
                 }
             })
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(accent_border).bg(accent_tint))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.add_paths(paths.paths().to_vec(), cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {

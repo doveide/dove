@@ -504,7 +504,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     view's agent (the lead, or a worker on its tab), the orchestration view's steer input
     (`@worker` offered as you type) and its
     answers to a worker's question, the desktop dock's "Steer …" field and the field under a
-    review thread. Each takes files by the paperclip, a drop or a paste, pasted images (as
+    review thread. Each takes files by the paperclip, a drop or a paste (the chat takes a drop
+    anywhere on its panel, outlined "Drop to attach" while files are dragged over it), pasted images (as
     thumbnails), and dictation (the mic, or Ctrl+Space held), with the chat's keys; the
     approval mode, model pill, queue and Stop stay in the chat. There a send goes at once (a
     steer while the agent works, Enter or Ctrl+Enter) and carries its attachments as a prompt
