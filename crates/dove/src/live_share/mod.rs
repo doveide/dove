@@ -44,7 +44,7 @@ use crate::{
     chrome::confirm::Confirm,
     panes::PaneDeps,
     project::{NoticeLevel, Project, ProjectEvent},
-    settings::{self, LiveShareSettings, Settings},
+    settings::{self, LiveShareSettings},
     theme::tokens,
 };
 
@@ -424,7 +424,7 @@ impl LiveShare {
         self.state = State::Starting { role, root: root.clone() };
         cx.notify();
         let identity = self.identity.clone();
-        let settings = Settings::load().live_share;
+        let settings = crate::pages::settings::general::live_share();
         let task = cx.background_spawn(async move {
             let identity = match identity {
                 Some(identity) => identity,

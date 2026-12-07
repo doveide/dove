@@ -20,6 +20,7 @@
 //! every other view of the task, so what is kept here is kept everywhere.
 
 pub(crate) mod ai;
+pub mod auto_fetch;
 mod commit;
 mod conflict;
 mod diff;

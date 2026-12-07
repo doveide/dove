@@ -1,0 +1,123 @@
+//! Settings › Agents › Tasks at once: a new task whose prompt would make
+//! more tasks work at once than the setting allows waits in Working, its
+//! prompt held here, and starts when one of the working tasks finishes,
+//! oldest first.
+
+use std::time::Duration;
+
+use dove_agents::Attachment;
+use gpui_kit::*;
+
+use super::ids;
+use crate::{
+    agents::{AgentSession, AgentStore},
+    settings::store,
+};
+
+/// How often waiting tasks look for a free place.
+const POLL: Duration = Duration::from_secs(1);
+
+struct Queued {
+    session: WeakEntity<AgentSession>,
+    prompt: String,
+    attachments: Vec<Attachment>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    list: Vec<Queued>,
+    poll: Option<Task<()>>,
+}
+
+impl Global for Waiting {}
+
+/// How many tasks may work at once.
+pub fn limit() -> usize {
+    store::get::<u32>(ids::TASKS_AT_ONCE, None).max(1) as usize
+}
+
+/// Tasks working now, every project's.
+fn working(cx: &App) -> usize {
+    AgentStore::read_global(cx).sessions().iter().filter(|session| session.read(cx).is_working() || session.read(cx).is_busy()).count()
+}
+
+/// Whether a task may start now: fewer than `limit` work and none waits
+/// before it.
+fn may_start(working: usize, limit: usize, waiting: usize) -> bool {
+    waiting == 0 && working < limit
+}
+
+/// Give `session` its first prompt now, or hold it until a task finishes.
+pub fn prompt_or_wait(session: &Entity<AgentSession>, prompt: String, attachments: Vec<Attachment>, cx: &mut App) {
+    let waiting = cx.try_global::<Waiting>().map_or(0, |waiting| waiting.list.len());
+    if may_start(working(cx), limit(), waiting) {
+        // Past the budget, it waits before its first request.
+        crate::tasks::budget::hold_new(session, cx);
+        session.update(cx, |session, cx| session.prompt(prompt, attachments, cx));
+        return;
+    }
+    let queue = cx.default_global::<Waiting>();
+    queue.list.push(Queued { session: session.downgrade(), prompt, attachments });
+    if queue.poll.is_none() {
+        let poll = cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let done = cx.update(drain);
+                if done {
+                    break;
+                }
+            }
+        });
+        cx.default_global::<Waiting>().poll = Some(poll);
+    }
+    cx.refresh_windows();
+}
+
+/// Start waiting tasks while there is room; `true` once none waits.
+fn drain(cx: &mut App) -> bool {
+    loop {
+        let Some(waiting) = cx.try_global::<Waiting>() else { return true };
+        if waiting.list.is_empty() {
+            cx.default_global::<Waiting>().poll = None;
+            return true;
+        }
+        if working(cx) >= limit() {
+            return false;
+        }
+        let next = cx.default_global::<Waiting>().list.remove(0);
+        if let Some(session) = next.session.upgrade() {
+            crate::tasks::budget::hold_new(&session, cx);
+            session.update(cx, |session, cx| session.prompt(next.prompt, next.attachments, cx));
+            cx.refresh_windows();
+        }
+    }
+}
+
+/// The prompt `session` waits to start with, while it waits.
+pub fn waiting_prompt(session: &Entity<AgentSession>, cx: &App) -> Option<String> {
+    let id = session.entity_id();
+    cx.try_global::<Waiting>()?.list.iter().find(|queued| queued.session.entity_id() == id).map(|queued| queued.prompt.clone())
+}
+
+/// What a held task's card and row say: "Waiting for a free slot · 1 task
+/// at once".
+pub fn waiting_label() -> String {
+    match limit() {
+        1 => "Waiting for a free slot · 1 task at once".to_string(),
+        n => format!("Waiting for a free slot · {n} tasks at once"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::prelude::rust_2024::test;
+
+    use super::*;
+
+    #[test]
+    fn a_task_waits_while_the_limit_works_or_another_waits() {
+        assert!(may_start(4, 5, 0));
+        assert!(!may_start(5, 5, 0), "five work: the sixth waits");
+        assert!(!may_start(2, 5, 1), "one waits already: it goes first");
+    }
+}

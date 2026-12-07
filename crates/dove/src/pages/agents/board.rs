@@ -216,7 +216,9 @@ pub fn step(lens: &[usize], at: Option<(usize, usize)>, dir: Dir) -> Option<(usi
 
 /// How full the context is before it is worth compacting: the card warns
 /// "Context almost full" and its ring turns yellow.
-pub const ALMOST_FULL: f32 = 0.9;
+pub fn almost_full() -> f32 {
+    crate::ai::context_warning()
+}
 
 /// "94%".
 pub fn percent(used: f32) -> String {
@@ -241,13 +243,16 @@ pub fn usage_limit(notice: &str) -> bool {
         .any(|words| text.contains(words))
 }
 
-/// Why a retrying task's agents wait, as its card says it.
+/// Why a task's agents wait, as its card says it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stall {
     /// The provider doesn't answer.
     Offline,
     /// The provider says a usage limit is reached.
     Limit,
+    /// This month's spend reached the budget set in Settings
+    /// ([`crate::tasks::budget`] holds the task).
+    Budget,
 }
 
 impl Stall {
@@ -257,13 +262,21 @@ impl Stall {
         Some(if usage_limit(notice) { Self::Limit } else { Self::Offline })
     }
 
-    /// "waiting for connection", "limit reached".
+    /// "waiting for connection", "limit reached", "budget reached".
     pub fn reason(self) -> &'static str {
         match self {
             Self::Offline => "waiting for connection",
             Self::Limit => "limit reached",
+            Self::Budget => "budget reached",
         }
     }
+}
+
+/// An amount in US dollars as the banner says it: whole dollars bare
+/// ("$50"), else with cents ("$12.40").
+pub fn dollars(usd: f64) -> String {
+    let cents = (usd * 100.).round();
+    if cents % 100. == 0. { format!("${}", cents / 100.) } else { format!("${:.2}", cents / 100.) }
 }
 
 /// The wait of a retry notice ("963ms", "6.2s", "8.0 s") as the banner
@@ -786,5 +799,14 @@ mod tests {
         came.call("task", &serde_json::json!({"tasks": [{"name": "Worker", "agent": "worker"}, {"agent": "runner"}]}), true);
         assert_eq!(came.files.into_iter().collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
         assert_eq!(came.agents, [("Worker".to_string(), "worker".to_string()), ("runner".into(), "runner".into())]);
+    }
+
+    /// "$50" for whole dollars; cents shown with both digits, rounded.
+    #[test]
+    fn dollars_as_the_banner_says_them() {
+        assert_eq!(dollars(50.), "$50");
+        assert_eq!(dollars(12.4), "$12.40");
+        assert_eq!(dollars(0.999), "$1");
+        assert_eq!(dollars(7.005_1), "$7.01");
     }
 }

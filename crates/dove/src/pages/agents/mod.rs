@@ -149,7 +149,11 @@ pub struct AgentsPage {
 impl AgentsPage {
     pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks"));
-        let new_task = cx.new(|cx| NewTask::new(window, cx));
+        let new_task = cx.new(|cx| {
+            let mut new_task = NewTask::new(window, cx);
+            new_task.show_flow_chip(cx);
+            new_task
+        });
         let store = AgentStore::global(cx);
         let subscriptions = vec![
             cx.subscribe(&search, |this, input, event: &InputEvent, cx| match event {
@@ -731,6 +735,11 @@ impl AgentsPage {
     fn set_model(&mut self, session: &Entity<AgentSession>, model: Arc<str>, cx: &mut Context<Self>) {
         self.popup = None;
         session.update(cx, |session, cx| session.set_model(model, cx));
+        // A task the budget holds goes on with the model picked for it
+        // ("Pick a cheaper model").
+        if tasks::budget::holds(session, cx) {
+            tasks::budget::go_on(session, cx);
+        }
         cx.notify();
     }
 
@@ -793,7 +802,6 @@ impl AgentsPage {
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
         let typing = self.search.read(cx).focus_handle(cx).is_focused(window)
             || self.renaming.is_some()
             || self.denied.values().any(|denied| denied.input.read(cx).focus_handle(cx).is_focused(window));
@@ -850,19 +858,6 @@ impl AgentsPage {
                 self.search.update(cx, |search, cx| search.focus(window, cx));
                 cx.stop_propagation();
             }
-            "enter" => {
-                let Some(id) = self.selected else { return };
-                let cards = self.cards(cx);
-                let Some(card) = cards.into_iter().find(|card| card.id == id) else { return };
-                if modifiers.secondary(cx) {
-                    if let Some(pending) = card.pending.as_ref().filter(|pending| pending.allow.is_some()) {
-                        self.allow(&card.task.session, &pending.id, cx);
-                    }
-                } else {
-                    self.open_task(card.task.session, window, cx);
-                }
-                cx.stop_propagation();
-            }
             "f2" => {
                 if let Some(session) = self.selected_session(cx) {
                     self.start_rename(&session, window, cx);
@@ -870,6 +865,30 @@ impl AgentsPage {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Enter on the selected card (`actions::OpenSelectedTask`, rebindable
+    /// in Settings › Keyboard shortcuts): open its task.
+    fn open_selected(&mut self, _: &crate::actions::OpenSelectedTask, window: &mut Window, cx: &mut Context<Self>) {
+        let card = self.selected.filter(|_| self.focus_handle.is_focused(window)).and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
+        let Some(card) = card else {
+            cx.propagate();
+            return;
+        };
+        self.open_task(card.task.session, window, cx);
+    }
+
+    /// Ctrl Enter on the selected card (`actions::AllowSelectedRequest`):
+    /// allow what it asks.
+    fn allow_selected(&mut self, _: &crate::actions::AllowSelectedRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let card = self.selected.filter(|_| self.focus_handle.is_focused(window)).and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
+        let Some(card) = card else {
+            cx.propagate();
+            return;
+        };
+        if let Some(pending) = card.pending.as_ref().filter(|pending| pending.allow.is_some()) {
+            self.allow(&card.task.session, &pending.id, cx);
         }
     }
 
@@ -949,8 +968,9 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
         ),
     });
     let phase = phase(&task, items);
-    // The provider notice its lead retries on, unless it did something
-    // since: its agents wait on the same provider.
+    // The budget holds it; else the provider notice its lead retries on,
+    // unless it did something since: its agents wait on the same provider.
+    let budget = (session.is_working() && tasks::budget::holds(&task.session, cx)).then(|| (board::Stall::Budget, String::new()));
     let stall = session.is_working().then(|| {
         items.iter().rev().find_map(|item| match item {
             Item::Notice { text, .. } => Some(board::Stall::of(text).map(|stall| (stall, text.clone()))),
@@ -958,7 +978,7 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
             _ => None,
         })
     });
-    let stall = stall.flatten().flatten();
+    let stall = budget.or(stall.flatten().flatten());
     // Its chat's creation and last change when it has one (a task dove
     // reopened keeps its age and day), else its events in this run.
     let at = |ms: i64| SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0));
@@ -1089,17 +1109,22 @@ fn pending(approval: &Approval, task: &TaskSummary, session: &AgentSession) -> P
     }
 }
 
-/// What a working task with no agents and no plan is doing: planning (it
+/// What a working task with no agents and no plan is doing: waiting for a
+/// free slot (Settings › Agents › Tasks at once holds it), planning (it
 /// reads and thinks before it splits the work) or answering (it writes an
 /// answer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    Queued,
     Planning,
     Answering,
     Underway,
 }
 
 fn phase(task: &TaskSummary, items: &[Item]) -> Phase {
+    if task.queued {
+        return Phase::Queued;
+    }
     if !task.agents.is_empty() || !task.steps.is_empty() || task.files > 0 {
         return Phase::Underway;
     }
@@ -1223,6 +1248,8 @@ impl Render for AgentsPage {
             .key_context("AgentsPage")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::key_down))
+            .on_action(cx.listener(Self::open_selected))
+            .on_action(cx.listener(Self::allow_selected))
             .flex()
             .size_full()
             .bg(t.hairline)

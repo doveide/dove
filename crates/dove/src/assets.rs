@@ -113,6 +113,11 @@ const BRAND: &[(&str, &[u8])] = &[
         "icons/cursor/pointer-edge.svg",
         include_bytes!("../../../assets/icons/cursor/pointer-edge.svg"),
     ),
+    // The gear popover's GitHub and Discord marks and the model picker's
+    // filled star (from the FigCraft frames; drawn as `Icon`s).
+    ("icons/brand/github.svg", include_bytes!("../../../assets/icons/brand/github.svg")),
+    ("icons/brand/discord.svg", include_bytes!("../../../assets/icons/brand/discord.svg")),
+    ("icons/brand/star.svg", include_bytes!("../../../assets/icons/brand/star.svg")),
 ];
 
 /// Fonts registered with the text system at startup.

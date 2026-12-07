@@ -10,7 +10,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   model checks a candidate call). Each climbs a ladder for the same thing seen again: nudge,
   rewind before the call runs, pause and ask. Sources: built-in packs, `.dove/guards/*.md` and your
   personal folder; a guard saved meanwhile applies from the next
-  prompt. Settings › Guards (packs, files, editor with live test, stats,
+  prompt. Settings › Agents › Guards (packs, files, editor with live test, stats,
   latest firings with "This was wrong"), flow-node Guards sections. **Backtest**: the guard
   editor's "Backtest on my chats" (and `flock guards backtest GUARD [--sessions N] [--days N]
   [--project] [--json]`) replays a guard over your saved chats and their Flock workers without
@@ -22,10 +22,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Discard, `git restore`) before your next message, write "don't / stop / never / instead of"
   about something it did, or say the same thing twice, `@smol` (`guards.learnModel`) drafts
   a guard; it must parse, fire on the step you corrected and not fire across your recent
-  chats before it shows under Settings › Guards › Suggested with Save to project / Save
+  chats before it shows under Settings › Agents › Guards › Suggested with Save to project / Save
   personal / Edit / Dismiss. Its cost counts in the chat's spend;
   nothing is saved without your click; a dismissed suggestion never comes back for the same
-  correction. Off: Settings › Guards › Learn from my corrections (`guards.learn: false`).
+  correction. Off: Settings › Agents › Guards › Learn from my corrections (`guards.learn: false`).
 - **Docking shell** — gpui-component `DockArea` drawn as rounded islands with a gap between
   them: centre tabs plus left/right/bottom docks, drag tabs to split or re-tab, resize,
   maximize a pane (Shift+Esc), per-folder layout persistence. Pane headers show the pane's
@@ -117,10 +117,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   then the project's `mcp.json`/`.mcp.json`; the first definition of a name wins). dove's files
   take `${VAR}` / `${VAR:-default}` placeholders. `"type": "sse"` (or a URL that refuses streamable HTTP)
   uses the older HTTP+SSE transport. A local (stdio) server defined by a project file runs only
-  after you allow its command line for that project in Settings › MCP (remembered in
+  after you allow its command line for that project in Settings › Tools and MCP servers (remembered in
   `mcp-trust.json` in dove's agent dir). Local servers run in a Job Object on Windows (their own
   process group elsewhere), so their child processes end with them. A server that drops is
-  reconnected when a call needs it or Settings › MCP opens (no background timer; a random wait of
+  reconnected when a call needs it or Settings › Tools and MCP servers opens (no background timer; a random wait of
   up to 250 ms doubling to 30 s between failed attempts). A local server that exits within 3 s of
   starting three times in a row is shown as failing, with its last error line, until you press
   Retry or change its config.
@@ -254,7 +254,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     images as images; past 24k characters the page is cut and saved whole as `artifact://web-…`.
     Every hop is checked: localhost, private, link-local and other local-network addresses are
     refused unless the call says `local: true`, which always asks the user. `search` uses a
-    search API when a key for one is stored in Settings › Providers or set in its environment
+    search API when a key for one is stored in Settings › AI and models or set in its environment
     variable: Parallel (`PARALLEL_API_KEY`), else Exa (`EXA_API_KEY`), Kagi (`KAGI_API_KEY`),
     Tavily (`TAVILY_API_KEY`), in that order; it returns the API's answer, where it writes one,
     and the ranked results with their excerpts. Without such a key `search` exists when
@@ -450,8 +450,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     what, the window (its icon, title and exe; Show flashes its dashed outline), what it will do
     (the plan, else the op), and a 3-second countdown with Start now (or Enter while dove's window
     has the focus) and Not now (the op fails and the agent is told). It shows under every
-    approvals mode, on top of an approval; Settings ›
-    Models › "Heads-up before using your computer" (`computer.headsUp` in `config.json`) turns it
+    approvals mode, on top of an approval; Settings › AI and models ›
+    "Heads-up before using the computer" (`computer.headsUp` in `config.json`) turns it
     off. While an agent drives input, the driven window has a glowing clay outline that follows
     it, labelled with what the agent does ("Flock is typing · Worker"), and Flock's cursor with
     its name glides to each point it acts on and ripples on a click; a bar at the top of the
@@ -545,7 +545,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
       again, so the look is only taken while the conversation is short (about 20k tokens) or
       when the lead last led a flock, and a lead that hands work out at its session's effort
       changes over only in a conversation under about 120k tokens.
-  - **Auto effort** — `"thinking": "auto"` in `config.json` (Settings › Models › Thinking ›
+  - **Auto effort** — `"thinking": "auto"` in `config.json` (Settings › AI and models › Effort ›
     Auto, or `flock --effort auto`; a model selector's `:effort` suffix wins) starts the
     session at its model's lowest useful effort (`low`, else the nearest level up) and moves it
     to `high` once, for good, when the task proves hard: the same check fails again after two
@@ -793,8 +793,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   back interrupted, since it saved no record of what dove's closing cut off. While another
   dove has the same chat open (a second dove started beside the first, `flock --resume`)
   its agents are running there: the chat says so and offers no Resume here. A Resume that
-  can't start (no model is signed in) says why and stays on offer. Settings › Models & roles
-  › **Resume interrupted agents** (`resume_interrupted_agents` in `settings.json`, off by
+  can't start (no model is signed in) says why and stays on offer. Settings › Agents
+  › **Resume interrupted tasks** (`resume_interrupted_agents` in `settings.json`, off by
   default) resumes them without asking as soon as dove reopens their chat; a chat that dove
   closed on again while it went on by itself (a crash it may have caused) waits for Resume
   instead and says why, until a turn of it ends. A chat on a flow that runs without a lead
@@ -820,32 +820,78 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - Its ⋯ menu turns "Hold isolated changes for review" (`isolation.merge: review`) on or off.
 - **Nest overview** (Ctrl+Tab) — every block as a card with a schematic of its contents. Hold
   Ctrl and press Tab to step, release to jump; or set it to toggle.
-- **Settings sheet** (Ctrl+,; Up and Down move between its pages) — Appearance (theme, window material), Navigation (dock labels,
-  nest, pace, files drawer, folder popovers) and Toolchains (compilers, build tools, language
-  servers and debuggers found on this machine), Providers and Models & roles (Flock's
-  sign-ins and the model each role runs on), Live Share (your name, the network, and what
-  agents do before changing a teammate's lines) and MCP (servers configured for the project),
-  with search.
-  - **Routing** in Models & roles keeps selected and hovered row backgrounds inside the
-    card's rounded outer corners, with a square divider between the two choices.
-  - **Providers** lists every provider of the catalog's sign-in roster (in its order:
-    ChatGPT, Claude, Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100) under a
-    fuzzy search over names and ids and the count. Each row shows the provider's mark (a
-    coloured initial without one) and where it stands: *Signed in · login*, *API key* (masked, or
-    the environment variable it comes from), *Local · found*, or *Not configured* with the ways it
-    can be set up. Sign in runs the provider's login: a browser login waits with *Open the page
-    again*, a paste field and Cancel; a device login shows its code big with Copy and *Open page*;
-    logins of their own ask first (GitHub Enterprise domain, Snowflake account URL). Add key opens
-    a masked field with the provider's instructions and a link to its key page, checked as you
-    type. Logins with an account risk (Google Antigravity's suspensions) say so and ask first.
-    Claude has two rows that can both be signed in: *Claude (Pro/Max)* (`anthropic`, the
+- **Settings** (Ctrl+,, or All settings in the gear popover) — a page in the window like Agents and
+  Changes: "‹ Code" or Esc goes back. Every change saves at once; a dot marks a setting changed
+  from its default and hovering it offers Reset. Search ("/") looks through every page at once,
+  with counts per page. **Applies to: All projects / <project> only** edits the project's own
+  values, kept in `.dove/settings.json` and committed with it; a project value wins and the
+  row says so. A change that needs a restart shows a banner with Restart now. **Edit
+  settings.json** opens the file with a banner and every option described as you type; a file
+  that stops being valid JSON is never written over. **Import from VS Code or Cursor** brings
+  their settings, keys, theme and language servers across (backing up `settings.json` first).
+  - **General:** when Dove opens (reopen every project, the last one, or none), language
+    (English), check for updates (only checks; About and the gear say when a new version is
+    out), save automatically after a pause, remove trailing spaces and end files with a new line
+    when saving, files to hide from Files and search (Include ignored files still finds them),
+    send crash reports (after a crash, offers a GitHub issue with the report filled in; nothing
+    is sent by itself), and Sharing (Live Share's name, network and conflicting edits).
+  - **Appearance:** theme (Dark, Light, Match the system), accent colour, interface and code text
+    size, code font, line height, ligatures, density (Compact makes rows and tab bars shorter),
+    file type icons, which agent touched a file, and the motion, pace, panes overview and
+    graphics settings.
+  - **Editor:** tab size and spaces (a project's `.editorconfig` wins), close brackets, wrap long
+    lines, line numbers (on, relative, off), minimap (drag it to scroll), indent guides, spaces
+    and tabs (never, in selections, always), change markers and how often they refresh, format
+    when saving, suggestions (as you type, AI suggestions and their wait), and Languages (each
+    language's server with Install and Update, and showing problems when a build fails).
+  - **Terminal:** shell (the shells found on this PC), where new terminals start, extra
+    environment variables (also given to agents' commands), font, cursor, lines to keep, copy
+    when selecting, Ctrl+click opens links, ask before closing a terminal that is still running a
+    command, and agents' terminals (as tabs or only under Run, and how long they stay after the
+    task is done).
+  - **AI and models:** your providers with this month's spend, Manage and a ⋯ menu (which models
+    show, refresh, change the key, a budget, disconnect), keys found in the environment, Add a
+    provider (search, categories, sign in or paste a key checked as you type, any
+    OpenAI-compatible server), starred models (first in every model picker), which model does
+    what, effort, what gets sent (files never sent, the project's file list), and spending (this
+    month and a monthly budget that pauses paid tasks or just tells you).
+  - **Agents:** what new tasks start in (Ask or Always allow), what agents may do without asking
+    (edit files, run commands, delete files, use the internet: Allow, Ask or Never; deleting asks
+    to confirm; pushing or publishing always asks), allowed commands (`cargo test *`), the team's
+    model per role and roles of your own, context warning level, tasks at once (more wait for a
+    free slot), telling you (a notice and/or a sound when a task needs you or is ready), resume
+    interrupted tasks, Guards, Flock flows and the desktop dock.
+  - **Tools and MCP servers:** each server with on/off, Sign in, Manage (its tools, its own answer
+    for tools that read or change things, Edit `mcp.json`), Add a server (tested before it is
+    added) and Browse servers.
+  - **Git and GitHub:** your name and email and signing commits (git's own config), the default
+    branch for new projects, the GitHub account (Sign in / Sign out through gh), pull requests in
+    Changes, pulling by merge or rebase, checking for new commits every N minutes, pushing after
+    committing, and the style of messages AI writes.
+  - **Keyboard shortcuts:** every action with its keys and where it works, search by name or by
+    pressing keys, Start from (Dove, VS Code, JetBrains, Vim), Only changed; click a row and
+    press keys to record (Esc cancels, Backspace clears); keys already in use offer to move them.
+  - **Projects:** your projects with Open and Add a project, and what each project changes, with
+    Reset and Open `.dove/settings.json`.
+  - **About Dove:** version and Check now, GitHub and Discord, Report a bug (an issue with the
+    version and system filled in), Suggest an idea, Contribute, Docs and the licenses of every
+    dependency.
+- **Gear popover** (the gear in the top bar; it turns a little on hover) — theme, text size (also
+  Ctrl++ / Ctrl+− / Ctrl+0 anywhere: the whole window scales), Layout ›, model for new tasks ›
+  (search, starred, recent), what new tasks start in, this month's spend, All settings,
+  Keyboard shortcuts, Tools and MCP servers, Check for updates, Docs, GitHub, Discord and Quit.
+  - **Add a provider** lists every provider of the catalog's sign-in roster (ChatGPT, Claude,
+    Z.AI, Kimi, OpenRouter, GitHub Copilot, Cursor, Gemini CLI, … ~100). A browser login waits
+    with *Open the page again*, a paste field and Cancel; a device login shows its code big with
+    Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
+    account URL); logins with an account risk (Google Antigravity's suspensions) say so first.
+    Claude has two providers that can both be connected: *Claude (Pro/Max)* (`anthropic`, the
     subscription's browser sign-in or `ANTHROPIC_OAUTH_TOKEN`) and *Anthropic API*
     (`anthropic-api`, a Console key or `ANTHROPIC_API_KEY`, priced per token), with the same
-    models; a role or flow node picks either (`anthropic/claude-…`, `anthropic-api/claude-…`), and
-    model pickers tag the API's rows *API* where the subscription lists the same model. A key
-    stored for Claude before the split moves to *Anthropic API* once, on open; when it was the only
-    Claude credential it also stays, so settings naming `anthropic/…` keep working. Likewise
-    `anthropic` falls back to `ANTHROPIC_API_KEY` without a subscription credential, as before.
+    models; a role or flow node picks either (`anthropic/claude-…`, `anthropic-api/claude-…`). A
+    key stored for Claude before the split moves to *Anthropic API* once, on open; when it was
+    the only Claude credential it also stays, so settings naming `anthropic/…` keep working.
+    Likewise `anthropic` falls back to `ANTHROPIC_API_KEY` without a subscription credential.
 - **First run** — on the very first launch (again from the palette's "Show welcome / first
   run"), one card confirms what dove found: Flock (ready, or to sign in with one of the
   catalog's first four subscription logins, or any provider in Settings, plus the
@@ -899,7 +945,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     servers as you type), each with its kind, what it is in and its line; fuzzy-filtered like
     the other tabs, Enter opens the file at the symbol.
   - **Format document** (Shift+Alt+F): the server's formatting as one undo step, the
-    cursor kept on its text. **Format on save** (Settings › Toolchains › Editor, off by
+    cursor kept on its text. **Format when saving** (Settings › Editor, off by
     default) formats before every save; a server that fails or takes over 3 s is said and
     the file is saved as it is.
   - **Signature help**: typing one of the server's trigger characters (`(`, `,`) shows the
@@ -943,7 +989,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     cancelled install leaves nothing behind and any earlier one as it was. npm servers run
     on Node.js: one on PATH (22.22 or newer), else dove installs its own with the first
     server that needs it. Servers built with Go or Python say so, with where to get them.
-  - **Settings › Toolchains › Language servers** lists every language with its server,
+  - **Settings › Editor › Languages** lists every language with its server,
     version, where it was found and its state (running, installed, missing, failed, off),
     with Install, Update (when dove's install is older than the registry's version) and
     Remove, a switch to turn the language's server off, and its own program and arguments.
@@ -1152,7 +1198,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   vet and test, and eslint fill the problems block (grouped by file, error and warning
   toggles, a chip per tool, search; clicking one opens the file at its line) and the
   editor's squiggles and scrollbar marks; F8 steps through them. A failed build opens the
-  problems block at its first error without taking focus (Settings → Toolchains turns this
+  problems block at its first error without taking focus (Settings › Editor › Languages turns this
   off). The flight bar's build chip counts the build's steps, and the error count shows on
   the problems chip (on the build chip while the problems block isn't showing).
 - **Test explorer** (`crates/dove-tests`) — one explorer for every test runner the folder
@@ -1184,7 +1230,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   servers, builds, an agent's commands) exits quietly instead and is reported where it ran: a
   build's log says `could not start …: a DLL it needs was not found`. A terminal running
   without the daemon is quiet too.
-  **Settings › Terminal › Default shell** lists the shells found on this PC (PowerShell,
+  **Settings › Terminal › Shell** lists the shells found on this PC (PowerShell,
   Command Prompt, Git Bash, each WSL distro; zsh, bash, fish elsewhere) and picks the one
   new terminals run; the bottom panel's + menu marks it "default" and ends with Terminal
   settings… to get there.
@@ -1207,7 +1253,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   repository (their own clone), runs "Join Live Share…" and pastes it. The host lets each
   person in from a card ("Hana wants to join Live Share", with the key the joining dove
   shows; Allow / Deny, also in the Team block). Doves connect peer to peer over iroh (QUIC,
-  encrypted, hole punching; no server of ours): Settings › Live Share › Network is Public
+  encrypted, hole punching; no server of ours): Settings › General › Sharing › Network is Public
   (across networks, through an encrypted relay when no direct path can be made) or Local
   (same network or VPN only). **What's shared**: every dove's branch, where it left the
   default branch, and every changed file (committed on the branch, staged, unstaged,
@@ -1215,13 +1261,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   all; binary files by hash), again whenever git or an agent changes something; and its
   agents, which join every other dove's Flock bus as `@<handle>/<name>` (`@alice/Flock`,
   `@alice` for her lead) so `message`, `ask_agent`, `answer` and `agents` work across
-  machines. A handle is the first name lowercased (Settings › Live Share › Name, else git's
+  machines. A handle is the first name lowercased (Settings › General › Sharing › Your name, else git's
   `user.name`), with the start of the key added when two people share it. **Conflicts**:
   before an agent's edit or write runs, it is test-merged against each teammate's version of
   the file; where both change the same or touching lines differently the edit is stopped and
   the agent told whose work it would hit (their agent, its task, both sides' lines) and to
-  agree with that agent first; once it has asked, the edit goes through. Settings › Live
-  Share › "Ask me first" pauses for you instead (`guards.teamAskFirst`). The status bar's
+  agree with that agent first; once it has asked, the edit goes through. Settings › General ›
+  Sharing › Conflicting edits › "Ask me first" pauses for you instead (`guards.teamAskFirst`). The status bar's
   "Live Share · N" item (green dot: every connection direct, yellow: one is relayed, grey:
   waiting for teammates) opens the **Team
   block**: the session (link, Copy, Stop or Leave), the people with their branch, files and
@@ -1248,7 +1294,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
   Windows light/dark theme.
 - **Desktop dock** (Windows) — when dove is minimized while agents run (or always, per
-  Settings → Desktop dock), a small glass bar floats on the desktop: the dove mark (click
+  Settings › Agents › Desktop dock), a small glass bar floats on the desktop: the dove mark (click
   restores the window, double-click maximizes it or opens the agents manager, per setting),
   an avatar with a progress ring for each session and Flock worker (+N past three), "N needs
   you" and "N working · $cost". A question shows as a toast over it with Deny / Always /

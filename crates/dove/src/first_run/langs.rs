@@ -240,7 +240,6 @@ mod tests {
 
     fn tool(name: &'static str, version: Option<&'static str>, found: bool) -> Tool {
         Tool {
-            role: "",
             name: name.into(),
             version: version.map(Into::into),
             path: found.then(|| PathBuf::from(name)),
@@ -248,7 +247,7 @@ mod tests {
     }
 
     fn chain(name: &'static str, headline: Option<&'static str>, tools: Vec<Tool>) -> Toolchain {
-        Toolchain { name, icon: PathBuf::new(), headline: headline.map(Into::into), tools }
+        Toolchain { name, headline: headline.map(Into::into), tools }
     }
 
     #[test]

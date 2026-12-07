@@ -12,6 +12,7 @@
 //! badly, the code and the line that failed, with Restart and Explain.
 //! Right-click copies, pastes, clears and asks AI about the output.
 
+pub(crate) mod prefs;
 mod shells;
 
 use std::{
@@ -35,10 +36,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-pub(crate) use shells::{Shell, default_command, frequent_commands, set_default_shell, shells, shells_found, warm_up_shells};
+pub(crate) use shells::{Shell, default_command, frequent_commands, shells, shells_found, warm_up_shells};
 
 use crate::{
     agents::{AgentSession, AgentStore},
+    chrome::confirm::Confirm,
     tasks,
     kit::{self, Btn, MenuItem, Role},
     panes::{PaneDeps, TerminalState, home_relative, panel_state, skin::menus},
@@ -147,12 +149,22 @@ pub struct TerminalPanel {
     shell: Option<Shell>,
     /// Redraws while the shell starts, so its notice can say how long.
     _ticker: Option<Task<()>>,
+    /// A daemon block's program and when it started (Unix ms), to find its
+    /// shell's process.
+    block: Option<(String, u64)>,
+    /// An agent's terminal whose run ended closes once this is set
+    /// (Settings › Terminal › Keep them after the task is done).
+    close_due: bool,
+    _closing: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
-/// The terminal style the design asks for, in the theme's colours.
+/// The terminal style the design asks for, in the theme's colours and the
+/// font Settings › Terminal chose.
 fn style(cx: &App) -> dove_terminal::TerminalStyle {
-    let mut style = tokens(cx).terminal_style();
+    let t = tokens(cx);
+    let mut style = t.terminal_style();
+    style.font_family = prefs::font(&t);
     style.font_size = FONT_SIZE;
     style.line_height = LINE_HEIGHT;
     style
@@ -177,17 +189,22 @@ impl TerminalPanel {
         let group = deps.project.read(cx).root().to_path_buf();
         let opened = crate::remote::terminal::open(&cwd, &group, session, daemon.as_deref(), size, style(cx), window, cx)
             .map_err(|err| SharedString::from(format!("{err:#}")));
-        let (session, daemon) =
-            opened.as_ref().ok().map(|opened| (opened.session, opened.daemon.clone())).unwrap_or_default();
+        let (session, daemon, block) = opened
+            .as_ref()
+            .ok()
+            .map(|opened| (opened.session, opened.daemon.clone(), opened.shell.clone()))
+            .unwrap_or_default();
         let view = opened.map(|opened| opened.view);
-        Self::with_view(deps, cwd, group, view, session, daemon, cx)
+        let mut panel = Self::with_view(deps, cwd, group, view, session, daemon, cx);
+        panel.block = block;
+        panel
     }
 
     /// A pane running `shell` (one the + menu offered) in `cwd`, on a PTY
     /// of its own.
     pub(crate) fn with_shell(deps: PaneDeps, cwd: PathBuf, shell: Shell, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let group = deps.project.read(cx).root().to_path_buf();
-        let view = TerminalView::spawn_program(shell.program.clone(), shell.args.clone(), Some(cwd.clone()), style(cx), cx)
+        let view = TerminalView::spawn_program_with_env(shell.program.clone(), shell.args.clone(), Some(cwd.clone()), prefs::env(), style(cx), cx)
             .map_err(|err| SharedString::from(format!("{err:#}")));
         let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
         panel.shell = Some(shell);
@@ -268,6 +285,9 @@ impl TerminalPanel {
             owner_watch: None,
             shell: None,
             _ticker: None,
+            block: None,
+            close_due: false,
+            _closing: None,
             _subscriptions: Vec::new(),
         };
         panel.set_view(view, cx);
@@ -280,11 +300,17 @@ impl TerminalPanel {
         let mut subscriptions = Vec::new();
         self.exit_shown = false;
         if let Ok(view) = &view {
-            view.update(cx, |view, cx| view.set_exit_note(false, cx));
+            view.update(cx, |view, cx| {
+                view.set_exit_note(false, cx);
+                view.set_options(prefs::options(), cx);
+            });
             subscriptions.push(cx.subscribe(view, |this, _, event: &TerminalEvent, cx| match event {
                 TerminalEvent::TitleChanged => cx.notify(),
                 TerminalEvent::Exited => {
                     this.mark_failures(cx);
+                    if this.service.is_some() {
+                        this.close_later(cx);
+                    }
                     cx.notify();
                 }
                 TerminalEvent::FirstOutput => {
@@ -305,6 +331,17 @@ impl TerminalPanel {
                     view.update(cx, |view, cx| view.set_style(style, cx));
                 }
                 this.mark_failures(cx);
+            }));
+            // Settings › Terminal: its font, cursor, scrollback, copying and
+            // links, as soon as they change.
+            subscriptions.push(cx.observe_global::<crate::settings::store::Changed>(|this, cx| {
+                let (style, options) = (style(cx), prefs::options());
+                if let Ok(view) = &this.view {
+                    view.update(cx, |view, cx| {
+                        view.set_style(style, cx);
+                        view.set_options(options, cx);
+                    });
+                }
             }));
             self._ticker = Some(cx.spawn(async move |this, cx| {
                 loop {
@@ -339,11 +376,13 @@ impl TerminalPanel {
         self.service.as_ref().map_or_else(|| "Terminal".into(), |feed| feed.name().to_string().into())
     }
 
+    /// The shell's name as the + menu shows it ("Command Prompt", "zsh").
     pub fn shell_name(&self, cx: &App) -> Option<SharedString> {
         if let Some(shell) = &self.shell {
             return Some(shell.name.clone());
         }
-        self.terminal().map(|view| view.read(cx).shell_name())
+        let stem = self.terminal()?.read(cx).shell_name();
+        Some(shells::display_name(&stem).unwrap_or(stem))
     }
 
     /// Type `line` into the shell and run it.
@@ -602,12 +641,20 @@ impl TerminalPanel {
     fn restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         crate::remote::terminal::removed(self.session.take(), self.daemon.take(), &self.group, cx);
         let view = match &self.shell {
-            Some(shell) => TerminalView::spawn_program(shell.program.clone(), shell.args.clone(), Some(self.cwd.clone()), style(cx), cx)
-                .map_err(|err| SharedString::from(format!("{err:#}"))),
+            Some(shell) => TerminalView::spawn_program_with_env(
+                shell.program.clone(),
+                shell.args.clone(),
+                Some(self.cwd.clone()),
+                prefs::env(),
+                style(cx),
+                cx,
+            )
+            .map_err(|err| SharedString::from(format!("{err:#}"))),
             None => match crate::remote::terminal::open(&self.cwd, &self.group, None, None, None, style(cx), window, cx) {
                 Ok(opened) => {
                     self.session = opened.session;
                     self.daemon = opened.daemon;
+                    self.block = opened.shell;
                     Ok(opened.view)
                 }
                 Err(err) => Err(format!("{err:#}").into()),
@@ -622,7 +669,64 @@ impl TerminalPanel {
 
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         let id = gpui_kit::component::dock::PanelId::from(cx.entity_id());
-        let _ = self.deps.workspace.update(cx, |workspace, cx| workspace.close_panel(id, window, cx));
+        let workspace = self.deps.workspace.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.close_panel(id, window, cx));
+        });
+    }
+
+    /// An agent's run ended: its terminal closes after the time Settings ›
+    /// Terminal keeps them (never, for "Until I close them").
+    fn close_later(&mut self, cx: &mut Context<Self>) {
+        let Some(keep) = prefs::keep_agents() else { return };
+        self._closing = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(keep).await;
+            let _ = this.update(cx, |this, cx| {
+                this.close_due = true;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The shell behind the pane, while it runs on this PC.
+    fn shell_process(&self, cx: &App) -> Option<prefs::ShellProcess> {
+        match self.terminal()?.read(cx).pid() {
+            Some(pid) => Some(prefs::ShellProcess::Pid(pid)),
+            None => self.block.clone().map(|(program, started_ms)| prefs::ShellProcess::Block { program, started_ms }),
+        }
+    }
+
+    /// Closing a shell that still runs a command asks first (Settings ›
+    /// Terminal › Ask before closing a terminal that is still running);
+    /// `true`: close now.
+    fn ask_to_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.service.is_some() || !prefs::ask_before_close() || !self.is_running(cx) {
+            return true;
+        }
+        // A command the shell started, else a built-in keeping the shell
+        // from its prompt (nothing to name then).
+        let command = match self.shell_process(cx).as_ref().and_then(prefs::running_command) {
+            Some(command) => command.trim_end_matches(".exe").to_string(),
+            None if self.terminal().is_some_and(|view| !prefs::at_prompt(&view.read(cx).cursor_line())) => {
+                "A command".to_string()
+            }
+            None => return true,
+        };
+        let answer = Confirm::new("Close this terminal?")
+            .detail(format!("{command} is still running in it. Closing the terminal stops it."))
+            .danger("Close")
+            .cancel("Cancel")
+            .ask(window, cx);
+        let this = cx.entity();
+        let workspace = self.deps.workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                if answer.await == Some(0) {
+                    let _ = workspace.update_in(cx, |workspace, window, cx| workspace.remove_panel(this, window, cx));
+                }
+            })
+            .detach();
+        false
     }
 
     /// The strip over an agent's terminal: whose it is, and Take over; once
@@ -662,10 +766,19 @@ impl TerminalPanel {
                     })
                     .into_any_element(),
             ),
-            (FeedStatus::Exited { code: Some(0), after }, _) | (FeedStatus::Stopped { after }, _) => (
+            (FeedStatus::Exited { code: Some(0), after }, _) => (
                 with_alpha(t.green, 0x14),
                 format!("{who}'s run finished"),
                 format!("exit 0 \u{b7} {} \u{b7} nothing left running", seconds(after)),
+                Btn::new("dove-terminal-close", "Close tab")
+                    .small()
+                    .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.close(window, cx)))
+                    .into_any_element(),
+            ),
+            (FeedStatus::Stopped { after }, _) => (
+                t.veil(0x0f),
+                format!("{who}'s run stopped"),
+                format!("stopped after {} \u{b7} nothing left running", seconds(after)),
                 Btn::new("dove-terminal-close", "Close tab")
                     .small()
                     .on_click(move |_, window, cx| entity.update(cx, |this, cx| this.close(window, cx)))
@@ -1226,11 +1339,18 @@ impl Panel for TerminalPanel {
     fn inner_padding(&self, _: &App) -> bool {
         false
     }
+
+    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.ask_to_close(window, cx)
+    }
 }
 
 impl Render for TerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
+        if std::mem::take(&mut self.close_due) {
+            self.close(window, cx);
+        }
         let entity = cx.entity();
         match &self.view {
             Ok(view) => {

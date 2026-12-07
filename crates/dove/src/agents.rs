@@ -294,7 +294,7 @@ impl AgentStore {
         resume: Option<Arc<str>>,
         cx: &mut Context<Self>,
     ) -> Entity<AgentSession> {
-        let resumes_itself = resume.is_some() && crate::settings::Settings::load().resume_interrupted_agents;
+        let resumes_itself = resume.is_some() && crate::ai::resumes_interrupted();
         self.start_session(agent, cwd, resume, None, resumes_itself, cx)
     }
 

@@ -33,6 +33,7 @@ use serde_json::json;
 
 pub use checks::CheckRuns;
 pub(crate) use env::session_command;
+pub use env::set_user_env;
 pub use shell::{Shell, ShellKind, shell};
 pub(crate) use checks::outcome as check_outcome;
 

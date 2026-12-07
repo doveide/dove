@@ -1,8 +1,9 @@
 //! The agents panel with no model connected ("Code tab · empty, loading
 //! and error states" › "Agents panel · no model connected"): first run,
-//! pick where AI runs. Sign in starts Anthropic's sign-in and Add API key
-//! OpenAI's key field, both in Settings › Providers; Use runs tasks on the
-//! model server found on this machine.
+//! pick where AI runs. Both Add API key buttons open that provider's key
+//! field in Settings (Claude runs on your own key; dove never signs in to
+//! an Anthropic plan); Use runs tasks on the model server found on this
+//! machine.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -53,11 +54,11 @@ pub(super) fn render(local: Option<LocalModel>, t: &Tokens) -> AnyElement {
                 .text_color(t.text_muted)
                 .child("Pick where AI runs. You can change it any time."),
         );
-    // Settings › Providers with `provider`'s sign-in (or key field) started.
-    let connect = |provider: &'static str, key: bool| {
+    // Add a provider over the window on `provider`'s Connect step ("Paste a
+    // key").
+    let connect = |provider: &'static str| {
         move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-            let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
-            window.defer(cx, move |window, cx| workspace.update(cx, |workspace, cx| workspace.connect_provider(provider, key, window, cx)));
+            crate::ai::dialog::open(crate::ai::dialog::Dialog::connect(provider.into()), window, cx);
         }
     };
     let found_local = local.is_some();
@@ -81,8 +82,8 @@ pub(super) fn render(local: Option<LocalModel>, t: &Tokens) -> AnyElement {
         .child(provider(
             Icon::default().path(crate::chrome::provider_logo::logo("anthropic/", Some("anthropic")).unwrap_or_default()).size(px(12.)),
             "Anthropic",
-            div().text_size(px(11.5)).text_color(t.text_muted).child("Claude models"),
-            Btn::new("no-model-sign-in", "Sign in").primary().on_click(connect("anthropic", false)),
+            div().text_size(px(11.5)).text_color(t.text_muted).child("Claude · bring your own key"),
+            Btn::new("no-model-anthropic-key", "Add API key").primary().on_click(connect("anthropic")),
             false,
             t,
         ))
@@ -90,7 +91,7 @@ pub(super) fn render(local: Option<LocalModel>, t: &Tokens) -> AnyElement {
             Icon::new(IconName::Globe).size(px(15.)),
             "OpenAI",
             div().text_size(px(11.5)).text_color(t.text_muted).child("GPT models"),
-            Btn::new("no-model-key", "Add API key").outline().on_click(connect("openai", true)),
+            Btn::new("no-model-key", "Add API key").outline().on_click(connect("openai")),
             false,
             t,
         ))
@@ -130,8 +131,9 @@ fn provider(icon: Icon, name: &'static str, detail: Div, button: Btn, found: boo
                 .flex_1()
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
-                .child(detail.truncate()),
+                // The design's 15px and 14px lines: a 51px card.
+                .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
+                .child(detail.line_height(px(14.)).truncate()),
         )
         .child(button)
 }

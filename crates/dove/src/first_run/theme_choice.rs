@@ -8,7 +8,6 @@
 use gpui_kit::*;
 
 use crate::{
-    settings::Settings,
     theme::{self, ThemeId},
     win_icon,
 };
@@ -76,11 +75,6 @@ impl ThemeChoice {
     }
 }
 
-/// The theme to start with for the stored `settings.theme`.
-pub fn startup_theme(stored: Option<&str>, cx: &App) -> ThemeId {
-    ThemeChoice::from_setting(stored).resolve(cx.window_appearance())
-}
-
 /// Switch the window to `id`: dove's tokens and the taskbar icon.
 pub fn apply_theme(id: ThemeId, cx: &mut App) {
     if theme::active_theme(cx) != id {
@@ -94,7 +88,7 @@ pub fn apply_theme(id: ThemeId, cx: &mut App) {
 pub fn follow_system(window: &Window) {
     window
         .observe_window_appearance(|window, cx| {
-            if ThemeChoice::from_setting(Settings::load().theme.as_deref()) == ThemeChoice::System {
+            if theme::preference(cx) == ThemeChoice::System {
                 apply_theme(ThemeChoice::System.resolve(window.appearance()), cx);
             }
         })

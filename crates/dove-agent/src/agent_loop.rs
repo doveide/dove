@@ -2192,8 +2192,8 @@ impl Agent {
         }
     }
 
-    /// Title the session after its first turn (the `@runner` role's model,
-    /// else the current one), on a thread of its own. The input is the
+    /// Title the session after its first turn (the `@titles` role's model,
+    /// else `@runner`'s, else the current one), on a thread of its own. The input is the
     /// first prompt with text, without its attachment markers.
     fn request_title(&mut self) {
         if !self.title_wanted || self.log.session().is_none() {
@@ -2209,7 +2209,7 @@ impl Agent {
         self.title_wanted = false;
         let model = self
             .shared
-            .resolve_model_for("@runner", self.model.as_ref())
+            .resolve_model_for("@titles,@runner", self.model.as_ref())
             .map(|(model, _)| model)
             .or_else(|| self.model.clone());
         let Some(model) = model else { return };
@@ -2367,7 +2367,7 @@ impl Agent {
                 // A session's first message opens with the project's digest; an
                 // agent handed an assignment gets what it needs in that.
                 let first = self.child.is_none() && self.log.context().is_ok_and(|context| context.messages.is_empty());
-                let digest = first.then(|| crate::prompt::digest::digest(&self.cwd));
+                let digest = (first && self.shared.live_settings().file_list).then(|| crate::prompt::digest::digest(&self.cwd));
                 self.open_turn();
                 self.add_user_input_with(input, digest);
             },
@@ -3953,7 +3953,7 @@ impl Agent {
             {
                 tier.tier = Tier::Read;
             }
-            match self.policy.decide(&target, &tier) {
+            match self.policy.decide_call(&target, &target_args, &tier, Some(&self.cwd)) {
                 Decision::Allow => {
                     let exclusive = mode == Concurrency::Exclusive;
                     self.start_call(batch, at, tool, mode);
@@ -5179,6 +5179,10 @@ pub(crate) fn user_content(text: &str, attachments: &[Attachment]) -> Vec<Conten
             continue;
         }
         content.push(block(format!("{ATTACHED_IMAGE}{path}]")));
+        if crate::privacy::blocked(std::path::Path::new(""), &attachment.path, false) {
+            content.push(block(format!("{ATTACHMENT_FAILED}it matches \"Never send these files\" in Settings]")));
+            continue;
+        }
         match load_image(&attachment.path) {
             Ok(image) => content.push(image.content()),
             Err(error) => content.push(block(format!("{ATTACHMENT_FAILED}{error}]"))),

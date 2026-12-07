@@ -49,7 +49,6 @@ use crate::{
         debug::{self as debugger, editor::EditorDebug},
     },
     project::{NoticeLevel, Project, ProjectEvent},
-    settings::Settings,
     theme::tokens,
     workspace::notify,
 };
@@ -67,6 +66,9 @@ mod views;
 mod lightbulb;
 mod find;
 mod caret;
+mod editorconfig;
+pub(crate) mod prefs;
+mod minimap;
 
 pub(crate) use ask::Ask;
 use agent_changes::AgentChanges;
@@ -143,8 +145,6 @@ pub(crate) fn install_completion_look(t: &crate::theme::Tokens, cx: &mut App) {
 
 pub const PANEL_NAME: &str = "dove.file";
 
-/// Delay between an edit and recomputing the git gutter.
-const GUTTER_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How long a save waits for the language server to format the file
 /// before it saves it as it is.
 const FORMAT_ON_SAVE_WAIT: Duration = Duration::from_secs(3);
@@ -179,8 +179,6 @@ pub struct FilePanel {
     saved: String,
     dirty: bool,
     line_ending: LineEnding,
-    /// "C++ · Spaces: 4 · UTF-8 · LF", the language server pill's tooltip.
-    details: SharedString,
     /// The language server's status for the header pill ("clangd 19");
     /// `None` hides the pill (no server for the file).
     lsp_status: Option<SharedString>,
@@ -201,8 +199,11 @@ pub struct FilePanel {
     /// The language server answering a rename's preparation, a go to or a
     /// format; the next one asked replaces it.
     lsp_request: Task<()>,
-    /// Formatting before a save (Settings › Toolchains › Format on save).
+    /// Formatting before a save (Settings › Editor › Format when saving).
     saving: Task<()>,
+    /// Settings › General › Save automatically: the save after a pause in
+    /// typing.
+    auto_save: Task<()>,
     load_error: Option<SharedString>,
     /// A large file being read, with its progress.
     loading: Option<states::Loading>,
@@ -256,6 +257,11 @@ pub struct FilePanel {
     find_open: bool,
     /// The working agent's caret and its card.
     caret: caret::AgentCaret,
+    /// Settings › Editor as last put on the editor.
+    prefs: Option<prefs::EditorPrefs>,
+    /// The small overview of the file by the scrollbar (Settings › Editor ›
+    /// Minimap).
+    minimap: minimap::Minimap,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -397,6 +403,7 @@ impl FilePanel {
                 if matches!(event, InputEvent::Change) {
                     this.on_edit(cx);
                     this.sync_views(window, cx);
+                    this.schedule_auto_save(window, cx);
                 }
             }),
             cx.observe(&editor, |this, _, cx| {
@@ -405,6 +412,9 @@ impl FilePanel {
             }),
             cx.subscribe(&deps.project, |this, project, event: &ProjectEvent, cx| {
                 if matches!(event, ProjectEvent::GitChanged | ProjectEvent::RootChanged) {
+                    // An `.editorconfig` written outside dove (a pull, an agent)
+                    // shows up as a change: read them again.
+                    prefs::forget_editorconfig();
                     this.schedule_diff(Duration::ZERO, cx);
                 }
                 if matches!(event, ProjectEvent::RootChanged) {
@@ -428,6 +438,10 @@ impl FilePanel {
                     cx.notify();
                 }
             }),
+            // Settings › Editor, and the code's look, as they change.
+            cx.observe_global_in::<crate::settings::store::Changed>(window, |this, window, cx| {
+                this.apply_settings(window, cx)
+            }),
         ];
         if lsp.is_some() {
             subscriptions.extend(Self::observe_lsp(cx));
@@ -438,12 +452,6 @@ impl FilePanel {
             .unwrap_or_default()
             .into();
         let crumbs = crumbs_for(deps.project.read(cx), &path);
-        let details = format!(
-            "{} · {INDENT} · UTF-8 · {}",
-            language_label(language),
-            line_ending.label()
-        )
-        .into();
 
         let mut this = Self {
             deps,
@@ -457,11 +465,11 @@ impl FilePanel {
             saved: text,
             dirty: false,
             line_ending,
-            details,
             rename: None,
             signature_help,
             lsp_request: Task::ready(()),
             saving: Task::ready(()),
+            auto_save: Task::ready(()),
             lsp_status: None,
             lsp,
             lsp_missing: false,
@@ -495,8 +503,11 @@ impl FilePanel {
             find: None,
             find_open: false,
             caret: caret::AgentCaret::default(),
+            prefs: None,
+            minimap: minimap::Minimap::default(),
             _subscriptions: subscriptions,
         };
+        this.apply_settings(window, cx);
         this.schedule_diff(Duration::ZERO, cx);
         this.problems.sync(&this.path, &this.editor, cx);
         this.debug.sync(&this.path, &this.editor, cx);
@@ -551,6 +562,45 @@ impl FilePanel {
         &self.path
     }
 
+    /// The root of the project the file is open in (whose settings apply).
+    pub(crate) fn project_root(&self, cx: &App) -> PathBuf {
+        self.deps.project.read(cx).root().to_path_buf()
+    }
+
+    /// Put Settings › Editor (this project's values over the user's) on the
+    /// editor: indentation, closing brackets, wrapping, line numbers, indent
+    /// guides, whitespace, the change markers and the minimap. Only what
+    /// changed is touched (wrapping resets the sideways scroll).
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = prefs::EditorPrefs::read(Some(&self.project_root(cx)));
+        let indent = crate::shell::indent::indent_of(self, cx);
+        let before = self.prefs.replace(prefs.clone());
+        let changed = |field: fn(&prefs::EditorPrefs) -> bool| before.as_ref().is_none_or(|before| field(before) != field(&prefs));
+        let wrap = changed(|prefs| prefs.wrap);
+        let markers = changed(|prefs| prefs.git_gutter);
+        self.minimap.on = prefs.minimap;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.tabs }, cx);
+            editor.set_auto_close(prefs.close_brackets, window, cx);
+            if wrap {
+                editor.set_soft_wrap(prefs.wrap, window, cx);
+            }
+            editor.set_line_number(prefs.line_numbers != prefs::LineNumbers::Off, window, cx);
+            editor.set_relative_line_numbers(prefs.line_numbers == prefs::LineNumbers::Relative, cx);
+            editor.set_indent_guides(prefs.indent_guides, window, cx);
+            editor.set_show_whitespaces(prefs.whitespace != prefs::Whitespace::Never, window, cx);
+            editor.set_whitespace_in_selections(prefs.whitespace == prefs::Whitespace::InSelections, cx);
+            editor.set_padding_right(prefs.minimap.then_some(px(minimap::WIDTH + 12.)), cx);
+            // A clean editor view is reused as it was drawn: the code font,
+            // its size and ligatures come from the theme, so draw it again.
+            cx.notify();
+        });
+        if markers && before.is_some() {
+            self.schedule_diff(Duration::ZERO, cx);
+        }
+        cx.notify();
+    }
+
     /// Show the file at `path` from now on: the files block renamed it (or a
     /// folder above it). The tab, the buffer with its unsaved edits, the
     /// cursor and the undo history stay; saving writes to `path`. The
@@ -576,12 +626,6 @@ impl FilePanel {
         self.crumbs = crumbs_for(self.deps.project.read(cx), &self.path);
         let language = language_for(&self.path);
         self.editor.update(cx, |editor, cx| editor.set_highlighter(language, cx));
-        self.details = format!(
-            "{} · {INDENT} · UTF-8 · {}",
-            language_label(language),
-            self.line_ending.label()
-        )
-        .into();
         // A markdown file keeps its rendered view; another loses it.
         if language == "markdown" {
             if self.rendered_view.is_none() {
@@ -729,7 +773,12 @@ impl FilePanel {
         {
             view.update(cx, |view, cx| view.set_text(&text, cx));
         }
-        self.schedule_diff(GUTTER_DEBOUNCE, cx);
+        // Settings › Editor › Change markers: after a pause in typing, or
+        // only when the file is saved.
+        let prefs = self.prefs.clone().unwrap_or_else(|| prefs::EditorPrefs::read(Some(&self.project_root(cx))));
+        if !prefs.gutter_on_save {
+            self.schedule_diff(Duration::from_millis(prefs.gutter_delay_ms), cx);
+        }
         self.debug.edited(&self.path, &self.editor, cx);
         self.agent_changes.schedule(cx);
         self.check_ai_change(cx);
@@ -813,6 +862,12 @@ impl FilePanel {
                     .with_color(color),
             );
         }
+        // Settings › Editor › Show changes next to line numbers: off, no
+        // marks in the gutter or on the scrollbar.
+        if self.prefs.as_ref().is_some_and(|prefs| !prefs.git_gutter) {
+            marks.clear();
+            ruler.clear();
+        }
         self.gutter.set(marks, cx);
         self.ruler.set(ruler, cx);
         if self.hunks != hunks {
@@ -837,10 +892,11 @@ impl FilePanel {
         if self.load_error.is_some() || self.view_only || self.is_loading() {
             return;
         }
+        let format_on_save = prefs::EditorPrefs::read(Some(&self.project_root(cx))).format_on_save;
         let formatter = self
             .lsp
             .clone()
-            .filter(|lsp| lsp.has_formatting(cx) && Settings::load().format_on_save);
+            .filter(|lsp| format_on_save && lsp.has_formatting(cx));
         let Some(formatter) = formatter else {
             self.write(window, cx);
             if close && !self.dirty {
@@ -870,8 +926,56 @@ impl FilePanel {
         });
     }
 
+    /// Settings › General › Save automatically: save once typing has paused
+    /// for the set time (nothing when it is off or nothing changed).
+    fn schedule_auto_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let delay: u64 = crate::settings::store::get(crate::pages::settings::general::AUTO_SAVE, Some(&self.project_root(cx)));
+        if delay == 0 || !self.dirty {
+            self.auto_save = Task::ready(());
+            return;
+        }
+        let pause = cx.background_executor().timer(Duration::from_millis(delay));
+        self.auto_save = cx.spawn_in(window, async move |this, cx| {
+            pause.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.dirty {
+                    this.save(window, cx);
+                }
+            });
+        });
+    }
+
+    /// Settings › General's "Remove trailing spaces when saving" and "End
+    /// files with a new line", applied to the buffer before it is written:
+    /// one edit, so one undo takes it back.
+    fn tidy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::{pages::settings::general, settings::store};
+        use dove_lsp::lsp_types;
+        let root = self.project_root(cx);
+        let trim: bool = store::get(general::TRIM_TRAILING, Some(&root));
+        let newline: bool = store::get(general::FINAL_NEWLINE, Some(&root));
+        if !trim && !newline {
+            return;
+        }
+        let editor = self.editor.read(cx);
+        let rope = editor.text();
+        let Some((range, new_text)) = general::tidied(&rope.to_string(), trim, newline) else {
+            return;
+        };
+        let caret = general::caret_after(editor.cursor(), &range, new_text.len());
+        let edit = vec![lsp_types::TextEdit::new(
+            lsp_types::Range::new(rope.offset_to_position(range.start), rope.offset_to_position(range.end)),
+            new_text,
+        )];
+        self.editor.update(cx, |editor, cx| {
+            editor.apply_lsp_edits(&edit, window, cx);
+            editor.set_selected_range(caret..caret, cx);
+        });
+    }
+
     /// Write the buffer to disk.
     fn write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tidy(window, cx);
         let text = self.editor.read(cx).text().to_string();
         let on_disk = match self.line_ending {
             LineEnding::Lf => text.clone(),
@@ -887,6 +991,11 @@ impl FilePanel {
                 self.disk.remember(&self.path);
                 self.clear_disk_conflict(cx);
                 self.dirty = false;
+                // An `.editorconfig` changed the indentation of its files.
+                if self.path.file_name().is_some_and(|name| name == ".editorconfig") {
+                    prefs::forget_editorconfig();
+                    crate::settings::store::reload(cx);
+                }
                 if let Some(image) = &self.image {
                     image.update(cx, |image, cx| image.show_source(None, cx));
                 }
@@ -896,6 +1005,7 @@ impl FilePanel {
                 build::file_saved(root, cx);
                 super::tests::file_saved(&self.path, cx);
                 crate::flow_triggers::file_saved(&self.path, cx);
+                crate::settings::store::file_saved(&self.path, cx);
                 if let Some(lsp) = &self.lsp {
                     lsp.saved(cx);
                 }
@@ -1361,9 +1471,6 @@ impl FilePanel {
     }
 }
 
-/// The indent the editor is configured with.
-pub(crate) const INDENT: &str = "Spaces: 4";
-
 /// The breadcrumb for `path`: the folder's name, then each path component.
 pub(crate) fn crumbs_for(project: &Project, path: &Path) -> Vec<SharedString> {
     let relative = project
@@ -1492,7 +1599,13 @@ impl Panel for FilePanel {
                 .child(segment("md-rendered", if markdown { "Rendered" } else { "Image" }, 1. - shown, true))
                 .child(segment("md-source", "Source", shown, false))
         });
-        let details = self.details.clone();
+        let details: SharedString = format!(
+            "{} · {} · UTF-8 · {}",
+            language_label(language_for(&self.path)),
+            crate::shell::indent::indent_of(self, cx).label(),
+            self.line_ending.label()
+        )
+        .into();
         let lsp_status = self.lsp_status.clone().filter(|_| !rendered && self.load_error.is_none());
         Some(
             h_flex()
@@ -1601,6 +1714,7 @@ impl Render for FilePanel {
             // `gutter::install` from the editor's left and right edges.
             div()
                 .size_full()
+                .relative()
                 // A right press on the line numbers opens their menu, ahead
                 // of the editor's own and the debug lane's.
                 .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1624,6 +1738,7 @@ impl Render for FilePanel {
                         .readonly(self.view_only)
                         .xsmall()
                         .line_height(t.editor_line_height)
+                        .font_features(t.code_features())
                         .h_full()
                         .context_menu({
                             let this = cx.weak_entity();
@@ -1635,6 +1750,7 @@ impl Render for FilePanel {
                             }
                         }),
                 )
+                .children(self.minimap.render(&self.editor, cx))
                 .into_any_element()
         };
 
@@ -1730,6 +1846,7 @@ impl Render for FilePanel {
                 this.child(self.render_breadcrumb(cx))
             })
             .children(self.render_disk_banner(cx))
+            .children(crate::pages::settings::json::banner(&self.path, cx))
             .children(server_bar)
             // The code starts 2px under the breadcrumb.
             .child(div().flex_1().min_h_0().pt(px(2.)).child(body))

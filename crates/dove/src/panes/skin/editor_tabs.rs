@@ -41,8 +41,6 @@ use crate::{
     workspace::Workspace,
 };
 
-/// The tab bar's height.
-pub(super) const BAR_HEIGHT: Pixels = px(38.);
 /// A tab's side padding and the space between its parts.
 const TAB_PAD: Pixels = px(12.);
 const TAB_GAP: Pixels = px(7.);
@@ -219,7 +217,7 @@ pub(super) fn render(
         .flex()
         .flex_none()
         .items_center()
-        .h(BAR_HEIGHT)
+        .h(t.editor_bar())
         .w_full()
         .pr(px(8.))
         .bg(t.chrome_bg)
@@ -330,7 +328,8 @@ fn render_tab(
             .into_any_element(),
     };
 
-    let mark = agent.map(|agent| {
+    // Settings › Appearance › Show which agent touched a file.
+    let mark = agent.filter(|_| t.agent_labels).map(|agent| {
         let size = if agent.role == Role::Reviewer { 15. } else { 13. };
         let state = state.clone();
         div()
@@ -1028,7 +1027,7 @@ fn under_tab(id: PanelId, state: &Entity<BarState>, cx: &App) -> Point<Pixels> {
         .bounds
         .borrow()
         .get(&id)
-        .map_or(point(px(0.), BAR_HEIGHT), |bounds| point(bounds.left() + px(20.), bounds.bottom() + px(2.)))
+        .map_or(point(px(0.), tokens(cx).editor_bar()), |bounds| point(bounds.left() + px(20.), bounds.bottom() + px(2.)))
 }
 
 /// ✕ on a tab with an agent's unkept changes: undo them, just close, or

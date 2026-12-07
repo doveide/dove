@@ -207,6 +207,9 @@ fn one(cx: &ToolCx, request: &Request) -> ToolOutput {
         return file::artifact(cx, id, request);
     }
     let abs = cx.resolve(request.path);
+    if crate::privacy::blocked(cx.cwd, &abs, abs.is_dir()) {
+        return util::err(crate::privacy::REFUSAL);
+    }
     let display = util::display_path(cx.cwd, &abs);
     let meta = match std::fs::metadata(&abs) {
         Ok(meta) => meta,

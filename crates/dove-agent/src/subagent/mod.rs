@@ -24,7 +24,7 @@ pub fn worker_transcript(sessions: &Arc<SessionStore>, session_id: &str, agent: 
     Ok(crate::agent_loop::transcript_items(&entries, &info.cwd))
 }
 
-pub use defs::{AgentDef, DEFAULT_AGENT, discover_agents};
+pub use defs::{AgentDef, DEFAULT_AGENT, bundled_definition, discover_agents};
 pub use isolation::MergeMode;
 use dove_llm::{AbortSignal, Effort, Json, Usage};
 

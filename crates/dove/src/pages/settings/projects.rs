@@ -1,0 +1,293 @@
+//! Settings › Projects (frame "Dove IDE · Settings · Projects"): the
+//! projects opened in dove, newest first, each with how many settings it
+//! changes for itself and Open; then what the shown project changes
+//! (its `.dove/settings.json`), each with Reset.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use serde_json::Value;
+
+use super::kit;
+use crate::{
+    panes::PaneDeps,
+    projects::model::{ago, same_path},
+    settings::{
+        Settings,
+        registry::{Control, Def, Page, PageDef, Setting},
+        store::{self, RowCx, Scope},
+    },
+    theme::{Tokens, tokens},
+};
+
+pub const PAGE: PageDef = PageDef {
+    id: Page::Projects,
+    title: "Projects",
+    subtitle: "Your projects and the settings each one changes for itself.",
+    icon: IconName::FolderOpen,
+    settings: SETTINGS,
+};
+
+pub const SETTINGS: &[Setting] = &[
+    Setting::new("projects.header", Page::Projects, "Projects", "Add a project", Def::Null, Control::Header(projects_header)),
+    Setting::new("projects.list", Page::Projects, "Projects", "Projects", Def::Null, Control::Block(project_list))
+        .words("recent folders open add"),
+    Setting::new("projects.changes.header", Page::Projects, "Project settings", "Project settings", Def::Null, Control::Header(changes_header)),
+    Setting::new("projects.changes", Page::Projects, "Project settings", "Settings this project changes", Def::Null, Control::Block(project_changes))
+        .words(".dove/settings.json override reset project only"),
+    Setting::new("projects.changes.note", Page::Projects, "Project settings", "", Def::Null, Control::NoteWith(saved_note)),
+];
+
+/// The window's shown project, if any.
+fn shown_root(cx: &App) -> Option<PathBuf> {
+    let deps = cx.try_global::<PaneDeps>()?;
+    let project = deps.project.read(cx);
+    (!project.is_none()).then(|| project.root().to_path_buf())
+}
+
+/// The projects to list: the shown one first, then the open and recent
+/// ones, newest first, each once.
+fn listed(shown: Option<&Path>) -> Vec<(PathBuf, Option<i64>)> {
+    let stored = Settings::load().projects;
+    let mut out: Vec<(PathBuf, Option<i64>)> = Vec::new();
+    if let Some(shown) = shown {
+        out.push((shown.to_path_buf(), None));
+    }
+    let mut recent = stored.recent.clone();
+    recent.sort_by_key(|project| std::cmp::Reverse(project.opened));
+    for project in recent {
+        if !out.iter().any(|(path, _)| same_path(path, &project.path)) {
+            out.push((project.path, Some(project.opened)));
+        }
+    }
+    for path in stored.open {
+        if !out.iter().any(|(listed, _)| same_path(listed, &path)) {
+            out.push((path, None));
+        }
+    }
+    out
+}
+
+fn header_row(title: impl Into<SharedString>, action: AnyElement, t: &Tokens) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .w_full()
+        .px(px(4.))
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(12.5))
+                .line_height(px(15.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_secondary)
+                .child(title.into()),
+        )
+        .child(action)
+        .into_any_element()
+}
+
+fn projects_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let add = div()
+        .id("add-project")
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .pl(px(8.))
+        .pr(px(9.))
+        .py(px(3.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(t.veil(0x24))
+        .cursor_pointer()
+        .hover(|this| this.bg(t.veil(0x0a)))
+        .child(Icon::new(IconName::Plus).size(px(14.)).text_color(t.text))
+        .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text).child("Add a project"))
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenFolder), cx))
+        .into_any_element();
+    header_row("Projects", add, &t)
+}
+
+/// "3 project settings".
+fn count_label(n: usize) -> String {
+    if n == 1 { "1 project setting".to_string() } else { format!("{n} project settings") }
+}
+
+fn project_list(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let shown = shown_root(cx);
+    let now = crate::projects::status::now_secs();
+    let projects = listed(shown.as_deref());
+    let last = projects.len().saturating_sub(1);
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .children(projects.into_iter().enumerate().map(|(ix, (path, opened))| {
+            let current = shown.as_deref().is_some_and(|shown| same_path(shown, &path));
+            let name = kit::project_name(&path);
+            let when = if current { "now".to_string() } else { opened.map_or_else(|| "open".to_string(), |opened| ago(opened, now)) };
+            let place = crate::panes::home_relative(&path);
+            let changes = store::project_values(&path).len();
+            let open_path = path.clone();
+            div()
+                .id(ix)
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .w_full()
+                .px(px(14.))
+                .py(px(10.))
+                .when(current, |this| this.bg(crate::theme::with_alpha(t.blue, 0x14)))
+                .when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(if current { t.blue } else { t.text_secondary }))
+                                .child(kit::label(name, &t)),
+                        )
+                        .child(kit::description(format!("{place} \u{b7} {when}"), &t).truncate()),
+                )
+                .when(changes > 0, |this| {
+                    this.child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(count_label(changes)))
+                })
+                .when(current, |this| {
+                    this.child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child("open in this window"))
+                })
+                .when(!current, |this| {
+                    this.child(kit::outline_button(ElementId::Name(format!("open-project-{ix}").into()), "Open", &t, move |window, cx| {
+                        crate::projects::open_project(open_path.clone(), window, cx)
+                    }))
+                })
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+fn changes_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let Some(root) = shown_root(cx) else {
+        return header_row("No project is open", div().into_any_element(), &t);
+    };
+    let name = kit::project_name(&root);
+    let file = store::project_file(&root);
+    let open = kit::link("open-project-settings", "Open .dove/settings.json", 12., &t, move |window, cx| {
+        let file = file.clone();
+        if !file.exists() {
+            // An empty object to start from.
+            if let Err(err) = crate::settings::write_json(&file, &Value::Object(Default::default())) {
+                log::warn!("could not create {}: {err:#}", file.display());
+                return;
+            }
+        }
+        if let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) {
+            window.defer(cx, move |window, cx| {
+                let _ = workspace.update(cx, |workspace, cx| workspace.open_file(file, window, cx));
+            });
+        }
+    })
+    .into_any_element();
+    header_row(format!("{name} changes these settings"), open, &t)
+}
+
+/// What a project's value says next to the everywhere value.
+fn everywhere_note(setting: &Setting, own: &Value) -> String {
+    let everywhere = store::value(setting.id, None);
+    match (setting.adds, own, &everywhere) {
+        (true, Value::Array(_), Value::Array(base)) => format!("Added to the {} from everywhere", base.len()),
+        _ => format!("Everywhere else: {}", setting.describe(&everywhere)),
+    }
+}
+
+/// A project's own value as the row's right side says it.
+fn own_value(setting: &Setting, own: &Value) -> String {
+    match (setting.adds, own) {
+        (true, Value::Array(items)) => format!(
+            "+ {}",
+            items.iter().map(|item| item.as_str().map_or_else(|| item.to_string(), str::to_string)).collect::<Vec<_>>().join(", ")
+        ),
+        _ => setting.describe(own),
+    }
+}
+
+fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let Some(root) = shown_root(cx) else {
+        return kit::plain_row("Open a project to see the settings it changes.", None, None, &t).into_any_element();
+    };
+    let name = kit::project_name(&root);
+    let values = store::project_values(&root);
+    if values.is_empty() {
+        return kit::plain_row(
+            format!("{name} changes no settings"),
+            Some(format!("Pick \u{201c}{name} only\u{201d} in Applies to, then change a setting: it applies only here.").into()),
+            None,
+            &t,
+        )
+        .into_any_element();
+    }
+    let last = values.len() - 1;
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .children(values.into_iter().enumerate().map(|(ix, (setting, own))| {
+            let page = setting.page.def().title;
+            let root = root.clone();
+            div()
+                .w_full()
+                .when(ix < last, |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .child(kit::plain_row(
+                    format!("{page} \u{203a} {}", setting.label),
+                    Some(everywhere_note(setting, &own).into()),
+                    Some(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(own_value(setting, &own)))
+                            .child(kit::link(ElementId::Name(format!("project-reset-{}", setting.id).into()), "Reset", 12.5, &t, move |_, cx| {
+                                store::set(setting.id, &Scope::Project(root.clone()), None, cx)
+                            }))
+                            .into_any_element(),
+                    ),
+                    &t,
+                ))
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+/// The note under the project's settings.
+pub fn saved_note(cx: &App) -> Option<String> {
+    let root = shown_root(cx)?;
+    let name = kit::project_name(&root);
+    Some(format!("Saved in .dove/settings.json inside the project, so everyone working on {name} gets them."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Not gpui's `test` (the glob brings it): the standard one.
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn counts_read_as_words() {
+        assert_eq!(count_label(1), "1 project setting");
+        assert_eq!(count_label(3), "3 project settings");
+    }
+}

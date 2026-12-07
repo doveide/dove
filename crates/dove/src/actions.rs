@@ -71,6 +71,12 @@ actions!(
         OpenMarkdownPreview,
         OpenFolder,
         ResetLayout,
+        /// Text size one point larger, anywhere (the whole window).
+        IncreaseTextSize,
+        /// Text size one point smaller.
+        DecreaseTextSize,
+        /// Text size back to 13.
+        ResetTextSize,
         SaveFile,
         CloseFile,
         /// Close the window, as its title bar's close button does.
@@ -84,6 +90,15 @@ actions!(
         OpenMcpSettings,
         /// The settings sheet, on Providers (models and who serves them).
         OpenProvidersSettings,
+        /// Settings › Keyboard shortcuts (Ctrl K Ctrl S).
+        OpenKeyboardShortcuts,
+        /// Sign `gh` in to GitHub, in a terminal (Settings › Git and GitHub).
+        SignInToGitHub,
+        /// On the Agents board's selected card: open its task (Enter).
+        OpenSelectedTask,
+        /// On the Agents board's selected card: allow what it asks
+        /// (Ctrl Enter).
+        AllowSelectedRequest,
         /// dove's documentation, in the browser.
         OpenDocs,
         /// Tell dove's makers something: a new GitHub issue, in the browser.
@@ -322,6 +337,13 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("shift-p"), CommandList, None),
         KeyBinding::new(secondary!("p"), FileFinder, None),
         KeyBinding::new(secondary!(","), OpenSettings, None),
+        // Text size anywhere; an image's and the flow canvas's own zoom
+        // keys (bound in their contexts) win there.
+        KeyBinding::new(secondary!("="), IncreaseTextSize, None),
+        KeyBinding::new(secondary!("+"), IncreaseTextSize, None),
+        KeyBinding::new(secondary!("shift-="), IncreaseTextSize, None),
+        KeyBinding::new(secondary!("-"), DecreaseTextSize, None),
+        KeyBinding::new(secondary!("0"), ResetTextSize, None),
         KeyBinding::new("ctrl-tab", NestOverview, None),
         KeyBinding::new("alt-1", FocusBlock1, None),
         KeyBinding::new("alt-2", FocusBlock2, None),
@@ -409,6 +431,9 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         // After NewTask: a binding without a context ties with the innermost
         // context, and the later binding wins the tie.
         KeyBinding::new(secondary!("n"), crate::panes::explorer::NewFile, Some("DoveEmptyEditor")),
+        // The Agents board's selected card (`pages::agents`).
+        KeyBinding::new("enter", OpenSelectedTask, Some("AgentsPage")),
+        KeyBinding::new(secondary!("enter"), AllowSelectedRequest, Some("AgentsPage")),
         KeyBinding::new("ctrl-g", GoToLine, None),
         // Settings ▸ Quit Dove says Ctrl Q (macOS binds Cmd Q itself too).
         KeyBinding::new(secondary!("q"), crate::app_menu::Quit, None),
@@ -543,6 +568,8 @@ pub fn works_without_project(action: &dyn Action) -> bool {
         TypeId::of::<OpenSettings>(),
         TypeId::of::<OpenMcpSettings>(),
         TypeId::of::<OpenProvidersSettings>(),
+        TypeId::of::<OpenKeyboardShortcuts>(),
+        TypeId::of::<SignInToGitHub>(),
         TypeId::of::<OpenDocs>(),
         TypeId::of::<SendFeedback>(),
         TypeId::of::<OpenGuardsSettings>(),
@@ -803,6 +830,9 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::LayoutDashboard,
             ResetLayout,
         ),
+        spec(View, "Larger text", Some("the whole window"), IconName::AArrowUp, IncreaseTextSize),
+        spec(View, "Smaller text", Some("the whole window"), IconName::AArrowDown, DecreaseTextSize),
+        spec(View, "Reset text size", None, IconName::Type, ResetTextSize),
         spec(
             Git,
             "Commit staged changes",
@@ -1017,6 +1047,18 @@ mod tests {
         let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
         assert_eq!(action_for(secondary!("n"), &empty), Some(crate::panes::explorer::NewFile.name()));
         assert_eq!(action_for(secondary!("n"), &file), Some(NewTask.name()));
+    }
+
+    #[test]
+    fn text_size_keys_work_anywhere_but_an_image_keeps_its_zoom() {
+        let file = ["Root", "DoveWorkspace", FILE_CONTEXT];
+        let terminal = ["Root", "DoveWorkspace", TERMINAL_CONTEXT];
+        let image = ["Root", "DoveWorkspace", IMAGE_CONTEXT];
+        assert_eq!(action_for(secondary!("="), &file), Some(IncreaseTextSize.name()));
+        assert_eq!(action_for(secondary!("-"), &terminal), Some(DecreaseTextSize.name()));
+        assert_eq!(action_for(secondary!("0"), &file), Some(ResetTextSize.name()));
+        assert_eq!(action_for(secondary!("="), &image), Some(ZoomImageIn.name()));
+        assert_eq!(action_for(secondary!("0"), &image), Some(FitImage.name()));
     }
 }
 

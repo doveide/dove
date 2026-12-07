@@ -190,6 +190,9 @@ pub struct Scope {
     pub folder: Option<String>,
     pub include: Option<GlobSet>,
     pub exclude: Option<GlobSet>,
+    /// Settings › General › Hide these from Files, unless the search
+    /// includes ignored files.
+    pub hidden: Option<GlobSet>,
 }
 
 impl Scope {
@@ -204,6 +207,7 @@ impl Scope {
             return false;
         }
         !self.exclude.as_ref().is_some_and(|exclude| exclude.is_match(relative))
+            && !self.hidden.as_ref().is_some_and(|hidden| hidden.is_match(relative))
     }
 }
 
@@ -476,7 +480,9 @@ mod tests {
             folder: Some("crates/dove-git".into()),
             include: globs("*.rs").unwrap(),
             exclude: globs("tests").unwrap(),
+            hidden: globs("gen").unwrap(),
         };
+        assert!(!scope.takes("crates/dove-git/src/gen/a.rs"));
         assert!(scope.takes("crates/dove-git/src/gutter.rs"));
         assert!(!scope.takes("crates/dove-gitx/src/a.rs"));
         assert!(!scope.takes("crates/dove-git/README.md"));

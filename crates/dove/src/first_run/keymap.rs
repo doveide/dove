@@ -1,5 +1,6 @@
 //! Keyboard presets: dove's own shortcuts ([`actions::default_bindings`]),
-//! or those of VS Code, JetBrains IDEs or Vim on top of them.
+//! or those of VS Code, JetBrains IDEs or Vim on top of them; and the
+//! user's own shortcuts on top of that (Settings › Keyboard shortcuts).
 //!
 //! A preset is a list of bindings over dove's. GPUI keeps every binding and
 //! lets the later one win at the same context depth, so a preset is bound
@@ -7,8 +8,18 @@
 //! the new preset again, after giving each key the old preset took either
 //! back to dove's binding for it or (when dove has none) to nothing.
 //!
+//! The user's shortcuts ([`Overrides`], `keyboard.bindings` in settings)
+//! give an action other keys, or none. They are bound the same way, after
+//! everything else: each changed action's current bindings are switched off
+//! one by one (GPUI's `Unbind`), then its new keys bound, or its own again
+//! on Reset. What dove binds this way carries [`USER_META`], so the
+//! action's own bindings can always be told apart from the user's.
+//!
 //! Vim here means Vim's window keys (`Ctrl+W` then `v`, `s`, `q`, `o`) in
 //! file panes; dove's editor itself is not modal.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use gpui_kit::component::dock::ToggleZoom;
 use gpui_kit::*;
@@ -120,19 +131,192 @@ fn preset(keymap: Keymap) -> Vec<Bound> {
     }
 }
 
-/// Bind `keymap` over dove's shortcuts. Call once at startup, after
-/// [`actions::bind_keys`].
-pub fn install(keymap: Keymap, cx: &mut App) {
+/// The settings this module reads.
+pub const PRESET_ID: &str = "keyboard.preset";
+pub const BINDINGS_ID: &str = "keyboard.bindings";
+
+/// The user's own shortcuts: an action's name ("dove::NewTask") → its keys
+/// in GPUI's syntax ("ctrl-shift-n"), or `None` for no shortcut.
+pub type Overrides = BTreeMap<String, Option<String>>;
+
+/// Marks the bindings dove adds for the user's shortcuts.
+pub const USER_META: KeyBindingMetaIndex = KeyBindingMetaIndex(0xd0e);
+
+/// Twins bound to the same keys that do the same thing (Ctrl B: the
+/// sidebar, and the explorer for its pin): the first is the one listed and
+/// changed; its keys that the second shares follow it.
+const ALIASES: &[(&str, &str)] = &[("dove::ToggleSidebar", "dove::ToggleExplorer")];
+
+/// Whether `name` is the second of [`ALIASES`]: its shared keys are its
+/// twin's.
+pub fn is_alias(name: &str) -> bool {
+    ALIASES.iter().any(|(_, alias)| *alias == name)
+}
+
+fn twins(a: &str, b: &str) -> bool {
+    a == b || ALIASES.iter().any(|(first, second)| (*first == a && *second == b) || (*first == b && *second == a))
+}
+
+/// What is bound now: the preset and the user's shortcuts.
+#[derive(Default)]
+struct Applied {
+    preset: Keymap,
+    overrides: Overrides,
+}
+
+impl Global for Applied {}
+
+/// The preset the settings pick.
+pub fn chosen_preset() -> Keymap {
+    crate::settings::store::get(PRESET_ID, None)
+}
+
+/// The user's shortcuts as the settings hold them.
+pub fn overrides() -> Overrides {
+    crate::settings::store::get(BINDINGS_ID, None)
+}
+
+/// Bind the chosen preset over dove's shortcuts. Call once at startup,
+/// after [`actions::bind_keys`].
+pub fn install(cx: &mut App) {
+    let keymap = chosen_preset();
     let bindings: Vec<KeyBinding> = preset(keymap).into_iter().map(|bound| bound.binding).collect();
     if !bindings.is_empty() {
         cx.bind_keys(bindings);
     }
+    cx.set_global(Applied { preset: keymap, overrides: Overrides::new() });
 }
 
-/// Switch from the bound preset `from` to `to`, live.
+/// Bind the user's own shortcuts. Call once at startup, after every pane
+/// bound its keys (a shortcut replaces those).
+pub fn install_user_keys(cx: &mut App) {
+    apply_overrides(false, cx);
+}
+
+/// Switch from the bound preset `from` to `to`, live, and keep it as the
+/// chosen one. The user's shortcuts stay on top.
 pub fn switch(from: Keymap, to: Keymap, cx: &mut App) {
     if from != to {
         cx.bind_keys(switch_bindings(from, to, &actions::default_bindings()));
+        cx.default_global::<Applied>().preset = to;
+        apply_overrides(true, cx);
+    }
+    if chosen_preset() != to {
+        let value = serde_json::to_value(to).ok();
+        crate::settings::store::set(PRESET_ID, &crate::settings::store::Scope::User, value, cx);
+    }
+}
+
+/// Bind what the settings say now: the chosen preset and the user's
+/// shortcuts (run after either changes).
+pub fn sync(cx: &mut App) {
+    let to = chosen_preset();
+    let from = cx.default_global::<Applied>().preset;
+    if from != to {
+        cx.bind_keys(switch_bindings(from, to, &actions::default_bindings()));
+        cx.default_global::<Applied>().preset = to;
+        apply_overrides(true, cx);
+    } else {
+        apply_overrides(false, cx);
+    }
+}
+
+/// The actions whose shortcut differs between `old` and `new`.
+fn changed_actions<'a>(old: &'a Overrides, new: &'a Overrides) -> BTreeSet<&'a str> {
+    old.keys().chain(new.keys()).filter(|name| old.get(*name) != new.get(*name)).map(String::as_str).collect()
+}
+
+/// Bind the user's shortcuts that changed since last time; `all`: every one
+/// of them (a preset was just bound over them).
+fn apply_overrides(all: bool, cx: &mut App) {
+    let new = overrides();
+    let old = std::mem::take(&mut cx.default_global::<Applied>().overrides);
+    let names: Vec<String> = if all {
+        old.keys().chain(new.keys()).cloned().collect::<BTreeSet<_>>().into_iter().collect()
+    } else {
+        changed_actions(&old, &new).into_iter().map(str::to_owned).collect()
+    };
+    let mut bindings = Vec::new();
+    for name in names {
+        bindings.extend(rebind(&name, new.get(&name).map(Option::as_deref), cx));
+    }
+    if !bindings.is_empty() {
+        cx.bind_keys(bindings);
+    }
+    cx.default_global::<Applied>().overrides = new;
+}
+
+/// The keys of `binding` in GPUI's syntax ("ctrl-k ctrl-s").
+pub fn keys_of(binding: &KeyBinding, cx: &App) -> String {
+    let os = cx.platform_info().os;
+    binding.keystrokes().iter().map(|keystroke| keystroke.inner().unparse(os)).collect::<Vec<_>>().join(" ")
+}
+
+/// The action's own bindings (not the user's), each still the one its
+/// keys run in its context: a later binding of the same keys and context
+/// (a preset switched since) replaced it otherwise.
+pub fn own_bindings(name: &str, keymap: &gpui_kit::Keymap) -> Vec<KeyBinding> {
+    let all: Vec<&KeyBinding> = keymap.bindings().collect();
+    let mut out: Vec<KeyBinding> = Vec::new();
+    for (ix, binding) in all.iter().enumerate() {
+        if binding.meta() == Some(USER_META) || binding.action().name() != name {
+            continue;
+        }
+        let replaced = all[ix + 1..]
+            .iter()
+            .any(|later| later.meta() != Some(USER_META) && same_trigger(later, binding) && !twins(later.action().name(), name));
+        if !replaced && !out.iter().any(|kept| same_trigger(kept, binding)) {
+            out.push((*binding).clone());
+        }
+    }
+    out
+}
+
+/// The context a new shortcut for an action holds in: the widest of its own
+/// bindings' (no context at all, else the shortest).
+fn widest(own: &[KeyBinding]) -> Option<Rc<KeyBindingContextPredicate>> {
+    if own.iter().any(|binding| binding.predicate().is_none()) {
+        return None;
+    }
+    own.iter().filter_map(KeyBinding::predicate).min_by_key(|predicate| predicate.to_string().len())
+}
+
+/// What to bind so that action `name` has `keys`: `None` its own keys
+/// back, `Some(None)` no shortcut, `Some(Some(keys))` those keys.
+fn rebind(name: &str, keys: Option<Option<&str>>, cx: &App) -> Vec<KeyBinding> {
+    let Ok(action) = cx.build_action(name, None) else { return Vec::new() };
+    let keymap = cx.key_bindings();
+    let keymap = keymap.borrow();
+    let own = own_bindings(name, &keymap);
+    let unbind = |name: &str, binding: &KeyBinding| {
+        KeyBinding::load(&keys_of(binding, cx), Box::new(Unbind(name.to_owned().into())), binding.predicate(), false, None, cx).ok()
+    };
+    // Everything that runs it now goes off first.
+    let mut out: Vec<KeyBinding> = keymap.bindings_for_action(&*action).filter_map(|binding| unbind(name, binding)).collect();
+    match keys {
+        None => out.extend(own.iter().cloned()),
+        Some(None) => {}
+        Some(Some(keys)) => out.extend(KeyBinding::load(keys, action.boxed_clone(), widest(&own), false, None, cx).ok()),
+    }
+    // A twin's same keys go with it: back after it (as dove binds them), or off.
+    for (_, alias) in ALIASES.iter().filter(|(first, _)| *first == name) {
+        let shared = own_bindings(alias, &keymap).into_iter().filter(|binding| own.iter().any(|mine| same_trigger(mine, binding)));
+        match keys {
+            None => out.extend(shared),
+            Some(_) => out.extend(shared.filter_map(|binding| unbind(alias, &binding))),
+        }
+    }
+    out.into_iter().map(|binding| binding.with_meta(USER_META)).collect()
+}
+
+/// Whether two bindings' contexts can hold at once, so the same keys in
+/// both collide: no context holds everywhere; otherwise the outermost
+/// context ("DoveFile" of "DoveFile > Input") must be the same.
+pub fn contexts_overlap(a: Option<&str>, b: Option<&str>) -> bool {
+    let outer = |context: &str| context.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).find(|part| !part.is_empty()).map(str::to_owned);
+    match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(a), Some(b)) => outer(a) == outer(b),
     }
 }
 
@@ -242,5 +426,22 @@ mod tests {
         let back = keymap_after(Keymap::JetBrains, &[Keymap::VsCode]);
         assert_eq!(winner(&back, "f2", file), Some("dove::RenameSymbol"));
         assert_eq!(winner(&back, "shift-f6", file), Some("zed::NoAction"));
+    }
+
+    #[test]
+    fn only_the_actions_whose_keys_changed_are_rebound() {
+        let old: Overrides = [("dove::NewTask".to_owned(), Some("ctrl-n".to_owned())), ("dove::NewAgent".to_owned(), None)].into();
+        let new: Overrides = [("dove::NewTask".to_owned(), Some("ctrl-n".to_owned())), ("dove::GoToLine".to_owned(), Some("ctrl-l".to_owned()))].into();
+        let changed: Vec<&str> = changed_actions(&old, &new).into_iter().collect();
+        assert_eq!(changed, ["dove::GoToLine", "dove::NewAgent"], "NewAgent got its own keys back, GoToLine new ones");
+        assert!(changed_actions(&new, &new).is_empty());
+    }
+
+    #[test]
+    fn keys_collide_where_their_contexts_can_both_hold() {
+        assert!(contexts_overlap(None, Some("DoveEmptyEditor")), "a key everywhere collides with any context");
+        assert!(contexts_overlap(Some("DoveFile > Input"), Some("DoveFile")));
+        assert!(!contexts_overlap(Some("DoveFile"), Some("DoveFlowCanvas")));
+        assert!(!contexts_overlap(Some("Terminal"), Some("DoveChanges")));
     }
 }

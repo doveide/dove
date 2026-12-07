@@ -119,9 +119,13 @@ impl Server {
         let mut settings = self.settings.clone()?;
         let dir = servers.map_or_else(std::env::temp_dir, Path::to_path_buf).join("schemas");
         visit_dove_urls(&mut settings, &mut |name| {
-            let (_, text) = SCHEMAS.iter().find(|(known, _)| *known == name)?;
+            let provided = PROVIDED.read().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().find(|(known, _)| known == name).map(|(_, text)| text.clone());
+            let text = match provided {
+                Some(text) => text,
+                None => SCHEMAS.iter().find(|(known, _)| *known == name)?.1.to_string(),
+            };
             let path = dir.join(format!("{name}.json"));
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
                 let written = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text));
                 if let Err(err) = written {
                     log::warn!("could not write {}: {err}", path.display());
@@ -253,6 +257,21 @@ struct Runtimes {
 /// dove's own JSON schemas, by name, for `dove:<name>` URLs in settings.
 const SCHEMAS: &[(&str, &str)] = &[("launch", include_str!("../schemas/launch.json"))];
 
+/// Schemas the app makes while it runs (`dove:settings`, from its settings
+/// registry), by name; they win over [`SCHEMAS`].
+static PROVIDED: std::sync::RwLock<Vec<(String, String)>> = std::sync::RwLock::new(Vec::new());
+
+/// The schemas the app provides while it runs ([`provide_schema`]): their
+/// `dove:<name>` URLs are known though no file of them is built in.
+const RUNTIME_SCHEMAS: &[&str] = &["settings"];
+
+/// Serve `text` as the schema of `dove:<name>` URLs in servers' settings.
+pub fn provide_schema(name: &str, text: String) {
+    let mut provided = PROVIDED.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    provided.retain(|(known, _)| known != name);
+    provided.push((name.to_string(), text));
+}
+
 /// Call `replace` with the name of every `dove:<name>` string in `value`,
 /// putting what it returns in its place.
 fn visit_dove_urls(value: &mut Value, replace: &mut dyn FnMut(&str) -> Option<String>) {
@@ -317,7 +336,7 @@ impl Registry {
             if let Some(settings) = &server.settings {
                 let mut unknown = None;
                 visit_dove_urls(&mut settings.clone(), &mut |name| {
-                    if !SCHEMAS.iter().any(|(known, _)| *known == name) {
+                    if !SCHEMAS.iter().any(|(known, _)| *known == name) && !RUNTIME_SCHEMAS.contains(&name) {
                         unknown = Some(name.to_owned());
                     }
                     None
@@ -509,6 +528,20 @@ mod tests {
         assert!(schema["definitions"]["configuration"]["properties"]["type"]["enum"].as_array().unwrap().contains(&"lldb".into()));
         assert!(schemas.iter().any(|schema| schema["fileMatch"][0] == "package.json"));
         assert_eq!(settings["json"]["validate"]["enable"], true);
+    }
+
+    #[test]
+    fn the_bundled_registry_loads_with_the_settings_schema_the_app_provides() {
+        // The static dove starts with: a panic here is dove dying at launch.
+        let json = registry().server("vscode-json-language-server").unwrap();
+        provide_schema("settings", r#"{"type":"object"}"#.to_owned());
+        let dir = tempfile::tempdir().unwrap();
+        let settings = json.workspace_settings(Some(dir.path())).unwrap();
+        let schemas = settings["json"]["schemas"].as_array().unwrap();
+        let own = schemas.iter().find(|schema| schema["fileMatch"][0] == "dove/settings.json").unwrap();
+        let written = dir.path().join("schemas").join("settings.json");
+        assert_eq!(own["url"], crate::path_to_uri(&written).as_str());
+        assert_eq!(std::fs::read_to_string(&written).unwrap(), r#"{"type":"object"}"#);
     }
 
     #[test]

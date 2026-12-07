@@ -112,8 +112,6 @@ pub fn register(cx: &mut App) {
     ]);
 }
 
-/// Height of a tree row.
-const ROW_HEIGHT: f32 = 24.;
 /// The gap under a row.
 const ROW_GAP: f32 = 1.;
 /// Indent per level.
@@ -200,6 +198,18 @@ pub(crate) fn list_dir(path: &Path) -> Result<Vec<DirEntry>, ReadError> {
     Ok(entries)
 }
 
+/// `listing` without what Settings › General › Hide these from Files hides
+/// (`hidden`: the project root and what matches paths relative to it).
+fn shown(listing: Listing, hidden: Option<&(PathBuf, globset::GlobSet)>) -> Listing {
+    let Some((root, hidden)) = hidden else {
+        return listing;
+    };
+    listing.map(|mut entries| {
+        entries.retain(|entry| !dove_git::relative_path(root, &entry.path).is_some_and(|relative| hidden.is_match(&relative)));
+        entries
+    })
+}
+
 type Listing = Result<Vec<DirEntry>, ReadError>;
 
 /// What a row of the list is.
@@ -278,6 +288,10 @@ pub struct FileTree {
     /// front): until then a project still being read shows its reading rows.
     opened_by_hand: bool,
     children: HashMap<PathBuf, Listing>,
+    /// Settings › General › Hide these from Files for this project, as set
+    /// and as matched (with the project's root).
+    hidden_names: Vec<String>,
+    hidden: Option<(PathBuf, globset::GlobSet)>,
     /// The periodic re-read of `children`, off the main thread. Dropped
     /// (cancelled) when `children` is cleared, so an older listing can't
     /// land on a newer one.
@@ -350,6 +364,7 @@ impl FileTree {
                 this.anchor = None;
                 this.edit = None;
                 this.compute_git(cx);
+                this.read_hidden(cx);
                 this.rebuild(cx);
             }
             ProjectEvent::GitChanged => {
@@ -368,12 +383,22 @@ impl FileTree {
         })];
         let store = crate::agents::AgentStore::global(cx);
         subscriptions.push(cx.observe(&store, |this, _, cx| this.refresh_marks(cx)));
+        // Hide these from Files changed: the tree is read again.
+        subscriptions.push(cx.observe_global::<crate::settings::store::Changed>(|this, cx| {
+            if this.read_hidden(cx) {
+                this.children.clear();
+                this.rescan_task = None;
+                this.rebuild(cx);
+            }
+        }));
         let mut this = Self {
             deps,
             focus_handle: cx.focus_handle(),
             expanded: HashSet::new(),
             opened_by_hand: false,
             children: HashMap::new(),
+            hidden_names: Vec::new(),
+            hidden: None,
             rescan_task: None,
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -403,6 +428,7 @@ impl FileTree {
             typed: (String::new(), Instant::now()),
             _subscriptions: subscriptions,
         };
+        this.read_hidden(cx);
         this.compute_git(cx);
         this.compute_marks(cx);
         this.rebuild(cx);
@@ -411,6 +437,20 @@ impl FileTree {
 
     fn root(&self, cx: &App) -> PathBuf {
         self.deps.project.read(cx).root().to_path_buf()
+    }
+
+    /// Read Hide these from Files again; whether it changed.
+    fn read_hidden(&mut self, cx: &App) -> bool {
+        use crate::pages::settings::general;
+        let root = self.root(cx);
+        let names: Vec<String> = crate::settings::store::get(general::HIDE, Some(&root));
+        let unchanged = names == self.hidden_names && self.hidden.as_ref().is_none_or(|(hidden_root, _)| *hidden_root == root);
+        if unchanged {
+            return false;
+        }
+        self.hidden = general::hidden(Some(&root)).map(|hidden| (root, hidden));
+        self.hidden_names = names;
+        true
     }
 
     /// Whether the folder is on an SSH host: its files are listed, but not
@@ -423,7 +463,7 @@ impl FileTree {
         if let Some(listing) = self.children.get(dir) {
             return listing.clone();
         }
-        let listing = list_dir(dir);
+        let listing = shown(list_dir(dir), self.hidden.as_ref());
         self.children.insert(dir.to_path_buf(), listing.clone());
         listing
     }
@@ -442,9 +482,10 @@ impl FileTree {
         if dirs.is_empty() {
             return;
         }
+        let hidden = self.hidden.clone();
         let read = cx.background_executor().spawn(async move {
             dirs.into_iter().map(|dir| {
-                let fresh = list_dir(&dir);
+                let fresh = shown(list_dir(&dir), hidden.as_ref());
                 (dir, fresh)
             }).collect::<Vec<_>>()
         });

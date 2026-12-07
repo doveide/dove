@@ -14,7 +14,7 @@ use gpui_kit::component::{h_flex, v_flex};
 use super::{
     CONTEXT, CancelTree, CollapseOrParent, CopyPath, DeleteEntry, DraggedEntries, EditTarget, ExpandOrChild,
     ExtendNext, ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide, ROW_GAP,
-    ROW_HEIGHT, ROW_PAD, RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent, card::DragGhost,
+    ROW_PAD, RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent, card::DragGhost,
     git_letter,
 };
 use crate::{
@@ -63,7 +63,7 @@ impl FileTree {
             })
             .map(|edit| edit.input.clone());
         let pad = ROW_PAD + INDENT * row.depth as f32;
-        let wrapper = div().id(("tree-row", ix)).w_full().h(px(ROW_HEIGHT + ROW_GAP)).pb(px(ROW_GAP)).px(px(6.));
+        let wrapper = div().id(("tree-row", ix)).w_full().h(px(t.tree_row() + ROW_GAP)).pb(px(ROW_GAP)).px(px(6.));
         if let Some(input) = field {
             return wrapper.child(self.render_field(&row, input, pad, &t)).into_any_element();
         }
@@ -76,7 +76,10 @@ impl FileTree {
         let muted = row.name.starts_with('.') || is_ignored(project, &row.path, row.is_dir);
         let status = (!row.is_dir).then(|| self.statuses.get(&row.path).copied()).flatten();
         let changed = (row.is_dir && !row.expanded).then(|| self.changed_in.get(&row.path).copied()).flatten();
-        let mark = if row.is_dir {
+        // Settings › Appearance › Show which agent touched a file.
+        let mark = if !t.agent_labels {
+            None
+        } else if row.is_dir {
             (!row.expanded).then(|| self.folder_marks.get(&row.path).copied()).flatten()
         } else {
             self.file_marks.get(&row.path).copied()
@@ -95,7 +98,7 @@ impl FileTree {
         };
         let body = h_flex()
             .id(("tree-row-body", ix))
-            .h(px(ROW_HEIGHT))
+            .h(px(t.tree_row()))
             .w_full()
             .pl(px(pad))
             .pr(px(8.))
@@ -271,7 +274,7 @@ impl FileTree {
         // As drawn, the field's icon sits where a row's chevron would.
         h_flex()
             .relative()
-            .h(px(ROW_HEIGHT))
+            .h(px(t.tree_row()))
             .w_full()
             .pl(px(pad))
             .pr(px(8.))
@@ -302,12 +305,12 @@ impl FileTree {
     fn render_name_error(&self, depth: usize, reason: SharedString, t: &Tokens) -> AnyElement {
         div()
             .w_full()
-            .h(px(ROW_HEIGHT + ROW_GAP))
+            .h(px(t.tree_row() + ROW_GAP))
             .pb(px(ROW_GAP))
             .px(px(6.))
             .child(
                 h_flex()
-                    .h(px(ROW_HEIGHT))
+                    .h(px(t.tree_row()))
                     .pl(px(ROW_PAD + INDENT * depth as f32 + 18.))
                     .pr(px(8.))
                     .gap(px(6.))

@@ -44,6 +44,8 @@ pub enum ViewKind {
     Profiler,
     /// An agent run's lead, its workers and what needs you.
     Orchestration,
+    /// The Settings page.
+    Settings,
     /// The agent watch view of a run, over the whole window. Minimized, it
     /// is a tab of the code view instead.
     Watch,
@@ -61,6 +63,7 @@ impl ViewKind {
             ViewKind::Flow => "flow",
             ViewKind::Profiler => "profiler",
             ViewKind::Orchestration => "orchestration",
+            ViewKind::Settings => "settings",
             ViewKind::Watch => "watch",
         }
     }
@@ -76,6 +79,7 @@ impl ViewKind {
             ViewKind::Flow => "dove-view-flow",
             ViewKind::Profiler => "dove-view-profiler",
             ViewKind::Orchestration => "dove-view-orchestration",
+            ViewKind::Settings => "dove-view-settings",
             ViewKind::Watch => "dove-view-watch",
         }
     }
@@ -93,6 +97,8 @@ pub fn home_of(pane: TypeId) -> ViewKind {
         ViewKind::Agents
     } else if is(&[TypeId::of::<RunPage>()]) {
         ViewKind::Run
+    } else if is(&[TypeId::of::<crate::pages::settings::SettingsView>()]) {
+        ViewKind::Settings
     } else if is(&[TypeId::of::<FlowPanel>(), TypeId::of::<FlowCardPanel>()]) {
         ViewKind::Flow
     } else if is(&[

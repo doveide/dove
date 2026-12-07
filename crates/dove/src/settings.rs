@@ -14,6 +14,8 @@
 //!   arguments, and whether to offer installing it, whether saving formats
 //!   a file, and Live Share's name and network (`live_share`).
 //! - `layouts/<hash>.json`: the dock layout of each workspace folder.
+//! - the Settings page's values, as flat dotted ids (`editor.tab_size`),
+//!   next to the fields above: see [`registry`] and [`store`].
 
 use std::{
     collections::BTreeMap,
@@ -24,6 +26,9 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, ScrollMotion, base::input::InputMotion};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+
+pub mod registry;
+pub mod store;
 
 pub use crate::motion::Pace;
 
@@ -218,6 +223,11 @@ pub struct Settings {
     /// The shell new terminals run; `None`: the system's default.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub terminal_shell: Option<TerminalShell>,
+    /// The Settings page's values by their dotted ids (`editor.tab_size`):
+    /// read and written through [`store`], kept here so saving these typed
+    /// settings keeps them.
+    #[serde(flatten)]
+    pub values: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -250,6 +260,7 @@ impl Default for Settings {
             live_share: LiveShareSettings::default(),
             code_layout: CodeLayout::default(),
             terminal_shell: None,
+            values: serde_json::Map::new(),
         }
     }
 }
@@ -297,12 +308,16 @@ fn settings_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        let Some(raw) = std::fs::read_to_string(settings_path())
-            .ok()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
-        else {
-            return Self::default();
-        };
+        match read_user_file() {
+            Ok(Some(raw)) => Self::from_json(raw),
+            Ok(None) | Err(_) => Self::default(),
+        }
+    }
+
+    /// The settings in `raw` (a settings.json's JSON). Keys this dove has no
+    /// field for (the page's dotted ids, an older or newer dove's fields)
+    /// stay in `values`, so saving writes them back untouched.
+    pub fn from_json(raw: serde_json::Value) -> Self {
         // Someone who used dove before the first run existed is done with it.
         let first_run_done = crate::first_run::first_run_done(&raw);
         let mut settings: Self = serde_json::from_value(raw).unwrap_or_default();
@@ -310,10 +325,37 @@ impl Settings {
         settings
     }
 
+    /// Write settings.json. While the file there isn't a JSON object (a
+    /// typo made in the editor), nothing is written: saving would replace
+    /// everything in it with defaults.
     pub fn save(&self) -> Result<()> {
-        write_json(&settings_path(), self)
+        read_user_file()?;
+        let saved = write_json(&settings_path(), self);
+        store::forget_user();
+        saved
     }
+}
 
+/// settings.json's JSON: None when there is none yet (or it is blank), an
+/// error when it can't be read or isn't a JSON object.
+fn read_user_file() -> Result<Option<serde_json::Value>> {
+    let path = settings_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(raw) if raw.is_object() => Ok(Some(raw)),
+        Ok(_) => anyhow::bail!("{} isn't a JSON object: fix it, then dove saves again", path.display()),
+        Err(err) => anyhow::bail!("{} isn't valid JSON ({err}): fix it, then dove saves again", path.display()),
+    }
+}
+
+impl Settings {
     /// Install the caret, scroll and typing motion switches as the globals
     /// inputs, editors and scrollables read, and redraw every window. They are
     /// independent of [`Pace`]. Under the lean look (`crate::lean`) all of

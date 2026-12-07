@@ -25,10 +25,6 @@ use crate::{
     theme::{Tokens, with_alpha},
 };
 
-/// From here the ring and its percentage turn yellow: "Context almost
-/// full" is near.
-pub(crate) const ALMOST_FULL: f32 = 0.80;
-
 impl Composer {
     pub(super) fn render_task(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let look = self.task.clone().unwrap_or_default();
@@ -139,7 +135,7 @@ impl Composer {
             }));
         let ring = self.context.map(|context| {
             let used = context.used.clamp(0., 1.);
-            let full = used >= ALMOST_FULL;
+            let full = used >= crate::ai::context_warning();
             let (ring_color, text_color) = if full { (t.yellow, t.yellow) } else { (t.text, t.text_muted) };
             let ring_bounds = self.ring_bounds.clone();
             h_flex()
@@ -240,6 +236,34 @@ impl Composer {
                     cx.emit(ComposerEvent::ModelPicker);
                 }))
         });
+        // The flow the task runs, on the Agents tab's box (39321's "flow
+        // chip"): a pill that opens the flow picker.
+        let flow = look.flow.clone().map(|name| {
+            let bounds = self.flow_bounds.clone();
+            let hover = t.veil(0x1a);
+            h_flex()
+                .id("task-composer-flow")
+                .relative()
+                .flex_none()
+                .gap(px(5.))
+                .pt(px(3.))
+                .pb(px(3.))
+                .pl(px(7.))
+                .pr(px(8.))
+                .rounded(px(6.))
+                .bg(t.veil(0x0f))
+                .cursor_pointer()
+                .hover(move |this| this.bg(hover))
+                // #ff9f0a, the design's orange for flows (the conflict hue).
+                .child(Icon::new(IconName::GitFork).size(px(13.)).text_color(t.git_conflict))
+                .child(div().whitespace_nowrap().text_size(px(12.)).text_color(t.text).child(name))
+                .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
+                .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    cx.emit(ComposerEvent::FlowPicker);
+                }))
+        });
         let listening = self.dictation.is_some();
         let (danger, mic_hover) = (t.red, t.veil(0x0d));
         let mic = div()
@@ -313,6 +337,7 @@ impl Composer {
             .h(px(26.))
             .gap(px(8.))
             .child(switch)
+            .children(flow)
             .children(model)
             .child(div().flex_1())
             .child(mic)

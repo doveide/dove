@@ -98,7 +98,8 @@ impl AgentsPage {
         let working = task.column == Column::Working;
         let banner = match (mark, card.phase) {
             (Mark::Allowed, _) => Some((IconName::Check, t.green, "Allowed · moved from Needs you")),
-            (_, Phase::Planning) if working => Some((IconName::Sparkles, t.purple, "Planning · splitting it into steps")),
+            // Held before it began (the budget), it isn't planning yet.
+            (_, Phase::Planning) if working && card.stall.is_none() => Some((IconName::Sparkles, t.purple, "Planning · splitting it into steps")),
             _ => None,
         };
         let section = self.render_section(card, &t, cx);
@@ -150,6 +151,13 @@ impl AgentsPage {
             })
             .child(self.render_top(card, hovered, &t, cx));
         match card.phase {
+            Phase::Queued => {
+                body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::ai::queue::waiting_label()));
+            }
+            Phase::Planning if working && card.stall.is_some() => {
+                let line = card.stall.as_ref().map(|(stall, _)| format!("Paused · {}", stall.reason())).unwrap_or_default();
+                body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(line));
+            }
             Phase::Answering if working => {
                 let line = match &card.stall {
                     Some((stall, _)) => format!("Paused · {}", stall.reason()),
@@ -481,7 +489,7 @@ impl AgentsPage {
         }
         // Paused on its provider, it can't compact either: 89667's paused
         // cards drop the warning.
-        if task.context >= board::ALMOST_FULL && task.column == Column::Working && card.stall.is_none() {
+        if task.context >= board::almost_full() && task.column == Column::Working && card.stall.is_none() {
             let open = matches!(&self.popup, Some(Popup::Compact { session, .. }) if session.entity_id() == card.id);
             return Some(
                 div()
@@ -718,7 +726,7 @@ impl AgentsPage {
 fn render_foot(card: &Card, t: &Tokens) -> Div {
     let task = &card.task;
     let (done, all) = task.progress();
-    let full = task.context >= board::ALMOST_FULL;
+    let full = task.context >= board::almost_full();
     let color = if full { t.yellow } else { t.text };
     div()
         .flex()

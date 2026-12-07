@@ -13,6 +13,7 @@
 #![recursion_limit = "1024"]
 
 mod actions;
+mod ai;
 mod app_menu;
 mod cli;
 mod agents;
@@ -48,7 +49,6 @@ mod project;
 mod projects;
 mod remote;
 mod settings;
-mod settings_sheet;
 mod shell;
 #[cfg(target_os = "macos")]
 mod shell_env;
@@ -98,6 +98,8 @@ fn folder_argument(path: PathBuf) -> PathBuf {
 
 fn main() {
     env_logger_init();
+    // "Restart now": wait for the dove that started this one to be gone.
+    pages::settings::restart::wait_for_previous();
     // A short-lived copy launched by the desktop forwards the sign-in redirect
     // to the dove waiting for it and exits, without opening a second window.
     if dove_llm::auth::scheme::relay_if_asked() {
@@ -186,7 +188,6 @@ fn main() {
             (projects::model::OpenSet::new(folder.unwrap_or_else(|| fallback.clone())), false)
         }
     };
-    let pace = settings.pace;
     // The crash that ended dove last time, said once in the first window.
     let last_crash = crash::take_last();
 
@@ -206,12 +207,12 @@ fn main() {
             // Every window's Open pull request sheet, likewise.
             pr_flock::init(cx);
             assets::load_fonts(cx);
-            lean::init(settings.lean_look, cx);
-            motion::set_pace(pace, cx);
-            settings.apply_motion(cx);
+            lean::init(settings::store::get("appearance.lean_look", None), cx);
+            motion::apply_pace(cx);
+            motion::apply_motion(cx);
             automation::force_reduced_motion(cx);
             // A stored "System" theme follows the system's light or dark.
-            let theme_id = first_run::theme_choice::startup_theme(settings.theme.as_deref(), cx);
+            let theme_id = theme::preference(cx).resolve(cx.window_appearance());
             theme::init(theme_id, cx);
             // Before any settings sheet: it reads the store when built.
             agents::AgentStore::init(cx);
@@ -220,16 +221,23 @@ fn main() {
             desktop_dock::DesktopDock::init(cx);
             driving::DrivingIndicator::init(cx);
             actions::bind_keys(cx);
-            first_run::keymap::install(settings.keymap, cx);
+            first_run::keymap::install(cx);
             dove_terminal::init(cx);
+            // Before the first window: each opens at the text size.
+            shell::text_size::init(cx);
             projects::init(cx);
             panes::register(cx);
             remote::init(cx);
             live_share::init(cx);
             panes::debug::init(cx);
             panes::file::init(cx);
-            // After every key binding: the menu items show their shortcuts.
+            pages::settings::init(cx);
+            // After every key binding: the user's own shortcuts replace
+            // them, and the menu items show the result.
+            first_run::keymap::install_user_keys(cx);
             app_menu::install(cx);
+            // Settings › Git and GitHub › Check GitHub for new commits.
+            pages::changes::auto_fetch::start(cx);
 
             // A Mac app stays in the Dock with no window open (the main
             // instance; `reopen` opens one again). Elsewhere dove quits.

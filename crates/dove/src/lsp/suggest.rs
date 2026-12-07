@@ -9,10 +9,14 @@ use dove_lsp::lsp_types as lsp;
 use gpui_kit::component::{Rope, input::RopeExt as _};
 use gpui_kit::*;
 
-/// How long typing must pause before the model is asked.
-pub(super) const DEBOUNCE: Duration = Duration::from_millis(600);
-/// The model the app's one-shot AI actions use.
-const ROLE: &str = "runner";
+/// How long typing must pause before the model is asked (Settings ›
+/// Editor › Wait before suggesting).
+pub(super) fn debounce() -> Duration {
+    Duration::from_millis(crate::settings::store::get::<u64>("editor.suggest_delay", None).min(5_000))
+}
+/// The model asked: the one Settings › AI and models gives suggestions, else
+/// the one the app's one-shot AI actions use.
+const ROLE: &str = "suggestions,runner";
 /// Lines of code before and after the cursor the model sees.
 const LINES_BEFORE: usize = 60;
 const LINES_AFTER: usize = 20;
@@ -98,6 +102,10 @@ pub(super) fn clean(answer: &str, after: &str) -> Option<String> {
 /// fails (no model set up, offline) shows nothing.
 pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, cx: &mut App) -> Task<anyhow::Result<lsp::InlineCompletionResponse>> {
     let none = || lsp::InlineCompletionResponse::Array(Vec::new());
+    // Settings › Editor › AI suggestions off: none asked for.
+    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) {
+        return Task::ready(Ok(none()));
+    }
     let source = text.to_string();
     let Some(question) = prompt(&source, offset, language) else {
         return Task::ready(Ok(none()));

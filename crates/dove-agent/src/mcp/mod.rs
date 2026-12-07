@@ -12,6 +12,9 @@ mod tool;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use config::{McpServerConfig, McpTransport, allow_project_server, command_line, load_mcp_configs};
+pub use config::{
+    McpServerConfig, McpTransport, NewServer, allow_project_server, command_line, load_mcp_configs, new_server_config, save_server,
+    set_server_enabled, split_command_line,
+};
 pub use hub::{McpAuth, McpChange, McpHub, McpStatus, McpToolInfo};
 pub use naming::mcp_tool_name;

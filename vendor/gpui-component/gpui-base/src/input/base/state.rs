@@ -574,6 +574,9 @@ pub struct InputBaseState<M: InputModeKind> {
     // and the host's padding above the first line.
     pub(super) gutter_geometry: Option<crate::input::GutterGeometry>,
     pub(super) padding_top: Option<Pixels>,
+    // dove patch (editor settings): room the host keeps right of the code
+    // (the minimap's), added to what the input's size gives.
+    pub(super) padding_right: Option<Pixels>,
     // dove patch (editor gutter): where the host's scrollbar draws its
     // vertical track (its width, and its distance from the right edge), for
     // the overview ruler's marks.
@@ -587,6 +590,12 @@ pub struct InputBaseState<M: InputModeKind> {
     // dove patch (diff line numbers): the number drawn for each buffer line
     // (0 draws none), for a document that is not the file it numbers.
     pub(super) line_number_labels: Option<Rc<[u32]>>,
+    // dove patch (editor settings): line numbers counted from the cursor's
+    // line, which keeps its own number.
+    pub(super) relative_line_numbers: bool,
+    // dove patch (editor settings): whitespace marks only inside the
+    // selections, while whitespace shows at all.
+    pub(super) whitespace_in_selections: bool,
     accessibility: Option<InputAccessibility>,
     /// What paints in place of Base's editor scrollbar, when a consumer
     /// supplies its own.
@@ -1158,10 +1167,13 @@ impl<M: InputModeKind> InputBaseState<M> {
             line_number_text_size: None,
             gutter_geometry: None,
             padding_top: None,
+            padding_right: None,
             scrollbar_track: None,
             bright_line_numbers: None,
             hover_highlight: true,
             line_number_labels: None,
+            relative_line_numbers: false,
+            whitespace_in_selections: false,
             accessibility: None,
             scrollbar_renderer: None,
             diagnostic_popover: None,
@@ -1312,6 +1324,10 @@ impl<M: InputModeKind> InputBaseState<M> {
         // dove patch (editor gutter): the host's top padding wins.
         if let Some(top) = self.padding_top {
             paddings.top = top;
+        }
+        // dove patch (editor settings): the host's room on the right.
+        if let Some(right) = self.padding_right {
+            paddings.right += right;
         }
         self.editor_paddings = paddings;
     }
@@ -1693,6 +1709,26 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn set_show_whitespaces(&mut self, show: bool, _: &mut Window, cx: &mut Context<Self>) {
         self.show_whitespaces = show;
         cx.notify();
+    }
+
+    // dove patch (editor settings)
+    /// Draw the whitespace marks only inside the selections (while
+    /// [`Self::set_show_whitespaces`] is on), or everywhere.
+    pub fn set_whitespace_in_selections(&mut self, only: bool, cx: &mut Context<Self>) {
+        if self.whitespace_in_selections != only {
+            self.whitespace_in_selections = only;
+            cx.notify();
+        }
+    }
+
+    // dove patch (editor settings)
+    /// Number lines by their distance from the cursor's line (which shows
+    /// its own number), or count them from the top.
+    pub fn set_relative_line_numbers(&mut self, relative: bool, cx: &mut Context<Self>) {
+        if self.relative_line_numbers != relative {
+            self.relative_line_numbers = relative;
+            cx.notify();
+        }
     }
 
     /// Empty rows reserved below the last line of content ("scroll
@@ -13789,6 +13825,23 @@ impl InputBaseState<crate::input::EditorMode> {
             self.padding_top = top;
             cx.notify();
         }
+    }
+
+    // dove patch (editor settings)
+    /// Keep `right` free right of the code (wrapping happens before it),
+    /// besides what the input's size gives; `None`: nothing more.
+    pub fn set_padding_right(&mut self, right: Option<Pixels>, cx: &mut Context<Self>) {
+        if self.padding_right != right {
+            self.padding_right = right;
+            cx.notify();
+        }
+    }
+
+    // dove patch (editor settings)
+    /// The scrollable content's size and the viewport's bounds as last laid
+    /// out (for a minimap of the text).
+    pub fn scroll_geometry(&self) -> (gpui::Size<Pixels>, Bounds<Pixels>) {
+        (self.scroll_size, self.input_bounds)
     }
 
     // dove patch (editor gutter)

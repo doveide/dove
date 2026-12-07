@@ -4,11 +4,15 @@
 //! branch chip, the settings gear and the window's buttons. Its empty space
 //! drags the window.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon,
+    Icon, Placement,
     button::{Button, ButtonVariants as _},
     menu::DropdownMenu as _,
     tooltip::{ManagedTooltipExt as _, Tooltip},
@@ -17,8 +21,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{CommandPalette, ShowAgentsView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
-    app_menu,
+    actions::{CommandPalette, OpenSettings, ShowAgentsView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
+    app_menu, lean, motion,
     chrome::top_strip::{caption_buttons, leading_inset, window_moves},
     kit::{self, Segmented, Tone},
     projects::ProjectSwitcher,
@@ -104,6 +108,8 @@ pub struct TopBarInfo {
     pub popups: WeakEntity<ShellPopups>,
     pub anchors: Rc<Anchors>,
     pub open: Option<Popup>,
+    /// The Settings page is shown: the gear stays lifted.
+    pub settings_page: bool,
 }
 
 #[derive(IntoElement)]
@@ -204,14 +210,19 @@ fn project_chip(name: SharedString, letter: SharedString, color: Hsla, open: boo
 
 /// The command field: Ctrl K's home. While the palette is open its input
 /// sits here.
-fn command_field(input: Option<AnyElement>, slot: Slot, t: &Tokens) -> impl IntoElement {
+fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, slot: Slot, t: &Tokens) -> impl IntoElement {
     let open = input.is_some();
     let hover = t.veil(0x12);
     kit::field(t)
         .id("top-bar-field")
         .relative()
-        .flex_none()
+        // A narrow window, or a large text size (the whole window zooms),
+        // takes the room from the field first, down to its search icon;
+        // then from the branch chip.
+        .flex_shrink(100.)
+        .min_w(px(32.))
         .w(FIELD_WIDTH)
+        .overflow_hidden()
         .h(px(30.))
         .pl(px(11.))
         .pr(px(6.))
@@ -224,20 +235,31 @@ fn command_field(input: Option<AnyElement>, slot: Slot, t: &Tokens) -> impl Into
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(probe(slot))
         .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-        .map(|this| match input {
-            Some(input) => this.child(div().flex_1().min_w_0().child(input)),
-            None => this.child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(t.text_muted)
-                    .child(FIELD_PLACEHOLDER),
-            ),
-        })
-        // The design's key chips print in the secondary ink.
-        .child(kit::kbd(concat!(crate::actions::secondary_name!(), " K"), t).text_color(t.text_secondary))
+        // The key chip wraps out of sight (the line clips) once the field
+        // has no room for it whole.
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex_wrap()
+                .items_center()
+                .gap_x(px(9.))
+                .overflow_hidden()
+                .child(match input {
+                    Some(input) => div().flex_1().min_w_0().child(input),
+                    None => div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .text_color(t.text_muted)
+                        .child(FIELD_PLACEHOLDER),
+                })
+                // The design's key chips print in the secondary ink.
+                .when_some(keys, |this, keys| this.child(kit::kbd(keys, t).text_color(t.text_secondary))),
+        )
 }
 
 /// The branch chip: the checked-out branch; it opens the branch menu.
@@ -247,8 +269,10 @@ fn branch_chip(branch: SharedString, slot: Slot, t: &Tokens) -> impl IntoElement
         .id("top-bar-branch")
         .relative()
         .flex()
-        .flex_none()
+        .flex_shrink(1.)
+        .min_w(px(34.))
         .max_w(px(260.))
+        .overflow_hidden()
         .items_center()
         .gap(px(6.))
         .pt(px(4.))
@@ -266,10 +290,59 @@ fn branch_chip(branch: SharedString, slot: Slot, t: &Tokens) -> impl IntoElement
         .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_secondary).child(branch))
 }
 
-/// The settings gear: its menu is everything that isn't about this project.
-fn settings_button(popups: WeakEntity<ShellPopups>, open: bool, slot: Slot, t: &Tokens) -> impl IntoElement {
-    let hover = t.veil(0x0d);
-    div()
+/// How far the gear turns while hovered, and how long the turn takes.
+const SPIN_DEGREES: f32 = 75.;
+const SPIN: Duration = Duration::from_millis(300);
+
+/// The gear's hover turn: where it started from, towards which end, since
+/// when.
+#[derive(Default)]
+struct Spin {
+    hovered: bool,
+    from: f32,
+    since: Option<Instant>,
+}
+
+/// The gear's angle, `elapsed` into a turn of `duration` from `from` to
+/// `to` degrees, eased out (fast, then settling).
+fn spin_angle(from: f32, to: f32, elapsed: Duration, duration: Duration) -> f32 {
+    let progress = if duration.is_zero() { 1. } else { (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.) };
+    let eased = 1. - (1. - progress).powi(3);
+    from + (to - from) * eased
+}
+
+impl Spin {
+    fn angle(&self, duration: Duration) -> f32 {
+        let to = if self.hovered { SPIN_DEGREES } else { 0. };
+        self.since.map_or(to, |since| spin_angle(self.from, to, since.elapsed(), duration))
+    }
+}
+
+/// The settings gear: it opens the quick settings popover. Hovered, it
+/// says so with the full page's shortcut, and turns a little (not under
+/// reduced motion or the lean look).
+fn settings_button(
+    popups: WeakEntity<ShellPopups>,
+    open: bool,
+    page: bool,
+    slot: Slot,
+    t: &Tokens,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    // Hovered, open, or on the Settings page alike: the design's lifted gear.
+    let lifted = t.veil(0x1f);
+    let spin = window.use_keyed_state("top-bar-settings-spin", cx, |_, _| Spin::default());
+    let duration = if lean::is_on(cx) { Duration::ZERO } else { motion::duration(SPIN, cx) };
+    let angle = if duration.is_zero() { 0. } else { spin.read(cx).angle(duration) };
+    let turning = spin.read(cx).since.is_some_and(|since| since.elapsed() < duration);
+    if turning {
+        window.request_animation_frame();
+    }
+    let keys = crate::palette::keys_for(&OpenSettings, cx);
+    // The tooltip takes the button's own hover listener; the turn listens
+    // on a wrapper of the same size.
+    let button = div()
         .id("top-bar-settings")
         .relative()
         .flex()
@@ -279,21 +352,60 @@ fn settings_button(popups: WeakEntity<ShellPopups>, open: bool, slot: Slot, t: &
         .size(px(30.))
         .rounded(px(7.))
         .cursor_pointer()
-        .when(open, |this| this.bg(hover))
-        .hover(move |this| this.bg(hover))
+        .when(open || page, |this| this.bg(lifted))
+        .hover(move |this| this.bg(lifted))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             let _ = popups.update(cx, |popups, cx| popups.toggle(Popup::Settings, window, cx));
         })
-        .when(!open, |this| this.managed_tooltip(|window, cx| Tooltip::new("Settings").build(window, cx)))
+        .when(!open, |this| {
+            this.managed_tooltip_at(Placement::Bottom, move |window, cx| {
+                let keys = keys.clone();
+                Tooltip::element(move |_, cx| {
+                    let t = tokens(cx);
+                    // The design pads this two-line tip 6/10, two pixels
+                    // more than the one-line tips Tooltip draws.
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .py(px(2.))
+                        .px(px(2.))
+                        .line_height(px(15.))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("Quick settings"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("All settings"))
+                                .when_some(keys.clone(), |this, keys| {
+                                    this.child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_secondary).child(keys))
+                                }),
+                        )
+                })
+                .build(window, cx)
+            })
+        })
         .child(probe(slot))
-        .child(Icon::new(IconName::Settings).size(px(19.)).text_color(t.text_secondary))
+        .child(Icon::new(IconName::Settings).size(px(19.)).text_color(t.text_secondary).rotate(radians(angle.to_radians())));
+    div().id("top-bar-settings-turn").flex_none().child(button).on_hover(move |hovered, _, cx| {
+        let hovered = *hovered;
+        spin.update(cx, |spin, cx| {
+            if spin.hovered != hovered {
+                spin.from = spin.angle(duration);
+                spin.hovered = hovered;
+                spin.since = Some(Instant::now());
+                cx.notify();
+            }
+        });
+    })
 }
 
 impl RenderOnce for TopBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
-        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open } = self.info;
+        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open, settings_page } = self.info;
         let selected = view.and_then(|view| ViewTab::ALL.iter().position(|tab| *tab == view));
         let views = ViewTab::ALL.iter().fold(Segmented::new("top-bar-views").large(), |control, tab| {
             let trailing = match tab {
@@ -342,13 +454,34 @@ impl RenderOnce for TopBar {
                         .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(views))
                 })
                 .child(div().flex_1().min_w(px(0.)))
-                .child(command_field(input, field_bounds, &t))
+                .child(command_field(input, crate::palette::keys_for(&CommandPalette, cx), field_bounds, &t))
                 .child(div().flex_1().min_w(px(0.)))
                 .when_some(branch, |this, branch| this.child(branch_chip(branch, anchors.branch.clone(), &t)))
-                .child(settings_button(popups, open == Some(Popup::Settings), anchors.settings.clone(), &t))
+                .child(settings_button(popups, open == Some(Popup::Settings), settings_page, anchors.settings.clone(), &t, window, cx))
                 .when(captions.is_none(), |this| this.pr(px(14.))),
         )
         // The window's buttons sit 10px apart, as the bar's other parts do.
         .children(captions.map(|captions| captions.gap(GAP).pl(GAP)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Not gpui's `test` (the glob brings it): the standard one.
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn the_gear_turns_eased_and_stops_at_the_end() {
+        let turn = Duration::from_millis(300);
+        assert_eq!(spin_angle(0., 75., Duration::ZERO, turn), 0.);
+        assert_eq!(spin_angle(0., 75., Duration::from_millis(900), turn), 75.);
+        // Eased out: past half way at half the time.
+        assert!(spin_angle(0., 75., Duration::from_millis(150), turn) > 37.5);
+        // Leaving mid-turn goes back from where it is.
+        assert_eq!(spin_angle(40., 0., turn, turn), 0.);
+        assert_eq!(spin_angle(40., 0., Duration::ZERO, turn), 40.);
+        // No motion: straight to the end.
+        assert_eq!(spin_angle(0., 75., Duration::ZERO, Duration::ZERO), 75.);
     }
 }

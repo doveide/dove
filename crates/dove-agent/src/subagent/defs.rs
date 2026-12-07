@@ -18,6 +18,13 @@ const BUNDLED: [(&str, &str); 3] = [
     ("reviewer.md", include_str!("agents/reviewer.md")),
 ];
 
+/// The definition dove ships for the agent `name` (`worker`, `runner`,
+/// `reviewer`), as its file reads: what Settings › Agents copies into the
+/// user's own `agents/<name>.md` to edit it.
+pub fn bundled_definition(name: &str) -> Option<&'static str> {
+    BUNDLED.iter().find(|(file, _)| file.strip_suffix(".md") == Some(name)).map(|(_, text)| *text)
+}
+
 /// The definition a `task` item without `agent` runs.
 pub const DEFAULT_AGENT: &str = "worker";
 

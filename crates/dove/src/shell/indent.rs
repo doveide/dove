@@ -179,8 +179,9 @@ struct Picked {
 
 impl Global for Picked {}
 
-/// The indentation `file` uses: what you picked, else what its text uses,
-/// else four spaces.
+/// The indentation `file` uses: what you picked, else its `.editorconfig`'s,
+/// else what its text uses, else Settings › Editor's (see
+/// `panes::file::prefs::indent`).
 pub fn indent_of(file: &FilePanel, cx: &App) -> Indent {
     if let Some(indent) = cx.try_global::<Picked>().and_then(|picked| picked.indent.get(file.path())) {
         return *indent;
@@ -188,18 +189,19 @@ pub fn indent_of(file: &FilePanel, cx: &App) -> Indent {
     let text = file.editor().read(cx).text();
     // Read again only when the text's length changed: the status bar asks
     // every frame.
-    DETECTED.with(|detected| {
+    let detected = DETECTED.with(|detected| {
         let mut detected = detected.borrow_mut();
         let len = text.len();
         if let Some((known, indent)) = detected.get(file.path())
             && *known == len
         {
-            return indent.unwrap_or_default();
+            return *indent;
         }
         let indent = detect(&text.to_string());
         detected.insert(file.path().to_path_buf(), (len, indent));
-        indent.unwrap_or_default()
-    })
+        indent
+    });
+    crate::panes::file::prefs::indent(file.path(), Some(&file.project_root(cx)), detected)
 }
 
 thread_local! {

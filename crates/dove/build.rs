@@ -6,7 +6,87 @@ fn rev_parse(args: &[&str]) -> Option<String> {
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Every package dove is built from (its normal and build dependencies,
+/// for this target, other than the workspace's own crates), with its
+/// version and license, from `cargo metadata`, for Settings › About Dove ›
+/// Licenses: `$OUT_DIR/licenses.rs` holds `PACKAGES: &[(name, version,
+/// license)]`, sorted by name. Empty when cargo can't say.
+fn write_licenses() {
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("licenses.rs");
+    println!("cargo:rerun-if-changed=../../Cargo.lock");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let manifest = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let output = Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--offline", "--filter-platform", &target, "--manifest-path"])
+        .arg(&manifest)
+        .output();
+    let mut packages: Vec<(String, String, String)> = Vec::new();
+    match output {
+        Ok(output) if output.status.success() => match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+            Ok(meta) => packages = dependencies(&meta),
+            Err(err) => println!("cargo:warning=licenses: cargo metadata's output didn't parse: {err}"),
+        },
+        Ok(output) => println!("cargo:warning=licenses: cargo metadata failed: {}", String::from_utf8_lossy(&output.stderr).trim()),
+        Err(err) => println!("cargo:warning=licenses: could not run cargo metadata: {err}"),
+    }
+    let mut code = String::from("pub const PACKAGES: &[(&str, &str, &str)] = &[\n");
+    for (name, version, license) in &packages {
+        code.push_str(&format!("    ({name:?}, {version:?}, {license:?}),\n"));
+    }
+    code.push_str("];\n");
+    std::fs::write(&out, code).expect("writing licenses.rs");
+}
+
+/// The packages the `dove` package depends on, other than the workspace's.
+fn dependencies(meta: &serde_json::Value) -> Vec<(String, String, String)> {
+    use std::collections::{BTreeSet, HashMap};
+    let packages: HashMap<&str, &serde_json::Value> = meta["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|package| Some((package["id"].as_str()?, package)))
+        .collect();
+    let nodes: HashMap<&str, &serde_json::Value> = meta["resolve"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| Some((node["id"].as_str()?, node)))
+        .collect();
+    let members: BTreeSet<&str> = meta["workspace_members"].as_array().into_iter().flatten().filter_map(|id| id.as_str()).collect();
+    let Some(root) = packages.values().find(|package| package["name"] == "dove").and_then(|package| package["id"].as_str()) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::from([root]);
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        for dep in nodes.get(id).and_then(|node| node["deps"].as_array()).into_iter().flatten() {
+            let used = dep["dep_kinds"].as_array().into_iter().flatten().any(|kind| kind["kind"] != "dev");
+            if let Some(pkg) = dep["pkg"].as_str().filter(|_| used)
+                && seen.insert(pkg)
+            {
+                stack.push(pkg);
+            }
+        }
+    }
+    let mut out: Vec<(String, String, String)> = seen
+        .into_iter()
+        .filter(|id| !members.contains(id))
+        .filter_map(|id| packages.get(id))
+        .map(|package| {
+            let text = |key: &str| package[key].as_str().unwrap_or_default().to_string();
+            let license = package["license"].as_str().map_or_else(|| "see its source".to_string(), str::to_string);
+            (text("name"), text("version"), license)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn main() {
+    write_licenses();
     println!("cargo:rerun-if-changed=../../assets/brand/dove-dark.ico");
     // The commit dove was built from, for crash logs (src/crash.rs). HEAD's
     // reflog changes with every commit and checkout of this worktree.

@@ -1012,7 +1012,14 @@ impl ProblemsPanel {
             .w_full()
             .px(px(8.))
             .pb(px(1.))
-            .child(body.on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.set_hovered(ix, *hovered, cx))))
+            // The row's hover on a box of its own: a problem row's tooltip
+            // already holds the row's one hover listener.
+            .child(
+                div()
+                    .id(("problems-hover", ix))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| this.set_hovered(ix, *hovered, cx)))
+                    .child(body),
+            )
             .into_any_element()
     }
 
