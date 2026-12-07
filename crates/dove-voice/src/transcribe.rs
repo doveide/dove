@@ -1,4 +1,4 @@
-//! whisper.cpp transcription of the 16 kHz mono buffer.
+//! whisper.cpp transcription of a 16 kHz mono buffer.
 
 use crate::level::{SILENCE_RMS, peak_rms};
 use crate::SAMPLE_RATE;
@@ -10,6 +10,21 @@ use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperError, Whi
 const MIN_SAMPLES: usize = SAMPLE_RATE as usize * 11 / 10;
 /// The window for the silence gate (30 ms).
 const GATE_WINDOW: usize = SAMPLE_RATE as usize * 3 / 100;
+/// whisper's encoder covers its 30 s window in 1500 positions, one per 20 ms
+/// (320 samples).
+const FULL_AUDIO_CTX: usize = 1500;
+
+/// How [`Transcriber::transcribe`] decodes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Pass<'a> {
+    /// A partial: encode only as much of whisper's 30 s window as the audio
+    /// fills, several times faster on short audio. It changes a word now and
+    /// then ("ask" became "asked"), so final text keeps the full window.
+    pub(crate) partial: bool,
+    /// The text just before this audio (the previous chunk's), so wording
+    /// carries across the cut.
+    pub(crate) prompt: &'a str,
+}
 
 pub(crate) struct Transcriber {
     state: WhisperState,
@@ -25,18 +40,25 @@ impl Transcriber {
     }
 
     /// The text spoken in `audio` (16 kHz mono), or `None` if `abort`
-    /// returned true while whisper ran.
-    pub(crate) fn transcribe(&mut self, audio: &[f32], abort: &dyn Fn() -> bool) -> Result<Option<String>, WhisperError> {
-        // Silence makes whisper hallucinate ("Thank you.", "you"): skip it.
-        if peak_rms(audio, GATE_WINDOW) < SILENCE_RMS {
-            return Ok(Some(String::new()));
-        }
+    /// returned true while whisper ran. Silence isn't skipped here: whisper
+    /// makes words up from it ("Thank you.", "you"), so callers trim it off
+    /// first (the VAD) or skip it ([`silent`]).
+    pub(crate) fn transcribe(
+        &mut self,
+        audio: &[f32],
+        pass: &Pass,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, WhisperError> {
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_n_threads(self.threads);
         params.set_language(Some("en"));
         params.set_no_timestamps(true);
-        // Every pass sees the whole buffer, so no carried-over prompt.
+        // Nothing carried over from an earlier pass on this state: the text
+        // before this audio comes in as the prompt.
         params.set_no_context(true);
+        if !pass.prompt.is_empty() {
+            params.set_initial_prompt(&pass.prompt.replace('\0', ""));
+        }
         params.set_print_special(false);
         params.set_print_progress(false);
         params.set_print_realtime(false);
@@ -55,6 +77,9 @@ impl Transcriber {
         } else {
             audio
         };
+        if pass.partial {
+            params.set_audio_ctx(audio_ctx(input.len()) as i32);
+        }
         let result = self.state.full(params, input);
         if abort() {
             return Ok(None);
@@ -66,6 +91,16 @@ impl Transcriber {
         }
         Ok(Some(clean(&text)))
     }
+}
+
+/// The encoder positions `samples` fill, with some margin, up to the full window.
+fn audio_ctx(samples: usize) -> usize {
+    (samples / 320 + 64).min(FULL_AUDIO_CTX)
+}
+
+/// No speech in `audio` by its loudness: the gate when there's no VAD.
+pub(crate) fn silent(audio: &[f32]) -> bool {
+    peak_rms(audio, GATE_WINDOW) < SILENCE_RMS
 }
 
 unsafe extern "C" fn abort_trampoline(data: *mut c_void) -> bool {
@@ -107,5 +142,13 @@ mod tests {
         assert_eq!(clean(" *cough* Okay,  so\n the plan"), "Okay, so the plan");
         assert_eq!(clean(" ♪ la la ♪ [Music]"), "la la");
         assert_eq!(clean(" And so, my fellow Americans"), "And so, my fellow Americans");
+    }
+
+    #[test]
+    fn a_partial_encodes_what_the_audio_fills() {
+        assert_eq!(audio_ctx(MIN_SAMPLES), 55 + 64);
+        assert_eq!(audio_ctx(10 * SAMPLE_RATE as usize), 500 + 64);
+        assert_eq!(audio_ctx(29 * SAMPLE_RATE as usize), FULL_AUDIO_CTX);
+        assert_eq!(audio_ctx(120 * SAMPLE_RATE as usize), FULL_AUDIO_CTX);
     }
 }

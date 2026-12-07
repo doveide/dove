@@ -390,7 +390,11 @@ impl Composer {
                 InputEvent::PressEnter { shift: false, secondary } => {
                     this.key(if *secondary { Key::CtrlEnter } else { Key::Enter }, window, cx);
                 }
-                InputEvent::Focus => cx.emit(ComposerEvent::Focused(true)),
+                InputEvent::Focus => {
+                    // Dictation may follow: load the speech model if it was used before.
+                    voice::service(cx).warm_up();
+                    cx.emit(ComposerEvent::Focused(true));
+                }
                 // Dictating moves the keys to the composer's own handle.
                 InputEvent::Blur if this.dictation.is_none() => cx.emit(ComposerEvent::Focused(false)),
                 _ => {}

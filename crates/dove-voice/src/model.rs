@@ -1,10 +1,11 @@
-//! The speech model on disk: downloaded once into the models directory,
+//! The speech models on disk: downloaded once into the models directory,
 //! resumable through a `.part` file, and verified by SHA-256 before use.
 
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// A model file and where to get it.
@@ -25,8 +26,19 @@ pub(crate) const BASE_EN: ModelSpec<'static> = ModelSpec {
     sha256: "a03779c86df3323075f5e796cb2ce5029f00ec8869eee3fdfb897afe36c6d002",
 };
 
+/// whisper.cpp's Silero voice activity detector (ggml), from the
+/// ggml-org/whisper-vad Hugging Face repository.
+pub(crate) const SILERO_VAD: ModelSpec<'static> = ModelSpec {
+    file_name: "ggml-silero-v5.1.2.bin",
+    url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin",
+    size: 885_098,
+    sha256: "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+};
+
 /// How often download progress is reported.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a download waiting for another one's lock checks back.
+const LOCK_POLL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum DownloadError {
@@ -39,7 +51,9 @@ pub(crate) enum DownloadError {
 ///
 /// `progress` gets `(done, total)` bytes as the download advances; `cancelled`
 /// is polled between reads. A failed or cancelled download leaves its `.part`
-/// file behind, and the next call resumes from it.
+/// file behind, and the next call resumes from it. One download of a file at
+/// a time: another call (another process, or the tests) waits for it on a
+/// `.lock` file, then uses what it downloaded.
 pub(crate) fn ensure(
     spec: &ModelSpec,
     dir: &Path,
@@ -47,13 +61,18 @@ pub(crate) fn ensure(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<PathBuf, DownloadError> {
     let path = dir.join(spec.file_name);
+    if let Some(path) = present(spec, dir) {
+        return Ok(path);
+    }
+    fs::create_dir_all(dir).map_err(|e| failed(spec, &format!("couldn't create {}", dir.display()), e))?;
+    let _lock = lock(spec, &dir.join(format!("{}.lock", spec.file_name)), cancelled)?;
     match fs::metadata(&path) {
+        // Downloaded while this call waited for the lock.
         Ok(meta) if meta.len() == spec.size => return Ok(path),
         // A different size is a stale or foreign file: replace it.
         Ok(_) => fs::remove_file(&path).map_err(|e| failed(spec, "couldn't replace the old model file", e))?,
         Err(_) => {},
     }
-    fs::create_dir_all(dir).map_err(|e| failed(spec, &format!("couldn't create {}", dir.display()), e))?;
     let part = dir.join(format!("{}.part", spec.file_name));
     download(spec, &part, progress, cancelled)?;
     let digest = sha256_hex(&part).map_err(|e| failed(spec, "couldn't read the download back", e))?;
@@ -65,6 +84,35 @@ pub(crate) fn ensure(
     }
     fs::rename(&part, &path).map_err(|e| failed(spec, "couldn't move the model into place", e))?;
     Ok(path)
+}
+
+/// The path of `spec` in `dir` if it is there (the right size), without
+/// downloading anything.
+pub(crate) fn present(spec: &ModelSpec, dir: &Path) -> Option<PathBuf> {
+    let path = dir.join(spec.file_name);
+    fs::metadata(&path).is_ok_and(|meta| meta.len() == spec.size).then_some(path)
+}
+
+/// Hold `path` locked until the returned file is dropped, waiting while
+/// someone else holds it (`cancelled` is polled meanwhile).
+fn lock(spec: &ModelSpec, path: &Path, cancelled: &dyn Fn() -> bool) -> Result<File, DownloadError> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|e| failed(spec, &format!("couldn't create {}", path.display()), e))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {},
+            Err(TryLockError::Error(e)) => return Err(failed(spec, &format!("couldn't lock {}", path.display()), e)),
+        }
+        if cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        thread::sleep(LOCK_POLL);
+    }
 }
 
 /// Bring `part` to `spec.size` bytes, continuing from what it already holds.
@@ -389,6 +437,40 @@ mod tests {
         let path = ensure(&spec_for(&server, &data, &sha), dir.path(), &mut |_, _| {}, &never).unwrap();
         assert_eq!(fs::read(&path).unwrap(), *data);
         assert!(server.ranges.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_calls_download_once() {
+        let data = content(2 * 1024 * 1024);
+        let server = serve(data.clone(), Behaviour::Ranges);
+        let sha = hex(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = thread::scope(|scope| {
+            let calls: Vec<_> = (0..3)
+                .map(|_| scope.spawn(|| ensure(&spec_for(&server, &data, &sha), dir.path(), &mut |_, _| {}, &never)))
+                .collect();
+            calls.into_iter().map(|call| call.join().unwrap().unwrap()).collect()
+        });
+        for path in &paths {
+            assert_eq!(fs::read(path).unwrap(), *data);
+        }
+        assert_eq!(*server.ranges.lock().unwrap(), [None], "one request, not one each");
+    }
+
+    #[test]
+    fn waiting_for_the_lock_can_be_cancelled() {
+        let data = content(1000);
+        let server = serve(data.clone(), Behaviour::Ranges);
+        let sha = hex(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let spec = spec_for(&server, &data, &sha);
+        let held = lock(&spec, &dir.path().join("model.bin.lock"), &never).unwrap();
+        let polls = AtomicUsize::new(0);
+        let error = ensure(&spec, dir.path(), &mut |_, _| {}, &|| polls.fetch_add(1, Ordering::SeqCst) >= 2);
+        assert_eq!(error, Err(DownloadError::Cancelled));
+        assert!(server.ranges.lock().unwrap().is_empty());
+        drop(held);
+        assert!(ensure(&spec, dir.path(), &mut |_, _| {}, &never).is_ok());
     }
 
     #[test]

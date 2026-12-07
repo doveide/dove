@@ -1,36 +1,53 @@
 //! Voice input for dove: the default microphone (cpal), transcribed locally by
-//! whisper.cpp (whisper-rs) on the CPU.
+//! whisper.cpp (whisper-rs), on the GPU on Apple Silicon (Metal), else on the
+//! CPU.
 //!
 //! [`Voice::start`] begins a [`VoiceStream`]: recording starts at once, the
-//! model (ggml `base.en`) is downloaded into the models directory on first
-//! use and verified by SHA-256, then the growing recording is re-transcribed
-//! about every 700 ms ([`VoiceEvent::Partial`]). [`VoiceStream::stop`] ends
-//! the recording and transcribes all of it once more ([`VoiceEvent::Final`]);
-//! [`VoiceStream::cancel`] throws everything away. After the first download
-//! it works offline.
+//! models (ggml `base.en` and the Silero VAD) are downloaded into the models
+//! directory on first use and verified by SHA-256. The recording is cut into
+//! chunks at pauses in the speech: each chunk is decoded once when it ends
+//! and its text kept, and about every 700 ms the open chunk is decoded again
+//! for a [`VoiceEvent::Partial`]. [`VoiceStream::stop`] ends the recording
+//! and decodes the open chunk once more, in full ([`VoiceEvent::Final`]), so
+//! the wait after stopping doesn't grow with the recording.
+//! [`VoiceStream::cancel`] throws everything away. Without the VAD (it
+//! couldn't be downloaded or failed), the whole recording is decoded on each
+//! pass instead. After the first download it works offline.
+//!
+//! The model stays loaded between recordings and is unloaded after
+//! [`IDLE_UNLOAD`] unused; [`Voice::warm_up`] loads it ahead of a recording.
 
 mod capture;
 mod level;
 mod model;
 mod resample;
 mod transcribe;
+mod vad;
 
-use model::{BASE_EN, DownloadError};
+use model::{BASE_EN, DownloadError, SILERO_VAD};
 use smol::channel::{Receiver, Sender};
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
-use transcribe::Transcriber;
-use whisper_rs::{WhisperContext, WhisperContextParameters};
+use transcribe::{Pass, Transcriber};
+use vad::Vad;
+use whisper_rs::{WhisperContext, WhisperContextParameters, WhisperError};
 
 /// whisper's input rate: everything is resampled to 16 kHz mono.
 pub(crate) const SAMPLE_RATE: u32 = 16_000;
-/// How often the growing recording is re-transcribed.
+/// How often the open chunk is decoded again.
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(700);
 /// No partial until there's this much audio (0.3 s).
 const MIN_PARTIAL_SAMPLES: usize = SAMPLE_RATE as usize * 3 / 10;
+/// How long the model stays loaded unused (`base.en` holds about 150 MB).
+pub const IDLE_UNLOAD: Duration = Duration::from_secs(10 * 60);
+/// whisper.cpp on the GPU where it is built with one (Metal on Apple
+/// Silicon), with flash attention: faster on the GPU, but slower than plain
+/// attention on the CPU over the full window (`examples/bench.rs`).
+const GPU: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VoiceEvent {
@@ -56,14 +73,34 @@ pub struct Voice {
 
 struct Inner {
     models_dir: PathBuf,
-    /// Loaded on first use, then kept for later recordings.
-    model: Mutex<Option<Arc<WhisperContext>>>,
+    loaded: Mutex<Loaded>,
+    /// A [`Voice::warm_up`] is loading the model.
+    warming: AtomicBool,
+    /// [`IDLE_UNLOAD`], shorter in tests.
+    idle_unload: Duration,
+}
+
+/// What stays loaded between recordings.
+struct Loaded {
+    /// Loaded on first use (or by [`Voice::warm_up`]), unloaded when idle.
+    model: Option<Arc<WhisperContext>>,
+    /// The VAD, while no recording holds it.
+    vad: Option<Vad>,
+    /// When a recording last let go of the model, or it was loaded.
+    last_used: Instant,
+    /// [`watch_idle`] is running.
+    watched: bool,
 }
 
 impl Voice {
-    /// Voice input keeping its speech model in `models_dir`.
+    /// Voice input keeping its speech models in `models_dir`.
     pub fn new(models_dir: PathBuf) -> Self {
-        Self { inner: Arc::new(Inner { models_dir, model: Mutex::new(None) }) }
+        Self::with_idle_unload(models_dir, IDLE_UNLOAD)
+    }
+
+    fn with_idle_unload(models_dir: PathBuf, idle_unload: Duration) -> Self {
+        let loaded = Loaded { model: None, vad: None, last_used: Instant::now(), watched: false };
+        Self { inner: Arc::new(Inner { models_dir, loaded: Mutex::new(loaded), warming: AtomicBool::new(false), idle_unload }) }
     }
 
     /// Start recording from the default microphone. Failures from then on
@@ -81,10 +118,54 @@ impl Voice {
         Ok(VoiceStream { events, control })
     }
 
+    /// Load the speech model in the background, so the next [`start`] doesn't
+    /// wait for it: a load takes a moment, and the first one after an update
+    /// compiles the GPU's shaders, which can take seconds. Call it when voice
+    /// input is about to be used. Does nothing if the model is loaded or
+    /// loading, or was never downloaded: it never downloads.
+    ///
+    /// [`start`]: Voice::start
+    pub fn warm_up(&self) {
+        if self.loaded().model.is_some() || model::present(&BASE_EN, &self.inner.models_dir).is_none() {
+            return;
+        }
+        if self.inner.warming.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let voice = self.clone();
+        let spawned = thread::Builder::new().name("dove-voice-warm-up".into()).spawn(move || {
+            let (events, _) = smol::channel::unbounded();
+            match voice.model(&Control::default(), &events) {
+                Ok(model) => {
+                    // The first pass sets up the GPU's kernels: get it done on
+                    // a second of silence.
+                    let warmed = Transcriber::new(&model).and_then(|mut transcriber| {
+                        let silence = [0.0; SAMPLE_RATE as usize];
+                        transcriber.transcribe(&silence, &Pass { partial: true, prompt: "" }, &|| false)
+                    });
+                    if let Err(e) = warmed {
+                        log::warn!("voice: warming up the speech model failed: {e}");
+                    }
+                },
+                Err(DownloadError::Failed(message)) => log::warn!("voice: warming up the speech model failed: {message}"),
+                Err(DownloadError::Cancelled) => {},
+            }
+            voice.inner.warming.store(false, Ordering::SeqCst);
+        });
+        if let Err(e) = spawned {
+            self.inner.warming.store(false, Ordering::SeqCst);
+            log::warn!("voice: couldn't start warming up the speech model: {e}");
+        }
+    }
+
+    fn loaded(&self) -> MutexGuard<'_, Loaded> {
+        self.inner.loaded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The loaded model, downloading and loading it first if needed.
     fn model(&self, control: &Control, events: &Sender<VoiceEvent>) -> Result<Arc<WhisperContext>, DownloadError> {
-        let mut slot = self.inner.model.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(model) = slot.as_ref() {
+        let mut loaded = self.loaded();
+        if let Some(model) = loaded.model.as_ref() {
             return Ok(model.clone());
         }
         let path = model::ensure(
@@ -96,15 +177,83 @@ impl Voice {
             &|| control.state() == ENDED,
         )?;
         whisper_rs::install_logging_hooks();
-        let params = WhisperContextParameters { use_gpu: false, ..Default::default() };
+        let params = WhisperContextParameters { use_gpu: GPU, flash_attn: GPU, ..Default::default() };
+        let started = Instant::now();
         let context = WhisperContext::new_with_params(&path, params).map_err(|e| {
             // Right size but unreadable: download it afresh next time.
             let _ = std::fs::remove_file(&path);
             DownloadError::Failed(format!("The speech model couldn't be loaded ({e}). It will be downloaded again next time."))
         })?;
+        log::info!("voice: loaded the speech model in {:?}", started.elapsed());
         let model = Arc::new(context);
-        *slot = Some(model.clone());
+        loaded.model = Some(model.clone());
+        loaded.last_used = Instant::now();
+        if !loaded.watched {
+            let inner = Arc::downgrade(&self.inner);
+            match thread::Builder::new().name("dove-voice-idle".into()).spawn(move || watch_idle(inner)) {
+                Ok(_) => loaded.watched = true,
+                Err(e) => log::warn!("voice: couldn't start the idle unloader: {e}"),
+            }
+        }
         Ok(model)
+    }
+
+    /// The VAD, downloading its model (under 1 MB) on first use; `None` if it
+    /// can't be had, and recordings are then decoded whole.
+    fn vad(&self, control: &Control) -> Option<Vad> {
+        if let Some(vad) = self.loaded().vad.take() {
+            return Some(vad);
+        }
+        let path = match model::ensure(&SILERO_VAD, &self.inner.models_dir, &mut |_, _| {}, &|| control.state() == ENDED) {
+            Ok(path) => path,
+            Err(DownloadError::Cancelled) => return None,
+            Err(DownloadError::Failed(message)) => {
+                log::warn!("voice: no VAD, decoding whole recordings: {message}");
+                return None;
+            },
+        };
+        Vad::new(&path)
+            .inspect_err(|e| {
+                log::warn!("voice: the VAD couldn't be loaded, decoding whole recordings: {e}");
+                // Right size but unreadable: download it afresh next time.
+                let _ = std::fs::remove_file(&path);
+            })
+            .ok()
+    }
+
+    /// A recording is done with the model: keep its VAD for the next one, and
+    /// start the idle clock.
+    fn release(&self, vad: Option<Vad>) {
+        let mut loaded = self.loaded();
+        if vad.is_some() {
+            loaded.vad = vad;
+        }
+        loaded.last_used = Instant::now();
+    }
+}
+
+/// Unload the model once no recording has used it for `idle_unload`. Ends
+/// with the unload, or once the last [`Voice`] is gone.
+fn watch_idle(inner: Weak<Inner>) {
+    loop {
+        let Some(strong) = inner.upgrade() else { return };
+        let wait = {
+            let mut loaded = strong.loaded.lock().unwrap_or_else(|e| e.into_inner());
+            // A recording holds a reference while it runs.
+            let in_use = loaded.model.as_ref().is_some_and(|model| Arc::strong_count(model) > 1);
+            let idle = loaded.last_used.elapsed();
+            if loaded.model.is_none() || (!in_use && idle >= strong.idle_unload) {
+                if loaded.model.take().is_some() {
+                    log::info!("voice: unloaded the speech model after {idle:?} unused");
+                }
+                loaded.vad = None;
+                loaded.watched = false;
+                return;
+            }
+            if in_use { strong.idle_unload } else { strong.idle_unload - idle }
+        };
+        drop(strong);
+        thread::sleep(wait);
     }
 }
 
@@ -128,7 +277,7 @@ impl VoiceStream {
         self.events.clone()
     }
 
-    /// Stop recording: the whole recording is transcribed once more and
+    /// Stop recording: what's left of it is transcribed and the whole text
     /// arrives as [`VoiceEvent::Final`].
     pub fn stop(&self) {
         self.control.request(STOPPING);
@@ -201,7 +350,7 @@ impl Control {
     }
 }
 
-/// The session thread: record, load the model, stream partials, then the final.
+/// The session thread: record, load the models, stream partials, then the final.
 fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
     let audio = Arc::new(Mutex::new(Vec::new()));
     let capture = match capture::start(audio.clone(), events.clone(), control.clone()) {
@@ -211,7 +360,7 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
             return;
         },
     };
-    // The microphone records while the model downloads and loads.
+    // The microphone records while the models download and load.
     let model = match voice.model(&control, &events) {
         Ok(model) => model,
         Err(DownloadError::Cancelled) => return end_failed(&control, &events),
@@ -220,14 +369,17 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
             return;
         },
     };
+    let mut vad = voice.vad(&control);
     let mut transcriber = match Transcriber::new(&model) {
         Ok(transcriber) => transcriber,
         Err(e) => {
+            voice.release(vad);
             let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition couldn't start: {e}.")));
             return;
         },
     };
-    let text = transcribe_stream(&mut transcriber, &audio, &control, &events, move || drop(capture));
+    let text = transcribe_stream(&mut transcriber, vad.as_mut(), &audio, &control, &events, move || drop(capture));
+    voice.release(vad);
     match text {
         Some(text) => {
             let _ = events.try_send(VoiceEvent::Final(text));
@@ -239,23 +391,33 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
 /// Partials every [`PARTIAL_INTERVAL`] while recording, then the final text of
 /// the whole recording once stopped (after `stop_recording`); `None` if the
 /// session ended (cancelled or failed) or whisper failed (already reported).
+///
+/// With a `vad` the recording is decoded in [`Chunks`]; without one, or if
+/// that fails, the whole recording on each pass.
 fn transcribe_stream(
     transcriber: &mut Transcriber,
+    vad: Option<&mut Vad>,
     audio: &Mutex<Vec<f32>>,
     control: &Control,
     events: &Sender<VoiceEvent>,
     stop_recording: impl FnOnce(),
 ) -> Option<String> {
-    let snapshot = || audio.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut chunks = vad.map(Chunks::new);
     let mut transcribed = 0;
     let mut last = String::new();
     while control.state() == RUNNING {
         let started = Instant::now();
-        let buffer = snapshot();
-        if buffer.len() >= MIN_PARTIAL_SAMPLES && buffer.len() > transcribed {
-            match transcriber.transcribe(&buffer, &|| control.state() != RUNNING) {
+        let from = chunks.as_ref().map_or(0, |chunks| chunks.start);
+        let open = snapshot(audio, from);
+        let heard = from + open.len();
+        if heard >= MIN_PARTIAL_SAMPLES && heard > transcribed {
+            let partial = match chunks.as_mut() {
+                Some(chunks) => chunks.partial(transcriber, &open, control),
+                None => transcribe_whole(transcriber, &open, true, &|| control.state() != RUNNING),
+            };
+            match partial {
                 Ok(Some(text)) => {
-                    transcribed = buffer.len();
+                    transcribed = heard;
                     if text != last {
                         let _ = events.try_send(VoiceEvent::Partial(text.clone()));
                         last = text;
@@ -263,6 +425,10 @@ fn transcribe_stream(
                 },
                 // Stopped or ended mid-pass: the loop condition decides.
                 Ok(None) => {},
+                Err(e) if chunks.is_some() => {
+                    log::warn!("voice: decoding in chunks failed, decoding the whole recording instead: {e}");
+                    chunks = None;
+                },
                 Err(e) => {
                     let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition failed: {e}.")));
                     return None;
@@ -276,12 +442,124 @@ fn transcribe_stream(
     }
     stop_recording();
     let buffer = std::mem::take(&mut *audio.lock().unwrap_or_else(|e| e.into_inner()));
-    match transcriber.transcribe(&buffer, &|| control.state() == ENDED) {
+    let ended = || control.state() == ENDED;
+    if let Some(chunks) = chunks.as_mut() {
+        let open = &buffer[chunks.start.min(buffer.len())..];
+        match chunks.finish(transcriber, open, &ended) {
+            Ok(text) => return text,
+            Err(e) => log::warn!("voice: decoding in chunks failed, decoding the whole recording instead: {e}"),
+        }
+    }
+    match transcribe_whole(transcriber, &buffer, false, &ended) {
         Ok(text) => text,
         Err(e) => {
             let _ = events.try_send(VoiceEvent::Error(format!("Speech recognition failed: {e}.")));
             None
         },
+    }
+}
+
+/// The recording from sample `from` on.
+fn snapshot(audio: &Mutex<Vec<f32>>, from: usize) -> Vec<f32> {
+    let audio = audio.lock().unwrap_or_else(|e| e.into_inner());
+    audio[from.min(audio.len())..].to_vec()
+}
+
+/// One pass over all of `audio`, for when there's no VAD: the loudness gate
+/// stands in for it.
+fn transcribe_whole(
+    transcriber: &mut Transcriber,
+    audio: &[f32],
+    partial: bool,
+    abort: &dyn Fn() -> bool,
+) -> Result<Option<String>, WhisperError> {
+    if transcribe::silent(audio) {
+        return Ok(Some(String::new()));
+    }
+    transcriber.transcribe(audio, &Pass { partial, prompt: "" }, abort)
+}
+
+/// A recording cut into chunks at pauses ([`vad::cut`]): each chunk is decoded
+/// once, when it ends, and its text kept, so a pass only covers the open
+/// chunk and its cost doesn't grow with the recording.
+struct Chunks<'v> {
+    vad: &'v mut Vad,
+    /// Where the open chunk starts in the recording.
+    start: usize,
+    /// The text of the chunks before it (those with any).
+    kept: Vec<String>,
+}
+
+impl<'v> Chunks<'v> {
+    fn new(vad: &'v mut Vad) -> Self {
+        Self { vad, start: 0, kept: Vec::new() }
+    }
+
+    /// Everything heard so far: the kept chunks and the open chunk's `open`.
+    fn text(&self, open: &str) -> String {
+        let open = Some(open).filter(|open| !open.is_empty());
+        self.kept.iter().map(String::as_str).chain(open).collect::<Vec<_>>().join(" ")
+    }
+
+    /// The open chunk's text so far: chunks that ended since the last pass are
+    /// decoded and kept, then what's left is decoded quickly ([`Pass::partial`]).
+    /// `open` is the recording from [`start`](Self::start) on.
+    fn partial(&mut self, transcriber: &mut Transcriber, open: &[f32], control: &Control) -> Result<Option<String>, WhisperError> {
+        // Ended chunks are needed for the final too: only a cancel stops them.
+        let Some((taken, speech)) = self.commit(transcriber, open, 0, &|| control.state() == ENDED)? else { return Ok(None) };
+        let text = self.decode(transcriber, &open[taken..], &speech, true, &|| control.state() != RUNNING)?;
+        Ok(text.map(|text| self.text(&text)))
+    }
+
+    /// The whole text once the recording is over: what's left of it decoded
+    /// in full, in one pass unless it's longer than a chunk.
+    fn finish(&mut self, transcriber: &mut Transcriber, open: &[f32], abort: &dyn Fn() -> bool) -> Result<Option<String>, WhisperError> {
+        let Some((taken, speech)) = self.commit(transcriber, open, vad::MAX_CHUNK, abort)? else { return Ok(None) };
+        let text = self.decode(transcriber, &open[taken..], &speech, false, abort)?;
+        Ok(text.map(|text| self.text(&text)))
+    }
+
+    /// Decode and keep each chunk of `open` that [`vad::cut`] ends, while more
+    /// than `keep_open` samples are left. Returns how many samples the kept
+    /// chunks took and the speech in the rest, or `None` if aborted.
+    #[allow(clippy::type_complexity)]
+    fn commit(
+        &mut self,
+        transcriber: &mut Transcriber,
+        open: &[f32],
+        keep_open: usize,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<(usize, Vec<Range<usize>>)>, WhisperError> {
+        let mut taken = 0;
+        loop {
+            let rest = &open[taken..];
+            let speech = self.vad.speech(rest)?;
+            let end = match vad::cut(&speech, rest.len()) {
+                Some(end) if rest.len() > keep_open => end,
+                _ => return Ok(Some((taken, speech))),
+            };
+            let Some(text) = self.decode(transcriber, &rest[..end], &speech, false, abort)? else { return Ok(None) };
+            if !text.is_empty() {
+                self.kept.push(text);
+            }
+            taken += end;
+            self.start += end;
+        }
+    }
+
+    /// `audio` decoded, trimmed to its `speech` (and skipped if it has none),
+    /// after the last kept chunk's text as the prompt.
+    fn decode(
+        &self,
+        transcriber: &mut Transcriber,
+        audio: &[f32],
+        speech: &[Range<usize>],
+        partial: bool,
+        abort: &dyn Fn() -> bool,
+    ) -> Result<Option<String>, WhisperError> {
+        let Some(span) = vad::span(speech, audio.len()) else { return Ok(Some(String::new())) };
+        let prompt = self.kept.last().map_or("", String::as_str);
+        transcriber.transcribe(&audio[span], &Pass { partial, prompt }, abort)
     }
 }
 
@@ -388,12 +666,79 @@ mod tests {
             .join(" ")
     }
 
+    /// The share of `expected`'s words that `text` has, in order (their
+    /// longest common subsequence), as a word-level accuracy.
+    fn recall(text: &str, expected: &str) -> f32 {
+        let (text, expected) = (words(text), words(expected));
+        let (a, b): (Vec<&str>, Vec<&str>) = (text.split(' ').collect(), expected.split(' ').collect());
+        let mut row = vec![0usize; b.len() + 1];
+        for word in &a {
+            let mut diagonal = 0;
+            for (j, other) in b.iter().enumerate() {
+                let above = row[j + 1];
+                row[j + 1] = if word == other { diagonal + 1 } else { row[j + 1].max(row[j]) };
+                diagonal = above;
+            }
+        }
+        row[b.len()] as f32 / b.len() as f32
+    }
+
     fn load_model(events: &Sender<VoiceEvent>) -> Arc<WhisperContext> {
         let voice = Voice::new(models_dir());
         voice.model(&Control::default(), events).expect("the model downloads and loads")
     }
 
+    fn load_vad() -> Vad {
+        Voice::new(models_dir()).vad(&Control::default()).expect("the VAD model downloads and loads")
+    }
+
     const JFK: &str = "and so my fellow americans ask not what your country can do for you ask what you can do for your country";
+
+    /// A dictation through [`transcribe_stream`], fed from a clip.
+    struct Dictated {
+        text: String,
+        /// From the stop to the final text.
+        stop_to_final: Duration,
+        /// Each partial, with how much audio (s) had been fed when it arrived.
+        partials: Vec<(f32, String)>,
+    }
+
+    /// Speak `clip` into the buffer at `speed` times real time, then stop.
+    fn dictate(clip: Vec<f32>, speed: f32, vad: Option<&mut Vad>) -> Dictated {
+        let (tx, rx) = smol::channel::unbounded();
+        let model = load_model(&tx);
+        let mut transcriber = Transcriber::new(&model).unwrap();
+        let audio = Arc::new(Mutex::new(Vec::new()));
+        let control = Arc::new(Control::default());
+        let started = Instant::now();
+        let feeder = {
+            let audio = audio.clone();
+            let control = control.clone();
+            thread::spawn(move || {
+                for (ix, chunk) in clip.chunks(SAMPLE_RATE as usize / 10).enumerate() {
+                    audio.lock().unwrap().extend_from_slice(chunk);
+                    let next = started + Duration::from_secs_f32((ix + 1) as f32 / 10. / speed);
+                    thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+                control.request(STOPPING);
+                Instant::now()
+            })
+        };
+        let collector = thread::spawn(move || {
+            let mut partials = Vec::new();
+            while let Ok(event) = rx.recv_blocking() {
+                if let VoiceEvent::Partial(text) = event {
+                    partials.push((started.elapsed().as_secs_f32() * speed, text));
+                }
+            }
+            partials
+        });
+        let text = transcribe_stream(&mut transcriber, vad, &audio, &control, &tx, || {}).expect("a final text");
+        let finished = Instant::now();
+        let stopped = feeder.join().unwrap();
+        drop(tx);
+        Dictated { text, stop_to_final: finished - stopped, partials: collector.join().unwrap() }
+    }
 
     #[test]
     #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
@@ -402,43 +747,73 @@ mod tests {
         let model = load_model(&tx);
         let mut transcriber = Transcriber::new(&model).unwrap();
         let started = Instant::now();
-        let text = transcriber.transcribe(&fixture(), &|| false).unwrap().unwrap();
+        let text = transcriber.transcribe(&fixture(), &Pass::default(), &|| false).unwrap().unwrap();
         eprintln!("transcribed 11 s in {:?}: {text}", started.elapsed());
         assert_eq!(words(&text), JFK);
     }
 
     #[test]
+    #[ignore = "downloads the VAD model on first run; run with --ignored"]
+    fn finds_the_speech_in_the_fixture() {
+        let mut vad = load_vad();
+        let speech = vad.speech(&fixture()).unwrap();
+        assert!(!speech.is_empty());
+        let (first, last) = (speech[0].start, speech[speech.len() - 1].end);
+        assert!(first < SAMPLE_RATE as usize && last > 9 * SAMPLE_RATE as usize, "{speech:?}");
+        assert_eq!(vad.speech(&vec![0.; 3 * SAMPLE_RATE as usize]).unwrap(), []);
+        assert_eq!(vad.speech(&[]).unwrap(), []);
+    }
+
+    #[test]
     #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
     fn streams_partials_then_the_final() {
-        let (tx, rx) = smol::channel::unbounded();
-        let model = load_model(&tx);
-        let mut transcriber = Transcriber::new(&model).unwrap();
-        let audio = Arc::new(Mutex::new(Vec::new()));
-        let control = Arc::new(Control::default());
-        // Speak the fixture into the buffer at twice real time, then stop.
-        let feeder = {
-            let audio = audio.clone();
-            let control = control.clone();
-            thread::spawn(move || {
-                for chunk in fixture().chunks(SAMPLE_RATE as usize / 10) {
-                    audio.lock().unwrap().extend_from_slice(chunk);
-                    thread::sleep(Duration::from_millis(50));
-                }
-                control.request(STOPPING);
-            })
-        };
-        let text = transcribe_stream(&mut transcriber, &audio, &control, &tx, || {}).expect("a final text");
-        feeder.join().unwrap();
-        let partials: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
-            .filter_map(|e| match e {
-                VoiceEvent::Partial(text) => Some(text),
-                _ => None,
-            })
-            .collect();
-        eprintln!("partials: {partials:#?}\nfinal: {text}");
+        let mut vad = load_vad();
+        let dictated = dictate(fixture(), 2., Some(&mut vad));
+        let partials: Vec<&String> = dictated.partials.iter().map(|(_, text)| text).collect();
+        eprintln!("partials: {partials:#?}\nfinal after {:?}: {}", dictated.stop_to_final, dictated.text);
         assert!(partials.len() >= 2, "{partials:?}");
-        assert!(JFK.starts_with(&words(&partials[0])) || words(&partials[0]).len() < 20, "{partials:?}");
-        assert_eq!(words(&text), JFK);
+        assert!(JFK.starts_with(&words(partials[0])) || words(partials[0]).len() < 20, "{partials:?}");
+        assert_eq!(words(&dictated.text), JFK);
+    }
+
+    #[test]
+    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    fn without_a_vad_decodes_the_whole_recording() {
+        let dictated = dictate(fixture(), 4., None);
+        assert!(!dictated.partials.is_empty());
+        assert_eq!(words(&dictated.text), JFK);
+    }
+
+    /// The stop-to-final wait and the partials' lag for a 11 s and a 121 s
+    /// dictation at real time (takes over two minutes).
+    #[test]
+    #[ignore = "downloads the models on first run and takes minutes; run with --ignored --nocapture"]
+    fn reports_dictation_latency() {
+        let mut vad = load_vad();
+        for repeats in [1, 11] {
+            let clip = fixture().repeat(repeats);
+            let seconds = clip.len() as f32 / SAMPLE_RATE as f32;
+            let dictated = dictate(clip, 1., Some(&mut vad));
+            // How far each partial trails the audio fed, by its words: the
+            // fixture's 22 words take 11 s.
+            let mut lags: Vec<f32> = dictated
+                .partials
+                .iter()
+                .map(|(fed, text)| fed.min(seconds) - words(text).split(' ').count() as f32 * 0.5)
+                .collect();
+            lags.sort_by(f32::total_cmp);
+            let expected = vec![JFK; repeats].join(" ");
+            let recall = recall(&dictated.text, &expected);
+            eprintln!(
+                "{seconds:.0} s: stop to final {:?}; {} partials, lag median {:.1} s, max {:.1} s; {:.1}% of the words",
+                dictated.stop_to_final,
+                lags.len(),
+                lags.get(lags.len() / 2).copied().unwrap_or_default(),
+                lags.last().copied().unwrap_or_default(),
+                recall * 100.
+            );
+            assert!(recall >= 0.95, "{}", dictated.text);
+        }
     }
 
     #[test]
@@ -449,7 +824,46 @@ mod tests {
         let mut transcriber = Transcriber::new(&model).unwrap();
         let control = Control::default();
         control.request(ENDED);
-        let result = transcriber.transcribe(&fixture(), &|| control.state() == ENDED).unwrap();
+        let result = transcriber.transcribe(&fixture(), &Pass::default(), &|| control.state() == ENDED).unwrap();
         assert_eq!(result, None);
+    }
+
+    #[test]
+    fn warming_up_never_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let voice = Voice::new(dir.path().to_path_buf());
+        voice.warm_up();
+        assert!(!voice.inner.warming.load(Ordering::SeqCst));
+        assert!(voice.loaded().model.is_none());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    fn warms_up_a_downloaded_model() {
+        let (tx, _rx) = smol::channel::unbounded();
+        drop(load_model(&tx));
+        let voice = Voice::new(models_dir());
+        voice.warm_up();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while voice.inner.warming.load(Ordering::SeqCst) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(voice.loaded().model.is_some());
+    }
+
+    #[test]
+    #[ignore = "downloads the 148 MB model on first run; run with --ignored"]
+    fn unloads_the_model_once_idle() {
+        let (tx, _rx) = smol::channel::unbounded();
+        let voice = Voice::with_idle_unload(models_dir(), Duration::from_millis(200));
+        let model = voice.model(&Control::default(), &tx).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(voice.loaded().model.is_some(), "kept while a recording holds it");
+        drop(model);
+        voice.release(None);
+        thread::sleep(Duration::from_millis(600));
+        let loaded = voice.loaded();
+        assert!(loaded.model.is_none() && !loaded.watched);
     }
 }

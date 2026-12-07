@@ -1,5 +1,5 @@
 //! Input level for the composer's waveform, and the silence gate in front of
-//! the recognizer.
+//! the recognizer when there's no VAD.
 
 /// Levels per second.
 pub(crate) const LEVEL_RATE: u32 = 30;

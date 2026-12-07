@@ -14,8 +14,15 @@ smol.workspace = true
 ureq.workspace = true
 sha2.workspace = true
 cpal = "0.18"
-# CPU only: no GPU features. whisper.cpp's logs go to the `log` crate.
+# whisper.cpp's logs go to the `log` crate.
 whisper-rs = { version = "0.16", features = ["log_backend"] }
+
+# Apple Silicon: whisper.cpp on the GPU through Metal. whisper-rs-sys embeds
+# the Metal shader source in the binary (GGML_METAL_EMBED_LIBRARY), so there
+# is no shader file to ship. Elsewhere it runs on the CPU (Vulkan on Windows
+# and Linux is undecided: it needs the Vulkan SDK to build).
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+whisper-rs = { version = "0.16", features = ["log_backend", "metal"] }
 
 [dev-dependencies]
 hound = "3"
