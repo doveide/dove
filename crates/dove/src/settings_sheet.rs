@@ -65,7 +65,11 @@ use crate::{
     settings::{self, DockLabels, Material, NestMode, Pace, Settings, ShareNetwork},
     theme::{Tokens, tokens},
     toolchains::{self, Toolchain},
-    first_run::theme_choice::{ThemeChoice, apply_theme},
+    first_run::{
+        KEY_LABELS,
+        keymap::{self, Keymap},
+        theme_choice::{ThemeChoice, apply_theme},
+    },
 };
 
 use self::{
@@ -203,6 +207,7 @@ enum Setting {
     Pace,
     FilesDrawerPinned,
     FolderPopovers,
+    Keymap,
     SmoothCaret,
     SmoothScroll,
     TypingAnimation,
@@ -248,7 +253,7 @@ const SHARE_NETWORK_LABELS: &[&str] = &["Public", "Local"];
 const TEAM_CONFLICT_LABELS: &[&str] = &["Coordinate", "Ask me first"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 17] = [
+static ROWS: [RowSpec; 18] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
@@ -348,6 +353,15 @@ static ROWS: [RowSpec; 17] = [
         title: "Folder popovers in the path",
         description: "Click any folder in the path bar to browse it in place.",
         control: Control::Switch,
+    },
+    RowSpec {
+        setting: Setting::Keymap,
+        page: SettingsPage::Navigation,
+        group: "Keyboard",
+        title: "Keys",
+        description: "Start from shortcuts you know: on top of dove's own, VS Code's, JetBrains' \
+            or Vim's window keys. Switches at once.",
+        control: Control::Choice(&KEY_LABELS),
     },
     RowSpec {
         setting: Setting::OpenProblemsOnFailure,
@@ -1338,6 +1352,13 @@ impl SettingsSheet {
                 stored.pace = PACES[index];
             }
             Setting::ShareNetwork => stored.live_share.network = SHARE_NETWORKS[index],
+            Setting::Keymap => {
+                // `from` is what is bound now: the value on disk, not the
+                // sheet's cached copy, which first run may have changed.
+                let to = Keymap::ALL[index];
+                keymap::switch(stored.keymap, to, cx);
+                stored.keymap = to;
+            }
             Setting::NestEnabled
             | Setting::FilesDrawerPinned
             | Setting::FolderPopovers
@@ -1370,6 +1391,7 @@ impl SettingsSheet {
             | Setting::NestOpensAs
             | Setting::Pace
             | Setting::ShareNetwork
+            | Setting::Keymap
             | Setting::TeamAskFirst => {}
         });
     }
@@ -1387,6 +1409,7 @@ impl SettingsSheet {
             Setting::Pace => PACES.iter().position(|p| *p == motion::pace(cx)),
             Setting::ShareNetwork => SHARE_NETWORKS.iter().position(|n| *n == s.live_share.network),
             Setting::TeamAskFirst => Some(usize::from(self.team_ask_first)),
+            Setting::Keymap => Keymap::ALL.iter().position(|k| *k == s.keymap),
             Setting::NestEnabled
             | Setting::FilesDrawerPinned
             | Setting::FolderPopovers
@@ -1420,6 +1443,7 @@ impl SettingsSheet {
             | Setting::NestOpensAs
             | Setting::Pace
             | Setting::ShareNetwork
+            | Setting::Keymap
             | Setting::TeamAskFirst => false,
         }
     }
@@ -2861,6 +2885,14 @@ mod tests {
 
     fn remote(signed_in: bool, status: Option<McpStatus>) -> McpServerAuth {
         McpServerAuth { name: "apollo".into(), url: Some("https://mcp.apollo.io/mcp".into()), signed_in, status, needs_approval: None }
+    }
+
+    #[test]
+    fn the_keys_row_offers_every_preset_in_order() {
+        let row = ROWS.iter().find(|row| row.setting == Setting::Keymap).expect("a Keys row");
+        let Control::Choice(labels) = row.control else { panic!("Keys is a choice") };
+        let presets: Vec<&str> = Keymap::ALL.iter().map(|keymap| keymap.label()).collect();
+        assert_eq!(labels, presets.as_slice());
     }
 
     #[test]
