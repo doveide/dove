@@ -1098,6 +1098,7 @@ impl DiffSurface {
             return;
         };
         let hosts = self.host.as_ref().map(|host| (host.rows)(id, cx)).unwrap_or_default();
+        let strips = self.has_strips(cx);
         let edited = self.editing.as_ref().filter(|editing| editing.file == id).map(|editing| editing.lines);
         let state = &mut self.files[place];
         let body = match Self::body_of(state, file) {
@@ -1138,6 +1139,8 @@ impl DiffSurface {
                     })
                     .collect();
                 host_rows.sort_by_key(|host| host.after);
+                // Unified alone: a strip is only in a compact diff.
+                let strip_rows: Vec<usize> = if strips { data.diff.blocks().iter().map(|block| block.rows.start).collect() } else { Vec::new() };
                 Sheet::of_rows(&SheetInput {
                     mode,
                     rows: state.rows(mode),
@@ -1145,6 +1148,7 @@ impl DiffSurface {
                     open: &state.open,
                     wrapped: state.wrapped.as_deref(),
                     hosts: &host_rows,
+                    strips: &strip_rows,
                 })
             }
             (BodyKind::Image, _) => Sheet::with_body(Body::Image, state.picture_mode.height()),
@@ -1616,9 +1620,10 @@ impl DiffSurface {
         cx.notify();
     }
 
-    /// One line-number column in unified, for a narrow host (the watch
-    /// view's inspector): the new line's number, or a removed line's old
-    /// one, so the code keeps the room the second column took.
+    /// A narrow host's diff (the watch view's inspector), in unified: one
+    /// line-number column (the new line's number, or a removed line's old
+    /// one) so the code keeps the room the second took, and each change's
+    /// actions in a row above it rather than in a bar over its code.
     pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
         if self.compact == compact {
             return;

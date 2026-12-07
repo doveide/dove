@@ -21,6 +21,8 @@ pub const LINE_HEIGHT: f32 = 21.;
 pub const HEADER_HEIGHT: f32 = 36.;
 /// A fold row.
 pub const FOLD_HEIGHT: f32 = 28.;
+/// The row of actions above a change, in a narrow diff.
+pub const STRIP_HEIGHT: f32 = 28.;
 /// Lines of unchanged code kept around each change.
 pub const CONTEXT: usize = 3;
 /// What Up and Down open at most, and with Shift.
@@ -430,6 +432,9 @@ pub enum ItemKind {
     Body(Body),
     /// A row the host supplies, by its key.
     Host(u64),
+    /// The row of actions above a change (a narrow diff's), by the
+    /// change's first row.
+    Strip(usize),
 }
 
 /// One stretch of a file's sheet. Offsets are `f64`: a file of a million
@@ -465,6 +470,9 @@ pub struct SheetInput<'a> {
     pub wrapped: Option<&'a [u32]>,
     /// Sorted by the row they follow.
     pub hosts: &'a [HostRow],
+    /// The first rows of the changes that get a row of actions above them,
+    /// sorted.
+    pub strips: &'a [usize],
 }
 
 /// The laid-out rows of one file: its items top to bottom with running
@@ -517,26 +525,46 @@ impl Sheet {
     pub fn of_rows(input: &SheetInput<'_>) -> Self {
         let mut sheet = Sheet::header_only();
         let mut hosts = input.hosts.iter().peekable();
+        let mut strips = input.strips.iter().copied().peekable();
         let mut cursor = 0;
         let mut span = |sheet: &mut Sheet, mut rows: Range<usize>| {
             // A host row splits the span after the row it follows; the rows
-            // of several hosts after one row follow each other.
+            // of several hosts after one row follow each other. A strip
+            // splits it before its change's first row, after the host rows
+            // of the row above.
             let mut placed = None;
-            while let Some(host) = hosts.peek().copied() {
-                if host.after >= rows.end {
-                    break;
+            loop {
+                let host = hosts.peek().copied().filter(|host| host.after < rows.end);
+                let strip = strips.peek().copied().filter(|&row| row < rows.end);
+                match (host, strip) {
+                    (Some(host), strip) if strip.is_none_or(|row| host.after < row) => {
+                        hosts.next();
+                        if host.after < rows.start && placed != Some(host.after) {
+                            // Its row is folded away: the fold row stands for it.
+                            continue;
+                        }
+                        if placed != Some(host.after) {
+                            sheet.push_rows(rows.start..host.after + 1, input.wrapped);
+                        }
+                        sheet.push(ItemKind::Host(host.key), f64::from(host.height), host.after + 1);
+                        rows.start = host.after + 1;
+                        placed = Some(host.after);
+                    }
+                    (_, Some(row)) => {
+                        strips.next();
+                        if row < rows.start {
+                            // Folded away, or already above an earlier span.
+                            continue;
+                        }
+                        if row > rows.start {
+                            sheet.push_rows(rows.start..row, input.wrapped);
+                        }
+                        sheet.push(ItemKind::Strip(row), f64::from(STRIP_HEIGHT), row);
+                        rows.start = row;
+                        placed = None;
+                    }
+                    _ => break,
                 }
-                hosts.next();
-                if host.after < rows.start && placed != Some(host.after) {
-                    // Its row is folded away: the fold row stands for it.
-                    continue;
-                }
-                if placed != Some(host.after) {
-                    sheet.push_rows(rows.start..host.after + 1, input.wrapped);
-                }
-                sheet.push(ItemKind::Host(host.key), f64::from(host.height), host.after + 1);
-                rows.start = host.after + 1;
-                placed = Some(host.after);
             }
             if !rows.is_empty() {
                 sheet.push_rows(rows, input.wrapped);
@@ -725,7 +753,7 @@ mod tests {
             Mode::Unified => diff.row_count(),
             Mode::Split => diff.side_row_count(),
         };
-        let sheet = Sheet::of_rows(&SheetInput { mode, rows, regions: &regions, open, wrapped: None, hosts });
+        let sheet = Sheet::of_rows(&SheetInput { mode, rows, regions: &regions, open, wrapped: None, hosts, strips: &[] });
         (sheet, regions)
     }
 
@@ -1111,6 +1139,39 @@ mod tests {
         assert_eq!(with.row_top(9, None), without.row_top(9, None));
         assert_eq!(with.row_top(10, None).unwrap(), without.row_top(10, None).unwrap() + 120.);
         assert_eq!(with.row_top(30, None), None);
+    }
+
+    #[test]
+    fn a_strip_stands_above_its_change_under_the_host_rows_of_the_line_before() {
+        let (old, new) = edited(100, &[10, 60]);
+        let diff = Diff::new(&old, &new, &DiffOptions::default());
+        let regions = fold_regions(&diff, &new);
+        let hosts = [HostRow { after: 9, key: 1, height: 120. }];
+        // The two changes start at rows 10 and 61; a strip at a folded row has no place.
+        let input = SheetInput { mode: Mode::Unified, rows: diff.row_count(), regions: &regions, open: &[], wrapped: None, hosts: &hosts, strips: &[10, 30, 61] };
+        let with = Sheet::of_rows(&input);
+        let without = Sheet::of_rows(&SheetInput { strips: &[], ..input });
+        let kinds: Vec<_> = with.items.iter().map(|item| item.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                ItemKind::Header,
+                ItemKind::Fold(0),
+                ItemKind::Rows(7..10),
+                ItemKind::Host(1),
+                ItemKind::Strip(10),
+                ItemKind::Rows(10..15),
+                ItemKind::Fold(1),
+                ItemKind::Rows(58..61),
+                ItemKind::Strip(61),
+                ItemKind::Rows(61..66),
+                ItemKind::Fold(2),
+            ]
+        );
+        assert_eq!(with.height, without.height + 2. * f64::from(STRIP_HEIGHT));
+        assert_eq!(covered(&with, &regions, &[], Mode::Unified), diff.row_count());
+        assert_eq!(with.row_top(10, None).unwrap(), without.row_top(10, None).unwrap() + f64::from(STRIP_HEIGHT));
+        assert_eq!(with.item_of_row(10), Some(5));
     }
 
     #[test]

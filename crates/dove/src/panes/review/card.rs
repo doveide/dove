@@ -32,6 +32,13 @@ use crate::{
 const CARD_WIDTH: f32 = 720.;
 /// Room kept right of a card narrower than that.
 const CARD_MARGIN: f32 = 16.;
+/// A card is this wide at least where the code starts; with less room it
+/// spans the row, this far in from either side.
+const CARD_NARROWEST: f32 = 240.;
+const CARD_INSET: f32 = 8.;
+/// A composer narrower than this says less: the lines and the agent with
+/// an arrow between, its keys in tooltips.
+const COMPOSER_ROOMY: f32 = 420.;
 /// The slot around a card: above and below it.
 const SLOT_TOP: f32 = 6.;
 const SLOT_BOTTOM: f32 = 8.;
@@ -347,8 +354,12 @@ impl ReviewThreads {
             Some(seam) if thread.anchor.side == dove_review::Side::New => (seam, width - seam, SPLIT_CODE),
             Some(seam) => (0., seam - 1., SPLIT_CODE),
         };
-        let card_x = cell_x + code;
-        let card_width = (cell_width - code - CARD_MARGIN).clamp(240., CARD_WIDTH);
+        // Where the code starts, or the whole row when that leaves too
+        // little room (a narrow diff): then no elbow, the card is under its
+        // marker.
+        let narrow = cell_width - code - CARD_MARGIN < CARD_NARROWEST;
+        let (card_x, card_width) =
+            if narrow { (cell_x + CARD_INSET, (cell_width - 2. * CARD_INSET).max(0.)) } else { (cell_x + code, (cell_width - code - CARD_MARGIN).min(CARD_WIDTH)) };
         let lane_x = cell_x + MARKER_CENTRE;
         let one_line = self.one_line(&thread);
         let (_, color) = super::lanes::marker_face(thread.marker(), &t);
@@ -386,18 +397,20 @@ impl ReviewThreads {
             .pt(px(SLOT_TOP))
             .pb(px(SLOT_BOTTOM))
             .pl(px(card_x))
-            .child(
-                div()
-                    .absolute()
-                    .left(px(lane_x))
-                    .top(px(-below))
-                    .w(px((card_x - lane_x).max(0.)))
-                    .h(px(elbow + below))
-                    .border_l_1()
-                    .border_b_1()
-                    .rounded_bl(px(6.))
-                    .border_color(color.opacity(0.5)),
-            )
+            .when(!narrow, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(lane_x))
+                        .top(px(-below))
+                        .w(px((card_x - lane_x).max(0.)))
+                        .h(px(elbow + below))
+                        .border_l_1()
+                        .border_b_1()
+                        .rounded_bl(px(6.))
+                        .border_color(color.opacity(0.5)),
+                )
+            })
             .child(div().w(px(card_width)).child(body))
             .into_any_element()
     }
@@ -413,7 +426,7 @@ impl ReviewThreads {
 
     /// The composer: who it is for, the text, the suggestion, and the
     /// ways to finish.
-    fn composer_card(&mut self, thread: &Thread, _: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn composer_card(&mut self, thread: &Thread, width: f32, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let id = thread.id;
         let Some(composer) = &self.composer else {
@@ -426,6 +439,7 @@ impl ReviewThreads {
             window.request_animation_frame();
         }
         let empty = thread.comments.last().is_none_or(|comment| comment.body.trim().is_empty() && comment.suggestion.is_none());
+        let roomy = width >= COMPOSER_ROOMY;
         let range = line_label(&thread.anchor.range);
         let agent_chip = self.agent_chip(thread, &t, cx);
         let block = suggestion.map(|input| self.suggestion_block(thread, Some(input), &t, cx));
@@ -440,12 +454,12 @@ impl ReviewThreads {
                     .child(
                         h_flex()
                             .h(px(20.))
-                            .gap(px(10.))
+                            .gap(px(if roomy { 10. } else { 8. }))
                             .child(avatar(&Author::User, false, 20., &t))
-                            .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Comment on"))
+                            .when(roomy, |this| this.child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Comment on")))
                             .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text).child(range))
-                            .child(div().flex_1())
-                            .child(div().text_size(px(12.)).text_color(t.text_muted).child("to"))
+                            .when(roomy, |this| this.child(div().flex_1()))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).child(if roomy { "to" } else { "\u{2192}" }))
                             .child(agent_chip),
                     )
                     .child(div().pl(px(30.)).child(Textarea::new(&body).appearance(false).xsmall().text_size(px(13.))))
@@ -454,16 +468,19 @@ impl ReviewThreads {
             .child(
                 self.footer(&t)
                     .child(
-                        action(("review-suggest", id.0), Some(IconName::Replace), "Suggest", Some("Alt S"), Tone::Ghost, thread.own_suggestion().is_none(), &t)
+                        action(("review-suggest", id.0), Some(IconName::Replace), if roomy { "Suggest" } else { "" }, roomy.then_some("Alt S"), Tone::Ghost, thread.own_suggestion().is_none(), &t)
+                            .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new("Suggest a change to the lines (Alt S)").build(window, cx)))
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.suggest(window, cx))),
                     )
                     .child(div().flex_1())
                     .child(
-                        action(("review-send-now", id.0), None, "Send now", Some(concat!(crate::actions::secondary_name!(), " Enter")), Tone::Neutral, !empty, &t)
+                        action(("review-send-now", id.0), None, "Send now", roomy.then_some(concat!(crate::actions::secondary_name!(), " Enter")), Tone::Neutral, !empty, &t)
+                            .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new(concat!("Send it to the agent now (", crate::actions::secondary_name!(), " Enter)")).build(window, cx)))
                             .when(!empty, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.send_now(id, window, cx)))),
                     )
                     .child(
-                        action(("review-add", id.0), None, "Add to review", Some("Enter"), Tone::Primary, !empty, &t)
+                        action(("review-add", id.0), None, if roomy { "Add to review" } else { "Add" }, roomy.then_some("Enter"), Tone::Primary, !empty, &t)
+                            .when(!roomy, |this| this.tooltip(|window, cx| Tooltip::new("Add to the review (Enter)").build(window, cx)))
                             .when(!empty, |this| this.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.add_to_review(id, window, cx)))),
                     ),
             )

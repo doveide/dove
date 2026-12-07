@@ -22,7 +22,7 @@ use super::{
     interact::{Selection, Span},
     model::{HEADER_HEIGHT, LINE_HEIGHT, Mode},
     paint::Placed,
-    parts::{count_label, key_hint},
+    parts::{count_label, counts, key_hint},
 };
 use crate::{
     changes::{Act, Actions, ChangeFile, FileId, Part},
@@ -471,15 +471,22 @@ impl DiffSurface {
         self.report(task, cx);
     }
 
+    /// Whether a change's actions sit in a row of their own above it (a
+    /// compact diff, too narrow for a bar over the code) rather than in a
+    /// bar over its first row.
+    pub(crate) fn has_strips(&self, cx: &App) -> bool {
+        self.geometry.compact && (self.set.read(cx).actions() != Actions::None || self.host.is_some())
+    }
+
     /// The bars of this frame: on the change under the pointer and on the
     /// one the keys are at, and the Kept pills of the kept changes on
-    /// screen.
+    /// screen. A diff with strips has neither: they say it all.
     pub(crate) fn change_bars(&mut self, cx: &mut Context<Self>) -> Vec<Placed> {
         let t = tokens(cx);
         let mut placed = Vec::new();
         self.bar_rects.clear();
         let actions = self.set.read(cx).actions();
-        if actions == Actions::None {
+        if actions == Actions::None || self.has_strips(cx) {
             return placed;
         }
         let targets: Vec<(FileId, BlockId)> = self.hover_block.into_iter().chain(self.current.filter(|current| Some(*current) != self.hover_block)).collect();
@@ -562,38 +569,78 @@ impl DiffSurface {
             return None;
         }
         let y = first.max(HEADER_HEIGHT).min(last) - (BAR_HEIGHT - LINE_HEIGHT) / 2.;
-        let file = self.set.read(cx).file(id)?.clone();
-        let (acts, whole_file) = self.offer(&file, cx);
-        if acts.is_empty() {
+        let buttons = self.change_buttons(place, index, t, cx);
+        if buttons.is_empty() {
             return None;
         }
+        let bar = glass_bar(("diff-change-bar", state.serial * 65_536 + index as u64), t).children(buttons);
+        let (x, width) = self.bar_room();
+        let element = h_flex().size_full().justify_end().pr(px(BAR_INSET)).child(bar).into_any_element();
+        Some(Placed { element, x, y, width, height: BAR_HEIGHT, moving: false })
+    }
+
+    /// The row of actions above the change that starts at `row` of file
+    /// `place` (a compact diff's): what it adds and removes, and what the
+    /// source can do to it.
+    pub(crate) fn change_strip(&self, place: usize, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let found = self.files[place].data.as_ref().and_then(|data| {
+            let index = (row < data.diff.row_count()).then(|| data.diff.row(row).block).flatten()?;
+            let block = &data.diff.blocks()[index];
+            Some((index, block.old.len(), block.new.len()))
+        });
+        let Some((index, removed, added)) = found else {
+            return div().into_any_element();
+        };
+        h_flex()
+            .size_full()
+            .block_mouse_except_scroll()
+            .pl(px(self.geometry.code))
+            .pr(px(BAR_INSET))
+            .gap(px(2.))
+            .bg(t.text.opacity(0.025))
+            .child(counts(added, removed, 11., &t).flex_1())
+            .children(self.change_buttons(place, index, &t, cx))
+            .into_any_element()
+    }
+
+    /// What the source can do to change `index` of file `place`: Keep (or
+    /// Kept and Unkeep), Undo or Discard, and Comment when there is a host.
+    fn change_buttons(&self, place: usize, index: usize, t: &Tokens, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let state = &self.files[place];
+        let Some(data) = state.data.as_ref() else {
+            return Vec::new();
+        };
+        let (id, block) = (state.id, data.diff.blocks()[index].id);
+        let Some(file) = self.set.read(cx).file(id).cloned() else {
+            return Vec::new();
+        };
+        let (acts, whole_file) = self.offer(&file, cx);
         let kept = state.marks.get(&block) == Some(&Mark::Kept);
         let key = state.serial * 65_536 + index as u64;
-        let mut bar = glass_bar(("diff-change-bar", key), t);
+        let mut buttons = Vec::new();
         for (order, &act) in acts.iter().enumerate() {
             let (label, icon, hint) = act_face(act);
             if act == Act::Keep && kept {
-                bar = bar
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .h(px(22.))
-                            .px(px(7.))
-                            .gap(px(5.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .child(Icon::new(IconName::Check).size(px(12.)).text_color(t.status_done))
-                            .child("Kept"),
-                    )
-                    .child(
-                        bar_button(("diff-change-unkeep", key), IconName::RotateCcw, "Unkeep", Some("Shift Y"), false, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            if let Some(place) = this.place(id) {
-                                this.set_kept(place, &[block], false, cx);
-                            }
-                        })),
-                    );
+                buttons.push(
+                    h_flex()
+                        .id(("diff-change-kept", key))
+                        .flex_none()
+                        .h(px(22.))
+                        .px(px(7.))
+                        .gap(px(5.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(11.5))
+                        .text_color(t.text_secondary)
+                        .child(Icon::new(IconName::Check).size(px(12.)).text_color(t.status_done))
+                        .child("Kept"),
+                );
+                buttons.push(bar_button(("diff-change-unkeep", key), IconName::RotateCcw, "Unkeep", Some("Shift Y"), false, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(place) = this.place(id) {
+                        this.set_kept(place, &[block], false, cx);
+                    }
+                })));
                 continue;
             }
             // A file that is acted on whole says so; keeping is always the
@@ -603,7 +650,7 @@ impl DiffSurface {
                 0 => "diff-change-first",
                 _ => "diff-change-second",
             };
-            bar = bar.child(bar_button((name, key), icon, label, Some(hint), order == 0, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            buttons.push(bar_button((name, key), icon, label, Some(hint), order == 0, t).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 this.act_on_change(id, block, act, cx);
             })));
@@ -613,14 +660,12 @@ impl DiffSurface {
         if self.host.is_some() {
             let found = &data.diff.blocks()[index];
             let (side, lines) = if found.new.is_empty() { (Side::Old, found.old.clone()) } else { (Side::New, found.new.clone()) };
-            bar = bar.child(bar_button(("diff-change-comment", key), IconName::MessageSquarePlus, "Comment", Some("C"), false, t).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            buttons.push(bar_button(("diff-change-comment", key), IconName::MessageSquarePlus, "Comment", Some("C"), false, t).on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 cx.emit(SurfaceEvent::Comment { file: id, side, lines: lines.clone() });
             })));
         }
-        let (x, width) = self.bar_room();
-        let element = h_flex().size_full().justify_end().pr(px(BAR_INSET)).child(bar).into_any_element();
-        Some(Placed { element, x, y, width, height: BAR_HEIGHT, moving: false })
+        buttons
     }
 
     /// What a line selection's bar offers besides Copy: the source's
