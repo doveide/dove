@@ -1,31 +1,47 @@
 //! The agent watch view: what one [`AgentSession`] is working on, live.
 //! Double-clicking an agent (its logo in the dock's stack, its row in the
 //! agents popover or manager, its card in the nest) opens it; a row of the
-//! Flock card opens it on that worker. The layout follows
-//! `design/code/frame-agent-watch-ivory.html`:
+//! Flock card opens it on that worker. The layout follows issue #148
+//! (`dove-watch-redesign.figcraft`):
 //!
-//! - on top, for a Flock run, a tab per agent ("Flock (lead)", then the
-//!   workers, running ones first) with its status dot and short model id;
-//!   the tab picks the agent everything below shows;
-//! - left, the agent (logo, name, status, the task it was given, cost, time,
-//!   tokens and context), the files it changed with their line counts and a
-//!   live dot on the one it is editing, the files it read, and Following,
-//!   Pop out and Stop;
-//! - centre, a tab per changed file. Diff shows the agent's whole change on
-//!   the diff surface (the Changes view's rows: every file in one scroll,
-//!   complete, with Keep and Undo per change); a tab jumps to its file.
-//!   Its lines take comments as in the Changes view: the change's review
-//!   threads, the same ones, with the review bar under the diff, sent to
-//!   the agent shown. Ask on selected lines puts them in the composer at
-//!   the right. File shows the file as it is now in the code editor,
+//! - left, for a Flock run, the agents rail: the lead, then the workers,
+//!   those waiting on you first, then the working ones, then the rest, each
+//!   with its status dot, its time and what it is doing now, under a banner
+//!   when any of them needs you. A row picks the agent the rest of the view
+//!   shows; Alt+Up and Alt+Down step through them;
+//! - in the middle, one header row (the agent, a status line saying what
+//!   it does and for how long, its model, cost, tokens and context, under
+//!   them a worker's task in one sentence that opens it whole, then
+//!   Following, Pop out, Stop and the inspector's toggle; the rail's and
+//!   the inspector's headers line up with it, and every control of the
+//!   view takes its sizes from [`Tokens`]: a segmented control for each
+//!   mode switch, ghost buttons for actions, one toggle for Following),
+//!   the agent's live transcript (the agent block's own
+//!   work logs, prose, diagrams, images and streaming dots, a worker's task
+//!   first) at a readable measure, a pending approval of
+//!   that agent, and a composer that writes to the agent shown: it steers
+//!   the lead, or messages the worker through its lead. Files dropped
+//!   anywhere on the column attach to it;
+//! - right, the inspector, one column of tabs. Changes lists the changed
+//!   files over the agent's change: Diff shows it on the diff surface (the
+//!   Changes view's rows: every file in one scroll, complete, with Keep and
+//!   Undo per change); its lines take comments as in the Changes view (the
+//!   change's review threads, the same ones, with the review bar under the
+//!   diff, sent to the agent shown), and Ask on selected lines puts them in
+//!   the composer. File shows the file as it is now in the code editor,
 //!   read-only, with the agent's caret and name flag on the line it is
-//!   editing. While Following, the view goes to the newest edit: the diff
-//!   opens to its line, the editor springs there;
-//! - right, the agent's live transcript (the agent block's own work logs,
-//!   prose, diagrams, images and streaming dots) or its activity feed
-//!   (reads, edits, commands, messages), a pending approval of that agent,
-//!   and a composer that writes to the agent shown: it steers the lead, or
-//!   messages the worker through its lead.
+//!   editing. Files lists what the agent changed and read; Activity its
+//!   reads, edits, commands and messages, a row opening its change, its
+//!   file, or else the tool call's whole output (a command's: what it ran
+//!   and what it printed) in a pane. While Following, the view goes to
+//!   the newest edit: the diff opens to its line, the editor springs there.
+//!
+//! The regions fold with the view's own width ([`Fit`]), so nothing clips
+//! from a wide window down to the smallest block (issue #145): the rail to
+//! the agents' logos below 1000 and then, below 720, into a menu on the
+//! agent's name, leaving one column; the inspector to a strip of its tabs
+//! and then to a drawer over the transcript. While the agent has changed
+//! nothing the inspector stays folded.
 //!
 //! Everything comes from [`AgentSession::work`], which the session keeps up
 //! to date item by item; the view rebuilds only what a revision changed. A
@@ -60,12 +76,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    actions::{WatchNextAgent, WatchPreviousAgent},
     agents::{ActivityKind, AgentSession, ChangedFile, EditLocation, FileChange},
     changes::{ChangeSet, ChangeSetEvent, FileId, FileTexts, SideText, Span, Who},
     chrome::{
         agent_stack::{
-            activity_label, agent_logo, context_bar, format_cost, format_elapsed, format_tokens, session_color,
-            status_pill, total_tokens, worker_logo,
+            activity_label, activity_line, agent_logo, context_bar, format_cost, format_elapsed, format_tokens,
+            session_color, total_tokens, worker_logo,
         },
         top_strip::{Crumb, TopStrip, TopStripInfo},
     },
@@ -93,20 +110,18 @@ use crate::{
 
 pub const PANEL_NAME: &str = "dove.watch";
 
-/// The left and right columns (`pane-watch`, `pane-activity`).
-const LEFT_WIDTH: Pixels = px(300.);
-const RIGHT_WIDTH: Pixels = px(332.);
-/// The right column showing a transcript, wider for its cards.
-const TRANSCRIPT_WIDTH: Pixels = px(420.);
-/// In a narrow pane the side columns give way down to these, so the centre
-/// keeps [`CENTRE_MIN`] for its tabs, controls and diff.
-const LEFT_MIN: Pixels = px(224.);
-const RIGHT_MIN: Pixels = px(256.);
-const CENTRE_MIN: Pixels = px(280.);
-/// Below this the centre's header drops its controls' labels: Diff and File
-/// as icons, the live chip without whom it follows.
-const CENTRE_LABELLED: Pixels = px(480.);
-/// One cycle of a working agent's tab dot.
+/// Key context of the watch view.
+pub const WATCH_CONTEXT: &str = "DoveWatch";
+
+/// The agents rail: a row per agent, or their logos alone.
+const RAIL_WIDTH: Pixels = px(240.);
+const RAIL_ICONS: Pixels = px(60.);
+/// The inspector beside the transcript, folded to its strip, and as a
+/// drawer over the transcript of a narrow view.
+const INSPECTOR_WIDTH: Pixels = px(372.);
+const INSPECTOR_STRIP: Pixels = px(52.);
+const DRAWER_WIDTH: Pixels = px(360.);
+/// One cycle of a working agent's dot.
 const GLOW: Duration = Duration::from_millis(1600);
 /// The design's 22px caret bar spans 17px of a 21px row.
 const CARET_HEIGHT: Pixels = px(17.);
@@ -125,14 +140,120 @@ enum Mode {
     File,
 }
 
-/// What the right column shows.
+/// The inspector's tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Right {
-    Transcript,
+enum Inspect {
+    /// The changed files, over the agent's change: the diff, or a file as
+    /// it is now.
+    Changes,
+    /// What the agent changed and what it read.
+    Files,
+    /// Its reads, edits, commands and messages.
     Activity,
 }
 
-/// What an agent tab's dot says.
+impl Inspect {
+    const ALL: [Inspect; 3] = [Inspect::Changes, Inspect::Files, Inspect::Activity];
+
+    fn label(self) -> &'static str {
+        match self {
+            Inspect::Changes => "Changes",
+            Inspect::Files => "Files",
+            Inspect::Activity => "Activity",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Inspect::Changes => IconName::FileDiff,
+            Inspect::Files => IconName::Files,
+            Inspect::Activity => IconName::Activity,
+        }
+    }
+}
+
+/// How the view's regions fit its width: the view's own, measured, since a
+/// block in a dock or a split is narrower than its window. Every step
+/// leaves the transcript a readable measure (320 and more, which the tests
+/// check with `Fit::transcript_width`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fit {
+    /// 1000 and wider: three columns, the rail's rows, and the inspector
+    /// beside the transcript while the agent has changes.
+    Wide,
+    /// 900 up to 1000: the rail's logos; the inspector folded to its strip,
+    /// beside the transcript once opened.
+    Medium,
+    /// 720 up to 900: the rail's logos; the inspector opens as a drawer.
+    Narrow,
+    /// Narrower: one column. No rail (the agents are a menu on the agent's
+    /// name), no strip; the inspector opens as a drawer from the header.
+    Small,
+}
+
+impl Fit {
+    fn of(width: Pixels) -> Self {
+        if width <= px(0.) || width >= px(1000.) {
+            // Before the first layout too: most windows are wide.
+            Fit::Wide
+        } else if width >= px(900.) {
+            Fit::Medium
+        } else if width >= px(720.) {
+            Fit::Narrow
+        } else {
+            Fit::Small
+        }
+    }
+
+    /// Whether the inspector opens beside the transcript (else over it).
+    fn docks(self) -> bool {
+        matches!(self, Fit::Wide | Fit::Medium)
+    }
+
+    /// The rail's width, a Flock run's: its rows, or its logos; `None`
+    /// when it folds into a menu on the agent's name.
+    fn rail_width(self) -> Option<Pixels> {
+        match self {
+            Fit::Wide => Some(RAIL_WIDTH),
+            Fit::Medium | Fit::Narrow => Some(RAIL_ICONS),
+            Fit::Small => None,
+        }
+    }
+
+    /// The width of the column beside the transcript: the inspector, when
+    /// `open` and it docks, else its strip; `None` when there is none (an
+    /// open inspector is a drawer over the transcript).
+    fn side_width(self, open: bool) -> Option<Pixels> {
+        if open && self.docks() {
+            Some(INSPECTOR_WIDTH)
+        } else if self != Fit::Small {
+            Some(INSPECTOR_STRIP)
+        } else {
+            None
+        }
+    }
+
+    /// What a view `width` wide leaves the transcript's column: less the
+    /// rail (with a Flock run's workers, `flock`) and the column beside
+    /// it, each with its divider.
+    #[cfg(test)]
+    fn transcript_width(self, width: Pixels, flock: bool, open: bool) -> Pixels {
+        let rail = self.rail_width().filter(|_| flock);
+        [rail, self.side_width(open)]
+            .into_iter()
+            .flatten()
+            .fold(width, |room, column| room - column - px(1.))
+    }
+}
+
+/// The inspector's drawer over a view `width` wide: its own width, or the
+/// view's less a margin to click beside it, to close it.
+fn drawer_width(width: Pixels) -> Pixels {
+    let room = width - px(24.);
+    if room < DRAWER_WIDTH { room.max(px(0.)) } else { DRAWER_WIDTH }
+}
+
+/// What an agent's dot says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TabState {
     /// Working (a glow).
@@ -156,37 +277,46 @@ impl TabState {
         }
     }
 
-    fn running(self) -> bool {
-        matches!(self, TabState::Working | TabState::NeedsYou)
+    /// Where it sorts in the rail: waiting on you, then working, then the
+    /// rest.
+    fn rank(self) -> u8 {
+        match self {
+            TabState::NeedsYou => 0,
+            TabState::Working => 1,
+            TabState::Done | TabState::Failed | TabState::Idle => 2,
+        }
     }
 }
 
-/// One tab of the agent strip.
+/// An agent of the rail.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AgentTab {
     /// The worker's name; `None` for the lead.
     pub agent: Option<Arc<str>>,
     pub name: SharedString,
-    /// The short model id (`opus-5-5`), when known.
-    pub model: Option<SharedString>,
     pub state: TabState,
     /// Index among the subagents, for a worker's colour.
     pub ix: Option<usize>,
 }
 
-/// The strip's tabs: the lead, then the workers, running ones (working or
-/// waiting on you) first, each group in the order they started.
-pub(crate) fn agent_tabs(lead: AgentTab, subagents: &[Subagent]) -> Vec<AgentTab> {
-    let worker = |(ix, agent): (usize, &Subagent)| AgentTab {
-        agent: Some(Arc::from(agent.name.as_str())),
-        name: SharedString::from(agent.name.clone()),
-        model: agent.model.as_deref().map(|model| SharedString::from(short_model(model))),
-        state: TabState::of(&agent.status),
-        ix: Some(ix),
-    };
-    let workers: Vec<AgentTab> = subagents.iter().enumerate().map(worker).collect();
-    let (running, rest): (Vec<AgentTab>, Vec<AgentTab>) = workers.into_iter().partition(|tab| tab.state.running());
-    std::iter::once(lead).chain(running).chain(rest).collect()
+/// The rail's agents: the lead, then the workers, those waiting on you
+/// first (`asks` names those with a question open, whatever their status
+/// says), then the working ones, then the rest, each group in the order
+/// they started.
+pub(crate) fn agent_tabs(lead: AgentTab, subagents: &[Subagent], asks: impl Fn(&str) -> bool) -> Vec<AgentTab> {
+    let mut workers: Vec<AgentTab> = subagents
+        .iter()
+        .enumerate()
+        .map(|(ix, agent)| AgentTab {
+            agent: Some(Arc::from(agent.name.as_str())),
+            name: SharedString::from(agent.name.clone()),
+            state: if asks(&agent.name) { TabState::NeedsYou } else { TabState::of(&agent.status) },
+            ix: Some(ix),
+        })
+        .collect();
+    // Stable: each group keeps the order the workers started in.
+    workers.sort_by_key(|tab| tab.state.rank());
+    std::iter::once(lead).chain(workers).collect()
 }
 
 /// The tab of `agent` (a worker's name, `None` for the lead).
@@ -379,15 +509,24 @@ pub struct WatchPanel {
     /// The lead's session. `None` only for a view restored from a saved
     /// layout: sessions don't outlive dove, so it removes itself.
     session: Option<Entity<AgentSession>>,
-    /// The agent whose tab shows: a Flock worker by name, or the lead.
+    /// The agent shown: a Flock worker by name, or the lead.
     agent: Option<Arc<str>>,
     /// The session drawn: the lead's, or the selected worker's.
     shown: Option<Entity<AgentSession>>,
     shown_subscription: Option<Subscription>,
     /// The shown agent's transcript, drawn by the agent block.
     transcript: Option<Entity<AgentPanel>>,
-    right: Right,
-    strip_scroll: ScrollHandle,
+    /// The shown worker's whole task shows under the header.
+    task_open: bool,
+    /// The inspector's tab.
+    inspect: Inspect,
+    /// The inspector as the user opened or closed it; `None`: open while
+    /// the agent has changes and the view is wide. A change of [`Fit`]
+    /// forgets it, so a drawer opened on a narrow view doesn't stay open.
+    inspector: Option<bool>,
+    /// The fit drawn last.
+    fit: Fit,
+    rail_scroll: ScrollHandle,
     /// The workspace's window, when the view is popped out into its own.
     home: Option<AnyWindowHandle>,
     focus_handle: FocusHandle,
@@ -399,8 +538,6 @@ pub struct WatchPanel {
     reads: Vec<ReadRow>,
     activity: Vec<ActivityRow>,
     current: Option<EditLocation>,
-    /// The first message the agent was given.
-    task: Option<SharedString>,
     /// "3 files", "+42 −9", "14 files".
     changed_label: SharedString,
     totals_label: SharedString,
@@ -432,9 +569,11 @@ pub struct WatchPanel {
     /// the view does.
     reveal: Option<(PathBuf, u32)>,
     activity_scroll: ScrollHandle,
-    /// The centre's width at the last layout (0 before the first), for
-    /// whether its header has room for labels.
-    centre_width: Rc<Cell<Pixels>>,
+    /// The changed files' list over the diff, for its fade.
+    changed_scroll: ScrollHandle,
+    /// The view's width at the last layout (0 before the first), for its
+    /// [`Fit`].
+    width: Rc<Cell<Pixels>>,
     /// Minimize to a tab (on the page) or Open as a page (in a tab), and
     /// Pop out.
     tools: Tools,
@@ -510,8 +649,11 @@ impl WatchPanel {
             shown: None,
             shown_subscription: None,
             transcript: None,
-            right: Right::Transcript,
-            strip_scroll: ScrollHandle::new(),
+            task_open: false,
+            inspect: Inspect::Changes,
+            inspector: None,
+            fit: Fit::Wide,
+            rail_scroll: ScrollHandle::new(),
             home,
             focus_handle: cx.focus_handle(),
             following: true,
@@ -522,7 +664,6 @@ impl WatchPanel {
             reads: Vec::new(),
             activity: Vec::new(),
             current: None,
-            task: None,
             changed_label: SharedString::default(),
             totals_label: SharedString::default(),
             read_label: SharedString::default(),
@@ -538,7 +679,8 @@ impl WatchPanel {
             _review_subscriptions: Vec::new(),
             reveal: None,
             activity_scroll: ScrollHandle::new(),
-            centre_width: Rc::new(Cell::new(px(0.))),
+            changed_scroll: ScrollHandle::new(),
+            width: Rc::new(Cell::new(px(0.))),
             tools,
             paged: false,
             ticker: None,
@@ -639,11 +781,11 @@ impl WatchPanel {
         self.reads.clear();
         self.activity.clear();
         self.current = None;
-        self.task = None;
         self.synced = None;
         self.usage = None;
         self.steering = None;
         self.follow = None;
+        self.task_open = false;
         // The diff is the shown agent's alone. Its review is not: comments
         // sent from it are followed to their answers without this view.
         self.surface = None;
@@ -666,13 +808,14 @@ impl WatchPanel {
         self.shown = Some(shown);
         self.agent = agent;
         if let Some(ix) = tab_of(&self.agent_tabs(cx), self.agent.as_deref()) {
-            self.strip_scroll.scroll_to_item(ix);
+            self.rail_scroll.scroll_to_item(ix);
         }
         self.sync(window, cx);
         cx.notify();
     }
 
-    /// The strip's tabs, from the lead's subagents.
+    /// The rail's agents, from the lead's subagents. A worker asking
+    /// something waits on you, whatever its status says.
     fn agent_tabs(&self, cx: &App) -> Vec<AgentTab> {
         let Some(lead) = &self.session else {
             return Vec::new();
@@ -681,20 +824,41 @@ impl WatchPanel {
         let tab = AgentTab {
             agent: None,
             name: SharedString::from(lead.info().name.clone()),
-            model: lead.models().0.as_deref().map(|model| SharedString::from(short_model(model))),
             state: if lead.needs_you() { TabState::NeedsYou } else { TabState::of(lead.status()) },
             ix: None,
         };
-        let mut tabs = agent_tabs(tab, lead.subagents());
-        // A worker asking something waits on you, whatever its status says.
-        for tab in &mut tabs {
-            if let Some(name) = &tab.agent
-                && lead.worker_session(name).is_some_and(|worker| worker.read(cx).approval().is_some())
-            {
-                tab.state = TabState::NeedsYou;
-            }
+        agent_tabs(tab, lead.subagents(), |name| {
+            lead.worker_session(name).is_some_and(|worker| worker.read(cx).approval().is_some())
+        })
+    }
+
+    /// Show the agent `by` rows below the shown one in the rail (above, for
+    /// a negative `by`), wrapping round.
+    fn step_agent(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.agent_tabs(cx);
+        if tabs.len() < 2 {
+            return;
         }
-        tabs
+        let at = tab_of(&tabs, self.agent.as_deref()).unwrap_or(0) as isize;
+        let next = (at + by).rem_euclid(tabs.len() as isize) as usize;
+        self.select_agent(tabs[next].agent.clone(), window, cx);
+    }
+
+    /// Whether the inspector is open: as the user left it, else while the
+    /// agent has changes and the view is wide.
+    fn inspector_open(&self, fit: Fit) -> bool {
+        self.inspector.unwrap_or(fit == Fit::Wide && !self.tabs.is_empty())
+    }
+
+    fn set_inspector(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.inspector = Some(open);
+        cx.notify();
+    }
+
+    /// Open the inspector on `tab`.
+    fn open_inspector(&mut self, tab: Inspect, cx: &mut Context<Self>) {
+        self.inspect = tab;
+        self.set_inspector(true, cx);
     }
 
     /// Pop out, for the header.
@@ -1090,11 +1254,6 @@ impl WatchPanel {
                     ago: row_time(running, now, row.time),
                 })
                 .collect();
-            self.task = work
-                .activity()
-                .iter()
-                .find(|row| row.kind == ActivityKind::Message)
-                .map(|row| row.title.clone());
 
             let (added, removed) = work.totals();
             self.changed_label = files_label(work.files().len());
@@ -1366,64 +1525,51 @@ impl WatchPanel {
         }
     }
 
-    fn render_left(&mut self, framed: bool, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> AnyElement {
+    /// The shown worker's task, shaped ([`task_summary`]): its first
+    /// sentence and the whole of it. `None` for the lead, or no task.
+    fn shown_task(&self, cx: &App) -> Option<(SharedString, SharedString)> {
+        let name = self.agent.as_ref()?;
+        let lead = self.session.as_ref()?.read(cx);
+        let agent = lead.subagents().iter().find(|agent| agent.name == **name)?;
+        task_summary(&agent.task)
+    }
+
+    /// The header row: the agent's name and its status line (what it does
+    /// and for how long; its dot in the rail is the only other sign of it),
+    /// its model, cost, tokens and context, under them a worker's task in
+    /// one sentence that opens it whole, and the view's controls. On a
+    /// small view the agent's name opens a menu of the agents, the rail
+    /// being folded away.
+    fn render_header(&mut self, framed: bool, fit: Fit, inspector_open: bool, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let now = Instant::now();
-        // A worker: its logo, what it runs and who started it.
+        // A worker: its logo, and what it runs.
         let worker = self.agent.as_ref().and_then(|name| {
             let lead = self.session.as_ref()?.read(cx);
             let agent = lead.subagents().iter().find(|agent| agent.name == **name)?;
-            let kind = agent
+            let model = agent
                 .model
                 .as_deref()
                 .map(short_model)
                 .or_else(|| agent.agent.as_deref().map(str::to_string))
                 .unwrap_or_else(|| "worker".to_string());
-            let by = agent.parent.as_deref().map_or_else(|| lead.info().name.to_string(), str::to_string);
-            Some((worker_logo(lead.info(), agent, px(34.), &t), format!("{kind} · by {by}")))
+            Some((worker_logo(lead.info(), agent, px(28.), &t), model))
         });
-        let (header, usage_key, context, working) = {
+        let task = self.shown_task(cx);
+        let (logo, model, name, label, color, usage_key, context, working) = {
             let session = session.read(cx);
-            let info = session.info();
             let usage = session.usage();
             let cost = usage.cost_usd.unwrap_or(0.);
-            // An idle agent's time stands at its last activity.
-            let end = if session.is_working() { now } else { session.last_activity() };
-            let elapsed = end.saturating_duration_since(session.started_at());
-            let tokens = total_tokens(usage);
-            let key = ((cost * 100.).round() as i64, elapsed.as_secs(), tokens);
-            let (logo, by) = match worker {
+            let key = ((cost * 100.).round() as i64, run_time(session, now).as_secs(), total_tokens(usage));
+            let (logo, model) = match worker {
                 Some(worker) => worker,
-                None => (agent_logo(info, px(34.), &t), format!("{} · by you", info.name)),
+                None => (
+                    agent_logo(session.info(), px(28.), &t),
+                    session.models().0.as_deref().map(short_model).unwrap_or_default(),
+                ),
             };
-            let header = h_flex()
-                .w_full()
-                .gap(px(10.))
-                .child(logo)
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text)
-                                .child(session.title()),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(t.text_muted)
-                                .child(SharedString::from(by)),
-                        ),
-                )
-                .child(div().flex_1())
-                .child(status_pill(activity_label(session), session_color(session, &t), &t));
-            (header, key, usage.context_used, session.is_working())
+            let color = session_color(session, &t);
+            (logo, model, session.title(), activity_label(session), color, key, usage.context_used, session.is_working())
         };
         if self.usage.as_ref().is_none_or(|(key, ..)| *key != usage_key) {
             let (cents, secs, tokens) = usage_key;
@@ -1436,47 +1582,428 @@ impl WatchPanel {
         }
         let (_, cost, elapsed, tokens_label) = self.usage.clone().unwrap_or_default();
 
-        let usage = h_flex()
-            .w_full()
-            .gap(px(10.))
-            .font_family(t.mono_font.clone())
-            .text_size(px(12.))
-            .child(div().text_color(t.text).child(cost))
-            .child(div().text_color(t.text_muted).child(elapsed))
-            .child(div().text_color(t.text_muted).child(tokens_label))
-            .child(div().flex_1())
-            .child(context_bar(("watch-ctx", cx.entity_id().as_u64() as usize), context, 54., &t));
-
-        let section = |label: &'static str, count: SharedString, totals: Option<SharedString>| {
-            h_flex()
-                .w_full()
-                .gap(px(6.))
-                .text_size(px(11.5))
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(label))
-                .child(div().text_color(t.line_number).child(count))
-                .child(div().flex_1())
-                .children(totals.map(|totals| {
-                    div()
-                        .font_family(t.mono_font.clone())
-                        .text_color(t.text_muted)
-                        .child(totals)
-                }))
+        let flock = self.session.as_ref().is_some_and(|lead| !lead.read(cx).subagents().is_empty());
+        // The name gives way last: the details beside it truncate first.
+        // On a small view, with no details, it gives way to the controls.
+        let title = div()
+            .when(fit != Fit::Small, |title| title.flex_none())
+            .min_w_0()
+            .max_w(px(220.))
+            .truncate()
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text)
+            .child(name.clone());
+        let title = if fit == Fit::Small && flock {
+            let tabs = self.agent_tabs(cx);
+            let selected = self.agent.clone();
+            let weak = cx.weak_entity();
+            let menu = Button::new("watch-agent-menu")
+                .ghost()
+                .rounded(t.radius_control)
+                .h(t.control_height)
+                .px(px(6.))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(title)
+                        .child(Icon::new(IconName::ChevronDown).size(t.control_icon_size).text_color(t.text_muted)),
+                )
+                .dropdown_menu(move |menu, _, _| {
+                    // A run of many workers scrolls in the menu.
+                    let mut menu = menu.max_h(px(360.)).scrollable(true);
+                    for tab in &tabs {
+                        let (weak, agent) = (weak.clone(), tab.agent.clone());
+                        let label = match &tab.agent {
+                            None => SharedString::from(format!("{} (lead)", tab.name)),
+                            Some(_) => tab.name.clone(),
+                        };
+                        menu = menu.item(PopupMenuItem::new(label).checked(tab.agent == selected).on_click(
+                            move |_, window, cx| {
+                                let _ = weak.update(cx, |this, cx| this.select_agent(agent.clone(), window, cx));
+                            },
+                        ));
+                    }
+                    menu
+                })
+                .anchor(Anchor::TopLeft);
+            // On a small view the name gives way, not the controls.
+            div().min_w_0().overflow_hidden().child(menu).into_any_element()
+        } else {
+            title.into_any_element()
         };
+        // The status as a line of text, not a chip: "Thinking · 13m03s".
+        // An agent with no time to show (0s) shows none.
+        let status = h_flex()
+            .flex_none()
+            .gap(px(4.))
+            .whitespace_nowrap()
+            .text_size(t.status_size)
+            .child(div().text_color(color).child(capitalized(label)))
+            .when(working || usage_key.1 > 0, |status| {
+                status.child(div().text_color(t.text_muted).child(SharedString::from(format!("· {elapsed}"))))
+            });
+        let details = (fit != Fit::Small).then(|| {
+            let line = if model.is_empty() {
+                format!("{cost} · {tokens_label}")
+            } else {
+                format!("{model} · {cost} · {tokens_label}")
+            };
+            h_flex()
+                .min_w_0()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(t.mono_font.clone())
+                        .text_size(t.status_size)
+                        .text_color(t.text_muted)
+                        .child(SharedString::from(line)),
+                )
+                .child(context_bar(("watch-ctx", cx.entity_id().as_u64() as usize), context, 40., &t))
+        });
+        let task_open = self.task_open;
+        let hover_text = t.text_secondary;
+        let subtitle = task.map(|(summary, _)| {
+            h_flex()
+                .id("watch-task")
+                .min_w_0()
+                .gap(px(3.))
+                .cursor_pointer()
+                .text_size(t.status_size)
+                .text_color(t.text_muted)
+                .hover(move |style| style.text_color(hover_text))
+                .child(div().min_w_0().truncate().child(summary))
+                .child(
+                    Icon::new(if task_open { IconName::ChevronUp } else { IconName::ChevronDown })
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(t.text_muted),
+                )
+                .managed_tooltip(move |window, cx| {
+                    Tooltip::new(if task_open { "Hide the task" } else { "Show the whole task" }).build(window, cx)
+                })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.task_open = !this.task_open;
+                    cx.notify();
+                }))
+        });
+        let identity = v_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(1.))
+            .child(h_flex().min_w_0().gap(px(8.)).child(title).child(status).children(details))
+            .children(subtitle);
 
-        let live = self.current.as_ref().map(|current| current.path.clone());
-        let active = self.active;
-        let mut changed = v_flex().w_full().gap(px(2.));
+        // A toggle, not an action: tinted while on, a ghost while off.
+        let following = self.following;
+        let hover_bg = t.hover_bg;
+        let follow_bg = t.accent_tint;
+        let follow_fg = if following { t.accent } else { t.text_muted };
+        let follow = h_flex()
+            .id("watch-following")
+            .flex_none()
+            .h(t.control_height)
+            .gap(px(6.))
+            .map(|follow| if fit.docks() { follow.px(px(8.)) } else { follow.w(t.control_height).justify_center() })
+            .rounded(t.radius_control)
+            .when(following, |follow| follow.bg(follow_bg))
+            .cursor_pointer()
+            .hover(move |style| style.bg(if following { follow_bg.opacity(0.8) } else { hover_bg }))
+            .child(
+                Icon::new(if following { IconName::Eye } else { IconName::EyeOff })
+                    .size(t.control_icon_size)
+                    .text_color(follow_fg),
+            )
+            .when(fit.docks(), |follow| {
+                follow.child(
+                    div()
+                        .text_size(t.control_text_size)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(follow_fg)
+                        .child("Following"),
+                )
+            })
+            .managed_tooltip(move |window, cx| {
+                Tooltip::new(if following {
+                    "Stop following the agent's edits"
+                } else {
+                    "Follow the agent's edits"
+                })
+                .build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.set_following(!following, window, cx)));
+        let pop_out = (!framed).then(|| {
+            icon_button("watch-pop-out", IconName::AppWindow, "Watch in a window of its own", &t)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pop_out(window, cx)))
+        });
+        // Stop ends the lead's turn; workers have no stop of their own.
+        let stop = self.agent.is_none().then(|| {
+            let stop = icon_button("watch-stop", IconName::Square, format!("Stop {name}"), &t);
+            if working {
+                stop.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
+            } else {
+                stop.opacity(0.45).cursor_default()
+            }
+        });
+        let (toggle_icon, toggle_tip) = if inspector_open {
+            (IconName::PanelRightClose, "Hide changes, files and activity")
+        } else {
+            (IconName::PanelRight, "Show changes, files and activity")
+        };
+        let toggle = icon_button("watch-inspector", toggle_icon, toggle_tip, &t)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_inspector(!inspector_open, cx)));
+
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(t.view_header_height)
+            .px(px(14.))
+            .gap(px(10.))
+            .border_b_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .child(div().flex_none().child(logo))
+            .child(identity)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .child(follow)
+                    .children(pop_out)
+                    .children(stop)
+                    .child(toggle),
+            )
+            .into_any_element()
+    }
+
+    /// The main column: the header, a worker's whole task once opened from
+    /// it, the transcript, and under it a pending approval and the
+    /// composer, at the transcript's measure.
+    fn render_main(
+        &mut self,
+        framed: bool,
+        fit: Fit,
+        inspector_open: bool,
+        session: &Entity<AgentSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = tokens(cx);
+        let header = self.render_header(framed, fit, inspector_open, session, cx);
+        let task = if self.task_open { self.shown_task(cx) } else { None };
+        let task = task.map(|(_, whole)| {
+            div().flex_none().w_full().px(px(16.)).py(px(10.)).border_b_1().border_color(t.border).child(
+                div()
+                    .id("watch-task-whole")
+                    .w_full()
+                    .max_w(t.reading_width)
+                    .max_h(px(220.))
+                    .mx_auto()
+                    .overflow_y_scroll()
+                    .text_size(t.row_size)
+                    .text_color(t.text_secondary)
+                    .child(whole),
+            )
+        });
+        let (name, empty, approval) = {
+            let session = session.read(cx);
+            (session.title(), session.items().is_empty(), session.approval().cloned())
+        };
+        let body = match &self.transcript {
+            Some(transcript) if !empty => div().flex_1().min_h_0().w_full().child(transcript.clone()),
+            _ => div().flex_1().min_h_0().w_full().child(empty_state(
+                IconName::MessageSquare,
+                SharedString::from(format!("Nothing from {name} yet")),
+                &t,
+            )),
+        };
+        let approval = approval.map(|approval| self.render_approval(&approval, &t, cx));
+        let foot = div().flex_none().w_full().px(px(16.)).pb(px(12.)).child(
+            v_flex()
+                .w_full()
+                .max_w(t.reading_width)
+                .mx_auto()
+                .gap(px(6.))
+                .children(approval)
+                .child(self.composer.clone()),
+        );
+        let mut main = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .child(header)
+            .children(task)
+            .child(body)
+            .child(foot);
+        if framed {
+            let focused = window.is_window_active();
+            let width = if focused { t.pane_focus_border } else { px(1.) };
+            main.style().border_widths = EdgesRefinement {
+                top: Some(width.into()),
+                right: Some(width.into()),
+                bottom: Some(width.into()),
+                left: Some(width.into()),
+            };
+            main = main
+                .rounded(t.radius_pane)
+                .bg(t.panel_bg)
+                .border_color(if focused { t.accent_border } else { t.border })
+                .when(focused, |main| main.shadow(vec![t.pane_focus_shadow.clone()]))
+                .overflow_hidden();
+        }
+        main.into_any_element()
+    }
+
+    /// The inspector: its tabs over Changes, Files or Activity.
+    fn render_inspector(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let inspect = self.inspect;
+        let count = self.tabs.len();
+        let this = cx.weak_entity();
+        let tab_segment = |tab: Inspect| {
+            let this = this.clone();
+            segment(("watch-inspect", tab as usize), if tab == inspect { 1. } else { 0. }, &t)
+                .child(tab.label())
+                .when(tab == Inspect::Changes && count > 0, |segment| {
+                    segment.child(
+                        div()
+                            .font_family(t.mono_font.clone())
+                            .text_size(px(11.))
+                            .text_color(t.text_muted)
+                            .child(SharedString::from(count.to_string())),
+                    )
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.inspect = tab;
+                        cx.notify();
+                    });
+                })
+        };
+        let segments = segmented(&t).children(Inspect::ALL.map(tab_segment));
+
+        let filter = self.filter;
+        let weak = cx.weak_entity();
+        let filter_button = (inspect == Inspect::Activity).then(|| {
+            Button::new("watch-filter")
+                .ghost()
+                .rounded(t.radius_control)
+                .w(t.control_height)
+                .h(t.control_height)
+                .p_0()
+                .child(
+                    Icon::new(IconName::ListFilter)
+                        .size(t.control_icon_size)
+                        .text_color(if filter == Filter::All { t.text_muted } else { t.accent }),
+                )
+                .dropdown_menu(move |mut menu, _, _| {
+                    for option in Filter::ALL {
+                        let weak = weak.clone();
+                        menu = menu.item(PopupMenuItem::new(option.label()).checked(option == filter).on_click(
+                            move |_, _, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.filter = option;
+                                    cx.notify();
+                                });
+                            },
+                        ));
+                    }
+                    menu
+                })
+                .anchor(Anchor::TopRight)
+        });
+        let close = icon_button("watch-inspector-close", IconName::X, "Hide changes, files and activity", &t)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_inspector(false, cx)));
+        let header = h_flex()
+            .flex_none()
+            .w_full()
+            .h(t.view_header_height)
+            .pl(px(10.))
+            .pr(px(8.))
+            .gap(px(6.))
+            .border_b_1()
+            .border_color(t.border)
+            .child(segments)
+            .child(div().flex_1())
+            .children(filter_button)
+            .child(close);
+        let body = match inspect {
+            Inspect::Changes => self.render_changes(session, window, cx),
+            Inspect::Files => self.render_files(session, cx),
+            Inspect::Activity => self.render_activity_list(session, cx),
+        };
+        v_flex().size_full().min_h_0().child(header).child(body).into_any_element()
+    }
+
+    /// The inspector folded: a button per tab, Changes with the number of
+    /// changed files.
+    fn render_inspector_strip(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let count = self.tabs.len();
+        let hover = t.hover_bg;
+        v_flex()
+            .size_full()
+            .items_center()
+            .gap(px(6.))
+            .pt(px(10.))
+            .children(Inspect::ALL.map(|tab| {
+                div()
+                    .id(("watch-strip", tab as usize))
+                    .relative()
+                    .flex_none()
+                    .size(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(Icon::new(tab.icon()).size(px(16.)).text_color(t.text_muted))
+                    .when(tab == Inspect::Changes && count > 0, |button| {
+                        button.child(
+                            div()
+                                .absolute()
+                                .top(px(-3.))
+                                .right(px(-3.))
+                                .min_w(px(16.))
+                                .h(px(16.))
+                                .px(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(t.accent)
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.on_primary)
+                                .child(SharedString::from(count.to_string())),
+                        )
+                    })
+                    .managed_tooltip(move |window, cx| Tooltip::new(tab.label()).build(window, cx))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_inspector(tab, cx)))
+            }))
+            .into_any_element()
+    }
+
+    /// The changed files' rows: the status tile, name and folder, line
+    /// counts, and a live dot on the one being edited. A click shows its
+    /// change; a double click opens it in the editor.
+    fn changed_rows(&self, id: &'static str, working: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let live = self.current.as_ref().map(|current| &current.path);
+        let mut rows = v_flex().w_full().gap(px(2.));
         for (ix, tab) in self.tabs.iter().enumerate() {
-            let selected = active == Some(ix);
-            let (letter, color) = change_tile(tab.change, &t);
-            let is_live = working && live.as_ref() == Some(&tab.path);
+            let selected = self.active == Some(ix);
+            let (letter, color) = change_tile(tab.change, t);
+            let is_live = working && live == Some(&tab.path);
             let path = tab.path.clone();
             let line = tab.line.unwrap_or(0);
-            changed = changed.child(
-                file_row(("watch-changed", ix), letter, color, &tab.path, tab.name.clone(), tab.dir.clone(), selected, &t)
-                    .when(is_live, |row| {
-                        row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent))
-                    })
+            rows = rows.child(
+                file_row((id, ix), letter, color, &tab.path, tab.name.clone(), tab.dir.clone(), selected, t)
+                    .when(is_live, |row| row.child(div().flex_none().size(px(6.)).rounded_full().bg(t.accent)))
                     .child(
                         h_flex()
                             .flex_none()
@@ -1490,209 +2017,59 @@ impl WatchPanel {
                         if event.click_count() >= 2 {
                             this.open_file(path.clone(), line, window, cx);
                         } else {
+                            this.inspect = Inspect::Changes;
                             this.select_tab(ix, true, window, cx);
                         }
                     })),
             );
         }
-        let mut read = v_flex().w_full().gap(px(2.));
-        for (ix, row) in self.reads.iter().enumerate() {
-            let path = row.path.clone();
-            read = read.child(
-                file_row(("watch-read", ix), "R", t.text_muted, &row.path, row.name.clone(), row.dir.clone(), false, &t)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_file(path.clone(), 0, window, cx)
-                    })),
-            );
-        }
-
-        let following = self.following;
-        let hover_bg = t.hover_bg;
-        let follow_bg = if following { t.accent_tint } else { t.panel_bg };
-        let follow_fg = if following { t.accent } else { t.text_secondary };
-        let follow = h_flex()
-            .id("watch-following")
-            .flex_none()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(9.))
-            .bg(follow_bg)
-            .border_1()
-            .border_color(if following { t.accent_tint } else { t.border_strong })
-            .cursor_pointer()
-            .hover(move |style| style.bg(if following { follow_bg.opacity(0.8) } else { hover_bg }))
-            .child(Icon::new(if following { IconName::Eye } else { IconName::EyeOff }).size(px(14.)).text_color(follow_fg))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(follow_fg)
-                    .child("Following"),
-            )
-            .managed_tooltip(move |window, cx| {
-                Tooltip::new(if following {
-                    "Stop following the agent's edits"
-                } else {
-                    "Follow the agent's edits"
-                })
-                .build(window, cx)
-            })
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.set_following(!following, window, cx)));
-        let pop_out = (!framed).then(|| {
-            h_flex()
-                .id("watch-pop-out")
-                .flex_none()
-                .gap(px(6.))
-                .px(px(10.))
-                .py(px(6.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(t.border_strong)
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
-                .child(Icon::new(IconName::AppWindow).size(px(14.)).text_color(t.text_secondary))
-                .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Pop out"))
-                .managed_tooltip(|window, cx| Tooltip::new("Watch in a window of its own").build(window, cx))
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pop_out(window, cx)))
-        });
-        let name = session.read(cx).title();
-        // Stop ends the lead's turn; workers have no stop of their own.
-        let stop = self.agent.is_none().then(|| {
-            div()
-                .id("watch-stop")
-                .flex_none()
-                .size(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(7.))
-                .child(Icon::new(IconName::Square).size(px(15.)).text_color(t.text_muted))
-                .map(|stop| {
-                    if working {
-                        stop.cursor_pointer()
-                            .hover(move |style| style.bg(hover_bg))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx)))
-                    } else {
-                        stop.opacity(0.45)
-                    }
-                })
-                .managed_tooltip(move |window, cx| Tooltip::new(format!("Stop {name}")).build(window, cx))
-        });
-
-        let task = self.task.clone();
-        let has_reads = !self.reads.is_empty();
-        column(framed, &t)
-            .w(LEFT_WIDTH)
-            .flex_shrink_1()
-            .min_w(LEFT_MIN)
-            .gap(px(14.))
-            .pt(px(14.))
-            .px(px(12.))
-            .pb(px(12.))
-            .child(header)
-            .children(task.map(|task| {
-                div()
-                    .w_full()
-                    .text_size(px(12.5))
-                    .text_color(t.text_secondary)
-                    .line_clamp(3)
-                    .child(task)
-            }))
-            .child(usage)
-            .child(div().w_full().h(px(1.)).flex_none().bg(t.border))
-            .child(
-                v_flex()
-                    .id("watch-files")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(px(14.))
-                    .overflow_y_scroll()
-                    .child(section("Changed", self.changed_label.clone(), Some(self.totals_label.clone())))
-                    .child(changed)
-                    .when(has_reads, |files| {
-                        files
-                            .child(section("Read", self.read_label.clone(), None))
-                            .child(read)
-                    }),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(follow)
-                    .children(pop_out)
-                    .child(div().flex_1())
-                    .children(stop),
-            )
-            .into_any_element()
+        rows
     }
 
-    fn render_centre(&mut self, framed: bool, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Changes: the changed files over the agent's whole change, as a diff
+    /// or the selected file as it is now.
+    fn render_changes(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let (name, working) = {
             let session = session.read(cx);
             (session.title(), session.is_working())
         };
-        let active = self.active;
-        // Measured at the last layout: the controls keep their labels only
-        // while the centre has room for them beside the file tabs.
-        let narrow = is_narrow(self.centre_width.get());
-
-        let tabs = h_flex()
-            .id("watch-tabs")
-            .h_full()
-            .min_w_0()
-            .flex_1()
-            .gap(px(10.))
-            .overflow_x_scroll()
-            .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
-                let selected = active == Some(ix);
-                h_flex()
-                    .id(("watch-tab", ix))
-                    .flex_none()
-                    .h_full()
-                    .gap(px(7.))
-                    .px(px(4.))
-                    .cursor_pointer()
-                    .child(
-                        Icon::new(IconName::FileCode)
-                            .size(px(14.))
-                            .text_color(if selected { t.accent } else { t.text_muted }),
-                    )
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .when(selected, |name| name.font_weight(FontWeight::MEDIUM))
-                            .text_color(if selected { t.text } else { t.text_muted })
-                            .child(tab.name.clone()),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_tab(ix, true, window, cx)))
-            }));
-
-        let live = working.then(|| {
-            let following = self.following.then(|| SharedString::from(format!("Live · following {name}")));
-            let tip = following.clone().filter(|_| narrow);
-            h_flex()
-                .id("watch-live")
-                .flex_none()
-                .gap(px(6.))
-                .px(px(8.))
-                .py(px(2.))
-                .rounded(px(20.))
-                .bg(t.accent_tint)
-                .child(div().size(px(6.)).rounded_full().bg(t.accent))
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_size(px(11.5))
-                        .text_color(t.accent)
-                        .child(following.filter(|_| !narrow).unwrap_or(SharedString::new_static("Live"))),
-                )
-                .when_some(tip, |live, tip| live.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
-        });
+        if self.tabs.is_empty() {
+            return empty_state(
+                IconName::FileDiff,
+                if working {
+                    "No changes yet. Files the agent edits show here."
+                } else {
+                    "The agent changed no files."
+                },
+                &t,
+            );
+        }
+        // A list cut off by the toolbar under it fades out where it is cut.
+        let below = self.changed_scroll.max_offset().y + self.changed_scroll.offset().y;
+        let list = div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .border_b_1()
+            .border_color(t.border)
+            .child(
+                div()
+                    .id("watch-changed")
+                    .w_full()
+                    .max_h(px(176.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.changed_scroll)
+                    .p(px(6.))
+                    .child(self.changed_rows("watch-changed-row", working, &t, cx)),
+            )
+            .when(below > px(1.), |list| {
+                list.child(div().absolute().left_0().right_0().bottom_0().h(px(24.)).bg(linear_gradient(
+                    180.,
+                    linear_color_stop(t.panel_bg.opacity(0.), 0.),
+                    linear_color_stop(t.panel_bg, 1.),
+                )))
+            });
 
         let mode = self.mode;
         let shown = ease(
@@ -1703,50 +2080,26 @@ impl WatchPanel {
             cx,
         );
         let this = cx.weak_entity();
-        let segment = |id: &'static str, icon: IconName, label: &'static str, on: f32, value: Mode| {
+        let mode_segment = |id: &'static str, label: &'static str, on: f32, value: Mode| {
             let this = this.clone();
-            h_flex()
-                .id(id)
-                .px(px(if narrow { 6. } else { 9. }))
-                .py(px(3.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .bg(t.panel_bg.opacity(on))
-                .text_color(mix(t.text_muted, t.text, on))
-                .when(on > 0.5, |segment| segment.shadow_sm().font_weight(FontWeight::MEDIUM))
-                .hover(|style| style.text_color(t.text))
-                .map(|segment| {
-                    if narrow {
-                        segment
-                            .child(Icon::new(icon).size(px(14.)))
-                            .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                    } else {
-                        segment.child(label)
-                    }
-                })
-                .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.set_mode(value, window, cx));
-                })
+            segment(id, on, &t).child(label).on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.set_mode(value, window, cx));
+            })
         };
-        let segments = h_flex()
-            .flex_none()
-            .p(px(2.))
-            .rounded(px(8.))
-            .bg(t.raised_bg)
-            .text_size(px(12.))
-            .child(segment("watch-mode-diff", IconName::FileDiff, "Diff", 1. - shown, Mode::Diff))
-            .child(segment("watch-mode-file", IconName::FileCode, "File", shown, Mode::File));
+        let segments = segmented(&t)
+            .child(mode_segment("watch-mode-diff", "Diff", 1. - shown, Mode::Diff))
+            .child(mode_segment("watch-mode-file", "File", shown, Mode::File));
 
-        let tab = active.and_then(|ix| self.tabs.get(ix));
+        let tab = self.active.and_then(|ix| self.tabs.get(ix));
         let menu_target = tab.map(|tab| (tab.path.clone(), tab.line.unwrap_or(0)));
         let weak = cx.weak_entity();
         let more = Button::new("watch-more")
             .ghost()
-            .rounded(px(7.))
-            .w(px(26.))
-            .h(px(26.))
+            .rounded(t.radius_control)
+            .w(t.control_height)
+            .h(t.control_height)
             .p_0()
-            .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_muted))
+            .child(Icon::new(IconName::Ellipsis).size(t.control_icon_size).text_color(t.text_muted))
             .dropdown_menu(move |menu, _, _| {
                 let Some((path, line)) = menu_target.clone() else {
                     return menu.label("No file yet");
@@ -1770,30 +2123,29 @@ impl WatchPanel {
                 )
             })
             .anchor(Anchor::TopRight);
-
-        let header = h_flex()
+        let toolbar = h_flex()
             .flex_none()
             .w_full()
-            .h(px(40.))
-            .pl(px(12.))
+            .h(px(38.))
+            .pl(px(10.))
             .pr(px(8.))
-            .gap(px(10.))
-            .overflow_hidden()
-            .child(tabs)
-            .children(live)
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(t.border)
             .child(segments)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .child(self.totals_label.clone()),
+            )
             .child(more);
 
         let body = match tab {
-            None => empty_state(
-                IconName::FileCode,
-                if working {
-                    "No changes yet. Files the agent edits open here."
-                } else {
-                    "The agent changed no files."
-                },
-                &t,
-            ),
+            None => empty_state(IconName::FileCode, "Loading…", &t),
             // Every changed file in one scroll, under their own headers.
             Some(_) if mode == Mode::Diff => match &self.surface {
                 // The diff, and under it the review of the change: its
@@ -1806,7 +2158,8 @@ impl WatchPanel {
                                 let threads = threads.clone();
                                 move |_: &review::CommentHere, window, cx| threads.update(cx, |threads, cx| threads.comment_here(window, cx))
                             })
-                            .child(threads.update(cx, |threads, cx| threads.bar(is_narrow(self.centre_width.get()), cx)))
+                            // The inspector is narrow: the bar's compact form.
+                            .child(threads.update(cx, |threads, cx| threads.bar(true, cx)))
                             .into_any_element(),
                         None => diff.into_any_element(),
                     }
@@ -1819,7 +2172,7 @@ impl WatchPanel {
                     .flex_none()
                     .w_full()
                     .h(px(28.))
-                    .px(px(16.))
+                    .px(px(12.))
                     .gap(px(6.))
                     .overflow_hidden()
                     .text_size(px(12.))
@@ -1884,61 +2237,73 @@ impl WatchPanel {
                     .into_any_element()
             }
         };
-
-        // Its width, for the header's labels: a layout that crosses
-        // [`CENTRE_LABELLED`] draws the header again (once, not every frame).
-        let (measured, view) = (self.centre_width.clone(), cx.entity_id());
-        let measure = canvas(
-            move |bounds, _, cx| {
-                let width = bounds.size.width;
-                if is_narrow(measured.replace(width)) != is_narrow(width) {
-                    cx.notify(view);
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-        let mut centre = v_flex()
-            .relative()
+        v_flex()
             .flex_1()
-            .min_w(CENTRE_MIN)
-            .h_full()
-            .child(measure)
-            .child(header)
-            .child(body);
-        if framed {
-            let focused = window.is_window_active();
-            let width = if focused { t.pane_focus_border } else { px(1.) };
-            centre.style().border_widths = EdgesRefinement {
-                top: Some(width.into()),
-                right: Some(width.into()),
-                bottom: Some(width.into()),
-                left: Some(width.into()),
-            };
-            centre = centre
-                .rounded(t.radius_pane)
-                .bg(t.panel_bg)
-                .border_color(if focused { t.accent_border } else { t.border })
-                .when(focused, |centre| centre.shadow(vec![t.pane_focus_shadow.clone()]))
-                .overflow_hidden();
-        }
-        centre.into_any_element()
+            .min_h_0()
+            .w_full()
+            .child(list)
+            .child(toolbar)
+            .child(body)
+            .into_any_element()
     }
 
-    fn render_right(
-        &mut self,
-        framed: bool,
-        session: &Entity<AgentSession>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// Files: what the agent changed, with its line counts, and what it
+    /// only read.
+    fn render_files(&self, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let (name, working, empty, approval) = {
-            let session = session.read(cx);
-            (session.title(), session.is_working(), session.items().is_empty(), session.approval().cloned())
+        let working = session.read(cx).is_working();
+        let section = |label: &'static str, count: SharedString, totals: Option<SharedString>| {
+            h_flex()
+                .w_full()
+                .gap(px(6.))
+                .text_size(px(11.5))
+                .child(div().font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(label))
+                .child(div().text_color(t.line_number).child(count))
+                .child(div().flex_1())
+                .children(totals.map(|totals| {
+                    div()
+                        .font_family(t.mono_font.clone())
+                        .text_color(t.text_muted)
+                        .child(totals)
+                }))
         };
-        let right = self.right;
+        let mut read = v_flex().w_full().gap(px(2.));
+        for (ix, row) in self.reads.iter().enumerate() {
+            let path = row.path.clone();
+            read = read.child(
+                file_row(("watch-read", ix), "R", t.text_muted, &row.path, row.name.clone(), row.dir.clone(), false, &t)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_file(path.clone(), 0, window, cx)
+                    })),
+            );
+        }
+        let has_reads = !self.reads.is_empty();
+        v_flex()
+            .id("watch-files")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .gap(px(14.))
+            .p(px(12.))
+            .overflow_y_scroll()
+            .child(section("Changed", self.changed_label.clone(), Some(self.totals_label.clone())))
+            .child(self.changed_rows("watch-files-changed", working, &t, cx))
+            .when(has_reads, |files| {
+                files
+                    .child(section("Read", self.read_label.clone(), None))
+                    .child(read)
+            })
+            .into_any_element()
+    }
+
+    /// Activity: the agent's reads, edits, commands and messages, newest
+    /// last, through the filter.
+    fn render_activity_list(&mut self, session: &Entity<AgentSession>, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let (name, working) = {
+            let session = session.read(cx);
+            (session.title(), session.is_working())
+        };
         let now = SystemTime::now();
         for row in &mut self.activity {
             let secs = working.then(|| now.duration_since(row.time).unwrap_or_default().as_secs());
@@ -1946,92 +2311,14 @@ impl WatchPanel {
                 row.ago = row_time(working, now, row.time);
             }
         }
-
         let filter = self.filter;
-        let weak = cx.weak_entity();
-        let filter_button = Button::new("watch-filter")
-            .ghost()
-            .rounded(px(7.))
-            .w(px(26.))
-            .h(px(26.))
-            .p_0()
-            .child(
-                Icon::new(IconName::ListFilter)
-                    .size(px(15.))
-                    .text_color(if filter == Filter::All { t.text_muted } else { t.accent }),
-            )
-            .dropdown_menu(move |mut menu, _, _| {
-                for option in Filter::ALL {
-                    let weak = weak.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(option.label())
-                            .checked(option == filter)
-                            .on_click(move |_, _, cx| {
-                                let _ = weak.update(cx, |this, cx| {
-                                    this.filter = option;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
-            .anchor(Anchor::TopRight);
-
-        let shown = ease(
-            ease_id("watch-right", cx.entity_id().as_u64()),
-            if right == Right::Transcript { 0. } else { 1. },
-            SELECT_EASE,
-            window,
-            cx,
-        );
-        let this = cx.weak_entity();
-        let segment = |id: &'static str, label: &'static str, on: f32, value: Right| {
-            let this = this.clone();
-            div()
-                .id(id)
-                .px(px(9.))
-                .py(px(3.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .bg(t.panel_bg.opacity(on))
-                .text_color(mix(t.text_muted, t.text, on))
-                .when(on > 0.5, |segment| segment.shadow_sm().font_weight(FontWeight::MEDIUM))
-                .hover(|style| style.text_color(t.text))
-                .child(label)
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.right = value;
-                        cx.notify();
-                    });
-                })
-        };
-        let segments = h_flex()
-            .flex_none()
-            .p(px(2.))
-            .rounded(px(8.))
-            .bg(t.raised_bg)
-            .text_size(px(12.))
-            .child(segment("watch-right-transcript", "Transcript", 1. - shown, Right::Transcript))
-            .child(segment("watch-right-activity", "Activity", shown, Right::Activity));
-        let header = h_flex()
-            .flex_none()
-            .w_full()
-            .h(px(40.))
-            .gap(px(8.))
-            .child(segments)
-            .when(working, |header| {
-                header.child(div().text_size(px(12.)).text_color(t.text_muted).child("live"))
-            })
-            .child(div().flex_1())
-            .when(right == Right::Activity, |header| header.child(filter_button));
-
         let mut rows = v_flex()
             .id("watch-activity")
             .w_full()
             .flex_1()
             .min_h_0()
             .gap(px(6.))
+            .p(px(10.))
             .overflow_y_scroll()
             .track_scroll(&self.activity_scroll);
         let mut shown = 0;
@@ -2053,41 +2340,220 @@ impl WatchPanel {
                     .child(if self.activity.is_empty() { "Nothing yet" } else { "Nothing matches the filter" }),
             );
         }
+        rows.into_any_element()
+    }
 
-        let composer = self.composer.clone();
+    /// The agents rail of a Flock run: the lead, then the workers, those
+    /// waiting on you first, then the working ones, then the rest. A row
+    /// has the agent's status, its time and what it is doing now; narrower,
+    /// only the logos stay, with that in their tooltips.
+    fn render_rail(&mut self, framed: bool, fit: Fit, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let lead = self.session.clone()?;
+        let width = fit.rail_width()?;
+        if lead.read(cx).subagents().is_empty() {
+            return None;
+        }
+        let list = fit == Fit::Wide;
+        let tabs = self.agent_tabs(cx);
+        let glow = motion::duration(GLOW, cx);
+        let now = Instant::now();
+        let hover = t.hover_bg;
 
-        let body = match (right, &self.transcript) {
-            (Right::Transcript, Some(_)) if empty => div()
-                .flex_1()
-                .min_h_0()
-                .child(empty_state(
-                    IconName::MessageSquare,
-                    SharedString::from(format!("Nothing from {name} yet")),
-                    &t,
-                ))
-                .into_any_element(),
-            // The transcript runs to the column's edges; its rows pad.
-            (Right::Transcript, Some(transcript)) => div()
-                .flex_1()
-                .min_h_0()
-                .mx(px(-12.))
-                .child(transcript.clone())
-                .into_any_element(),
-            _ => rows.into_any_element(),
+        let asking: Vec<&AgentTab> = tabs.iter().filter(|tab| tab.state == TabState::NeedsYou).collect();
+        let banner = (list && !asking.is_empty()).then(|| {
+            let first = asking[0].agent.clone();
+            let label = match asking.as_slice() {
+                [one] => SharedString::from(format!("{} needs you", one.name)),
+                many => SharedString::from(format!("{} agents need you", many.len())),
+            };
+            h_flex()
+                .id("watch-needs-you")
+                .flex_none()
+                .mx(px(6.))
+                .mt(px(6.))
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(9.))
+                .bg(t.warning.opacity(0.1))
+                .border_1()
+                .border_color(t.warning.opacity(0.3))
+                .cursor_pointer()
+                .child(Icon::new(IconName::ShieldAlert).size(px(14.)).text_color(t.warning))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text).child(label))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.warning)
+                        .child("Review"),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_agent(first.clone(), window, cx)))
+        });
+        let header = list.then(|| {
+            h_flex()
+                .flex_none()
+                .h(t.view_header_height)
+                .px(px(14.))
+                .gap(px(6.))
+                .border_b_1()
+                .border_color(t.border)
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Agents"))
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(tabs.len().to_string())))
+        });
+
+        let mut rows = v_flex()
+            .id("watch-agents")
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .gap(px(2.))
+            .p(px(6.))
+            .overflow_y_scroll()
+            .track_scroll(&self.rail_scroll)
+            .when(!list, |rows| rows.items_center());
+        for (ix, tab) in tabs.iter().enumerate() {
+            let (logo, doing, time) = {
+                let lead = lead.read(cx);
+                match &tab.agent {
+                    None => (agent_logo(lead.info(), px(24.), t), activity_line(lead), brief(lead, now)),
+                    Some(name) => {
+                        let Some(agent) = lead.subagents().iter().find(|agent| agent.name == **name) else {
+                            continue;
+                        };
+                        let logo = worker_logo(lead.info(), agent, px(24.), t);
+                        match lead.worker_session(name) {
+                            Some(worker) => {
+                                let worker = worker.read(cx);
+                                (logo, activity_line(worker), brief(worker, now))
+                            }
+                            // Not watched yet: what the lead last heard.
+                            None => (
+                                logo,
+                                agent.activity.as_ref().map(|activity| SharedString::from(activity.clone())).unwrap_or_default(),
+                                None,
+                            ),
+                        }
+                    }
+                }
+            };
+            // The model shows once, in the header; here only in the tooltip,
+            // with what a logo alone leaves out.
+            let model = {
+                let lead = lead.read(cx);
+                match &tab.agent {
+                    None => lead.models().0.as_deref().map(short_model),
+                    Some(name) => lead
+                        .subagents()
+                        .iter()
+                        .find(|agent| agent.name == **name)
+                        .and_then(|agent| agent.model.as_deref().map(short_model)),
+                }
+            };
+            let tip = if list {
+                model.map(SharedString::from)
+            } else {
+                let parts = [Some(tab.name.to_string()), model, (!doing.is_empty()).then(|| doing.to_string())];
+                Some(SharedString::from(parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")))
+            };
+            let selected = tab.agent == self.agent;
+            let agent = tab.agent.clone();
+            let dot = div()
+                .absolute()
+                .right(px(-3.))
+                .bottom(px(-3.))
+                .p(px(2.))
+                .rounded_full()
+                .bg(t.panel_bg)
+                .child(status_dot(tab.state, tab.ix, ("watch-agent-glow", ix), glow, t));
+            let logo = div().relative().flex_none().child(logo).child(dot);
+            let row = if list {
+                h_flex()
+                    .id(("watch-agent", ix))
+                    .w_full()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .child(logo)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                h_flex()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .when(selected, |name| name.font_weight(FontWeight::MEDIUM))
+                                            .text_color(t.text)
+                                            .child(tab.name.clone()),
+                                    )
+                                    .when(tab.agent.is_none(), |line| {
+                                        line.child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child("(lead)"))
+                                    })
+                                    .child(div().flex_1())
+                                    .children(time.map(|time| time_label(time, t))),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(if tab.state == TabState::NeedsYou { t.warning } else { t.text_muted })
+                                    .child(doing),
+                            ),
+                    )
+            } else {
+                h_flex()
+                    .id(("watch-agent", ix))
+                    .flex_none()
+                    .size(px(40.))
+                    .justify_center()
+                    .rounded(px(9.))
+                    .child(logo)
+            };
+            rows = rows.child(
+                row.when_some(tip, |row, tip| row.managed_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                    .cursor_pointer()
+                    .map(|row| if selected { row.bg(t.accent_tint) } else { row.hover(move |style| style.bg(hover)) })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select_agent(agent.clone(), window, cx))),
+            );
+        }
+        // Agents cut off above or below fade out where they are cut.
+        let offset = self.rail_scroll.offset().y;
+        let (above, below) = (-offset > px(1.), self.rail_scroll.max_offset().y + offset > px(1.));
+        let fade = |top: bool| {
+            let (from, to) = if top { (t.panel_bg, t.panel_bg.opacity(0.)) } else { (t.panel_bg.opacity(0.), t.panel_bg) };
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(24.))
+                .map(|fade| if top { fade.top_0() } else { fade.bottom_0() })
+                .bg(linear_gradient(180., linear_color_stop(from, 0.), linear_color_stop(to, 1.)))
         };
-        let approval = approval.map(|approval| self.render_approval(&approval, &t, cx));
-        column(framed, &t)
-            .w(if right == Right::Transcript { TRANSCRIPT_WIDTH } else { RIGHT_WIDTH })
-            .flex_shrink_1()
-            .min_w(RIGHT_MIN)
-            .gap(px(6.))
-            .px(px(12.))
-            .pb(px(12.))
-            .child(header)
-            .child(body)
-            .children(approval)
-            .child(composer)
-            .into_any_element()
+        let rows = v_flex()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(rows)
+            .when(above, |rows| rows.child(fade(true)))
+            .when(below, |rows| rows.child(fade(false)));
+        Some(
+            column(framed, t)
+                .w(width)
+                .children(header)
+                .children(banner)
+                .child(rows)
+                .into_any_element(),
+        )
     }
 
     /// The shown agent's pending question, with its options: answered
@@ -2226,6 +2692,7 @@ impl WatchPanel {
         let tab = path
             .as_ref()
             .and_then(|path| self.tabs.iter().position(|tab| tab.path == *path));
+        let opens = path.is_some();
         h_flex()
             .id(("watch-activity-row", ix))
             .w_full()
@@ -2235,7 +2702,7 @@ impl WatchPanel {
             .px(px(4.))
             .py(px(6.))
             .rounded(px(8.))
-            .when(path.is_some(), |row| row.cursor_pointer().hover(|style| style.bg(t.hover_bg)))
+            .when(opens, |row| row.cursor_pointer().hover(|style| style.bg(t.hover_bg)))
             .child(
                 div()
                     .size(px(22.))
@@ -2273,8 +2740,12 @@ impl WatchPanel {
                     }),
             )
             .child(time_label(row.ago.1.clone(), t))
+            // Its change, else its file.
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| match (tab, &path) {
-                (Some(tab), _) => this.select_tab(tab, true, window, cx),
+                (Some(tab), _) => {
+                    this.inspect = Inspect::Changes;
+                    this.select_tab(tab, true, window, cx)
+                }
                 (None, Some(path)) => this.open_file(path.clone(), 0, window, cx),
                 (None, None) => {}
             }))
@@ -2467,12 +2938,6 @@ fn file_row(
         .child(div().flex_1())
 }
 
-/// Whether a centre `width` wide (0: not laid out yet) shows its header's
-/// controls as icons.
-fn is_narrow(width: Pixels) -> bool {
-    width > px(0.) && width < CENTRE_LABELLED
-}
-
 /// A column of the view: an island of its own when popped out, else a
 /// region of the block's island.
 fn column(framed: bool, t: &Tokens) -> Div {
@@ -2495,11 +2960,161 @@ fn empty_state(icon: IconName, text: impl Into<SharedString>, t: &Tokens) -> Any
         .items_center()
         .justify_center()
         .gap(px(8.))
+        .px(px(24.))
+        .text_center()
         .text_size(px(12.5))
         .text_color(t.text_muted)
         .child(Icon::new(icon).size(px(22.)).text_color(t.line_number))
         .child(text.into())
         .into_any_element()
+}
+
+/// A ghost icon button of a header row, with its tooltip, at the size of
+/// every control of the view ([`Tokens::control_height`]).
+fn icon_button(id: &'static str, icon: IconName, tip: impl Into<SharedString>, t: &Tokens) -> Stateful<Div> {
+    let tip = tip.into();
+    let hover = t.hover_bg;
+    div()
+        .id(id)
+        .flex_none()
+        .size(t.control_height)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(t.radius_control)
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(Icon::new(icon).size(t.control_icon_size).text_color(t.text_muted))
+        .managed_tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+}
+
+/// The view's mode switch (the inspector's tabs, Diff and File): its
+/// [`segment`]s on the raised fill, at the size of every control of the
+/// view.
+fn segmented(t: &Tokens) -> Div {
+    h_flex()
+        .flex_none()
+        .h(t.control_height)
+        .p(px(2.))
+        .rounded(t.radius_control)
+        .bg(t.raised_bg)
+        .text_size(t.control_text_size)
+}
+
+/// A segment of [`segmented`], lifted onto the panel as far as it is
+/// chosen (`on`, 0 to 1: eased while the choice moves).
+fn segment(id: impl Into<ElementId>, on: f32, t: &Tokens) -> Stateful<Div> {
+    let text = t.text;
+    h_flex()
+        .id(id)
+        .flex_none()
+        .h_full()
+        .gap(px(5.))
+        .px(px(9.))
+        .rounded(t.radius_control - px(2.))
+        .cursor_pointer()
+        .bg(t.panel_bg.opacity(on))
+        .text_color(mix(t.text_muted, t.text, on))
+        .when(on > 0.5, |segment| segment.shadow_sm().font_weight(FontWeight::MEDIUM))
+        .hover(move |style| style.text_color(text))
+}
+
+/// What a task may open with that only frames it for the agent.
+const TASK_SCAFFOLDING: [&str; 4] = ["your assignment:", "your task:", "assignment:", "task:"];
+
+/// A worker's task shaped for the header: its first sentence, and the
+/// whole task, both without the prompt's scaffolding ("Your assignment:").
+/// `None` when nothing is left.
+fn task_summary(task: &str) -> Option<(SharedString, SharedString)> {
+    let mut text = task.trim();
+    while let Some(prefix) = TASK_SCAFFOLDING
+        .iter()
+        .find(|prefix| text.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)))
+    {
+        text = text[prefix.len()..].trim_start();
+    }
+    if text.is_empty() {
+        return None;
+    }
+    // The first paragraph, its lines joined, up to its first full stop
+    // (not one inside an abbreviation such as "e.g.").
+    let paragraph = text.split("\n\n").next().unwrap_or(text);
+    let line = paragraph.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join(" ");
+    let ends = |at: usize, c: char| {
+        let word = line[..at].rsplit(char::is_whitespace).next().unwrap_or_default();
+        matches!(c, '.' | '!' | '?')
+            && line[at + c.len_utf8()..].starts_with(char::is_whitespace)
+            && !(c == '.' && word.contains('.'))
+    };
+    let end = line
+        .char_indices()
+        .find(|&(at, c)| ends(at, c))
+        .map_or(line.len(), |(at, c)| at + c.len_utf8());
+    Some((SharedString::from(line[..end].to_string()), SharedString::from(text.to_string())))
+}
+
+/// A status pill's word as the start of a line: `thinking` → `Thinking`.
+fn capitalized(word: &str) -> SharedString {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => SharedString::from(first.to_uppercase().chain(chars).collect::<String>()),
+        None => SharedString::default(),
+    }
+}
+
+/// An agent's status dot: its colour, glowing, while it works; amber while
+/// it waits on you.
+fn status_dot(state: TabState, worker: Option<usize>, id: impl Into<ElementId>, glow: Duration, t: &Tokens) -> AnyElement {
+    let color = match state {
+        TabState::Working => worker.map_or(t.accent, |ix| agent_color(ix, t)),
+        TabState::NeedsYou => t.warning,
+        TabState::Done => t.status_done,
+        TabState::Failed => t.danger,
+        TabState::Idle => t.text_muted,
+    };
+    let dot = div().flex_none().size(px(7.)).rounded_full().bg(color);
+    if state != TabState::Working {
+        return dot.into_any_element();
+    }
+    let dot = dot.shadow(vec![BoxShadow {
+        color: color.opacity(0.6),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(6.),
+        spread_radius: px(0.),
+        inset: false,
+    }]);
+    if glow.is_zero() {
+        dot.into_any_element()
+    } else {
+        dot.with_animation(id, Animation::new(glow).repeat(), |dot, t| {
+            dot.opacity(0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU).cos()))
+        })
+        .into_any_element()
+    }
+}
+
+/// How long `session` has run: to now while it works, else to its last
+/// activity, where an idle agent's time stands.
+fn run_time(session: &AgentSession, now: Instant) -> Duration {
+    let end = if session.is_working() { now } else { session.last_activity() };
+    end.saturating_duration_since(session.started_at())
+}
+
+/// A rail row's time: `48s`, `13m`, `1h05`; none while the agent has no
+/// time to show (0s).
+fn brief(session: &AgentSession, now: Instant) -> Option<SharedString> {
+    let secs = run_time(session, now).as_secs();
+    if secs == 0 && !session.is_working() {
+        return None;
+    }
+    let label = if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h{:02}", secs / 3600, (secs % 3600) / 60)
+    };
+    Some(label.into())
 }
 
 /// Whether a view that is Following goes to the agent's newest edit. Not
@@ -2670,20 +3285,15 @@ impl Panel for WatchPanel {
         })
     }
 
-    /// The agent's logo and the session's title.
+    /// The eye and "Watching <session>": the chat's own tab has the
+    /// agent's logo and its name, so the two read apart.
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let session = self.session.as_ref().map(|session| session.read(cx));
+        let name = self.tab_name(cx).unwrap_or_default();
         h_flex()
             .gap(px(7.))
-            .children(session.map(|session| agent_logo(session.info(), px(16.), &t)))
-            .child(Icon::new(IconName::Eye).size(px(13.)).text_color(t.text_muted))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(session.map_or_else(|| SharedString::new_static("Watching"), |session| session.title())),
-            )
+            .child(Icon::new(IconName::Eye).size(px(14.)).text_color(t.text_muted))
+            .child(div().min_w_0().truncate().child(name))
     }
 
     fn zoom_control(&self, _: &App) -> Option<PanelControl> {
@@ -2700,129 +3310,94 @@ impl Render for WatchPanel {
         let t = tokens(cx);
         self.step_follow(window, cx);
         let framed = self.home.is_some();
-        let root = v_flex()
+        // The regions fold with the width measured at the last layout; a
+        // layout that crosses a step draws again (once, not every frame).
+        let fit = Fit::of(self.width.get());
+        if fit != self.fit {
+            self.fit = fit;
+            self.inspector = None;
+        }
+        let (measured, view) = (self.width.clone(), cx.entity_id());
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let width = bounds.size.width;
+                if Fit::of(measured.replace(width)) != Fit::of(width) {
+                    cx.notify(view);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let root = h_flex()
             .id("dove-watch")
+            .key_context(WATCH_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &WatchPreviousAgent, window, cx| this.step_agent(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &WatchNextAgent, window, cx| this.step_agent(1, window, cx)))
+            .relative()
             .size_full()
+            .overflow_hidden()
             .font_family(t.ui_font.clone())
-            .text_color(t.text);
+            .text_color(t.text)
+            .child(measure);
         let Some(session) = self.shown.clone() else {
             return root.child(empty_state(IconName::Eye, "This agent's session has ended.", &t));
         };
-        let strip = self.render_strip(framed, &t, cx);
-        let left = self.render_left(framed, &session, cx);
-        let centre = self.render_centre(framed, &session, window, cx);
-        let right = self.render_right(framed, &session, window, cx);
-        let columns = h_flex().w_full().flex_1().min_h_0().overflow_hidden();
-        let columns = if framed {
-            columns.gap(t.pane_gap).child(left).child(centre).child(right)
+        let open = self.inspector_open(fit);
+        let docked = open && fit.docks();
+        let rail = self.render_rail(framed, fit, &t, cx);
+        let main = self.render_main(framed, fit, open, &session, window, cx);
+        let side = fit.side_width(open).map(|width| {
+            let side = column(framed, &t).w(width);
+            if docked {
+                side.child(self.render_inspector(&session, window, cx))
+            } else {
+                side.child(self.render_inspector_strip(&t, cx))
+            }
+        });
+        // Too narrow to sit beside the transcript: a drawer over it.
+        let drawer = (open && !docked).then(|| {
+            let width = drawer_width(self.width.get());
+            let inspector = self.render_inspector(&session, window, cx);
+            div()
+                .absolute()
+                .inset_0()
+                .child(
+                    div()
+                        .id("watch-scrim")
+                        .absolute()
+                        .inset_0()
+                        .bg(t.scrim)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.set_inspector(false, cx))),
+                )
+                .child(
+                    v_flex()
+                        .id("watch-drawer")
+                        .occlude()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(width)
+                        // A drawer's surface: opaque enough over the transcript.
+                        .bg(t.popover_bg)
+                        .backdrop_blur(t.popover_blur)
+                        .border_l_1()
+                        .border_color(t.border)
+                        .shadow_lg()
+                        .child(inspector),
+                )
+        });
+        let root = if framed {
+            root.gap(t.pane_gap).children(rail).child(main).children(side)
         } else {
-            let divider = || div().flex_none().w(px(1.)).h_full().bg(t.border);
-            columns
-                .child(left)
-                .child(divider())
-                .child(centre)
-                .child(divider())
-                .child(right)
+            let divider = || div().flex_none().w(px(1.)).h_full().bg(t.border).into_any_element();
+            root.children(rail.map(|rail| [rail, divider()]).into_iter().flatten())
+                .child(main)
+                .children(side.map(|side| [divider(), side.into_any_element()]).into_iter().flatten())
         };
-        root.when(framed, |root| root.gap(t.pane_gap)).children(strip).child(columns)
-    }
-}
-
-impl WatchPanel {
-    /// The agent strip of a Flock run: "Flock (lead)", then a tab per
-    /// worker (running ones first) with its status dot and short model id.
-    /// Scrolls sideways when the workers outgrow it.
-    fn render_strip(&mut self, framed: bool, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let lead = self.session.as_ref()?;
-        if lead.read(cx).subagents().is_empty() {
-            return None;
-        }
-        let tabs = self.agent_tabs(cx);
-        let glow = motion::duration(GLOW, cx);
-        let selected = self.agent.clone();
-        let strip = h_flex()
-            .id("watch-agents")
-            .flex_none()
-            .w_full()
-            .h(px(40.))
-            .px(px(12.))
-            .gap(px(14.))
-            .overflow_x_scroll()
-            .track_scroll(&self.strip_scroll)
-            .children(tabs.into_iter().enumerate().map(|(ix, tab)| {
-                let is_selected = tab.agent == selected;
-                let color = match tab.state {
-                    TabState::Working => tab.ix.map_or(t.accent, |ix| agent_color(ix, t)),
-                    TabState::NeedsYou => t.warning,
-                    TabState::Done => t.status_done,
-                    TabState::Failed => t.danger,
-                    TabState::Idle => t.text_muted,
-                };
-                let dot = div().flex_none().size(px(7.)).rounded_full().bg(color);
-                let dot = if tab.state == TabState::Working {
-                    let dot = dot.shadow(vec![BoxShadow {
-                        color: color.opacity(0.6),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(6.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }]);
-                    if glow.is_zero() {
-                        dot.into_any_element()
-                    } else {
-                        dot.with_animation(("watch-agent-glow", ix), Animation::new(glow).repeat(), |dot, t| {
-                            dot.opacity(0.55 + 0.45 * (0.5 + 0.5 * (t * std::f32::consts::TAU).cos()))
-                        })
-                        .into_any_element()
-                    }
-                } else {
-                    dot.into_any_element()
-                };
-                let lead = tab.agent.is_none();
-                let agent = tab.agent.clone();
-                h_flex()
-                    .id(("watch-agent", ix))
-                    .flex_none()
-                    .h_full()
-                    .gap(px(7.))
-                    .px(px(4.))
-                    .cursor_pointer()
-                    .child(dot)
-                    .child(
-                        div()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .when(is_selected, |name| name.font_weight(FontWeight::MEDIUM))
-                            .text_color(if is_selected { t.text } else { t.text_muted })
-                            .hover(|style| style.text_color(t.text))
-                            .child(tab.name.clone()),
-                    )
-                    .when(lead, |tab| {
-                        tab.child(div().whitespace_nowrap().text_size(px(12.5)).text_color(t.text_muted).child("(lead)"))
-                    })
-                    .children(tab.model.map(|model| {
-                        div()
-                            .whitespace_nowrap()
-                            .font_family(t.mono_font.clone())
-                            .text_size(px(11.))
-                            .text_color(t.line_number)
-                            .child(model)
-                    }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.select_agent(agent.clone(), window, cx)
-                    }))
-            }));
-        Some(if framed {
-            strip
-                .rounded(t.radius_pane)
-                .bg(t.panel_bg)
-                .border_1()
-                .border_color(t.border)
-                .into_any_element()
-        } else {
-            strip.border_b_1().border_color(t.border).into_any_element()
-        })
+        root.children(drawer)
     }
 }
 
@@ -3007,6 +3582,22 @@ mod tests {
     }
 
     #[test]
+    fn a_task_shows_its_first_sentence_without_the_prompts_scaffolding() {
+        let (summary, whole) = task_summary(
+            "Your assignment:\n\nImplement issue #147 (watch view looks clunky): one row\nof chrome, e.g. tabs. Then check it.\n\nRepo: dove.",
+        )
+        .unwrap();
+        assert_eq!(summary, "Implement issue #147 (watch view looks clunky): one row of chrome, e.g. tabs.");
+        assert!(whole.starts_with("Implement issue #147") && whole.ends_with("Repo: dove."), "{whole}");
+        // No full stop: the whole first paragraph.
+        assert_eq!(task_summary("task: fix the parser\n\nmore").unwrap().0, "fix the parser");
+        assert_eq!(task_summary("Why does 1.5 round down? Find out.").unwrap().0, "Why does 1.5 round down?");
+        assert_eq!(task_summary("  Your assignment:  "), None);
+        assert_eq!(capitalized("thinking"), "Thinking");
+        assert_eq!(capitalized(""), "");
+    }
+
+    #[test]
     fn the_file_view_marks_what_the_agent_added_and_removed() {
         let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
         let new = old.replace("line 2\n", "line two\n").replace("line 18\n", "line 18\nline 18b\n").replace("line 5\n", "");
@@ -3068,6 +3659,55 @@ mod tests {
         assert_eq!(quote_of("a.png", &added, Side::New, 0..1, ""), None);
     }
 
+    /// Issue #145's steps: three columns from 1000, a compact rail and the
+    /// inspector folded from 720, one column below.
+    #[test]
+    fn the_view_folds_at_the_plans_widths() {
+        assert_eq!(Fit::of(px(0.)), Fit::Wide, "before the first layout");
+        assert_eq!(Fit::of(px(1392.)), Fit::Wide);
+        assert_eq!(Fit::of(px(1000.)), Fit::Wide);
+        assert_eq!(Fit::of(px(999.)), Fit::Medium);
+        assert_eq!(Fit::of(px(900.)), Fit::Medium);
+        assert_eq!(Fit::of(px(899.)), Fit::Narrow);
+        assert_eq!(Fit::of(px(720.)), Fit::Narrow);
+        assert_eq!(Fit::of(px(719.)), Fit::Small);
+        assert_eq!(Fit::of(px(320.)), Fit::Small);
+        // The rail's rows only with three columns; its logos down to 720.
+        assert_eq!(Fit::Wide.rail_width(), Some(RAIL_WIDTH));
+        assert_eq!(Fit::Medium.rail_width(), Some(RAIL_ICONS));
+        assert_eq!(Fit::Narrow.rail_width(), Some(RAIL_ICONS));
+        assert_eq!(Fit::Small.rail_width(), None);
+        // An open inspector sits beside the transcript only where it fits;
+        // closed (as it is while nothing changed), it is a strip.
+        assert_eq!(Fit::Wide.side_width(true), Some(INSPECTOR_WIDTH));
+        assert_eq!(Fit::Medium.side_width(true), Some(INSPECTOR_WIDTH));
+        assert_eq!(Fit::Narrow.side_width(true), Some(INSPECTOR_STRIP));
+        assert_eq!(Fit::Wide.side_width(false), Some(INSPECTOR_STRIP));
+        assert_eq!(Fit::Small.side_width(true), None);
+        assert_eq!(Fit::Small.side_width(false), None);
+        // One column below 720: the transcript has all of it.
+        assert_eq!(Fit::Small.transcript_width(px(700.), true, true), px(700.));
+        assert_eq!(Fit::Wide.transcript_width(px(1000.), true, true), px(1000. - 240. - 372. - 2.));
+        assert_eq!(Fit::Wide.transcript_width(px(1000.), false, false), px(1000. - 52. - 1.));
+    }
+
+    /// Nothing clips: at every width from the window's 720 minimum up, in
+    /// every state, the transcript keeps a readable measure.
+    #[test]
+    fn the_transcript_keeps_a_readable_measure_at_every_width() {
+        for width in (720..=2560).map(|width| px(width as f32)) {
+            let fit = Fit::of(width);
+            for (flock, open) in [(false, false), (false, true), (true, false), (true, true)] {
+                let room = fit.transcript_width(width, flock, open);
+                assert!(room >= px(320.), "{width:?} ({fit:?}, flock {flock}, open {open}): {room:?}");
+            }
+        }
+        // The drawer leaves a margin to close it by, down to a tiny view.
+        assert_eq!(drawer_width(px(700.)), DRAWER_WIDTH);
+        assert_eq!(drawer_width(px(300.)), px(276.));
+        assert_eq!(drawer_width(px(10.)), px(0.));
+    }
+
     #[test]
     fn times_read_like_the_design() {
         let now = SystemTime::now();
@@ -3098,14 +3738,13 @@ mod tests {
         AgentTab {
             agent: None,
             name: "Flock".into(),
-            model: Some("opus-5-5".into()),
             state: TabState::Working,
             ix: None,
         }
     }
 
     #[test]
-    fn the_lead_comes_first_then_running_workers() {
+    fn the_lead_comes_first_then_those_waiting_on_you_then_working_ones() {
         let workers = [
             worker("Done1", Status::Done),
             worker("Csv", Status::Working),
@@ -3113,18 +3752,23 @@ mod tests {
             worker("Asker", Status::NeedsYou),
             worker("Starter", Status::Starting),
         ];
-        let tabs = agent_tabs(lead(), &workers);
+        let tabs = agent_tabs(lead(), &workers, |_| false);
         let names: Vec<&str> = tabs.iter().map(|tab| tab.name.as_ref()).collect();
-        assert_eq!(names, ["Flock", "Csv", "Asker", "Starter", "Done1", "Broken"]);
+        assert_eq!(names, ["Flock", "Asker", "Csv", "Starter", "Done1", "Broken"]);
         assert_eq!(tabs[0].agent, None);
-        assert_eq!(tabs[2].state, TabState::NeedsYou);
+        assert_eq!(tabs[1].state, TabState::NeedsYou);
         assert_eq!(tabs[5].state, TabState::Failed);
         // Cut off by dove's closing: idle, never failed.
         assert_eq!(TabState::of(&Status::Interrupted), TabState::Idle);
-        assert!(!TabState::of(&Status::Interrupted).running());
-        assert_eq!(tabs[1].model.as_ref().map(|model| model.as_ref()), Some("sonnet-5"));
+        assert_eq!(TabState::of(&Status::Interrupted).rank(), TabState::Done.rank());
         // Each keeps its place among the subagents, for its colour.
-        assert_eq!(tabs[1].ix, Some(1));
+        assert_eq!(tabs[2].ix, Some(1));
+        // A question open waits on you whatever the status says, and
+        // sorts with the others waiting, in the order they started.
+        let tabs = agent_tabs(lead(), &workers, |name| name == "Broken");
+        let names: Vec<&str> = tabs.iter().map(|tab| tab.name.as_ref()).collect();
+        assert_eq!(names, ["Flock", "Broken", "Asker", "Csv", "Starter", "Done1"]);
+        assert_eq!(tabs[1].state, TabState::NeedsYou);
     }
 
     #[test]
@@ -3132,10 +3776,10 @@ mod tests {
         let workers: Vec<Subagent> = (0..40)
             .map(|n| worker(&format!("W{n}"), if n % 3 == 0 { Status::Working } else { Status::Done }))
             .collect();
-        let tabs = agent_tabs(lead(), &workers);
+        let tabs = agent_tabs(lead(), &workers, |_| false);
         assert_eq!(tabs.len(), 41);
         let running = tabs[1..].iter().take_while(|tab| tab.state == TabState::Working).count();
-        assert_eq!(running, 14, "the running ones lead the strip");
+        assert_eq!(running, 14, "the running ones lead the rail");
         // W39 is the last running one; W38 the last done one, at the end.
         assert_eq!(tab_of(&tabs, Some("W39")), Some(14));
         assert_eq!(tab_of(&tabs, Some("W38")), Some(40));
@@ -3154,7 +3798,7 @@ mod tests {
         ];
         workers[1].parent = Some("Lead2".into());
         let rows = crate::panes::agent::flock::rows(&workers, false);
-        let tabs = agent_tabs(lead(), &workers);
+        let tabs = agent_tabs(lead(), &workers, |_| false);
         for row in &rows {
             let ix = tab_of(&tabs, Some(&row.name)).expect("every row has a tab");
             assert_eq!(tabs[ix].agent.as_deref(), Some(&*row.name));

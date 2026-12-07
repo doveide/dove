@@ -2236,7 +2236,12 @@ impl Render for AgentPanel {
                 this.update(cx, |this, cx| this.render_block(ix, window, cx))
             })
             .with_list_style(StyleRefinement::default().pt(px(8.)).pb(px(8.)))
-            .with_row_style(StyleRefinement::default().px(px(if self.embedded { 14. } else { 24. })))
+            .with_row_style(if self.embedded {
+                // The watch view's main column: a readable measure, centred.
+                StyleRefinement::default().px(px(14.)).max_w(t.reading_width).mx_auto()
+            } else {
+                StyleRefinement::default().px(px(24.))
+            })
             .with_bottom_fade(t.panel_bg)
             .into_any_element()
         };
