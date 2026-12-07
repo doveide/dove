@@ -302,6 +302,8 @@ mod tests {
             diff: None,
             duration: None,
             card: None,
+            input: None,
+            exit: None,
         })
     }
 

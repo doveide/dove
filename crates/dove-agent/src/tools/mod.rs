@@ -49,7 +49,7 @@ use std::{
 };
 
 pub use ask::{AskAnswer, AskOption, AskQuestion};
-use dove_agent_model::{Diff, ToolCard};
+use dove_agent_model::{Diff, Exit, ToolCard};
 use dove_llm::{AbortSignal, Content, Json, ToolSpec, Usage};
 pub use image::{ShownImage, image_output};
 pub use edit::{EditStore, file_version};
@@ -247,6 +247,8 @@ pub struct ToolDetails {
     /// Why a call failed, as a stable kind (`stale_tag`, `no_match`, ...),
     /// for loop detection; `None` on success or for tools that don't say.
     pub error_kind: Option<&'static str>,
+    /// `bash`: how the command ended.
+    pub exit: Option<Exit>,
 }
 
 pub trait ToolUi: Sync {

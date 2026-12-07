@@ -2,6 +2,21 @@
 
 use std::process::ExitStatus;
 
+use dove_agent_model::Exit;
+
+/// How the command ended, for the chat's detail of the call: its exit code,
+/// or the signal that killed it; `None` when it gave neither.
+pub(crate) fn exit(status: ExitStatus) -> Option<Exit> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return Some(Exit::Signal(signal));
+        }
+    }
+    status.code().map(Exit::Code)
+}
+
 /// The final line for an unsuccessful exit; `None` for success.
 pub(crate) fn describe(status: ExitStatus) -> Option<String> {
     if status.success() {

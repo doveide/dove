@@ -47,6 +47,7 @@ mod prompt_card;
 mod review;
 pub(crate) mod turns;
 mod tool_cards;
+mod tool_detail;
 mod worklog;
 
 use std::{
@@ -262,6 +263,8 @@ pub struct AgentPanel {
     card_open: HashMap<usize, bool>,
     /// Thoughts shown in full, by item.
     thought_open: HashSet<usize>,
+    /// Tool steps showing their detail, by item, with their output's view.
+    call_open: HashMap<usize, Entity<TextViewState>>,
     /// Mermaid cards showing their source, by (item, segment).
     source_open: HashSet<(usize, usize)>,
     summary_open: HashSet<usize>,
@@ -438,6 +441,7 @@ impl AgentPanel {
             diff_open: HashMap::new(),
             card_open: HashMap::new(),
             thought_open: HashSet::new(),
+            call_open: HashMap::new(),
             source_open: HashSet::new(),
             summary_open: HashSet::new(),
             guard_open: HashSet::new(),
@@ -521,6 +525,7 @@ impl AgentPanel {
         self.diff_open.clear();
         self.card_open.clear();
         self.thought_open.clear();
+        self.call_open.clear();
         self.source_open.clear();
         self.summary_open.clear();
         self.context_open.clear();
@@ -801,6 +806,7 @@ impl AgentPanel {
                 self.diff_open.retain(|ix, _| *ix < start);
                 self.card_open.retain(|ix, _| *ix < start);
                 self.thought_open.retain(|ix| *ix < start);
+                self.call_open.retain(|ix, _| *ix < start);
                 self.source_open.retain(|(ix, _)| *ix < start);
                 self.context_open.retain(|(ix, _), _| *ix < start);
                 self.context_all.retain(|(ix, _)| *ix < start);
@@ -825,6 +831,7 @@ impl AgentPanel {
             }
             AgentSessionEvent::ItemChanged(ix) => {
                 self.refresh_row(*ix, cx);
+                self.refresh_call_view(*ix, cx);
                 self.rebuild_blocks(true, cx);
                 self.remeasure_item(*ix, cx);
             }

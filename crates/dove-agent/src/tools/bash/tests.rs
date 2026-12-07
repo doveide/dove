@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dove_agent_model::Exit;
 use serde_json::json;
 
 use super::{
@@ -989,6 +990,20 @@ fn failing_pipeline_reports_output_in_order_and_the_exit_code() {
     assert!(output.is_error);
     assert!(text.starts_with("first\nsecond\nb\n\n"), "{text}");
     assert_eq!(text.lines().last(), Some("Exit code 3."));
+    assert_eq!(output.details.exit, Some(Exit::Code(3)));
+}
+
+#[test]
+fn success_and_a_kill_report_how_the_command_ended() {
+    let harness = Harness::new();
+    let output = harness.run(&BashTool, json!({ "command": "echo hi" }));
+    assert!(!output.is_error);
+    assert_eq!(output.details.exit, Some(Exit::Code(0)));
+    if is_bash() {
+        let output = harness.run(&BashTool, json!({ "command": "kill -9 $$" }));
+        assert!(output.is_error);
+        assert_eq!(output.details.exit, Some(Exit::Signal(9)), "{}", harness.text(&output));
+    }
 }
 
 #[test]
@@ -1006,6 +1021,7 @@ fn timeout_kills_the_whole_tree() {
     assert!(output.is_error);
     assert!(text.starts_with("[Stopped at the 2 s timeout]\nstarted"), "{text}");
     assert!(text.contains("`timeout`") && text.contains("`service`"), "{text}");
+    assert_eq!(output.details.exit, Some(Exit::Timeout));
     let before = std::fs::read_to_string(&marker).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), before, "the background loop survived");
@@ -1026,6 +1042,7 @@ fn abort_returns_promptly() {
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     assert!(output.is_error);
     assert_eq!(harness.text(&output), "[Cancelled]");
+    assert_eq!(output.details.exit, Some(Exit::Aborted));
 }
 
 #[test]
