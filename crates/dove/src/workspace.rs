@@ -1416,6 +1416,10 @@ impl Workspace {
             ViewKind::Flow => self.open_flow(window, cx),
             ViewKind::Profiler => self.open_profiler(window, cx),
             ViewKind::Orchestration => self.open_latest_orchestration(window, cx),
+            // Opened from an agent (it has no shortcut of its own).
+            ViewKind::Watch => {
+                self.show_view(ViewKind::Watch, window, cx);
+            }
         }
     }
 
@@ -1447,6 +1451,12 @@ impl Workspace {
                 self.close_view(kind, window, cx);
                 if let Some(session) = session {
                     self.open_orchestration(session, window, cx);
+                }
+            }
+            ViewKind::Watch => {
+                self.close_view(kind, window, cx);
+                if let Some(session) = session {
+                    self.open_watch(session, window, cx);
                 }
             }
         }
@@ -2533,8 +2543,8 @@ impl Workspace {
         view.downcast::<WatchPanel>().ok()?.read(cx).session().cloned()
     }
 
-    /// Show what `session` is working on: focus the view watching it (in
-    /// the dock or in a window of its own), or open one in the centre.
+    /// Show what `session` is working on: the view watching it where it is
+    /// (a window of its own, or a tab it was minimized to), else its page.
     pub fn open_watch(&mut self, session: Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_watch_on(session, None, window, cx);
     }
@@ -2570,20 +2580,70 @@ impl Workspace {
             });
             return;
         }
-        // Opened from a tool view (a worker in the orchestration view): in
-        // the code view.
-        self.enter_code(window, cx);
-        let existing = self
-            .panels_of::<WatchPanel>(cx)
+        // Minimized to a tab of the code view: that tab.
+        let tab = self
+            .with_code(window, cx, |this, _, cx| this.panels_of::<WatchPanel>(cx))
             .into_iter()
             .find(|panel| panel.read(cx).session() == Some(&session));
-        if let Some(existing) = existing {
-            existing.update(cx, |panel, cx| panel.select_agent(agent, window, cx));
-            self.focus_panel(PanelId::from(existing.entity_id()), window, cx);
+        if let Some(tab) = tab {
+            self.enter_code(window, cx);
+            tab.update(cx, |panel, cx| panel.select_agent(agent, window, cx));
+            self.focus_panel(PanelId::from(tab.entity_id()), window, cx);
             return;
         }
-        let panel = cx.new(|cx| WatchPanel::new(self.deps(), session, agent, window, cx));
-        self.add_to_center(panel_handle(panel), window, cx);
+        if let Some(page) = self.watch_page(&session, window, cx) {
+            self.show_view(ViewKind::Watch, window, cx);
+            page.update(cx, |panel, cx| panel.select_agent(agent, window, cx));
+            return;
+        }
+        let panel = cx.new(|cx| WatchPanel::new(self.deps(), session.clone(), agent, window, cx));
+        self.show_watch_page(&session, panel, window, cx);
+    }
+
+    /// The view on `session`'s watch page, when its page is open.
+    fn watch_page(&mut self, session: &Entity<AgentSession>, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<WatchPanel>> {
+        let open = self.views.get(ViewKind::Watch)?.session.as_ref()?.entity_id() == session.entity_id();
+        if !open {
+            return None;
+        }
+        self.with_view(ViewKind::Watch, window, cx, |this, _, cx| this.panels_of::<WatchPanel>(cx))?
+            .into_iter()
+            .next()
+    }
+
+    /// Show `panel` as `session`'s watch page: a page of its own over the
+    /// window, as the Git graph is. One run has a page at a time: another
+    /// run's gives way.
+    fn show_watch_page(&mut self, session: &Entity<AgentSession>, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
+        panel.update(cx, |panel, cx| panel.set_paged(true, cx));
+        let primary = PanelId::from(panel.entity_id());
+        let layout = DockLayout::h_split().child(DockLayout::tabs().panel_view(panel_handle(panel), cx), None);
+        self.build_view(ViewKind::Watch, layout, primary, Some(session.downgrade()), window, cx);
+        self.show_view(ViewKind::Watch, window, cx);
+    }
+
+    /// Minimize the watch page to a tab of the code view; the view goes on
+    /// there as it was.
+    pub(crate) fn minimize_watch(&mut self, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = panel.read(cx).session().cloned() else {
+            return;
+        };
+        let state = panel.read(cx).state();
+        let tab = cx.new(|cx| WatchPanel::restore(self.deps(), session, state, None, window, cx));
+        self.close_view(ViewKind::Watch, window, cx);
+        self.enter_code(window, cx);
+        self.add_to_center(panel_handle(tab), window, cx);
+    }
+
+    /// Open a watch tab as its run's page again, going on as it was.
+    pub(crate) fn page_watch(&mut self, panel: Entity<WatchPanel>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = panel.read(cx).session().cloned() else {
+            return;
+        };
+        let state = panel.read(cx).state();
+        let page = cx.new(|cx| WatchPanel::restore(self.deps(), session.clone(), state, None, window, cx));
+        self.remove_panel(panel, window, cx);
+        self.show_watch_page(&session, page, window, cx);
     }
 
     /// The multi-agent orchestration view of `session` (a Flock
@@ -4173,6 +4233,12 @@ impl Workspace {
             ViewKind::Profiler => {
                 if let Some(file) = crate::panes::profiler::loaded_file(cx) {
                     push(file.into());
+                }
+            }
+            ViewKind::Watch => {
+                let watched = self.views.get(ViewKind::Watch).and_then(|slot| slot.session.as_ref()?.upgrade());
+                if let Some(session) = watched {
+                    push(session.read(cx).title());
                 }
             }
             _ => {}

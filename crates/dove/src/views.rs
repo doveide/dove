@@ -2,9 +2,10 @@
 //! tool (frames 12326, 9791, 12720 and 16520).
 //!
 //! [`ViewKind::Code`] is the workspace's everyday layout; the others are
-//! the Git graph, the Flow board, the profiler and the orchestration of an
-//! agent run. Each open view keeps its own live dock area, so its panes stay
-//! alive while another view is shown, and only the shown view is drawn.
+//! the Git graph, the Flow board, the profiler, the orchestration of an
+//! agent run and the agent watch view's page. Each open view keeps its own
+//! live dock area, so its panes stay alive while another view is shown,
+//! and only the shown view is drawn.
 //! [`Views`] is the bookkeeping: which views are open, which one is shown,
 //! and what happens when one empties. The workspace owns the dock areas
 //! (crate::workspace).
@@ -36,6 +37,9 @@ pub enum ViewKind {
     Profiler,
     /// An agent run's lead, its workers and what needs you.
     Orchestration,
+    /// The agent watch view of a run, over the whole window. Minimized, it
+    /// is a tab of the code view instead.
+    Watch,
 }
 
 impl ViewKind {
@@ -48,6 +52,7 @@ impl ViewKind {
             ViewKind::Flow => "flow",
             ViewKind::Profiler => "profiler",
             ViewKind::Orchestration => "orchestration",
+            ViewKind::Watch => "watch",
         }
     }
 
@@ -62,6 +67,7 @@ impl ViewKind {
             ViewKind::Flow => Some("Flow"),
             ViewKind::Profiler => Some("Profile"),
             ViewKind::Orchestration => Some("orchestrator"),
+            ViewKind::Watch => Some("watch"),
         }
     }
 
@@ -74,6 +80,7 @@ impl ViewKind {
             ViewKind::Flow => "dove-view-flow",
             ViewKind::Profiler => "dove-view-profiler",
             ViewKind::Orchestration => "dove-view-orchestration",
+            ViewKind::Watch => "dove-view-watch",
         }
     }
 }
