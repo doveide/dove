@@ -1280,12 +1280,20 @@ fn paint_rows(plan: &Plan, bounds: Bounds<Pixels>, moving: bool, shift: f32, win
                 continue;
             };
             let x = geometry.cell_x(side);
+            let digits = if cell.picked { &plan.digits_picked } else { &plan.digits };
+            if geometry.compact {
+                // One column: the new line's number, else the old one.
+                if let Some(number) = cell.numbers.iter().rev().flatten().next() {
+                    let right = x + LANE + geometry.numbers - NUMBER_PAD;
+                    digits.paint(*number as u32 + 1, at(right, y), line_height, window, cx);
+                }
+                continue;
+            }
             for (column, number) in cell.numbers.iter().enumerate() {
                 let Some(number) = number else {
                     continue;
                 };
                 let right = x + LANE + NUMBER * (column as f32 + 1.) - NUMBER_PAD;
-                let digits = if cell.picked { &plan.digits_picked } else { &plan.digits };
                 digits.paint(*number as u32 + 1, at(right, y), line_height, window, cx);
             }
         }

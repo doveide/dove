@@ -1026,6 +1026,8 @@ impl WatchPanel {
             let mut surface = DiffSurface::new(set.clone(), cx);
             surface.set_lookups(Some(lookups), cx);
             surface.set_asks(Some(asked), cx);
+            // The inspector is narrow: one line-number column.
+            surface.set_compact(true, cx);
             surface
         });
         // The change's review, where the Changes view keeps it: a thread

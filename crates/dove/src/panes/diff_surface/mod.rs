@@ -73,6 +73,9 @@ pub(crate) use tree::{Shown, TreeFile, TreeRow, row_of, shown, tree_rows};
 pub(crate) const LANE: f32 = 26.;
 /// One line-number column.
 pub(crate) const NUMBER: f32 = 38.;
+/// The compact gutter's one line-number column (a narrow host's, the watch
+/// view's inspector): the new line's number, or a removed line's old one.
+const NUMBER_COMPACT: f32 = 32.;
 /// The column of the edge bar.
 pub(crate) const EDGE: f32 = 14.;
 /// Between the edge bar's column and the code.
@@ -307,6 +310,10 @@ pub(crate) struct Geometry {
     pub cell: f32,
     /// Where the code starts within a cell.
     pub code: f32,
+    /// The width of the line-number columns before the edge bar.
+    pub numbers: f32,
+    /// One line-number column in unified (see [`DiffSurface::set_compact`]).
+    pub compact: bool,
     /// The advance of one column of the code font.
     pub advance: f32,
     /// Columns of code a cell has room for.
@@ -314,14 +321,17 @@ pub(crate) struct Geometry {
 }
 
 impl Geometry {
-    fn new(width: f32, height: f32, mode: Mode, advance: f32) -> Self {
+    fn new(width: f32, height: f32, mode: Mode, advance: f32, compact: bool) -> Self {
         let content = (width - RULER).max(0.);
-        let (cell, code) = match mode {
-            Mode::Unified => (content, LANE + 2. * NUMBER + EDGE + CODE_GAP),
-            Mode::Split => (((content - 1.) / 2.).floor().max(0.), LANE + NUMBER + EDGE + CODE_GAP),
+        let compact = compact && mode == Mode::Unified;
+        let (cell, numbers) = match mode {
+            Mode::Unified if compact => (content, NUMBER_COMPACT),
+            Mode::Unified => (content, 2. * NUMBER),
+            Mode::Split => (((content - 1.) / 2.).floor().max(0.), NUMBER),
         };
+        let code = LANE + numbers + EDGE + CODE_GAP;
         let columns = if advance > 0. { ((cell - code - CODE_PAD) / advance).floor().max(1.) as u32 } else { 80 };
-        Self { width, height, mode, cell, code, advance, columns }
+        Self { width, height, mode, cell, code, numbers, compact, advance, columns }
     }
 
     /// The left edge of the cell of `side` (in unified there is one cell).
@@ -482,6 +492,8 @@ pub struct DiffSurface {
     pub(crate) mode: Mode,
     pub(crate) wrap: bool,
     hide_whitespace: bool,
+    /// One line-number column (unified only), for a narrow host.
+    compact: bool,
     all_open: bool,
     pub(crate) geometry: Geometry,
     scroll: Scroll,
@@ -593,8 +605,9 @@ impl DiffSurface {
             mode: Mode::Unified,
             wrap: false,
             hide_whitespace: false,
+            compact: false,
             all_open: false,
-            geometry: Geometry::new(0., 0., Mode::Unified, 0.),
+            geometry: Geometry::new(0., 0., Mode::Unified, 0., false),
             scroll: Scroll::new(),
             scroll_x: 0.,
             wanted: VecDeque::new(),
@@ -914,7 +927,7 @@ impl DiffSurface {
         let held = self.line_under_pointer();
         self.anchored(|this| {
             this.mode = mode;
-            this.geometry = Geometry::new(this.geometry.width, this.geometry.height, mode, this.geometry.advance);
+            this.geometry = Geometry::new(this.geometry.width, this.geometry.height, mode, this.geometry.advance, this.compact);
             this.shape_epoch += 1;
             (0..this.files.len()).for_each(|place| this.lay_out(place, cx));
         });
@@ -1436,7 +1449,7 @@ impl DiffSurface {
                 state.colors = None;
             }
         }
-        let geometry = Geometry::new(f32::from(bounds.size.width), f32::from(bounds.size.height), self.mode, advance);
+        let geometry = Geometry::new(f32::from(bounds.size.width), f32::from(bounds.size.height), self.mode, advance, self.compact);
         if geometry != self.geometry {
             let rewrap = self.wrap && geometry.columns != self.geometry.columns;
             let reshape = geometry.columns != self.geometry.columns || geometry.advance != self.geometry.advance;
@@ -1600,6 +1613,22 @@ impl DiffSurface {
             (0..this.files.len()).for_each(|place| this.lay_out(place, cx));
         });
         cx.emit(SurfaceEvent::State);
+        cx.notify();
+    }
+
+    /// One line-number column in unified, for a narrow host (the watch
+    /// view's inspector): the new line's number, or a removed line's old
+    /// one, so the code keeps the room the second column took.
+    pub fn set_compact(&mut self, compact: bool, cx: &mut Context<Self>) {
+        if self.compact == compact {
+            return;
+        }
+        self.anchored(|this| {
+            this.compact = compact;
+            this.geometry = Geometry::new(this.geometry.width, this.geometry.height, this.mode, this.geometry.advance, compact);
+            this.shape_epoch += 1;
+            (0..this.files.len()).for_each(|place| this.lay_out(place, cx));
+        });
         cx.notify();
     }
 
