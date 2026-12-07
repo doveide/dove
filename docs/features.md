@@ -741,6 +741,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     removed lines as `Before the change, …`), to the agent that made the change, whichever
     agent block has the focus. Each agent's tab has its own composer: what you wrote or
     quoted for one agent waits on its tab while you look at another's.
+- **Tool steps in the chat** — a command, search, fetch, delegation or other tool step of a
+  chat's work log opens with a click on its row: the full command (wrapping; other tools show
+  their arguments as `key: value` rows), its folder, how long it ran and how it ended
+  (`exit 0`, `exit 2`, `signal 9`, `timed out`, `aborted`, `killed`), and the last
+  20 lines of its output, selectable, while it runs too. Show all opens the whole output as a
+  read-only pane in the centre that follows the step while it runs; Copy command (Copy
+  arguments), Copy output, and Run in terminal, which types the command into a new terminal
+  in its folder without running it. A long command on its row ends in an ellipsis with the
+  whole of it in a tooltip, and the command on a folded log's summary line opens the log on
+  that step. Chats saved before dove kept a call's arguments show its title instead.
 - **Chat history** — an agent block remembers its chat in the project's saved layout, so
   after a restart a Flock block reopens it: the transcript, tool cards and the Flock card
   replay from `dove.db` and the chat goes on where it was (work dove closed during comes back

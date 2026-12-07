@@ -2193,6 +2193,12 @@ fn on_demand_tools_run_through_the_gateway_as_themselves() {
     assert_eq!(outcomes[2], ("deploy".to_owned(), "started direct".to_owned(), false), "granted for the session, by name");
     assert!(outcomes[3].2 && outcomes[3].1.contains("There is no tool `nope` for this agent. On demand: deploy, "), "{:?}", outcomes[3]);
     assert!(h.tool_items().iter().any(|item| item.title == "deploy: npm run dev" && item.status == ToolStatus::Done));
+    // The item keeps the arguments of the tool it ran, not the gateway's.
+    assert!(
+        h.tool_items().iter().any(|item| item.input == Some(json!({ "command": "npm run dev" }))),
+        "{:?}",
+        h.tool_items()
+    );
     // Every request lists the same tools.
     assert!(requests.iter().filter(|ctx| !is_title(ctx)).all(|ctx| ctx.tools == first_request.tools));
 }

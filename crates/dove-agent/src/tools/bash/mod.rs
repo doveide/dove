@@ -416,7 +416,11 @@ impl Call {
         let mut output = ToolOutput {
             content: vec![util::text(text)],
             is_error: failed,
-            details: ToolDetails { artifact: captured.artifact.clone(), ..ToolDetails::default() },
+            details: ToolDetails {
+                artifact: captured.artifact.clone(),
+                exit: exit_of(&ran.end, kept.is_some()),
+                ..ToolDetails::default()
+            },
         };
         if let End::Waiting(reason) = &ran.end {
             reason.show(cx, &mut output);
@@ -433,6 +437,19 @@ fn artifact_id(call_id: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
     format!("bash-{}", if clean.is_empty() { "call" } else { &clean })
+}
+
+/// How a run ended, for the chat; `None` while it runs on as a service
+/// (`kept`).
+fn exit_of(end: &End, kept: bool) -> Option<dove_agent_model::Exit> {
+    use dove_agent_model::Exit;
+    match end {
+        End::Exited(status) => status::exit(*status),
+        End::TimedOut { .. } => Some(Exit::Timeout),
+        End::Aborted => Some(Exit::Aborted),
+        End::Waiting(_) if kept => None,
+        End::Waiting(_) => Some(Exit::Stopped),
+    }
 }
 
 /// What the command printed, as far as it is kept in memory: all of it,

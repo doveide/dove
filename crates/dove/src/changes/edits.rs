@@ -305,6 +305,8 @@ pub(crate) mod tests {
             }),
             duration: None,
             card: None,
+            input: None,
+            exit: None,
         }
     }
 

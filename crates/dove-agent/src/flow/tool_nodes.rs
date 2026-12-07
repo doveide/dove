@@ -313,6 +313,8 @@ impl Item {
             diff: None,
             duration: None,
             card: None,
+            input: None,
+            exit: None,
         };
         run.ui(Event::ItemAdded(dove_agent_model::Item::Tool(call.clone())));
         Self { call, started: Instant::now(), output: Mutex::default() }

@@ -62,6 +62,7 @@ use crate::{
         problems::{self, ProblemsPanel},
         pull_requests::PullRequestsPanel,
         terminal::TerminalPanel,
+        tool_output::{self, ToolOutputPanel},
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
         watch::{self, WatchPanel},
         welcome::WelcomePanel,
@@ -574,6 +575,12 @@ fn summarize(panel: &Arc<dyn BasePanelView>, cx: &App) -> PanelSummary {
     }
     if view.clone().downcast::<ChangesView>().is_ok() {
         return simple(NestKind::Welcome, IconName::GitCompare, "Changes");
+    }
+    if let Ok(output) = view.clone().downcast::<ToolOutputPanel>() {
+        return PanelSummary {
+            label: output.read(cx).label(),
+            ..simple(NestKind::Terminal, IconName::SquareTerminal, "")
+        };
     }
     if let Ok(watch) = view.clone().downcast::<WatchPanel>() {
         let session = watch.read(cx).session().map(|session| session.read(cx));
@@ -2470,6 +2477,28 @@ impl Workspace {
         self.add_to_center(panel_handle(panel), window, cx);
     }
 
+    /// The whole output of tool call `call` of `session`, read-only, in the
+    /// centre: a chat step's Show all. Focuses the pane already showing it.
+    pub(crate) fn open_tool_output(
+        &mut self,
+        session: Entity<AgentSession>,
+        call: dove_agents::ItemId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.enter_code(window, cx);
+        let existing = self
+            .panels_of::<ToolOutputPanel>(cx)
+            .into_iter()
+            .find(|panel| panel.read(cx).shows(&session, &call));
+        if let Some(existing) = existing {
+            self.focus_panel(PanelId::from(existing.entity_id()), window, cx);
+            return;
+        }
+        let panel = cx.new(|cx| ToolOutputPanel::new(self.deps(), session, call, window, cx));
+        self.add_to_center(panel_handle(panel), window, cx);
+    }
+
     /// Add `panel` as a new tab of the focused centre block, else of the
     /// active file's; the welcome screen gives way to it.
     fn add_to_center(&mut self, panel: Arc<dyn BasePanelView>, window: &mut Window, cx: &mut Context<Self>) {
@@ -3765,6 +3794,15 @@ impl Workspace {
         if let Some(view) = terminal.read(cx).terminal().cloned() {
             let view = view.read(cx);
             view.write(shell_line(&view.shell_name(), command, &command.cwd).into_bytes());
+        }
+    }
+
+    /// Type `command` into a new terminal tab in `cwd` without running it: a
+    /// chat step's Run in terminal.
+    pub(crate) fn type_unrun_in_new_terminal(&mut self, cwd: PathBuf, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.new_terminal_in(cwd, window, cx);
+        if let Some(view) = terminal.read(cx).terminal().cloned() {
+            view.read(cx).write(tool_output::typed_command(command).into_bytes());
         }
     }
 

@@ -2,7 +2,11 @@
 //! steps (reads with file chips, searches, edits with a preview of their
 //! change, commands with a pass pill, every other tool); once the turn moves
 //! on it collapses to one summary line ("Thought 4s · Worked 38s · read 3
-//! files · settings.rs +14 −1 · cargo test 12 passed"). A click toggles it.
+//! files · settings.rs +14 −1 · cargo test 12 passed"). A click toggles it;
+//! a click on the summary's command opens the log on that command's detail.
+//!
+//! A command, search, fetch, delegation or other tool step opens to its
+//! detail ([`super::tool_detail`]) with a click on its row.
 //!
 //! An edit's preview is the first rows of its complete diff (`dove-diff`,
 //! drawn as the Changes view draws its rows, without lane and headers);
@@ -158,11 +162,9 @@ pub(super) fn item_tests(item: &Item) -> Option<(u32, u32)> {
     }
 }
 
-/// A command's title without its prompt sign.
+/// A command's first line, whole (its element cuts it to fit).
 fn command_of(call: &ToolCall) -> SharedString {
-    let title = first_line(&call.title);
-    let title = title.strip_prefix("$ ").unwrap_or(title);
-    super::clip(title, 60)
+    SharedString::from(first_line(&super::tool_detail::command_text(call)).to_owned())
 }
 
 /// The paths a tool acted on.
@@ -454,9 +456,18 @@ impl AgentPanel {
             })
             .next_back();
         if let Some((ix, call)) = last_run {
+            let hover = t.text;
             line = line
                 .child(dot())
-                .child(mono(command_of(call), t))
+                .child(
+                    mono(command_of(call), t)
+                        .id(ElementId::NamedInteger("agent-summary-command".into(), ix as u64))
+                        .hover(move |this| this.text_color(hover))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.reveal_call(start, ix, cx);
+                        })),
+                )
                 .children(run_pill(call.status, self.row_tests(ix), t));
         }
         if let Some((_, call)) = calls().rfind(|(kind, _)| matches!(kind, StepKind::Other | StepKind::Fetch | StepKind::Task))
@@ -608,13 +619,17 @@ impl AgentPanel {
                     .into_any_element()
             }
             StepKind::Search => {
-                let title = calls.first().map(|call| super::clip(first_line(&call.title), 70)).unwrap_or_default();
-                row.child(icon(IconName::Search))
+                let Some(call) = calls.first() else {
+                    return div().into_any_element();
+                };
+                let title = super::clip(first_line(&call.title), 70);
+                let row = row
+                    .child(icon(IconName::Search))
                     .child(verb("Searched"))
                     .child(mono(title, t))
                     .child(div().flex_1())
-                    .child(trailing)
-                    .into_any_element()
+                    .child(trailing);
+                self.expandable_step(first, call, row, t, cx)
             }
             StepKind::Edit => self.render_edit_step(first, calls.first().copied(), live, trailing, t, cx),
             StepKind::Run => {
@@ -627,13 +642,14 @@ impl AgentPanel {
                     .copied()
                     .find(|ix| matches!(items.get(*ix), Some(Item::Tool(_))))
                     .and_then(|ix| self.row_tests(ix));
-                row.child(icon(IconName::SquareTerminal))
+                let row = row
+                    .child(icon(IconName::SquareTerminal))
                     .child(verb("Ran"))
-                    .child(mono(command_of(call), t))
+                    .child(self.command_line(first, call, t))
                     .child(div().flex_1())
                     .children(run_pill(call.status, tests, t))
-                    .child(trailing)
-                    .into_any_element()
+                    .child(trailing);
+                self.expandable_step(first, call, row, t, cx)
             }
             StepKind::Briefing => {
                 // `<flock-briefing>` / `<system-reminder>`, then its first line.
@@ -680,7 +696,8 @@ impl AgentPanel {
                 // A browser call of a session still open: its live view.
                 let browser = calls.iter().find(|call| crate::browser_live::has_call(&call.id, cx)).map(|call| call.id.clone());
                 let show_hover = t.text;
-                row.child(icon(other_icon(call)))
+                let row = row
+                    .child(icon(other_icon(call)))
                     .when(!label.is_empty(), |this| this.child(verb(label)))
                     .child(mono(name, t))
                     .when(!rest.is_empty(), |this| {
@@ -708,11 +725,14 @@ impl AgentPanel {
                                 .hover(move |this| this.text_color(show_hover))
                                 .child(Icon::new(IconName::AppWindow).size(px(12.)))
                                 .child("Show browser")
-                                .on_click(move |_, _, cx| crate::browser_live::show_call(&call_id, cx)),
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::browser_live::show_call(&call_id, cx);
+                                }),
                         )
                     })
-                    .child(trailing)
-                    .into_any_element()
+                    .child(trailing);
+                self.expandable_step(first, call, row, t, cx)
             }
         }
     }

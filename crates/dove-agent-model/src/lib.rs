@@ -245,6 +245,27 @@ pub struct ToolCall {
     /// What the debug, service, build, lsp and web tools found, for the
     /// chat's tool cards (the UI's; the model reads `output`).
     pub card: Option<ToolCard>,
+    /// The arguments it ran with (after a gateway call is unwrapped), for
+    /// the chat's detail of the step; `None` in sessions saved before they
+    /// were kept, and for calls without arguments.
+    pub input: Option<serde_json::Value>,
+    /// How a command ended; `None` for other tools and while it runs.
+    pub exit: Option<Exit>,
+}
+
+/// How a command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum Exit {
+    /// It exited with this code.
+    Code(i32),
+    /// A signal killed it.
+    Signal(i32),
+    /// It ran past its timeout and was killed.
+    Timeout,
+    /// The turn was stopped while it ran.
+    Aborted,
+    /// It stopped to wait on input nobody would give, and was killed.
+    Stopped,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

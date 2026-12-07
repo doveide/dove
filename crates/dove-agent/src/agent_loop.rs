@@ -22,7 +22,7 @@ use std::{
 use dove_agent_model::{
     Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource,
     Item, ItemId, ModelInfo, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
-    ToolStatus, TriggerPayload, Usage as UiUsage, is_internal_url, str_arg, tool_kind, tool_title,
+    ToolStatus, TriggerPayload, Usage as UiUsage, gateway_call, is_internal_url, str_arg, tool_kind, tool_title,
 };
 use dove_llm::{
     AbortSignal, AssistantMessage, CacheRetention, Content, Context, Effort, ErrorClass, Json, Message,
@@ -4062,6 +4062,7 @@ impl Agent {
         if let Some(card) = &item.card {
             self.cards.push((call.id.clone(), card.clone()));
         }
+        item.exit = output.details.exit;
         item.duration = call.started.map(|started| started.elapsed());
         (self.emit)(Event::ItemUpdated(Item::Tool(item.clone())));
         // Each further file the call changed shows as an edit of its own, so
@@ -4078,6 +4079,8 @@ impl Agent {
                 diff: Some(diff.clone()),
                 duration: item.duration,
                 card: None,
+                input: None,
+                exit: None,
             })));
         }
         for image in &output.details.images {
@@ -4771,6 +4774,8 @@ impl Agent {
             diff: None,
             duration: None,
             card: None,
+            input: (!args.is_null()).then(|| args.clone()),
+            exit: None,
         }
     }
 
@@ -5249,6 +5254,9 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<Item> {
                                 diff: None,
                                 duration: None,
                                 card: card_of(&cards, call_id, name, arguments),
+                                input: Some(gateway_call(name, arguments).map_or_else(|| arguments.clone(), |(_, args)| args))
+                                    .filter(|args| !args.is_null()),
+                                exit: None,
                             }));
                         },
                         _ => {},

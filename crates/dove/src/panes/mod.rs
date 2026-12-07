@@ -28,6 +28,7 @@ pub(crate) mod review;
 pub mod skin;
 pub mod terminal;
 pub mod tests;
+pub(crate) mod tool_output;
 pub mod watch;
 pub mod welcome;
 
@@ -252,6 +253,11 @@ pub fn register(cx: &mut App) {
     register_panel(cx, watch::PANEL_NAME, |_, window, cx| {
         let deps = cx.global::<PaneDeps>().clone();
         panel_handle(cx.new(|cx| watch::WatchPanel::orphan(deps, window, cx)))
+    });
+    // Nor do their tool calls: a restored output pane removes itself.
+    register_panel(cx, tool_output::PANEL_NAME, |_, window, cx| {
+        let deps = cx.global::<PaneDeps>().clone();
+        panel_handle(cx.new(|cx| tool_output::ToolOutputPanel::orphan(deps, window, cx)))
     });
     // A git change comes back as it was; an agent's change cannot be named
     // in a layout, so its pane comes back on the working tree.

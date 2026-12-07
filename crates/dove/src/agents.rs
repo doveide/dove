@@ -2668,6 +2668,8 @@ pub(crate) mod tests {
             diff: None,
             duration: None,
             card: None,
+            input: None,
+            exit: None,
         })
     }
 
@@ -3787,6 +3789,8 @@ pub(crate) mod tests {
             }),
             duration: None,
             card: None,
+            input: None,
+            exit: None,
         })
     }
 
@@ -3840,6 +3844,8 @@ pub(crate) mod tests {
             diff: None,
             duration: None,
             card: None,
+            input: None,
+            exit: None,
         });
         apply(
             &mut session,
