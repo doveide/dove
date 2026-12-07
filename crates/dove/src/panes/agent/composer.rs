@@ -1063,7 +1063,10 @@ impl Composer {
         cx.notify();
     }
 
-    fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// Attaches dropped or picked files (ones already attached or refused
+    /// are skipped). The chat panel sends it the files dropped anywhere on
+    /// it.
+    pub(crate) fn add_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let mut added = false;
         for path in paths {
             if let Some(attachment) = attach::accept(&path, path.is_dir(), &self.attachments) {
