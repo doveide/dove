@@ -62,7 +62,12 @@ jobs:
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             keyutils
 
+      # Only main saves: a pull request restores main's cache and adds none of its own. One entry
+      # per job is 1.2-1.6 GB and GitHub keeps 10 GB per repository, so entries saved by pull
+      # requests pushed main's out and the next runs started cold (#175).
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
