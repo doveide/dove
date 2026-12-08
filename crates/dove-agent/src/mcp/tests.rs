@@ -535,6 +535,10 @@ fn a_local_server_s_own_children_end_with_it() {
 pub(crate) struct HttpServer {
     pub(crate) url: String,
     pub(crate) state: Arc<TestState>,
+    bearer: Option<&'static str>,
+    /// Kept open across [`Self::restart`]: macOS can keep a just-closed
+    /// listener's port busy for a few milliseconds, so binding it again fails.
+    listener: std::net::TcpListener,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -547,15 +551,29 @@ impl HttpServer {
 
     /// A server on `port` (0: any) that wants `Bearer <bearer>` when given.
     pub(crate) fn serve(bearer: Option<&'static str>, port: u16) -> Self {
+        let listener =
+            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|error| panic!("binding 127.0.0.1:{port}: {error}"));
+        Self::listen(listener, bearer)
+    }
+
+    /// The server going away and coming back on the same port: its sessions
+    /// and connections end, and the new one starts with fresh state.
+    pub(crate) fn restart(mut self) -> Self {
+        self.stop();
+        Self::listen(self.listener.try_clone().unwrap(), self.bearer)
+    }
+
+    fn listen(listener: std::net::TcpListener, bearer: Option<&'static str>) -> Self {
+        let port = listener.local_addr().unwrap().port();
+        let serving = listener.try_clone().unwrap();
+        serving.set_nonblocking(true).unwrap();
         let state = Arc::new(TestState::default());
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let (ready_tx, ready) = std::sync::mpsc::channel();
         let shared = state.clone();
         let thread = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-                ready_tx.send(listener.local_addr().unwrap().port()).unwrap();
+                let listener = tokio::net::TcpListener::from_std(serving).unwrap();
                 let handler_state = shared.clone();
                 let service = rmcp::transport::streamable_http_server::StreamableHttpService::new(
                     move || Ok(TestServer { state: handler_state.clone(), dir: None, exit_after_list: false }),
@@ -592,19 +610,33 @@ impl HttpServer {
             });
             runtime.shutdown_timeout(Duration::from_millis(100));
         });
-        let port = ready.recv().unwrap();
-        Self { url: format!("http://127.0.0.1:{port}/mcp"), state, stop: Some(stop), thread: Some(thread) }
+        Self { url: format!("http://127.0.0.1:{port}/mcp"), state, bearer, listener, stop: Some(stop), thread: Some(thread) }
     }
-}
 
-impl Drop for HttpServer {
-    fn drop(&mut self) {
+    fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+
+    /// The session ids requests carried.
+    fn sessions(&self) -> Vec<String> {
+        self.state
+            .headers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|headers| headers.get("mcp-session-id").and_then(|value| value.to_str().ok()).map(str::to_owned))
+            .collect()
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -646,26 +678,19 @@ fn http_end_to_end() {
 #[test]
 fn a_restarted_server_gets_a_new_session() {
     let first = HttpServer::start();
-    let port: u16 = first.url.rsplit(':').next().unwrap().trim_end_matches("/mcp").parse().unwrap();
     let hub = McpHub::start(vec![remote(&first.url)], vec![], None);
     hub.wait_ready(Duration::from_secs(30));
     let harness = Harness::new();
     let increment = find(&hub, "mcp__remote_increment");
     assert_eq!(harness.text(&harness.run(increment.as_ref(), json!({}))), "1");
-    drop(first);
-    let second = HttpServer::serve(None, port);
+    let old = first.sessions();
+    assert!(!old.is_empty());
+    let second = first.restart();
     wait_for("a working call on the new server", Duration::from_secs(20), || {
         harness.text(&harness.run(increment.as_ref(), json!({}))) == "1"
     });
-    let sessions: Vec<String> = second
-        .state
-        .headers
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|headers| headers.get("mcp-session-id").and_then(|value| value.to_str().ok()).map(str::to_owned))
-        .collect();
-    assert!(!sessions.is_empty(), "the new server's session is used");
+    let sessions = second.sessions();
+    assert!(sessions.iter().any(|session| !old.contains(session)), "the new server's session is used: {sessions:?}, old {old:?}");
     hub.shutdown(Duration::from_secs(5));
 }
 
