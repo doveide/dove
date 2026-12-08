@@ -71,89 +71,47 @@ Apple Silicon Macs, macOS 11 or newer:
 brew install --cask doveide/tap/dove
 ```
 
-Or download `dove-<version>-arm64.dmg` from [Releases](https://github.com/doveide/dove/releases)
-and drag dove to Applications. If macOS says dove can't be opened, allow it under **System
-Settings › Privacy & Security**, or run `xattr -dr com.apple.quarantine /Applications/dove.app`.
+Or download `dove-<version>-arm64.dmg` from [Releases](https://github.com/doveide/dove/releases),
+drag dove to Applications, and choose **dove › Install "dove" Command…** once for the `dove`
+command. If macOS says dove can't be opened, allow it under **System Settings › Privacy &
+Security**.
 
-Then open a folder from a terminal with `dove .` (`dove --help` for more). Homebrew puts the
-`dove` command on your PATH; with the `.dmg`, choose **dove › Install "dove" Command…** once. It
-hands the folder to the running dove, or starts dove and gives the terminal back.
+Then open a folder from a terminal with `dove .`.
 
 ## Install on Windows
 
-Windows 10 (1703 or newer) and Windows 11, on 64-bit Intel and AMD processors. Download
-`dove-<version>-x64-setup.exe` from [Releases](https://github.com/doveide/dove/releases) and run
-it. It installs dove for all users in `C:\Program Files\dove` with a Start menu entry, and offers
-two extras: `dove` on the PATH (on unless you untick it) and a desktop icon. A newer setup
-upgrades the install in place and closes dove first if it is running. To remove dove, uninstall it
-under **Settings › Apps › Installed apps**; it too closes a running dove first.
+Windows 10 (1703 or newer) and 11, x64. Download `dove-<version>-x64-setup.exe` from
+[Releases](https://github.com/doveide/dove/releases) and run it. It installs dove for all users,
+puts `dove` on the PATH, and upgrades an older install in place. Uninstall it under **Settings ›
+Apps › Installed apps**.
 
-- **Save your work before you upgrade or uninstall.** The setup and the uninstaller close a
-  running dove without it asking to save: unsaved changes in open files are lost. Both say so
-  before they close it, except when run silently, which closes it without asking.
-- **What uninstalling leaves.** Your settings and dove's data stay in `%APPDATA%\dove` and
-  `%LOCALAPPDATA%\dove`, for a later install to pick up; delete both folders to remove them too.
-- **"Windows protected your PC".** The setup is not signed yet, so SmartScreen stops it the first
-  time: choose **More info**, then **Run anyway**. To check the download first, compare
-  `Get-FileHash dove-<version>-x64-setup.exe` with `SHA256SUMS` on the release page.
-- **Why it asks for administrator rights.** dove itself runs as administrator, which its profiler
-  needs to record. A program like that has to sit where only an administrator can replace it, so
-  the setup installs for all users and has no per-user mode.
-- **Without a window.** From an administrator prompt,
-  `dove-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART` installs or upgrades
-  silently, with the same choices as last time. `/MERGETASKS="desktopicon"` adds the desktop icon
-  and `/MERGETASKS="!addtopath"` keeps dove off the PATH.
-  `"C:\Program Files\dove\unins000.exe" /VERYSILENT` uninstalls; if dove is open and does not
-  close, it ends with exit code 1 and removes nothing.
+- **Save your work first.** The setup and the uninstaller close a running dove without asking it
+  to save.
+- **"Windows protected your PC".** The setup isn't signed yet: choose **More info**, then **Run
+  anyway**.
+- **Silently**, from an administrator prompt:
+  `dove-<version>-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
 
-`dove-<version>-x64.zip` is `dove.exe` alone, for running it without installing: it needs no
-runtime and no other file. `dove-<version>-x64.pdb.zip` holds its debug symbols; with `dove.pdb`
-beside `dove.exe`, crash logs name source lines. There is no build for Windows on Arm yet.
-
-Then open a folder from a terminal with `dove .` (`dove --help` for more). It hands the folder to
-the running dove, or starts dove and gives the terminal back. dove is a windowed program, so
-the prompt does not wait for it: what `dove --version` and `dove --help` print appears just
-after the prompt has come back.
+`dove-<version>-x64.zip` is `dove.exe` alone, to run without installing. Then open a folder from a
+terminal with `dove .`.
 
 ## Install on Linux
 
-Linux downloads are available on [Releases](https://github.com/doveide/dove/releases). The x86-64
-build targets Ubuntu 22.04 or newer; ARM64 targets Ubuntu 24.04 or newer. Both formats use the
-host's system libraries (ALSA, FreeType, Fontconfig, XCB, xkbcommon) and Vulkan driver.
-
-### Run without installing
-
-Download `dove-<version>-linux-<arch>.AppImage` (`x86_64` or `aarch64`), mark it executable,
-and run it:
+x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer):
 
 ```sh
-image=dove-0.1.0-linux-x86_64.AppImage  # use the filename you downloaded
-chmod +x "$image"
-./"$image" /path/to/project
+curl -fsSL https://raw.githubusercontent.com/doveide/dove/main/install.sh | sh
 ```
 
-If FUSE is unavailable, run `./"$image" --appimage-extract-and-run /path/to/project`.
-Running the AppImage alone does not install a menu entry or register browser callbacks.
+It installs the latest release under `~/.local` without sudo: `~/.local/bin/dove`, a menu entry
+and its icons, after checking the download against the release's `SHA256SUMS`. Run it again to
+upgrade, or end it with `| sh -s -- --uninstall` to remove dove, or `| DOVE_VERSION=0.1.2 sh` to
+install that version.
 
-### Install the tarball for desktop integration
+To run dove without installing it, download `dove-<version>-linux-<arch>.AppImage` from
+[Releases](https://github.com/doveide/dove/releases), `chmod +x` it, and run it.
 
-Download `dove-<version>-linux-<arch>.tar.gz` for your architecture:
-
-```sh
-archive=dove-0.1.0-linux-x86_64.tar.gz  # use the filename you downloaded
-tar xzf "$archive"
-cd "${archive%.tar.gz}"
-sudo install -Dm755 bin/dove /usr/local/bin/dove
-sudo cp -r share/. /usr/local/share/
-```
-
-Open **dove** from your application menu or run `dove /path/to/project`. You can also run
-`bin/dove` directly from the extracted archive without installing it. For readable debugger
-backtraces, keep `bin/dove.debug` next to the executable (or install it as `/usr/local/bin/dove.debug`).
-
-To use dove for Z.AI browser callbacks, select dove when prompted by the browser. If your
-desktop already routes `zcode://` to another app, you can keep it and paste the redirect URL
-into dove, or explicitly switch the default with `xdg-mime default dove.desktop x-scheme-handler/zcode`.
+Then open a folder with `dove .`. dove uses the system's Vulkan driver and audio (ALSA).
 
 ## Build and run
 
