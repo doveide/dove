@@ -139,8 +139,13 @@ impl SessionStore {
         Self::init(db).with_context(|| format!("initialising {}", path.display()))
     }
 
-    fn init(db: Connection) -> anyhow::Result<Self> {
+    fn init(mut db: Connection) -> anyhow::Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
+        // Every transaction here reads, then writes. A deferred one takes the write lock only at
+        // its first write, and when another connection to the file holds that lock or wrote since
+        // the read began, SQLite fails it at once (SQLITE_BUSY, SQLITE_BUSY_SNAPSHOT) without the
+        // busy timeout. Taking the lock at BEGIN makes such a write wait for the other instead.
+        db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         db.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
@@ -913,6 +918,29 @@ mod tests {
         assert_eq!(store.leaf(&s).unwrap(), Some(first));
         assert_eq!(texts(&store, &s), ["kept"]);
         assert_eq!(store.open_session(&s[..13]).unwrap().id, s);
+    }
+
+    #[test]
+    fn an_append_waits_for_another_connections_write_instead_of_failing() {
+        let dir = TempDir::new();
+        let store = SessionStore::open(dir.path()).unwrap();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        store.append(&s, message(user("first"))).unwrap();
+        let (locked, wait_for_lock) = std::sync::mpsc::channel();
+        let path = dir.path().join("dove.db");
+        let other = std::thread::spawn(move || {
+            let db = rusqlite::Connection::open(path).unwrap();
+            db.execute_batch("BEGIN IMMEDIATE; UPDATE sessions SET updated_at = updated_at + 1").unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            db.execute_batch("COMMIT").unwrap();
+        });
+        wait_for_lock.recv().unwrap();
+        // A deferred transaction read, then failed its write at once with "database is locked"
+        // (SQLITE_BUSY while the other held the lock, SQLITE_BUSY_SNAPSHOT once it committed).
+        store.append(&s, message(user("second"))).unwrap();
+        other.join().unwrap();
+        assert_eq!(texts(&store, &s), ["first", "second"]);
     }
 
     #[test]
