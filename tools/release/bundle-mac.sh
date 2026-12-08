@@ -8,11 +8,17 @@
 # must be beside it (the release workflow signs main's build this way).
 #
 # Signing:
-#   MACOS_SIGNING_IDENTITY unset  ad-hoc signature (Gatekeeper asks users to approve it)
 #   MACOS_SIGNING_IDENTITY set    Developer ID signature with the hardened runtime,
 #                                 notarized and stapled; needs APPLE_NOTARY_KEY_PATH
 #                                 (.p8), APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER_ID,
 #                                 and the identity's certificate in a keychain.
+#   MACOS_SELF_SIGNED_IDENTITY    otherwise: signed with dove's self-signed certificate
+#                                 (macos/self-signed-certificate.sh; its SHA-1 or name, in a
+#                                 keychain). Not notarized, but every release has the same
+#                                 designated requirement, so macOS keeps the permissions
+#                                 users gave across updates and reinstalls.
+#   neither                       ad-hoc signature; permissions are lost on every update.
+# Gatekeeper asks users to approve anything that isn't notarized.
 set -euo pipefail
 
 binary=""
@@ -38,6 +44,7 @@ if [[ -n "$identity" ]]; then
         fi
     done
 fi
+self_signed="${MACOS_SELF_SIGNED_IDENTITY:-}"
 
 pkgid="$(cargo pkgid -p dove)"
 version="${pkgid##*[#@]}"
@@ -83,6 +90,16 @@ entitlements="tools/release/macos/dove.entitlements"
 if [[ -n "$identity" ]]; then
     echo "Signing with $identity"
     codesign --force --timestamp --options runtime --entitlements "$entitlements" --sign "$identity" "$app"
+elif [[ -n "$self_signed" ]]; then
+    echo "Signing with the self-signed certificate $self_signed"
+    codesign --force --entitlements "$entitlements" --sign "$self_signed" "$app"
+    # What macOS keeps permissions against: the certificate, not this build's hash.
+    requirement="$(codesign -d -r- "$app" 2>&1 | sed -n 's/^designated => //p')"
+    echo "Designated requirement: $requirement"
+    if [[ "$requirement" != *"certificate leaf = H"* ]]; then
+        echo "The signature's designated requirement doesn't name the certificate" >&2
+        exit 1
+    fi
 else
     echo "Signing ad-hoc (no MACOS_SIGNING_IDENTITY)"
     codesign --force --entitlements "$entitlements" --sign - "$app"

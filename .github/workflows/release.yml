@@ -289,6 +289,8 @@ jobs:
       APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
       APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
       APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+      MACOS_SELF_SIGNED_CERTIFICATE: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE }}
+      MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -332,12 +334,39 @@ jobs:
           echo "MACOS_SIGNING_IDENTITY=$identity" >>"$GITHUB_ENV"
           echo "APPLE_NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >>"$GITHUB_ENV"
 
+      # Without a Developer ID, the same self-signed certificate signs every release, so
+      # macOS keeps the permissions users gave across updates (macos/self-signed-certificate.sh).
+      - name: Import the self-signed certificate
+        if: env.MACOS_CERTIFICATE == '' && env.MACOS_SELF_SIGNED_CERTIFICATE != ''
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$MACOS_SELF_SIGNED_CERTIFICATE" | base64 --decode >"$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # Not trusted by anyone, so not among the "valid" identities: take it by its SHA-1.
+          identity="$(security find-identity -p codesigning "$keychain" | awk '/"dove self-signed"/ { print $2; exit }')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::no \"dove self-signed\" identity in MACOS_SELF_SIGNED_CERTIFICATE"
+            exit 1
+          fi
+          echo "MACOS_SELF_SIGNED_IDENTITY=$identity" >>"$GITHUB_ENV"
+
       - name: Bundle and sign
         id: bundle
         run: |
           tools/release/bundle-mac.sh --binary target/release/dove
           signing=ad-hoc
-          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then signing=notarized; fi
+          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then
+            signing=notarized
+          elif [[ -n "${MACOS_SELF_SIGNED_IDENTITY:-}" ]]; then
+            signing=self-signed
+          fi
           echo "signing=$signing" >>"$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4

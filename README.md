@@ -146,7 +146,8 @@ cargo run --release --locked -p dove -- .
 ```
 
 The [macOS Cargo runner](tools/dev/macos-run.sh) launches `target/release/dove-dev.app`, a dev
-app bundle that lets macOS grant notification and microphone permissions.
+app bundle that lets macOS grant notification and microphone permissions. It signs the bundle with
+a self-signed certificate made for your Mac on the first run, so those permissions survive rebuilds.
 
 ### Build on Windows
 

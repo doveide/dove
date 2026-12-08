@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Print the Homebrew cask (Casks/dove.rb in doveide/homebrew-tap) for a release.
-#   homebrew-cask.sh <version> <sha256 of dove-<version>-arm64.dmg> <notarized|ad-hoc>
-# An ad-hoc signed dove has no notarization ticket, so the cask clears the
+#   homebrew-cask.sh <version> <sha256 of dove-<version>-arm64.dmg> <notarized|self-signed|ad-hoc>
+# A self-signed or ad-hoc signed dove has no notarization ticket, so the cask clears the
 # quarantine flag Homebrew sets on download; otherwise Gatekeeper refuses to open it.
 set -euo pipefail
 
-if [[ $# -ne 3 || ! "$3" =~ ^(notarized|ad-hoc)$ ]]; then
-    echo "usage: $0 <version> <dmg sha256> <notarized|ad-hoc>" >&2
+if [[ $# -ne 3 || ! "$3" =~ ^(notarized|self-signed|ad-hoc)$ ]]; then
+    echo "usage: $0 <version> <dmg sha256> <notarized|self-signed|ad-hoc>" >&2
     exit 2
 fi
 version="$1"
@@ -37,7 +37,7 @@ cask "dove" do
   binary "#{appdir}/dove.app/Contents/MacOS/dove"
 EOF
 
-if [[ "$signing" == "ad-hoc" ]]; then
+if [[ "$signing" != "notarized" ]]; then
     cat <<'EOF'
 
   postflight_steps do
