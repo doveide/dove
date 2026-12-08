@@ -8,8 +8,14 @@ tools/release/bundle-mac.sh        # target/macos: dove.app, .dmg, .zip, .dSYM.z
 
 `bundle-mac.sh` builds the release binary, wraps it in `dove.app` (`macos/Info.plist`,
 `macos/dove.entitlements`, the icon `assets/brand/dove.icns`), signs it and
-packs the downloads. Without `MACOS_SIGNING_IDENTITY` the signature is ad-hoc; with it the app is
-signed with the hardened runtime, notarized and stapled (see the script's header for the variables).
+packs the downloads. With `MACOS_SIGNING_IDENTITY` the app is signed with the hardened runtime,
+notarized and stapled (see the script's header for the variables). Without it,
+`MACOS_SELF_SIGNED_IDENTITY` signs it with dove's self-signed certificate: still unnotarized, but
+every release then has the same designated requirement, so macOS keeps the permissions users gave
+dove (Microphone, Full Disk Access, Accessibility, ...) across updates and reinstalls. An ad-hoc
+signature, the fallback, is a new app to macOS on every release. Make the certificate once with
+`macos/self-signed-certificate.sh` and keep it: a new one means everyone grants the permissions
+again.
 To pack an existing build without rebuilding, pass `--binary path/to/dove`; its `dove.dSYM` must be
 beside it (`CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`).
 
@@ -116,8 +122,10 @@ never signed.
 | Secret | What |
 |---|---|
 | `HOMEBREW_TAP_TOKEN` | Fine-grained token with Contents read/write on `doveide/homebrew-tap`. Unset: no cask update. |
-| `MACOS_CERTIFICATE` | Base64 of the Developer ID Application certificate exported as `.p12`. Unset: ad-hoc signature. |
+| `MACOS_CERTIFICATE` | Base64 of the Developer ID Application certificate exported as `.p12`. Unset: self-signed, else ad-hoc signature. |
 | `MACOS_CERTIFICATE_PASSWORD` | The `.p12`'s password. |
+| `MACOS_SELF_SIGNED_CERTIFICATE` | Base64 of the `.p12` from `macos/self-signed-certificate.sh`, used when `MACOS_CERTIFICATE` is unset. Unset: ad-hoc signature. |
+| `MACOS_SELF_SIGNED_CERTIFICATE_PASSWORD` | That `.p12`'s password. |
 | `APPLE_NOTARY_KEY` | Base64 of an App Store Connect API key (`.p8`) for `notarytool`. |
 | `APPLE_NOTARY_KEY_ID` | That key's ID. |
 | `APPLE_NOTARY_ISSUER_ID` | The App Store Connect issuer ID. |
