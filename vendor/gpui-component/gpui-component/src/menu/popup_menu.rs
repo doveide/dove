@@ -1623,8 +1623,8 @@ impl PopupMenu {
         }
     }
 
-    /// dove patch (popup style): the menu drawn in the host's look, a glass
-    /// card that springs open from where it was opened.
+    /// dove patch (popup style): the menu drawn in the host's look, a card
+    /// that springs open from where it was opened.
     fn render_styled(
         &mut self,
         style: Rc<PopupStyle>,
@@ -1655,7 +1655,6 @@ impl PopupMenu {
             .occlude()
             .p(style.menu_padding)
             .rounded(style.menu_radius)
-            .backdrop_blur(style.backdrop_blur)
             .bg(style.background)
             .border_1()
             .border_color(style.border)

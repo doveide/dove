@@ -2531,7 +2531,11 @@ fn look_up(language: &'static Language, root: &Path, settings: &crate::settings:
         return Lookup::Missing(offer(language, &machine));
     };
     let server = registry().server(&found.server);
-    let compile_commands = server.filter(|server| server.compile_commands).and_then(|_| compile_commands_dir(root));
+    // Without the build's database clangd indexes only the open files:
+    // dove makes one from the project's sources (`compile_db`).
+    let compile_commands = server
+        .filter(|server| server.compile_commands)
+        .and_then(|_| compile_commands_dir(root).or_else(|| dove_lsp::compile_db::synthesize(root)));
     let settings = server.and_then(|server| server.workspace_settings(machine.servers_dir.as_deref()));
     Lookup::Found { found, compile_commands, settings }
 }

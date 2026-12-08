@@ -181,7 +181,6 @@ impl Render for SignatureHelp {
             .py(px(6.))
             .gap(px(3.))
             .rounded(t.radius_popover)
-            .backdrop_blur(t.popover_blur)
             .bg(t.popover_bg)
             .border_1()
             .border_color(t.glass_border)

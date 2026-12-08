@@ -131,7 +131,6 @@ fn toast_card(t: &Tokens) -> Div {
         .px(px(14.))
         .py(px(12.))
         .rounded(px(14.))
-        .backdrop_blur(t.popover_blur)
         .bg(t.popover_bg)
         .border_1()
         .border_color(t.glass_border)

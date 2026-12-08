@@ -674,7 +674,6 @@ impl Render for HostSwitcher {
             .p(px(8.))
             .gap(px(2.))
             .rounded(px(14.))
-            .backdrop_blur(t.popover_blur)
             .bg(t.popover_bg)
             .border_1()
             .border_color(t.glass_border)

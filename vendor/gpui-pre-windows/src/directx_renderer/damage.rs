@@ -4,8 +4,8 @@
 //! Every primitive of a drawn frame leaves a [`Mark`]: a hash of all the
 //! renderer reads of it except its `order`, the pixels it can touch (its
 //! reach) and its place in the frame's drawing order (its rank). A batch of
-//! paths and a run of backdrop blurs leave one mark each, since what they
-//! draw depends on what they are batched with.
+//! paths leaves one mark, since what it draws depends on what it is batched
+//! with.
 //!
 //! [`Differ::diff`] compares two frames by their marks. Marks are matched
 //! kind by kind by hash, whatever their position, so a primitive inserted
@@ -22,10 +22,7 @@
 //! drawing order of overlapping primitives, is compared through the ranks.
 
 use collections::FxHashMap;
-use gpui::{
-    BackdropBlur, Bounds, Path, PrimitiveBatch, Quad, RenderStep, ScaledPixels, Scene,
-    TransformationMatrix, point, size,
-};
+use gpui::{Bounds, Path, PrimitiveBatch, Quad, ScaledPixels, Scene, TransformationMatrix, point, size};
 
 /// How many rects the damage of a frame is kept as. Each is one pass over
 /// the frame's batches.
@@ -209,26 +206,6 @@ impl Rects {
         let both = a.area() + b.area();
         a.union(b).area() <= both + both / 4 + 1024
     }
-
-    /// Grows the set until every one of `reads` it touches lies inside one
-    /// of its rects. `reads` are the rects backdrop blurs read: a blur whose
-    /// backdrop is partly repainted must have all of it repainted, since it
-    /// reads it as it was before the blur drew.
-    pub(super) fn cover_touched(&mut self, reads: impl Iterator<Item = Rect> + Clone) {
-        loop {
-            let mut grew = false;
-            for read in reads.clone() {
-                let touched = self.0.iter().any(|rect| rect.intersects(&read));
-                if touched && !self.0.iter().any(|rect| rect.contains(&read)) {
-                    self.add(read);
-                    grew = true;
-                }
-            }
-            if !grew {
-                return;
-            }
-        }
-    }
 }
 
 /// What a presented frame changed against the one presented before it.
@@ -263,13 +240,12 @@ pub(super) fn covers(rects: &Rects, frame: Rect) -> bool {
     rects.area() * 100 >= frame.area() * FULL_SHARE
 }
 
-/// One drawn thing of a frame: a primitive, a batch of paths or a run of
-/// backdrop blurs.
+/// One drawn thing of a frame: a primitive or a batch of paths.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Mark {
     /// Of everything drawing reads of it, except its `order`.
     pub(super) hash: u64,
-    /// The pixels it can change. For a run of blurs, the pixels it reads.
+    /// The pixels it can change.
     pub(super) reach: Rect,
     /// Its place in the frame's drawing order.
     pub(super) rank: u32,
@@ -283,9 +259,7 @@ pub(super) const UNDERLINES: usize = 3;
 pub(super) const MONOCHROME_SPRITES: usize = 4;
 pub(super) const SUBPIXEL_SPRITES: usize = 5;
 pub(super) const POLYCHROME_SPRITES: usize = 6;
-/// One mark per run of backdrop blurs.
-pub(super) const BLURS: usize = 7;
-const KINDS: usize = 8;
+const KINDS: usize = 7;
 
 /// A quad that hides everything drawn before it inside `inner`: its
 /// background is one fully opaque colour, and `inner` is clear of its
@@ -313,14 +287,8 @@ pub(super) struct Marks {
 }
 
 impl Marks {
-    /// Marks `scene` as drawn into `frame`. `blur_reads` tells the pixels a
-    /// run of backdrop blurs reads (they hold the ones it writes).
-    pub(super) fn of_scene(
-        &mut self,
-        scene: &Scene,
-        frame: Rect,
-        blur_reads: impl Fn(&[BackdropBlur]) -> Rect,
-    ) {
+    /// Marks `scene` as drawn into `frame`.
+    pub(super) fn of_scene(&mut self, scene: &Scene, frame: Rect) {
         for marks in &mut self.kinds {
             marks.clear();
         }
@@ -333,7 +301,7 @@ impl Marks {
         };
         let mark = |hash: u64, reach: Rect| Mark { hash, reach, rank: 0 };
 
-        let [shadows, quads, _, underlines, monochrome, subpixel, polychrome, _] = &mut self.kinds;
+        let [shadows, quads, _, underlines, monochrome, subpixel, polychrome] = &mut self.kinds;
         shadows.extend(scene.shadows.iter().map(|shadow| {
             // As `shadow_vertex` places it.
             let bounds = if shadow.inset != 0 {
@@ -373,36 +341,25 @@ impl Marks {
                 rank += 1;
             }
         };
-        for step in scene.batches_with_backdrop_blurs() {
-            match step {
-                RenderStep::Batch(PrimitiveBatch::Shadows(range)) => ranked(&mut self.kinds[SHADOWS][range]),
-                RenderStep::Batch(PrimitiveBatch::Quads(range)) => ranked(&mut self.kinds[QUADS][range]),
-                RenderStep::Batch(PrimitiveBatch::Underlines(range)) => ranked(&mut self.kinds[UNDERLINES][range]),
-                RenderStep::Batch(PrimitiveBatch::MonochromeSprites { range, .. }) => {
+        for batch in scene.batches() {
+            match batch {
+                PrimitiveBatch::Shadows(range) => ranked(&mut self.kinds[SHADOWS][range]),
+                PrimitiveBatch::Quads(range) => ranked(&mut self.kinds[QUADS][range]),
+                PrimitiveBatch::Underlines(range) => ranked(&mut self.kinds[UNDERLINES][range]),
+                PrimitiveBatch::MonochromeSprites { range, .. } => {
                     ranked(&mut self.kinds[MONOCHROME_SPRITES][range])
                 }
-                RenderStep::Batch(PrimitiveBatch::SubpixelSprites { range, .. }) => {
-                    ranked(&mut self.kinds[SUBPIXEL_SPRITES][range])
-                }
-                RenderStep::Batch(PrimitiveBatch::PolychromeSprites { range, .. }) => {
+                PrimitiveBatch::SubpixelSprites { range, .. } => ranked(&mut self.kinds[SUBPIXEL_SPRITES][range]),
+                PrimitiveBatch::PolychromeSprites { range, .. } => {
                     ranked(&mut self.kinds[POLYCHROME_SPRITES][range])
                 }
-                RenderStep::Batch(PrimitiveBatch::Paths(range)) => {
+                PrimitiveBatch::Paths(range) => {
                     let (hash, reach) = path_batch(&scene.paths[range], frame);
                     self.kinds[PATHS].push(mark(hash, bounded(reach)));
                     ranked(std::slice::from_mut(self.kinds[PATHS].last_mut().unwrap()));
                 }
-                RenderStep::BackdropBlurs(range) => {
-                    let blurs = &scene.backdrop_blurs[range];
-                    let mut hasher = Hasher::new();
-                    for blur in blurs {
-                        hasher.bytes(after_order(blur));
-                    }
-                    self.kinds[BLURS].push(mark(hasher.finish(), blur_reads(blurs)));
-                    ranked(std::slice::from_mut(self.kinds[BLURS].last_mut().unwrap()));
-                }
                 // The DirectX renderer draws no surfaces.
-                RenderStep::Batch(PrimitiveBatch::Surfaces(_)) => {}
+                PrimitiveBatch::Surfaces(_) => {}
             }
         }
         self.len = rank;
@@ -540,7 +497,6 @@ const _: () = {
     assert!(std::mem::offset_of!(MonochromeSprite, order) == 0);
     assert!(std::mem::offset_of!(SubpixelSprite, order) == 0);
     assert!(std::mem::offset_of!(PolychromeSprite, order) == 0);
-    assert!(std::mem::offset_of!(BackdropBlur, order) == 0);
 };
 
 /// A 64-bit hash of byte runs, eight bytes a step (each step is a bijection
@@ -792,7 +748,7 @@ mod tests {
         build(&mut scene);
         scene.finish();
         let mut marks = Marks::default();
-        marks.of_scene(&scene, FRAME, |_| Rect::default());
+        marks.of_scene(&scene, FRAME);
         marks
     }
 
@@ -1009,18 +965,6 @@ mod tests {
     fn damage_of_most_of_the_frame_is_painted_whole() {
         assert!(covers(&rects(&[Rect::new(0, 0, 1000, 700)]), FRAME));
         assert!(!covers(&rects(&[Rect::new(0, 0, 1000, 600)]), FRAME));
-    }
-
-    #[test]
-    fn rects_grow_over_a_blur_they_touch() {
-        // A blur reads x 400..600; damage that touches it must hold all of it.
-        let read = Rect::new(400, 300, 600, 400);
-        let mut touching = rects(&[Rect::new(380, 320, 410, 330)]);
-        touching.cover_touched(std::iter::once(read));
-        assert_eq!(touching.as_slice(), &[Rect::new(380, 300, 600, 400)]);
-        let mut apart = rects(&[Rect::new(10, 10, 20, 20)]);
-        apart.cover_touched(std::iter::once(read));
-        assert_eq!(apart.as_slice(), &[Rect::new(10, 10, 20, 20)]);
     }
 
     #[test]

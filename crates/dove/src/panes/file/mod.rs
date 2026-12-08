@@ -125,6 +125,25 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// The AI suggestion's hint: faint ghost text, then "Tab accept all  Ctrl →
+/// one word  Esc dismiss · the model".
+fn suggestion_hint(cx: &App) -> input::InlineCompletionHint {
+    let t = tokens(cx);
+    let model = cx.try_global::<crate::lsp::suggest::ModelLabel>().and_then(|label| label.0.as_ref());
+    input::InlineCompletionHint {
+        ghost: t.text_faint,
+        key: "Tab".into(),
+        key_font: t.mono_font.clone(),
+        key_text: t.text_secondary,
+        key_background: t.veil(0x14),
+        label: "accept all".into(),
+        label_font: t.ui_font.clone(),
+        label_text: t.text_muted,
+        more: vec![("Ctrl →".into(), "one word".into()), ("Esc".into(), "dismiss".into())],
+        tail: model.map_or_else(SharedString::default, |model| format!("· {model}").into()),
+    }
+}
+
 /// The completion menu as "Typing: completions and AI suggestion" draws
 /// it, in `t`'s colours; the theme calls this whenever it changes.
 pub(crate) fn install_completion_look(t: &crate::theme::Tokens, cx: &mut App) {
@@ -350,40 +369,8 @@ impl FilePanel {
         let open_quick_fix: Rc<dyn Fn(usize, &mut Window, &mut App)> =
             Rc::new(|_, window, cx| window.dispatch_action(Box::new(QuickFix), cx));
         editor.update(cx, |editor, _| editor.set_line_annotation_click(Some(open_quick_fix)));
-        // The AI suggestion: faint ghost text, then "Tab accept all  Ctrl →
-        // one word  Esc dismiss · the model".
-        let hint = move |tail: SharedString, cx: &App| {
-            let t = tokens(cx);
-            input::InlineCompletionHint {
-                ghost: t.text_faint,
-                key: "Tab".into(),
-                key_font: t.mono_font.clone(),
-                key_text: t.text_secondary,
-                key_background: t.veil(0x14),
-                label: "accept all".into(),
-                label_font: t.ui_font.clone(),
-                label_text: t.text_muted,
-                more: vec![("Ctrl →".into(), "one word".into()), ("Esc".into(), "dismiss".into())],
-                tail,
-            }
-        };
-        let first = hint(SharedString::default(), cx);
-        editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(first)));
-        // The model that suggests, once its name is read off the UI thread.
-        {
-            let editor = editor.downgrade();
-            cx.spawn(async move |_, cx| {
-                let tail = cx.background_executor().spawn(async { crate::lsp::suggest::model_label() }).await;
-                let Some(tail) = tail else {
-                    return;
-                };
-                cx.update(|cx| {
-                    let hint = hint(format!("· {tail}").into(), cx);
-                    let _ = editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
-                });
-            })
-            .detach();
-        }
+        let hint = suggestion_hint(cx);
+        editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
         let hover_card = cx.new(|cx| {
             let place = deps
                 .project
@@ -477,6 +464,14 @@ impl FilePanel {
             // Settings › Editor, and the code's look, as they change.
             cx.observe_global_in::<crate::settings::store::Changed>(window, |this, window, cx| {
                 this.apply_settings(window, cx)
+            }),
+            // The suggesting model's name, as its setting changes.
+            cx.observe_global::<crate::lsp::suggest::ModelLabel>(|this, cx| {
+                let hint = suggestion_hint(cx);
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_inline_completion_hint(Some(hint));
+                    cx.notify();
+                });
             }),
         ];
         if lsp.is_some() {
@@ -1257,6 +1252,7 @@ impl FilePanel {
             offset,
             root: self.deps.project.read(cx).root().to_path_buf(),
             workspace: self.deps.workspace.clone(),
+            server: self.lsp.clone(),
         };
         let popover = cx.new(|cx| ReferencesPopover::new(request, window, cx));
         let subscription = cx.subscribe_in(&popover, window, |this, _, event: &ReferencesEvent, window, cx| {

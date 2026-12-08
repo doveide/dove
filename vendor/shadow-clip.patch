@@ -1,0 +1,25 @@
+# dove patch (box shadows outside the element) against the crates.io sources of
+# gpui-pre-windows 0.3.12: drop shadows clipped to outside their element (see
+# vendor/README.md). Apply inside vendor/ after copying fresh crates:
+#   git apply --directory=vendor vendor/shadow-clip.patch
+# Regenerate: put the crates.io gpui-pre-windows in a/, the vendored one in b/, then
+#   git diff --no-index --no-prefix a/gpui-pre-windows/src/shaders.hlsl b/gpui-pre-windows/src/shaders.hlsl
+
+diff --git a/gpui-pre-windows/src/shaders.hlsl b/gpui-pre-windows/src/shaders.hlsl
+index 2f9a00c..822067b 100644
+--- a/gpui-pre-windows/src/shaders.hlsl
++++ b/gpui-pre-windows/src/shaders.hlsl
+@@ -948,6 +948,13 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
+         float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
+                                           shadow.element_corner_radii);
+         alpha *= saturate(0.5 - element_distance);
++    } else {
++        // dove patch (box shadows outside the element), from sonorahq/gpui (Apache-2.0, see
++        // vendor/README.md): a drop shadow is clipped to outside the element, the way CSS
++        // draws one, so an element with a translucent fill never shows its own shadow through it.
++        float element_distance = quad_sdf(input.position.xy, shadow.element_bounds,
++                                          shadow.element_corner_radii);
++        alpha *= saturate(0.5 + element_distance);
+     }
+ 
+     return input.color * float4(1., 1., 1., alpha);

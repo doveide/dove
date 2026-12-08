@@ -25,6 +25,13 @@ const MAX_INJECTION_LANGUAGE_BYTES: usize = 64;
 const MAX_NON_COMBINED_INJECTION_PARSES: usize = 512;
 const INJECTION_PARSE_TIMEOUT: Duration = Duration::from_millis(20);
 
+/// dove patch (minimap): a revision no highlighter had before, so one
+/// highlighter replacing another (a language change) never repeats its number.
+fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A syntax highlighter that supports incremental parsing, multiline text,
 /// and caching of highlight results.
 #[allow(unused)]
@@ -58,6 +65,9 @@ pub struct SyntaxHighlighter {
     /// dove patch (bounded injections): how long the last injection pass
     /// over this document took, here or on a background thread.
     injection_cost: Duration,
+    /// dove patch (minimap): goes up whenever the styles this highlighter
+    /// gives can change (the text, the tree or the injection layers).
+    revision: u64,
 }
 
 /// dove patch (query cache): a language's compiled queries, built once and
@@ -535,6 +545,7 @@ impl SyntaxHighlighter {
             tree: None,
             injection_layers: Vec::new(),
             injection_cost: Duration::ZERO,
+            revision: next_revision(), // dove patch (minimap)
         }
     }
 
@@ -613,6 +624,7 @@ impl SyntaxHighlighter {
             tree: None,
             injection_layers: Vec::new(),
             injection_cost: Duration::ZERO,
+            revision: next_revision(), // dove patch (minimap)
         })
     }
 
@@ -625,6 +637,13 @@ impl SyntaxHighlighter {
         self.tree.as_ref()
     }
 
+    /// dove patch (minimap): a number that changes whenever the styles this
+    /// highlighter gives can change, so a caller can keep them until then.
+    /// No two highlighters share one.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Apply only the structural `edit` to the existing tree and update the stored text,
     /// without re-parsing.
     pub fn edit_tree(&mut self, edit: Option<InputEdit>, text: &Rope) {
@@ -632,6 +651,7 @@ impl SyntaxHighlighter {
             tree.edit(&edit);
         }
         self.edit_injection_layers(edit.as_ref());
+        self.revision = next_revision(); // dove patch (minimap)
         self.text = text.clone();
     }
 
@@ -701,6 +721,7 @@ impl SyntaxHighlighter {
         if self.text.eq(text) {
             return true;
         }
+        self.revision = next_revision(); // dove patch (minimap)
 
         // If there's no grammar for the language, just update the text.
         if self.parser.language().is_none() {
@@ -1118,6 +1139,7 @@ impl SyntaxHighlighter {
 
         self.tree = Some(tree);
         self.injection_layers = injection_layers;
+        self.revision = next_revision(); // dove patch (minimap)
     }
 
     /// Parse injection layers after the main tree is updated.

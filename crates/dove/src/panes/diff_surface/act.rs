@@ -72,7 +72,7 @@ pub(crate) fn glass_bar(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(8.))
-        .bg(t.popover_bg.opacity(0.96))
+        .bg(t.popover_bg)
         .border_1()
         .border_color(t.glass_border)
         .shadow(vec![BoxShadow { color: t.shadow.opacity(0.5), offset: point(px(0.), px(4.)), blur_radius: px(12.), spread_radius: px(0.), inset: false }])

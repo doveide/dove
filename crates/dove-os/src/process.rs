@@ -550,10 +550,12 @@ Active Connections
     fn a_tree_is_killed_with_everything_it_started() {
         // What the child starts lives until the kill, however slow the
         // machine: `more` waits on the stdin this test holds open, `sleep`
-        // (stdin is /dev/null for a background job) for 60 seconds.
+        // (stdin is /dev/null for a background job) for 60 seconds. `more`
+        // by its full path: a CI runner's cmd once couldn't find it on PATH.
         let mut command = if cfg!(windows) {
+            let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows sets SystemRoot"));
             let mut command = Command::new("cmd");
-            command.args(["/D", "/C", "more"]);
+            command.args(["/D", "/C"]).arg(system.join("System32").join("more.com"));
             command
         } else {
             let mut command = Command::new("sh");

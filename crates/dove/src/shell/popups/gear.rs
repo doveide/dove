@@ -135,9 +135,21 @@ impl ShellPopups {
         let current = tasks::default_model(cx);
         let starred = ai::starred(cx);
         let quick = quick_models(&choices, &starred, &self.recent_models, current.as_deref(), &self.query(cx));
+        // One model served by two providers (Claude Pro/Max and the
+        // Anthropic API both serve Opus): its rows name the provider.
+        let listed: Vec<&ModelChoice> = quick.starred.iter().chain(&quick.recent).chain(&quick.found).collect();
+        let twin = |choice: &ModelChoice| {
+            listed.iter().any(|other| other.id != choice.id && short_name(&other.name) == short_name(&choice.name))
+        };
         let row = |choice: &ModelChoice| {
             let mut row = Row::new(model_glyph(choice), short_name(&choice.name).to_string(), Target::Model(choice.id.clone()))
                 .checked(current.as_deref() == Some(&*choice.id), Check::Icon);
+            if twin(choice) {
+                row = row.detail(
+                    dove_llm::catalog::spec::provider(&choice.provider)
+                        .map_or_else(|| choice.group.clone(), |spec| SharedString::from(spec.name.clone())),
+                );
+            }
             row.trailing = Some((price_label(choice.price).into(), choice.price.is_none_or(|price| price <= 0.)));
             row.star = Some(starred.iter().any(|star| **star == *choice.id));
             Line::Row(row)
@@ -252,7 +264,18 @@ impl ShellPopups {
             .relative()
             .child(popover)
             .when_some(submenu, |this, (top, width, menu)| {
-                this.child(div().absolute().top(px(top - SUB_RISE)).left(px(-width - SUB_GAP)).child(menu))
+                // The submenu hangs outside the popover: it records where,
+                // for a press in it not to count as one outside, and keeps
+                // the press from what lies under it.
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(top - SUB_RISE))
+                        .left(px(-width - SUB_GAP))
+                        .occlude()
+                        .child(probe(self.sub_bounds.clone()))
+                        .child(menu),
+                )
             })
             .into_any_element()
     }
@@ -615,7 +638,10 @@ impl ShellPopups {
         div()
             .id(("gear-model", ix))
             .role(accesskit::Role::MenuItem)
-            .aria_label(row.label.clone())
+            .aria_label(match &row.detail {
+                Some(detail) => SharedString::from(format!("{}, {detail}", row.label)),
+                None => row.label.clone(),
+            })
             .aria_selected(selected)
             .flex()
             .flex_none()
@@ -645,7 +671,33 @@ impl ShellPopups {
                 })
             })
             .child(glyph_element(row.glyph, t))
-            .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(row.label.clone()))
+            // A provider after the name gives way first.
+            .child(
+                div()
+                    .min_w_0()
+                    .when(row.detail.is_some(), |this| this.flex_shrink_0().max_w(px(90.)))
+                    .truncate()
+                    .text_size(px(12.5))
+                    .text_color(t.text)
+                    .child(row.label.clone()),
+            )
+            // The provider, cut short when the row is full: its tooltip
+            // names it whole.
+            .when_some(row.detail.clone(), |this, detail| {
+                this.child(
+                    div()
+                        .id(("gear-model-provider", ix))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .managed_tooltip({
+                            let tip: SharedString = format!("Through {detail}").into();
+                            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                        })
+                        .child(detail),
+                )
+            })
             .child(div().flex_1())
             .when_some(row.trailing.clone(), |this, (price, free)| {
                 this.child(div().flex_none().text_size(px(11.5)).text_color(if free { t.green } else { t.text_muted }).child(price))

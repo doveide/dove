@@ -80,6 +80,14 @@ pub trait InputHighlighter {
         let _ = (text, offset);
         None
     }
+
+    /// dove patch (minimap): a number that changes whenever [`Self::styles`]
+    /// can answer differently (an edit, a parse), so a caller can keep its
+    /// styles until then; no two highlighters share one. `None` when the
+    /// highlighter can't tell: ask again every time.
+    fn revision(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub type InputHighlighterFactory = Rc<dyn Fn(&str) -> Option<Box<dyn InputHighlighter>>>;

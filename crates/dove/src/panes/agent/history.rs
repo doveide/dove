@@ -782,7 +782,6 @@ impl Render for ChatHistory {
             .p(px(8.))
             .gap(px(8.))
             .rounded(t.radius_popover)
-            .backdrop_blur(t.popover_blur)
             .bg(t.popover_bg)
             .border_1()
             .border_color(t.glass_border)

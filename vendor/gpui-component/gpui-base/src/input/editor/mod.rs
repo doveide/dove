@@ -300,6 +300,33 @@ impl EditorState {
         };
         highlighter.borrow().as_ref()?.symbol_at(&self.text, offset)
     }
+
+    /// dove patch (minimap): the highlighter's revision (see
+    /// [`InputHighlighter::revision`](super::InputHighlighter::revision)):
+    /// [`Self::syntax_styles`] answers the same until it changes. `None`
+    /// without a highlighter, or one that can't tell.
+    pub fn syntax_revision(&self) -> Option<u64> {
+        let super::mode::LayoutMode::CodeEditor { highlighter, .. } = &self.mode else {
+            return None;
+        };
+        highlighter.borrow().as_ref()?.revision()
+    }
+
+    /// dove patch (minimap): the syntax styles of the text's bytes `range`,
+    /// as the editor paints them before semantic tokens, diagnostics and
+    /// decorations: ordered runs covering the range. Empty without a
+    /// highlighter.
+    pub fn syntax_styles(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+        let super::mode::LayoutMode::CodeEditor { highlighter, .. } = &self.mode else {
+            return Vec::new();
+        };
+        highlighter.borrow().as_ref().map_or_else(Vec::new, |highlighter| {
+            highlighter.styles(&range, self.editor_style.highlight_styles.as_ref())
+        })
+    }
 }
 
 /// An unstyled source-code editor.

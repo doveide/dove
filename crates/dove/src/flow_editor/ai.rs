@@ -5,10 +5,13 @@
 //! waits for Keep or Undo; the answer lists what changed and what a run
 //! costs more or less.
 
+use std::path::{Path, PathBuf};
+
 use dove_flow::{
     Flow,
+    answer::{self, Answer, Known, KnownModel},
     diff::{self, Mark},
-    model::{NodeId, PortId, PortRef, Wire, WireId, WireKind},
+    model::{Builtin, Node, NodeId, PortId, PortRef, Wire, WireId, WireKind},
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -24,6 +27,9 @@ use crate::theme::{tokens, with_alpha};
 
 /// The roles whose models build flows, in order.
 const ROLE: &str = "worker,lead";
+/// Room for an answer: a whole flow, written out (the one-shot actions'
+/// 4096 tokens cut a three-agent flow off before its end).
+const MAX_TOKENS: u32 = 32_000;
 
 #[derive(Clone, Debug)]
 pub enum AiEvent {
@@ -43,8 +49,9 @@ enum Fate {
 #[derive(Clone, Debug)]
 enum Turn {
     You(String),
-    Answer { text: String, changes: Vec<(Mark, String)>, cost: Option<String>, fate: Fate },
-    /// The model answered without a flow, or not at all.
+    /// `note`: what the flow on the canvas still gets wrong.
+    Answer { text: String, changes: Vec<(Mark, String)>, cost: Option<String>, fate: Fate, note: Option<String> },
+    /// The model answered without a flow that reads, or not at all.
     Failed(String),
 }
 
@@ -53,28 +60,36 @@ pub struct AiPanel {
     input: Entity<TextareaState>,
     turns: Vec<Turn>,
     asking: Option<Task<()>>,
+    /// The project whose MCP servers agents may get.
+    cwd: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<AiEvent> for AiPanel {}
 
-/// What the model is told: the flow file's shape, each node kind as JSON
-/// with its pins, and how to answer.
-pub fn system_prompt(flow: &Flow) -> String {
+/// What the model is told: how to answer, each node kind as a new node of
+/// it with its pins, what an agent's tools are, your models and MCP servers
+/// (`known`), and the wires.
+pub fn system_prompt(flow: &Flow, known: &Known) -> String {
     let mut kinds = String::new();
     for item in palette::ITEMS {
         let Some(kind) = palette::new_kind(item.id) else { continue };
         let ports = dove_flow::ports::ports(&kind, &flow.swarms);
         let pins = |dir: dove_flow::ports::PortDir| ports.iter().filter(|port| port.dir == dir).map(|port| port.id.to_string()).collect::<Vec<_>>().join(", ");
+        let node = Node::new(NodeId::new("n9"), [0., 0.], kind);
+        let hint = if item.hint.is_empty() { String::new() } else { format!(" ({})", item.hint) };
         kinds.push_str(&format!(
-            "- {} ({}): {}\n  pins in: {}; out: {}\n",
+            "- {}{hint}: {}\n  pins in: {}; out: {}\n",
             item.label,
-            item.hint,
-            serde_json::to_string(&kind).unwrap_or_default(),
+            serde_json::to_string(&node).unwrap_or_default(),
             pins(dove_flow::ports::PortDir::In),
             pins(dove_flow::ports::PortDir::Out),
         ));
     }
+    let builtins: Vec<String> = Builtin::ALL
+        .iter()
+        .map(|builtin| format!("{} ({})", serde_json::to_value(builtin).ok().and_then(|name| name.as_str().map(str::to_owned)).unwrap_or_default(), builtin.gives()))
+        .collect();
     let wire = Wire::new(
         WireId::new("w1"),
         WireKind::RunsNext,
@@ -84,21 +99,31 @@ pub fn system_prompt(flow: &Flow) -> String {
     format!(
         "You edit Dove flows: graphs of nodes (agents, checks, commands, triggers) joined by wires, saved as JSON. \
 You get the flow as it is and what the user wants. Answer with one or two plain sentences saying what you built or changed, \
-then the whole new flow as JSON in one ```json code block, nothing after it. Keep every node and wire you don't change exactly as it is \
+naming nodes by their names, never by their ids, \
+then the whole new flow as JSON in one ```json code block, nothing after it. Write it the way you get it, one line per node and wire; \
+fields at their defaults may be left out. Keep every node and wire you don't change exactly as it is \
 (same ids, places and fields); give new nodes and wires new ids; place new nodes on a 40px grid near the nodes they connect to, \
 left to right in the order they run.\n\n\
-Node kinds (the \"kind\" object of a node; a node is {{\"id\", \"at\": [x, y], \"kind\", \"name\"}}):\n{kinds}\n\
+Nodes, each kind as a new node of it (a node is one flat object: its id, its place \"at\", \"kind\", an optional \"name\", and its kind's fields):\n{kinds}\n\
+An agent's \"role\" is its name. Its \"tools\": \"builtin\" lists what it gets besides reading and searching the project: {}; \
+\"mcp\" is \"all\" (every MCP server) or per server, as below. \"noProjectFiles\": true leaves it without the project's files: \
+it sees only what it is given.\n\n\
+{}\n\
 A wire: {}\n\
 Wire kinds: runsNext (then → start/check, what runs next), results (a data pin → inputs, what it gets), handsWorkTo (hands → task, \
-\"can ask\": add \"ask\": {{\"purpose\", \"max\"}}). A wire back to an earlier node is a loop: give it \"retry\": the most times it goes back.\n\
-Agents' \"model\" is provider/id (or blank for the default); a check asks a model \"question\" and answers yes or no.",
+a lead handing work to an agent), canTalk (talk → talk, between two agents: the first can ask the second while it works; \
+add \"ask\": {{\"purpose\", \"max\", \"bothWays\"}}: what for, at most how many times a run, whether the second may ask back). \
+A wire back to an earlier node is a loop: give it \"retry\": the most times it goes back.\n\
+Agents' \"model\" is a selector from the models above (blank: the parent's); a check asks a model \"question\" and answers yes or no.",
+        builtins.join(", "),
+        known.describe(),
         serde_json::to_string(&wire).unwrap_or_default(),
     )
 }
 
 /// The question: the flow, the nodes selected, and the request.
 pub fn user_prompt(flow: &Flow, selected: &[String], request: &str) -> String {
-    let mut prompt = format!("The flow:\n```json\n{}\n```\n", dove_flow::to_json(flow));
+    let mut prompt = format!("The flow:\n```json\n{}\n```\n", answer::compact(flow));
     if !selected.is_empty() {
         prompt.push_str(&format!("\nThe user selected these nodes: {}.\n", selected.join(", ")));
     }
@@ -106,15 +131,21 @@ pub fn user_prompt(flow: &Flow, selected: &[String], request: &str) -> String {
     prompt
 }
 
-/// The answer's sentence and its flow (`None` without a flow that parses).
-pub fn parse_answer(answer: &str) -> (String, Option<Flow>) {
-    let Some(start) = answer.find("```") else { return (answer.trim().to_owned(), None) };
-    let text = answer[..start].trim().to_owned();
-    let rest = &answer[start + 3..];
-    let body_start = rest.find('\n').map_or(0, |at| at + 1);
-    let body = &rest[body_start..];
-    let body = body.find("```").map_or(body, |end| &body[..end]);
-    (text, dove_flow::parse(body).ok())
+/// What the model can't guess: the models the picker offers, the roles,
+/// and `cwd`'s MCP servers with their tools. Blocking (it may connect the
+/// servers): call it off the UI thread.
+fn known(cwd: Option<&Path>) -> Known {
+    let catalog = models::catalog();
+    let offered = catalog
+        .connected()
+        .into_iter()
+        .map(|model| KnownModel { selector: model.selector.clone(), name: models::short_name(&model.name), provider: models::provider_name(&model.provider) })
+        .collect();
+    let roles = catalog.roles.iter().map(|(role, selector)| (role.clone(), selector.clone())).collect();
+    let servers = cwd.and_then(|cwd| dove_agents::native::mcp_tools(cwd).ok()).map(|servers| {
+        servers.into_iter().map(|server| (server.server, server.tools.into_iter().map(|tool| tool.name).collect())).collect()
+    });
+    Known { models: offered, roles, servers }
 }
 
 /// What an answer changed, the way the answer lists it (137464): each new
@@ -175,14 +206,14 @@ fn mark_sign(mark: Mark) -> &'static str {
 }
 
 impl AiPanel {
-    pub fn new(doc: Entity<FlowDoc>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(doc: Entity<FlowDoc>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 5).submit_on_enter(true).placeholder("Describe a change to this flow"));
         let subscriptions = vec![cx.subscribe_in(&input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.send(window, cx);
             }
         })];
-        Self { doc, input, turns: Vec::new(), asking: None, _subscriptions: subscriptions }
+        Self { doc, input, turns: Vec::new(), asking: None, cwd, _subscriptions: subscriptions }
     }
 
     /// Put `text` in the box and give it the keys ("Ask AI to change this node").
@@ -218,16 +249,36 @@ impl AiPanel {
             .filter_map(|id| doc.node(id))
             .map(|node| format!("{} ({})", node.id, geometry::node_title(&before.swarms, node)))
             .collect();
-        let system = system_prompt(&before);
         let prompt = user_prompt(&before, &selected, &request);
+        let cwd = self.cwd.clone().or_else(dove_agents::native::agent_dir);
         self.turns.push(Turn::You(request));
-        let work = cx.background_executor().spawn(async move { dove_agents::native::complete(ROLE, &system, &prompt) });
+        let asked = before.clone();
+        let work = cx.background_executor().spawn(async move {
+            let known = known(cwd.as_deref());
+            let system = system_prompt(&asked, &known);
+            let mut last = String::new();
+            let built = answer::build(prompt, &asked, &known, |turns| {
+                if let [.., said, again] = turns {
+                    log::warn!("Build with AI: its flow can't be used yet, asking again.\n--- its answer ---\n{said}\n--- sent back ---\n{again}");
+                }
+                let reply = dove_agents::native::converse(ROLE, &system, turns, MAX_TOKENS)?;
+                last.clone_from(&reply.text);
+                Ok::<_, anyhow::Error>((reply.text, reply.cut_off))
+            });
+            if let Ok(answer) = &built
+                && !answer.faults.is_empty()
+            {
+                let faults: Vec<&str> = answer.faults.iter().map(|fault| fault.detail.as_str()).collect();
+                log::warn!("Build with AI: its last answer still has faults: {faults:?}\n--- its answer ---\n{last}");
+            }
+            built
+        });
         self.asking = Some(cx.spawn(async move |this, cx| {
             let answer = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.asking = None;
                 match answer {
-                    Ok(answer) => this.answered(&answer, before, cx),
+                    Ok(answer) => this.answered(answer, before, cx),
                     Err(err) => this.turns.push(Turn::Failed(format!("The model couldn't answer: {err:#}"))),
                 }
                 cx.notify();
@@ -236,12 +287,19 @@ impl AiPanel {
         cx.notify();
     }
 
-    fn answered(&mut self, answer: &str, before: Flow, cx: &mut Context<Self>) {
-        let (text, flow) = parse_answer(answer);
+    fn answered(&mut self, answer: Answer, before: Flow, cx: &mut Context<Self>) {
+        let Answer { text, flow, faults } = answer;
         let Some(mut after) = flow else {
-            self.turns.push(Turn::Failed(if text.is_empty() { "The answer had no flow in it. Nothing changed.".to_owned() } else { format!("{text}\n\nIt sent no flow, so nothing changed.") }));
+            // No flow and nothing wrong: it answered in words (a question).
+            let why = (!faults.is_empty() || text.is_empty()).then(|| answer::failure(&faults));
+            self.turns.push(Turn::Failed(match why {
+                Some(why) if text.is_empty() => why,
+                Some(why) => format!("{text}\n\n{why}"),
+                None => text,
+            }));
             return;
         };
+        let note = answer::still(&faults);
         let now = self.doc.read(cx).flow().clone();
         after.id = now.id.clone();
         after.rev = now.rev;
@@ -250,7 +308,7 @@ impl AiPanel {
         }
         let found = diff::diff(&before, &after, &|selector| models::label(selector).0);
         if found.is_empty() {
-            self.turns.push(Turn::Answer { text, changes: Vec::new(), cost: None, fate: Fate::Kept });
+            self.turns.push(Turn::Answer { text, changes: Vec::new(), cost: None, fate: Fate::Kept, note });
             return;
         }
         let delta = models::run_cost(&after) - models::run_cost(&before);
@@ -265,7 +323,7 @@ impl AiPanel {
             }
         }
         self.doc.update(cx, |doc, cx| doc.apply_ai(after, cx));
-        self.turns.push(Turn::Answer { text, changes, cost, fate: Fate::Waiting });
+        self.turns.push(Turn::Answer { text, changes, cost, fate: Fate::Waiting, note });
     }
 
     fn keep(&mut self, cx: &mut Context<Self>) {
@@ -298,7 +356,7 @@ impl AiPanel {
             "asking": self.asking.is_some(),
             "last": self.turns.last().map(|turn| match turn {
                 Turn::You(text) => serde_json::json!({ "you": text }),
-                Turn::Answer { text, changes, cost, fate } => serde_json::json!({ "answer": text, "changes": changes.iter().map(|(_, title)| title).collect::<Vec<_>>(), "cost": cost, "fate": format!("{fate:?}") }),
+                Turn::Answer { text, changes, cost, fate, note } => serde_json::json!({ "answer": text, "changes": changes.iter().map(|(_, title)| title).collect::<Vec<_>>(), "cost": cost, "fate": format!("{fate:?}"), "note": note }),
                 Turn::Failed(text) => serde_json::json!({ "failed": text }),
             }),
         })
@@ -341,7 +399,7 @@ impl Render for AiPanel {
                         .child(text.clone()),
                 ),
                 Turn::Failed(text) => div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_muted).child(text.clone()),
-                Turn::Answer { text, changes, cost, fate } => {
+                Turn::Answer { text, changes, cost, fate, note } => {
                     let mut answer = v_flex().w_full().gap(px(7.)).child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text).child(text.clone()));
                     if !changes.is_empty() && *fate != Fate::Kept {
                         let mut list = v_flex()
@@ -362,21 +420,27 @@ impl Render for AiPanel {
                             };
                             list = list.child(
                                 h_flex()
+                                    .w_full()
                                     .items_start()
                                     .gap(px(7.))
-                                    .child(div().w(px(8.)).font_family(t.mono_font.clone()).text_size(px(12.)).text_color(color).child(mark_sign(*mark)))
-                                    .child(div().flex_1().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(title.clone())),
+                                    .child(div().flex_none().w(px(8.)).font_family(t.mono_font.clone()).text_size(px(12.)).text_color(color).child(mark_sign(*mark)))
+                                    // Long lines wrap inside the card.
+                                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(title.clone())),
                             );
                         }
                         if let Some(cost) = cost {
                             list = list.child(
                                 h_flex()
+                                    .w_full()
                                     .gap(px(7.))
-                                    .child(div().w(px(8.)).font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_muted).child("$"))
-                                    .child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(cost.clone())),
+                                    .child(div().flex_none().w(px(8.)).font_family(t.mono_font.clone()).text_size(px(12.)).text_color(t.text_muted).child("$"))
+                                    .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(16.)).text_color(t.text_secondary).child(cost.clone())),
                             );
                         }
                         answer = answer.child(list);
+                    }
+                    if let Some(note) = note {
+                        answer = answer.child(div().text_size(px(12.)).line_height(px(16.)).text_color(t.text_muted).child(note.clone()));
                     }
                     answer = answer.child(match fate {
                         Fate::Waiting => h_flex()
@@ -463,23 +527,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_answer_gives_its_sentence_and_its_flow() {
-        let flow = dove_flow::templates::template("blank").expect("the blank template");
-        let answer = format!("Added a check.\n\n```json\n{}\n```\n", dove_flow::to_json(&flow));
-        let (text, parsed) = parse_answer(&answer);
-        assert_eq!(text, "Added a check.");
-        assert_eq!(parsed.map(|parsed| parsed.graph.nodes.len()), Some(flow.graph.nodes.len()));
-        let (text, parsed) = parse_answer("I can't do that.");
-        assert_eq!(text, "I can't do that.");
-        assert!(parsed.is_none());
+    fn a_node_of_every_kind_the_prompt_shows_reads_back() {
+        let before = dove_flow::templates::template("blank").expect("the blank template");
+        let mut after = before.clone();
+        for (index, item) in palette::ITEMS.iter().enumerate() {
+            if let Some(kind) = palette::new_kind(item.id) {
+                after.graph.nodes.push(Node::new(NodeId::new(format!("k{index}")), [0., 400.], kind));
+            }
+        }
+        let text = format!("Added one of each.\n\n```json\n{}\n```\n", answer::compact(&after));
+        let read = answer::read(&text, false, &before, &Known::default());
+        assert_eq!(read.text, "Added one of each.");
+        assert_eq!(read.flow.map(|flow| flow.graph.nodes.len()), Some(after.graph.nodes.len()), "{:?}", read.faults);
+    }
+
+    #[test]
+    fn the_model_is_told_your_models_and_mcp_servers() {
+        let known = Known {
+            models: vec![KnownModel { selector: "anthropic/claude-opus-5-5".into(), name: "Opus 5.5".into(), provider: "Anthropic".into() }],
+            roles: vec![("lead".into(), "anthropic/claude-opus-5-5".into())],
+            servers: Some(vec![("ida".into(), vec!["decompile".into(), "xrefs_to".into()])]),
+        };
+        let prompt = system_prompt(&dove_flow::templates::template("blank").expect("the blank template"), &known);
+        assert!(prompt.contains("- anthropic/claude-opus-5-5: Opus 5.5 (Anthropic)"), "{prompt}");
+        assert!(prompt.contains("- @lead: whatever runs as lead (now Opus 5.5)"), "{prompt}");
+        assert!(prompt.contains("- ida: decompile, xrefs_to"), "{prompt}");
+        assert!(prompt.contains("editFiles (writing and editing the project's files)"), "{prompt}");
     }
 
     #[test]
     fn the_model_is_told_every_kind_it_can_add() {
         let flow = dove_flow::templates::template("blank").expect("the blank template");
-        let prompt = system_prompt(&flow);
+        let prompt = system_prompt(&flow, &Known::default());
         for item in palette::ITEMS.iter().filter(|item| palette::new_kind(item.id).is_some()) {
             assert!(prompt.contains(item.label), "{} is missing", item.label);
+        }
+    }
+
+    #[test]
+    fn the_model_is_told_every_wire_kind() {
+        use dove_flow::model::WireKind;
+        // A new kind stops this compiling until it is listed below.
+        let listed = |kind: WireKind| match kind {
+            WireKind::RunsNext | WireKind::HandsWorkTo | WireKind::Results | WireKind::CanTalk => kind,
+        };
+        let prompt = system_prompt(&dove_flow::templates::template("blank").expect("the blank template"), &Known::default());
+        for kind in [WireKind::RunsNext, WireKind::HandsWorkTo, WireKind::Results, WireKind::CanTalk].map(listed) {
+            let name = serde_json::to_value(kind).expect("a wire kind's name");
+            let name = name.as_str().expect("a wire kind's name is a string");
+            assert!(prompt.contains(&format!("{name} (")), "{name} is missing");
         }
     }
 

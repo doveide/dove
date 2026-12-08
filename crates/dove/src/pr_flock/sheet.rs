@@ -591,7 +591,6 @@ impl Render for PrSheet {
             .w(width)
             .max_h(viewport.height - px(EDGE * 2.))
             .rounded(t.radius_sheet)
-            .backdrop_blur(t.sheet_blur)
             .bg(t.sheet_bg)
             .border_1()
             .border_color(t.glass_border)
@@ -632,7 +631,7 @@ impl Render for PrSheet {
                     this.submit(window, cx);
                 }
             }))
-            .child(div().id("pr-sheet-scrim").absolute().inset_0().backdrop_blur(t.scrim_blur).bg(t.scrim).when(open, |scrim| {
+            .child(div().id("pr-sheet-scrim").absolute().inset_0().bg(t.scrim).when(open, |scrim| {
                 scrim.occlude().on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.dismiss(window, cx)))
             }))
             .child(div().absolute().inset_0().flex().items_center().justify_center().child(sheet));

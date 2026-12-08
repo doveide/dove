@@ -153,11 +153,44 @@ fn wanted(path: &std::path::Path, row: usize, cx: &mut App) -> bool {
     crate::panes::file::agent_editing_line(path, row, cx).is_none()
 }
 
-/// The model that suggests, as the hint names it: "qwen3-coder on this
-/// computer" for a local one. Blocking.
-pub fn model_label() -> Option<String> {
-    let roles = dove_agents::native::roles().ok()?;
-    let model = ROLE.split(',').find_map(|role| roles.iter().find(|info| info.role == role).and_then(|info| info.model.clone()))?;
+/// The suggesting model's name as the hint shows it after "Esc dismiss"
+/// ("DeepSeek V4.1 Flash"; "qwen3-coder on this computer" for a local
+/// one), or `None` when no model is set up. Read again whenever the roles
+/// are (a model picked for suggestions or the runner, a provider
+/// connected), once the runtime's config holds the pick.
+#[derive(Default)]
+pub struct ModelLabel(pub Option<SharedString>);
+
+impl Global for ModelLabel {}
+
+/// Keep [`ModelLabel`] current.
+pub fn init(cx: &mut App) {
+    refresh_label(cx);
+    cx.observe_global::<crate::ai::models::Roles>(refresh_label).detach();
+}
+
+/// Read the label off the UI thread; of reads that overlap, only the last
+/// one asked lands.
+fn refresh_label(cx: &mut App) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+    let read = cx.background_executor().spawn(async { model_label() });
+    cx.spawn(async move |cx| {
+        let label = read.await.map(SharedString::from);
+        cx.update(|cx| {
+            let current = cx.try_global::<ModelLabel>().is_some_and(|old| old.0 == label);
+            if ASKED.load(Ordering::Relaxed) == asked && !current {
+                cx.set_global(ModelLabel(label));
+            }
+        });
+    })
+    .detach();
+}
+
+/// The model [`suggest`] asks, by name. Blocking.
+fn model_label() -> Option<String> {
+    let model = dove_agents::native::model_for(ROLE).ok()?;
     let local = ["ollama", "lmstudio", "lm-studio", "llama"].iter().any(|local| model.provider.to_ascii_lowercase().contains(local));
     Some(if local { format!("{} on this computer", model.name) } else { model.name.to_string() })
 }

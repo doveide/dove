@@ -137,7 +137,6 @@ impl Render for JoinOverlay {
             .p(px(12.))
             .gap(px(8.))
             .rounded(px(14.))
-            .backdrop_blur(t.popover_blur)
             .bg(t.popover_bg)
             .border_1()
             .border_color(t.glass_border)

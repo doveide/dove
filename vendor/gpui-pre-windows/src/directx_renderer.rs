@@ -26,8 +26,6 @@ use crate::directx_renderer::shader_resources::{RawShaderBytes, ShaderModule, Sh
 use crate::*;
 use gpui::*;
 
-// dove patch (backdrop blur): see vendor/README.md.
-mod backdrop_blur;
 // dove patch (partial repaint): see vendor/README.md.
 mod damage;
 
@@ -85,9 +83,6 @@ pub(crate) struct DirectXRenderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
-
-    /// dove patch (backdrop blur): created by the first blur drawn.
-    backdrop_blur: Option<backdrop_blur::BackdropBlurRenderer>,
 
     /// dove patch (partial repaint)
     repaint: Repaint,
@@ -418,7 +413,6 @@ impl DirectXRenderer {
             width: 1,
             height: 1,
             skip_draws: false,
-            backdrop_blur: None, // dove patch (backdrop blur)
             repaint, // dove patch (partial repaint)
             tap_generation: 0, // dove patch (frame tap)
             tap_ring: [None, None],
@@ -542,7 +536,6 @@ impl DirectXRenderer {
             }
 
             self.resources.take();
-            self.backdrop_blur.take(); // dove patch (backdrop blur)
             self.repaint.known = false; // dove patch (partial repaint)
             // dove patch (frame tap): the staging textures are the old device's.
             self.tap_ring = [None, None];
@@ -740,7 +733,6 @@ impl DirectXRenderer {
     ) -> Result<()> {
         let started = std::time::Instant::now();
         let frame = damage::Rect::new(0, 0, self.width as i32, self.height as i32);
-        let (width, height) = (self.width, self.height);
         let atlas_rewrites = self.atlas.rewrites();
         let can_clear_rects = self
             .devices
@@ -761,10 +753,7 @@ impl DirectXRenderer {
             return Ok(());
         }
 
-        repaint
-            .next
-            .of_scene(scene, frame, |blurs| backdrop_blur::reads(blurs, width, height));
-        let blur_reads = repaint.next.kinds[damage::BLURS].iter().map(|mark| mark.reach);
+        repaint.next.of_scene(scene, frame);
         let mut whole = if !repaint.known {
             Some("no known frame in the buffers")
         } else if repaint.background != background_appearance {
@@ -797,10 +786,6 @@ impl DirectXRenderer {
                 }
                 return Ok(());
             }
-            // A blur over changed pixels changes too, and it reads its
-            // backdrop as it was before the blur drew, which only a rect
-            // that paints all of that backdrop can give it.
-            changed.cover_touched(blur_reads);
             if damage::covers(&changed, frame) {
                 whole = Some("most of the window changed");
             }
@@ -923,8 +908,7 @@ impl DirectXRenderer {
     /// buffer. Each rect is one pass: the scissor rect is set to it, it is
     /// cleared, and the frame's batches are drawn in order, but of each only
     /// the primitives whose mark reaches into the rect (`marks` are those of
-    /// `scene`). A batch of paths and a run of blurs are drawn whole or not
-    /// at all.
+    /// `scene`). A batch of paths is drawn whole or not at all.
     fn render_rects(
         &mut self,
         scene: &Scene,
@@ -934,9 +918,6 @@ impl DirectXRenderer {
     ) -> Result<()> {
         self.pre_draw(None)?;
         self.upload_scene_buffers(scene)?;
-        if let Some(backdrop_blur) = &mut self.backdrop_blur {
-            backdrop_blur.release_idle();
-        }
         let clear_color = clear_color(background_appearance);
         let devices = self.devices.as_ref().context("devices missing")?;
         let context = devices.device_context.clone();
@@ -964,19 +945,8 @@ impl DirectXRenderer {
                     context1.ClearView(&render_target_view, &clear_color, Some(&[scissor]));
                 }
             }
-            let (mut path_batch, mut blur_run) = (0, 0);
-            for step in scene.batches_with_backdrop_blurs() {
-                let batch = match step {
-                    RenderStep::Batch(batch) => batch,
-                    RenderStep::BackdropBlurs(range) => {
-                        let mark = marks.kinds[damage::BLURS][blur_run];
-                        blur_run += 1;
-                        if mark.rank >= from && mark.reach.intersects(rect) {
-                            self.draw_backdrop_blurs(&scene.backdrop_blurs[range], Some(scissor))?;
-                        }
-                        continue;
-                    }
-                };
+            let mut path_batch = 0;
+            for batch in scene.batches() {
                 match batch {
                     PrimitiveBatch::Shadows(range) => {
                         damage::stretches(&marks.kinds[damage::SHADOWS][range.clone()], rect, from, |first, count| {
@@ -1158,28 +1128,13 @@ impl DirectXRenderer {
     ) -> Result<()> {
         self.pre_draw(Some(&clear_color(background_appearance)))?;
         self.upload_scene_buffers(scene)?;
-        // dove patch (backdrop blur): frees blur targets no frame has used for a while.
-        if let Some(backdrop_blur) = &mut self.backdrop_blur {
-            backdrop_blur.release_idle();
-        }
 
         let annotation = self
             .devices
             .as_ref()
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
-        // dove patch (backdrop blur): was `scene.batches()`, which skips blurs.
-        for step in scene.batches_with_backdrop_blurs() {
-            let batch = match step {
-                RenderStep::Batch(batch) => batch,
-                RenderStep::BackdropBlurs(range) => {
-                    let _annotation = annotation.as_ref().map(|annotation| {
-                        Annotation::new(annotation, HSTRING::from("backdrop blurs"))
-                    });
-                    self.draw_backdrop_blurs(&scene.backdrop_blurs[range], None)?;
-                    continue;
-                }
-            };
+        for batch in scene.batches() {
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
@@ -1311,10 +1266,6 @@ impl DirectXRenderer {
         self.width = width;
         self.height = height;
         self.repaint.known = false; // dove patch (partial repaint)
-        // dove patch (backdrop blur): its textures follow the window size.
-        if let Some(backdrop_blur) = &mut self.backdrop_blur {
-            backdrop_blur.resize();
-        }
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -2166,10 +2117,7 @@ fn create_swap_chain_for_composition(
             Count: 1,
             Quality: 0,
         },
-        // dove patch (backdrop blur): SHADER_INPUT lets the blur read the back
-        // buffer without copying it. The compositor samples these buffers
-        // anyway, so this costs nothing when no blur is drawn.
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: BUFFER_COUNT as u32,
         // Composition SwapChains only support the DXGI_SCALING_STRETCH Scaling.
         Scaling: DXGI_SCALING_STRETCH,
@@ -2198,8 +2146,7 @@ fn create_swap_chain(
             Count: 1,
             Quality: 0,
         },
-        // dove patch (backdrop blur): see `create_swap_chain_for_composition`.
-        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT,
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
         BufferCount: BUFFER_COUNT as u32,
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -2595,11 +2542,6 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
-        // dove patch (backdrop blur)
-        KawaseDown,
-        KawaseUp,
-        Gaussian,
-        Backdrop,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2672,23 +2614,6 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
-                },
-                // dove patch (backdrop blur)
-                ShaderModule::KawaseDown => match target {
-                    ShaderTarget::Vertex => KAWASE_DOWN_VERTEX_BYTES,
-                    ShaderTarget::Fragment => KAWASE_DOWN_FRAGMENT_BYTES,
-                },
-                ShaderModule::KawaseUp => match target {
-                    ShaderTarget::Vertex => KAWASE_UP_VERTEX_BYTES,
-                    ShaderTarget::Fragment => KAWASE_UP_FRAGMENT_BYTES,
-                },
-                ShaderModule::Gaussian => match target {
-                    ShaderTarget::Vertex => GAUSSIAN_VERTEX_BYTES,
-                    ShaderTarget::Fragment => GAUSSIAN_FRAGMENT_BYTES,
-                },
-                ShaderModule::Backdrop => match target {
-                    ShaderTarget::Vertex => BACKDROP_VERTEX_BYTES,
-                    ShaderTarget::Fragment => BACKDROP_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -2770,11 +2695,6 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
-                // dove patch (backdrop blur)
-                ShaderModule::KawaseDown => "kawase_down",
-                ShaderModule::KawaseUp => "kawase_up",
-                ShaderModule::Gaussian => "gaussian",
-                ShaderModule::Backdrop => "backdrop",
             }
         }
     }

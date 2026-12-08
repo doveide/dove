@@ -4954,39 +4954,6 @@ impl Window {
         result
     }
 
-    /// dove patch (backdrop blur): blur what has been painted so far under the
-    /// rounded rect `bounds` / `corner_radii`, like CSS `backdrop-filter:
-    /// blur(radius)`; `radius` is the gaussian's standard deviation. Paint the
-    /// element's translucent background right after it. Renderers without
-    /// backdrop blur support skip it.
-    ///
-    /// This method should only be called as part of the paint phase of element drawing.
-    pub fn paint_backdrop_blur(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        corner_radii: Corners<Pixels>,
-        radius: Pixels,
-    ) {
-        self.invalidator.debug_assert_paint();
-
-        let opacity = self.element_opacity();
-        if radius <= Pixels::ZERO || opacity <= 0. {
-            return;
-        }
-        let scale_factor = self.scale_factor();
-        // Snapped like `paint_quad`, so the blur lines up with the background.
-        let blur = crate::BackdropBlur {
-            order: 0,
-            radius: radius.scale(scale_factor),
-            bounds: self.snap_bounds(bounds),
-            content_mask: self.snapped_content_mask(),
-            corner_radii: corner_radii.scale(scale_factor),
-            opacity,
-            pad: 0,
-        };
-        self.next_frame.scene.insert_primitive(blur);
-    }
-
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.

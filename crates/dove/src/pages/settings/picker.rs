@@ -7,7 +7,7 @@ use gpui_kit::component::{Icon, input::Input};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{PAGES, SettingsView, nav_icon_size};
+use super::{PAGES, SettingsView, nav_icon};
 use crate::{
     kit::Control as _,
     theme::{tokens, with_alpha},
@@ -207,7 +207,7 @@ impl SettingsView {
                             });
                             this.pick(id, window, cx);
                         }))
-                        .child(Icon::new(page.icon).size(px(nav_icon_size(id))).text_color(t.text_secondary))
+                        .child(nav_icon(id, page.icon, t.text_secondary))
                         .child(
                             div()
                                 .text_size(px(12.5))
@@ -229,7 +229,9 @@ impl SettingsView {
             .px(px(16.))
             .child(back)
             .child(middle)
-            .children(list)
+            // Drawn after the page under it (and taking its clicks), not
+            // before it as the bar's own children are.
+            .children(list.map(|list| deferred(list).with_priority(1)))
             .into_any_element()
     }
 }

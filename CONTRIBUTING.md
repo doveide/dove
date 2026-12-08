@@ -88,8 +88,8 @@ live in dove's own crates, and then:
 
 1. Mark each change with a `dove patch` comment.
 2. Describe it in [vendor/README.md](vendor/README.md) under a heading of its own.
-3. For `gpui-pre` and `gpui-pre-windows`, regenerate `vendor/backdrop-blur.patch` (the
-   instructions are at the top of that file).
+3. When the change is to the drop-shadow clip in `gpui-pre-windows/src/shaders.hlsl`,
+   regenerate `vendor/shadow-clip.patch` (the instructions are at the top of that file).
 
 ## Tests
 

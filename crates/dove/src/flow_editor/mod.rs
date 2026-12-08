@@ -272,7 +272,7 @@ impl FlowEditor {
         let doc = cx.new(|_| FlowDoc::new(flow, place));
         let canvas = cx.new(|cx| FlowCanvas::new(doc.clone(), cx));
         let inspector = cx.new(|cx| Inspector::new(doc.clone(), cx));
-        let ai = cx.new(|cx| AiPanel::new(doc.clone(), window, cx));
+        let ai = cx.new(|cx| AiPanel::new(doc.clone(), cwd.clone(), window, cx));
         let flow_tab = cx.new(|cx| FlowTab::new(doc.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(&canvas, window, |this, _, event: &CanvasEvent, window, cx| this.canvas_event(event, window, cx)),
