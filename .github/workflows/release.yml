@@ -40,11 +40,31 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  macos:
-    if: github.event_name == 'push'
-    runs-on: macos-15
+  # The workspace version every job names its packages with. On a tag it must match: this
+  # fails in seconds on Ubuntu, before any build or macOS runner (#184).
+  version:
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the workspace version, and check a tag against it
+        id: version
+        run: |
+          pkgid="$(cargo pkgid --locked -p dove)"
+          version="${pkgid##*[#@]}"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  macos:
+    if: github.event_name == 'push'
+    needs: version
+    runs-on: macos-15
+    outputs:
       signing: ${{ steps.bundle.outputs.signing }}
     env:
       MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
@@ -59,17 +79,6 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-
-      - name: Check the tag against the workspace version
-        id: version
-        run: |
-          pkgid="$(cargo pkgid -p dove)"
-          version="${pkgid##*[#@]}"
-          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
-            exit 1
-          fi
-          echo "version=$version" >>"$GITHUB_OUTPUT"
 
       - name: Import the Developer ID certificate and notary key
         if: env.MACOS_CERTIFICATE != ''
@@ -111,9 +120,11 @@ jobs:
 
   linux:
     name: Linux ${{ matrix.arch }}
+    needs: version
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
     env:
       DOVE_ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.version.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
@@ -132,22 +143,12 @@ jobs:
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             binutils imagemagick desktop-file-utils appstream curl
 
-      - name: Read the workspace version
-        id: version
-        run: |
-          pkgid="$(cargo pkgid --locked -p dove)"
-          echo "version=${pkgid##*[#@]}" >>"$GITHUB_OUTPUT"
-
       - name: Build the tarball and AppImage
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           tools/release/bundle-linux.sh
           tools/release/bundle-appimage.sh "target/linux/dove-$VERSION-linux-$DOVE_ARCH.tar.gz"
 
       - name: Smoke-test the AppImage without FUSE
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
         run: |
           image="target/linux/dove-$VERSION-linux-$DOVE_ARCH.AppImage"
           test "$(APPIMAGE_EXTRACT_AND_RUN=1 "$image" --version)" = "dove $VERSION"
@@ -165,6 +166,7 @@ jobs:
 
   windows:
     name: Windows x64
+    needs: version
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -225,12 +227,12 @@ jobs:
 
   publish:
     if: github.event_name == 'push'
-    needs: [macos, linux, windows]
+    needs: [version, macos, linux, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.macos.outputs.version }}
+      VERSION: ${{ needs.version.outputs.version }}
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
@@ -255,7 +257,7 @@ jobs:
 
       - name: Update the Homebrew cask
         # Stable releases only; a pre-release stays off `brew install`.
-        if: env.HOMEBREW_TAP_TOKEN != '' && !contains(needs.macos.outputs.version, '-')
+        if: env.HOMEBREW_TAP_TOKEN != '' && !contains(env.VERSION, '-')
         env:
           SIGNING: ${{ needs.macos.outputs.signing }}
         run: |
