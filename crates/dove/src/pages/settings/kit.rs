@@ -42,6 +42,8 @@ const ROW_GAP: f32 = 16.;
 pub struct Popup {
     /// The key of the open select.
     open: Option<SharedString>,
+    /// The open list's row the keys or the pointer are on.
+    highlight: Option<usize>,
     /// A risky choice waiting for its confirm: the select's key and the
     /// choice's index.
     confirm: Option<(SharedString, usize)>,
@@ -69,10 +71,40 @@ impl Popup {
             .unwrap_or_default()
     }
 
+    fn highlight(cx: &App) -> Option<usize> {
+        cx.try_global::<Popup>().and_then(|popup| popup.highlight)
+    }
+
     fn set(open: Option<SharedString>, confirm: Option<(SharedString, usize)>, cx: &mut App) {
-        cx.set_global(Popup { open, confirm, only_project: false });
+        cx.set_global(Popup { open, highlight: None, confirm, only_project: false });
         cx.refresh_windows();
     }
+
+    /// Open `key`'s list with row `highlight` under the keys.
+    fn open_list(key: SharedString, highlight: Option<usize>, cx: &mut App) {
+        cx.set_global(Popup { open: Some(key), highlight, confirm: None, only_project: false });
+        cx.refresh_windows();
+    }
+
+    fn set_highlight(highlight: usize, cx: &mut App) {
+        if Popup::highlight(cx) != Some(highlight) {
+            cx.update_default_global::<Popup, _>(|popup, _| popup.highlight = Some(highlight));
+            cx.refresh_windows();
+        }
+    }
+}
+
+/// The row a key moves an open list's highlight to, of `len` rows (no
+/// wrapping, like the system's lists); None for keys that don't move it.
+fn moved_highlight(key: &str, highlight: Option<usize>, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(match (key, highlight) {
+        ("down", Some(ix)) => (ix + 1).min(last),
+        ("up", Some(ix)) => ix.saturating_sub(1),
+        ("down" | "home" | "pageup", None) | ("home" | "pageup", _) => 0,
+        ("up" | "end" | "pagedown", None) | ("end" | "pagedown", _) => last,
+        _ => return None,
+    })
 }
 
 /// A hue of a choice's icon.
@@ -370,21 +402,89 @@ pub fn select(
     // last projects").
     let setting = key.split('@').next().and_then(|id| crate::settings::registry::find(id.trim_end_matches("-list")));
     let shown_label = shown.map_or(fallback.as_str(), |choice| choice.label).to_string();
+    let highlight = is_open.then(|| Popup::highlight(cx)).flatten();
+    let click_pick = on_pick.clone();
+    let key_down_key = key.clone();
+    let has_project = project.is_some();
+    // The face keeps the keys while its list is open (as the system's
+    // combo boxes do): Enter, Space or Alt+Down open it, the arrows, Home
+    // and End move its highlight, Enter or Space picks, Escape or Tab
+    // closes; on a risky choice's confirm, Enter confirms and Space ticks
+    // "Only in <project>".
     let face = select_face(SharedString::from(format!("select-{key}")), shown, &fallback, is_open || pending.is_some(), t)
         .when_some(setting, |this, setting| this.aria_label(format!("{}: {shown_label}", setting.label)))
         .when(pending.is_some(), |this| this.bg(t.veil(0x1a)))
-        .on_click(move |_, _, cx| {
-            let reopen = !matches!(Popup::get(cx).0, Some(open) if open == face_key);
-            Popup::set(reopen.then(|| face_key.clone()), None, cx);
+        .on_key_down(move |event, _, cx| {
+            let (open, confirm, _) = Popup::get(cx);
+            let open = open.as_ref() == Some(&key_down_key);
+            let pending = confirm.is_some_and(|(pending, _)| pending == key_down_key);
+            let keystroke = &event.keystroke;
+            let key = keystroke.key.as_str();
+            let alt_only = keystroke.modifiers.alt && !keystroke.modifiers.control && !keystroke.modifiers.shift && !keystroke.modifiers.platform;
+            match key {
+                "down" | "up" if alt_only => {
+                    cx.stop_propagation();
+                    if open || pending {
+                        Popup::close(cx);
+                    } else {
+                        Popup::open_list(key_down_key.clone(), chosen, cx);
+                    }
+                }
+                "escape" if open || pending => {
+                    cx.stop_propagation();
+                    Popup::close(cx);
+                }
+                "tab" if open || pending => Popup::close(cx),
+                _ if open && !keystroke.modifiers.modified() => {
+                    if let Some(ix) = moved_highlight(key, Popup::highlight(cx), choices.len()) {
+                        cx.stop_propagation();
+                        Popup::set_highlight(ix, cx);
+                    }
+                }
+                _ => {}
+            }
+        })
+        .on_click(move |event, window, cx| {
+            let (open, confirm, only_project) = Popup::get(cx);
+            if let ClickEvent::Keyboard(press) = event {
+                if let Some((_, ix)) = confirm.filter(|(pending, _)| *pending == face_key) {
+                    match press.button {
+                        KeyboardButton::Enter => {
+                            Popup::close(cx);
+                            click_pick(choices[ix].value.value(), only_project, window, cx);
+                        }
+                        KeyboardButton::Space if has_project => {
+                            cx.update_default_global::<Popup, _>(|popup, _| popup.only_project = !popup.only_project);
+                            cx.refresh_windows();
+                        }
+                        KeyboardButton::Space => {}
+                    }
+                    return;
+                }
+                if open.as_ref() == Some(&face_key)
+                    && let Some(ix) = Popup::highlight(cx)
+                {
+                    choose(&face_key, choices, ix, chosen, &click_pick, window, cx);
+                    return;
+                }
+            }
+            if open.as_ref() == Some(&face_key) {
+                Popup::close(cx);
+            } else {
+                Popup::open_list(face_key.clone(), chosen, cx);
+            }
         });
     let list = is_open.then(|| {
         let rows = choices.iter().enumerate().map(|(ix, choice)| {
             let on_pick = on_pick.clone();
             let key = key.clone();
             let picked = Some(ix) == chosen;
+            // Not a Tab stop: the face keeps the keys (and focus stays on it
+            // when a row is clicked).
             div()
                 .id(ix)
-                .control(gpui_kit::accesskit::Role::ListBoxOption, choice.label, t)
+                .role(gpui_kit::accesskit::Role::ListBoxOption)
+                .aria_label(choice.label)
                 .aria_selected(picked)
                 .flex()
                 .items_start()
@@ -394,8 +494,12 @@ pub fn select(
                 .py(px(7.))
                 .rounded(px(7.))
                 .cursor_pointer()
-                .when(picked, |this| this.bg(t.veil(0x14)))
-                .hover(|this| this.bg(t.veil(0x14)))
+                .when(highlight == Some(ix), |this| this.bg(t.veil(0x17)))
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        Popup::set_highlight(ix, cx);
+                    }
+                })
                 .when_some(choice.icon, |this, (icon, tone)| {
                     this.child(div().pt(px(0.5)).child(Icon::new(icon).size(px(15.)).text_color(hue(tone, t))))
                 })
@@ -412,17 +516,7 @@ pub fn select(
                         }),
                 )
                 .when(picked, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.blue)))
-                .on_click(move |_, window, cx| {
-                    let choice = &choices[ix];
-                    if choice.confirm.is_some() && !picked {
-                        Popup::set(None, Some((key.clone(), ix)), cx);
-                    } else {
-                        Popup::close(cx);
-                        if !picked {
-                            on_pick(choice.value.value(), false, window, cx);
-                        }
-                    }
-                })
+                .on_click(move |_, window, cx| choose(&key, choices, ix, chosen, &on_pick, window, cx))
                 .into_any_element()
         });
         popup_card(t)
@@ -487,6 +581,21 @@ pub fn select(
         .child(face)
         .when_some(list.or(confirm), |this, popup| this.child(drop_down(popup)))
         .into_any_element()
+}
+
+/// Pick row `ix` of a select's open list: a risky choice asks its confirm
+/// first; picking the current one just closes the list.
+fn choose(key: &SharedString, choices: &'static [Choice], ix: usize, chosen: Option<usize>, on_pick: &OnPick, window: &mut Window, cx: &mut App) {
+    let choice = &choices[ix];
+    let picked = Some(ix) == chosen;
+    if choice.confirm.is_some() && !picked {
+        Popup::set(None, Some((key.clone(), ix)), cx);
+    } else {
+        Popup::close(cx);
+        if !picked {
+            on_pick(choice.value.value(), false, window, cx);
+        }
+    }
 }
 
 /// `popup` hanging from the control it opened from: right edges aligned,
@@ -1221,6 +1330,19 @@ mod tests {
     use super::*;
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn list_keys_stop_at_the_ends() {
+        assert_eq!(moved_highlight("down", Some(0), 3), Some(1));
+        assert_eq!(moved_highlight("down", Some(2), 3), Some(2));
+        assert_eq!(moved_highlight("up", Some(0), 3), Some(0));
+        assert_eq!(moved_highlight("down", None, 3), Some(0));
+        assert_eq!(moved_highlight("up", None, 3), Some(2));
+        assert_eq!(moved_highlight("end", Some(0), 3), Some(2));
+        assert_eq!(moved_highlight("home", Some(2), 3), Some(0));
+        assert_eq!(moved_highlight("a", Some(1), 3), None);
+        assert_eq!(moved_highlight("down", None, 0), None);
+    }
 
     #[test]
     fn a_number_out_of_range_says_the_range() {

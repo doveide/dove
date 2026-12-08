@@ -22,12 +22,17 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{
+    Icon, h_flex,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
     actions::{FitImage, IMAGE_CONTEXT, ImageActualSize, ZoomImageIn, ZoomImageOut},
+    kit::Control as _,
     panes::{diff_surface::size_label, mix},
     project::{Project, ProjectEvent},
     theme::{Tokens, tokens},
@@ -129,7 +134,7 @@ impl Kind {
         }
     }
 
-    fn format(self) -> ImageFormat {
+    pub(crate) fn format(self) -> ImageFormat {
         match self {
             Kind::Png => ImageFormat::Png,
             Kind::Jpeg => ImageFormat::Jpeg,
@@ -449,6 +454,8 @@ struct Scene {
 
 pub(crate) struct ImageView {
     path: PathBuf,
+    /// What a screen reader calls the view: "Image tall.png".
+    name: SharedString,
     /// The kind the file's name (or its first bytes) said.
     named: Kind,
     focus_handle: FocusHandle,
@@ -475,6 +482,9 @@ pub(crate) struct ImageView {
     checker: Option<Checker>,
     /// The width an SVG is being rasterized to.
     rastering: Option<(u32, Task<()>)>,
+    /// The wheel zooms without Ctrl (the chat's image viewer); Shift and
+    /// the wheel pan.
+    wheel_zooms: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -485,6 +495,18 @@ impl ImageView {
                 this.check_disk(cx);
             }
         })];
+        Self::build(path, named, subscriptions, cx)
+    }
+
+    /// An image outside the project's files, as the chat's image viewer
+    /// shows one: read once, and the wheel zooms.
+    pub(crate) fn viewer(path: PathBuf, named: Kind, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::build(path, named, Vec::new(), cx);
+        this.wheel_zooms = true;
+        this
+    }
+
+    fn build(path: PathBuf, named: Kind, subscriptions: Vec<Subscription>, cx: &mut Context<Self>) -> Self {
         cx.on_release(|this: &mut Self, cx| {
             let images: Vec<_> = this.textures().collect();
             cx.defer(move |cx| {
@@ -495,6 +517,7 @@ impl ImageView {
         })
         .detach();
         let mut this = Self {
+            name: accessible_name(&path),
             path,
             named,
             focus_handle: cx.focus_handle(),
@@ -514,6 +537,7 @@ impl ImageView {
             next_frame: None,
             checker: None,
             rastering: None,
+            wheel_zooms: false,
             _subscriptions: subscriptions,
         };
         this.read(cx);
@@ -523,6 +547,7 @@ impl ImageView {
     /// Follow the file to its new name.
     pub(crate) fn set_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.path != path {
+            self.name = accessible_name(&path);
             self.path = path;
             self.read(cx);
         }
@@ -648,18 +673,18 @@ impl ImageView {
         cx.notify();
     }
 
-    fn zoom_step(&mut self, up: bool, cx: &mut Context<Self>) {
+    pub(crate) fn zoom_step(&mut self, up: bool, cx: &mut Context<Self>) {
         let scale = viewport_math::step_scale(self.scale(), up, &STEPS);
         self.zoom_to(scale, point(0., 0.), cx);
     }
 
-    fn fit(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn fit(&mut self, cx: &mut Context<Self>) {
         self.zoom = Zoom::Fit;
         self.pan = point(0., 0.);
         cx.notify();
     }
 
-    fn actual_size(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn actual_size(&mut self, cx: &mut Context<Self>) {
         self.zoom_to(1., point(0., 0.), cx);
     }
 
@@ -685,7 +710,7 @@ impl ImageView {
         }
         let delta = event.delta.pixel_delta(window.line_height());
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
-        if event.modifiers.secondary(cx) {
+        if event.modifiers.secondary(cx) || (self.wheel_zooms && !event.modifiers.shift) {
             let centre = self.viewport.center();
             let anchor = point(f32::from(event.position.x - centre.x), f32::from(event.position.y - centre.y));
             let scale = viewport_math::wheel_scale(self.scale(), dy);
@@ -905,6 +930,7 @@ impl ImageView {
         let button = |id: &'static str, tip: &'static str, on: bool| {
             div()
                 .id(id)
+                .control(accesskit::Role::Button, tip, t)
                 .flex_none()
                 .h(px(22.))
                 .min_w(px(22.))
@@ -918,7 +944,7 @@ impl ImageView {
                 .when(on, |this| this.bg(selected))
                 .hover(move |style| style.bg(hover))
                 .active(move |style| style.bg(pressed))
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         };
         let icon = |name: IconName| Icon::new(name).size(px(14.));
         Some(
@@ -970,6 +996,12 @@ impl ImageView {
             .child(format!("This file can't be shown as a {} image.", kind.label()))
             .child(div().max_w(px(520.)).text_center().child(reason.clone()))
     }
+}
+
+/// "Image tall.png": the view's name for screen readers.
+fn accessible_name(path: &Path) -> SharedString {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+    format!("Image {name}").into()
 }
 
 fn frame_delay(image: &RenderImage, frame: usize) -> Duration {
@@ -1051,6 +1083,9 @@ impl Render for ImageView {
             _ => self.render_bar(&t, cx),
         };
         v_flex()
+            .id("image-view")
+            .role(accesskit::Role::Group)
+            .aria_label(self.name.clone())
             .key_context(IMAGE_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()

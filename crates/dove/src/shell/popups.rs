@@ -965,12 +965,12 @@ impl ShellPopups {
                     Err(err) => {
                         let text = err.to_string();
                         if let Some(branch) = switching_to.filter(|_| branches::is_blocked_by_changes(&text)) {
+                            notify(window, cx, NoticeLevel::Error, branches::blocked_message(&text, &branch));
                             // The menu stays: its stash row switches now.
                             this.blocked = Some(branch);
                             let lines = this.branch_lines(cx);
                             let rows = selectable(&lines);
                             this.selected = rows.len().saturating_sub(1);
-                            notify(window, cx, NoticeLevel::Error, "Your changes would be overwritten: stash them to switch");
                         } else {
                             notify(window, cx, NoticeLevel::Error, text);
                         }

@@ -3,18 +3,16 @@
 //! "Chat · message interactions"): your messages as blue bubbles on the
 //! right, the AI's replies as plain text (markdown, with code blocks under
 //! a file-and-lines header and Copy, and ```` ```mermaid ```` blocks drawn
-//! as diagrams), a day line where a conversation
-//! picks up again, the Plan card where the work was handed out, the files
-//! a turn changed ("✓ gutter.rs +6 −2 kept"), and folded rows for work:
-//! "› read settings.rs, gutter.rs  6k" and for what the model thought:
-//! "› Thought for 12 s  1k". An agent's finished work shows in
-//! the task's chat with its role's mark; its own chat ("Click an agent in
-//! the plan") shows every row of it, the one running "now".
+//! as diagrams), a day line where a conversation picks up again, the Plan
+//! card where the work was handed out, and each stretch of work as one work
+//! log ([`super::steps`]): "Working 24s" over its steps as they arrive,
+//! folded to "Worked 38s · read 2 files · 1 search" and the files it
+//! changed once the answer comes. An agent's finished work shows in the
+//! task's chat with its role's mark; its own chat ("Click an agent in the
+//! plan") shows every log of it and ends on what it handed back ("✓ Handed
+//! in its result").
 //!
-//! While the lead works its steps show live ("✓ Read gutter.rs", "◌
-//! Writing main.cpp 4 s"), and its thinking as it streams in (its last
-//! lines under "◌ Thinking 6 s"), over a skeleton of the reply to come. A
-//! provider that doesn't answer shows "Can't reach Anthropic" with the
+//! A provider that doesn't answer shows "Can't reach Anthropic" with the
 //! retry's countdown; a message that never left is marked with Retry and
 //! Edit. Near a full context a card offers to compact.
 //!
@@ -40,16 +38,19 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::task_view::{TaskView, turn_runs};
+use super::{
+    steps::{changes_files, hands_in, hands_out, is_work},
+    task_view::{TaskView, turn_runs},
+};
 use crate::{
     agents::AgentSession,
     chrome::hover_card::{CodeLine, highlight_lines},
     diagram::Diagram,
-    kit::{Btn, Control as _, Role, ring, role_icon, skeleton},
+    kit::{Btn, Control as _, Role, ring},
     panes::agent::{
         code_context::{self, Quote},
         composer::quote_chip,
-        turns::{self, Part},
+        turns::{self, Part, Shape},
     },
     theme::{Tokens, with_alpha},
 };
@@ -75,16 +76,10 @@ pub(super) enum Row {
     /// the runtime handed it over in.
     Said(SharedString),
     Reply { item: usize },
-    /// A folded run of work: its tool calls.
-    Work { from: From, range: Range<usize> },
-    /// What the model thought in a stretch of work, folded: "› Thought for
-    /// 12 s"; opened, its text. `range` spans its thinking items.
-    Thought { range: Range<usize> },
-    /// The lead's steps while it works, and its thinking as it streams in,
-    /// over a skeleton of its reply.
-    Thinking { range: Range<usize> },
-    /// The files turn `range` changed.
-    Changes { range: Range<usize> },
+    /// A stretch of work as one work log: the thinking and tool calls of
+    /// item `range` of `from`'s transcript; `live` while it is the one at
+    /// work (open, its time ticking), else folded under what it did.
+    Log { from: From, range: Range<usize>, live: bool },
     Plan,
     /// An agent's chat starts with what the plan gave it.
     Brief(SharedString),
@@ -99,6 +94,9 @@ pub(super) enum Row {
     /// A request you said no to, or a call a Never rule stopped: item
     /// `item` of `from`'s transcript.
     Outcome { from: From, item: usize },
+    /// What an agent handed back (its `yield`), in its own chat: item
+    /// `item`, the call.
+    Result { item: usize },
 }
 
 /// What the rows are built from, read off the sessions.
@@ -142,8 +140,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     let mut live = false;
     for (turn_ix, turn) in parts.iter().enumerate() {
         let last_turn = turn_ix + 1 == turn_count;
-        let mut turn_changed = false;
-        for part in &turn.parts {
+        for part in &logs_of(&turn.parts, &shapes) {
             match part {
                 Part::User(ix) => {
                     // An agent's first message is its assignment, which the
@@ -154,6 +151,15 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     }
                     if let Some(label) = last_time.and_then(|before| day_line(before, time(*ix), inputs.now)) {
                         rows.push((time(*ix), Row::Day(label)));
+                    }
+                    // What you wrote to an agent whose turn was over: it went
+                    // on with it, and its chat shows it as you wrote it.
+                    if let Some(Item::User { text, .. }) = items.get(*ix)
+                        && let Some(said) = text.strip_prefix(dove_agent::subagent::registry::USER_WROTE)
+                    {
+                        rows.push((time(*ix), Row::Said(SharedString::from(said.trim().to_string()))));
+                        user += 1;
+                        continue;
                     }
                     rows.push((time(*ix), Row::User { item: *ix, user }));
                     user += 1;
@@ -166,53 +172,27 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             _ => None,
                         })
                         .collect();
-                    turn_changed |= calls.iter().any(|call| changes_files(call));
                     // Handing work out is the plan card's.
                     if calls.iter().any(|call| call.kind == ToolKind::Task) && inputs.task && !plan_shown {
                         plan_shown = true;
                         rows.push((time(range.start), Row::Plan));
                     }
                     let live_run = last_turn && inputs.working && range.end == end;
-                    // The runs and your messages among them, in item order.
+                    live |= live_run;
+                    // Waiting on the agents it started: the plan shows
+                    // them at it, not a log at work.
+                    let waits_on_agents = inputs.task && calls.iter().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
+                    let steps = range.clone().any(|ix| match &items[ix] {
+                        Item::Thinking { text, .. } => !text.trim().is_empty(),
+                        Item::Tool(call) => is_work(call),
+                        _ => false,
+                    });
+                    // The log, then your messages and what came of its
+                    // requests among its items, in item order.
                     let mut found: Vec<(usize, Row)> = Vec::new();
-                    // The run whose thinking the live row shows.
-                    let mut shown_live: Option<Range<usize>> = None;
-                    for run in work_runs(items, range.clone()) {
-                        let calls = items[run.clone()].iter().filter_map(|item| match item {
-                            Item::Tool(call) => Some(call),
-                            _ => None,
-                        });
-                        // The run it is on now: its steps over the skeleton
-                        // of its reply (only thinking so far: the skeleton
-                        // alone), unless it handed the work to agents, whose
-                        // plan shows them at it.
-                        if live_run && run.end == range.end && inputs.task {
-                            live = true;
-                            let waits_on_agents = calls.clone().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
-                            if !waits_on_agents {
-                                found.push((run.end, Row::Thinking { range: run.clone() }));
-                                shown_live = Some(run.clone());
-                            }
-                            continue;
-                        }
-                        // A finished run that only edited files is the
-                        // changes chip under the reply ("gutter.rs +6 −2"),
-                        // not a row of its own.
-                        let only_edits = inputs.task && calls.clone().all(changes_files);
-                        if only_edits || !calls.clone().any(is_work) {
-                            continue;
-                        }
-                        found.push((run.start, Row::Work { from: From::Shown, range: run.clone() }));
-                    }
-                    // What it thought along the way, folded over the work
-                    // it led to; the live row shows what it thinks now.
-                    let thought: Vec<usize> = range
-                        .clone()
-                        .filter(|ix| !shown_live.as_ref().is_some_and(|live| live.contains(ix)))
-                        .filter(|ix| matches!(&items[*ix], Item::Thinking { text, .. } if !text.trim().is_empty()))
-                        .collect();
-                    if let (Some(first), Some(last)) = (thought.first(), thought.last()) {
-                        found.insert(0, (*first, Row::Thought { range: *first..*last + 1 }));
+                    let live_log = live_run && !waits_on_agents;
+                    if live_log || steps {
+                        found.push((range.start, Row::Log { from: From::Shown, range: range.clone(), live: live_log }));
                     }
                     for ix in range.clone() {
                         if let Item::User { text, .. } = &items[ix] {
@@ -224,6 +204,16 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             && crate::approvals::outcome(call).is_some()
                         {
                             found.push((ix, Row::Outcome { from: From::Shown, item: ix }));
+                        }
+                    }
+                    // What an agent handed back ends its own chat's work.
+                    if !inputs.task {
+                        for ix in range.clone() {
+                            if let Item::Tool(call) = &items[ix]
+                                && hands_in(call)
+                            {
+                                found.push((ix, Row::Result { item: ix }));
+                            }
                         }
                     }
                     found.sort_by_key(|(ix, _)| *ix);
@@ -254,25 +244,18 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                         rows.push((time(*ix), Row::Notice(*ix)));
                     }
                 }
-                Part::Card(ix) => {
-                    live = last_turn;
-                    rows.push((time(*ix), Row::Work { from: From::Shown, range: *ix..*ix + 1 }));
-                }
+                Part::Card(_) => {}
             }
             if let Some((at, _)) = rows.last() {
                 last_time = Some(*at);
             }
         }
-        // A finished turn that changed files lists them under its reply.
-        if turn_changed && inputs.task && !(last_turn && inputs.working) {
-            rows.push((time(turn.range.end.saturating_sub(1)), Row::Changes { range: turn.range.clone() }));
-        }
     }
     // At work with nothing to show for it yet (only your message so far):
-    // the skeleton of its reply, as 76810's "thinking" draws it, so the
-    // chat doesn't sit empty over the Stop button.
-    if inputs.task && inputs.working && !live && inputs.rewound_from.is_none() {
-        rows.push((inputs.now, Row::Thinking { range: end..end }));
+    // the log at work, "Working 2s", so the chat doesn't sit still over
+    // the Stop button.
+    if inputs.working && !live && inputs.rewound_from.is_none() {
+        rows.push((inputs.now, Row::Log { from: From::Shown, range: end..end, live: true }));
     }
     // Rewound: the agents came after what stays (the kept part would have
     // drawn their plan), so their plan and work go with the rest.
@@ -280,14 +263,14 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
         rows.push((inputs.now, Row::Plan));
     }
     let cut = inputs.rewound_from.map(|_| time(end));
-    // Agents' finished runs, each where it happened. A run that only
+    // Agents' finished logs, each where it happened. A log that only
     // edited files is the plan's "4 lines to keep" and the changes, not a
     // row of its own.
     for (agent, (agent_items, agent_times, agent_working)) in inputs.agents.iter().enumerate() {
         let shapes = turns::shapes(agent_items);
-        let runs: Vec<Range<usize>> = turns::turns(&shapes)
+        let parts: Vec<Part> = turns::turns(&shapes).into_iter().flat_map(|turn| logs_of(&turn.parts, &shapes)).collect();
+        let runs: Vec<Range<usize>> = parts
             .into_iter()
-            .flat_map(|turn| turn.parts)
             .filter_map(|part| match part {
                 Part::Work(range) => Some(range),
                 _ => None,
@@ -327,7 +310,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                 continue;
             }
             let place = rows.partition_point(|(time, _)| *time <= at);
-            rows.insert(place, (at, Row::Work { from: From::Agent(agent), range }));
+            rows.insert(place, (at, Row::Log { from: From::Agent(agent), range, live: false }));
         }
     }
     let mut rows: Vec<Row> = rows.into_iter().map(|(_, row)| row).collect();
@@ -342,6 +325,32 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
         rows.push(Row::Context);
     }
     rows
+}
+
+/// A turn's parts with each tool card joined to the work around it: a
+/// stretch of work is one log, a card's call (and the further files it
+/// covers) a step of it.
+fn logs_of(parts: &[Part], shapes: &[Shape]) -> Vec<Part> {
+    let mut merged: Vec<Part> = Vec::new();
+    for part in parts {
+        let range = match part {
+            Part::Work(range) => range.clone(),
+            Part::Card(ix) => *ix..(*ix + 1..shapes.len()).find(|at| shapes[*at] != Shape::Covered).unwrap_or(shapes.len()),
+            other => {
+                merged.push(other.clone());
+                continue;
+            }
+        };
+        if let Some(Part::Work(last)) = merged.last_mut()
+            && last.end <= range.start
+            && shapes[last.end..range.start].iter().all(|shape| matches!(shape, Shape::Blank | Shape::Covered))
+        {
+            last.end = range.end;
+            continue;
+        }
+        merged.push(Part::Work(range));
+    }
+    merged
 }
 
 /// Your messages among the lines of a `<flock-briefing>` ("- Message #4
@@ -403,26 +412,6 @@ fn said_bubble(text: SharedString, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-/// Whether a call shows as work in the task chat: handing work out and
-/// setting the plan are the plan card's, and a call you said no to (or a
-/// Never rule stopped) is its outcome row ("You said no to cargo bench"),
-/// not a run that failed.
-fn is_work(call: &ToolCall) -> bool {
-    // A message to an agent hands work out, as a task does: the plan card
-    // and the agents' own rows show it.
-    !hands_out(call) && call.kind != ToolKind::Think && crate::approvals::outcome(call).is_none()
-}
-
-/// Whether a call hands work to agents: a task, or a message to one.
-fn hands_out(call: &ToolCall) -> bool {
-    call.kind == ToolKind::Task || (call.kind == ToolKind::Other && (call.title == "message" || call.title.starts_with("message:")))
-}
-
-/// Whether a call changed files.
-fn changes_files(call: &ToolCall) -> bool {
-    matches!(call.kind, ToolKind::Edit | ToolKind::Delete | ToolKind::Move) && call.status == ToolStatus::Done
-}
-
 /// "Today 10:42" between two messages an hour or more apart, or on
 /// different days; "Yesterday 18:05", "Mon 3 Dec 10:42" further back.
 pub(super) fn day_line(before: SystemTime, at: SystemTime, now: SystemTime) -> Option<SharedString> {
@@ -460,131 +449,6 @@ pub(super) fn retry_delay(text: &str) -> Option<Duration> {
     Some(Duration::from_secs_f64(seconds))
 }
 
-/// Whether a tool call's title is what the model said it does (its
-/// `intent`), rather than dove's "read: path" or "$ command".
-fn is_intent(title: &str) -> bool {
-    if title.starts_with("$ ") {
-        return false;
-    }
-    match title.split_once(": ") {
-        Some((head, _)) => !head.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
-        None => !title.chars().all(|c| c.is_ascii_lowercase() || c == '_'),
-    }
-}
-
-/// What a call names: its file's name, or its command.
-fn subject(call: &ToolCall) -> String {
-    if let Some(path) = call.diff.as_ref().map(|diff| diff.path.as_path()).or_else(|| call.locations.first().map(|path| path.as_path())) {
-        return file_name(path);
-    }
-    let title = call.title.strip_prefix("$ ").unwrap_or(&call.title);
-    let title = title.split_once(": ").map_or(title, |(_, rest)| rest);
-    title.lines().next().unwrap_or_default().trim().to_string()
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())
-}
-
-/// A run of work split where what it does changes: reads, then edits, then
-/// commands each get their own row ("read settings.rs, gutter.rs", "edited
-/// settings.rs · +18 −2", "ran cargo check · passed"), as the design's
-/// Worker chat shows. A run the model named ("built a 48k-file test
-/// repo") stays one row.
-fn work_runs(items: &[Item], range: Range<usize>) -> Vec<Range<usize>> {
-    let class = |call: &ToolCall| match call.kind {
-        ToolKind::Read => 0u8,
-        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => 1,
-        ToolKind::Execute => 2,
-        _ => 3,
-    };
-    if items[range.clone()].iter().any(|item| matches!(item, Item::Tool(call) if is_intent(&call.title))) {
-        return vec![range];
-    }
-    let mut runs: Vec<Range<usize>> = Vec::new();
-    let mut current: Option<u8> = None;
-    for ix in range {
-        let this = match &items[ix] {
-            Item::Tool(call) => Some(class(call)),
-            _ => None,
-        };
-        match runs.last_mut() {
-            Some(_) if this.is_some() && current.is_some() && this != current => {
-                runs.push(ix..ix + 1);
-                current = this;
-            }
-            Some(run) => {
-                run.end = ix + 1;
-                current = current.or(this);
-            }
-            None => {
-                runs.push(ix..ix + 1);
-                current = this;
-            }
-        }
-    }
-    runs
-}
-
-/// A work row's line: what the run did ("read settings.rs, gutter.rs",
-/// "edited settings.rs · +18 −2", "ran cargo check · passed"), what it is
-/// doing while it runs ("editing gutter.rs"), or the model's own words for
-/// a single step.
-pub(super) fn summary(calls: &[&ToolCall], counts: (usize, usize)) -> String {
-    let Some(last) = calls.last() else { return String::new() };
-    if matches!(last.status, ToolStatus::Running | ToolStatus::Pending) {
-        return running_label(last);
-    }
-    if let [only] = calls
-        && is_intent(&only.title)
-    {
-        return lowercase_first(&only.title);
-    }
-    let kinds = |kinds: &[ToolKind]| calls.iter().all(|call| kinds.contains(&call.kind));
-    let mut names: Vec<String> = Vec::new();
-    for call in calls {
-        let name = subject(call);
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    let (added, removed) = counts;
-    if kinds(&[ToolKind::Read]) {
-        return if names.len() <= 2 { format!("read {}", names.join(", ")) } else { format!("read {} files", names.len()) };
-    }
-    if kinds(&[ToolKind::Edit, ToolKind::Delete, ToolKind::Move, ToolKind::Read]) && calls.iter().any(|call| call.kind != ToolKind::Read) {
-        let edited: Vec<&String> = calls
-            .iter()
-            .filter(|call| call.kind != ToolKind::Read)
-            .map(|call| subject(call))
-            .fold(Vec::new(), |mut seen, name| {
-                if !seen.contains(&name) {
-                    seen.push(name);
-                }
-                seen
-            })
-            .iter()
-            .map(|name| names.iter().find(|known| *known == name).expect("every subject is named"))
-            .collect();
-        let what = if edited.len() == 1 { edited[0].clone() } else { format!("{} files", edited.len()) };
-        return format!("edited {what} · +{added} −{removed}");
-    }
-    if kinds(&[ToolKind::Execute]) {
-        if let [only] = calls {
-            let verdict = if only.status == ToolStatus::Failed { "failed" } else { "passed" };
-            return format!("ran {} · {verdict}", subject(only));
-        }
-        return format!("ran {} commands", calls.len());
-    }
-    if let Some(intent) = calls.iter().rev().find(|call| is_intent(&call.title)) {
-        return lowercase_first(&intent.title);
-    }
-    match calls {
-        [only] => lowercase_first(&only.title),
-        _ => format!("{} steps", calls.len()),
-    }
-}
-
 pub(super) fn lowercase_first(text: &str) -> String {
     let text = text.lines().next().unwrap_or_default().trim();
     let mut chars = text.chars();
@@ -596,16 +460,6 @@ pub(super) fn lowercase_first(text: &str) -> String {
         }
         _ => text.to_string(),
     }
-}
-
-/// How many tokens a run put in the context, as its row says it: what its
-/// calls returned and wrote, roughly four characters a token. "6k".
-pub(super) fn tokens_label(calls: &[&ToolCall]) -> String {
-    let chars: usize = calls
-        .iter()
-        .map(|call| call.output.len() + call.diff.as_ref().map_or(0, |diff| diff.new_text.len().min(8_000)) + call.title.len())
-        .sum();
-    format_tokens((chars / 4) as u64)
 }
 
 /// `950`, `6k`, `188k`, `1.2M`.
@@ -856,10 +710,7 @@ impl TaskView {
             Row::User { item, user } => self.render_user(ix, item, user, &t, window, cx),
             Row::Said(text) => said_bubble(text, &t),
             Row::Reply { item } => self.render_reply(ix, item, &t, cx),
-            Row::Work { from, range } => self.render_work(from, range, &t, cx),
-            Row::Thought { range } => self.render_thought(range, &t, cx),
-            Row::Thinking { range } => self.render_thinking(range, &t, cx),
-            Row::Changes { range } => self.render_changes(range, &t, cx),
+            Row::Log { from, range, live } => self.render_log(from, range, live, &t, cx),
             Row::Plan => {
                 // Where the card was painted: the pinned plan shows once it
                 // is scrolled away.
@@ -878,6 +729,7 @@ impl TaskView {
             Row::Context => self.render_context_card(&t, cx),
             Row::Rewound => self.render_rewound(&t, cx),
             Row::Outcome { from, item } => self.render_outcome(from, item, cx),
+            Row::Result { item } => self.render_result(item, &t, cx),
         };
         // Rows are 12px apart, inside the chat's 14px sides.
         div()
@@ -1221,224 +1073,6 @@ impl TaskView {
             .into_any_element()
     }
 
-    /// A folded run of work: "› ✎ read 3 files  22k"; opened, its steps.
-    fn render_work(&mut self, from: From, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let Some(source) = self.source(from, cx) else {
-            return div().into_any_element();
-        };
-        let session = source.read(cx);
-        let calls: Vec<&ToolCall> = session.items()[range.clone()]
-            .iter()
-            .filter_map(|item| match item {
-                Item::Tool(call) if is_work(call) => Some(call),
-                _ => None,
-            })
-            .collect();
-        let counts = calls.iter().filter_map(|call| call.diff.as_ref()).fold((0, 0), |(added, removed), diff| {
-            let (a, r) = crate::changes::edits::line_counts(diff.old_text.as_deref(), &diff.new_text);
-            (added + a, removed + r)
-        });
-        let running = calls.last().is_some_and(|call| matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
-        let label = summary(&calls, counts);
-        let right = if running { "now".to_string() } else { tokens_label(&calls) };
-        let role = match from {
-            From::Agent(agent) => self.session.read(cx).subagents().get(agent).map(crate::tasks::agent_role),
-            From::Shown => None,
-        };
-        let key = (from, range.start);
-        let open = self.open_work.contains(&key);
-        let steps: Vec<(SharedString, ToolStatus)> = if open {
-            calls.iter().map(|call| (SharedString::from(call.title.clone()), call.status)).collect()
-        } else {
-            Vec::new()
-        };
-        let hover = t.veil(0x0d);
-        // Unique per row: each agent's runs count their items from 0, so
-        // two agents' first runs start at the same index.
-        let id = match from {
-            From::Shown => format!("chat-work-{}", range.start),
-            From::Agent(agent) => format!("chat-work-{agent}-{}", range.start),
-        };
-        let head = h_flex()
-            .id(SharedString::from(id))
-            .control(accesskit::Role::Button, label.clone(), t)
-            .aria_expanded(open)
-            .w_full()
-            .gap(px(7.))
-            .py(px(6.))
-            .pl(px(8.))
-            .pr(px(9.))
-            .cursor_pointer()
-            .hover(move |this| this.bg(hover))
-            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
-            .children(role.map(|role| role_icon(role, if role == Role::Worker { 13. } else { 15. }, t)))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(label)))
-            .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(right)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_work(key, cx)));
-        v_flex()
-            .w_full()
-            .rounded(px(7.))
-            .bg(t.veil(0x08))
-            .border_1()
-            .border_color(t.veil(0x0f))
-            .overflow_hidden()
-            .child(head)
-            .when(open, |this| {
-                this.child(
-                    v_flex().w_full().gap(px(3.)).pb(px(7.)).pl(px(27.)).pr(px(9.)).children(steps.into_iter().map(|(title, status)| {
-                        h_flex()
-                            .gap(px(6.))
-                            .child(step_mark(status, t))
-                            .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_secondary).child(title))
-                    })),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// What the model thought, folded: "› Thought for 12 s  1k"; opened,
-    /// all of it.
-    fn render_thought(&self, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.shown().read(cx);
-        let (items, times) = (session.items(), session.times());
-        let key = range.start;
-        let open = self.open_thoughts.contains(&key);
-        let texts = items.get(range.clone()).unwrap_or_default().iter().filter_map(|item| match item {
-            Item::Thinking { text, .. } => Some(text.as_str()),
-            _ => None,
-        });
-        let chars: usize = texts.clone().map(str::len).sum();
-        let lines: Vec<SharedString> = if open {
-            texts.flat_map(str::lines).map(str::trim).filter(|line| !line.is_empty()).map(|line| SharedString::from(line.to_string())).collect()
-        } else {
-            Vec::new()
-        };
-        let label = thought_label(items, times, range.clone());
-        let hover = t.veil(0x0d);
-        let head = h_flex()
-            .id(("chat-thought", range.start))
-            .control(accesskit::Role::Button, label.clone(), t)
-            .aria_expanded(open)
-            .w_full()
-            .gap(px(7.))
-            .py(px(6.))
-            .pl(px(8.))
-            .pr(px(9.))
-            .cursor_pointer()
-            .hover(move |this| this.bg(hover))
-            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(label)))
-            .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(format_tokens((chars / 4) as u64))))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_thought(key, cx)));
-        v_flex()
-            .w_full()
-            .rounded(px(7.))
-            .bg(t.veil(0x08))
-            .border_1()
-            .border_color(t.veil(0x0f))
-            .overflow_hidden()
-            .child(head)
-            .when(open, |this| {
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .gap(px(6.))
-                        .pb(px(9.))
-                        .pl(px(27.))
-                        .pr(px(12.))
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(t.text_secondary)
-                        .children(lines.into_iter().map(|line| div().child(line))),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// The lead's steps while it works ("✓ Read gutter.rs", "◌ Reading
-    /// settings.rs  4 s") and its thinking as it streams in ("◌ Thinking
-    /// 6 s" over its last lines), over the skeleton of its reply until it
-    /// thinks.
-    fn render_thinking(&self, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.shown().read(cx);
-        let (items, times) = (session.items(), session.times());
-        let now = SystemTime::now();
-        // Only its latest thinking shows here: the run's earlier thinking
-        // is the folded row's once the run is done.
-        let latest = range.clone().rev().find(|ix| matches!(items.get(*ix), Some(Item::Thinking { text, .. }) if !text.trim().is_empty()));
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for ix in range.clone() {
-            match items.get(ix) {
-                Some(Item::Tool(call)) if is_work(call) => {
-                    let running = matches!(call.status, ToolStatus::Running | ToolStatus::Pending);
-                    let label = if running { running_label(call) } else { done_label(call) };
-                    let elapsed = running.then(|| session.tool_elapsed(&call.id)).flatten();
-                    rows.push(step_row(call.status, &label, elapsed, t));
-                }
-                Some(Item::Thinking { text, .. }) if Some(ix) == latest => {
-                    // Thinking still, while nothing came after it.
-                    let (status, label, elapsed) = if ix + 1 == items.len() {
-                        let since = times.get(ix).and_then(|at| now.duration_since(*at).ok());
-                        (ToolStatus::Running, "Thinking".to_string(), since)
-                    } else {
-                        (ToolStatus::Done, thought_label(items, times, ix..ix + 1), None)
-                    };
-                    rows.push(step_row(status, &label, elapsed, t));
-                    rows.push(thinking_tail(text, t));
-                }
-                _ => {}
-            }
-        }
-        v_flex()
-            .w_full()
-            .gap(px(8.))
-            .children(rows)
-            .when(latest.is_none(), |this| {
-                this.child(div().pt(px(1.)).child(skeleton("chat-skeleton-1", px(280.).into(), 9., t, cx)))
-                    .child(skeleton("chat-skeleton-2", px(230.).into(), 9., t, cx))
-                    .child(skeleton("chat-skeleton-3", px(160.).into(), 9., t, cx))
-            })
-            .into_any_element()
-    }
-
-    /// The files a turn changed: "✓ gutter.rs  +6 −2  kept", or "to keep"
-    /// while that turn's edits wait for Keep (a click opens the file). A
-    /// file kept after this turn reads kept though a later turn edited it.
-    fn render_changes(&self, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let session = self.session.read(cx);
-        let files = crate::changes::edits::turn_changes(session.items(), range.clone(), &[], session.cwd());
-        // Two turns can change the same file: its chip's id names the turn.
-        let turn = range.start;
-        let pending: Vec<std::path::PathBuf> =
-            crate::changes::sessions::existing(&self.session, cx).map(|set| set.read(cx).pending_in_turn(range, cx)).unwrap_or_default();
-        let chips = files.into_iter().map(|file| {
-            let kept = !pending.contains(&file.path);
-            let name = SharedString::from(file_name(&file.path));
-            let path = file.path.clone();
-            let hover = t.veil(0x12);
-            h_flex()
-                .id(SharedString::from(format!("chat-file-{turn}-{}", file.path.display())))
-                .control(accesskit::Role::Button, format!("Open {name}, {}", if kept { "kept" } else { "to keep" }), t)
-                .flex_none()
-                .gap(px(7.))
-                .py(px(6.))
-                .pl(px(8.))
-                .pr(px(9.))
-                .rounded(px(7.))
-                .bg(t.veil(0x0a))
-                .border_1()
-                .border_color(t.veil(0x0f))
-                .cursor_pointer()
-                .hover(move |this| this.bg(hover))
-                .child(Icon::new(if kept { IconName::Check } else { IconName::FileDiff }).size(px(14.)).text_color(if kept { t.green } else { t.text_muted }))
-                .child(div().text_size(px(12.)).text_color(t.text).child(name))
-                .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("+{} −{}", file.added, file.removed))))
-                .child(div().text_size(px(12.)).text_color(t.text_muted).child(if kept { "kept" } else { "to keep" }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file(path.clone(), window, cx)))
-        });
-        h_flex().w_full().flex_wrap().gap(px(6.)).children(chips).into_any_element()
-    }
-
     /// An agent's chat starts with its brief: "From the plan: …".
     fn render_brief(&self, text: SharedString, t: &Tokens, cx: &App) -> AnyElement {
         let role = self
@@ -1498,7 +1132,7 @@ impl TaskView {
             .subagents()
             .iter()
             .filter(|agent| matches!(agent.status, Status::Working | Status::NeedsYou))
-            .map(|agent| crate::tasks::agent_role(agent).label())
+            .map(|agent| agent.name.as_str())
             .collect();
         let who = match paused.as_slice() {
             [] => "The agents are".to_string(),
@@ -1557,16 +1191,39 @@ impl TaskView {
             .into_any_element()
     }
 
-    fn render_image(&self, item: usize, t: &Tokens, cx: &App) -> AnyElement {
+    /// An image in the chat; a click (or Enter) opens it big in the image
+    /// viewer, which steps through the conversation's images. A tall one
+    /// (a page's screenshot) shows its top 320 px at the chat's width.
+    fn render_image(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(Item::Image { path, caption, width, height, .. }) = self.shown_items(cx).get(item).cloned() else {
             return div().into_any_element();
         };
         let shown_width = (width as f32).min(316.);
-        let shown_height = if width > 0 { shown_width * height as f32 / width as f32 } else { 180. };
+        const MAX_HEIGHT: f32 = 320.;
+        let full_height = if width > 0 { shown_width * height as f32 / width as f32 } else { 180. };
+        let shown_height = full_height.min(MAX_HEIGHT);
+        let label = SharedString::from(caption.as_deref().map_or_else(|| "Open image".to_string(), |caption| format!("Open image: {caption}")));
+        let hover = vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
         v_flex()
             .w_full()
             .gap(px(4.))
-            .child(img(path).w(px(shown_width)).h(px(shown_height)).rounded(px(8.)).object_fit(ObjectFit::Contain))
+            .child(
+                div()
+                    .id(("chat-image", item))
+                    .control(accesskit::Role::Button, label, t)
+                    .flex_none()
+                    .w(px(shown_width))
+                    .h(px(shown_height))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(move |this| this.shadow(hover))
+                    .child(img(path).flex_none().w(px(shown_width)).h(px(full_height)).object_fit(ObjectFit::Contain))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        let (images, index) = crate::chrome::image_viewer::chat_images(this.shown_items(cx), item);
+                        crate::chrome::image_viewer::open(images, index, window, cx);
+                    })),
+            )
             .when_some(caption, |this, caption| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(caption))))
             .into_any_element()
     }
@@ -1668,8 +1325,61 @@ impl TaskView {
         crate::approvals::render_outcome(&task, &call, next, agent.as_deref(), at, cx)
     }
 
+    /// What an agent handed back, in its own chat: "✓ Handed in its
+    /// result" over what it reported; "✓ Finished" when its last message
+    /// is the answer; "Couldn't finish" over why, when it gave up.
+    fn render_result(&self, item: usize, t: &Tokens, cx: &App) -> AnyElement {
+        let Some(Item::Tool(call)) = self.shown_items(cx).get(item) else {
+            return div().into_any_element();
+        };
+        let failed = self
+            .agent
+            .as_deref()
+            .and_then(|agent| crate::tasks::find_agent(self.session.read(cx).subagents(), agent))
+            .is_some_and(|agent| matches!(agent.status, Status::Failed(_)));
+        let text = call.output.trim();
+        let (icon, color, label) = match (failed, text.is_empty()) {
+            (true, _) => (IconName::TriangleAlert, t.red, "Couldn't finish"),
+            (false, true) => (IconName::Check, t.green, "Finished"),
+            (false, false) => (IconName::Check, t.green, "Handed in its result"),
+        };
+        let lines: Vec<SharedString> = text.lines().map(str::trim_end).filter(|line| !line.trim().is_empty()).map(|line| SharedString::from(line.to_string())).collect();
+        v_flex()
+            .w_full()
+            .rounded(px(7.))
+            .bg(t.veil(0x08))
+            .border_1()
+            .border_color(t.veil(0x0f))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(7.))
+                    .py(px(6.))
+                    .pl(px(8.))
+                    .pr(px(9.))
+                    .child(Icon::new(icon).size(px(12.)).text_color(color))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(label)),
+            )
+            .when(!lines.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .pb(px(9.))
+                        .pl(px(27.))
+                        .pr(px(12.))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(t.text_secondary)
+                        .children(lines.into_iter().map(|line| div().child(line))),
+                )
+            })
+            .into_any_element()
+    }
+
     /// The session a row's items come from.
-    fn source(&self, from: From, cx: &App) -> Option<Entity<AgentSession>> {
+    pub(super) fn source(&self, from: From, cx: &App) -> Option<Entity<AgentSession>> {
         match from {
             From::Shown => Some(self.shown().clone()),
             From::Agent(agent) => {
@@ -1684,149 +1394,6 @@ impl TaskView {
     fn shows_streaming(&self, item: usize, cx: &App) -> bool {
         let session = self.shown().read(cx);
         turn_runs(session) && item + 1 == session.items().len()
-    }
-}
-
-/// A call's verb, and what it acts on before its arguments name it:
-/// ("writing", "a file") while it runs, ("wrote", "a file") once done.
-/// `None`: the call reads as its own title.
-fn verb(call: &ToolCall, running: bool) -> Option<(&'static str, &'static str)> {
-    let pick = |now: &'static str, done: &'static str| if running { now } else { done };
-    let tool = |name: &str| call.title == name || call.title.strip_prefix(name).is_some_and(|rest| rest.starts_with(": "));
-    Some(match call.kind {
-        ToolKind::Read => (pick("reading", "read"), "a file"),
-        ToolKind::Edit if tool("write") => (pick("writing", "wrote"), "a file"),
-        ToolKind::Edit => (pick("editing", "edited"), "a file"),
-        ToolKind::Delete => (pick("deleting", "deleted"), "a file"),
-        ToolKind::Move => (pick("moving", "moved"), "a file"),
-        ToolKind::Execute => (pick("running", "ran"), "a command"),
-        ToolKind::Search => (pick("searching", "searched"), "the code"),
-        ToolKind::Fetch if is_intent(&call.title) => return None,
-        ToolKind::Fetch if tool("web_search") => (pick("searching", "searched"), "the web"),
-        ToolKind::Fetch => (pick("fetching", "fetched"), "a page"),
-        _ => return None,
-    })
-}
-
-/// Whether a call names nothing yet: its arguments are still streaming,
-/// and its title is only its tool's name ("write").
-fn bare(call: &ToolCall) -> bool {
-    call.diff.is_none() && call.locations.is_empty() && call.title.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-}
-
-/// What a call is doing while it runs: "writing gutter.rs", "running
-/// cargo check"; "writing a file" while its arguments still stream.
-fn running_label(call: &ToolCall) -> String {
-    match verb(call, true) {
-        Some((verb, what)) if bare(call) => format!("{verb} {what}"),
-        Some((verb, _)) => format!("{verb} {}", subject(call)),
-        None if is_intent(&call.title) => lowercase_first(&call.title),
-        None if bare(call) => format!("using {}", call.title),
-        None => format!("running {}", subject(call)),
-    }
-}
-
-/// What a finished call did, for the steps list: "read gutter.rs".
-fn done_label(call: &ToolCall) -> String {
-    if is_intent(&call.title) {
-        return call.title.clone();
-    }
-    match verb(call, false) {
-        Some((verb, what)) if bare(call) => format!("{verb} {what}"),
-        Some((verb, _)) => format!("{verb} {}", subject(call)),
-        None => subject(call),
-    }
-}
-
-/// "Thought for 12 s": how long its thinking took to stream, from each
-/// thinking item to what came after it. A transcript read back has one
-/// time for a whole answer: "Thought".
-pub(super) fn thought_label(items: &[Item], times: &[SystemTime], range: Range<usize>) -> String {
-    let spent: Duration = range
-        .filter(|ix| matches!(items.get(*ix), Some(Item::Thinking { .. })))
-        .filter_map(|ix| times.get(ix + 1)?.duration_since(*times.get(ix)?).ok())
-        .sum();
-    match (spent.as_millis() + 500) / 1000 {
-        0 => "Thought".to_string(),
-        secs @ 1..60 => format!("Thought for {secs} s"),
-        secs if secs % 60 == 0 => format!("Thought for {} min", secs / 60),
-        secs => format!("Thought for {} min {} s", secs / 60, secs % 60),
-    }
-}
-
-/// A live step: its mark, what it does ("Reading settings.rs") and, while
-/// it runs, for how long.
-fn step_row(status: ToolStatus, label: &str, elapsed: Option<Duration>, t: &Tokens) -> AnyElement {
-    let running = matches!(status, ToolStatus::Running | ToolStatus::Pending);
-    h_flex()
-        .gap(px(7.))
-        .child(step_mark(status, t))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(12.))
-                .text_color(if running { t.text } else { t.text_muted })
-                .child(SharedString::from(capitalize(label))),
-        )
-        .children(elapsed.map(|elapsed| {
-            div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(SharedString::from(format!("{} s", elapsed.as_secs())))
-        }))
-        .into_any_element()
-}
-
-/// Thinking as it streams in: its last four lines, the newest at the
-/// bottom. The box grows to four lines and no further, so the chat over
-/// it doesn't jump as more comes.
-fn thinking_tail(text: &str, t: &Tokens) -> AnyElement {
-    const LINE: f32 = 16.5;
-    let lines = last_words(text, 600)
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| div().child(SharedString::from(line.to_string())));
-    // Lined up with the steps' labels; what doesn't fit goes over the top.
-    v_flex()
-        .w_full()
-        .max_h(px(4. * LINE))
-        .overflow_hidden()
-        .justify_end()
-        .pl(px(21.))
-        .child(v_flex().flex_none().w_full().text_size(px(11.5)).line_height(px(LINE)).text_color(t.text_muted).children(lines))
-        .into_any_element()
-}
-
-/// About the last `max` bytes of `text`, from a word's start.
-fn last_words(text: &str, max: usize) -> &str {
-    let text = text.trim_end();
-    if text.len() <= max {
-        return text;
-    }
-    let mut cut = text.len() - max;
-    while !text.is_char_boundary(cut) {
-        cut += 1;
-    }
-    let rest = &text[cut..];
-    rest.find(char::is_whitespace).map_or(rest, |at| rest[at..].trim_start())
-}
-
-fn capitalize(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// A step's mark: a check when done, a spinner while it runs, a cross when
-/// it failed.
-fn step_mark(status: ToolStatus, t: &Tokens) -> AnyElement {
-    match status {
-        ToolStatus::Done => Icon::new(IconName::Check).size(px(14.)).text_color(t.text_muted).into_any_element(),
-        ToolStatus::Failed => Icon::new(IconName::X).size(px(13.)).text_color(t.red).into_any_element(),
-        // 76810 "thinking": lucide loader-circle, 13px, turning in the AI's
-        // purple.
-        ToolStatus::Running | ToolStatus::Pending => crate::kit::spinner(13., t.purple).into_any_element(),
     }
 }
 
@@ -1993,12 +1560,25 @@ fn provider_of(model: Option<&str>) -> (&'static str, &'static str) {
 mod tests {
     use std::time::{Duration, SystemTime};
 
-    use dove_agents::{Diff, Item, ItemId, PlanEntry, PlanStatus, ToolCall, ToolKind, ToolStatus};
+    use dove_agents::{Diff, EditCard, EditCardFile, EditHunk, Item, ItemId, PlanEntry, PlanStatus, ToolCall, ToolCard, ToolKind, ToolStatus};
+    use gpui_kit::SharedString;
+    use gpui_kit::assets::IconName;
 
-    use super::{
-        Diagram, From, Inputs, Row, Span, block_label, build, done_label, fence_label, format_tokens, is_intent, last_words, retry_delay, running_label,
-        said_in, spans, split_quote, summary, thought_label, without_selection, work_runs,
+    use super::super::steps::{
+        self, Badge, End, Facts, LONG, Object, Step, Tone, clock, edit::diff_rows, group_line, groups, header, is_intent, read::lines_read, search, tallies,
+        took_label,
     };
+    use super::{Diagram, From, Inputs, Row, Span, block_label, build, fence_label, format_tokens, retry_delay, said_in, spans, split_quote, without_selection};
+
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
+    }
+
+    /// The steps of all of `items`, at `times`.
+    fn steps_of(items: &[Item], times: &[SystemTime], working: bool, waiting: &[ItemId]) -> Vec<Step> {
+        let ended = |_: &ItemId| None;
+        steps::steps(0..items.len(), &Facts { items, times, working, waiting, ended: &ended })
+    }
 
     fn call(kind: ToolKind, title: &str, path: Option<&str>, status: ToolStatus) -> ToolCall {
         ToolCall {
@@ -2026,88 +1606,20 @@ mod tests {
     }
 
     #[test]
-    fn a_run_splits_where_its_work_changes() {
-        let tool = |kind: ToolKind, title: &str| Item::Tool(call(kind, title, None, ToolStatus::Done));
-        let items = vec![
-            tool(ToolKind::Read, "read: a.rs"),
-            tool(ToolKind::Read, "read: b.rs"),
-            tool(ToolKind::Edit, "edit: a.rs"),
-            tool(ToolKind::Execute, "$ cargo check"),
-            tool(ToolKind::Edit, "edit: b.rs"),
-        ];
-        assert_eq!(work_runs(&items, 0..5), [0..2, 2..3, 3..4, 4..5]);
-        assert_eq!(work_runs(&items, 1..3), [1..2, 2..3]);
-        // A run the model named stays one row.
-        let mut named = items;
-        named[0] = tool(ToolKind::Read, "Find the slow walk");
-        let all = 0..5;
-        assert_eq!(work_runs(&named, all.clone()), [all]);
-    }
-
-    #[test]
-    fn a_run_reads_as_what_it_did() {
-        let read = |path: &str| call(ToolKind::Read, &format!("read: {path}"), Some(path), ToolStatus::Done);
-        let (a, b, c) = (read("src/settings.rs"), read("src/gutter.rs"), read("src/lib.rs"));
-        assert_eq!(summary(&[&a, &b], (0, 0)), "read settings.rs, gutter.rs");
-        assert_eq!(summary(&[&a, &b, &c], (0, 0)), "read 3 files");
-        let mut edit = call(ToolKind::Edit, "edit: src/settings.rs", None, ToolStatus::Done);
-        edit.diff = Some(Diff { path: "src/settings.rs".into(), old_text: Some(String::new()), new_text: String::new() });
-        assert_eq!(summary(&[&a, &edit], (18, 2)), "edited settings.rs · +18 −2");
-        let check = call(ToolKind::Execute, "$ cargo check", None, ToolStatus::Done);
-        assert_eq!(summary(&[&check], (0, 0)), "ran cargo check · passed");
-        let mut editing = call(ToolKind::Edit, "edit: src/gutter.rs", Some("src/gutter.rs"), ToolStatus::Running);
-        editing.locations.clear();
-        editing.diff = Some(Diff { path: "src/gutter.rs".into(), old_text: None, new_text: String::new() });
-        assert_eq!(summary(&[&check, &editing], (0, 0)), "editing gutter.rs");
-        let intent = call(ToolKind::Execute, "Built a 48k-file test repo", None, ToolStatus::Done);
-        assert_eq!(summary(&[&intent], (0, 0)), "built a 48k-file test repo");
-    }
-
-    #[test]
-    fn a_call_still_streaming_says_what_it_will_do() {
-        // Its arguments haven't named anything yet: its title is its tool's.
-        let write = call(ToolKind::Edit, "write", None, ToolStatus::Pending);
-        assert_eq!(running_label(&write), "writing a file");
-        assert_eq!(summary(&[&write], (0, 0)), "writing a file");
-        // Its path has streamed: the file it writes.
-        let named = call(ToolKind::Edit, "write: src/core/Window.h", Some("src/core/Window.h"), ToolStatus::Pending);
-        assert_eq!(running_label(&named), "writing Window.h");
-        assert_eq!(done_label(&call(ToolKind::Edit, "write: a.h", Some("a.h"), ToolStatus::Done)), "wrote a.h");
-        assert_eq!(running_label(&call(ToolKind::Edit, "edit: a.h", Some("a.h"), ToolStatus::Running)), "editing a.h");
-        assert_eq!(running_label(&call(ToolKind::Execute, "bash", None, ToolStatus::Pending)), "running a command");
-        assert_eq!(running_label(&call(ToolKind::Read, "read", None, ToolStatus::Pending)), "reading a file");
-        assert_eq!(running_label(&call(ToolKind::Fetch, "web_search", None, ToolStatus::Pending)), "searching the web");
-        assert_eq!(running_label(&call(ToolKind::Other, "browser", None, ToolStatus::Pending)), "using browser");
-        // The model's own words stay its words.
-        assert_eq!(running_label(&call(ToolKind::Fetch, "Look up the D3D11 docs", None, ToolStatus::Running)), "look up the D3D11 docs");
-    }
-
-    #[test]
-    fn thinking_says_how_long_it_took_and_streams_its_last_words() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
-        let think = Item::Thinking { id: "t".into(), text: "hmm".into() };
-        let read = Item::Tool(call(ToolKind::Read, "read: a.rs", Some("a.rs"), ToolStatus::Done));
-        let items = [think.clone(), read.clone(), think, read];
-        assert_eq!(thought_label(&items, &[at(0), at(12), at(12), at(15)], 0..1), "Thought for 12 s");
-        assert_eq!(thought_label(&items, &[at(0), at(12), at(12), at(15)], 0..3), "Thought for 15 s");
-        assert_eq!(thought_label(&items, &[at(0), at(75), at(75), at(75)], 0..1), "Thought for 1 min 15 s");
-        // Read back, a whole answer has one time.
-        assert_eq!(thought_label(&items, &[at(0), at(0), at(0), at(0)], 0..3), "Thought");
-        // Thinking still streaming: no time yet.
-        assert_eq!(thought_label(&items[..1], &[at(0)], 0..1), "Thought");
-        assert_eq!(last_words("one two three", 100), "one two three");
-        assert_eq!(last_words("one two three  ", 8), "three");
-        assert_eq!(last_words("aé b", 3), "b");
-    }
-
-    #[test]
-    fn what_it_thought_folds_over_the_work_it_led_to() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+    fn a_stretch_of_work_is_one_log_with_its_cards() {
         let user = Item::User { id: "u".into(), text: "go".into(), attachments: Vec::new() };
-        let think = |text: &str| Item::Thinking { id: "t".into(), text: text.into() };
-        let say = |text: &str| Item::Assistant { id: "a".into(), text: text.into() };
-        let read = Item::Tool(call(ToolKind::Read, "read: a.rs", Some("a.rs"), ToolStatus::Done));
-        let times = [at(0), at(1), at(2), at(3), at(4), at(5)];
+        let think = Item::Thinking { id: "t".into(), text: "look first".into() };
+        let read = |path: &str| Item::Tool(call(ToolKind::Read, &format!("read: {path}"), Some(path), ToolStatus::Done));
+        // Read back, an edit is a card (its hunks), and the further file it
+        // wrote is covered by it.
+        let mut carded = call(ToolKind::Edit, "write: src/a.rs +1 more", Some("src/a.rs"), ToolStatus::Done);
+        carded.id = "dove-tool-4".into();
+        carded.card = Some(ToolCard::Edit(EditCard { files: Vec::new(), legacy: false }));
+        let mut further = call(ToolKind::Edit, "write: src/a.rs +1 more (b.rs)", Some("src/b.rs"), ToolStatus::Done);
+        further.id = "dove-tool-4-2".into();
+        let blank = Item::Assistant { id: "b".into(), text: " ".into() };
+        let items = [user, think, read("a.rs"), blank, Item::Tool(carded), Item::Tool(further), read("c.rs"), Item::Assistant { id: "a".into(), text: "Done".into() }];
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
         let rows = |items: &[Item], working: bool| {
             build(&Inputs {
                 items,
@@ -2123,33 +1635,334 @@ mod tests {
             })
         };
         let you = Row::User { item: 0, user: 0 };
-        // Done: its thinking is a row of its own, over the reads it led to;
-        // thinking alone before the reply too.
-        assert_eq!(
-            rows(&[user.clone(), think("look first"), read.clone(), think("now answer"), say("Done")], false),
-            [you.clone(), Row::Thought { range: 1..4 }, Row::Work { from: From::Shown, range: 1..4 }, Row::Reply { item: 4 }]
-        );
-        assert_eq!(rows(&[user.clone(), think("easy"), say("Done")], false), [you.clone(), Row::Thought { range: 1..2 }, Row::Reply { item: 2 }]);
-        // Blank thinking is nothing to read.
-        assert_eq!(rows(&[user.clone(), think(" "), say("Done")], false), [you.clone(), Row::Reply { item: 2 }]);
-        // Thinking now: the live row shows it, not a folded one.
-        assert_eq!(rows(&[user.clone(), think("hmm")], true), [you.clone(), Row::Thinking { range: 1..2 }]);
-        // On to an edit: what it thought over the reads folds, the edit's
-        // run is live.
-        let editing = Item::Tool(call(ToolKind::Edit, "write", None, ToolStatus::Pending));
-        assert_eq!(
-            rows(&[user, think("look first"), read, editing], true),
-            [you, Row::Thought { range: 1..2 }, Row::Work { from: From::Shown, range: 1..3 }, Row::Thinking { range: 3..4 }]
-        );
+        // Thinking, reads, the card and the read after it: one log, over
+        // the answer.
+        assert_eq!(rows(&items, false), [you.clone(), Row::Log { from: From::Shown, range: 1..7, live: false }, Row::Reply { item: 7 }]);
+        // At work, the log is live; done (its answer streaming), it isn't.
+        assert_eq!(rows(&items[..7], true), [you.clone(), Row::Log { from: From::Shown, range: 1..7, live: true }]);
+        assert_eq!(rows(&items, true), [you, Row::Log { from: From::Shown, range: 1..7, live: false }, Row::Reply { item: 7 }]);
     }
 
     #[test]
-    fn intents_are_told_from_doves_titles() {
-        assert!(!is_intent("$ cargo test"));
-        assert!(!is_intent("read: src/a.rs"));
+    fn an_agents_yield_is_its_result_not_a_step() {
+        let think = Item::Thinking { id: "t".into(), text: "done, hand it in".into() };
+        let mut yielded = call(ToolKind::Other, "yield", None, ToolStatus::Done);
+        yielded.output = "I wrote all four files.".into();
+        let mut checked = call(ToolKind::Edit, "write: src/a.cpp +1 more", Some("src/a.cpp"), ToolStatus::Done);
+        checked.id = "dove-tool-2".into();
+        checked.card = Some(ToolCard::Edit(EditCard { files: Vec::new(), legacy: false }));
+        let mut further = call(ToolKind::Edit, "write: src/a.cpp +1 more (b.cpp)", Some("src/b.cpp"), ToolStatus::Done);
+        further.id = "dove-tool-2-2".into();
+        let items = [
+            Item::User { id: "u".into(), text: "assignment".into(), attachments: Vec::new() },
+            Item::Tool(checked),
+            Item::Tool(further),
+            think,
+            Item::Tool(yielded),
+        ];
+        let times = [at(0), at(1), at(1), at(2), at(9)];
+        let inputs = |task: bool| Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task,
+            agents: Vec::new(),
+            context: 0.1,
+            rewound_from: None,
+            brief: (!task).then(|| "From the plan: x".into()),
+            said: &[],
+            now: at(20),
+        };
+        // Its own chat: the card and the file it covers are its log, the
+        // yield is what it handed in.
+        assert_eq!(
+            build(&inputs(false)),
+            [Row::Brief("From the plan: x".into()), Row::Log { from: From::Shown, range: 1..5, live: false }, Row::Result { item: 4 }]
+        );
+        // The task's chat shows no result row (the lead reports it), and
+        // the yield is no step of the log.
+        let task_rows = build(&inputs(true));
+        assert!(!task_rows.iter().any(|row| matches!(row, Row::Result { .. })), "{task_rows:?}");
+        let steps = steps_of(&items, &times, false, &[]);
+        assert_eq!(steps.iter().map(|step| step.item).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_agent_at_work_shows_its_log_live_and_folds_it_when_done() {
+        let think = |text: &str| Item::Thinking { id: text.into(), text: text.into() };
+        let mut read = call(ToolKind::Read, "read: src/core/Window.h", None, ToolStatus::Done);
+        read.locations = vec!["src/core/Window.h".into(), "src/core/Window.cpp".into()];
+        let items = [
+            Item::User { id: "u".into(), text: "assignment".into(), attachments: Vec::new() },
+            think("first the window code"),
+            Item::Tool(read),
+            think("the cursor is loaded wrong"),
+        ];
+        let times = [at(0), at(1), at(3), at(4)];
+        let rows = |working: bool| {
+            build(&Inputs {
+                items: &items,
+                times: &times,
+                working,
+                task: false,
+                agents: Vec::new(),
+                context: 0.1,
+                rewound_from: None,
+                brief: Some("From the plan: x".into()),
+                said: &[],
+                now: at(20),
+            })
+        };
+        let brief = Row::Brief("From the plan: x".into());
+        assert_eq!(rows(true), [brief.clone(), Row::Log { from: From::Shown, range: 1..4, live: true }]);
+        assert_eq!(rows(false), [brief, Row::Log { from: From::Shown, range: 1..4, live: false }]);
+        // Its thinking now is the log's last step, thinking still; a read
+        // of two files names both.
+        let steps = steps_of(&items, &times, true, &[]);
+        assert_eq!(steps[1].object, Object::Files(vec!["src/core/Window.h".into(), "src/core/Window.cpp".into()]));
+        assert_eq!((steps[2].verb.as_ref(), &steps[2].end, steps[2].shows_body), ("Thinking", &End::Running, true));
+        // Stopped, it thought; read back with no time after it, no time shows.
+        let stopped = steps_of(&items, &times, false, &[]);
+        assert_eq!((stopped[2].verb.as_ref(), &stopped[2].end), ("Thought", &End::Took(None)));
+    }
+
+    #[test]
+    fn every_step_ends_in_one_of_six_ways() {
+        let mut ran = call(ToolKind::Execute, "$ cargo check -p dove-git", None, ToolStatus::Done);
+        ran.duration = Some(Duration::from_millis(2400));
+        let failed = call(ToolKind::Execute, "$ cargo test", None, ToolStatus::Failed);
+        let running = call(ToolKind::Execute, "$ cargo build", None, ToolStatus::Running);
+        let mut stopped = call(ToolKind::Execute, "$ cargo bench", None, ToolStatus::Failed);
+        stopped.output = "Not run: the user stopped this step before the call started, so it had no effect.".into();
+        let mut interrupted = call(ToolKind::Execute, "$ cargo doc", None, ToolStatus::Failed);
+        interrupted.output = "Interrupted: the user stopped this step while the call was running.".into();
+        let mut guarded = call(ToolKind::Execute, "$ rm -rf target", None, ToolStatus::Failed);
+        guarded.output = "Stopped by a guard before it ran.".into();
+        let asking = call(ToolKind::Execute, "$ git push", None, ToolStatus::Pending);
+        let items: Vec<Item> = [ran, failed, running, stopped, interrupted, guarded, asking].into_iter().map(Item::Tool).collect();
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let waiting = [ItemId::from("$ git push")];
+        let ends: Vec<End> = steps_of(&items, &times, true, &waiting).into_iter().map(|step| step.end).collect();
+        assert_eq!(
+            ends,
+            [
+                End::Took(Some(Duration::from_millis(2400))),
+                End::Failed(None),
+                End::Running,
+                End::Stopped,
+                End::Stopped,
+                End::NeverRan,
+                End::NeedsYou,
+            ]
+        );
+        // A call left running when the session stopped was stopped.
+        assert_eq!(steps_of(&items[2..3], &times[2..3], false, &[])[0].end, End::Stopped);
+        // A command: what it ran in mono and "passed"; running, the command
+        // shows under it instead.
+        let steps = steps_of(&items, &times, true, &waiting);
+        assert_eq!((steps[0].verb.as_ref(), &steps[0].object), ("Ran", &Object::Code("cargo check -p dove-git".into())));
+        assert_eq!(steps[0].badge, Some(Badge::pill("passed", Tone::Good)));
+        assert_eq!(steps[1].badge, None);
+        assert_eq!((steps[2].verb.as_ref(), &steps[2].object, steps[2].shows_body), ("Running", &Object::Nothing, true));
+    }
+
+    #[test]
+    fn a_step_says_what_it_touched() {
+        let read = |paths: &[&str]| {
+            let mut read = call(ToolKind::Read, "read", None, ToolStatus::Done);
+            read.id = paths.join(",").into();
+            read.locations = paths.iter().map(|path| path.into()).collect();
+            Item::Tool(read)
+        };
+        let mut searched = call(ToolKind::Search, "search: \"refresh_gutter\" in crates", None, ToolStatus::Done);
+        searched.output = "gutter.rs — 2 matches\n  48 | cx.update(|cx| refresh_gutter(cx));\n 112 | fn refresh_gutter(cx: &mut App) {\n\n2 matches in 1 file".into();
+        let mut edited = call(ToolKind::Edit, "edit: src/gutter.rs", None, ToolStatus::Done);
+        edited.diff = Some(Diff { path: "src/gutter.rs".into(), old_text: Some("a\nb\nc\n".into()), new_text: "a\nB\nc\nd\ne\nf\n".into() });
+        let mut editing = edited.clone();
+        editing.id = "editing".into();
+        editing.status = ToolStatus::Running;
+        let streaming = call(ToolKind::Edit, "write", None, ToolStatus::Pending);
+        let intent = call(ToolKind::Execute, "Built a 48k-file test repo", None, ToolStatus::Done);
+        // A write of three files: its item names the first (its diff); an
+        // item per further file has its own.
+        let mut wrote = call(ToolKind::Edit, "write: src/gfx/Shader.cpp +2 more", None, ToolStatus::Done);
+        wrote.locations = vec!["src/gfx/Shader.cpp".into(), "src/gfx/Texture.cpp".into(), "src/gfx/Sampler.cpp".into()];
+        wrote.diff = Some(Diff { path: "src/gfx/Shader.cpp".into(), old_text: None, new_text: "a\nb\n".into() });
+        let items = vec![
+            read(&["src/gutter.rs", "src/settings.rs"]),
+            read(&["a.rs", "b.rs", "Cargo.toml"]),
+            Item::Tool(searched),
+            Item::Tool(edited),
+            Item::Tool(editing),
+            Item::Tool(streaming),
+            Item::Tool(intent),
+            Item::Tool(wrote),
+        ];
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let steps = steps_of(&items, &times, true, &[]);
+        assert_eq!(steps[0].object, Object::Files(vec!["src/gutter.rs".into(), "src/settings.rs".into()]));
+        assert_eq!((steps[1].icon, &steps[1].object), (IconName::FileText, &Object::Note("3 files".into())));
+        assert_eq!((steps[2].verb.as_ref(), &steps[2].object, steps[2].opens), ("Searched", &Object::Code("\"refresh_gutter\"".into()), true));
+        assert_eq!((steps[3].verb.as_ref(), steps[3].counts, steps[3].opens), ("Edited", Some((4, 1)), true));
+        // Its diff shows as it is written.
+        assert_eq!((steps[4].verb.as_ref(), steps[4].opens, steps[4].shows_body), ("Editing", false, true));
+        assert_eq!((steps[5].verb.as_ref(), &steps[5].object), ("Writing", &Object::Note("a file".into())));
+        // The model's own words are the step.
+        assert_eq!((steps[6].verb.as_ref(), &steps[6].object), ("Built a 48k-file test repo", &Object::Nothing));
+        assert_eq!((steps[7].verb.as_ref(), &steps[7].object, steps[7].counts), ("Wrote", &Object::Files(vec!["src/gfx/Shader.cpp".into()]), Some((2, 0))));
+    }
+
+    #[test]
+    fn a_call_still_streaming_says_what_it_will_do() {
+        let line = |kind: ToolKind, title: &str| steps::line(&call(kind, title, None, ToolStatus::Pending), true);
+        assert_eq!(line(ToolKind::Execute, "bash"), (SharedString::from("Running"), Object::Note("a command".into())));
+        assert_eq!(line(ToolKind::Read, "read"), (SharedString::from("Reading"), Object::Note("a file".into())));
+        assert_eq!(line(ToolKind::Fetch, "web_search"), (SharedString::from("Searching"), Object::Note("the web".into())));
+        assert_eq!(line(ToolKind::Other, "browser"), (SharedString::from("Using"), Object::Code("browser".into())));
+        // A refused yield is a step it tries again.
+        let refused = steps_of(&[Item::Tool(call(ToolKind::Other, "yield", None, ToolStatus::Failed))], &[at(0)], false, &[]);
+        assert_eq!((refused[0].verb.as_ref(), &refused[0].end), ("Handed in", &End::Failed(None)));
+    }
+
+    #[test]
+    fn a_thought_says_its_first_line_and_how_long_it_took() {
+        let think = |id: &str, text: &str| Item::Thinking { id: id.into(), text: text.into() };
+        let items = [think("a", "\n  The gutter is refreshed from spawn.\nMore."), think("b", " "), think("c", "hmm")];
+        let times = [at(0), at(4), at(4)];
+        let steps = steps_of(&items, &times, false, &[]);
+        // Blank thinking is no step.
+        assert_eq!(steps.len(), 2);
+        assert_eq!((steps[0].verb.as_ref(), &steps[0].object), ("Thought", &Object::Note("The gutter is refreshed from spawn.".into())));
+        assert_eq!((steps[0].end.clone(), took_label(Duration::from_secs(4))), (End::Took(Some(Duration::from_secs(4))), "4s".to_string()));
+        // Its last words came at 2.6 s, before what followed: 3 s.
+        let ended = |id: &ItemId| (id.as_ref() == "a").then(|| at(0) + Duration::from_millis(2600));
+        let facts = Facts { items: &items, times: &times, working: false, waiting: &[], ended: &ended };
+        assert_eq!(steps::steps(0..1, &facts)[0].end, End::Took(Some(Duration::from_secs(3))));
+    }
+
+    #[test]
+    fn a_log_says_how_long_it_worked_and_what_it_did() {
+        let think = Item::Thinking { id: "t".into(), text: "look".into() };
+        let read = |path: &str| Item::Tool(call(ToolKind::Read, &format!("read: {path}"), Some(path), ToolStatus::Done));
+        let searched = Item::Tool(call(ToolKind::Search, "search: \"refresh_gutter\"", None, ToolStatus::Done));
+        let mut edited = call(ToolKind::Edit, "edit: src/gutter.rs", None, ToolStatus::Done);
+        edited.diff = Some(Diff { path: "src/gutter.rs".into(), old_text: Some("a\n".into()), new_text: "b\nc\n".into() });
+        let ran = Item::Tool(call(ToolKind::Execute, "$ cargo check", None, ToolStatus::Done));
+        let items = [think.clone(), read("gutter.rs"), read("settings.rs"), searched, think, Item::Tool(edited), ran];
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let steps = steps_of(&items, &times, false, &[]);
+        let took = Duration::from_secs(38);
+        // Folded: what it did besides the changes and commands its chips show.
+        assert_eq!(header(&steps, &items, false, false, took), ("Worked 38s".to_string(), " · read 2 files · 1 search".to_string()));
+        assert_eq!(tallies(&steps, &items), ["read 2 files", "1 search"]);
+        // Opened, and at work: its steps and the files it changed.
+        assert_eq!(header(&steps, &items, false, true, took).1, " · 7 steps · 1 file changed");
+        assert_eq!(header(&steps, &items, true, true, Duration::from_secs(24)).0, "Working 24s");
+        // Only thinking, the first second: no count yet.
+        assert_eq!(header(&steps[..1], &items, true, true, Duration::from_secs(6)), ("Working 6s".to_string(), String::new()));
+        assert_eq!(header(&steps[..1], &items, false, false, Duration::from_secs(4)), ("Thought 4s".to_string(), String::new()));
+        // A log of one command says nothing more; of more, how many steps.
+        assert_eq!(tallies(&steps[6..], &items), Vec::<String>::new());
+        assert_eq!(tallies(&steps[5..], &items), ["2 steps"]);
+        assert_eq!(clock(Duration::from_secs(372)), "6m 12s");
+        assert_eq!(took_label(Duration::from_millis(300)), "0.3s");
+        assert_eq!(took_label(Duration::from_millis(1140)), "1.1s");
+        assert_eq!(took_label(Duration::from_millis(12_400)), "12s");
+        assert_eq!(took_label(Duration::from_secs(100)), "1m 40s");
+    }
+
+    #[test]
+    fn a_log_starts_at_your_message_and_ends_at_what_came_next() {
+        let user = Item::User { id: "u".into(), text: "go".into(), attachments: Vec::new() };
+        let blank = Item::Assistant { id: "b".into(), text: "".into() };
+        let read = Item::Tool(call(ToolKind::Read, "read: a.rs", Some("a.rs"), ToolStatus::Done));
+        let mut ran = call(ToolKind::Execute, "$ cargo check", None, ToolStatus::Done);
+        ran.duration = Some(Duration::from_secs(5));
+        let items = [user, blank, read, Item::Tool(ran)];
+        let times = [at(0), at(2), at(10), at(30)];
+        assert_eq!(steps::span(&items, &times, 2..4, false, at(99)), Duration::from_secs(35));
+        assert_eq!(steps::span(&items, &times, 2..3, false, at(99)), Duration::from_secs(30));
+        assert_eq!(steps::span(&items, &times, 2..4, true, at(40)), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn a_long_log_folds_its_steps_by_kind() {
+        let mut items: Vec<Item> = Vec::new();
+        let mut push = |mut call: ToolCall| {
+            call.id = format!("c{}", items.len()).into();
+            call.duration = Some(Duration::from_millis(500));
+            items.push(Item::Tool(call));
+        };
+        for ix in 0..12 {
+            push(call(ToolKind::Read, &format!("read: src/f{ix}.rs"), Some(&format!("src/f{ix}.rs")), ToolStatus::Done));
+        }
+        for _ in 0..4 {
+            push(call(ToolKind::Search, "search: \"x\"", None, ToolStatus::Done));
+        }
+        for ix in 0..5 {
+            let mut edit = call(ToolKind::Edit, &format!("edit: src/f{ix}.rs"), None, ToolStatus::Done);
+            edit.diff = Some(Diff { path: format!("src/f{ix}.rs").into(), old_text: Some("a\n".into()), new_text: "b\nc\n".into() });
+            push(edit);
+        }
+        for ix in 0..6 {
+            push(call(ToolKind::Execute, &format!("$ cargo test {ix}"), None, if ix == 3 { ToolStatus::Failed } else { ToolStatus::Done }));
+        }
+        // The read it is on now stays out of the kinds.
+        push(call(ToolKind::Read, "read: src/now.rs", Some("src/now.rs"), ToolStatus::Running));
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let steps = steps_of(&items, &times, true, &[]);
+        assert!(steps.len() >= LONG);
+        let groups = groups(&steps, &items);
+        assert_eq!(groups.iter().map(|group| group.steps.len()).collect::<Vec<_>>(), [12, 4, 5, 6]);
+        let lines: Vec<_> = groups.iter().map(|group| group_line(group, &steps, &items)).collect();
+        assert_eq!((lines[0].verb.as_ref(), &lines[0].object, &lines[0].end), ("Read", &Object::Note("12 files".into()), &End::Took(Some(Duration::from_secs(6)))));
+        assert_eq!(&lines[1].object, &Object::Note("4 times".into()));
+        assert_eq!((lines[2].verb.as_ref(), &lines[2].object, lines[2].counts), ("Edited", &Object::Note("5 files".into()), Some((10, 5))));
+        assert_eq!((&lines[3].object, &lines[3].end), (&Object::Note("6 commands".into()), &End::Failed(Some("1 failed".into()))));
+    }
+
+    #[test]
+    fn a_read_says_its_lines_and_a_search_what_it_found() {
+        let mut one = call(ToolKind::Read, "read: src/gutter.rs:30-88", Some("src/gutter.rs"), ToolStatus::Done);
+        assert_eq!(lines_read(&one), [("src/gutter.rs".into(), Some("lines 30–88".to_string()))]);
+        one.output = "  1 | fn a() {}\nlines 1–64 of 64 · v3".into();
+        assert_eq!(lines_read(&one)[0].1.as_deref(), Some("whole file"));
+        let mut several = call(ToolKind::Read, "read", None, ToolStatus::Done);
+        several.locations = vec!["/p/src/gutter.rs".into(), "/p/Cargo.toml".into()];
+        several.output = "== src/gutter.rs ==\n 30 | a\nlines 30–88 of 1,204\n\n== Cargo.toml ==\n  1 | [package]\nlines 1–9 of 9".into();
+        let lines: Vec<Option<String>> = lines_read(&several).into_iter().map(|(_, lines)| lines).collect();
+        assert_eq!(lines, [Some("lines 30–88".to_string()), Some("whole file".to_string())]);
+        let found = search::found("gutter.rs — 2 matches\n  47 : before\n  48 | refresh_gutter(cx));\n\nwatcher.rs — 1 match\n  27 | refresh_gutter(cx);\n\n3 matches in 2 files · showing 1–3");
+        assert_eq!(found.total.as_deref(), Some("3 matches in 2 files"));
+        assert_eq!(found.hits.iter().map(|hit| (hit.path.as_str(), hit.line)).collect::<Vec<_>>(), [("gutter.rs", 48), ("watcher.rs", 27)]);
+        assert_eq!(search::query("search: \"say \\\"hi\\\"\" in src").as_deref(), Some("\"say \\\"hi\\\"\""));
+        assert_eq!(search::query("grep: fn main in src").as_deref(), Some("\"fn main\""));
         assert!(!is_intent("search: \"fn main\" in src"));
         assert!(is_intent("Recorded a baseline profile"));
-        assert!(is_intent("benchmark, runs 1–5"));
+    }
+
+    #[test]
+    fn an_edit_shows_its_change() {
+        let mut edit = call(ToolKind::Edit, "edit: src/gutter.rs", None, ToolStatus::Done);
+        edit.diff = Some(Diff { path: "src/gutter.rs".into(), old_text: Some("a\nold\nc\n".into()), new_text: "a\nnew\nmore\nc\n".into() });
+        let rows: Vec<(bool, String, Option<u32>)> = diff_rows(&edit).into_iter().map(|row| (row.added, row.text, row.line)).collect();
+        assert_eq!(rows, [(false, "old".to_string(), None), (true, "new".to_string(), Some(2)), (true, "more".to_string(), Some(3))]);
+        // Read back: its card's hunks; a file it replaced has none to show,
+        // and no counts (not "+0 −0").
+        edit.diff = None;
+        edit.card = Some(ToolCard::Edit(EditCard {
+            files: vec![EditCardFile {
+                path: "src/gutter.rs".into(),
+                action: "replace".into(),
+                hunks: vec![EditHunk { removed: vec!["x".into()], added: vec!["y".into()] }],
+            }],
+            legacy: false,
+        }));
+        assert_eq!(diff_rows(&edit).len(), 2);
+        let counts = |edit: &ToolCall| steps_of(&[Item::Tool(edit.clone())], &[at(0)], false, &[])[0].counts;
+        assert_eq!(counts(&edit), Some((1, 1)));
+        edit.card = None;
+        assert_eq!((diff_rows(&edit).len(), counts(&edit)), (0, None));
     }
 
     #[test]
@@ -2235,7 +2048,7 @@ mod tests {
                 Row::Reply { item: 1 },
                 Row::Plan,
                 // The worker's finished read shows; the edit it is on is the plan's.
-                Row::Work { from: From::Agent(0), range: 0..1 },
+                Row::Log { from: From::Agent(0), range: 0..1, live: false },
             ]
         );
         // Finished, its edit is the plan's "lines to keep": no row of its own.
@@ -2245,7 +2058,10 @@ mod tests {
             Item::Tool(call(ToolKind::Edit, "edit: a.rs", Some("a.rs"), ToolStatus::Done)),
         ];
         let finished = build(&Inputs { agents: vec![(&edited, &worker_times, false)], brief: None, ..inputs });
-        assert_eq!(finished, [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan, Row::Work { from: From::Agent(0), range: 0..1 }]);
+        assert_eq!(
+            finished,
+            [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan, Row::Log { from: From::Agent(0), range: 0..1, live: false }]
+        );
         // A rewind hides what it drops, with its Undo line: the agents it
         // started, their plan and their work too.
         let rewound = build(&Inputs { rewound_from: Some(1), ..inputs });
@@ -2287,15 +2103,16 @@ mod tests {
                 now: at(20),
             })
         };
-        // Only your message so far, or an answer with no text yet: the
-        // skeleton of its reply, not an empty chat over Stop.
-        assert_eq!(rows(std::slice::from_ref(&user)), [Row::User { item: 0, user: 0 }, Row::Thinking { range: 1..1 }]);
-        assert_eq!(rows(&[user.clone(), say(" ")]), [Row::User { item: 0, user: 0 }, Row::Thinking { range: 2..2 }]);
+        // Only your message so far, or an answer with no text yet: the log
+        // at work, not an empty chat over Stop.
+        let you = Row::User { item: 0, user: 0 };
+        assert_eq!(rows(std::slice::from_ref(&user)), [you.clone(), Row::Log { from: From::Shown, range: 1..1, live: true }]);
+        assert_eq!(rows(&[user.clone(), say(" ")]), [you.clone(), Row::Log { from: From::Shown, range: 2..2, live: true }]);
         // Its reply streaming says enough.
-        assert_eq!(rows(&[user.clone(), say("It refreshes")]), [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }]);
+        assert_eq!(rows(&[user.clone(), say("It refreshes")]), [you.clone(), Row::Reply { item: 1 }]);
         // An edit it finished, thinking what's next: still at work.
         let edited = Item::Tool(call(ToolKind::Edit, "edit: a.rs", Some("a.rs"), ToolStatus::Done));
-        assert_eq!(rows(&[user.clone(), edited]), [Row::User { item: 0, user: 0 }, Row::Thinking { range: 1..2 }]);
+        assert_eq!(rows(&[user.clone(), edited]), [you, Row::Log { from: From::Shown, range: 1..2, live: true }]);
         // Waiting on the agents it started: the plan shows them at work.
         let task = Item::Tool(call(ToolKind::Task, "task", None, ToolStatus::Running));
         assert_eq!(rows(&[user.clone(), say("Split it"), task]), [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan]);
@@ -2333,7 +2150,7 @@ mod tests {
         let said_row = at_row(|row| matches!(row, Row::Said(_)));
         assert_eq!(rows[said_row], Row::Said("for 0 ms, treat it\nas off".into()));
         assert_eq!(rows.iter().filter(|row| matches!(row, Row::Said(_))).count(), 1);
-        assert!(at_row(|row| matches!(row, Row::Work { .. })) < said_row);
+        assert!(at_row(|row| matches!(row, Row::Log { .. })) < said_row);
         assert!(said_row < at_row(|row| matches!(row, Row::Reply { .. })));
     }
 
@@ -2373,7 +2190,7 @@ mod tests {
             now: at(20),
         });
         assert!(rows.contains(&Row::Outcome { from: From::Shown, item: 2 }));
-        assert!(!rows.iter().any(|row| matches!(row, Row::Work { range, .. } if range.contains(&2))), "{rows:?}");
-        assert!(rows.iter().any(|row| matches!(row, Row::Work { range, .. } if range.contains(&4))), "{rows:?}");
+        assert!(!rows.iter().any(|row| matches!(row, Row::Log { range, .. } if range.contains(&2))), "{rows:?}");
+        assert!(rows.iter().any(|row| matches!(row, Row::Log { range, .. } if range.contains(&4))), "{rows:?}");
     }
 }

@@ -164,24 +164,19 @@ impl FilePanel {
 
     /// Make the buffer `text` with one edit per changed block, so what is
     /// tracked by place (the cursor, folds, breakpoints, marks) stays put
-    /// outside the changed lines.
+    /// outside the changed lines. The edits never focus or scroll this
+    /// view: another view of the file, being typed in, keeps the focus.
     pub(super) fn take_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let buffer = self.editor.read(cx).text().to_string();
         let edits = block_edits(&buffer, text);
-        let cursor = self.editor.read(cx).cursor_position();
         self.editor.update(cx, |editor, cx| {
-            for (range, replacement) in edits.into_iter().rev() {
-                editor.set_selected_range(range, cx);
-                editor.replace(replacement, window, cx);
-            }
+            editor.apply_edits_in_place(&edits, window, cx);
             // The blocks did not add up (a last line without its line
             // break): the whole text, then.
             if editor.text() != text {
                 let all = 0..editor.text().len();
-                editor.set_selected_range(all, cx);
-                editor.replace(text.to_string(), window, cx);
+                editor.apply_edits_in_place(&[(all, text.to_string())], window, cx);
             }
-            editor.set_cursor_position(cursor, window, cx);
         });
         self.disk.remember(&self.path);
         self.on_edit(cx);
@@ -210,6 +205,51 @@ impl FilePanel {
         self.line_ending = conflict.line_ending;
         self.show_comparison(cx);
         self.take_text(&conflict.disk, window, cx);
+    }
+
+    /// Reload from Disk: the buffer becomes the file as it is on disk now,
+    /// unsaved edits and all (Ctrl Z brings them back).
+    pub fn reload_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_only || self.is_loading() {
+            return;
+        }
+        match read_text(&self.path) {
+            Ok((text, line_ending)) => self.take_saved(text, line_ending, window, cx),
+            Err(err) => notify(window, cx, NoticeLevel::Error, format!("Couldn't read {}: {err}", self.name)),
+        }
+    }
+
+    /// Revert File: the unsaved edits go and the buffer is the last saved
+    /// text again (Ctrl Z brings them back).
+    pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.dirty || self.view_only || self.is_loading() {
+            return;
+        }
+        let saved = self.saved.clone();
+        self.take_saved(saved, self.line_ending, window, cx);
+    }
+
+    /// The buffer becomes `text`, which is what the file holds, in edits
+    /// that keep the cursor, folds and marks outside the changed lines.
+    fn take_saved(&mut self, text: String, line_ending: LineEnding, window: &mut Window, cx: &mut Context<Self>) {
+        let error = self.load_error.take();
+        self.line_ending = line_ending;
+        self.clear_disk_conflict(cx);
+        self.saved = text.clone();
+        if error.is_some() {
+            // The file could not be read before: there is no buffer to keep.
+            self.editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
+            self.on_edit(cx);
+            self.disk.remember(&self.path);
+            self.sync_views(window, cx);
+        } else {
+            self.take_text(&text, window, cx);
+        }
+        // As `disk_changed`: the servers see the file as saved.
+        if let Some(lsp) = &self.lsp {
+            lsp.saved(cx);
+        }
+        cx.notify();
     }
 
     /// Compare: the file's lines shown in place over the buffer's that
@@ -505,8 +545,9 @@ fn reflog_op(line: &str, since: u64) -> Option<String> {
     (!op.is_empty()).then(|| op.to_string())
 }
 
-/// The edits that turn `old` into `new`, block by block: byte ranges of
-/// `old` and their replacements, in order.
+/// The edits that turn `old` into `new`, block by block, each narrowed to
+/// the characters that differ: byte ranges of `old` and their replacements,
+/// in order.
 fn block_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
     let old_starts = line_starts(old);
     let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
@@ -517,9 +558,25 @@ fn block_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
         .map(|block| {
             let range = at(block.old.start)..at(block.old.end);
             let text = new_lines.get(block.new.clone()).unwrap_or_default().concat();
-            (range, text)
+            narrow_edit(&old[range.clone()], range.start, text)
         })
         .collect()
+}
+
+/// `before` (at `start`) replaced by `after`, without the characters both
+/// begin and end with: a caret on the edited line in another view stays put
+/// unless the change is before it.
+fn narrow_edit(before: &str, start: usize, after: String) -> (Range<usize>, String) {
+    let head: usize = before.chars().zip(after.chars()).take_while(|(a, b)| a == b).map(|(c, _)| c.len_utf8()).sum();
+    let tail: usize = before[head..]
+        .chars()
+        .rev()
+        .zip(after[head..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(c, _)| c.len_utf8())
+        .sum();
+    let range = start + head..start + before.len() - tail;
+    (range, after[head..after.len() - tail].to_string())
 }
 
 /// The byte offset each line of `text` starts at.
@@ -694,6 +751,13 @@ mod tests {
             text.replace_range(range, &replacement);
         }
         assert_eq!(text, new);
+    }
+
+    #[test]
+    fn block_edits_change_only_the_differing_characters() {
+        assert_eq!(block_edits("a\nhello world\nc\n", "a\nhello big world\nc\n"), vec![(8..8, "big ".to_string())]);
+        assert_eq!(block_edits("é ö\n", "é ü\n"), vec![(3..5, "ü".to_string())]);
+        assert_eq!(block_edits("aa\n", "a\n"), vec![(1..2, String::new())]);
     }
 
     #[test]

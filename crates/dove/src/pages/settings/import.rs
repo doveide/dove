@@ -95,22 +95,34 @@ const BUILT_IN: &[(&str, &str, Option<&str>)] = &[
     ("editorconfig.editorconfig", "EditorConfig", None),
 ];
 
-/// VS Code's `value` for `from` as the registry setting `to` takes it.
-pub fn convert(from: &str, value: &Value, to: &registry::Setting, files_auto_save_delay: Option<&Value>) -> Option<Value> {
+/// VS Code's `value` for `from` as the registry setting `to` takes it;
+/// `object` is the whole settings file (some values depend on another
+/// setting, like the auto save delay). A number that lands between a
+/// select's choices takes the nearest one.
+pub fn convert(from: &str, value: &Value, to: &registry::Setting, object: &Map<String, Value>) -> Option<Value> {
     let value = match (from, value) {
         ("editor.cursorSmoothCaretAnimation", Value::String(mode)) => Value::Bool(mode != "off"),
         ("editor.quickSuggestions", Value::Object(kinds)) => Value::Bool(kinds.values().any(|on| on != &Value::Bool(false) && on != "off")),
         ("editor.renderWhitespace", Value::String(mode)) => Value::from(match mode.as_str() {
             "none" => "none",
-            "all" => "all",
-            "boundary" | "trailing" => "boundary",
-            _ => "selection",
+            "selection" => "selection",
+            // Boundary and trailing show spaces outside selections too: the
+            // nearest dove has is every one.
+            _ => "all",
         }),
-        ("editor.wordWrap", Value::String(mode)) => Value::from(if mode == "off" { "off" } else { "on" }),
+        // On, at a column, or bounded: dove wraps at the editor's edge.
+        ("editor.wordWrap", Value::String(mode)) => Value::from(if mode == "off" { "off" } else { "edge" }),
         ("editor.lineNumbers", Value::String(mode)) => Value::from(mode.as_str()),
+        // 0 (or less) is "from the font size": dove's own default.
+        ("editor.lineHeight", Value::Number(height)) => match height.as_f64()? {
+            height if height <= 0. => to.default.value(),
+            // Below 8 it is a multiple of the font size; above, pixels.
+            ratio if ratio < 8. => Value::from(ratio),
+            pixels => Value::from(pixels / object.get("editor.fontSize").and_then(Value::as_f64).unwrap_or(14.)),
+        },
         ("editor.autoClosingBrackets", Value::String(mode)) => Value::Bool(mode != "never"),
         ("files.autoSave", Value::String(mode)) => match mode.as_str() {
-            "afterDelay" => files_auto_save_delay.and_then(Value::as_f64).map_or(Value::from(1000), |delay| Value::from(delay as i64)),
+            "afterDelay" => Value::from(object.get("files.autoSaveDelay").and_then(Value::as_f64).unwrap_or(1000.)),
             "off" => Value::from(0),
             // On focus change or window change: the nearest dove has.
             _ => Value::from(1000),
@@ -122,11 +134,34 @@ pub fn convert(from: &str, value: &Value, to: &registry::Setting, files_auto_sav
                 .map(|(glob, _)| glob.trim_start_matches("**/").to_string())
                 .collect::<Vec<_>>(),
         ),
-        ("git.autofetch", Value::Bool(on)) => Value::from(if *on { 3 } else { 0 }),
+        // On ("all" fetches every remote): every `git.autofetchPeriod`
+        // seconds, or dove's own default when not set.
+        ("git.autofetch", Value::Bool(true) | Value::String(_)) => {
+            object.get("git.autofetchPeriod").and_then(Value::as_f64).map_or(to.default.value(), |seconds| Value::from(seconds / 60.))
+        }
+        ("git.autofetch", Value::Bool(false)) => Value::from(0),
         ("git.postCommitCommand", Value::String(mode)) => Value::Bool(mode == "push" || mode == "sync"),
         (_, value) => value.clone(),
     };
+    let value = nearest_choice(to, value);
     fits(to, &value).then_some(value)
+}
+
+/// `value` as the nearest of a select's numeric choices (a positive number
+/// never becomes 0, which means off); other values as they are.
+fn nearest_choice(setting: &registry::Setting, value: Value) -> Value {
+    let (Control::Select(choices) | Control::Segmented(choices)) = setting.control else {
+        return value;
+    };
+    let Some(n) = value.as_f64() else {
+        return value;
+    };
+    choices
+        .iter()
+        .filter_map(|choice| Some((choice.value, choice.value.value().as_f64()?)))
+        .filter(|(_, choice)| n <= 0. || *choice > 0.)
+        .min_by(|(_, a), (_, b)| (a - n).abs().total_cmp(&(b - n).abs()))
+        .map_or(value, |(choice, _)| choice.value())
 }
 
 /// Whether `value` is one `setting` can hold.
@@ -148,6 +183,9 @@ pub struct Found {
     pub present: bool,
     /// Registry ids with their new values.
     pub settings: Vec<(&'static str, Value)>,
+    /// Its settings dove has whose values have no match in dove, as
+    /// written there (`editor.lineNumbers: "interval"`).
+    pub skipped: Vec<String>,
     pub theme: Option<(String, ThemeChoice)>,
     pub vim: bool,
     pub custom_keys: usize,
@@ -166,7 +204,7 @@ pub fn find(source: Source) -> Found {
     if let Some(text) = settings {
         found.present = true;
         let object: Map<String, Value> = vscode::parse_object(&text).unwrap_or_default();
-        found.settings = map_settings(&object);
+        (found.settings, found.skipped) = map_settings(&object);
         if let Some(imported) = vscode::parse(&text) {
             found.vim = imported.keymap == Keymap::Vim;
             if let Some(theme) = imported.theme {
@@ -192,15 +230,25 @@ pub fn find(source: Source) -> Found {
     found
 }
 
-/// The settings of `object` the registry has, converted.
-pub fn map_settings(object: &Map<String, Value>) -> Vec<(&'static str, Value)> {
-    MAP.iter()
-        .filter_map(|(from, to)| {
-            let target = registry::find(to)?;
-            let value = object.get(*from)?;
-            Some((target.id, convert(from, value, target, object.get("files.autoSaveDelay"))?))
-        })
-        .collect()
+/// The settings of `object` the registry has, converted; and those whose
+/// values don't convert, as written (`editor.lineNumbers: "interval"`).
+pub fn map_settings(object: &Map<String, Value>) -> (Vec<(&'static str, Value)>, Vec<String>) {
+    let mut settings = Vec::new();
+    let mut skipped = Vec::new();
+    for (from, to) in MAP {
+        let (Some(target), Some(value)) = (registry::find(to), object.get(*from)) else {
+            continue;
+        };
+        match convert(from, value, target, object) {
+            Some(converted) => settings.push((target.id, converted)),
+            None => {
+                let written = value.to_string();
+                let written = if written.chars().count() > 30 { format!("{}…", written.chars().take(29).collect::<String>()) } else { written };
+                skipped.push(format!("{from}: {written}"));
+            }
+        }
+    }
+    (settings, skipped)
 }
 
 /// The extension ids in an extensions folder: its folders are
@@ -326,7 +374,19 @@ pub fn apply(found: &Found, source: Source, picks: Picks, cx: &mut App) -> Strin
         Source::VsCode => "VS Code",
         Source::Cursor => "Cursor",
     };
-    if parts.is_empty() { format!("Nothing to import from {from}") } else { format!("Imported {} from {from}", parts.join(", ")) }
+    let said = if parts.is_empty() { format!("Nothing to import from {from}") } else { format!("Imported {} from {from}", parts.join(", ")) };
+    match skipped_line(&found.skipped) {
+        Some(skipped) => format!("{said}. {skipped}"),
+        None => said,
+    }
+}
+
+/// "Not brought over, no match in Dove: editor.lineNumbers: "interval"."
+pub fn skipped_line(skipped: &[String]) -> Option<String> {
+    const SHOWN: usize = 4;
+    let (first, rest) = skipped.split_at(skipped.len().min(SHOWN));
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    (!first.is_empty()).then(|| format!("Not brought over, no match in Dove: {}{more}.", first.join(", ")))
 }
 
 /// Copy settings.json beside itself before an import changes it.
@@ -394,6 +454,10 @@ impl Render for ImportDialog {
             Source::Cursor => "Cursor",
         };
         let keys_line = keys_line(found, if found.vim { "Vim" } else { "VS Code" }, from, true);
+        let settings_with_skipped = match skipped_line(&found.skipped) {
+            Some(skipped) => format!("{} {skipped}", settings_line(&found.settings)),
+            None => settings_line(&found.settings),
+        };
         let theme_line = match &found.theme {
             Some((name, ThemeChoice::System)) => format!("{name} becomes Dove's System (follows light and dark)."),
             Some((name, ThemeChoice::Light)) => format!("{name} becomes Dove's Light."),
@@ -430,6 +494,8 @@ impl Render for ImportDialog {
                 .child(
                     div()
                         .flex_1()
+                        // Long lines wrap inside the dialog.
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -520,7 +586,7 @@ impl Render for ImportDialog {
                         div()
                             .flex()
                             .flex_col()
-                            .child(check("import-settings", self.settings, !found.settings.is_empty(), "Editor settings", settings_line(&found.settings), |this| {
+                            .child(check("import-settings", self.settings, !found.settings.is_empty(), "Editor settings", settings_with_skipped, |this| {
                                 this.settings = !this.settings
                             }))
                             .child(check("import-keys", self.keys, present, "Keyboard shortcuts", keys_line, |this| this.keys = !this.keys))
@@ -536,12 +602,13 @@ impl Render for ImportDialog {
                             .gap(px(6.))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_size(px(11.5))
                                     .line_height(px(14.))
                                     .text_color(t.text_muted)
                                     .child(self.done.clone().unwrap_or_else(|| "Your current settings are kept as a backup.".to_string())),
                             )
-                            .child(div().flex_1())
                             .child(
                                 div()
                                     .id("import-cancel")
@@ -589,21 +656,59 @@ mod tests {
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
 
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap()
+    }
+
     #[test]
     fn auto_save_and_excludes_convert_to_doves_values() {
         let general = |id| crate::pages::settings::general::SETTINGS.iter().find(|setting| setting.id == id).unwrap();
+        let none = Map::new();
         let auto_save = general(crate::pages::settings::general::AUTO_SAVE);
-        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, Some(&json!(1000))), Some(json!(1000)));
-        assert_eq!(convert("files.autoSave", &json!("off"), auto_save, None), Some(json!(0)));
-        // A delay dove doesn't offer doesn't fit.
-        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, Some(&json!(1234))), None);
+        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1000}))), Some(json!(1000)));
+        assert_eq!(convert("files.autoSave", &json!("off"), auto_save, &none), Some(json!(0)));
+        // A delay dove doesn't offer takes the nearest one, never Off.
+        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1234}))), Some(json!(1000)));
+        assert_eq!(convert("files.autoSave", &json!("afterDelay"), auto_save, &object(json!({"files.autoSaveDelay": 1}))), Some(json!(1000)));
         let hide = general(crate::pages::settings::general::HIDE);
         assert_eq!(
-            convert("files.exclude", &json!({"**/.git": true, "**/dist": false, "out": true}), hide, None),
+            convert("files.exclude", &json!({"**/.git": true, "**/dist": false, "out": true}), hide, &none),
             Some(json!([".git", "out"]))
         );
         let trim = general(crate::pages::settings::general::TRIM_TRAILING);
-        assert_eq!(convert("files.trimTrailingWhitespace", &json!("yes"), trim, None), None);
+        assert_eq!(convert("files.trimTrailingWhitespace", &json!("yes"), trim, &none), None);
+    }
+
+    #[test]
+    fn wrap_whitespace_fetch_and_line_height_take_doves_nearest_choice() {
+        let (settings, skipped) = map_settings(&object(json!({
+            "editor.wordWrap": "bounded",
+            "editor.renderWhitespace": "trailing",
+            "git.autofetch": true,
+            "git.autofetchPeriod": 840,
+            "editor.fontSize": 14,
+            "editor.lineHeight": 21,
+            "editor.lineNumbers": "interval",
+        })));
+        let get = |id: &str| settings.iter().find(|(known, _)| *known == id).map(|(_, value)| value.clone());
+        assert_eq!(get("editor.wrap"), Some(json!("edge")));
+        assert_eq!(get("editor.whitespace"), Some(json!("all")));
+        assert_eq!(get("git.fetch_minutes"), Some(json!(15)));
+        assert_eq!(get("appearance.line_height"), Some(json!(1.5)));
+        assert_eq!(skipped, vec![r#"editor.lineNumbers: "interval""#]);
+        // On with no period: dove's default; off stays off.
+        let (settings, _) = map_settings(&object(json!({"git.autofetch": true})));
+        assert_eq!(settings, vec![("git.fetch_minutes", json!(5))]);
+        let (settings, _) = map_settings(&object(json!({"git.autofetch": false, "editor.wordWrap": "off"})));
+        assert_eq!(settings, vec![("editor.wrap", json!("off")), ("git.fetch_minutes", json!(0))]);
+    }
+
+    #[test]
+    fn what_was_not_brought_over_is_listed() {
+        assert_eq!(skipped_line(&[]), None);
+        let skipped: Vec<String> = (1..=6).map(|n| format!("a.b{n}: 0")).collect();
+        assert_eq!(skipped_line(&skipped[..1]).as_deref(), Some("Not brought over, no match in Dove: a.b1: 0."));
+        assert_eq!(skipped_line(&skipped).as_deref(), Some("Not brought over, no match in Dove: a.b1: 0, a.b2: 0, a.b3: 0, a.b4: 0 and 2 more."));
     }
 
     #[test]

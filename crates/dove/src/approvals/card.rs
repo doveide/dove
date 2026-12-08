@@ -195,7 +195,7 @@ fn keyed(button: Stateful<Div>, keys: Option<SharedString>, on_primary: Option<H
 }
 
 /// An answer drawn as the design's outline button.
-fn outline(id: SharedString, label: impl Into<SharedString>, lit: bool, t: &Tokens) -> Stateful<Div> {
+pub(super) fn outline(id: SharedString, label: impl Into<SharedString>, lit: bool, t: &Tokens) -> Stateful<Div> {
     let label = label.into();
     let hover = t.veil(0x0d);
     div()
@@ -220,7 +220,7 @@ fn outline(id: SharedString, label: impl Into<SharedString>, lit: bool, t: &Toke
 }
 
 /// The answer that goes ahead: light, or blue for a push.
-fn primary(id: SharedString, label: impl Into<SharedString>, blue: bool, t: &Tokens) -> Stateful<Div> {
+pub(super) fn primary(id: SharedString, label: impl Into<SharedString>, blue: bool, t: &Tokens) -> Stateful<Div> {
     let label = label.into();
     div()
         .id(id)
@@ -254,12 +254,22 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
     let hue = tone(request.kind, &t);
     // The panel shows this card's task, so Alt A answers its first request
     // (`answered_by_keys`, which can't run here: it reads the task's view,
-    // which is drawing this).
-    let keys = keyboard && session.read(cx).approval().is_some_and(|first| first.id == approval.id);
+    // which is drawing this). Once shown, the keys stay until it is
+    // answered: the press that turns the window to the mouse must not
+    // re-lay the card out under the pointer (the release would land beside
+    // the button pressed, and the click be lost).
+    let this = key(session, approval);
+    let first = session.read(cx).approval().is_some_and(|first| first.id == approval.id);
+    let keys = first && {
+        let keyed = &mut cx.default_global::<Ui>().keyed;
+        if keyboard {
+            keyed.insert(this.clone());
+        }
+        keyed.contains(&this)
+    };
     let waited = waited(session, approval, cx).map(ago).map(|ago| if standalone || ago == "just now" { ago } else { format!("waiting {ago}") });
     let (role, name) = asker(session, approval, cx);
     let task = crate::tasks::title(session.read(cx));
-    let this = key(session, approval);
     let ui = cx.default_global::<Ui>();
     let why_open = ui.why.as_ref().filter(|(open, on, _)| *open == this && *on == board).map(|(_, _, input)| input.clone());
     let menu_open = ui.menu.as_ref().is_some_and(|(open, on)| *open == this && *on == board);

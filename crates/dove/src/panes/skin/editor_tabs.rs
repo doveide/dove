@@ -342,6 +342,29 @@ fn count_groups(node: &gpui_kit::component::dock::PaneNode) -> usize {
     }
 }
 
+/// What a tab shows after its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabEnd {
+    Close,
+    Pin,
+    Unsaved,
+}
+
+/// As common editors do: an unsaved tab keeps its dot, shown or not, until
+/// the pointer is on it; then it offers ✕ (a pinned one its pin). A shown,
+/// saved tab offers ✕; any other saved tab shows nothing.
+fn tab_end(selected: bool, hovered: bool, pinned: bool, dirty: bool) -> Option<TabEnd> {
+    if dirty && !hovered {
+        Some(TabEnd::Unsaved)
+    } else if pinned {
+        Some(TabEnd::Pin)
+    } else if selected || hovered {
+        Some(TabEnd::Close)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // why: one tab needs its group, its place among the shown tabs, the bar's state and its menu.
 fn render_tab(
     group: &TabGroupContext,
@@ -366,7 +389,7 @@ fn render_tab(
     let name = tab.name(cx);
     let drag = group.is_draggable().then(|| group.drag_panel(ix, cx)).flatten();
     let agent = tab.agent();
-    let show_close = (selected || hovered) && !pinned;
+    let end = tab_end(selected, hovered, pinned, tab.dirty);
 
     let icon: AnyElement = match &tab.file {
         Some(path) => div()
@@ -424,10 +447,9 @@ fn render_tab(
         .justify_center()
         .size(px(16.))
         .rounded(px(4.))
-        .map(|close| {
-            if pinned {
-                close.child(Icon::new(IconName::Pin).size(px(12.)).text_color(t.text_muted))
-            } else if show_close {
+        .map(|close| match end {
+            Some(TabEnd::Pin) => close.child(Icon::new(IconName::Pin).size(px(12.)).text_color(t.text_muted)),
+            Some(TabEnd::Close) => {
                 let workspace = workspace.clone();
                 let state = state.clone();
                 let asks = agent.is_some_and(|agent| lines(agent) > 0);
@@ -449,13 +471,12 @@ fn render_tab(
                             super::close_panel(&workspace, id, window, cx);
                         }
                     })
-            } else {
-                close.child(div().size(px(7.)).rounded_full().bg(t.text_secondary))
             }
+            Some(TabEnd::Unsaved) | None => close.child(div().size(px(7.)).rounded_full().bg(t.text_secondary)),
         });
     // A tab neither shown, hovered, pinned nor unsaved keeps no room for its
     // ✕: it hugs its icon, name and mark (frame "Dove IDE · Code view").
-    let close = (pinned || show_close || tab.dirty).then_some(close);
+    let close = end.is_some().then_some(close);
 
     let line_left = insert == Some(position);
     let line_right = position + 1 == count && insert == Some(count);
@@ -1335,6 +1356,20 @@ fn undo_file(
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn an_unsaved_tab_shows_its_dot_until_hovered() {
+        // (selected, hovered, pinned, dirty)
+        assert_eq!(tab_end(true, false, false, true), Some(TabEnd::Unsaved), "the shown tab keeps its dot");
+        assert_eq!(tab_end(false, false, false, true), Some(TabEnd::Unsaved));
+        assert_eq!(tab_end(true, true, false, true), Some(TabEnd::Close), "hovering offers ✕");
+        assert_eq!(tab_end(false, false, true, true), Some(TabEnd::Unsaved), "a pinned unsaved tab shows the dot");
+        assert_eq!(tab_end(false, true, true, true), Some(TabEnd::Pin));
+        assert_eq!(tab_end(true, false, false, false), Some(TabEnd::Close));
+        assert_eq!(tab_end(false, true, false, false), Some(TabEnd::Close));
+        assert_eq!(tab_end(false, false, true, false), Some(TabEnd::Pin));
+        assert_eq!(tab_end(false, false, false, false), None);
+    }
 
     #[test]
     fn tabs_that_dont_fit_go_into_the_list_but_the_shown_one_stays() {

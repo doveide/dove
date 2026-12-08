@@ -127,6 +127,12 @@ impl Render for BringDialog {
             .filter(|(id, _)| !FONT_IDS.contains(id))
             .filter_map(|(id, _)| registry::find(id).map(|setting| setting.label.to_string()))
             .collect();
+        // What doesn't fit Dove's choices is named, so nothing is dropped
+        // without a word.
+        let other_line = match import::skipped_line(&found.skipped) {
+            Some(skipped) => format!("{}. {skipped}", settings_line(&other_labels)),
+            None => settings_line(&other_labels),
+        };
         let keys_line = import::keys_line(found, if found.vim { "Vim" } else { "VS Code" }, from, false);
         let names: Vec<&str> = found.built_in.iter().map(|(name, _)| *name).collect();
         let extensions_line = if found.extensions.is_empty() {
@@ -161,6 +167,8 @@ impl Render for BringDialog {
                 .child(
                     div()
                         .flex_1()
+                        // Long lines wrap inside the card.
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -176,7 +184,7 @@ impl Render for BringDialog {
                 .child(item("bring-theme", self.theme, found.theme.is_some(), "Theme", theme_line, |this| this.theme = !this.theme, false))
                 .child(item("bring-font", self.font, font_line.is_some(), "Font", font_line.unwrap_or_else(|| "Not set".into()), |this| this.font = !this.font, false))
                 .child(item("bring-keys", self.keys, true, "Keyboard shortcuts", keys_line, |this| this.keys = !this.keys, false))
-                .child(item("bring-settings", self.settings, !other_labels.is_empty(), "Editor settings", settings_line(&other_labels), |this| this.settings = !this.settings, false))
+                .child(item("bring-settings", self.settings, !other_labels.is_empty(), "Editor settings", other_line, |this| this.settings = !this.settings, false))
                 .child(
                     item("bring-extensions", self.extensions, !found.built_in.is_empty(), "Extensions", extensions_line, |this| this.extensions = !this.extensions, true).child(
                         div()

@@ -579,8 +579,20 @@ impl RunPage {
     /// Run: build the selected target and run it (Ctrl+F5).
     pub fn run_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root(cx);
-        self.explain = None;
         self.program.update(cx, |program, cx| program.start(root, cx));
+        self.show_program(window, cx);
+    }
+
+    /// Run a program of launch.json without the debugger (the Run menu).
+    pub(crate) fn run_config(&mut self, config: dove_dap::LaunchConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        self.program.update(cx, |program, cx| program.start_config(root, config, cx));
+        self.show_program(window, cx);
+    }
+
+    /// The program just started: its output, and input to send it.
+    fn show_program(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explain = None;
         let name = centre::program_name(self.program.read(cx));
         self.stdin.update(cx, |input, cx| input.set_placeholder(format!("Send input to {name}"), window, cx));
         self.show_output(OutputSource::Program, window, cx);

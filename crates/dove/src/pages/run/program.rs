@@ -5,9 +5,9 @@
 //! (stopped, exited, or crashed with a panic).
 
 use std::{
-    collections::VecDeque,
-    io::{BufRead as _, BufReader, Read, Write as _},
-    path::PathBuf,
+    collections::{BTreeMap, VecDeque},
+    io::{self, BufRead as _, BufReader, PipeReader, Read, Write as _},
+    path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -17,6 +17,7 @@ use std::{
 };
 
 use dove_build::RunCommand;
+use dove_dap::LaunchConfig;
 use gpui_kit::*;
 
 use super::{
@@ -67,6 +68,11 @@ impl Phase {
 
 pub struct Program {
     root: Option<PathBuf>,
+    /// The project's toolchain's Rust sources, when rust-src is installed:
+    /// where a backtrace's `/rustc/<commit>/library/…` places are.
+    rust_src: Option<PathBuf>,
+    /// A program of launch.json it runs instead of Run's target.
+    config: Option<LaunchConfig>,
     /// "dove · debug build": the target and its configuration.
     label: SharedString,
     phase: Phase,
@@ -99,6 +105,8 @@ pub fn program(cx: &mut App) -> Entity<Program> {
         });
         Program {
             root: None,
+            rust_src: None,
+            config: None,
             label: SharedString::default(),
             phase: Phase::Idle,
             lines: VecDeque::new(),
@@ -165,11 +173,50 @@ impl Program {
 
     /// Build Run's target, then run it, stopping the one that runs.
     pub fn start(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.config = None;
+        self.begin(root, cx);
+    }
+
+    /// Build the project, then run `config` (a program of launch.json, run
+    /// without the debugger), stopping the one that runs.
+    pub fn start_config(&mut self, root: PathBuf, config: LaunchConfig, cx: &mut Context<Self>) {
+        self.config = Some(config);
+        self.begin(root, cx);
+    }
+
+    fn begin(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         self.stop_process();
-        self.label = run_label(cx).unwrap_or_else(|| SharedString::new_static("Run"));
+        self.label = match &self.config {
+            Some(config) => config.name.clone().into(),
+            None => run_label(cx).unwrap_or_else(|| SharedString::new_static("Run")),
+        };
+        if self.root.as_ref() != Some(&root) {
+            self.rust_src = None;
+            let dir = root.clone();
+            cx.spawn(async move |this, cx| {
+                let found = cx.background_executor().spawn({
+                    let dir = dir.clone();
+                    async move { rust_src(&dir) }
+                });
+                let found = found.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.root.as_ref() == Some(&dir) {
+                        this.rust_src = found;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
         self.root = Some(root.clone());
-        match build::build_for_run(root, cx) {
-            Ok(run) => self.phase = Phase::Building { run },
+        let built = match self.config {
+            Some(_) => build::build_project(root, cx),
+            None => build::build_for_run(root, cx).map(Some),
+        };
+        match built {
+            Ok(Some(run)) => self.phase = Phase::Building { run },
+            // Nothing to build first.
+            Ok(None) => self.launch_next(cx),
             Err(message) => self.phase = Phase::Failed { message: message.into() },
         }
         cx.notify();
@@ -178,7 +225,7 @@ impl Program {
     /// Stop it and start it again (building first).
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
-        self.start(root, cx);
+        self.begin(root, cx);
     }
 
     /// Stop the build for it, or the program.
@@ -231,8 +278,27 @@ impl Program {
             cx.notify();
             return;
         }
-        match build::run_command(cx) {
-            Ok(command) => self.launch(command, cx),
+        self.launch_next(cx);
+    }
+
+    /// Start what was built: the configuration, else Run's target.
+    fn launch_next(&mut self, cx: &mut Context<Self>) {
+        let command = match &self.config {
+            Some(config) => match &config.program {
+                Some(program) => Ok((
+                    RunCommand {
+                        program: program.clone(),
+                        args: config.args.clone(),
+                        cwd: config.cwd.clone().or_else(|| self.root.clone()).unwrap_or_default(),
+                    },
+                    config.env.clone(),
+                )),
+                None => Err(format!("{} names no program to run", config.name)),
+            },
+            None => build::run_command(cx).map(|command| (command, BTreeMap::new())),
+        };
+        match command {
+            Ok((command, env)) => self.launch(command, env, cx),
             Err(message) => {
                 self.phase = Phase::Failed { message: message.into() };
                 cx.notify();
@@ -240,18 +306,16 @@ impl Program {
         }
     }
 
-    fn launch(&mut self, run: RunCommand, cx: &mut Context<Self>) {
+    fn launch(&mut self, run: RunCommand, env: BTreeMap<String, String>, cx: &mut Context<Self>) {
         let mut command = Command::new(&run.program);
-        command
-            .args(&run.args)
-            .current_dir(&run.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.args(&run.args).current_dir(&run.cwd).envs(env).stdin(Stdio::piped());
         // Its own process group, so Stop reaches what it starts.
         dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
-        let mut child = match command.spawn() {
-            Ok(child) => child,
+        let spawned = output_pipe(&mut command).and_then(|output| Ok((command.spawn()?, output)));
+        // The pipe's writing ends go with it: reading ends when the program does.
+        drop(command);
+        let (mut child, output) = match spawned {
+            Ok(spawned) => spawned,
             Err(err) => {
                 self.phase = Phase::Failed {
                     message: format!("Could not start {}: {err}", run.program.display()).into(),
@@ -272,14 +336,8 @@ impl Program {
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = Some(stop.clone());
 
-        let (lines, received) = smol::channel::unbounded::<(bool, String)>();
-        if let Some(out) = child.stdout.take() {
-            read_pipe(out, false, lines.clone());
-        }
-        if let Some(err) = child.stderr.take() {
-            read_pipe(err, true, lines.clone());
-        }
-        drop(lines);
+        let (lines, received) = smol::channel::unbounded::<String>();
+        read_pipe(output, lines);
         let (exit_sender, exited) = smol::channel::bounded::<Option<i32>>(1);
         let _ = std::thread::Builder::new().name("dove-run-wait".into()).spawn(move || {
             let code = child.wait().ok().and_then(|status| status.code());
@@ -329,11 +387,11 @@ impl Program {
         cx.notify();
     }
 
-    fn push_lines(&mut self, batch: Vec<(bool, String)>, cx: &mut Context<Self>) {
+    fn push_lines(&mut self, batch: Vec<String>, cx: &mut Context<Self>) {
         let now = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
-        for (stderr, raw) in batch {
+        for raw in batch {
             let text = dove_build::ansi::strip(&raw).into_owned();
-            let line = log::parse(&text, &now, stderr);
+            let line = log::parse(&text, &now, false);
             if line.is_warning() {
                 self.warnings += 1;
             } else if line.is_error() {
@@ -369,18 +427,46 @@ impl Program {
         cx.notify();
     }
 
-    /// The panic's place made absolute against the project (the output
-    /// names it relative to where cargo ran).
-    pub fn resolve(&self, path: &std::path::Path) -> PathBuf {
-        match &self.root {
+    /// Where a place the output names is on this computer: against the
+    /// project when relative (the output names it relative to where cargo
+    /// ran), in the toolchain's Rust sources when it is in Rust's own
+    /// library (`/rustc/<commit>/library/…`). `None` for those without
+    /// rust-src.
+    pub fn resolve(&self, path: &Path) -> Option<PathBuf> {
+        if let Some(part) = log::rust_library_part(path) {
+            return self.rust_src.as_ref().map(|src| src.join(part));
+        }
+        Some(match &self.root {
             Some(root) if path.is_relative() => root.join(path),
             _ => path.to_path_buf(),
-        }
+        })
     }
 }
 
+/// The Rust sources of the toolchain `root` builds with
+/// (`<sysroot>/lib/rustlib/src/rust`), when rustup's rust-src is installed.
+/// Blocking: asks rustc.
+fn rust_src(root: &Path) -> Option<PathBuf> {
+    let mut command = Command::new(dove_os::paths::find_program("rustc")?);
+    command.args(["--print", "sysroot"]).current_dir(root).stdin(Stdio::null());
+    let output = dove_os::spawn::quiet(&mut command).output().ok().filter(|output| output.status.success())?;
+    let src = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim()).join("lib").join("rustlib").join("src").join("rust");
+    src.join("library").is_dir().then_some(src)
+}
+
+/// Send `command`'s stdout and stderr down one pipe, as a terminal gets
+/// them, and return its reading end: lines then come in the order they were
+/// written (two pipes read on two threads come in whichever order the
+/// threads run, so a program's stderr could show before the stdout it
+/// wrote first).
+pub(super) fn output_pipe(command: &mut Command) -> io::Result<PipeReader> {
+    let (reader, writer) = io::pipe()?;
+    command.stdout(writer.try_clone()?).stderr(writer);
+    Ok(reader)
+}
+
 /// Read `pipe` a line at a time into `lines` (on its own thread).
-fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, lines: smol::channel::Sender<(bool, String)>) {
+fn read_pipe(pipe: impl Read + Send + 'static, lines: smol::channel::Sender<String>) {
     let _ = std::thread::Builder::new().name("dove-run-output".into()).spawn(move || {
         let mut reader = BufReader::new(pipe);
         let mut buffer = Vec::new();
@@ -393,7 +479,7 @@ fn read_pipe(pipe: impl Read + Send + 'static, stderr: bool, lines: smol::channe
                     let text = text.trim_end_matches(['\n', '\r']);
                     // A bare `\r` rewrites the line: keep what follows the last.
                     let text = text.rsplit('\r').next().unwrap_or(text).to_owned();
-                    if lines.send_blocking((stderr, text)).is_err() {
+                    if lines.send_blocking(text).is_err() {
                         break;
                     }
                 }

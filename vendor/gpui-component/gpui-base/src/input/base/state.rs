@@ -3555,13 +3555,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.scroll_to(self.cursor(), None, cx);
     }
 
-    /// The intent of a batch the caller did not label: inserting text at
-    /// collapsed cursors is typing, anything else stands on its own.
-    fn typing_intent(&self, edits: &[(Range<usize>, String)], new_text: &str) -> EditIntent {
-        if !new_text.is_empty()
-            && !new_text.contains(['\n', '\r'])
-            && edits.iter().all(|(range, _)| range.is_empty())
-        {
+    /// The intent of a batch the caller did not label: a keystroke at the
+    /// cursors is typing, anything else stands on its own.
+    fn typing_intent(new_text: &str) -> EditIntent {
+        // dove patch (typing over a selection): a keystroke over selections
+        // is typing too, so the keys after it join its undo step.
+        if !new_text.is_empty() && !new_text.contains(['\n', '\r']) {
             EditIntent::Typing
         } else {
             EditIntent::Atomic
@@ -3603,6 +3602,23 @@ impl<M: InputModeKind> InputBaseState<M> {
             && !new_text.contains(['\n', '\r'])
     }
 
+    /// dove patch (typing over a selection): whether a keystroke replaces the
+    /// selection it was typed over. It starts a typing run, so the keys after
+    /// it undo with it and one undo brings the selection back.
+    fn types_over_selection(
+        &self,
+        selection: CursorSelection,
+        range: &Range<usize>,
+        new_text: &str,
+    ) -> bool {
+        !self.silent_replace_text
+            && !selection.is_collapsed()
+            && selection.start == range.start
+            && selection.end == range.end
+            && !new_text.is_empty()
+            && !new_text.contains(['\n', '\r'])
+    }
+
     fn push_history(
         &mut self,
         text: &Rope,
@@ -3629,6 +3645,7 @@ impl<M: InputModeKind> InputBaseState<M> {
                 && !new_text.is_empty()
                 && !new_text.contains(['\n', '\r'])
                 || self.rewrites_typed_char(selection_before, &range, &old_text, new_text)
+                || self.types_over_selection(selection_before, &range, new_text)
             {
                 EditIntent::Typing
             } else {
@@ -3812,6 +3829,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         (*self.selections.active()).into()
     }
 
+    /// dove patch (add next occurrence): every cursor's selection as a byte
+    /// range, the active one first.
+    pub fn selection_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.selections.iter().map(|selection| (*selection).into()).collect()
+    }
+
     /// Whether the active selection's caret is at the start of its range.
     ///
     /// Collapsed selections are not reversed. Use this with [`Self::selected_range`]
@@ -3862,6 +3885,51 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.active_selection_mut().reversed = false;
         self.selected_word_range = None;
         self.select_to(head, cx);
+    }
+
+    /// dove patch (synced views): apply `edits` (disjoint UTF-8 byte ranges of
+    /// the current text, each with its replacement) as one undo step, keeping
+    /// every selection where it was in the text around them (see
+    /// [`offset_through_edits`]). Unlike [`Self::set_selected_range`] and
+    /// [`Self::set_cursor_position`], this neither focuses the input nor
+    /// scrolls it: it is for a view following the edits made in another view
+    /// of the same text, whose caret and scroll stay where its user left them.
+    pub fn apply_edits_in_place(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let mut ascending: Vec<(Range<usize>, usize)> = edits
+            .iter()
+            .map(|(range, text)| (range.clone(), text.len()))
+            .collect();
+        ascending.sort_by_key(|(range, _)| range.start);
+        let before: Vec<CursorSelection> = self.selections.iter().copied().collect();
+        self.with_edits_allowed(|this| {
+            this.undo_manager.set_pending_intent(EditIntent::Atomic);
+            this.replace_text_in_ranges(edits, window, cx);
+        });
+        let kept: Vec<CursorSelection> = before
+            .into_iter()
+            .map(|mut selection| {
+                let start = offset_through_edits(selection.start, &ascending);
+                let end = offset_through_edits(selection.end, &ascending);
+                selection.start = self.text.clip_offset(start, Bias::Left);
+                selection.end = self.text.clip_offset(end, Bias::Left).max(selection.start);
+                selection.reversed &= selection.start != selection.end;
+                selection.column_anchor = None;
+                selection
+            })
+            .collect();
+        self.selections.replace_all(kept);
+        self.selections.merge_overlapping();
+        self.selected_word_range = None;
+        self.update_preferred_column();
+        cx.notify();
     }
 
     /// Add `range` as an additional selection, keeping the existing ones —
@@ -5006,8 +5074,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
                 // One keystroke across several cursors is one batch, committed
                 // with the intent of the keystroke so a run of them coalesces
                 // into one undo just like single-cursor typing.
-                let intent =
-                    requested_intent.unwrap_or_else(|| self.typing_intent(&edits, new_text));
+                let intent = requested_intent.unwrap_or_else(|| Self::typing_intent(new_text));
                 self.undo_manager.begin_transaction_with(intent);
                 self.undo_manager.set_pending_intent(intent);
                 self.replace_text_in_ranges(&edits, window, cx);
@@ -5636,9 +5703,78 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
     }
 }
 
+/// dove patch (synced views): where `offset` lands once `edits` (ascending,
+/// disjoint byte ranges with their replacement's length) are applied. An
+/// offset at or after an edit's end moves with the text after it (an
+/// insertion at the offset goes before it); one inside a replaced range keeps
+/// its distance from the range's start, at most the replacement's length.
+fn offset_through_edits(offset: usize, edits: &[(Range<usize>, usize)]) -> usize {
+    let mut shift = 0isize;
+    for (range, len) in edits {
+        if range.end <= offset {
+            shift += *len as isize - range.len() as isize;
+        } else {
+            if range.start < offset {
+                let start = (range.start as isize + shift) as usize;
+                return start + (offset - range.start).min(*len);
+            }
+            break;
+        }
+    }
+    (offset as isize + shift) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// dove patch (synced views): edits made in another view of the text
+    /// keep this view's caret on its text and never focus it.
+    #[gpui::test]
+    fn edits_in_place_keep_the_caret_and_the_focus(cx: &mut TestAppContext) {
+        let input_view =
+            InputView::build_textarea(cx, |state| state.default_value("one\ntwo\nthree\n"));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        // A line added above, the caret's line replaced.
+        let edits = [(0..0, "zero\n".to_string()), (4..8, "TWO 2\n".to_string())];
+        cx.update(|window, cx| {
+            window.blur(cx);
+            input.update(cx, |s, cx| {
+                // "th|ree" moves with its line.
+                s.set_selected_range(10..10, cx);
+                s.apply_edits_in_place(&edits, window, cx);
+                assert_eq!(s.value(), "zero\none\nTWO 2\nthree\n");
+                assert_eq!(s.cursor(), "zero\none\nTWO 2\nth".len());
+                assert!(!s.focus_handle.is_focused(window));
+
+                // "tw|o" stays as far into its replaced line.
+                s.undo(&Undo, window, cx);
+                assert_eq!(s.value(), "one\ntwo\nthree\n");
+                s.set_selected_range(6..6, cx);
+                s.apply_edits_in_place(&edits, window, cx);
+                assert_eq!(s.cursor(), "zero\none\nTW".len());
+                // A selection keeps both ends and its direction.
+                s.set_selected_range_with_direction(14..17, true, cx);
+                s.apply_edits_in_place(&[(0..0, "\n".to_string())], window, cx);
+                assert_eq!(s.selected_range(), 15..18);
+                assert!(s.is_selection_reversed());
+                assert!(!s.focus_handle.is_focused(window));
+            });
+        });
+    }
+
+    #[test]
+    fn offsets_follow_the_edits_around_them() {
+        let edits = [(2..4, 5), (6..6, 3), (8..12, 0)];
+        assert_eq!(offset_through_edits(1, &edits), 1);
+        assert_eq!(offset_through_edits(2, &edits), 2);
+        assert_eq!(offset_through_edits(3, &edits), 3);
+        assert_eq!(offset_through_edits(4, &edits), 7);
+        assert_eq!(offset_through_edits(6, &edits), 12);
+        assert_eq!(offset_through_edits(10, &edits), 14);
+        assert_eq!(offset_through_edits(13, &edits), 15);
+    }
 
     #[gpui::test]
     fn test_set_value_waits_for_the_first_layout(cx: &mut TestAppContext) {
@@ -9301,8 +9437,10 @@ mod tests {
         });
     }
 
+    /// dove patch (typing over a selection): the keys typed over a selection
+    /// are one undo step with the replacement, which brings the selection back.
     #[gpui::test]
-    fn test_undo_manager_selected_replacement_is_atomic(cx: &mut TestAppContext) {
+    fn test_undo_manager_typing_over_a_selection_is_one_step(cx: &mut TestAppContext) {
         let input_view = InputView::build(cx, |state| state);
         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
         let input = input_view.input;
@@ -9316,9 +9454,11 @@ mod tests {
                 assert_eq!(state.value(), "aXzc");
 
                 state.undo(&Undo, window, cx);
-                assert_eq!(state.value(), "aXc");
-                state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "abc");
+                assert_eq!(state.selected_range(), 1..2);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "aXzc");
+                state.undo(&Undo, window, cx);
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "");
             });

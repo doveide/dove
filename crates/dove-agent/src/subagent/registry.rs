@@ -287,6 +287,12 @@ impl Registry {
         list.iter().find(|subagent| &*subagent.id == id).map(|subagent| subagent.usage.clone()).unwrap_or_default()
     }
 
+    /// Agent `id` as listed.
+    pub fn get(&self, id: &str) -> Option<Subagent> {
+        let list = self.list.lock().unwrap_or_else(PoisonError::into_inner);
+        list.iter().find(|subagent| &*subagent.id == id).cloned()
+    }
+
     /// Pass an event to the session's UI.
     fn forward(&self, event: Event) {
         (self.emit)(event);
@@ -359,6 +365,9 @@ struct Revival {
     /// ([`Spawner::resume`]), with the cut-off agents under it, which it
     /// brings back in turn.
     cut_off: Option<Vec<SavedAgent>>,
+    /// The user wrote to it after it ended ([`Spawner::send_on`]): their
+    /// message is its next instruction.
+    by_user: bool,
 }
 
 /// How an agent was started, as its row keeps it (`flock_agents.spec`): a
@@ -715,8 +724,13 @@ impl Spawner {
                                 None => {},
                             }
                             peers = saved.peers;
-                            revival =
-                                Some(Revival { history, preamble: saved.preamble, finished: saved.status == "done", cut_off });
+                            revival = Some(Revival {
+                                history,
+                                preamble: saved.preamble,
+                                finished: saved.status == "done",
+                                cut_off,
+                                by_user: false,
+                            });
                         },
                         Some(Err(error)) => failure = Some(error),
                         None => failure = Some("Resuming an agent needs the Flock bus.".to_owned()),
@@ -824,6 +838,53 @@ impl Spawner {
         });
         if let Err(error) = spawned {
             log::error!("can't start the resumed agents: {error}");
+        }
+        started
+    }
+
+    /// The user writes `text` to `name`, an agent this spawner's agent
+    /// started that finished or was stopped (`node`: its flow node), so
+    /// nothing would read a message ([`Command::Message`]): it goes on
+    /// from its own transcript in the background with `text` as its next
+    /// instruction, its result going to its parent as before.
+    pub fn send_on(&self, name: &str, node: Option<&NodePath>, text: String) -> Started {
+        // Its list row keeps the assignment it was started with.
+        let assignment = self.registry.get(name).map(|agent| agent.task);
+        let spec = TaskSpec {
+            name: None,
+            agent: None,
+            task: text,
+            role: None,
+            model: None,
+            effort: None,
+            output_schema: None,
+            resume: Some(name.to_owned()),
+            isolated: false,
+            merge: None,
+        };
+        let mut jobs = self.prepare_items(vec![(spec, None)], node);
+        for job in &mut jobs {
+            if let Some(revival) = &mut job.revival {
+                revival.by_user = true;
+            }
+            if let Some(task) = assignment.clone() {
+                self.registry.update(&job.id, |subagent| subagent.task = task);
+            }
+        }
+        let started = jobs.iter().map(started_of).next().unwrap_or_else(|| Started {
+            id: name.to_owned(),
+            agent: DEFAULT_AGENT.to_owned(),
+            model: None,
+            error: Some("It could not be started again.".to_owned()),
+        });
+        let (slots, editing) = self.call_slots(&format!("message-{}", uuid::Uuid::now_v7()));
+        let spawner = self.clone();
+        let spawned = thread::Builder::new().name("dove-flock-send-on".into()).spawn(move || {
+            let abort = spawner.background_abort.clone();
+            spawner.run_jobs(&jobs, "", &slots, editing, &abort, false);
+        });
+        if let Err(error) = spawned {
+            log::error!("can't start @{name} again: {error}");
         }
         started
     }
@@ -1192,6 +1253,7 @@ impl Spawner {
         let prompt = match (revival, &below) {
             // Brought back to answer: the question is its instruction.
             (Some(_), _) if answers.is_some() => spec.task.clone(),
+            (Some(revival), _) if revival.by_user => format!("{USER_WROTE}{}", spec.task),
             (Some(_), Some(below)) => {
                 let (own, _) = resuming::split(below.clone(), Some(&**id));
                 let names: Vec<String> = own.into_iter().map(|(agent, _)| agent.name).collect();
@@ -1378,6 +1440,10 @@ fn answer_prompt(revive: &Revive) -> String {
         body = revive.body.trim(),
     )
 }
+
+/// What opens the instruction of an agent the user wrote to after it
+/// ended ([`Spawner::send_on`]); the chat shows only what follows.
+pub const USER_WROTE: &str = "The user wrote to you after your turn ended. Your work so far is above.\n\n";
 
 /// The message a revived agent continues with, after its saved transcript:
 /// it had `finished` (yielded), or was stopped. `context` is the new

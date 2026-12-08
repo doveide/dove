@@ -104,10 +104,7 @@ pub fn render_outcome(task: &Entity<AgentSession>, call: &ToolCall, next: Option
         Outcome::Stopped(pattern) => {
             let found = agent.and_then(|name| crate::tasks::find_agent(task.read(cx).subagents(), name));
             let (role, name) = match found {
-                Some(found) => {
-                    let role = crate::tasks::agent_role(found);
-                    (role, role.label().to_owned())
-                },
+                Some(found) => (crate::tasks::agent_role(found), found.name.clone()),
                 None => (Role::Ai, "AI".to_owned()),
             };
             let rule_pattern = pattern.contains(' ') || pattern.ends_with('*');

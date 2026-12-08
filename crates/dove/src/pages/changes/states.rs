@@ -49,15 +49,33 @@ impl ChangesPage {
     }
 
     pub(super) fn render_dialog(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let Dialog::UndoMine { path, added, removed, at } = self.dialog.as_ref()?;
         let t = tokens(cx);
-        let (name, _) = super::model::name_and_folder(path);
-        let path = path.clone();
+        type Confirm = std::rc::Rc<dyn Fn(&mut ChangesPage, &mut Window, &mut Context<ChangesPage>)>;
+        let (id, at, title, counts, note, label, confirm): (&str, Point<Pixels>, String, Option<Div>, &str, &str, Confirm) = match self.dialog.as_ref()? {
+            Dialog::UndoMine { path, added, removed, at } => {
+                let (name, _) = super::model::name_and_folder(path);
+                let path = path.clone();
+                let counts = div()
+                    .flex()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .child(div().text_color(t.green).child(format!("+{added}")))
+                    .child(div().text_color(t.red).child(format!("\u{2212}{removed}")))
+                    .child(div().text_color(t.text_muted).child("· not committed"));
+                let confirm: Confirm = std::rc::Rc::new(move |this, window, cx| this.undo_mine(path.clone(), window, cx));
+                ("changes-undo", *at, format!("Undo your changes to {name}?"), Some(counts), "You can bring them back from History for 30 minutes.", "Undo changes", confirm)
+            }
+            Dialog::DeleteBranch { name, at } => {
+                let branch = name.clone();
+                let confirm: Confirm = std::rc::Rc::new(move |this, window, cx| this.force_delete_branch(branch.clone(), window, cx));
+                ("changes-delete-branch", *at, format!("Delete {name}?"), None, "Its commits aren't merged into any other branch: they go with it.", "Delete branch", confirm)
+            }
+        };
         Some(
             deferred(
-                anchored().position(*at).snap_to_window_with_margin(px(8.)).child(
+                anchored().position(at).snap_to_window_with_margin(px(8.)).child(
                     div()
-                        .id("changes-undo-dialog")
+                        .id(SharedString::from(format!("{id}-dialog")))
                         .occlude()
                         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                             this.dialog = None;
@@ -74,30 +92,22 @@ impl ChangesPage {
                         .border_1()
                         .border_color(t.veil(0x1f))
                         .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Undo your changes to {name}?")))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .text_size(px(12.))
-                                .child(div().text_color(t.green).child(format!("+{added}")))
-                                .child(div().text_color(t.red).child(format!("\u{2212}{removed}")))
-                                .child(div().text_color(t.text_muted).child("· not committed")),
-                        )
-                        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child("You can bring them back from History for 30 minutes."))
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
+                        .children(counts)
+                        .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(t.text_secondary).child(note))
                         .child(
                             div()
                                 .flex()
                                 .gap(px(6.))
                                 .child(div().flex_1())
-                                .child(Btn::new("changes-undo-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                .child(Btn::new(SharedString::from(format!("{id}-cancel")), "Cancel").on_click(cx.listener(|this, _, _, cx| {
                                     this.dialog = None;
                                     cx.notify();
                                 })))
                                 .child(
                                     div()
-                                        .id("changes-undo-confirm")
-                                        .control(accesskit::Role::Button, "Undo changes", &t)
+                                        .id(SharedString::from(format!("{id}-confirm")))
+                                        .control(accesskit::Role::Button, label, &t)
                                         .flex()
                                         .items_center()
                                         .h(px(21.))
@@ -108,8 +118,8 @@ impl ChangesPage {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(white())
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| this.undo_mine(path.clone(), window, cx)))
-                                        .child("Undo changes"),
+                                        .on_click(cx.listener(move |this, _, window, cx| confirm(this, window, cx)))
+                                        .child(label),
                                 ),
                         ),
                 ),
@@ -117,6 +127,23 @@ impl ChangesPage {
             .with_priority(2)
             .into_any_element(),
         )
+    }
+
+    /// Delete the branch whose work is merged nowhere, as asked; the toast
+    /// names the commit it pointed to.
+    fn force_delete_branch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
+        let deleted = name.clone();
+        self.run_git(
+            "Deleting the branch",
+            move |root| dove_git::sync::force_delete_branch(&root, &name),
+            move |_, result, window, cx| match result {
+                Ok(tip) => crate::workspace::notify(window, cx, crate::project::NoticeLevel::Success, format!("Deleted {deleted} (it was at {})", &tip[..tip.len().min(7)])),
+                Err(error) => Self::fail(window, cx, format!("{error:#}")),
+            },
+            window,
+            cx,
+        );
     }
 
     /// Put your file back as the last commit has it (removing it when the

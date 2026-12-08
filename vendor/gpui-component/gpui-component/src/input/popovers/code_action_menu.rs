@@ -215,7 +215,8 @@ impl CodeActionMenu {
             return false;
         }
 
-        cx.propagate();
+        // dove patch (completion): a key the open menu takes stops here; a
+        // propagated Enter also typed a newline.
         if input::Enter::is_primary(&*action) {
             self.on_action_enter(window, cx);
         } else if action.partial_eq(&input::Escape) {

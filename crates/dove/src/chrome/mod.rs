@@ -16,6 +16,7 @@ pub mod confirm;
 pub mod flight_bar;
 pub mod floating;
 pub mod hover_card;
+pub mod image_viewer;
 pub mod menu_hold;
 pub mod nest;
 pub mod provider_logo;

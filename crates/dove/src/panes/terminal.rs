@@ -63,7 +63,8 @@ actions!(
         AddToChat,
         /// Ask AI what the selected output means.
         ExplainOutput,
-        /// Clear the screen and the scrollback.
+        /// Clear the screen and the scrollback (the right-click menu's
+        /// Clear; no key: Ctrl K is the palette's everywhere, terminals too).
         ClearTerminal,
         SelectAllOutput,
     ]
@@ -72,10 +73,7 @@ actions!(
 /// The terminal's own keys, in its key context.
 pub(crate) fn bind_keys(cx: &mut App) {
     let context = Some(dove_terminal::KEY_CONTEXT);
-    cx.bind_keys([
-        KeyBinding::new("ctrl-l", AddToChat, context),
-        KeyBinding::new("ctrl-k", ClearTerminal, context),
-    ]);
+    cx.bind_keys([KeyBinding::new("ctrl-l", AddToChat, context)]);
 }
 
 /// Where a shell of yours is.

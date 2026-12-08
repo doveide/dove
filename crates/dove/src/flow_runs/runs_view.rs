@@ -1132,14 +1132,16 @@ fn same_request(run: &RunRecord, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// What a try asks when you don't say: a small job of the project's own.
+pub const SAMPLE_REQUEST: &str = "Try this flow on a small, real example from this project and report what each step did.";
+
 /// Try it with a sample request (No runs yet).
 fn try_sample(flow: &FlowId, window: &mut Window, cx: &mut App) {
     let choice = match flow_choice(flow, cx) {
         FlowChoice::Saved(id) => FlowChoice::TestRun { flow: id, post: false, file: None },
         other => other,
     };
-    let prompt = "Try this flow on a small, real example from this project and report what each step did.".to_owned();
-    if let Some(session) = crate::tasks::start_on_flow(prompt, Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx) {
+    if let Some(session) = crate::tasks::start_on_flow(SAMPLE_REQUEST.to_owned(), Vec::new(), crate::tasks::StartOptions::default(), Some(choice), window, cx) {
         super::open_task(session, window, cx);
     }
 }

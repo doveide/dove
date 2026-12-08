@@ -15,10 +15,11 @@ use dove_agent_model::Item;
 use crate::session::SessionStore;
 
 /// The saved transcript of `agent`, a Flock agent (worker) of the session
-/// `session_id`, as the items its watch view shows: a finished or
-/// interrupted one, or one still running (up to its last saved entry).
-/// Empty when no such agent ran. Blocking (SQLite).
-pub fn worker_transcript(sessions: &Arc<SessionStore>, session_id: &str, agent: &str) -> anyhow::Result<Vec<Item>> {
+/// `session_id`, as the items its watch view shows, each with when it was
+/// saved (ms since the epoch): a finished or interrupted one, or one still
+/// running (up to its last saved entry). Empty when no such agent ran.
+/// Blocking (SQLite).
+pub fn worker_transcript(sessions: &Arc<SessionStore>, session_id: &str, agent: &str) -> anyhow::Result<Vec<(Item, i64)>> {
     let info = sessions.open_session(session_id)?;
     let entries = bus::saved_transcript(sessions.clone(), &info.id, agent)?;
     Ok(crate::agent_loop::transcript_items(&entries, &info.cwd))

@@ -18,6 +18,8 @@ use super::{Concurrency, Tier, Tool, ToolCx, ToolOutput, ToolTier, util};
 
 /// What the tool returns when nobody answered.
 pub const DISMISSED: &str = "The user dismissed the questions.";
+/// The answer of a question the user dismissed while answering others.
+pub const UNANSWERED: &str = "(dismissed, no answer)";
 /// The option id of a written answer ("Other…").
 pub const TYPED_OPTION: &str = "other";
 /// The option id of Dismiss.
@@ -38,8 +40,8 @@ Each question appears in dove's Needs you list:\n\
 options takes a written answer only.\n\
 - `recommended`: the label of the option you suggest; it is listed first and marked.\n\n\
 The reply has one line per question, `id: answer`: several options joined with `, `, written answers \
-in quotes. The user may dismiss the questions instead; then go on with your best judgment, or stop \
-and say what you need.\n\n\
+in quotes. The user may dismiss a question instead (its line reads `id: (dismissed, no answer)`) or all \
+of them; then go on with your best judgment, or stop and say what you need.\n\n\
 Example: {\"questions\": [{\"id\": \"target\", \"text\": \"Which platforms should the release build cover?\", \"options\": \
 [{\"label\": \"Windows only\", \"detail\": \"what the CI already builds\"}, {\"label\": \"Windows and Linux\"}], \
 \"multiple\": false, \"recommended\": \"Windows only\"}]}";
@@ -151,11 +153,16 @@ impl AskAnswer {
     }
 }
 
-/// The answers as the agent reads them, one line per question.
-pub fn render_answers(answers: Option<&[AskAnswer]>) -> String {
+/// The answers as the agent reads them, one line per question of `ids`
+/// (a question with none was dismissed); [`DISMISSED`] when none came.
+pub fn render_answers(ids: &[String], answers: Option<&[AskAnswer]>) -> String {
     match answers {
-        Some(answers) => answers.iter().map(AskAnswer::line).collect::<Vec<_>>().join("\n"),
-        None => DISMISSED.to_owned(),
+        Some(answers) if !answers.is_empty() => ids
+            .iter()
+            .map(|id| answers.iter().find(|answer| answer.id == *id).map_or_else(|| format!("{id}: {UNANSWERED}"), AskAnswer::line))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => DISMISSED.to_owned(),
     }
 }
 
@@ -275,7 +282,10 @@ impl Tool for AskTool {
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
         match parse_questions(&args) {
-            Ok(questions) => util::ok(render_answers(cx.ui.ask(questions).as_deref())),
+            Ok(questions) => {
+                let ids: Vec<String> = questions.iter().map(|question| question.id.clone()).collect();
+                util::ok(render_answers(&ids, cx.ui.ask(questions).as_deref()))
+            },
             Err(message) => util::err(message),
         }
     }
@@ -387,6 +397,18 @@ mod tests {
         assert!(!out.is_error);
         assert_eq!(h.text(&out), "db: SQLite\nfeatures: auth, billing, \"say \\\"hi\\\"\"\nname: \"Swallow\"");
         assert_eq!(h.asked.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_dismissed_question_reads_as_unanswered_beside_the_answers() {
+        let mut h = Harness::new();
+        h.answers = Some(vec![AskAnswer { id: "store".into(), picked: vec!["SQLite".into()], typed: None }]);
+        let args = json!({ "questions": [
+            { "id": "name", "text": "What should the binary be called?" },
+            { "id": "store", "text": "Which store?", "options": ["JSON", "SQLite"] }
+        ] });
+        let out = AskTool.run(args, &h.cx());
+        assert_eq!(h.text(&out), format!("name: {UNANSWERED}\nstore: SQLite"));
     }
 
     #[test]

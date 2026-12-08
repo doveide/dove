@@ -698,6 +698,9 @@ pub struct AgentSession {
     outbox: Vec<AgentSessionEvent>,
     /// When each item was added, parallel to `items`.
     times: Vec<SystemTime>,
+    /// When each thinking item got its last words: its thought ends there,
+    /// not when the next item comes (after a stop that is your next message).
+    thought_ends: HashMap<ItemId, SystemTime>,
     /// A rewound message's text, for the composer to take.
     pending_composer_text: Option<String>,
     /// What the tool calls did to files, and the activity feed, kept in
@@ -844,6 +847,7 @@ impl AgentSession {
             changed: Vec::new(),
             outbox: Vec::new(),
             times: Vec::new(),
+            thought_ends: HashMap::new(),
             pending_composer_text: None,
             work: SessionWork::default(),
             flow: None,
@@ -1037,10 +1041,11 @@ impl AgentSession {
     }
 
     /// Worker `name`'s transcript for watching. The first time it is
-    /// watched with nothing received (it finished or was interrupted before
-    /// this session saw it, or the session was resumed), its saved
-    /// transcript is loaded in the background; live events that arrive
-    /// meanwhile follow it.
+    /// watched, its saved transcript is loaded in the background and put
+    /// before what arrived live: all of it when nothing did (it finished or
+    /// was interrupted before this session saw it), else the part before
+    /// the prompt the live part opens with (it was revived after dove
+    /// reopened, and only its work since shows live).
     pub fn watch_worker(&mut self, name: &Arc<str>, cx: &mut Context<Self>) -> Entity<AgentSession> {
         let ix = self.worker_index(name, cx);
         let session_id = self.session_id.clone();
@@ -1048,7 +1053,6 @@ impl AgentSession {
         let session = worker.session.clone();
         if !worker.asked
             && let Some(session_id) = session_id
-            && session.read(cx).items().is_empty()
         {
             worker.asked = true;
             let agent = name.clone();
@@ -1065,6 +1069,9 @@ impl AgentSession {
                         worker.replayed = replayed;
                         worker._load = None;
                     }
+                    // The task's chat draws its agents' work from it.
+                    this.outbox.push(AgentSessionEvent::FlockChanged);
+                    this.flush(cx);
                 });
             }));
         }
@@ -1116,12 +1123,23 @@ impl AgentSession {
         }
     }
 
-    /// A worker's saved transcript arrived: put it before whatever arrived
-    /// live meanwhile. True when it had items.
-    fn load_replay(&mut self, result: anyhow::Result<Vec<Item>>, cx: &mut Context<Self>) -> bool {
+    /// A worker's saved transcript arrived: put what of it isn't live
+    /// ([`saved_before_live`]) before whatever arrived live. True when it
+    /// was all of the transcript (nothing had arrived live).
+    fn load_replay(&mut self, result: anyhow::Result<Vec<(Item, i64)>>, cx: &mut Context<Self>) -> bool {
         let (items, replayed) = match result {
-            Ok(items) if items.is_empty() => return false,
-            Ok(items) => (items, true),
+            Ok(saved) => {
+                let saved: Vec<(Item, SystemTime)> = saved
+                    .into_iter()
+                    .map(|(item, at_ms)| (item, std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).unwrap_or_default())))
+                    .collect();
+                let live = !self.items.is_empty();
+                let items = saved_before_live(saved, &self.items);
+                if items.is_empty() {
+                    return false;
+                }
+                (items, !live)
+            }
             Err(err) => {
                 log::warn!("loading {}'s transcript failed: {err:#}", self.title());
                 let notice = Item::Notice {
@@ -1129,7 +1147,7 @@ impl AgentSession {
                     level: ItemNoticeLevel::Warning,
                     text: format!("Couldn't load {}'s saved transcript: {err:#}", self.title()),
                 };
-                (vec![notice], false)
+                (vec![(notice, SystemTime::now())], false)
             }
         };
         self.prepend_items(items);
@@ -1137,19 +1155,15 @@ impl AgentSession {
         replayed
     }
 
-    /// Put `items` before the transcript, reported as everything removed
-    /// and added again.
-    fn prepend_items(&mut self, items: Vec<Item>) {
+    /// Put `items` (each with when it was added) before the transcript,
+    /// reported as everything removed and added again.
+    fn prepend_items(&mut self, items: Vec<(Item, SystemTime)>) {
         let live = std::mem::take(&mut self.items);
         let times = std::mem::take(&mut self.times);
         let old_len = live.len();
         self.index.clear();
         self.work.clear();
-        let now = SystemTime::now();
-        for item in items {
-            self.push_item_at(item, now);
-        }
-        for (item, time) in live.into_iter().zip(times) {
+        for (item, time) in items.into_iter().chain(live.into_iter().zip(times)) {
             self.push_item_at(item, time);
         }
         if old_len > 0 {
@@ -1161,6 +1175,11 @@ impl AgentSession {
     /// When each item was added, parallel to [`Self::items`].
     pub fn times(&self) -> &[SystemTime] {
         &self.times
+    }
+
+    /// When thinking item `id` streamed its last words, live.
+    pub fn thought_end(&self, id: &ItemId) -> Option<SystemTime> {
+        self.thought_ends.get(id).copied()
     }
 
     /// The files the agent changed and read, where it is editing and what
@@ -1194,19 +1213,6 @@ impl AgentSession {
     /// When the running turn started, while one runs.
     pub fn turn_started(&self) -> Option<Instant> {
         self.turn_started
-    }
-
-    /// How long the tool call `id` took, or has been running so far.
-    pub fn tool_elapsed(&self, id: &str) -> Option<Duration> {
-        let ix = self.item_index(id)?;
-        let Item::Tool(call) = &self.items[ix] else {
-            return None;
-        };
-        call.duration.or_else(|| {
-            matches!(call.status, ToolStatus::Pending | ToolStatus::Running)
-                .then(|| self.tool_started.get(id).map(Instant::elapsed))
-                .flatten()
-        })
     }
 
     /// Waiting on the user: the backend says so or an approval is pending
@@ -1371,8 +1377,10 @@ impl AgentSession {
     /// the `Item::User`s in [`Self::items`]). When the agent confirms, that
     /// message and everything after it go (`ItemsRemoved`) and its text waits
     /// in [`Self::take_composer_text`]; otherwise a warning notice arrives.
-    pub fn rewind(&mut self, user_index: usize, cx: &mut Context<Self>) {
-        self.send_core(Command::Rewind { user_index });
+    /// `files_undone`: the files that part changed were put back, so the
+    /// agent isn't told they stay changed.
+    pub fn rewind(&mut self, user_index: usize, files_undone: bool, cx: &mut Context<Self>) {
+        self.send_core(Command::Rewind { user_index, files_undone });
         self.flush(cx);
     }
 
@@ -1795,6 +1803,9 @@ impl AgentSession {
                 Some(&ix) => match &mut self.items[ix] {
                     Item::Assistant { text, .. } | Item::Thinking { text, .. } => {
                         text.push_str(&delta);
+                        if let Item::Thinking { id, .. } = &self.items[ix] {
+                            self.thought_ends.insert(id.clone(), SystemTime::now());
+                        }
                         if ix < added_from {
                             self.mark_changed(ix, false);
                         }
@@ -2559,6 +2570,21 @@ const MESSAGE_CHARS: usize = 400;
 /// A tool's title or output line kept for the feed.
 const LINE_CHARS: usize = 120;
 
+/// What of a worker's saved transcript goes before the items that arrived
+/// live: all of it when none did. A worker started or revived while this
+/// session watched opens its live items with the prompt it got (its
+/// assignment, or "dove closed while you were working…"), which was saved
+/// before it was sent: the saved items before the last such prompt. None
+/// when the live items open with anything else (which part is live is
+/// unknown).
+fn saved_before_live(mut saved: Vec<(Item, SystemTime)>, live: &[Item]) -> Vec<(Item, SystemTime)> {
+    let Some(first) = live.first() else { return saved };
+    let Item::User { text: prompt, .. } = first else { return Vec::new() };
+    let cut = saved.iter().rposition(|(item, _)| matches!(item, Item::User { text, .. } if text == prompt)).unwrap_or(0);
+    saved.truncate(cut);
+    saved
+}
+
 /// The diff of the tool call at `ix`, if it is one and has one.
 fn tool_diff(items: &[Item], ix: usize) -> Option<&Diff> {
     match items.get(ix)? {
@@ -2829,7 +2855,7 @@ pub(crate) mod tests {
         let mut session = session();
         let events = apply(&mut session, vec![Event::ItemAdded(tool("t", ToolStatus::Pending))]);
         assert!(events.contains(&AgentSessionEvent::Activity));
-        assert!(session.tool_elapsed("t").is_some());
+        assert!(session.tool_started.contains_key("t"));
 
         // Output arriving while it runs is no activity.
         let events = apply(&mut session, vec![Event::ItemUpdated(tool("t", ToolStatus::Pending))]);
@@ -2838,7 +2864,6 @@ pub(crate) mod tests {
         let events = apply(&mut session, vec![Event::ItemUpdated(tool("t", ToolStatus::Done))]);
         assert!(events.contains(&AgentSessionEvent::Activity));
         assert!(session.tool_started.is_empty());
-        assert_eq!(session.tool_elapsed("t"), None);
     }
 
     #[test]
@@ -3766,7 +3791,8 @@ pub(crate) mod tests {
     fn a_replayed_transcript_goes_before_what_arrived_live() {
         let mut worker = session();
         apply(&mut worker, vec![Event::ItemAdded(assistant("live", "now"))]);
-        worker.prepend_items(vec![user("dove-user-0", "task"), assistant("dove-assistant-1", "before")]);
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        worker.prepend_items(vec![(user("dove-user-0", "task"), at), (assistant("dove-assistant-1", "before"), at)]);
         let events = std::mem::take(&mut worker.outbox);
         assert_eq!(
             events,
@@ -3777,6 +3803,29 @@ pub(crate) mod tests {
         // Deltas still find the live item.
         apply(&mut worker, vec![Event::TextDelta { id: "live".into(), delta: "!".into() }]);
         assert_eq!(text_of(&worker.items()[2]), "now!");
+    }
+
+    #[test]
+    fn a_revived_workers_saved_work_goes_before_its_live_part() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let revived = "dove closed while you were working, and has reopened";
+        let saved = vec![
+            (user("dove-u-1", "assignment"), at(1)),
+            (assistant("dove-a-2", "wrote a.rs"), at(2)),
+            (user("dove-u-3", revived), at(3)),
+            (assistant("dove-a-4", "wrote b.rs"), at(4)),
+            (user("dove-u-5", revived), at(5)),
+            (assistant("dove-a-6", "writing c.rs"), at(6)),
+        ];
+        // Nothing live yet: all of it, with its times.
+        assert_eq!(saved_before_live(saved.clone(), &[]), saved);
+        // Revived again: what came before the prompt the live part opens with.
+        let live = [user("dove-u-6.1", revived), assistant("dove-a-6.2", "writing c.rs")];
+        assert_eq!(saved_before_live(saved.clone(), &live), saved[..4]);
+        // Started in this session: all of it is live.
+        assert!(saved_before_live(saved.clone(), &[user("dove-u-1", "assignment")]).is_empty());
+        // Live items that don't open with a prompt: which part is live is unknown.
+        assert!(saved_before_live(saved, &[assistant("x", "now")]).is_empty());
     }
 
     #[test]

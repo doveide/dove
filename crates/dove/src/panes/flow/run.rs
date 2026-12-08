@@ -54,12 +54,28 @@ pub fn run_checked(program: &str, args: &[&str], cwd: Option<&Path>) -> Result<S
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
         let message = stderr.trim();
-        let message = if message.is_empty() { stdout.trim() } else { message };
-        // The last line says what went wrong; earlier ones are progress.
-        let message = message.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("failed");
-        return Err(anyhow!("{message}"));
+        return Err(anyhow!("{}", failure(if message.is_empty() { &stdout } else { &stderr })));
     }
     Ok(format!("{stdout}\n{stderr}"))
+}
+
+/// Lines of a failed command's message kept, at most.
+const FAILURE_LINES: usize = 8;
+
+/// What a failed command said, whole: git's reason comes before its last
+/// line ("Your local changes to … would be overwritten …" before
+/// "Aborting"). Progress redrawn with `\r` keeps only its last state, and
+/// hints and blank lines go; a long message keeps its end.
+fn failure(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.rsplit('\r').find(|part| !part.trim().is_empty()).unwrap_or_default().trim_end())
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("hint:"))
+        .collect();
+    if lines.is_empty() {
+        return "failed".into();
+    }
+    lines[lines.len().saturating_sub(FAILURE_LINES)..].join("\n")
 }
 
 /// `git -C root args…` (no optional locks, so a refresh never blocks a commit).
@@ -73,4 +89,24 @@ pub fn git(root: &Path, args: &[&str]) -> Result<String> {
 /// A git command that changes the repository.
 pub fn git_checked(root: &Path, args: &[&str]) -> Result<String> {
     run_checked("git", args, Some(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failure_keeps_gits_reason_not_only_its_last_line() {
+        let switch = "error: Your local changes to the following files would be overwritten by checkout:\n\tsrc/new_name.rs\nPlease commit your changes or stash them before you switch branches.\nAborting\n";
+        let message = failure(switch);
+        assert_eq!(message, switch.trim_end());
+        assert!(crate::shell::branches::is_blocked_by_changes(&message));
+
+        let fetch = "Receiving objects:  10%\rReceiving objects: 100%\nhint: try again\n\nfatal: could not read from remote\n";
+        assert_eq!(failure(fetch), "Receiving objects: 100%\nfatal: could not read from remote");
+
+        let long: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        assert_eq!(failure(&long).lines().collect::<Vec<_>>(), (13..=20).map(|n| format!("line {n}")).collect::<Vec<_>>());
+        assert_eq!(failure(" \n"), "failed");
+    }
 }

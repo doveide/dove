@@ -58,6 +58,9 @@ fn menus() -> Vec<Menu> {
         Item::action("Open Folder…", OpenFolder),
         Item::separator(),
         Item::action("Save", SaveFile),
+        Item::action("Save All", SaveAll),
+        Item::action("Revert File", RevertFile),
+        Item::action("Reload from Disk", ReloadFromDisk),
         Item::action("Close File", CloseFile),
     ];
     let mut help = vec![Item::action("Welcome", ShowFirstRun)];
@@ -97,6 +100,7 @@ fn menus() -> Vec<Menu> {
             Item::separator(),
             Item::action("Add Cursor Above", AddCursorAbove),
             Item::action("Add Cursor Below", AddCursorBelow),
+            Item::action("Add Next Occurrence", crate::panes::file::AddNextOccurrence),
         ]),
         Menu::new("View").items([
             Item::action("Command Palette…", CommandPalette),

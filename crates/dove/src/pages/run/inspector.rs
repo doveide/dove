@@ -1042,14 +1042,15 @@ impl RunPage {
                         .child(div().truncate().text_size(px(12.5)).text_color(t.text).child(line.message.clone()))
                         .child(div().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.blue).child(detail)),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| match &place {
-                    Some(place) => {
-                        let path = this.program.read(cx).resolve(&place.path);
-                        this.open_place(path, place.line, window, cx);
-                    }
-                    None => {
-                        this.level = super::LevelFilter::Warnings;
-                        this.show_output(OutputSource::Program, window, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let target = place.as_ref().and_then(|place| Some((this.program.read(cx).resolve(&place.path)?, place.line)));
+                    match target {
+                        Some((path, line)) => this.open_place(path, line, window, cx),
+                        // No place, or one whose file isn't here: the warnings in the output.
+                        None => {
+                            this.level = super::LevelFilter::Warnings;
+                            this.show_output(OutputSource::Program, window, cx);
+                        }
                     }
                 }))
         });

@@ -174,6 +174,28 @@ pub fn from_target(
     options: &dove_build::RunOptions,
     selection: &dove_build::Selection,
 ) -> Result<LaunchConfig, String> {
+    let mut config = target_config(project, options, selection)?;
+    if config.adapter != AdapterId::Delve {
+        let language = match project.system {
+            dove_build::System::Cargo => Language::Rust,
+            _ => Language::Cpp,
+        };
+        config.adapter = match adapter::preferred(language) {
+            Ok(command) => command.id,
+            Err(id) => id,
+        };
+    }
+    Ok(config)
+}
+
+/// [`from_target`] without looking for adapters: a native program gets
+/// lldb-dap (dove falls back to CodeLLDB when only that is installed). For
+/// a configuration to write into `launch.json` ([`entry_text`]).
+pub fn target_config(
+    project: &dove_build::Project,
+    options: &dove_build::RunOptions,
+    selection: &dove_build::Selection,
+) -> Result<LaunchConfig, String> {
     let target = options
         .target(selection)
         .ok_or_else(|| format!("{} builds no executable to debug", options.name))?;
@@ -181,15 +203,154 @@ pub fn from_target(
         return Ok(go_target(&project.root, &target.name, package));
     }
     let run = options.run_command(project, selection)?;
-    let language = match project.system {
-        dove_build::System::Cargo => Language::Rust,
-        _ => Language::Cpp,
+    Ok(native_target(&project.root, &target.name, run, AdapterId::LldbDap))
+}
+
+/// `config` as a `launch.json` configuration, indented as an item of
+/// `"configurations"`, with the paths in `root` written from
+/// `${workspaceFolder}`.
+pub fn entry_text(config: &LaunchConfig, root: &Path) -> String {
+    let quote = |text: &str| Value::String(text.to_owned()).to_string();
+    let path = |path: &Path| match path.strip_prefix(root) {
+        Ok(rest) if rest.as_os_str().is_empty() => "${workspaceFolder}".to_owned(),
+        Ok(_) => format!("${{workspaceFolder}}/{}", relative(root, path)),
+        Err(_) => path.to_string_lossy().into_owned(),
     };
-    let adapter = match adapter::preferred(language) {
-        Ok(command) => command.id,
-        Err(id) => id,
+    let request = match config.request {
+        RequestKind::Launch => "launch",
+        RequestKind::Attach => "attach",
     };
-    Ok(native_target(&project.root, &target.name, run, adapter))
+    let mut fields = vec![("name", quote(&config.name)), ("type", quote(launch_type(config.adapter))), ("request", quote(request))];
+    if let Some(program) = &config.program {
+        fields.push(("program", quote(&path(program))));
+    }
+    if let Some(mode) = &config.mode {
+        fields.push(("mode", quote(mode)));
+    }
+    fields.push(("args", json!(config.args).to_string()));
+    if let Some(cwd) = &config.cwd {
+        fields.push(("cwd", quote(&path(cwd))));
+    }
+    let body: Vec<String> = fields.iter().map(|(key, value)| format!("            \"{key}\": {value}")).collect();
+    format!("        {{\n{}\n        }}", body.join(",\n"))
+}
+
+/// The `launch.json` `type` that reads back as `adapter`.
+fn launch_type(adapter: AdapterId) -> &'static str {
+    match adapter {
+        AdapterId::LldbDap => "lldb-dap",
+        AdapterId::CodeLldb => "lldb",
+        AdapterId::Delve => "go",
+        AdapterId::Debugpy => "debugpy",
+        AdapterId::JsDebug => "pwa-node",
+        AdapterId::Netcoredbg => "coreclr",
+    }
+}
+
+/// `text` (a `launch.json`, comments and all) with `entry` added as the
+/// last of its `"configurations"`, and the line (from 0) `entry` starts
+/// on. `None` when it has no such list.
+pub fn add_entry(text: &str, entry: &str) -> Option<(String, usize)> {
+    let (close, last) = configurations_end(text)?;
+    // On a line of its own after what the list has (and the comments
+    // after that), a comma after the last configuration when it has none.
+    let after = text[..close].trim_end().len();
+    let mut out = String::with_capacity(text.len() + entry.len() + 8);
+    match last {
+        Some(end) if !text[..end].ends_with(',') => {
+            out.push_str(&text[..end]);
+            out.push(',');
+            out.push_str(&text[end..after]);
+        }
+        _ => out.push_str(&text[..after]),
+    }
+    out.push('\n');
+    let line = out.matches('\n').count();
+    out.push_str(entry);
+    if !text[after..close].contains('\n') {
+        // `[]` on one line: the `]` goes on the next.
+        out.push_str("\n    ");
+    }
+    out.push_str(&text[after..]);
+    Some((out, line))
+}
+
+/// Where the `]` closing the top level's `"configurations"` list is in
+/// `text`, and the end of the last thing in the list (`None` when it is
+/// empty). Strings and comments are skipped.
+fn configurations_end(text: &str) -> Option<(usize, Option<usize>)> {
+    let mut chars = text.char_indices().peekable();
+    let mut depth = 0usize;
+    let mut key = String::new();
+    let mut wants_list = false;
+    let mut list = None;
+    let mut last = None;
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '/') => {
+                for (_, skipped) in chars.by_ref() {
+                    if skipped == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            '/' if chars.peek().is_some_and(|(_, next)| *next == '*') => {
+                chars.next();
+                let mut previous = '\0';
+                for (_, skipped) in chars.by_ref() {
+                    if previous == '*' && skipped == '/' {
+                        break;
+                    }
+                    previous = skipped;
+                }
+                continue;
+            }
+            c if c.is_whitespace() => continue,
+            '"' => {
+                let mut string = String::new();
+                let mut end = text.len();
+                while let Some((quote_at, inside)) = chars.next() {
+                    match inside {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => {
+                            end = quote_at + 1;
+                            break;
+                        }
+                        _ => string.push(inside),
+                    }
+                }
+                wants_list = false;
+                if list.is_some() {
+                    last = Some(end);
+                } else if depth == 1 {
+                    key = string;
+                }
+                continue;
+            }
+            ':' => {
+                wants_list = list.is_none() && depth == 1 && key == "configurations";
+                continue;
+            }
+            '[' if wants_list => {
+                depth += 1;
+                list = Some(depth);
+                wants_list = false;
+                continue;
+            }
+            '[' | '{' => depth += 1,
+            ']' if list == Some(depth) => return Some((at, last)),
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        wants_list = false;
+        if list.is_some() {
+            last = Some(at + c.len_utf8());
+        }
+    }
+    None
 }
 
 fn go_target(root: &Path, name: &str, package: &str) -> LaunchConfig {
@@ -1002,5 +1163,47 @@ mod tests {
         let config = attach(&process);
         assert_eq!((config.adapter, config.request, config.pid), (AdapterId::Debugpy, RequestKind::Attach, Some(77)));
         assert_eq!(config.description, "attach to python3.12 (77)");
+    }
+
+    #[test]
+    fn a_written_configuration_reads_back_the_same() {
+        let root = Path::new("/work/shop");
+        let mut config = LaunchConfig::new("shop \"main\"".into(), AdapterId::LldbDap, RequestKind::Launch);
+        config.program = Some(root.join("target").join("debug").join("shop.exe"));
+        config.args = vec!["--port".into(), "8000".into()];
+        config.cwd = Some(root.to_path_buf());
+        let text = format!("{{\n    \"configurations\": [\n{}\n    ]\n}}\n", entry_text(&config, root));
+        assert!(text.contains("\"program\": \"${workspaceFolder}/target/debug/shop.exe\""), "{text}");
+        let read = parse(&text, &vars(root, None)).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!((&read[0].name, read[0].adapter, read[0].request), (&config.name, config.adapter, config.request));
+        assert_eq!((&read[0].program, &read[0].args, &read[0].cwd), (&config.program, &config.args, &config.cwd));
+        for adapter in AdapterId::ALL {
+            assert_eq!(AdapterId::from_type(launch_type(adapter)), Some(adapter));
+        }
+    }
+
+    #[test]
+    fn a_configuration_is_added_after_the_others() {
+        let root = Path::new("/work/shop");
+        let entry = |name: &str| {
+            let mut config = LaunchConfig::new(name.into(), AdapterId::LldbDap, RequestKind::Launch);
+            config.program = Some(root.join("app"));
+            entry_text(&config, root)
+        };
+        let names = |text: &str| parse(text, &vars(root, None)).unwrap().into_iter().map(|config| config.name).collect::<Vec<_>>();
+        // A comment after the last one: the comma goes after the
+        // configuration, not into the comment.
+        let text = format!("{{\n    // F5 debugs the first.\n    \"configurations\": [\n{}\n        // more to come\n    ]\n}}\n", entry("one"));
+        let (added, line) = add_entry(&text, &entry("two")).unwrap();
+        assert_eq!(names(&added), ["one", "two"]);
+        assert_eq!(added.lines().nth(line + 1), Some("            \"name\": \"two\","));
+        // A trailing comma already there.
+        let trailing = format!("{{\"configurations\": [\n{},\n    ]}}", entry("one"));
+        assert_eq!(names(&add_entry(&trailing, &entry("two")).unwrap().0), ["one", "two"]);
+        // An empty list, after the word in a string and in a comment.
+        let empty = "{\n    \"note\": \"\\\"configurations\\\": [\",\n    // \"configurations\": [\n    \"configurations\": []\n}\n";
+        assert_eq!(names(&add_entry(empty, &entry("one")).unwrap().0), ["one"]);
+        assert_eq!(add_entry("{}", &entry("one")), None);
     }
 }

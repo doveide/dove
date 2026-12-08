@@ -118,6 +118,13 @@ const BAR_ORDER: [DockPlacement; 4] = [
     DockPlacement::Bottom,
 ];
 
+/// Whether a split may add a block in `placement`: the editor area and the
+/// bottom panel, never a side panel (its column keeps the sidebar's width,
+/// so the blocks there squeeze into slivers).
+fn splits_in(placement: DockPlacement) -> bool {
+    matches!(placement, DockPlacement::Center | DockPlacement::Bottom)
+}
+
 /// Files opened in the centre of a fresh layout, first match wins.
 const STARTER_FILES: &[&str] = &[
     "src/main.rs",
@@ -145,6 +152,18 @@ pub fn notify(window: &mut Window, cx: &mut App, level: NoticeLevel, text: impl 
         let project = deps.project.clone();
         project.update(cx, |project, cx| project.push_notice(level, text, cx));
     }
+}
+
+/// An undo of an agent's changes removed `paths`: once the current update is
+/// done, their tabs close ([`Workspace::close_removed_files`]).
+pub(crate) fn close_removed(paths: Vec<PathBuf>, window: &mut Window, cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.close_removed_files(&paths, window, cx)).ok();
+    });
 }
 
 /// One tab group of the dock: a chip in the flight bar and a card in the nest.
@@ -204,6 +223,15 @@ fn panels_in(dock: &DockArea) -> Vec<Arc<dyn BasePanelView>> {
         .flat_map(|tree| tree.panels().collect::<Vec<_>>())
         .filter_map(|id| dock.panel(id).cloned())
         .collect()
+}
+
+/// The pane each tab group under `node` shows, into `shown`.
+fn shown_panels(node: &gpui_kit::component::dock::PaneNode, shown: &mut Vec<PanelId>) {
+    use gpui_kit::component::dock::PaneRef;
+    match node.kind() {
+        PaneRef::Split { children, .. } => children.iter().for_each(|child| shown_panels(child, shown)),
+        PaneRef::Tabs { panels, active_ix } => shown.extend(panels.get(active_ix).copied()),
+    }
 }
 
 /// Whether `panel` lets itself close now ([`Panel::confirm_close`]); one that
@@ -2219,6 +2247,9 @@ impl Workspace {
             return;
         }
         let id = panel.panel_id(cx);
+        // A pane for a side dock never joins the sidebar's or the agents
+        // panel's group, where it would cover them.
+        let target = target.or_else(|| self.side_target(placement, cx));
         let size = match placement {
             DockPlacement::Left => Some(tokens(cx).left_dock_width),
             DockPlacement::Right => Some(tokens(cx).right_dock_width),
@@ -2227,9 +2258,21 @@ impl Workspace {
         };
         let focus = panel.focus_handle(cx);
         self.dock_area.update(cx, |dock, cx| {
+            // Adding shows the pane in the region's first tab group before it
+            // moves to `target`; the group it leaves would then show its last
+            // tab rather than the one it showed. Each group shows it again.
+            let mut shown = Vec::new();
+            if target.is_some()
+                && let Some(tree) = dock.layout(placement)
+            {
+                shown_panels(tree.root(), &mut shown);
+            }
             dock.add_panel_view(panel, placement, size, window, cx);
             if let Some(target) = target {
                 dock.move_panel(id, target, window, cx);
+            }
+            for panel in shown {
+                dock.select_panel(panel, window, cx);
             }
             if placement != DockPlacement::Center {
                 dock.set_dock_collapsible(placement, true, window, cx);
@@ -2255,7 +2298,8 @@ impl Workspace {
 
     /// [`Self::remove_panel`] by id, for any kind of pane: out of whichever
     /// view and dock hold it, with any side dock it leaves empty, however
-    /// alone it was there. Nothing takes its place.
+    /// alone it was there. Nothing takes its place; the keys it had go to
+    /// the tab shown in its place, or the first pane left.
     pub(crate) fn remove_panel_id(&mut self, panel: PanelId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(kind) = self
             .views
@@ -2266,9 +2310,13 @@ impl Workspace {
         let Some(dock) = self.views.get(kind).map(|slot| slot.dock.clone()) else {
             return;
         };
+        let had_focus = dock.read(cx).panel(panel).is_some_and(|view| view.focus_handle(cx).contains_focused(window, cx));
         dock.update(cx, |dock, cx| remove_from_dock(dock, panel, window, cx));
         if views::emptied(kind, panels_in(dock.read(cx)).len()) == Emptied::Close {
             self.close_view(kind, window, cx);
+        } else if had_focus && dock == self.dock_area {
+            self.rebuild_blocks(cx);
+            self.refocus(window, cx);
         }
     }
 
@@ -2335,6 +2383,20 @@ impl Workspace {
             self.remove_panel(panel, window, cx);
         }
         self.recent.retain(|recent| !recent.starts_with(path));
+    }
+
+    /// An undo of an agent's changes removed `paths` (files it made): their
+    /// file panes close as a delete in the files block closes them, except
+    /// one holding unsaved edits, which stays with them.
+    pub(crate) fn close_removed_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths.iter().filter(|path| !path.exists()) {
+            for panel in self.file_panels_under(path, cx) {
+                if !panel.read(cx).is_dirty() {
+                    self.remove_panel(panel, window, cx);
+                }
+            }
+            self.recent.retain(|recent| recent != path);
+        }
     }
 
     /// Open `path` in the centre of the code view, or focus it if it is
@@ -2468,20 +2530,30 @@ impl Workspace {
     ) -> Entity<TerminalPanel> {
         self.enter_code(window, cx);
         let terminal = cx.new(|cx| TerminalPanel::new(self.deps(), cwd, window, cx));
-        let target = self
-            .active_terminal
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .and_then(|terminal| self.locate(PanelId::from(terminal.entity_id()), cx))
-            .filter(|(placement, _)| *placement == DockPlacement::Bottom)
-            .map(|(_, node)| InsertTarget::Tabs {
-                node,
-                ix: None,
-                activate: true,
-            });
+        let target = self.new_terminal_target(cx);
         self.active_terminal = Some(terminal.downgrade());
         self.add_panel(panel_handle(terminal.clone()), DockPlacement::Bottom, target, window, cx);
         terminal
+    }
+
+    /// Where a new terminal tab goes: in the bottom tab group of the last
+    /// active terminal (or the first one holding a terminal), right after
+    /// its last terminal, so terminals stay together before Problems and
+    /// Output. None (the bottom dock's own place) when none is there.
+    pub(crate) fn new_terminal_target(&self, cx: &App) -> Option<InsertTarget> {
+        let dock = self.dock_area.read(cx);
+        let is_terminal = |panel: &PanelId| dock.panel(*panel).is_some_and(|view| view.view().downcast::<TerminalPanel>().is_ok());
+        let active = self.active_terminal.as_ref().and_then(WeakEntity::upgrade).map(|terminal| PanelId::from(terminal.entity_id()));
+        let mut groups = Vec::new();
+        dock.layout(DockPlacement::Bottom)?.root().walk(&mut |node| {
+            if let PaneRef::Tabs { panels, .. } = node.kind()
+                && let Some(last) = panels.iter().rposition(&is_terminal)
+            {
+                groups.push((node.id(), last, active.is_some_and(|active| panels.contains(&active))));
+            }
+        });
+        let (node, last, _) = groups.iter().find(|(_, _, active)| *active).or(groups.first()).copied()?;
+        Some(InsertTarget::Tabs { node, ix: Some(last + 1), activate: true })
     }
 
     /// A terminal tab in the code view's bottom dock showing an agent's
@@ -2513,17 +2585,13 @@ impl Workspace {
 
     /// Split the focused pane: a file opens again beside its group, another
     /// editor tab splits off its group; anything else gets a new terminal
-    /// beside it.
+    /// beside it. The side panels (Files, Agents) are never split: from
+    /// them a new terminal opens beside the current file's group.
     fn split(&mut self, side: Placement, window: &mut Window, cx: &mut Context<Self>) {
         let anchor = self
             .focused_panel(window, cx)
             .map(|panel| panel.panel_id(cx))
-            .or_else(|| {
-                self.active_file
-                    .as_ref()
-                    .and_then(WeakEntity::upgrade)
-                    .map(|file| PanelId::from(file.entity_id()))
-            });
+            .or_else(|| self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| PanelId::from(file.entity_id())));
         if let Some(anchor) = anchor
             && self.can_split(anchor, cx)
         {
@@ -2533,9 +2601,17 @@ impl Workspace {
         self.split_beside(anchor, side, window, cx);
     }
 
-    /// Split the block holding `anchor` with a new terminal.
-    fn split_beside(&mut self, anchor: Option<PanelId>, side: Placement, window: &mut Window, cx: &mut Context<Self>) {
-        let located = anchor.and_then(|anchor| self.locate(anchor, cx));
+    /// Split the block holding `anchor` with a new terminal. Only the
+    /// editor area and the bottom panel split: with `anchor` elsewhere (a
+    /// side panel) or none, the current file's group does, else the
+    /// terminal opens as an editor tab.
+    pub(crate) fn split_beside(&mut self, anchor: Option<PanelId>, side: Placement, window: &mut Window, cx: &mut Context<Self>) {
+        let file = self.active_file.as_ref().and_then(WeakEntity::upgrade).map(|file| PanelId::from(file.entity_id()));
+        let located = [anchor, file]
+            .into_iter()
+            .flatten()
+            .filter_map(|panel| self.locate(panel, cx))
+            .find(|(placement, _)| splits_in(*placement));
         let terminal = self.new_terminal_panel(window, cx);
         self.active_terminal = Some(terminal.downgrade());
         match located {
@@ -3688,6 +3764,26 @@ impl Render for Workspace {
                 // Reached only when no file pane has focus: save the last active one.
                 if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
                     file.update(cx, |file, cx| file.save(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveAll, window, cx| {
+                let dirty: Vec<Entity<FilePanel>> = panels_in(this.views.code().dock.read(cx))
+                    .into_iter()
+                    .filter_map(|panel| panel.view().downcast::<FilePanel>().ok())
+                    .filter(|file| file.read(cx).is_dirty())
+                    .collect();
+                for file in dirty {
+                    file.update(cx, |file, cx| file.save(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevertFile, window, cx| {
+                if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                    file.update(cx, |file, cx| file.revert(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ReloadFromDisk, window, cx| {
+                if let Some(file) = this.active_file.as_ref().and_then(WeakEntity::upgrade) {
+                    file.update(cx, |file, cx| file.reload_from_disk(window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| {

@@ -68,6 +68,8 @@ pub struct SideState {
     /// Making a branch: its name, and the commit it starts from.
     pub new_branch: Option<Option<String>>,
     pub new_branch_name: Entity<InputState>,
+    /// Why git refused the name last tried, until it is edited.
+    pub new_branch_error: Option<SharedString>,
     pub filter: Entity<InputState>,
     pub filtering: bool,
     pub prs: Prs,
@@ -94,6 +96,7 @@ impl SideState {
             branch_query: cx.new(|cx| InputState::new(window, cx).placeholder("Find a branch")),
             new_branch: None,
             new_branch_name: cx.new(|cx| InputState::new(window, cx).placeholder("Name the branch")),
+            new_branch_error: None,
             filter: cx.new(|cx| InputState::new(window, cx).placeholder("Filter commits")),
             filtering: false,
             prs: Prs::NotRead,
@@ -548,14 +551,19 @@ impl ChangesPage {
         .detach();
     }
 
-    /// Fetched 4 min ago · Fetch.
+    /// Fetched 4 min ago · Fetch. A fetch that failed says so; with no
+    /// remote there is nothing to fetch.
     fn render_fetch_footer(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let fetched = self.snapshot.as_ref().and_then(|snapshot| snapshot.fetched);
+        let remote = self.snapshot.as_ref().is_none_or(|snapshot| snapshot.remote);
         let words = if self.side.fetching {
             "Fetching\u{2026}".to_string()
+        } else if !remote {
+            "No remote to fetch from".into()
         } else {
             match fetched {
-                Some(when) => format!("Fetched {}", model::ago(Self::seconds_since(when))),
+                Some(fetch) if fetch.ok => format!("Fetched {}", model::ago(Self::seconds_since(fetch.at))),
+                Some(fetch) => format!("Fetch failed {}", model::ago(Self::seconds_since(fetch.at))),
                 None => "Never fetched".into(),
             }
         };
@@ -570,19 +578,21 @@ impl ChangesPage {
             .border_t_1()
             .border_color(t.veil(0x0f))
             .child(div().flex_1().text_size(px(11.5)).text_color(t.text_muted).child(words))
-            .child(
-                div()
-                    .id("changes-fetch")
-                    .control(accesskit::Role::Button, "Fetch", t)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .cursor_pointer()
-                    .hover(|this| this.opacity(0.8))
-                    .on_click(cx.listener(|this, _, window, cx| this.fetch(window, cx)))
-                    .child(Icon::new(IconName::RefreshCw).size(px(15.)).text_color(t.text_secondary))
-                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Fetch")),
-            )
+            .when(remote, |this| {
+                this.child(
+                    div()
+                        .id("changes-fetch")
+                        .control(accesskit::Role::Button, "Fetch", t)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .hover(|this| this.opacity(0.8))
+                        .on_click(cx.listener(|this, _, window, cx| this.fetch(window, cx)))
+                        .child(Icon::new(IconName::RefreshCw).size(px(15.)).text_color(t.text_secondary))
+                        .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Fetch")),
+                )
+            })
     }
 
     pub(super) fn fetch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -650,7 +660,18 @@ impl ChangesPage {
     fn render_branches(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let making = self.side.new_branch.clone();
         let input = if making.is_some() { &self.side.new_branch_name } else { &self.side.branch_query };
-        let top = div()
+        // Why the name typed can't be made, said under the field as it is
+        // typed (or as git said it, once tried).
+        let (problem, can_make) = match &making {
+            Some(_) => {
+                let name = self.side.new_branch_name.read(cx).value().trim().to_string();
+                let problem = if name.is_empty() { None } else { self.new_branch_problem(&name) };
+                let can_make = !name.is_empty() && problem.is_none();
+                (problem.or_else(|| self.side.new_branch_error.clone()), can_make)
+            }
+            None => (None, false),
+        };
+        let field = div()
             .flex()
             .flex_none()
             .items_center()
@@ -666,20 +687,25 @@ impl ChangesPage {
                     .px(px(10.))
                     .gap(px(7.))
                     .rounded(px(7.))
+                    .when(problem.is_some(), |this| this.border_color(t.red))
                     .child(Icon::new(if making.is_some() { IconName::GitBranch } else { IconName::Search }).size(px(14.)).text_color(t.text_muted))
                     .child(div().flex_1().child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5)))),
             )
             .child(match making {
-                Some(_) => Btn::new("changes-branch-make", "Make").primary().on_click(cx.listener(|this, _, window, cx| this.make_branch(window, cx))).into_any_element(),
+                Some(_) => Btn::new("changes-branch-make", "Make").primary().disabled(!can_make).on_click(cx.listener(|this, _, window, cx| this.make_branch(window, cx))).into_any_element(),
                 None => Btn::new("changes-branch-new", "New")
                     .icon(IconName::Plus)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.side.new_branch = Some(None);
+                        this.side.new_branch_error = None;
                         this.side.new_branch_name.update(cx, |input, cx| input.focus(window, cx));
                         cx.notify();
                     }))
                     .into_any_element(),
             });
+        let top = div().flex().flex_col().flex_none().child(field).when_some(problem, |this, problem| {
+            this.child(div().id("changes-branch-problem").control(accesskit::Role::Label, problem.clone(), t).pl(px(16.)).pr(px(10.)).pb(px(4.)).text_size(px(11.5)).text_color(t.red).child(problem))
+        });
         let branches = match &self.side.branches {
             None => return div().flex().flex_col().flex_1().child(top).into_any_element(),
             Some(Err(error)) => return div().flex().flex_col().flex_1().child(top).child(div().p(px(14.)).text_size(px(12.)).text_color(t.text_muted).child(error.clone())).into_any_element(),
@@ -714,7 +740,8 @@ impl ChangesPage {
                 let (name, delete, compare) = (branch.name.clone(), branch.name.clone(), branch.name.clone());
                 let merged = branch.merged;
                 list = list.child(
-                    branch_row(("changes-branch-local", ix), IconName::GitBranch, &branch.name, note, false, t)
+                    // Hovered, its buttons take the note's place, so the name keeps its room.
+                    branch_row(("changes-branch-local", ix), IconName::GitBranch, &branch.name, if hovered { String::new() } else { note }, false, t)
                         .when(hovered, |this| this.bg(t.veil(0x0d)))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             if *hovered {
@@ -725,14 +752,24 @@ impl ChangesPage {
                             cx.notify();
                         }))
                         .when(hovered, |this| {
-                            this.child(div().flex().gap(px(6.)).child(Btn::new(("changes-branch-compare", ix), "Compare").on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx)))).when(merged, |this| {
-                                this.child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(move |this, _, window, cx| {
-                                    let name = delete.clone();
-                                    this.side.branches = None;
-                                    this.run_git("Deleting the branch", move |root| dove_git::sync::delete_branch(&root, &name), report, window, cx)
-                                })))
-                            })
-                            .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)))))
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .gap(px(6.))
+                                    .child(Btn::new(("changes-branch-compare", ix), "Compare").on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx))))
+                                    // A merged branch goes at once; one whose work is merged nowhere asks first.
+                                    .child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                        let name = delete.clone();
+                                        if merged {
+                                            this.run_git("Deleting the branch", move |root| dove_git::sync::delete_branch(&root, &name), report, window, cx)
+                                        } else {
+                                            this.dialog = Some(super::Dialog::DeleteBranch { name, at: point(event.position().x - px(280.), event.position().y + px(14.)) });
+                                            cx.notify();
+                                        }
+                                    })))
+                                    .child(Btn::new(("changes-branch-switch", ix), "Switch").on_click(cx.listener(move |this, _, window, cx| this.switch_branch(name.clone(), false, window, cx)))),
+                            )
                         }),
                 );
             }
@@ -764,6 +801,17 @@ impl ChangesPage {
         self.side.branches = None;
     }
 
+    /// Git's state moved: read the branches again, the list shown keeping
+    /// its place until then (or on the next look at Branches).
+    pub(super) fn refresh_branches(&mut self, cx: &mut Context<Self>) {
+        self.side.branches_task = None;
+        if self.side.tab == Tab::Branches {
+            self.read_branches(cx);
+        } else {
+            self.side.branches = None;
+        }
+    }
+
     pub(super) fn read_branches(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         if self.side.branches_task.is_some() {
@@ -785,14 +833,39 @@ impl ChangesPage {
         self.ask_switch(name, remote, false, window, cx);
     }
 
-    /// Make the branch named in the field (from the commit asked for).
+    /// Why `name` can't be made into a branch: its form, or a branch has it.
+    fn new_branch_problem(&self, name: &str) -> Option<SharedString> {
+        if matches!(&self.side.branches, Some(Ok(branches)) if branches.local.iter().any(|branch| branch.name == name)) {
+            return Some(format!("There's already a branch named {name}.").into());
+        }
+        dove_git::sync::branch_name_problem(name).map(SharedString::from)
+    }
+
+    /// Make the branch named in the field (from the commit asked for). A
+    /// name that can't be made keeps the field open with it and says why.
     pub(super) fn make_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(start) = self.side.new_branch.clone() else { return };
-        let name = self.side.new_branch_name.read(cx).value().to_string();
-        self.side.new_branch = None;
-        self.side.branches = None;
-        self.side.new_branch_name.update(cx, |input, cx| input.set_value("", window, cx));
-        self.run_git("Making the branch", move |root| dove_git::sync::create_branch(&root, &name, start.as_deref()), report, window, cx);
+        let name = self.side.new_branch_name.read(cx).value().trim().to_string();
+        if name.is_empty() || self.new_branch_problem(&name).is_some() {
+            return;
+        }
+        self.run_git(
+            "Making the branch",
+            move |root| dove_git::sync::create_branch(&root, &name, start.as_deref()),
+            |this, result, window, cx| match result {
+                Ok(()) => {
+                    this.side.new_branch = None;
+                    this.side.new_branch_error = None;
+                    this.side.new_branch_name.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                Err(error) => {
+                    this.side.new_branch_error = Some(format!("{error:#}").into());
+                    this.side.new_branch_name.update(cx, |input, cx| input.focus(window, cx));
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn render_prs_tab(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
@@ -1157,8 +1230,8 @@ impl ChangesPage {
         .detach();
     }
 
-    /// Put back what "Undo changes…" threw away.
-    fn bring_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Put back what "Undo changes…", "Undo hunk" or "Undo line" threw away.
+    pub(super) fn bring_back(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         if ix >= self.undone.len() {
             return;

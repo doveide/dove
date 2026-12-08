@@ -183,6 +183,33 @@ pub(crate) fn move_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path)
     Ok(plan)
 }
 
+/// Where each of `paths` goes when copied into `folder` (`from`, `to`): its
+/// own name there, or [`copy_path`]'s when that is taken (so a paste into
+/// the item's own folder makes `name copy`); or why it can't be copied: a
+/// folder into itself or one of its own folders. `exists` says which paths
+/// are taken.
+pub(crate) fn copy_plan(
+    paths: &[PathBuf],
+    folder: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> Vec<(PathBuf, Result<PathBuf, String>)> {
+    let mut taken: Vec<PathBuf> = Vec::new();
+    paths
+        .iter()
+        .filter_map(|path| {
+            let name = path.file_name()?;
+            if folder.starts_with(path) {
+                return Some((path.clone(), Err(format!("{} can't go into itself.", name.to_string_lossy()))));
+            }
+            let to = folder.join(name);
+            let free = |candidate: &Path| !exists(candidate) && !taken.iter().any(|taken| taken == candidate);
+            let to = if free(&to) { to } else { copy_path(&to, path.is_dir(), |candidate| !free(candidate)) };
+            taken.push(to.clone());
+            Some((path.clone(), Ok(to)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +248,27 @@ mod tests {
         assert!(move_plan(std::slice::from_ref(&a), &tests, |path| path == taken).unwrap_err().contains("already has a.rs"));
         let other = root.join("x").join("a.rs");
         assert!(move_plan(&[a, other], &tests, none).is_err());
+    }
+
+    #[test]
+    fn a_paste_takes_a_copy_name_when_the_name_is_taken_and_never_goes_into_itself() {
+        let root = Path::new(r"C:\work\app");
+        let (src, docs) = (root.join("src"), root.join("docs"));
+        let (main, notes) = (src.join("main.rs"), docs.join("main.rs"));
+        let on_disk = [main.clone(), notes.clone(), src.clone(), docs.clone()];
+        let exists = |path: &Path| on_disk.iter().any(|known| known == path);
+        // Into its own folder: a copy beside it.
+        assert_eq!(copy_plan(std::slice::from_ref(&main), &src, exists), vec![(main.clone(), Ok(src.join("main copy.rs")))]);
+        // Two items of the same name: the second takes the next free name.
+        let both = copy_plan(&[main.clone(), notes.clone()], &root.join("out"), exists);
+        assert_eq!(both[0].1, Ok(root.join("out").join("main.rs")));
+        assert_eq!(both[1].1, Ok(root.join("out").join("main copy.rs")));
+        // A folder into itself or below itself would copy forever.
+        let looped = copy_plan(std::slice::from_ref(&src), &src.join("deep"), exists);
+        assert_eq!(looped, vec![(src.clone(), Err("src can't go into itself.".into()))]);
+        assert!(copy_plan(std::slice::from_ref(&src), &src, exists)[0].1.is_err());
+        // A sibling with a longer name is no loop.
+        assert_eq!(copy_plan(std::slice::from_ref(&src), &root.join("srcs"), exists)[0].1, Ok(root.join("srcs").join("src")));
     }
 
     #[test]

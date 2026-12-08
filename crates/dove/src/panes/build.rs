@@ -711,6 +711,25 @@ pub fn build_for_run(root: PathBuf, cx: &mut App) -> Result<u64, String> {
     })
 }
 
+/// Build the whole project in `root`, in the selected configuration, for a
+/// program of launch.json: the run's id, `None` when the folder has no
+/// build system (nothing to build first), or why it can't now.
+pub fn build_project(root: PathBuf, cx: &mut App) -> Result<Option<u64>, String> {
+    builds(cx).update(cx, |builds, cx| {
+        let targets = builds
+            .targets
+            .as_ref()
+            .filter(|targets| targets.root == root)
+            .ok_or("Still reading what the project builds")?;
+        if targets.project.is_none() {
+            return Ok(None);
+        }
+        let scope = targets.scope(false);
+        builds.start(Job::Build, root, scope, cx);
+        Ok(Some(builds.runs))
+    })
+}
+
 /// How to start the selected run target once it is built.
 pub fn run_command(cx: &App) -> Result<RunCommand, String> {
     let targets = read_builds(cx)

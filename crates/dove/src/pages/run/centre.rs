@@ -9,7 +9,7 @@ use std::{collections::VecDeque, ops::Range, path::PathBuf, rc::Rc};
 use dove_build::{Diagnostic, Severity};
 use dove_tests::tree::State;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, input::Input, v_flex};
+use gpui_kit::component::{Icon, h_flex, input::Input, tooltip::{ManagedTooltipExt as _, Tooltip}, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -36,6 +36,9 @@ use crate::{
 
 /// A row of the program's log.
 const LOG_ROW: f32 = 21.;
+/// Over a backtrace's place in Rust's own library when its sources aren't
+/// installed.
+const STD_SOURCE_MISSING: &str = "Rust's own source isn't installed. `rustup component add rust-src` adds it.";
 
 impl RunPage {
     pub(crate) fn render_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -873,19 +876,20 @@ impl RunPage {
         };
         let place = line.place.clone().map(|place| {
             let label = place.label();
-            div()
-                .id(("log-place", ix))
-                .control(accesskit::Role::Link, format!("Open {label}"), t)
-                .flex_none()
-                .font_family(t.mono_font.clone())
-                .text_size(px(11.5))
-                .text_color(t.blue)
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let path = this.program.read(cx).resolve(&place.path);
-                    this.open_place(path, place.line, window, cx);
-                }))
+            let text = div().id(("log-place", ix)).flex_none().font_family(t.mono_font.clone()).text_size(px(11.5));
+            match self.program.read(cx).resolve(&place.path) {
+                Some(path) => text
+                    .control(accesskit::Role::Link, format!("Open {label}"), t)
+                    .text_color(t.blue)
+                    .cursor_pointer()
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_place(path.clone(), place.line, window, cx))),
+                // Rust's own library without its sources here: nothing to open.
+                None => text
+                    .text_color(t.text_muted)
+                    .child(label)
+                    .managed_tooltip(|window, cx| Tooltip::new(STD_SOURCE_MISSING).build(window, cx)),
+            }
         });
         // A record has its time, level and target; plain output (a panic,
         // its backtrace, println!) is just its text.
@@ -943,11 +947,11 @@ impl RunPage {
             let message = if panic.message.is_empty() { "it panicked".to_owned() } else { panic.message.to_string() };
             format!("A panic in {} line {}: {message}.", panic.place.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), panic.place.line)
         });
-        let open = panic.as_ref().map(|panic| {
-            let (path, line) = (program.resolve(&panic.place.path), panic.place.line);
-            Btn::new("crash-open", format!("Open {}", panic.place.label())).on_click(cx.listener(move |this, _, window, cx| {
+        let open = panic.as_ref().and_then(|panic| {
+            let (path, line) = (program.resolve(&panic.place.path)?, panic.place.line);
+            Some(Btn::new("crash-open", format!("Open {}", panic.place.label())).on_click(cx.listener(move |this, _, window, cx| {
                 this.open_place(path.clone(), line, window, cx)
-            }))
+            })))
         });
         let red = t.red;
         div()

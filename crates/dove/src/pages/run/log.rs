@@ -257,6 +257,15 @@ const SOURCE_EXTENSIONS: &[&str] = &[
     "swift", "rb", "php", "zig", "lua",
 ];
 
+/// `library/std/src/panicking.rs` of `/rustc/<commit>/library/std/src/panicking.rs`:
+/// a place in Rust's own library, as backtraces name it (Windows ones with
+/// `\` after the commit), relative to the toolchain's Rust sources.
+pub fn rust_library_part(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let (_commit, rest) = text.strip_prefix("/rustc/")?.split_once('/')?;
+    rest.starts_with("library/").then(|| rest.split('/').collect())
+}
+
 /// Where a Rust panic happened, from its first line: `thread 'main'
 /// panicked at crates/dove-git/src/gutter.rs:88:5:` (or the older
 /// `panicked at 'message', src/main.rs:4:5`), and the thread.
@@ -485,5 +494,15 @@ mod tests {
         log.clear();
         assert!(log.lines().is_empty());
         assert!(!log.read(4, later.iter().copied(), "x"), "lines read before Clear stay read");
+    }
+
+    #[test]
+    fn a_backtrace_place_in_std_is_a_part_of_rusts_own_library() {
+        let part = |path: &str| rust_library_part(Path::new(path));
+        assert_eq!(part("/rustc/90b35a6239c3d8bdabc530a6a0816f7ff89a0aaf/library/std/src/panicking.rs"), Some(PathBuf::from("library/std/src/panicking.rs")));
+        assert_eq!(part(r"/rustc/90b35a6239c/library\core\src\panicking.rs"), Some(PathBuf::from("library/core/src/panicking.rs")));
+        assert_eq!(part("src/main.rs"), None);
+        assert_eq!(part("/home/me/rustc/abc/library/x.rs"), None);
+        assert_eq!(part("/rustc/abc/src/tools/x.rs"), None);
     }
 }

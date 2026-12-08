@@ -73,6 +73,14 @@ fn verb(role: Role) -> &'static str {
     }
 }
 
+/// A step's name for screen readers: "Step 5: Parser, write src/parse.rs
+/// only, done" (`who`: the agent or role on it; `standing`: how it stands).
+fn step_name(ix: usize, who: Option<&str>, text: &str, standing: &str) -> String {
+    let text = text.trim().trim_end_matches(['.', ',', ';']);
+    let parts: Vec<&str> = [who.unwrap_or_default(), text, standing].into_iter().filter(|part| !part.is_empty()).collect();
+    format!("Step {}: {}", ix + 1, parts.join(", "))
+}
+
 /// How agent `agent`'s step stands: it waits on you, has lines you haven't
 /// kept, is paused (`held`), works, is done (with what it changed), or
 /// waits for another.
@@ -125,6 +133,18 @@ struct StepView {
     finished: bool,
 }
 
+impl StepView {
+    /// Who is on the step: its agent by the name its lead gave it
+    /// ("Parser"), else the role that takes it ("Tester").
+    fn who(&self) -> Option<SharedString> {
+        match (&self.agent, self.role) {
+            (Some(agent), _) => Some(SharedString::from(agent.to_string())),
+            (None, Some(role)) => Some(SharedString::new_static(role.label())),
+            (None, None) => None,
+        }
+    }
+}
+
 impl TaskView {
     /// The plan's steps as drawn, with how each stands.
     fn plan_steps(&self, cx: &mut App) -> Vec<StepView> {
@@ -161,7 +181,7 @@ impl TaskView {
                 };
                 let request = approval_of(session.approvals(), agent).cloned();
                 let to_keep = tasks::lines_to_keep(set, &agent.id);
-                let (added, removed) = agent_changes(session, agent);
+                let (added, removed) = agent_changes(session, agent, cx);
                 let held = paused.holds(&agent.name);
                 let standing = standing(agent, agents, request.is_some(), held, to_keep, (added, removed), waits_on);
                 let ran = matches!(agent.status, Status::Working)
@@ -294,12 +314,15 @@ impl TaskView {
                 PlanStatus::Pending => Icon::new(IconName::Circle).size(px(14.)).text_color(t.text_faint).into_any_element(),
             },
         };
-        let (title, title_color) = match step.role {
-            Some(role) => (SharedString::from(role.label()), t.text),
+        // An agent's step goes by the name its lead gave it ("Parser"),
+        // its mark saying its role; a role's step not started by the role.
+        let who = step.who();
+        let (title, title_color) = match &who {
+            Some(who) => (who.clone(), t.text),
             None => (SharedString::from(step.row.text.clone()), if step.row.status == PlanStatus::Done { t.text_secondary } else { t.text }),
         };
         let label = step.standing.label();
-        let name = if label.is_empty() { format!("Step {}: {}", ix + 1, step.row.text) } else { format!("Step {}: {}, {label}", ix + 1, step.row.text) };
+        let name = step_name(ix, who.as_deref(), &step.row.text, &label);
         let status = match &step.standing {
             Standing::NeedsYou => h_flex()
                 .flex_none()
@@ -318,30 +341,29 @@ impl TaskView {
                 .child(SharedString::from(label))
                 .into_any_element(),
         };
-        // Hovered, the ⋯ is drawn over the status's end (33355: 3px past
-        // its right edge, 5px above its top); the status stays.
+        // Hovered, the ⋯ follows the status, so neither covers the other
+        // (the design's 33355 drew it over the status's end, where "working"
+        // showed through it). Its negative margin keeps the line's height.
         let status = if hovered || menu_open {
             let more_bounds = self.step_more_bounds.clone();
             let more = div()
                 .id(("plan-step-more", ix))
                 .control(accesskit::Role::Button, format!("More for step {}", ix + 1), t)
-                .absolute()
-                .right(px(-3.))
-                .top(px(-5.))
+                .relative()
+                .flex_none()
+                .my(px(-3.))
                 .py(px(3.))
                 .px(px(6.))
                 .rounded(px(6.))
                 .bg(t.veil(0x1a))
                 .cursor_pointer()
                 .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
-                // Pinned to the corner: a block's absolute child with no
-                // insets would sit under the icon, 18px low.
                 .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.open_step_menu(ix, window, cx);
                 }));
-            div().relative().flex_none().child(status).child(more).into_any_element()
+            h_flex().flex_none().gap(px(6.)).child(status).child(more).into_any_element()
         } else {
             status
         };
@@ -433,6 +455,11 @@ impl TaskView {
         if let Some(card) = crate::approvals::card(&self.session, approval, at, cx) {
             return card;
         }
+        // An `ask` question: its own card (cell 200065), with a field for a
+        // written answer.
+        if let Some(card) = crate::approvals::ask_card(&self.session, approval, cx) {
+            return card;
+        }
         // A guard's pause: its own card.
         if approval.options.iter().any(|option| option.id.as_ref() == dove_agents::GUARD_CHANGE) {
             return self.render_guard_pause(approval, t, cx);
@@ -448,7 +475,7 @@ impl TaskView {
         };
         let who = if standalone {
             match parts.agent.as_deref().and_then(|name| tasks::find_agent(self.session.read(cx).subagents(), name)) {
-                Some(agent) => format!("{} {}", tasks::agent_role(agent).label(), parts.verb),
+                Some(agent) => format!("{} {}", agent.name, parts.verb),
                 None => format!("AI {}", parts.verb),
             }
         } else {
@@ -547,8 +574,8 @@ impl TaskView {
             .unwrap_or_else(|| approval.title.to_string());
         let who = tasks::request_parts(&approval.title, None)
             .agent
-            .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| tasks::agent_role(agent).label()))
-            .unwrap_or("AI");
+            .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| agent.name.clone()))
+            .unwrap_or_else(|| tasks::LEAD_NAME.to_owned());
         let button = |option: &str, label: &'static str, primary: bool| {
             approval.options.iter().any(|known| known.id.as_ref() == option).then(|| {
                 let (session, id, option): (Entity<AgentSession>, Arc<str>, Arc<str>) = (self.session.clone(), approval.id.clone(), option.into());
@@ -580,7 +607,7 @@ impl TaskView {
                             .child(SharedString::from(format!("Paused: {what}"))),
                     )
                     .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(who)),
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(who))),
             )
             .children(approval.detail.clone().map(|detail| {
                 div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(SharedString::from(detail))
@@ -618,7 +645,7 @@ impl TaskView {
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.yellow)
-                        .child(SharedString::from(format!("{} needs you", step.role.unwrap_or(Role::Worker).label()))),
+                        .child(SharedString::from(format!("{} needs you", step.who().unwrap_or(SharedString::new_static(Role::Worker.label()))))),
                 )
                 .into_any_element(),
             (None, Some(step)) => {
@@ -640,7 +667,7 @@ impl TaskView {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
-                            .child(SharedString::from(format!("{} {activity}", role.label()))),
+                            .child(SharedString::from(format!("{} {activity}", step.who().unwrap_or(SharedString::new_static(role.label()))))),
                     )
                     .into_any_element()
             }
@@ -694,7 +721,7 @@ impl TaskView {
         let Some(step) = steps.into_iter().nth(ix) else { return };
         let session = self.session.clone();
         let role = step.role.unwrap_or(Role::Ai);
-        let label = step.role.map_or_else(|| "AI".to_string(), |role| role.label().to_string());
+        let label = step.who().map_or_else(|| tasks::LEAD_NAME.to_string(), |who| who.to_string());
         let mut items = vec![MenuItem::role_header(role, label.clone(), Some(format!("step {} of {count}", ix + 1).into()))];
         let text = step.row.text.clone();
         if let Some(agent) = step.agent.clone() {
@@ -817,17 +844,31 @@ fn progress_bar(done: f32, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
-/// Lines `agent` added and removed over its edits.
-fn agent_changes(session: &AgentSession, agent: &Subagent) -> (usize, usize) {
-    session
+/// Lines `agent` added and removed over its edits: as they came in, else
+/// (a reopened task, whose agents' edits don't come back) over the edits
+/// of its saved transcript.
+fn agent_changes(session: &AgentSession, agent: &Subagent, cx: &App) -> (usize, usize) {
+    let sum = |(added, removed): (usize, usize), (a, r): (usize, usize)| (added + a, removed + r);
+    let live = session
         .worker_edits()
         .iter()
         .filter(|edit| edit.agent == agent.id || *edit.agent == *agent.name)
         .filter_map(|edit| edit.call.diff.as_ref())
-        .fold((0, 0), |(added, removed), diff| {
-            let (a, r) = crate::changes::edits::line_counts(diff.old_text.as_deref(), &diff.new_text);
-            (added + a, removed + r)
+        .map(|diff| crate::changes::edits::line_counts(diff.old_text.as_deref(), &diff.new_text))
+        .fold((0, 0), sum);
+    if live != (0, 0) {
+        return live;
+    }
+    let Some(worker) = session.worker_session(&agent.name) else { return live };
+    worker
+        .read(cx)
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            dove_agents::Item::Tool(call) if call.status == ToolStatus::Done => super::steps::call_counts(call),
+            _ => None,
         })
+        .fold((0, 0), sum)
 }
 
 /// What a working agent last ran: "ran cargo test · 12 passed". A call
@@ -869,7 +910,7 @@ pub(super) fn run_outcome(output: &str, status: ToolStatus) -> String {
 mod tests {
     use dove_agents::{Status, ToolStatus};
 
-    use super::{Standing, run_outcome, standing};
+    use super::{Standing, run_outcome, standing, step_name};
     use crate::kit::Role;
 
     fn agent(id: &str, kind: &str, status: Status) -> dove_agents::Subagent {
@@ -902,6 +943,12 @@ mod tests {
         assert_eq!(standing(&tester, &all, false, false, 0, (0, 0), Some(Role::Worker)).label(), "after Worker");
         let done = agent("Worker1", "worker", Status::Done);
         assert_eq!(standing(&done, &all, false, true, 0, (18, 2), None).label(), "done · +18 −2", "a finished step isn't paused");
+    }
+
+    #[test]
+    fn a_step_is_named_by_its_agent() {
+        assert_eq!(step_name(4, Some("Parser"), "Write src/parse.rs only.", "done"), "Step 5: Parser, Write src/parse.rs only, done");
+        assert_eq!(step_name(0, None, "Read the settings", ""), "Step 1: Read the settings");
     }
 
     #[test]

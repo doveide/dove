@@ -441,9 +441,11 @@ fn is_adjacent(intent: EditIntent, previous: &Change, current: &Change) -> bool 
         return false;
     }
     match intent {
+        // dove patch (typing over a selection): the run may start by
+        // replacing a selection; the keys typed after it join it, so one undo
+        // brings the selection back.
         EditIntent::Typing => {
-            previous.old_range.is_empty()
-                && !previous.new_text.contains(['\n', '\r'])
+            !previous.new_text.contains(['\n', '\r'])
                 && !current.new_text.contains(['\n', '\r'])
                 && previous.new_range.start <= current.old_range.start
                 && previous.new_range.end == current.old_range.end
@@ -479,6 +481,17 @@ mod tests {
 
         // The run is kept as one insertion, so undo replays a single change.
         assert_eq!(manager.undo().unwrap().changes, [typing_change(0, "ab")]);
+        assert!(manager.undo().is_none());
+    }
+
+    #[test]
+    fn typing_after_typing_over_a_selection_coalesces() {
+        let mut manager = UndoManager::new();
+        // "add" at 1..4 typed over with "p", then "l".
+        manager.record_transaction(Change::new(1..4, "add", 1..2, "p"), EditIntent::Typing);
+        manager.record_transaction(typing_change(2, "l"), EditIntent::Typing);
+
+        assert_eq!(manager.undo().unwrap().changes, [Change::new(1..4, "add", 1..3, "pl")]);
         assert!(manager.undo().is_none());
     }
 

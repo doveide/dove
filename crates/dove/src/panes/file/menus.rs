@@ -794,6 +794,20 @@ impl FilePanel {
         });
     }
 
+    /// Ctrl D: select the word at the caret; each press after it adds the
+    /// next occurrence of the selection as another cursor.
+    pub(super) fn add_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let (text, selections) = {
+            let editor = self.editor.read(cx);
+            (editor.text().to_string(), editor.selection_ranges())
+        };
+        match next_occurrence(&text, &selections) {
+            Some(Occurrence::Word(word)) => self.editor.update(cx, |editor, cx| editor.set_selected_range(word, cx)),
+            Some(Occurrence::Next(next)) => self.editor.update(cx, |editor, cx| editor.add_selection(next, cx)),
+            None => {}
+        }
+    }
+
     /// Ctrl /: comment the selected lines, or uncomment them.
     pub(super) fn toggle_line_comments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(prefix) = line_comment(crate::panes::language_for(&self.path)) else {
@@ -854,9 +868,71 @@ impl FilePanel {
     }
 }
 
+/// What Ctrl D does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Occurrence {
+    /// A lone caret selects the word it is in.
+    Word(std::ops::Range<usize>),
+    /// The next occurrence of the selected text, as another cursor.
+    Next(std::ops::Range<usize>),
+}
+
+/// As VS Code's Ctrl D: a lone caret selects its word; otherwise the first
+/// occurrence of the active selection's text after the last selection,
+/// wrapping to the top, that no cursor holds yet. A selection that is a
+/// whole word matches whole words only.
+fn next_occurrence(text: &str, selections: &[std::ops::Range<usize>]) -> Option<Occurrence> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let active = selections.first()?.clone();
+    if active.is_empty() {
+        if selections.len() > 1 {
+            return None;
+        }
+        let before: usize = text[..active.start].chars().rev().take_while(|c| is_word(*c)).map(char::len_utf8).sum();
+        let after: usize = text[active.end..].chars().take_while(|c| is_word(*c)).map(char::len_utf8).sum();
+        return (before + after > 0).then_some(Occurrence::Word(active.start - before..active.end + after));
+    }
+    let needle = &text[active.clone()];
+    let bounded = |range: &std::ops::Range<usize>| {
+        !text[..range.start].ends_with(is_word) && !text[range.end..].starts_with(is_word)
+    };
+    let whole_word = needle.chars().all(is_word) && bounded(&active);
+    let from = selections.iter().map(|range| range.end).max()?;
+    let after = text[from..].match_indices(needle).map(|(at, _)| from + at);
+    let before = text.match_indices(needle).map(|(at, _)| at).take_while(|at| *at < from);
+    after
+        .chain(before)
+        .map(|at| at..at + needle.len())
+        .filter(|range| !whole_word || bounded(range))
+        .find(|range| !selections.iter().any(|held| held.start < range.end && range.start < held.end))
+        .map(Occurrence::Next)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Blame, ago, github_link, parse_blame, toggle_comments};
+    use super::{Blame, Occurrence, ago, github_link, next_occurrence, parse_blame, toggle_comments};
+
+    #[test]
+    fn ctrl_d_selects_the_word_then_adds_the_next_occurrences() {
+        let text = "let add = 1; adder(add); add";
+        // One selection.
+        let one = |text: &str, range: std::ops::Range<usize>| next_occurrence(text, std::slice::from_ref(&range));
+        // A caret in `add` selects it.
+        assert_eq!(one(text, 5..5), Some(Occurrence::Word(4..7)));
+        // Then the next whole `add`, skipping `adder`.
+        assert_eq!(one(text, 4..7), Some(Occurrence::Next(19..22)));
+        assert_eq!(next_occurrence(text, &[4..7, 19..22]), Some(Occurrence::Next(25..28)));
+        // From the last one it wraps to the top; every one held: nothing.
+        assert_eq!(one(text, 25..28), Some(Occurrence::Next(4..7)));
+        assert_eq!(next_occurrence(text, &[4..7, 19..22, 25..28]), None);
+        // Part of a word matches inside words too.
+        assert_eq!(one(text, 4..6), Some(Occurrence::Next(13..15)));
+        // A caret just after a word takes that word; on no word, or with
+        // several carets, nothing happens.
+        assert_eq!(one(text, 3..3), Some(Occurrence::Word(0..3)));
+        assert_eq!(one("a  b", 2..2), None);
+        assert_eq!(next_occurrence(text, &[5..5, 20..20]), None);
+    }
 
     #[test]
     fn blame_names_you_and_says_how_long_ago() {

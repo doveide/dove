@@ -1901,10 +1901,18 @@ pub(super) fn your_note(note: &str) -> String {
     format!("# Your note\n{}\n\nRedo your work with this in mind; what you did before is in your transcript.", note.trim())
 }
 
-/// The first non-empty line of `text`, else `fallback`.
+/// The first non-empty line of `text`, else `fallback`; past
+/// [`FIRST_LINE_CHARS`] it ends at a word, with "…".
 pub(super) fn first_line(text: &str, fallback: &str) -> String {
-    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(fallback).chars().take(200).collect()
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or(fallback);
+    let Some((cut, _)) = line.char_indices().nth(FIRST_LINE_CHARS) else { return line.to_owned() };
+    let head = &line[..cut];
+    let head = head.rfind(char::is_whitespace).filter(|space| *space > cut / 2).map_or(head, |space| &head[..space]);
+    format!("{}…", head.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':')))
 }
+
+/// How much of a line [`first_line`] keeps.
+const FIRST_LINE_CHARS: usize = 200;
 
 fn add_usage(total: &mut dove_llm::Usage, more: &dove_llm::Usage) {
     total.input += more.input;

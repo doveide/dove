@@ -26,15 +26,16 @@ use crate::{
 const OPEN_AFTER: Duration = Duration::from_millis(250);
 const CLOSE_AFTER: Duration = Duration::from_millis(200);
 
-/// The card's first line: "Worker is editing gutter.rs".
-pub(super) fn card_title(role: Role, changed: bool, working: bool, name: &str) -> String {
+/// The card's first line: "Parser is editing gutter.rs" (`who`: the agent's
+/// name; `role`: what it does).
+pub(super) fn card_title(who: &str, role: Role, changed: bool, working: bool, name: &str) -> String {
     let verb = match (role, changed, working) {
         (_, true, true) => "is editing",
         (_, true, false) => "changed",
         (Role::Tester, false, _) => "is testing",
         (_, false, _) => "is reading",
     };
-    format!("{} {verb} {name}", role.label())
+    format!("{who} {verb} {name}")
 }
 
 /// The card's second line: "Step 2 of 4 · 4 lines waiting for you".
@@ -117,7 +118,7 @@ impl FileTree {
         let name = mark.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let progress = tasks::summarize(&mark.session, cx).progress();
         let waiting = mark.counts.map_or(0, |counts| counts.added + counts.removed);
-        let title = card_title(mark.role, mark.changed, mark.working, &name);
+        let title = card_title(&mark.name, mark.role, mark.changed, mark.working, &name);
         let detail = card_detail(progress, waiting);
         let (keep, review, chat) = (mark.clone(), mark.path.clone(), mark.session.clone());
         let card = v_flex()
@@ -302,10 +303,10 @@ mod tests {
 
     #[test]
     fn the_card_says_what_the_agent_does_in_the_file() {
-        assert_eq!(card_title(Role::Worker, true, true, "gutter.rs"), "Worker is editing gutter.rs");
-        assert_eq!(card_title(Role::Worker, true, false, "gutter.rs"), "Worker changed gutter.rs");
-        assert_eq!(card_title(Role::Reviewer, false, true, "watcher.rs"), "Reviewer is reading watcher.rs");
-        assert_eq!(card_title(Role::Tester, false, true, "gutter.rs"), "Tester is testing gutter.rs");
+        assert_eq!(card_title("Parser", Role::Worker, true, true, "gutter.rs"), "Parser is editing gutter.rs");
+        assert_eq!(card_title("AI", Role::Worker, true, false, "gutter.rs"), "AI changed gutter.rs");
+        assert_eq!(card_title("Reviewer1", Role::Reviewer, false, true, "watcher.rs"), "Reviewer1 is reading watcher.rs");
+        assert_eq!(card_title("Tests", Role::Tester, false, true, "gutter.rs"), "Tests is testing gutter.rs");
     }
 
     #[test]

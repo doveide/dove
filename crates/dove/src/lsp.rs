@@ -253,6 +253,25 @@ pub fn language_status(language: &str, cx: &App) -> Option<ServerStatus> {
     })
 }
 
+/// `path` was rewritten on disk without an editor (Changes resolved a
+/// conflict in it): its servers hear it was saved, so those that check the
+/// project on save (rust-analyzer's cargo check) check again and what they
+/// said about the old text goes.
+pub fn written(path: &Path, cx: &App) {
+    let Some(store) = cx.try_global::<LspGlobal>().map(|global| global.0.clone()) else {
+        return;
+    };
+    let Some(language) = registry().language_for_path(path) else {
+        return;
+    };
+    let store = store.read(cx);
+    for entry in store.entries.iter().filter(|entry| entry.language.id == language.id && path.starts_with(&entry.root)) {
+        if let Some((client, _)) = entry.running() {
+            let _ = client.did_save(path_to_uri(path), None);
+        }
+    }
+}
+
 /// What the user set for `language` in Settings.
 fn language_settings(language: &str) -> crate::settings::LanguageServerSettings {
     Settings::load().language_servers.get(language).cloned().unwrap_or_default()

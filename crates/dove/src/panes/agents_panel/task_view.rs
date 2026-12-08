@@ -29,7 +29,7 @@ use gpui_kit::component::{
     Icon, h_flex,
     input::{InputEvent, TextareaState},
     scroll::{Scrollbar, ScrollbarMode, ScrollbarThumbStyle},
-    text::TextViewMotion,
+    text::{TextViewMotion, TextViewState},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -107,6 +107,8 @@ pub(super) struct PendingRewind {
     pub user: usize,
     /// Files put back, with what they held before (for Undo).
     pub restored: Vec<(PathBuf, Option<String>)>,
+    /// Every file the dropped work changed is as it was before it.
+    pub files_undone: bool,
 }
 
 pub struct TaskView {
@@ -116,12 +118,22 @@ pub struct TaskView {
     /// The agent's transcript while its chat shows.
     agent_session: Option<Entity<AgentSession>>,
     pub(super) composer: Entity<Composer>,
-    list: ListState,
+    pub(super) list: ListState,
     pub(super) rows: Vec<Row>,
     pub(super) replies: HashMap<usize, Reply>,
-    pub(super) open_work: HashSet<(From, usize)>,
-    /// The folded thinking rows opened, by their first thinking item.
-    pub(super) open_thoughts: HashSet<usize>,
+    /// The work logs opened or folded by hand, by transcript and first
+    /// item: else a log at work is open and a finished one folded.
+    pub(super) logs_toggled: HashMap<(From, usize), bool>,
+    /// The steps opened, by transcript and item.
+    pub(super) open_steps: HashSet<(From, usize)>,
+    /// The kinds opened in long logs: transcript, the log's first item, kind.
+    pub(super) open_groups: HashSet<(From, usize, SharedString)>,
+    /// The long logs showing every step rather than their kinds.
+    pub(super) all_steps: HashSet<(From, usize)>,
+    /// The text of the thoughts opened, selectable.
+    pub(super) thought_texts: HashMap<(From, usize), Entity<TextViewState>>,
+    /// What the box says while empty, as last set ([`Self::placeholder`]).
+    placeholder: SharedString,
     /// Mermaid blocks showing their source instead of the diagram, by reply
     /// item and segment.
     pub(super) diagram_source: HashSet<(usize, usize)>,
@@ -205,8 +217,12 @@ impl TaskView {
             list: ListState::new(0, ListAlignment::Bottom, px(400.)),
             rows: Vec::new(),
             replies: HashMap::new(),
-            open_work: HashSet::new(),
-            open_thoughts: HashSet::new(),
+            logs_toggled: HashMap::new(),
+            open_steps: HashSet::new(),
+            open_groups: HashSet::new(),
+            all_steps: HashSet::new(),
+            thought_texts: HashMap::new(),
+            placeholder: "Ask AI, or describe a task".into(),
             diagram_source: HashSet::new(),
             hovered: None,
             editing: None,
@@ -289,8 +305,7 @@ impl TaskView {
             cx.notify();
         }));
         self.replies.clear();
-        self.open_work.clear();
-        self.open_thoughts.clear();
+        self.forget_logs();
         self.diagram_source.clear();
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
@@ -320,16 +335,13 @@ impl TaskView {
             }));
         }
         self.replies.clear();
-        self.open_work.clear();
-        self.open_thoughts.clear();
+        self.forget_logs();
         self.diagram_source.clear();
         self.hovered = None;
         self.rebuild(cx);
         self.sync_composer(cx);
-        let placeholder = match &self.agent {
-            Some(_) => format!("Message {}", self.agent_label(cx)),
-            None => "Ask AI, or describe a task".to_string(),
-        };
+        let placeholder = self.placeholder(cx);
+        self.placeholder = placeholder.clone();
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
             composer.focus(window, cx);
@@ -338,12 +350,22 @@ impl TaskView {
         cx.notify();
     }
 
-    /// The role label of the agent whose chat shows ("Worker").
-    fn agent_label(&self, cx: &App) -> &'static str {
+    /// What the box says while empty: "Ask AI, or describe a task"; in an
+    /// agent's chat "Message Parser", or "Steer Parser…" while it works.
+    fn placeholder(&self, cx: &App) -> SharedString {
+        match &self.agent {
+            Some(_) if self.agent_session.as_ref().is_some_and(|worker| worker.read(cx).is_working()) => format!("Steer {}…", self.agent_label(cx)).into(),
+            Some(_) => format!("Message {}", self.agent_label(cx)).into(),
+            None => "Ask AI, or describe a task".into(),
+        }
+    }
+
+    /// The name of the agent whose chat shows ("Parser").
+    fn agent_label(&self, cx: &App) -> String {
         self.agent
             .as_deref()
             .and_then(|agent| tasks::find_agent(self.session.read(cx).subagents(), agent))
-            .map_or("agent", |agent| tasks::agent_role(agent).label())
+            .map_or_else(|| "agent".to_owned(), |agent| agent.name.clone())
     }
 
     fn on_session_event(&mut self, _: &Entity<AgentSession>, event: &AgentSessionEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -378,6 +400,24 @@ impl TaskView {
     /// Rebuild the rows from the sessions; splice the list from the first
     /// that differs.
     pub(super) fn rebuild(&mut self, cx: &mut Context<Self>) {
+        // A reopened task's finished agents: their saved work, for the
+        // task's chat to show (once each; one at work arrives live).
+        if self.agent.is_none() {
+            let unseen: Vec<Arc<str>> = {
+                let session = self.session.read(cx);
+                session
+                    .subagents()
+                    .iter()
+                    .filter(|agent| !matches!(agent.status, Status::Working | Status::NeedsYou) && session.worker_session(&agent.name).is_none())
+                    .map(|agent| Arc::from(agent.name.as_str()))
+                    .collect()
+            };
+            for name in unseen {
+                self.session.update(cx, |session, cx| {
+                    session.watch_worker(&name, cx);
+                });
+            }
+        }
         let fade = TextViewMotion::default().with_stream_fade(crate::motion::duration(Duration::from_millis(180), cx));
         let shown = self.shown().clone();
         // Replies first: their markdown grows as they stream.
@@ -462,7 +502,7 @@ impl TaskView {
         // The last row may have changed its height (a reply that streams),
         // and so may the live row (thinking that streams, with the compact
         // card under it).
-        let live = self.rows.iter().rposition(|row| matches!(row, Row::Thinking { .. }));
+        let live = self.rows.iter().rposition(|row| matches!(row, Row::Log { live: true, .. }));
         for at in [self.rows.len().checked_sub(1), live].into_iter().flatten() {
             self.list.remeasure_items(at..at + 1);
         }
@@ -501,7 +541,12 @@ impl TaskView {
                 compact_at: usage.compact_at,
             }
         });
-        let model = model_label(session.models().0.as_deref().or(tasks::default_model(cx).as_deref()), cx);
+        // An agent's own chat shows the model it runs on, not the lead's.
+        let agent = self.agent.as_deref().and_then(|agent| tasks::find_agent(session.subagents(), agent));
+        let agent_model = agent.and_then(|agent| {
+            agent.model.clone().or_else(|| session.worker_session(&agent.name).and_then(|worker| worker.read(cx).models().0.clone()))
+        });
+        let model = model_label(agent_model.as_deref().or(session.models().0.as_deref()).or(tasks::default_model(cx).as_deref()), cx);
         let permission = tasks::permission(&self.session, cx);
         let compacting = session.compacting().is_some();
         self.composer.update(cx, |composer, cx| {
@@ -563,7 +608,7 @@ impl TaskView {
     pub fn send(&mut self, text: String, attachments: Vec<Attachment>, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(rewind) = self.pending_rewind.take() {
             self.queued = Some((text, attachments));
-            self.session.update(cx, |session, cx| session.rewind(rewind.user, cx));
+            self.session.update(cx, |session, cx| session.rewind(rewind.user, rewind.files_undone, cx));
             self.rebuild(cx);
             cx.notify();
             return;
@@ -607,24 +652,13 @@ impl TaskView {
         cx.notify();
     }
 
-    pub(super) fn toggle_work(&mut self, key: (From, usize), cx: &mut Context<Self>) {
-        if !self.open_work.remove(&key) {
-            self.open_work.insert(key);
-        }
-        if let Some(row) = self.rows.iter().position(|row| matches!(row, Row::Work { from, range } if (*from, range.start) == key)) {
-            self.list.remeasure_items(row..row + 1);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_thought(&mut self, key: usize, cx: &mut Context<Self>) {
-        if !self.open_thoughts.remove(&key) {
-            self.open_thoughts.insert(key);
-        }
-        if let Some(row) = self.rows.iter().position(|row| matches!(row, Row::Thought { range } if range.start == key)) {
-            self.list.remeasure_items(row..row + 1);
-        }
-        cx.notify();
+    /// What was opened and folded in the logs shown: another chat shows.
+    fn forget_logs(&mut self) {
+        self.logs_toggled.clear();
+        self.open_steps.clear();
+        self.open_groups.clear();
+        self.all_steps.clear();
+        self.thought_texts.clear();
     }
 
     /// Show a mermaid block's source, or its diagram again.
@@ -636,13 +670,6 @@ impl TaskView {
             self.list.remeasure_items(row..row + 1);
         }
         cx.notify();
-    }
-
-    pub(super) fn open_file(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(workspace) = cx.try_global::<PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
-        window.defer(cx, move |window, cx| {
-            workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx)).ok();
-        });
     }
 
     /// Why a message never left: the error that ended its turn.
@@ -702,7 +729,7 @@ impl TaskView {
         self.pending_rewind = None;
         self.cancel_if_working(cx);
         self.queued = Some((text, Vec::new()));
-        self.session.update(cx, |session, cx| session.rewind(editing.user, cx));
+        self.session.update(cx, |session, cx| session.rewind(editing.user, false, cx));
         self.focus_composer(window, cx);
         cx.notify();
     }
@@ -717,7 +744,11 @@ impl TaskView {
     pub(super) fn ask_rewind(&mut self, item: usize, user: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.rows.iter().position(|row| matches!(row, Row::User { item: at, .. } if *at == item)) else { return };
         let session = self.session.read(cx);
-        let files = turn_changes(session.items(), item..session.items().len(), session.worker_edits(), session.cwd());
+        let mut files = turn_changes(session.items(), item..session.items().len(), session.worker_edits(), session.cwd());
+        // A file the user wrote over (an undone line) counts what is in it.
+        if let Some(set) = crate::changes::sessions::existing(&self.session, cx) {
+            set.read(cx).recount(&mut files, item..session.items().len(), cx);
+        }
         self.rewind = Some(RewindDraft { row, item, user, undo_files: !files.is_empty(), files });
         self.hovered = None;
         // The message stays where it rests and its card opens under it
@@ -745,7 +776,7 @@ impl TaskView {
         let session = self.session.read(cx);
         let items = session.items();
         let replies = items[draft.item..].iter().filter(|item| matches!(item, Item::Assistant { .. })).count();
-        let agents: Vec<&str> = session.subagents().iter().map(|agent| tasks::agent_role(agent).label()).fold(Vec::new(), |mut seen, label| {
+        let agents: Vec<&str> = session.subagents().iter().map(|agent| agent.name.as_str()).fold(Vec::new(), |mut seen, label| {
             if !seen.contains(&label) {
                 seen.push(label);
             }
@@ -873,19 +904,9 @@ impl TaskView {
     fn do_rewind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.rewind.take() else { return };
         self.cancel_if_working(cx);
-        let mut restored = Vec::new();
-        if draft.undo_files {
-            let plan = undo_plan(&draft.files, |path| std::fs::read_to_string(path).ok());
-            for (path, _) in &plan.steps {
-                restored.push((path.clone(), std::fs::read_to_string(path).ok()));
-            }
-            let errors = apply_undo(&plan);
-            if !errors.is_empty() {
-                notify(window, cx, Level::Error, format!("Couldn't restore {}", errors.join("; ")));
-            }
-        }
+        let (restored, files_undone) = if draft.undo_files { undo_files(&draft.files, window, cx) } else { (Vec::new(), draft.files.is_empty()) };
         let text = self.session.read(cx).items().get(draft.item).and_then(chat::item_text).map(|text| chat::split_quote(text).1.to_string()).unwrap_or_default();
-        self.pending_rewind = Some(PendingRewind { item: draft.item, user: draft.user, restored });
+        self.pending_rewind = Some(PendingRewind { item: draft.item, user: draft.user, restored, files_undone });
         self.composer.update(cx, |composer, cx| composer.set_text(text, window, cx));
         self.rebuild(cx);
         self.sync_composer(cx);
@@ -917,13 +938,13 @@ impl TaskView {
     pub(super) fn resend(&mut self, item: usize, text: String, _: &mut Window, cx: &mut Context<Self>) {
         let Some(user) = self.user_index(item) else { return };
         self.queued = Some((chat::split_quote(&text).1.to_string(), Vec::new()));
-        self.session.update(cx, |session, cx| session.rewind(user, cx));
+        self.session.update(cx, |session, cx| session.rewind(user, false, cx));
     }
 
     /// Edit a message that never left: rewind to it, its text back in the box.
     pub(super) fn take_back(&mut self, item: usize, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(user) = self.user_index(item) else { return };
-        self.session.update(cx, |session, cx| session.rewind(user, cx));
+        self.session.update(cx, |session, cx| session.rewind(user, false, cx));
         let text = chat::split_quote(&text).1.to_string();
         self.composer.update(cx, |composer, cx| composer.set_text(text, window, cx));
     }
@@ -955,9 +976,10 @@ impl TaskView {
         }
     }
 
-    /// Retry reply `item`: rewind to the message it answered and send that
-    /// message again.
-    pub(super) fn retry(&mut self, item: usize, _: &mut Window, cx: &mut Context<Self>) {
+    /// Retry reply `item`: rewind to the message it answered, the files its
+    /// attempt changed put back as Rewind's "Undo them too" does, and send
+    /// that message again: the new attempt starts from the same files.
+    pub(super) fn retry(&mut self, item: usize, window: &mut Window, cx: &mut Context<Self>) {
         let before = self.rows.iter().rev().find_map(|row| match row {
             Row::User { item: at, user } if *at < item => Some((*at, *user)),
             _ => None,
@@ -965,8 +987,13 @@ impl TaskView {
         let Some((at, user)) = before else { return };
         let Some(text) = self.session.read(cx).items().get(at).and_then(chat::item_text).map(str::to_string) else { return };
         self.cancel_if_working(cx);
+        let files = {
+            let session = self.session.read(cx);
+            turn_changes(session.items(), at..session.items().len(), session.worker_edits(), session.cwd())
+        };
+        let (_, files_undone) = undo_files(&files, window, cx);
         self.queued = Some((text, Vec::new()));
-        self.session.update(cx, |session, cx| session.rewind(user, cx));
+        self.session.update(cx, |session, cx| session.rewind(user, files_undone, cx));
     }
 
     /// The reply's ⋯: Copy as Markdown, Quote in reply, Branch into a new
@@ -1305,10 +1332,25 @@ fn plan_scrolled_away(painted: Option<Bounds<Pixels>>, viewport: Bounds<Pixels>)
     viewport.size.height > px(0.) && painted.is_none_or(|card| card.bottom() <= viewport.top() || card.top() >= viewport.bottom())
 }
 
-/// The "Rewind" button: yellow, dark text.
+/// Put `files` back as they were before the agents changed them, and close
+/// the tabs of the ones that go (a file they made). Returns what each file
+/// held before (for Undo), and whether every one is back.
+fn undo_files(files: &[FileChanges], window: &mut Window, cx: &mut App) -> (Vec<(PathBuf, Option<String>)>, bool) {
+    let plan = undo_plan(files, |path| std::fs::read_to_string(path).ok());
+    let restored = plan.steps.iter().map(|(path, _)| (path.clone(), std::fs::read_to_string(path).ok())).collect();
+    let errors = apply_undo(&plan);
+    if !errors.is_empty() {
+        notify(window, cx, Level::Error, format!("Couldn't restore {}", errors.join("; ")));
+    }
+    crate::workspace::close_removed(plan.removed(), window, cx);
+    (restored, errors.is_empty() && plan.unrestorable.is_empty())
+}
+
+/// The "Rewind" button: yellow, dark text, named for screen readers.
 fn rewind_button(t: &Tokens) -> Stateful<Div> {
     div()
         .id("rewind-confirm")
+        .control(accesskit::Role::Button, "Rewind", t)
         .flex_none()
         .py(px(4.))
         .px(px(11.))
@@ -1624,6 +1666,17 @@ impl Render for TaskView {
         let paused = if self.agent.is_none() && flow.is_none() { crate::flow_runs::task::loose(&self.session, window, cx) } else { None };
         // Its steps say what each agent does: no plan card under them.
         let pinned = pinned.filter(|_| flow.is_none());
+        // Its turn runs: Enter queues, Ctrl+Enter steers (the hint under the box).
+        let busy = self.agent.is_none() && {
+            let session = self.session.read(cx);
+            turn_runs(session) && !retrying(session)
+        };
+        // An agent's chat says "Steer Worker…" while it works.
+        let placeholder = self.placeholder(cx);
+        if placeholder != self.placeholder {
+            self.placeholder = placeholder.clone();
+            self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, window, cx));
+        }
         let takes_drops = self.host != Host::Transcript;
         v_flex()
             .id("task-view")
@@ -1646,8 +1699,9 @@ impl Render for TaskView {
             .children(ready)
             .child(div().relative().flex_1().min_h_0().w_full().child(chat).child(watch).child(chat_scrollbar(&self.list, &t)).children(latest))
             .children(loose)
-            .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &t, cx) } else { None })
+            .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
             .children((self.host != Host::Transcript).then(|| div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone())))
+            .children((self.host != Host::Transcript && busy).then(|| super::queued::hint(&t)))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
             .children(card)

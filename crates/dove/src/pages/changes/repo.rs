@@ -11,7 +11,7 @@ use dove_diff::{Diff, DiffOptions};
 use dove_git::{
     compare::{self, Content},
     log::{CommitInfo, LogScope, RefMap},
-    sync::{self, MergeState},
+    sync::{self, LastFetch, MergeState},
 };
 
 /// Commits the history lists.
@@ -22,7 +22,9 @@ pub struct Snapshot {
     pub push: usize,
     pub upstream: Option<String>,
     pub merge: Option<MergeState>,
-    pub fetched: Option<SystemTime>,
+    pub fetched: Option<LastFetch>,
+    /// The repository has a remote to fetch from.
+    pub remote: bool,
     /// When the index lock another git program left was made.
     pub lock: Option<SystemTime>,
     pub log: Vec<CommitInfo>,
@@ -59,6 +61,7 @@ pub fn read(root: &Path, partly: &[String], file: Option<(&str, Option<u32>)>) -
         upstream: sync::upstream(root),
         merge: sync::merge_state(root)?,
         fetched: sync::last_fetch(root),
+        remote: sync::remotes(root).is_ok_and(|remotes| !remotes.is_empty()),
         lock: sync::index_lock(root).map(|(_, made)| made),
         assisted: sync::assisted(root, &ids).unwrap_or_default(),
         log: commits,

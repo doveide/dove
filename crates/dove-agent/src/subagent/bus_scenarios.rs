@@ -1088,6 +1088,42 @@ fn a_finished_worker_sent_a_failed_check_continues_from_the_cached_prompt() {
     assert!(ids.iter().any(|id| id.contains('.')), "the second run's ids are its own: {ids:?}");
 }
 
+/// A lead whose worker answers what it was last told, then finishes.
+fn written_to(ctx: &Context) -> (Vec<Content>, StopReason) {
+    match me(ctx).as_str() {
+        "Quick" => {
+            let told = user_texts(ctx).last().and_then(|text| text.lines().last().map(str::to_owned)).unwrap_or_default();
+            tool("yield", json!({ "result": format!("answered: {told}") }))
+        },
+        _ if !ran(ctx, "task") => tool("task", json!({ "context": "", "tasks": [{ "name": "Quick", "task": "q", "blocking": true }] })),
+        _ => say("noted"),
+    }
+}
+
+/// The user writes to a worker whose turn is over: nothing reads its
+/// mailbox any more, so it goes on from its own transcript with the
+/// message, and what it hands in reaches the lead.
+#[test]
+fn a_message_to_a_finished_worker_starts_it_again_with_the_message() {
+    let mut h = Harness::start(scratch(), None, written_to, lead_tools);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    h.send(Command::Message { to: "Quick".into(), text: "add a doc comment too".into(), attachments: Vec::new() });
+    h.until("its second result", |e| {
+        matches!(e, Event::AgentMessage { kind: MessageKind::Result, from, body, .. }
+            if &**from == "Quick" && body.contains("answered: add a doc comment too"))
+    });
+    let quick = h.requests_of("Quick");
+    assert_eq!(quick.len(), 2, "its first run and the one the message started");
+    let (first, resumed) = (user_texts(&quick[0]), user_texts(&quick[1]));
+    assert_eq!(resumed.first(), first.first(), "{resumed:?}");
+    assert_eq!(resumed.last().map(String::as_str), Some(format!("{}add a doc comment too", crate::subagent::registry::USER_WROTE).as_str()));
+    assert!(ran(&quick[1], "yield"), "it goes on from its own transcript");
+    let warned = h.seen.iter().any(|e| matches!(e, Event::ItemAdded(Item::Notice { level: dove_agent_model::NoticeLevel::Warning, .. })));
+    assert!(!warned, "{:#?}", h.seen);
+}
+
 /// A lead that wants a reviewer on its small change, then finishes.
 fn wants_a_review(ctx: &Context) -> (Vec<Content>, StopReason) {
     match me(ctx).as_str() {

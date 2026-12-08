@@ -524,11 +524,11 @@ impl ChangesPage {
         let row = div().flex().flex_none().items_center().gap(px(7.)).py(px(8.)).px(px(12.)).border_t_1().border_color(t.veil(0x12));
         let undo = link("changes-banner-undo", "Undo", t.blue, t, cx.listener(|this, _, window, cx| this.undo_banner(window, cx))).text_size(px(12.));
         Some(match banner {
-            Banner::Committed { id } => row
+            Banner::Committed { made } => row
                 .bg(with_alpha(t.green, 0x14))
                 .child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
-                .child(div().text_size(px(12.5)).text_color(t.text).child("Committed"))
-                .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(id.clone()))
+                .child(div().text_size(px(12.5)).text_color(t.text).child(if made.amend { "Amended" } else { "Committed" }))
+                .child(div().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_muted).child(made.short().to_string()))
                 .child(div().flex_1())
                 .child(undo)
                 .into_any_element(),
@@ -542,21 +542,29 @@ impl ChangesPage {
         })
     }
 
-    /// The banner's Undo: take the commit back (its changes stay staged), or
-    /// make the kept files pending again.
+    /// The banner's Undo: take that commit back (its changes stay staged and
+    /// its message comes back to commit again; an amend gives back the
+    /// commit it replaced), or make the kept files pending again.
     fn undo_banner(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.banner.take() {
-            Some(Banner::Committed { .. }) => self.run_git(
-                "Undoing the commit",
-                |root| dove_git::sync::undo_last_commit(&root),
-                |_, result, window, cx| {
-                    if let Err(error) = result {
-                        Self::fail(window, cx, format!("{error:#}"));
-                    }
-                },
-                window,
-                cx,
-            ),
+            Some(Banner::Committed { made }) => {
+                let amend = made.amend;
+                self.run_git(
+                    "Undoing the commit",
+                    move |root| dove_git::sync::undo_commit(&root, &made),
+                    move |this, result, window, cx| match result {
+                        Ok(message) => {
+                            if this.commit.message.read(cx).value().trim().is_empty() {
+                                this.commit.message.update(cx, |input, cx| input.set_value(message, window, cx));
+                            }
+                            this.commit.amend = amend;
+                        }
+                        Err(error) => Self::fail(window, cx, format!("{error:#}")),
+                    },
+                    window,
+                    cx,
+                )
+            }
             Some(Banner::Kept { set, mark, .. }) => {
                 set.update(cx, |set, cx| set.take_back_keep(mark, cx));
                 self.arrived.clear();

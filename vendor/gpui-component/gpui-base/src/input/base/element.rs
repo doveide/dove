@@ -2272,8 +2272,7 @@ impl<M: InputModeKind> TextElement<M> {
 
         let fold_infos: Vec<FoldInfo> = {
             let state = self.state.read(cx);
-            // dove patch (editor gutter): the host's geometry has no fold icons.
-            if !state.mode.is_folding() || state.gutter_geometry.is_some() {
+            if !state.mode.is_folding() {
                 return icon_layout;
             }
 
@@ -2303,31 +2302,56 @@ impl<M: InputModeKind> TextElement<M> {
 
         // Second pass: create and prepaint icons
         let line_height = last_layout.line_height;
-        // dove patch (editor gutter): the fold icons sit right after the
-        // numbers, before the decoration strip.
-        let line_number_width = last_layout.line_number_width
-            - gutter_tail(self.state.read(cx).extras.gutter_decorations_width())
-            - FOLD_ICON_HITBOX_WIDTH;
-        // dove patch (debug gutter): and before the debug lane.
-        let line_number_width = if self.state.read(cx).extras.has_debug_lane() {
-            line_number_width - DEBUG_LANE_WIDTH
-        } else {
-            line_number_width
+        // dove patch (editor gutter): under the host's geometry, a small
+        // chevron in the line-number colour fills the room right of the
+        // numbers (`number_right`), before the decoration strip.
+        let (geometry, strip, number_color) = {
+            let state = self.state.read(cx);
+            (
+                state.gutter_geometry,
+                state
+                    .extras
+                    .gutter_decorations_width()
+                    .unwrap_or(crate::input::NO_STRIP),
+                state.editor_style.editor_line_number,
+            )
         };
-        let icon_relative_pos = point(
-            (FOLD_ICON_HITBOX_WIDTH - FOLD_ICON_WIDTH).half(),
-            (line_height - FOLD_ICON_WIDTH).half(),
-        );
+        let (icon_x, icon_width, hitbox_width) = match geometry {
+            Some(geometry) => (
+                last_layout.line_number_width - strip - geometry.text_gap - geometry.number_right,
+                geometry.number_right,
+                geometry.number_right,
+            ),
+            None => {
+                // dove patch (editor gutter): the fold icons sit right after the
+                // numbers, before the decoration strip.
+                let line_number_width = last_layout.line_number_width
+                    - gutter_tail(self.state.read(cx).extras.gutter_decorations_width())
+                    - FOLD_ICON_HITBOX_WIDTH;
+                // dove patch (debug gutter): and before the debug lane.
+                let line_number_width = if self.state.read(cx).extras.has_debug_lane() {
+                    line_number_width - DEBUG_LANE_WIDTH
+                } else {
+                    line_number_width
+                };
+                (
+                    line_number_width + (FOLD_ICON_HITBOX_WIDTH - FOLD_ICON_WIDTH).half(),
+                    FOLD_ICON_WIDTH,
+                    FOLD_ICON_HITBOX_WIDTH,
+                )
+            }
+        };
+        let icon_y = (line_height - icon_width).half();
 
         for (ix, info) in fold_infos.iter().enumerate() {
             // Position fold icon to the right of line numbers.
             // Use origin_x (unscrolled) so icons stay fixed in the gutter during horizontal scroll.
             let fold_icon_bounds = Bounds::new(
                 point(
-                    origin_x + icon_relative_pos.x + line_number_width,
-                    bounds.origin.y + icon_relative_pos.y + info.offset_y,
+                    origin_x + icon_x,
+                    bounds.origin.y + icon_y + info.offset_y,
                 ),
-                size(FOLD_ICON_HITBOX_WIDTH, line_height),
+                size(hitbox_width, line_height),
             );
 
             // Create and prepaint icon
@@ -2337,6 +2361,7 @@ impl<M: InputModeKind> TextElement<M> {
                 .editor_style
                 .fold_icon_renderer
                 .as_ref()
+                .filter(|_| geometry.is_none())
                 .map(|render| render(ix, info.is_folded))
                 .unwrap_or_else(|| {
                     let (path, svg) = if info.is_folded {
@@ -2347,7 +2372,7 @@ impl<M: InputModeKind> TextElement<M> {
                     gpui::canvas(
                         |_, _, _| {},
                         move |bounds, _, window, cx| {
-                            let color = window.text_style().color;
+                            let color = number_color.unwrap_or(window.text_style().color);
                             let _ = window.paint_svg(
                                 bounds,
                                 path.into(),
@@ -2358,12 +2383,13 @@ impl<M: InputModeKind> TextElement<M> {
                             );
                         },
                     )
-                    .size(FOLD_ICON_WIDTH)
+                    .size(icon_width)
                     .into_any_element()
                 });
             let mut icon = gpui::div()
                 .id(("fold", ix))
-                .size(FOLD_ICON_WIDTH)
+                .size(icon_width)
+                .cursor_pointer()
                 .child(child)
                 .on_mouse_down(MouseButton::Left, {
                     let state = self.state.clone();

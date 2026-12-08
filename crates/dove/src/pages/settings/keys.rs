@@ -158,6 +158,7 @@ fn catalogue(cx: &App) -> Vec<Entry> {
         Entry::new("Editor", "Peek the references", Some("In a file"), file::PeekReferences),
         Entry::new("Editor", "Peek the implementations", Some("In a file"), file::PeekImplementations),
         Entry::new("Editor", "Change every occurrence", Some("In a file"), file::ChangeAllOccurrences),
+        Entry::new("Editor", "Add the next occurrence", Some("In a file"), file::AddNextOccurrence),
         Entry::new("Editor", "Comment or uncomment lines", Some("In a file"), file::ToggleLineComment),
         Entry::new("Editor", "Fold the block", Some("In a file"), file::FoldHere),
         Entry::new("Agents", "New task", None, actions::NewTask),

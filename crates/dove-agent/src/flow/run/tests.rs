@@ -19,6 +19,10 @@ fn paths_and_scopes() {
     assert_eq!(tail("héllo", 4), "llo", "a cut inside a character moves past it");
     assert_eq!(first_line("\n  first\nsecond", "x"), "first");
     assert_eq!(first_line("  ", "x"), "x");
+    let long = format!("Reviewer found no bugs by reading only; {} nothing was built or run.", "word ".repeat(40));
+    let cut = first_line(&long, "x");
+    assert!(cut.ends_with("word…"), "a long line ends at a word: {cut}");
+    assert!(cut.chars().count() <= 201);
 }
 
 #[test]

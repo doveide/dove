@@ -73,9 +73,17 @@ impl ChangesPage {
 
         // Left: the task and its files.
         let roles = task_roles(&session, &files, cx);
-        let names: Vec<&str> = roles.iter().map(|role| role.label()).collect();
+        // By the agents' names ("Parser and Docs"), the task's own as AI.
+        let mut agents: Vec<SharedString> = Vec::new();
+        for file in &files {
+            let who = super::file_agent(&session, file, cx);
+            if !agents.contains(&who) {
+                agents.push(who);
+            }
+        }
+        let names: Vec<&str> = agents.iter().map(|name| &**name).collect();
         let who = match names.as_slice() {
-            [] => "Worker".to_string(),
+            [] => tasks::LEAD_NAME.to_string(),
             [one] => (*one).to_string(),
             [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
         };
