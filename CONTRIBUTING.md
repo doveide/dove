@@ -46,9 +46,9 @@ cd dove
 cargo run -p dove -- path/to/a/project
 ```
 
-A build you hand to someone else needs `GGML_NATIVE=OFF` in the environment: without it
-whisper.cpp is compiled for your CPU and can crash on another one
-([#59](https://github.com/doveide/dove/issues/59)). Packaging is in
+whisper.cpp is built for any CPU of your architecture, not tuned to yours, so a build you hand to
+someone else runs on their machine too (`GGML_NATIVE = "OFF"` in `.cargo/config.toml`;
+`GGML_NATIVE=ON` in the environment tunes it to your CPU). Packaging is in
 [tools/release/README.md](tools/release/README.md).
 
 ## Check a change before you send it
