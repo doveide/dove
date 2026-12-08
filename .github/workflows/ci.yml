@@ -18,6 +18,10 @@ env:
   CARGO_INCREMENTAL: 0
   # whisper.cpp built for the runner's CPU can use instructions others lack (#59).
   GGML_NATIVE: "OFF"
+  # Line tables only: a failing test's backtrace still names files and lines, and builds are
+  # small enough that the cache below, which keeps dove's own crates too, fits six jobs in
+  # GitHub's 10 GB (#176).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
@@ -65,9 +69,36 @@ jobs:
       # Only main saves: a pull request restores main's cache and adds none of its own. One entry
       # per job is 1.2-1.6 GB and GitHub keeps 10 GB per repository, so entries saved by pull
       # requests pushed main's out and the next runs started cold (#175).
+      #
+      # The cache also keeps dove's crates and the vendored GPUI ones, so a job only compiles what
+      # its commit changed (#176). rust-cache keeps workspace members (cache-workspace-crates) and
+      # crates outside the workspace root it is given, and drops every other path crate. vendor/
+      # is excluded from the workspace, so the root given is crates/dove: vendor/ is then outside
+      # it and kept, and target/ is the same directory. The key changes with Cargo.lock, not
+      # every commit; v2 because older entries hold no vendor/ crates.
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v2-rust
+          workspaces: crates/dove -> ../../target
+          cache-workspace-crates: true
+          cache-directories: ~/.dove-ci-cache
+
+      # Cargo rebuilds a path crate when a source file is newer than its last build, and the
+      # checkout dates every file now. The cache holds the commit it was built from: every file
+      # gets an old date except those that differ from that commit, which get now. Without the
+      # commit (first run, or it can't be fetched) the checkout's dates stay and everything builds.
+      - name: Date files by what the cache was built from
+        shell: bash
+        run: |
+          marker=~/.dove-ci-cache/source-commit
+          if [[ -f $marker ]] && base=$(cat "$marker") && git fetch --quiet --depth=1 origin "$base"; then
+            find . -path ./target -prune -o -path ./.git -prune -o -print0 | xargs -0 touch -h -d 2000-01-01T00:00:00
+            git diff --name-only -z --diff-filter=d "$base" HEAD | xargs -0 -r touch -h
+            echo "Cache built from $base; $(git diff --name-only --diff-filter=d "$base" HEAD | wc -l) files changed since"
+          fi
+          mkdir -p ~/.dove-ci-cache
+          git rev-parse HEAD >"$marker"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
