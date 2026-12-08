@@ -36,13 +36,12 @@ provider. Free and open source.
 
 | OS | x86-64 (Intel/AMD) | ARM64 |
 | --- | --- | --- |
-| Windows | Release package or source build | Source build only |
-| macOS | Source build only | Release package or source build (Apple Silicon) |
-| Linux | Release package or source build | Release package or source build |
+| Windows 10 and 11 | [Release](#install-on-windows) | [Build from source](#build-on-windows) |
+| macOS 11 or newer | [Build from source](#build-on-macos) | [Release](#install-on-macos) (Apple Silicon) |
+| Linux | [Release](#install-on-linux) | [Release](#install-on-linux) |
 
-Release packages are not available for every version. The [v0.1.0 release](https://github.com/doveide/dove/releases/tag/v0.1.0)
-only has Apple Silicon downloads. Check [Releases](https://github.com/doveide/dove/releases)
-for your platform, or [build from source](#build-and-run).
+The [latest release](https://github.com/doveide/dove/releases/latest) has packages for the
+"Release" platforms. CI builds and tests all six from source on every change.
 
 > [!NOTE]
 > **dove v2**, a rebuild on our own GPU renderer with a new design, is in the works
@@ -96,10 +95,10 @@ Then open a folder from a terminal with `dove .`.
 
 ## Install on Windows
 
-Windows 10 (1703 or newer) and 11, x64. If your chosen [release](https://github.com/doveide/dove/releases)
-has `dove-<version>-x64-setup.exe`, download and run it. Otherwise, [build from source](#build-on-windows).
-The installer installs dove for all users, adds `dove` to the PATH, and upgrades an older install
-in place. Uninstall it under **Settings › Apps › Installed apps**.
+Windows 10 (1703 or newer) and 11, x64. Download `dove-<version>-x64-setup.exe` from
+[Releases](https://github.com/doveide/dove/releases) and run it. It installs dove for all users,
+puts `dove` on the PATH, and upgrades an older install in place. Uninstall it under **Settings ›
+Apps › Installed apps**. On ARM64, [build from source](#build-on-windows).
 
 - **Save your work first.** The setup and the uninstaller close a running dove without asking it
   to save.
@@ -113,8 +112,7 @@ terminal with `dove .`.
 
 ## Install on Linux
 
-x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer). If there is no package for your
-architecture on [Releases](https://github.com/doveide/dove/releases), [build from source](#build-on-linux).
+x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/doveide/dove/main/install.sh | sh
@@ -161,7 +159,10 @@ cargo run --release --locked -p dove -- .
 ```
 
 On x64, `target\release\dove.exe` needs no extra runtime. Copy it (and `dove.pdb`, for readable
-crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows).
+crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows). Build
+with `GGML_NATIVE=OFF` in the environment before you copy it to another machine: otherwise
+whisper.cpp is compiled for your CPU and can crash on another one
+([#59](https://github.com/doveide/dove/issues/59)).
 
 ### Build on Linux
 
