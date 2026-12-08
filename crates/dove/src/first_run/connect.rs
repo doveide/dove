@@ -677,7 +677,7 @@ impl FirstRun {
                         .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("Get a key at {host}"))),
                 )
             });
-        let line = |icon: IconName, color: Hsla, text: String, ink: Hsla| div().flex().items_start().gap(px(7.)).child(div().pt(px(1.5)).child(Icon::new(icon).size(px(12.)).text_color(color))).child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(ink).child(text));
+        let line = |icon: IconName, color: Hsla, text: String, ink: Hsla| div().flex().items_start().gap(px(7.)).child(div().pt(px(1.5)).child(crate::kit::icon_or_spinner(icon, 12., color))).child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(ink).child(text));
         let safe = line(IconName::Lock, t.text_muted, format!("Saved in {}. Never written into your project, and only ever sent to {name}.", dove_os::secrets::keychain_label()), t.text_muted);
         let mut panel = div().flex().flex_col().gap(px(10.)).pt(px(14.)).pb(px(14.)).px(px(16.)).rounded(px(10.)).bg(t.veil(0x08)).border_1().border_color(t.veil(0x14)).child(header);
         let models_line = |count: usize| {

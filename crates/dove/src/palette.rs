@@ -390,6 +390,9 @@ impl Entry {
     }
 }
 
+/// What the model chip opens the model picker as.
+const MODEL_CHIP: &str = "ctrl-k-chip-model";
+
 /// A start option chip's menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Chip {
@@ -566,6 +569,9 @@ impl Palette {
         }
         self.open = false;
         self.chip = None;
+        if crate::ai::picker::is_open(MODEL_CHIP, cx) {
+            crate::ai::picker::close(false, cx);
+        }
         self.symbols_task = Task::ready(());
         self.reading_task = None;
         self.stop_contents();
@@ -1559,7 +1565,7 @@ impl Palette {
                 })
             })
             .child(match &row.glyph {
-                Glyph::Icon(icon, size, ink) => Icon::new(*icon).size(px(*size)).text_color(ink.color(t)).into_any_element(),
+                Glyph::Icon(icon, size, ink) => kit::icon_or_spinner(*icon, *size, ink.color(t)),
                 Glyph::Role(role) => kit::role_icon(*role, 15., t).into_any_element(),
                 Glyph::File(name) => file_icon(Path::new(name), t.text_secondary, t).size(px(14.)).into_any_element(),
                 Glyph::Key(key) => div()
@@ -1745,6 +1751,7 @@ impl Palette {
         div()
             .id(("ctrl-k-chip", chip as usize))
             .control(accesskit::Role::Button, format!("{label} {value}: change"), t)
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -1755,13 +1762,30 @@ impl Palette {
             .bg(t.shade(0x40))
             .cursor_pointer()
             .hover(|this| this.bg(t.veil(0x0d)))
-            .on_click(move |_, _, cx| {
+            .on_click(move |_, window, cx| {
                 cx.stop_propagation();
+                if chip == Chip::Model {
+                    // The model picker: the one every model choice opens.
+                    let Some(current) = this.upgrade().map(|palette| palette.read(cx).start.model.clone()) else { return };
+                    let this = this.clone();
+                    let _ = this.update(cx, |palette, cx| {
+                        palette.chip = None;
+                        cx.notify();
+                    });
+                    crate::ai::picker::Request::new(MODEL_CHIP, current.or_else(|| tasks::default_model(cx))).tools().open(window, cx, move |model, _, _, cx| {
+                        let _ = this.update(cx, |palette, cx| {
+                            palette.start.model = Some(model);
+                            cx.notify();
+                        });
+                    });
+                    return;
+                }
                 let _ = this.update(cx, |palette, cx| {
                     palette.chip = if palette.chip == Some(chip) { None } else { Some(chip) };
                     cx.notify();
                 });
             })
+            .when(chip == Chip::Model, |this| this.child(crate::ai::picker::anchor(MODEL_CHIP)))
             .child(div().text_size(px(11.)).text_color(t.text_muted).child(label))
             .child(div().text_size(px(11.5)).text_color(t.text).child(value))
             .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
@@ -1845,15 +1869,8 @@ impl Palette {
                     ));
                 }
             }
-            Chip::Model => {
-                for choice in tasks::model_choices(cx) {
-                    let id = choice.id.clone();
-                    choices.push((choice.name, self.start.model.as_ref() == Some(&id), Box::new(move |start| start.model = Some(id.clone()))));
-                }
-                if choices.is_empty() {
-                    choices.push(("Default model".into(), true, Box::new(|start| start.model = None)));
-                }
-            }
+            // The model chip opens the model picker instead.
+            Chip::Model => {}
         }
         choices
     }
@@ -1961,12 +1978,11 @@ impl Render for Palette {
             };
             div().py(px(14.)).px(px(10.)).text_size(px(12.5)).text_color(t.text_muted).child(text)
         });
-        let chip_menu = self.chip.filter(|_| start_ix.is_some()).map(|chip| {
+        let chip_menu = self.chip.filter(|chip| start_ix.is_some() && *chip != Chip::Model).map(|chip| {
             let left = match chip {
                 Chip::Project => 40.,
                 Chip::Branch => 119.,
-                Chip::Mode => 239.,
-                Chip::Model => 332.,
+                Chip::Mode | Chip::Model => 239.,
             };
             div().absolute().top(px(6. + 57. + 2.)).left(px(left)).child(self.chip_menu(chip, window, cx))
         });
@@ -1990,7 +2006,7 @@ impl Render for Palette {
                     .upgrade()
                     .and_then(|workspace| workspace.read(cx).command_field_bounds())
                     .is_some_and(|bounds| bounds.contains(&event.position));
-                if !in_field {
+                if !in_field && !crate::ai::picker::holds(event.position, cx) {
                     this.close(window, cx);
                 }
             }))

@@ -18,10 +18,10 @@ use super::{
     give,
     log::{Level, LogLine},
     program::{Phase as ProgramPhase, Program},
-    sidebar::{ai_button, empty_icon, progress_bar, spinner},
+    sidebar::{ai_button, empty_icon, progress_bar},
 };
 use crate::{
-    kit::{Btn, Control as _, MenuItem, Role, role_icon},
+    kit::{Btn, Control as _, MenuItem, Role, role_icon, spinner},
     panes::{
         debug::{
             self as debugger,
@@ -520,7 +520,7 @@ impl RunPage {
         let body = match &explain.answer {
             None => h_flex()
                 .gap(px(7.))
-                .child(spinner("explain-thinking", 13., t.text_muted, cx))
+                .child(spinner(13., t.text_muted))
                 .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Reading the program…"))
                 .into_any_element(),
             Some(Ok(answer)) => {
@@ -1035,7 +1035,7 @@ impl RunPage {
                 let header = h_flex()
                     .w_full()
                     .gap(px(8.))
-                    .child(spinner("task-running", 13., t.text_secondary, cx))
+                    .child(spinner(13., t.text_secondary))
                     .child(div().font_family(t.mono_font.clone()).text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(command))
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{who} · {} s", elapsed.as_secs())))
                     .child(div().flex_1())
@@ -1277,7 +1277,7 @@ impl RunPage {
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(spinner("tests-running", 13., t.text_secondary, cx))
+                            .child(spinner(13., t.text_secondary))
                             .child(div().text_size(px(12.5)).text_color(t.text).child(if planned > 0 { format!("Running tests · {done} of {planned}") } else { format!("Running tests · {done} done") })),
                     )
                     .child(progress_bar(if planned > 0 { done as f32 / planned as f32 } else { 0. }, 4., t))

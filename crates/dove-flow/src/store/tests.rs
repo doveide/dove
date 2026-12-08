@@ -428,3 +428,66 @@ fn list_shows_files_that_dont_open_and_they_can_still_be_exported_and_deleted() 
     assert!(store.dir().join("trash").join("newer.dove-flow").exists());
     assert_eq!(store.list().len(), 4);
 }
+
+/// A new flow tried before its first save keeps the id it ran under when
+/// saved, so its runs open it; one without an id, or with a taken one, gets
+/// a new id.
+#[test]
+fn a_new_flow_saves_under_the_id_its_runs_have() {
+    let temp = Temp::new();
+    let store = FlowStore::open(&temp.0);
+    let mut draft = reverse();
+    draft.id = new_id();
+    assert_eq!(store.locate(None, &draft.id), Whereabouts::Unsaved);
+    let saved = store.save_new(draft.clone()).unwrap();
+    assert_eq!(saved.id, draft.id);
+    assert_eq!(store.locate(None, &draft.id), Whereabouts::User);
+
+    let again = store.save_new(draft.clone()).unwrap();
+    assert_ne!(again.id, draft.id, "the id is taken");
+    assert_eq!(again.name, "Reverse engineering (2)");
+    draft.id = FlowId::default();
+    let unnamed = store.save_new(draft).unwrap();
+    assert!(!unnamed.id.as_str().is_empty());
+    assert_eq!(store.locate(None, &FlowId::default()), Whereabouts::Unsaved);
+}
+
+/// A deleted flow of yours is known as deleted, from the trash or, once the
+/// trash let it go, from its Versions.
+#[test]
+fn a_deleted_flow_is_located_as_deleted() {
+    let temp = Temp::new();
+    let store = FlowStore::open(&temp.0);
+    let flow = store.create(reverse()).unwrap();
+    store.delete(&flow.id).unwrap();
+    assert_eq!(store.locate(None, &flow.id), Whereabouts::Deleted { project: false });
+    fs::remove_dir_all(store.dir().join("trash")).unwrap();
+    assert_eq!(store.locate(None, &flow.id), Whereabouts::Deleted { project: false });
+    // Brought back from a run: under its own id again.
+    assert_eq!(store.save_new(flow.clone()).unwrap().id, flow.id);
+    assert_eq!(store.locate(None, &flow.id), Whereabouts::User);
+}
+
+/// A project's flow is found by the id its file holds, under a new file
+/// name too; deleted, its Versions remember it was there.
+#[test]
+fn a_project_flow_is_located_by_its_id() {
+    let temp = Temp::new();
+    let store = FlowStore::open(&temp.0.join("agent"));
+    let root = temp.0.join("project");
+    let path = crate::project::create(&root, &reverse()).unwrap();
+    let id = crate::project::read(&path).unwrap().id;
+    assert_eq!(store.locate(Some(&root), &id), Whereabouts::Project(path.clone()));
+    assert_eq!(store.locate(None, &id), Whereabouts::Unsaved, "another project open");
+    let renamed = path.with_file_name("renamed.json");
+    fs::rename(&path, &renamed).unwrap();
+    assert_eq!(store.locate(Some(&root), &id), Whereabouts::Project(renamed.clone()));
+    crate::project::delete(&renamed).unwrap();
+    assert_eq!(store.locate(Some(&root), &id), Whereabouts::Deleted { project: true });
+
+    // A new flow saved into the project keeps its id.
+    let mut draft = reverse();
+    draft.id = new_id();
+    let adopted = crate::project::adopt(&root, &draft).unwrap();
+    assert_eq!(store.locate(Some(&root), &draft.id), Whereabouts::Project(adopted));
+}

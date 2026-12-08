@@ -143,8 +143,8 @@ pub enum CanvasEvent {
     Menu { screen: Point<Pixels>, world: Pos, node: Option<NodeId> },
     /// A loop's wire or a "can ask" wire clicked: its popover.
     Wire { wire: WireId, screen: Point<Pixels> },
-    /// A node's model select clicked.
-    Model { node: NodeId, screen: Point<Pixels> },
+    /// A node's model select clicked (the picker opens at the select).
+    Model { node: NodeId },
     /// A node's problem Fix clicked.
     Problem { node: NodeId, screen: Point<Pixels> },
     /// Enter or a double-click on a node that isn't a team: its details.
@@ -1739,8 +1739,8 @@ impl Render for FlowCanvas {
                 let on_model = self.editable.then(|| {
                     let weak = weak.clone();
                     let id = id.clone();
-                    Rc::new(move |screen: Point<Pixels>, _: &mut Window, cx: &mut App| {
-                        let _ = weak.update(cx, |_, cx| cx.emit(CanvasEvent::Model { node: id.clone(), screen }));
+                    Rc::new(move |_: Point<Pixels>, _: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |_, cx| cx.emit(CanvasEvent::Model { node: id.clone() }));
                     }) as Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>
                 });
                 let on_fix = {

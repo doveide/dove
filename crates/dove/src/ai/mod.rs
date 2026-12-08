@@ -93,7 +93,7 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
 /// picker, a menu, a dialog, a key being changed, a sign-in); `false` when
 /// nothing was.
 pub fn dismiss(cx: &mut App) -> bool {
-    if ui::close_open_picker(cx) {
+    if picker::close(true, cx) {
         return true;
     }
     if providers::menu_open(cx) {

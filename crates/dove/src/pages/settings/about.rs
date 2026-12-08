@@ -23,6 +23,8 @@ pub const PAGE: PageDef = PageDef { id: Page::About, title: "About Dove", subtit
 
 pub const GITHUB: &str = "https://github.com/doveide/dove";
 pub const DISCORD: &str = "https://discord.gg/doveai";
+/// Dove's license (Apache-2.0), on GitHub.
+pub const LICENSE: &str = "https://github.com/doveide/dove/blob/main/LICENSE";
 const ISSUES_NEW: &str = "https://github.com/doveide/dove/issues/new";
 const DISCUSSIONS: &str = "https://github.com/doveide/dove/discussions";
 const GOOD_FIRST: &str = "https://github.com/doveide/dove/labels/good%20first%20issue";
@@ -146,7 +148,7 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .text_color(t.text)
                         .child(format!("Dove {}", updates::VERSION)),
                 )
-                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_secondary).child("Free and open source \u{b7} MIT license"))
+                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_secondary).child("Free and open source \u{b7} Apache-2.0 license"))
                 .child(
                     div()
                         .flex()
@@ -255,9 +257,9 @@ fn licenses_row(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
     let shown = *open.read(cx);
     let count = licenses::PACKAGES.len();
     let summary = if count == 0 {
-        "Dove is MIT. The list of the packages it uses wasn't built into this copy.".to_string()
+        "Dove is Apache-2.0. The list of the packages it uses wasn't built into this copy.".to_string()
     } else {
-        format!("Dove is MIT. It uses {count} other open source packages.")
+        format!("Dove is Apache-2.0. It uses {count} other open source packages.")
     };
     let toggle = open.clone();
     div()

@@ -124,10 +124,7 @@ fn make_copy(root: &Path, dir: &Path) -> Result<PathBuf, String> {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |at| at.as_millis());
     let path = dir.join(format!("try-{stamp}"));
     std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    let out = git(root, &["worktree", "add", "--detach", &path.to_string_lossy()]).map_err(|err| err.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
-    }
+    dove_git::worktree::add_detached(root, &path, "HEAD", true).map_err(|err| format!("{err:#}"))?;
     Ok(path)
 }
 
@@ -158,18 +155,6 @@ fn report_output(report: &str) -> &str {
 /// sessions.
 fn is_lead_name(name: &str) -> bool {
     name.strip_prefix("Flock").is_some_and(|rest| rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
-}
-
-fn remove_copy(root: &Path, copy: &Path) {
-    if let Err(err) = git(root, &["worktree", "remove", "--force", &copy.to_string_lossy()]) {
-        log::warn!("removing the try's copy {}: {err}", copy.display());
-    }
-    // git leaves the folder behind on Windows while anything still has it
-    // open; it's the try's own, so it goes too.
-    if copy.exists() {
-        let _ = std::fs::remove_dir_all(copy);
-        let _ = git(root, &["worktree", "prune"]);
-    }
 }
 
 /// Apply the copy's changes to the project.
@@ -475,7 +460,7 @@ impl Trying {
                 .background_executor()
                 .spawn(async move {
                     let kept = keep_copy(&root, &copy);
-                    remove_copy(&root, &copy);
+                    dove_git::worktree::remove(&root, &copy);
                     kept
                 })
                 .await;
@@ -499,7 +484,7 @@ impl Trying {
     /// Remove the copy (off the UI thread).
     fn discard_copy(&mut self) {
         if let Some((copy, root)) = self.copy.take() {
-            std::thread::spawn(move || remove_copy(&root, &copy));
+            std::thread::spawn(move || dove_git::worktree::remove(&root, &copy));
         }
     }
 
@@ -652,7 +637,7 @@ impl Trying {
                 None => ("What it's writing", sub.activity.clone().filter(|_| !yielded).unwrap_or_else(|| if live { "Thinking…".to_owned() } else { word.to_owned() })),
             };
             panel = panel.child(
-                ui::section(title, live.then(|| Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.blue).into_any_element()), t)
+                ui::section(title, live.then(|| crate::kit::spinner(13., t.blue).into_any_element()), t)
                     .border_b_0()
                     .child(div().text_size(px(12.)).line_height(px(18.)).text_color(t.text).child(doing)),
             );
@@ -702,7 +687,7 @@ impl Render for Trying {
             let reached = !matches!(state, None | Some(NodeState::Idle | NodeState::Queued));
             let icon: AnyElement = match &state {
                 Some(NodeState::Done) => Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green).into_any_element(),
-                Some(NodeState::Running | NodeState::Waiting) => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.blue).into_any_element(),
+                Some(NodeState::Running | NodeState::Waiting) => crate::kit::spinner(13., t.blue).into_any_element(),
                 Some(NodeState::NeedsYou) => Icon::new(IconName::CircleAlert).size(px(13.)).text_color(t.yellow).into_any_element(),
                 Some(NodeState::Failed(_)) => Icon::new(IconName::CircleX).size(px(13.)).text_color(t.red).into_any_element(),
                 _ => div().size(px(6.)).rounded_full().bg(t.veil(0x2e)).into_any_element(),

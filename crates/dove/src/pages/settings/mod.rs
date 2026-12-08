@@ -291,14 +291,16 @@ impl SettingsView {
     fn render_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let counts = (!self.query.is_empty()).then(|| self.matches(cx).into_iter().map(|(page, found)| (page.id, found.len())).collect::<Vec<_>>());
+        let project = self.root(cx).map(|root| kit::project_name(&root));
+        // With no project open, Settings was opened over the start screen.
         let back_label = match self.back {
+            _ if project.is_none() => "Start",
             ViewKind::Agents => "Agents",
             ViewKind::Changes => "Changes",
             ViewKind::Run => "Run",
             _ => "Code",
         };
         let searching = self.search.read(cx).focus_handle(cx).is_focused(window);
-        let project = self.root(cx).map(|root| kit::project_name(&root));
         let back = div()
             .flex()
             .flex_none()

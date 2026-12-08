@@ -14,44 +14,28 @@ mod form;
 pub mod format;
 pub mod store;
 
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 use dove_tests::{Kind, tree::State};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
-use crate::{motion, panes::file_icon, theme::Tokens};
+use crate::{kit::spinner, panes::file_icon, theme::Tokens};
 
 pub use store::{failed_count, file_saved, is_running, store};
 
-/// How long the running spinner takes to turn once (before the pace).
-const SPIN: Duration = Duration::from_millis(900);
-
 /// The icon of a test's (or group's) state, `size` square.
-pub(crate) fn status_icon(id: impl Into<ElementId>, state: State, size: f32, t: &Tokens, cx: &App) -> AnyElement {
+pub(crate) fn status_icon(state: State, size: f32, t: &Tokens) -> AnyElement {
     let (name, color) = match state {
         State::Passed => (IconName::CircleCheck, t.status_done),
         State::Failed => (IconName::CircleX, t.danger),
         State::Skipped => (IconName::CircleDashed, t.text_muted),
         State::NotRun => (IconName::Circle, t.line_number),
         State::Queued => (IconName::CircleDashed, t.accent),
-        State::Running => (IconName::LoaderCircle, t.accent),
+        State::Running => return spinner(size, t.accent).into_any_element(),
     };
-    let icon = Icon::new(name).size(px(size)).text_color(color);
-    if state != State::Running {
-        return div().flex_none().child(icon).into_any_element();
-    }
-    let period = motion::duration(SPIN, cx);
-    if period.is_zero() {
-        return div().flex_none().child(icon).into_any_element();
-    }
-    div()
-        .flex_none()
-        .child(icon.with_animation(id, Animation::new(period).repeat(), |icon, t| {
-            icon.rotate(radians(t * std::f32::consts::TAU))
-        }))
-        .into_any_element()
+    div().flex_none().child(Icon::new(name).size(px(size)).text_color(color)).into_any_element()
 }
 
 /// What the workspace's chips and top strip show of the tests: whether they

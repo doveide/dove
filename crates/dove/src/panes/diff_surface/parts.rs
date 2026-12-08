@@ -943,8 +943,6 @@ impl DiffSurface {
         let progress = set.progress();
         let listing = matches!(set.state(), LoadState::Loading);
         let done = if progress.known == 0 { 0. } else { progress.read as f32 / progress.known as f32 };
-        let spins = motion::pace(cx) != Pace::Fast && !cx.reduce_motion();
-        let loader = Icon::new(IconName::LoaderCircle).size(px(14.)).text_color(t.accent);
         h_flex()
             .size_full()
             .block_mouse_except_scroll()
@@ -952,15 +950,7 @@ impl DiffSurface {
             .gap(px(9.))
             .border_b_1()
             .border_color(t.border)
-            .child(if spins {
-                loader
-                    .with_animation("diff-reading", Animation::new(Duration::from_millis(900)).repeat(), |icon, turn| {
-                        icon.transform(Transformation::rotate(percentage(turn)))
-                    })
-                    .into_any_element()
-            } else {
-                loader.into_any_element()
-            })
+            .child(crate::kit::spinner(14., t.accent))
             .child(div().font_weight(FontWeight::MEDIUM).text_size(px(12.5)).child("Reading the change"))
             .when(!listing, |this| {
                 this.child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{} of {}", count_label(progress.read), plural(progress.known, "file", "files"))))

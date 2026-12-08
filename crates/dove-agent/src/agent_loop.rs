@@ -41,6 +41,7 @@ mod drift;
 mod guarding;
 pub(crate) mod pausing;
 mod learning;
+mod paths;
 pub(crate) mod resuming;
 mod settled;
 mod stalling;
@@ -49,6 +50,7 @@ mod waiting;
 use crate::flow::{EntryOutcome, EntryWait, Payload, RunCx};
 use crate::guards::{engine::Guards, matcher::StreamScan};
 use guarding::{Guarded, RanCall};
+use paths::PathScan;
 use crate::{
     approval::{ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
     flow::{FlowRun, McpAllow, NodePath, RunMode, budget::{TaskBudget, usd}},
@@ -302,7 +304,8 @@ impl ToolUi for HeadlessUi {
 enum Block {
     Text { item: ItemId, text: String },
     Thinking { item: ItemId, text: String },
-    Tool { item: ItemId, id: String, name: String, json: String },
+    /// `paths`: an edit's, following the files it names as they stream.
+    Tool { item: ItemId, id: String, name: String, json: String, paths: Option<PathScan> },
 }
 
 enum Streamed {
@@ -3152,8 +3155,9 @@ impl Agent {
                             let item = self.item_id("tool");
                             let mut call = self.tool_item(&name, &Json::Null);
                             call.id = item.clone();
+                            let paths = (call.kind == ToolKind::Edit).then(PathScan::default);
                             (self.emit)(Event::ItemAdded(Item::Tool(call)));
-                            blocks.insert(index, Block::Tool { item, id, name, json: String::new() });
+                            blocks.insert(index, Block::Tool { item, id, name, json: String::new(), paths });
                         }
                     },
                     StreamEvent::ToolCallDelta { index, partial_json } => {
@@ -3161,8 +3165,20 @@ impl Agent {
                             stream.push(&partial_json);
                             self.start_early(call, stream, looked);
                         }
-                        if let Some(Block::Tool { json, .. }) = blocks.get_mut(&index) {
+                        let mut named = None;
+                        if let Some(Block::Tool { item, name, json, paths, .. }) = blocks.get_mut(&index) {
                             json.push_str(&partial_json);
+                            // The file it writes shows once its path has
+                            // streamed ("Writing main.cpp"), not once all
+                            // its content has.
+                            if let Some(path) = paths.as_mut().and_then(|paths| paths.scan(json)) {
+                                named = Some((item.clone(), name.clone(), path));
+                            }
+                        }
+                        if let Some((item, name, path)) = named {
+                            let mut call = self.tool_item(&name, &serde_json::json!({ "path": path }));
+                            call.id = item;
+                            (self.emit)(Event::ItemUpdated(Item::Tool(call)));
                         }
                         if self.guard_tool_delta(index, &partial_json) {
                             return self.cut_stream(model, &blocks, &request_abort);

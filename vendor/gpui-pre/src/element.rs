@@ -441,22 +441,25 @@ impl<E: Element> Drawable<E> {
                             window.a11y.node_bounds.insert(node_id, bounds);
                             pushed_a11y_node = window.a11y.nodes.push(node_id, node);
                             #[cfg(debug_assertions)]
-                            if pushed_a11y_node {
+                            {
                                 let view = window
                                     .a11y
                                     .view_type_names
                                     .get(&window.current_view())
                                     .copied();
                                 let source_location = self.element.source_location();
-                                window.a11y.nodes.record_node_info(
-                                    node_id,
-                                    crate::window::a11y::debug::NodeDebugInfo {
-                                        synthetic: false,
-                                        view,
-                                        element_id: global_id.last().map(|id| format!("{id:?}")),
-                                        source_location,
-                                    },
-                                );
+                                let info = crate::window::a11y::debug::NodeDebugInfo {
+                                    synthetic: false,
+                                    view,
+                                    element_id: global_id.last().map(|id| format!("{id:?}")),
+                                    source_location,
+                                };
+                                if pushed_a11y_node {
+                                    window.a11y.nodes.record_node_info(node_id, info);
+                                } else {
+                                    // dove patch (a11y duplicates logged)
+                                    window.a11y.nodes.report_duplicate(node_id, info);
+                                }
                             }
                         }
                     }

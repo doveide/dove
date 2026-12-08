@@ -259,7 +259,7 @@ impl DebugPanel {
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(Icon::new(IconName::LoaderCircle).size(px(14.)).text_color(t.accent))
+                            .child(crate::kit::spinner(14., t.accent))
                             .child(
                                 div()
                                     .flex_1()
@@ -313,7 +313,7 @@ impl DebugPanel {
                     .h(px(30.))
                     .px(px(8.))
                     .gap(px(8.))
-                    .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.accent))
+                    .child(crate::kit::spinner(13., t.accent))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(text))
                     .into_any_element()
             }

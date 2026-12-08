@@ -605,7 +605,7 @@ impl Panel for TestDetailPanel {
                 h_flex()
                     .gap(px(8.))
                     .min_w_0()
-                    .child(status_icon("tests-detail-state", state, 15., &t, cx))
+                    .child(status_icon(state, 15., &t))
                     .child(
                         div()
                             .min_w_0()

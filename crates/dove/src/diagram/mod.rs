@@ -10,18 +10,12 @@ mod layout;
 mod parse;
 mod render;
 
-use std::{
-    cell::RefCell,
-    hash::{DefaultHasher, Hash, Hasher},
-    rc::Rc,
-};
-
-use gpui_kit::SharedString;
+use std::{cell::RefCell, rc::Rc};
 
 pub use render::render;
 
-/// A parsed diagram. Cheap to clone; it keeps its laid-out scene, so parse it
-/// once per source and render it every frame.
+/// A parsed diagram. Cheap to clone; it keeps its laid-out scenes, so parse
+/// it once per source and render it every frame.
 #[derive(Clone, Debug)]
 pub struct Diagram(Rc<Inner>);
 
@@ -29,24 +23,15 @@ pub struct Diagram(Rc<Inner>);
 struct Inner {
     title: Option<String>,
     body: parse::Body,
-    /// Hash of the source: the id of the diagram's scroll area.
-    id: u64,
-    /// The scene, and the fonts it was measured with.
-    scene: RefCell<Option<(SharedString, SharedString, Rc<layout::Scene>)>>,
+    /// The scenes, and the fonts they were measured with.
+    laid: RefCell<Option<render::Laid>>,
 }
 
 impl Diagram {
     /// Parse mermaid source; `None` for unsupported or malformed diagrams.
     pub fn parse(src: &str) -> Option<Self> {
         let parsed = parse::parse(src)?;
-        let mut hasher = DefaultHasher::new();
-        src.hash(&mut hasher);
-        Some(Self(Rc::new(Inner {
-            title: parsed.title,
-            body: parsed.body,
-            id: hasher.finish(),
-            scene: RefCell::default(),
-        })))
+        Some(Self(Rc::new(Inner { title: parsed.title, body: parsed.body, laid: RefCell::default() })))
     }
 
     /// The title from a `%% title:` comment, front matter, `accTitle` or a

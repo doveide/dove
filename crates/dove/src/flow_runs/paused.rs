@@ -21,7 +21,9 @@ use gpui_kit::*;
 
 use crate::{
     agents::AgentSession,
-    kit::{Btn, Menu, MenuEvent, MenuItem, menu_overlay},
+    ai::picker,
+    flow_editor::geometry::strip_effort,
+    kit::Btn,
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -114,12 +116,6 @@ fn paused_node(run: &runs::RunRecord) -> Option<String> {
         })
     })
 }
-
-/// Model menus open on a pause card (by approval id).
-#[derive(Default)]
-struct Menus(Option<(Entity<Menu>, Subscription)>);
-
-impl Global for Menus {}
 
 /// The card in the task's column.
 pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -> AnyElement {
@@ -230,9 +226,14 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
         ));
     }
     if let Some(label) = pause.other_model.clone() {
-        let (session2, id2) = (session.clone(), id.clone());
+        let key: SharedString = format!("pause-pick-{id}").into();
+        let open = picker::is_open(&key, cx);
+        let (session2, id2, run2, node2, key2) = (session.clone(), id.clone(), run.clone(), node.clone(), key.clone());
         let pick = h_flex()
             .id("pause-pick-model")
+            .role(accesskit::Role::ComboBox)
+            .aria_label(format!("{label}: pick a model"))
+            .relative()
             .gap(px(6.))
             .py(px(4.))
             .pl(px(10.))
@@ -240,11 +241,13 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
             .rounded(px(6.))
             .bg(t.veil(0x0f))
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(if open { t.blue } else { t.veil(0x1a) })
             .cursor_pointer()
+            .hover(|this| this.bg(t.veil(0x14)))
             .child(div().text_size(px(12.5)).text_color(t.text).child("Pick"))
             .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
-            .on_click(move |event, window, cx| open_models(&session2, &id2, event.position(), window, cx));
+            .child(picker::anchor(key))
+            .on_click(move |_, window, cx| pick_model(&session2, &id2, run2.clone(), node2.clone(), key2.clone(), window, cx));
         ways = ways.child(way(label, "Just for this run, or save it to the flow.".into(), false, pick.into_any_element(), &t));
     }
     let (session3, id3) = (session.clone(), id.clone());
@@ -260,14 +263,7 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, cx: &mut App) -
                 .on_click(move |_, _, cx| respond(&session3, &id3, "stop", None, cx)),
         ),
     );
-    let menu = cx.try_global::<Menus>().and_then(|menus| menus.0.as_ref().map(|(menu, _)| menu.clone()));
-    v_flex()
-        .w_full()
-        .gap(px(14.))
-        .child(red_card)
-        .child(ways)
-        .children(menu.map(|menu| menu_overlay(&menu, cx).into_any_element()))
-        .into_any_element()
+    v_flex().w_full().gap(px(14.)).child(red_card).child(ways).into_any_element()
 }
 
 /// One way to keep going: what it does, what it means, its button.
@@ -291,28 +287,68 @@ fn way(title: String, line: String, chosen: bool, button: AnyElement, t: &Tokens
         .child(button)
 }
 
-/// Pick: the models the task can use; the paused agent goes on with it.
-fn open_models(session: &Entity<AgentSession>, approval: &Arc<str>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let choices = crate::tasks::model_choices(cx);
-    let items: Vec<MenuItem> = choices
-        .into_iter()
-        .map(|choice| {
-            let (session, approval, id) = (session.clone(), approval.clone(), choice.id.clone());
-            MenuItem::new(choice.name.clone()).on_select(move |_, cx| respond(&session, &approval, "model", Some(&id), cx))
-        })
-        .collect();
-    if items.is_empty() {
-        return;
-    }
-    let menu = cx.new(|cx| Menu::new(items, at, Anchor::TopRight, window, cx).width(240.));
-    let subscription = cx.subscribe(&menu, |_, event: &MenuEvent, cx| {
-        if matches!(event, MenuEvent::Dismissed) {
-            cx.default_global::<Menus>().0 = None;
-            cx.refresh_windows();
+/// Pick: another model for the paused agent, which goes on with it; this
+/// run only, or the flow's step from now on too.
+fn pick_model(
+    session: &Entity<AgentSession>,
+    approval: &Arc<str>,
+    run: Option<Arc<runs::RunRecord>>,
+    node: Option<String>,
+    key: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // The step's model in the flow, else the task's.
+    let current = run
+        .as_ref()
+        .zip(node.as_deref())
+        .and_then(|(run, node)| step_model(run.flow()?, node))
+        .or_else(|| session.read(cx).models().0.clone());
+    let (session, approval) = (session.clone(), approval.clone());
+    let request = picker::Request::new(key, current).tools();
+    let request = if run.is_some() && node.is_some() { request.scopes("Use it", &["Just this run", "Save to the flow"]) } else { request };
+    request.open(window, cx, move |model, scope, window, cx| {
+        if let (1, Some(run), Some(node)) = (scope, &run, &node) {
+            save_model(run, node, &model, window, cx);
         }
+        respond(&session, &approval, "model", Some(&model), cx);
     });
-    cx.default_global::<Menus>().0 = Some((menu, subscription));
-    cx.refresh_windows();
+}
+
+/// The agents of `flow` at `node` (a path in a run: `swarm/inner`).
+fn agents_at<'a>(flow: &'a mut dove_flow::Flow, node: &str) -> impl Iterator<Item = &'a mut dove_flow::model::AgentNode> {
+    let node = node.rsplit('/').next().unwrap_or(node).to_owned();
+    std::iter::once(&mut flow.graph)
+        .chain(flow.swarms.values_mut().map(|swarm| &mut swarm.graph))
+        .flat_map(|graph| graph.nodes.iter_mut())
+        .filter(move |found| found.id.as_str() == node)
+        .filter_map(|found| match &mut found.kind {
+            dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) => Some(agent),
+            _ => None,
+        })
+}
+
+/// The model the flow runs `node` on, without its effort.
+fn step_model(mut flow: dove_flow::Flow, node: &str) -> Option<Arc<str>> {
+    let agent = agents_at(&mut flow, node).next()?;
+    Some(strip_effort(agent.model.trim()).into())
+}
+
+/// Run the flow's step `node` (a path in the run) on `model` from now on,
+/// its effort kept.
+fn save_model(run: &runs::RunRecord, node: &str, model: &str, window: &mut Window, cx: &mut App) {
+    let (node, model) = (node.to_owned(), model.to_owned());
+    super::trouble::save_flow(
+        run,
+        move |flow| {
+            for agent in agents_at(flow, &node) {
+                let effort = agent.model[strip_effort(&agent.model).len()..].to_owned();
+                agent.model = format!("{model}{effort}");
+            }
+        },
+        window,
+        cx,
+    );
 }
 
 /// The board card's red line ("Paused: Anthropic key not valid", "Paused:

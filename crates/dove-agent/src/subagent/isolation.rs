@@ -33,9 +33,10 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
+use dove_git::worktree::{self, NO_HOOKS, NO_MAINTENANCE};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh64::xxh64;
 
@@ -49,18 +50,6 @@ pub(crate) const TARGET_DIR: &str = ".flock-target";
 
 /// Merges into a tree happen one at a time.
 static MERGE: Mutex<()> = Mutex::new(());
-
-/// `git worktree add`, `remove` and `prune` read and rewrite
-/// `.git/worktrees` without a lock of their own: run together, one finds
-/// another's half-made entry and gives up ("failed to read
-/// .git/worktrees/…"). A batch starts its agents at the same moment, so
-/// these run one at a time; checking the files out, the slow part, does
-/// not.
-static WORKTREES: Mutex<()> = Mutex::new(());
-
-fn worktrees() -> MutexGuard<'static, ()> {
-    WORKTREES.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// What to do with a finished agent's changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -652,9 +641,7 @@ impl Isolation {
         if let Kind::Git { .. } = self.kind {
             // The build output is most of the copy: gone before the turn at git.
             let _ = fs::remove_dir_all(self.map.copy.join(TARGET_DIR));
-            let _one_at_a_time = worktrees();
-            let _ = git(&self.map.main, &["worktree", "remove", "--force", &self.map.copy.to_string_lossy()]);
-            let _ = git(&self.map.main, &["worktree", "prune"]);
+            worktree::remove(&self.map.main, &self.map.copy);
         }
         if self.map.copy.exists()
             && let Err(error) = fs::remove_dir_all(&self.map.copy)
@@ -812,15 +799,10 @@ enum Resolution {
 /// A worktree of `root`'s `HEAD` at `copy`, with the lead's uncommitted
 /// changes committed on top; returns that commit.
 fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
-    {
-        let _one_at_a_time = worktrees();
-        if copy.exists() {
-            let _ = git(root, &["worktree", "remove", "--force", &copy.to_string_lossy()]);
-            let _ = fs::remove_dir_all(copy);
-            let _ = git(root, &["worktree", "prune"]);
-        }
-        git(root, &[NO_HOOKS[0], NO_HOOKS[1], "worktree", "add", "--detach", "--no-checkout", &copy.to_string_lossy(), "HEAD"])?;
+    if copy.exists() {
+        worktree::remove(root, copy);
     }
+    worktree::add_detached(root, copy, "HEAD", false).map_err(|error| format!("{error:#}"))?;
     git(copy, &[NO_HOOKS[0], NO_HOOKS[1], "reset", "--hard", "-q"])?;
     let changed = git_bytes(root, &["diff", "HEAD", "--name-only", "--no-renames", "-z"])?;
     let untracked = git_bytes(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
@@ -839,13 +821,11 @@ fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
     let identity = ["-c", "user.name=Flock", "-c", "user.email=flock@dove.invalid", "-c", "commit.gpgsign=false"];
     let mut commit: Vec<&str> = NO_HOOKS.to_vec();
     commit.extend(identity);
+    commit.extend(NO_MAINTENANCE);
     commit.extend(["commit", "-q", "--no-verify", "--allow-empty", "-m", "Flock: the lead's tree"]);
     git(copy, &commit)?;
     git(copy, &["rev-parse", "HEAD"]).map(|base| base.trim().to_owned())
 }
-
-/// No hooks run for the worktree's own bookkeeping.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=.flock-no-hooks"];
 
 /// Copy `root` (what `.gitignore` keeps) to `copy`; returns the hashes.
 fn create_copy(root: &Path, copy: &Path) -> Result<BTreeMap<String, u64>, String> {

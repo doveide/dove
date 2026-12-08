@@ -477,7 +477,7 @@ impl ChangesPage {
                 .text_color(if step == Step::Later { t.text_muted } else { t.text });
             chip = match step {
                 Step::Done => chip.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.green)),
-                Step::Now => chip.child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.blue)),
+                Step::Now => chip.child(crate::kit::spinner(13., t.blue)),
                 Step::Later => chip.child(div().size(px(6.)).rounded(px(3.)).bg(t.veil(0x30))),
             };
             chip.child(label)
@@ -1094,7 +1094,7 @@ impl ChangesPage {
                     .gap(px(8.))
                     .py(px(7.))
                     .px(px(14.))
-                    .child(Icon::new(icon).size(px(14.)).text_color(color))
+                    .child(crate::kit::icon_or_spinner(icon, 14., color))
                     .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(check.name.clone()))
                     .children(check.title.clone().map(|title| div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(title)))
                     .child(div().flex_1())
@@ -1149,9 +1149,9 @@ fn plan_line(done: Option<bool>, words: String, t: &Tokens) -> Div {
         .items_center()
         .gap(px(7.))
         .child(match done {
-            Some(true) => Icon::new(IconName::Check).size(px(14.)).text_color(t.green),
-            Some(false) => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.blue),
-            None => Icon::new(IconName::X).size(px(13.)).text_color(t.red),
+            Some(true) => Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element(),
+            Some(false) => crate::kit::spinner(13., t.blue).into_any_element(),
+            None => Icon::new(IconName::X).size(px(13.)).text_color(t.red).into_any_element(),
         })
         .child(div().min_w_0().truncate().text_size(px(12.)).text_color(if done == Some(false) { t.text } else { t.text_secondary }).child(words))
 }

@@ -1,37 +1,56 @@
-//! dove runs as administrator on Windows, so the profiler's recorder (ETW,
-//! through samply/xperf) works without asking each time.
+//! Running dove as administrator on Windows, when Settings › General › Run
+//! Dove as administrator is on (off by default), so the profiler's recorder
+//! (ETW, through samply/xperf) works without asking each time. Off, dove
+//! runs as the user and samply's own elevated helper asks Windows for
+//! approval on each recording.
 //!
-//! A launch without admin rights relaunches itself through UAC ("runas")
-//! with the same folder and flags, and exits. It is done at startup rather
-//! than with a `requireAdministrator` manifest: GPUI embeds its own manifest,
-//! and a manifest would also make every test binary demand elevation.
-//! Elsewhere dove runs as the user ([`dove_os::process::relaunch_elevated`]
-//! is unsupported) and this does nothing.
+//! It stays off by default because Windows (UIPI) blocks dragging files and
+//! folders from File Explorer, which runs as the user, into a program that
+//! runs as administrator: no drop reaches an elevated dove.
 //!
-//! The persistence daemon (`dove --daemon`) is started by the elevated app,
-//! so it inherits the rights. The automation harness (`DOVE_AUTOMATION=1`)
+//! When it is on, a launch without admin rights relaunches itself through
+//! UAC ("runas") with the same folder and flags, and exits; declining UAC
+//! leaves this launch running as the user. The setting is read at startup,
+//! so a change applies the next time dove starts. It is done at startup
+//! rather than with a `requireAdministrator` manifest: GPUI embeds its own
+//! manifest, and a manifest would also make every test binary demand
+//! elevation. Elsewhere dove runs as the user
+//! ([`dove_os::process::relaunch_elevated`] is unsupported) and this does
+//! nothing.
+//!
+//! The persistence daemon (`dove --daemon`) is started by the app, so it
+//! has the app's rights. The automation harness (`DOVE_AUTOMATION=1`)
 //! stays unelevated: its pipe client runs as a normal process, and an
 //! elevated dove driven from an unelevated pipe would be a way around UAC.
 
 use std::path::Path;
 
-use crate::projects::instance::{Args, relaunch_args};
+use crate::{
+    pages::settings::general::RUN_AS_ADMIN,
+    projects::instance::{Args, relaunch_args},
+};
 
-/// Make sure this process runs as administrator where dove does: relaunch
-/// elevated and exit when it doesn't. Returns when it does (or under
-/// automation, or on an OS where dove runs as the user).
+/// Relaunch as administrator, when asked to: the setting is on, and this
+/// launch is neither elevated already nor under automation.
 pub fn ensure(args: &Args, cwd: &Path, automation: bool) {
-    if automation || dove_os::process::is_elevated() {
+    if !relaunches(automation, || crate::settings::store::get::<bool>(RUN_AS_ADMIN, None), dove_os::process::is_elevated) {
         return;
     }
-    let refused = "dove runs as administrator, so the profiler can record without asking each time.\n\n\
-                   Start dove again and choose Yes when Windows asks.";
-    match dove_os::process::relaunch_elevated(&relaunch_args(args, cwd), refused) {
+    let refused = "Dove is set to run as administrator, so the profiler can record without asking each time. \
+                   It runs without administrator rights this time.\n\n\
+                   To stop being asked when Dove starts, turn off Settings › General › Run Dove as administrator.";
+    // Declined (the message above is shown) or unsupported: go on as the user.
+    if dove_os::process::relaunch_elevated(&relaunch_args(args, cwd), refused).is_ok() {
         // The elevated dove takes over.
-        Ok(()) => std::process::exit(0),
-        Err(dove_os::Error::Unsupported(_)) => {}
-        Err(_) => std::process::exit(1),
+        std::process::exit(0);
     }
+}
+
+/// Whether a launch relaunches as administrator: only with the setting on
+/// (`wanted`), outside automation, and when not elevated already. The
+/// setting and the rights are only looked up when they decide.
+fn relaunches(automation: bool, wanted: impl FnOnce() -> bool, elevated: impl FnOnce() -> bool) -> bool {
+    !automation && wanted() && !elevated()
 }
 
 #[cfg(test)]
@@ -39,6 +58,21 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
     use std::{ffi::OsString, path::PathBuf};
+
+    #[test]
+    fn relaunches_only_when_the_setting_asks() {
+        // Off (the default): never, elevated or not.
+        assert!(!relaunches(false, || false, || false));
+        assert!(!relaunches(false, || false, || true));
+        // On: only a launch that isn't elevated yet.
+        assert!(relaunches(false, || true, || false));
+        assert!(!relaunches(false, || true, || true));
+        // Automation never does, whatever the setting says.
+        assert!(!relaunches(true, || true, || false));
+        // The default is off.
+        let setting = crate::settings::registry::find(RUN_AS_ADMIN).expect("the setting is registered");
+        assert_eq!(setting.default.value(), serde_json::Value::Bool(false));
+    }
 
     #[test]
     fn relaunch_keeps_flags_folder_and_where_it_came_from() {

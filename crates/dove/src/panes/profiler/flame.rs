@@ -579,7 +579,8 @@ impl ProfilePanel {
                     Some(
                         "Windows samples CPUs through ETW, which only administrators can start. Choose Yes \
                          when Windows asks whether samply may make changes; recording starts right after. \
-                         Declining stops here and says how to record instead."
+                         Declining stops here and says how to record instead. To record without being asked, \
+                         turn on Settings › General › Run Dove as administrator."
                             .into(),
                     ),
                     Some(self.sweep(None, 260., window, cx)),

@@ -316,7 +316,10 @@ impl Remote for GitRemote {
         let mut add = vec!["add", "-A", "--"];
         add.extend(paths.iter().map(String::as_str));
         git_checked(&self.tree, &add)?;
-        let mut commit = vec!["commit", "-q", "-m", message, "--"];
+        // No automatic maintenance: its pruning would remove the entry of a
+        // worktree dove is adding meanwhile (`dove_git::worktree`).
+        let mut commit: Vec<&str> = dove_git::worktree::NO_MAINTENANCE.to_vec();
+        commit.extend(["commit", "-q", "-m", message, "--"]);
         commit.extend(paths.iter().map(String::as_str));
         git_checked(&self.tree, &commit)?;
         let sha = git(&self.tree, &["rev-parse", "HEAD"])?.trim().to_owned();
@@ -371,11 +374,12 @@ pub fn checkout(root: &Path, tree: &Path, sha: &str) -> Result<()> {
     if tree.exists() {
         std::fs::remove_dir_all(tree).with_context(|| format!("removing the stale {tree_str}"))?;
     }
-    let _ = git_checked(root, &["worktree", "prune"]);
+    // A registration the folder outlived goes; nobody else's is touched.
+    dove_git::worktree::remove(root, tree);
     if let Some(parent) = tree.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    git_checked(root, &["worktree", "add", "-q", "--detach", "--force", &tree_str, sha]).context("adding the worktree")?;
+    dove_git::worktree::add_detached(root, tree, sha, true).context("adding the worktree")?;
     Ok(())
 }
 

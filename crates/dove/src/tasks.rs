@@ -1323,68 +1323,6 @@ fn provider_group(provider: &str, base_url: &str) -> String {
     }
 }
 
-/// Where a group sits in the picker: the big providers first, the others
-/// by name, the models on this machine last.
-fn group_rank(group: &str) -> (u8, &str) {
-    match group {
-        "Anthropic" => (0, ""),
-        "OpenAI" => (1, ""),
-        "Google" => (2, ""),
-        "OpenRouter" => (3, ""),
-        "On this machine" => (5, ""),
-        other => (4, other),
-    }
-}
-
-/// A model's family and version, from its name: "Claude Opus 5.5" is
-/// ("claude opus", [5, 5]), "GPT-5.4 mini" ("gpt- mini", [5, 4]); a name
-/// without a number is its own family.
-fn family_version(name: &str) -> (String, Vec<u32>) {
-    let Some(start) = name.find(|c: char| c.is_ascii_digit()) else {
-        return (name.to_lowercase(), Vec::new());
-    };
-    let end = name[start..].find(|c: char| !c.is_ascii_digit() && c != '.').map_or(name.len(), |len| start + len);
-    let number = name[start..end].trim_end_matches('.');
-    let version = number.split('.').filter_map(|part| part.parse().ok()).collect();
-    let family = format!("{}{}", &name[..start], &name[start + number.len()..]);
-    (family.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase(), version)
-}
-
-/// The model picker's rows, grouped by provider ([`group_rank`]). With
-/// nothing searched, each provider's current models: the newest of each
-/// family ("Opus 5.5", not "Opus 4.8"), without aliases and dated
-/// snapshots ("(latest)", "(2024-08-06)"), and the one in use whatever it
-/// is. A search looks through every model.
-pub fn menu_models(choices: &[ModelChoice], current: Option<&str>, query: &str) -> Vec<ModelChoice> {
-    let query = query.to_lowercase();
-    let mut shown: Vec<&ModelChoice> = if query.trim().is_empty() {
-        let mut newest: Vec<(&ModelChoice, String, Vec<u32>)> = Vec::new();
-        for choice in choices.iter().filter(|choice| !choice.name.contains('(')) {
-            let (family, version) = family_version(&choice.name);
-            match newest.iter_mut().find(|(kept, kept_family, _)| kept.group == choice.group && *kept_family == family) {
-                Some(slot) if version > slot.2 => *slot = (choice, family, version),
-                Some(_) => {}
-                None => newest.push((choice, family, version)),
-            }
-        }
-        let mut shown: Vec<&ModelChoice> = newest.into_iter().map(|(choice, ..)| choice).collect();
-        if let Some(used) = choices.iter().find(|choice| current == Some(&*choice.id))
-            && !shown.iter().any(|choice| choice.id == used.id)
-        {
-            shown.push(used);
-        }
-        shown
-    } else {
-        choices
-            .iter()
-            .filter(|choice| query.split_whitespace().all(|word| format!("{} {} {}", choice.name, choice.provider, choice.note).to_lowercase().contains(word)))
-            .collect()
-    };
-    // Stable: within a group, the catalog's order.
-    shown.sort_by(|a, b| group_rank(&a.group).cmp(&group_rank(&b.group)));
-    shown.into_iter().cloned().collect()
-}
-
 /// What a model is good at, by its family, or how it is reached.
 fn model_note(provider: &str, id: &str, base_url: &str) -> String {
     if is_local(provider, base_url) {
@@ -1658,10 +1596,9 @@ mod tests {
     use std::{sync::Arc, time::Duration};
 
     use dove_agents::{BoardTask, Item, ItemId, PlanEntry, PlanStatus, Status, TaskState};
-    use gpui_kit::SharedString;
 
     use super::{
-        Answer, Column, ModelChoice, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words, menu_models,
+        Answer, Column, Outcome, Pause, PlanRow, Role, age, belongs, column, failure, file_request, matches_words,
         model_note, option_for, pending_lines, plan_rows, plan_steps, planned, provider_group, request_parts, spent,
     };
     use crate::changes::LineCounts;
@@ -1936,42 +1873,6 @@ mod tests {
         assert_eq!(model_note("anthropic", "claude-haiku-5", ""), "quick questions");
         assert_eq!(model_note("ollama", "qwen3-coder:32b", "http://localhost:11434"), "Ollama · free");
         assert_eq!(model_note("openai", "gpt-5.5-codex", ""), "via API key");
-    }
-
-    #[test]
-    fn the_picker_lists_each_providers_newest_models_grouped() {
-        let choice = |id: &str, name: &str, group: &str| ModelChoice {
-            id: id.into(),
-            name: SharedString::from(name.to_string()),
-            provider: "p".into(),
-            note: SharedString::default(),
-            group: SharedString::from(group.to_string()),
-            price: None,
-            context: 0,
-            images: false,
-        };
-        let choices = [
-            choice("fake/qwen", "Qwen 3 Coder 32B", "On this machine"),
-            choice("anthropic/opus-4-5", "Claude Opus 4.5 (latest)", "Anthropic"),
-            choice("anthropic/opus-4-5-2025", "Claude Opus 4.5", "Anthropic"),
-            choice("anthropic/opus-5-5", "Claude Opus 5.5", "Anthropic"),
-            choice("openai/gpt-4o-2024", "GPT-4o (2024-08-06)", "OpenAI"),
-            choice("openai/gpt-5-4-mini", "GPT-5.4 mini", "OpenAI"),
-            choice("openai/gpt-5-5", "GPT-5.5", "OpenAI"),
-            choice("openai/gpt-5-10", "GPT-5.10", "OpenAI"),
-            choice("anthropic/sonnet-5", "Claude Sonnet 5", "Anthropic"),
-            choice("mistral/large", "Mistral Large", "Mistral"),
-        ];
-        let ids = |shown: Vec<ModelChoice>| shown.into_iter().map(|choice| choice.id.to_string()).collect::<Vec<_>>();
-        // 5.10 is newer than 5.5; "mini" is a family of its own.
-        assert_eq!(
-            ids(menu_models(&choices, None, "")),
-            ["anthropic/opus-5-5", "anthropic/sonnet-5", "openai/gpt-5-4-mini", "openai/gpt-5-10", "mistral/large", "fake/qwen"]
-        );
-        // The model in use shows even when a newer one replaced it.
-        assert!(ids(menu_models(&choices, Some("anthropic/opus-4-5-2025"), "")).contains(&"anthropic/opus-4-5-2025".to_string()));
-        // A search finds the old ones too.
-        assert_eq!(ids(menu_models(&choices, None, "opus 4.5")), ["anthropic/opus-4-5", "anthropic/opus-4-5-2025"]);
     }
 
     #[test]

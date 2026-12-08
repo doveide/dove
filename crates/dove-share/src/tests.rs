@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::frame::{self, BULK_CAP, Bytes, CONTROL_CAP};
-use crate::net::{self, BULK_QUEUE_CAP, Backlog, CONTROL_QUEUE_CAP, Wire};
+use crate::net::{self, Backlog, Wire};
 use crate::{ALPN, Identity, Network, PeerId, PeerInfo, Session, ShareEvent, parse_link, write_key};
 
 fn info(name: &str) -> PeerInfo {
@@ -255,6 +255,12 @@ fn a_peer_that_stops_reading_doesnt_pile_up() {
     });
 }
 
+/// What the stalled peer test lets a wire hold: the caps work the same at any
+/// size, and a slow machine moves the full ones' hundred-odd MiB through
+/// QUIC (both ends in this debug build) in more than the test's 30 s.
+const CONTROL_HELD: usize = 1 << 20;
+const BULK_HELD: usize = 4 << 20;
+
 async fn stalled_peer() {
     let ours = net::bind(&Identity::generate(), Network::Local, false).await.expect("bind");
     let peer = net::bind(&Identity::generate(), Network::Local, true).await.expect("bind");
@@ -265,12 +271,12 @@ async fn stalled_peer() {
     let (conn, theirs) = (conn.expect("connect"), theirs.expect("accept"));
     let (send, recv) = conn.open_bi().await.expect("open");
     let (net_tx, _net_rx) = mpsc::unbounded_channel();
-    let wire = Wire::new(1, PeerId::of(peer.id()), conn, send, recv, &net_tx);
+    let wire = Wire::new(1, PeerId::of(peer.id()), conn, send, recv, &net_tx).capped(CONTROL_HELD, BULK_HELD);
 
     // The peer isn't reading: frames are taken up to the cap, then dropped.
-    let sent = (0..1000).take_while(|&i| wire.send(numbered(i, 256 << 10))).count();
-    assert!(sent < 1000, "the control queue took 250 MiB");
-    assert!(wire.queued().0 <= CONTROL_QUEUE_CAP);
+    let sent = (0..1000).take_while(|&i| wire.send(numbered(i, 64 << 10))).count();
+    assert!(sent < 1000, "the control queue took 62.5 MiB");
+    assert!(wire.queued().0 <= CONTROL_HELD);
     // Once it reads, it gets everything that was taken, in order, and the
     // queue is empty again.
     let (_, mut recv) = theirs.accept_bi().await.expect("control stream");
@@ -284,9 +290,9 @@ async fn stalled_peer() {
     assert_eq!(index(&body), 7777);
 
     // The same for bulk payloads.
-    let sent = (0..1000).take_while(|&i| wire.send_bulk(numbered(i, 1 << 20))).count();
-    assert!(sent < 1000, "bulk took 1 GiB");
-    assert!(wire.queued().1 <= BULK_QUEUE_CAP);
+    let sent = (0..1000).take_while(|&i| wire.send_bulk(numbered(i, 128 << 10))).count();
+    assert!(sent < 1000, "bulk took 125 MiB");
+    assert!(wire.queued().1 <= BULK_HELD);
     let mut got = Vec::new();
     for _ in 0..sent {
         let mut stream = theirs.accept_uni().await.expect("bulk stream");

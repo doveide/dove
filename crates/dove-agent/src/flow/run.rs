@@ -581,7 +581,11 @@ impl FlowRun {
     }
 
     /// A copy's result goes out on its `result` wires, then its `then` fires.
+    /// The copy reads as done first: what its result starts runs after it,
+    /// on a thread of its own, and may finish before this continuation
+    /// does (a retry through a back-edge shows it running again).
     fn cont_after(&self, cont: &mut Cont, node: &NodePath, payload: &Payload) {
+        self.settle_step(node);
         for hop in self.hops(node, "result") {
             self.deliver(&hop, payload);
         }

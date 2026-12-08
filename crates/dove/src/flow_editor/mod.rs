@@ -37,7 +37,7 @@ mod ui;
 use std::{collections::BTreeSet, path::PathBuf, rc::Rc, sync::Arc};
 
 use dove_flow::{
-    model::{AfterLimit, Flow, NodeId, NodeKind, PortRef, Wire, WireId},
+    model::{AfterLimit, Flow, FlowId, NodeId, NodeKind, PortRef, Wire, WireId},
     store::FlowStore,
 };
 use gpui_kit::assets::IconName;
@@ -62,7 +62,7 @@ use self::{
 };
 use crate::{
     agents::AgentStore,
-    chrome::model_picker::{ModelPicker, ModelPickerEvent},
+    ai::picker,
     flow_runs::RunsView,
     flow_triggers::FlowLibrary,
     kit::{Menu, MenuEvent, MenuItem, menu_overlay},
@@ -144,10 +144,12 @@ pub struct FlowEditor {
     drawer: Option<Left>,
     /// An unsaved copy of a template ("Change it first"): ‹ Templates and Discard.
     template: Option<String>,
+    /// A flow opened from a run after it was deleted (`Some(from the
+    /// project)`): not saved, Restore flow brings it back where it was.
+    deleted: Option<bool>,
     mode: Mode,
     search: Option<SearchOpen>,
     menu: Option<(Entity<Menu>, Subscription)>,
-    picker: Option<(Entity<ModelPicker>, Subscription)>,
     popover: Option<Popover>,
     notice: Option<SharedString>,
     notice_task: Option<Task<()>>,
@@ -233,10 +235,10 @@ impl FlowEditor {
             left: Left::Nodes,
             drawer: None,
             template: None,
+            deleted: None,
             mode: Mode::Edit,
             search: None,
             menu: None,
-            picker: None,
             popover: None,
             notice: None,
             notice_task: None,
@@ -251,17 +253,23 @@ impl FlowEditor {
         self.open
     }
 
-    /// Open on `flow` saved at `place` (`None`: not saved yet, until Save flow).
+    /// Open on `flow` saved at `place` (`None`: not saved yet, until Save
+    /// flow). A flow not saved yet gets its id now, so its Try it runs are
+    /// kept under it and still open it after Save flow.
     pub fn open_at(
         &mut self,
-        flow: Flow,
+        mut flow: Flow,
         place: Option<Place>,
         template: Option<String>,
         cwd: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if place.is_none() && flow.id.as_str().is_empty() {
+            flow.id = dove_flow::store::new_id();
+        }
         self.template = template.filter(|name| !name.is_empty() && place.is_none());
+        self.deleted = None;
         if !self.open {
             self.restore_focus = window.focused(cx);
         }
@@ -277,7 +285,7 @@ impl FlowEditor {
         let subscriptions = vec![
             cx.subscribe_in(&canvas, window, |this, _, event: &CanvasEvent, window, cx| this.canvas_event(event, window, cx)),
             cx.subscribe_in(&inspector, window, |this, _, event: &InspectorEvent, window, cx| match event {
-                InspectorEvent::PickModel { node, anchor } => this.pick_model(node.clone(), *anchor, window, cx),
+                InspectorEvent::PickModel { node, anchor } => this.pick_model(node.clone(), format!("{MODEL_KEY}-{}", node.as_str()), Some(*anchor), window, cx),
                 InspectorEvent::Tools { node, at } => this.tools_menu(node.clone(), *at, window, cx),
                 InspectorEvent::AddInput { node, at } => this.inputs_menu(node.clone(), *at, window, cx),
                 InspectorEvent::Notice(text) => this.show_notice(text.clone(), cx),
@@ -308,7 +316,7 @@ impl FlowEditor {
         self.mode = Mode::Edit;
         self.search = None;
         self.menu = None;
-        self.picker = None;
+        close_picker(cx);
         self.popover = None;
         self.notice = None;
         self.open = true;
@@ -323,6 +331,35 @@ impl FlowEditor {
     /// Open on `flow` saved in your flows (`store`; `None`: not saved yet).
     pub fn open(&mut self, flow: Flow, store: Option<Arc<FlowStore>>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         self.open_at(flow, store.map(Place::User), None, cwd, window, cx);
+    }
+
+    /// Open on the flow a run ran, not saved (Open flow ↗ of a run whose
+    /// flow was never saved, or was deleted since: `deleted` says whether
+    /// from the project). Save flow keeps its id, so the run is its own.
+    pub fn open_ran(&mut self, flow: Flow, deleted: Option<bool>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let name = flow.name.clone();
+        self.open_at(flow, None, None, cwd, window, cx);
+        self.deleted = deleted;
+        if deleted.is_some() {
+            self.show_notice(format!("“{name}” was deleted. This is the flow as the run ran it: Restore flow brings it back.").into(), cx);
+        }
+    }
+
+    /// When the editor is open on the flow `id`, not saved yet, show it as it
+    /// is (its Runs tab when a run of it was asked for) and say so.
+    pub fn reveal_unsaved(&mut self, id: &FlowId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.open {
+            return false;
+        }
+        let Some(session) = self.session.as_mut().filter(|session| session.doc.read(cx).place().is_none() && session.doc.read(cx).flow().id == *id) else {
+            return false;
+        };
+        if crate::flow_runs::runs_view::wants_runs(id, cx) {
+            session.runs = None;
+            self.set_mode(Mode::Runs, window, cx);
+        }
+        window.dispatch_action(Box::new(crate::actions::ShowAgentsView), cx);
+        true
     }
 
     /// A new flow from a description (the Flows page's "Describe a flow…"):
@@ -352,7 +389,7 @@ impl FlowEditor {
         self.session = None;
         self.search = None;
         self.menu = None;
-        self.picker = None;
+        close_picker(cx);
         self.popover = None;
         if let Some(previous) = self.restore_focus.take() {
             previous.focus(window, cx);
@@ -460,16 +497,18 @@ impl FlowEditor {
     }
 
     /// Save flow: a flow that isn't saved yet goes to the project's
-    /// `.dove/flows` (or your flows without a project) and saves from now on.
+    /// `.dove/flows` (or your flows without a project) under the id it ran
+    /// under, and saves from now on; a deleted one goes back where it was.
     fn save_flow(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let flow = session.doc.read(cx).flow().clone();
-        let result = match self.cwd.clone() {
-            Some(root) => dove_flow::project::create(&root, &flow).and_then(|path| session.doc.update(cx, |doc, cx| doc.set_place(Place::Project(path), cx))),
+        let project = if self.deleted == Some(false) { None } else { self.cwd.clone() };
+        let result = match project {
+            Some(root) => dove_flow::project::adopt(&root, &flow).and_then(|path| session.doc.update(cx, |doc, cx| doc.set_place(Place::Project(path), cx))),
             None => match dove_agents::native::agent_dir() {
                 Some(dir) => {
                     let store = Arc::new(FlowStore::open(&dir));
-                    store.create(flow).and_then(|saved| {
+                    store.save_new(flow).and_then(|saved| {
                         session.doc.update(cx, |doc, cx| {
                             doc.set_id(saved.id.clone());
                             doc.set_place(Place::User(store), cx)
@@ -479,6 +518,9 @@ impl FlowEditor {
                 None => Err(std::io::Error::other("no configuration folder")),
             },
         };
+        if result.is_ok() {
+            self.deleted = None;
+        }
         match result {
             Ok(()) => FlowLibrary::refresh_global(cx),
             Err(err) => self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx),
@@ -719,10 +761,7 @@ impl FlowEditor {
                 None => self.open_search(*screen, *world, None, false, window, cx),
             },
             CanvasEvent::Wire { wire, screen } => self.open_wire(wire.clone(), *screen, window, cx),
-            CanvasEvent::Model { node, screen } => {
-                let anchor = Bounds::new(*screen, size(px(1.), px(1.)));
-                self.pick_model(node.clone(), anchor, window, cx);
-            }
+            CanvasEvent::Model { node } => self.pick_model(node.clone(), card_model_key(node.as_str()), None, window, cx),
             CanvasEvent::Problem { node, screen } => self.problem_menu(node.clone(), *screen, window, cx),
             CanvasEvent::Details { node } => {
                 if let Some(session) = &self.session {
@@ -808,8 +847,7 @@ impl FlowEditor {
             }
             if let Some(model) = models::node_model(&node.kind) {
                 let current = geometry::strip_effort(model.trim()).to_owned();
-                let choices = model_choices(this.clone(), doc.clone(), id.clone(), &current, at, doc.read(cx).flow());
-                items.push(MenuItem::new("Change model").logo(models::label(&current).1).submenu(choices).submenu_width(240.));
+                items.push(MenuItem::new("Change model…").logo(models::label(&current).1).on_select(pick_from_menu(this.clone(), id.clone(), at)));
             }
             if matches!(node.kind, NodeKind::Swarm { .. }) {
                 let (doc, id) = (doc.clone(), id.clone());
@@ -878,9 +916,7 @@ impl FlowEditor {
                     let _ = this.update(cx, |_, cx| cx.emit(FlowEditorEvent::OpenProviders));
                 }));
             }
-            let current = geometry::strip_effort(selector.trim()).to_owned();
-            let choices = model_choices(this.clone(), doc.clone(), node.clone(), &current, at, doc.read(cx).flow());
-            items.push(MenuItem::new("Pick another model").icon(IconName::Sparkles).submenu(choices).submenu_width(240.));
+            items.push(MenuItem::new("Pick another model…").icon(IconName::Sparkles).on_select(pick_from_menu(this.clone(), node.clone(), at)));
         }
         // MCP servers missing, signed out or waiting (C03–C05).
         let mcp = doc.read(cx).node_problems(&node).iter().any(|problem| matches!(problem.code, "C03" | "C04" | "C05"));
@@ -902,36 +938,19 @@ impl FlowEditor {
         self.show_menu(items, at, 290., window, cx);
     }
 
-    /// A model for `node` (an agent's, a check's judge).
-    fn pick_model(&mut self, node: NodeId, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// A model for `node` (an agent's, a check's judge), from the picker
+    /// `key` opens, at `anchor` (else where its control recorded it).
+    fn pick_model(&mut self, node: NodeId, key: String, anchor: Option<Bounds<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let Some(found) = session.doc.read(cx).node(&node).cloned() else { return };
-        let current: Arc<str> = models::node_model(&found.kind).map(|model| geometry::strip_effort(model.trim()).to_owned()).unwrap_or_default().into();
-        let catalog = models::catalog();
-        let list: Vec<dove_agents::ModelInfo> = catalog
-            .connected()
-            .into_iter()
-            .map(|model| dove_agents::ModelInfo { id: model.selector.clone().into(), name: models::short_name(&model.name).into(), provider: Some(models::provider_name(&model.provider).into()) })
-            .collect();
-        if list.is_empty() {
-            self.show_notice("No model is connected: connect a provider in Settings › AI.".into(), cx);
-            return;
-        }
+        let current = models::node_model(&found.kind).map(|model| Arc::from(geometry::strip_effort(model.trim())));
+        // The canvas gets the keys back when the picker closes.
+        session.canvas.read(cx).focus_handle(cx).focus(window, cx);
         let doc = session.doc.clone();
-        let picker = cx.new(|cx| ModelPicker::new(list, Some(current), anchor, window, cx));
-        let subscription = cx.subscribe_in(&picker, window, move |this, _, event: &ModelPickerEvent, window, cx| {
-            if let ModelPickerEvent::Selected(id) = event {
-                doc.update(cx, |doc, cx| set_model(doc, &node, id, cx));
-            }
-            this.picker = None;
-            // Back to the canvas, so its keys work again.
-            if let Some(session) = &this.session {
-                session.canvas.read(cx).focus_handle(cx).focus(window, cx);
-            }
-            cx.notify();
-        });
-        self.picker = Some((picker, subscription));
-        cx.notify();
+        let request = picker::Request::new(key, current);
+        let request = if let Some(anchor) = anchor { request.at(anchor) } else { request };
+        let request = if found.kind.agent().is_some() { request.tools() } else { request };
+        request.open(window, cx, move |model, _, _, cx| doc.update(cx, |doc, cx| set_model(doc, &node, &model, cx)));
     }
 
     /// "+ Tool": what an agent may use, ticked.
@@ -1095,9 +1114,10 @@ impl FlowEditor {
             return;
         }
         // This listens before anything inside (capture), so it closes what
-        // floats on top itself: a popover, the search, a menu, the picker.
+        // floats on top itself: a popover, the search, a menu. (The model
+        // picker takes its own keys.)
         let search = self.search.take().is_some();
-        if self.popover.take().is_some() || search || self.menu.take().is_some() || self.picker.take().is_some() {
+        if self.popover.take().is_some() || search || self.menu.take().is_some() {
             if let Some(session) = &self.session {
                 session.canvas.update(cx, |canvas, cx| canvas.set_pending(None, cx));
                 let focus = session.canvas.read(cx).focus_handle(cx);
@@ -1262,6 +1282,7 @@ impl FlowEditor {
             comparing.into()
         } else {
             match (doc.place(), doc.save_state()) {
+                (None, _) if self.deleted.is_some() => "Deleted · as its run ran it".into(),
                 (None, _) => "Not saved yet".into(),
                 (_, SaveState::Saved) if inside => "Saved".into(),
                 (_, SaveState::Saved) => "Saved · applies to new runs".into(),
@@ -1271,7 +1292,7 @@ impl FlowEditor {
         };
         let state_color = if errors > 0 && !running {
             t.red
-        } else if template && doc.place().is_none() {
+        } else if (template || self.deleted.is_some()) && doc.place().is_none() {
             t.yellow
         } else {
             t.text_muted
@@ -1290,7 +1311,9 @@ impl FlowEditor {
                 .when(template, |row| {
                     row.child(ui::outline("flow-discard", "Discard", None, t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back_to_flows(window, cx))))
                 })
-                .child(if template {
+                .child(if self.deleted.is_some() {
+                    ui::blue("flow-save", "Restore flow", t)
+                } else if template {
                     ui::blue("flow-save", "Save flow", t)
                 } else {
                     ui::outline("flow-save", "Save flow", Some(IconName::Save), t)
@@ -1677,7 +1700,7 @@ impl FlowEditor {
             "can_redo": doc.can_redo(),
             "search": self.search.is_some(),
             "menu": self.menu.is_some(),
-            "picker": self.picker.is_some(),
+            "picker": picker::open_key(cx).is_some_and(|key| key.starts_with(MODEL_KEY)),
             "popover": self.popover.is_some(),
             "notice": self.notice.as_ref().map(|text| text.to_string()),
             "palette": self.palette.read(cx).row_centers().into_iter().map(|(id, at)| (id.to_owned(), serde_json::json!(at))).collect::<serde_json::Map<_, _>>(),
@@ -1710,45 +1733,32 @@ impl FlowEditor {
     }
 }
 
-/// "Change model" and "Pick another model": the connected models to switch
-/// `node` to at once (those `flow` already runs on first; its own,
-/// `current`, ticked; the first dozen, its own first when it's further
-/// down), then the picker for the rest.
-fn model_choices(this: WeakEntity<FlowEditor>, doc: Entity<FlowDoc>, node: NodeId, current: &str, at: Point<Pixels>, flow: &Flow) -> Vec<MenuItem> {
-    let catalog = models::catalog();
-    let mut connected = catalog.connected();
-    // The models the flow already runs on come first: the likeliest pick.
-    let used: BTreeSet<String> = std::iter::once(&flow.graph)
-        .chain(flow.swarms.values().map(|swarm| &swarm.graph))
-        .flat_map(|graph| &graph.nodes)
-        .filter_map(|node| models::node_model(&node.kind))
-        .filter_map(|selector| catalog.find(&selector).map(|model| model.selector.clone()))
-        .collect();
-    connected.sort_by_key(|choice| !used.contains(&choice.selector));
-    if let Some(own) = connected.iter().skip(12).position(|choice| choice.selector == current) {
-        let own = connected.remove(12 + own);
-        connected.insert(0, own);
+/// A menu's "Change model…": the picker at `at`, once the menu is gone.
+fn pick_from_menu(this: WeakEntity<FlowEditor>, node: NodeId, at: Point<Pixels>) -> impl Fn(&mut Window, &mut App) + 'static {
+    move |window, cx| {
+        let (this, node) = (this.clone(), node.clone());
+        window.defer(cx, move |window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                let key = format!("{MODEL_KEY}-{}", node.as_str());
+                this.pick_model(node, key, Some(Bounds::new(at, size(px(1.), px(1.)))), window, cx)
+            });
+        });
     }
-    let mut choices: Vec<MenuItem> = connected
-        .into_iter()
-        .take(12)
-        .map(|choice| {
-            let (doc, node, selector) = (doc.clone(), node.clone(), choice.selector.clone());
-            MenuItem::new(models::short_name(&choice.name))
-                .logo(models::label(&choice.selector).1)
-                .detail(models::provider_name(&choice.provider))
-                .checked(choice.selector == current)
-                .on_select(move |_, cx| doc.update(cx, |doc, cx| set_model(doc, &node, &selector, cx)))
-        })
-        .collect();
-    if !choices.is_empty() {
-        choices.push(MenuItem::separator());
+}
+
+/// What the flow editor's model selects open the picker as (`-<node>`).
+const MODEL_KEY: &str = "flow-model";
+
+/// The picker key of `node`'s model select on its card.
+fn card_model_key(node: &str) -> String {
+    format!("{MODEL_KEY}-card-{node}")
+}
+
+/// Close the model picker a node of the editor opened.
+fn close_picker(cx: &mut App) {
+    if picker::open_key(cx).is_some_and(|key| key.starts_with(MODEL_KEY)) {
+        picker::close(false, cx);
     }
-    choices.push(MenuItem::new("All models…").on_select(move |window, cx| {
-        let anchor = Bounds::new(at, size(px(1.), px(1.)));
-        let _ = this.update(cx, |this, cx| this.pick_model(node.clone(), anchor, window, cx));
-    }));
-    choices
 }
 
 /// Set `node`'s model (an agent's keeps its effort apart; a check's judge).
@@ -1920,7 +1930,6 @@ impl Render for FlowEditor {
             .children(popover)
             .children(self.search.as_ref().map(|open| open.popover.clone()))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
-            .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
             .into_any_element()
     }
 }

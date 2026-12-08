@@ -751,34 +751,31 @@ impl TaskView {
                 });
             }));
             let model = tasks::find_agent(session.read(cx).subagents(), &agent).and_then(|agent| agent.model.clone());
-            let short = |choice: tasks::ModelChoice| SharedString::from(super::model_menu::short_name(&choice.name).to_string());
-            let current = model.as_deref().and_then(|model| tasks::model_choices(cx).into_iter().find(|choice| &*choice.id == model)).map(short);
-            let models: Vec<MenuItem> = tasks::model_choices(cx)
-                .into_iter()
-                .map(|choice| {
-                    let (session, agent, text) = (session.clone(), agent.clone(), text.clone());
-                    let picked = model.as_deref() == Some(&*choice.id);
-                    let logo = crate::chrome::provider_logo::logo(&choice.id, Some(&choice.provider));
-                    MenuItem::new(super::model_menu::short_name(&choice.name).to_string()).logo(logo).detail(choice.note.clone()).checked(picked).on_select(move |_, cx| {
-                        let id = choice.id.clone();
+            let current = model
+                .as_deref()
+                .and_then(|model| tasks::model_choices(cx).into_iter().find(|choice| &*choice.id == model))
+                .map(|choice| SharedString::from(super::model_menu::short_name(&choice.name).to_string()));
+            let logo = model.as_deref().and_then(|model| crate::chrome::provider_logo::logo(model, None));
+            let change = MenuItem::new("Change model…");
+            // The model's provider logo ("brand/anthropic"), else the bot.
+            let change = if logo.is_some() { change.logo(logo) } else { change.icon(IconName::Bot) };
+            let detail = current.unwrap_or_else(|| model.clone().map(|model| SharedString::from(model.to_string())).unwrap_or_default());
+            let (session, text) = (session.clone(), text.clone());
+            items.push(change.detail(detail).on_select(move |window, cx| {
+                let (session, agent, text, model) = (session.clone(), agent.clone(), text.clone(), model.clone());
+                // Once the menu is gone, the picker where it was.
+                window.defer(cx, move |window, cx| {
+                    let key = format!("plan-step-model-{agent}");
+                    crate::ai::picker::Request::new(key, model).tools().open(window, cx, move |id, _, _, cx| {
                         // A running agent keeps its model: its lead starts
                         // the step again on the one picked.
                         session.update(cx, |session, cx| {
                             session.command(dove_agents::Command::StopWorker { name: agent.clone(), reason: format!("The user moved this step to {id}.") }, cx);
                             session.steer(format!("Run the step \"{text}\" again with a new agent on the model `{id}` (task tool: model \"{id}\"), in place of {agent}."), Vec::new(), cx);
                         });
-                    })
-                })
-                .collect();
-            let logo = model.as_deref().and_then(|model| crate::chrome::provider_logo::logo(model, None));
-            let change = MenuItem::new("Change model");
-            // The model's provider logo ("brand/anthropic"), else the bot.
-            let change = if logo.is_some() { change.logo(logo) } else { change.icon(IconName::Bot) };
-            items.push(
-                change
-                    .detail(current.unwrap_or_else(|| model.clone().map(|model| SharedString::from(model.to_string())).unwrap_or_default()))
-                    .submenu(models),
-            );
+                    });
+                });
+            }));
         }
         items.push(MenuItem::separator());
         let skip = (session.clone(), text.clone(), step.agent.clone());

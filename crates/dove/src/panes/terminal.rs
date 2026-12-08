@@ -927,7 +927,7 @@ impl TerminalPanel {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary))
+                        .child(kit::spinner(13., t.text_secondary))
                         .child(
                             div()
                                 .font_family(t.mono_font.clone())

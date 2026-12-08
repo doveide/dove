@@ -17,6 +17,7 @@ pub mod patch;
 pub mod stack;
 pub mod sync;
 pub mod workstate;
+pub mod worktree;
 
 use std::{
     collections::HashMap,

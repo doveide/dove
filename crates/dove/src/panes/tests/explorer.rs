@@ -662,7 +662,7 @@ impl TestsPanel {
             .cursor_pointer()
             .when(picked > 0.01, |this| this.bg(tint.opacity(picked)))
             .child(div().flex_none().w(px(12.)))
-            .child(status_icon(("tests-case-state", ix), state, 14., t, cx))
+            .child(status_icon(state, 14., t))
             .child(
                 div()
                     .min_w_0()
@@ -780,7 +780,7 @@ impl TestsPanel {
                     .rotate(radians(chevron_angle)),
             )
             .child(icon.size(px(14.)).flex_none())
-            .child(status_icon(("tests-group-state", ix), summary.state, 14., t, cx))
+            .child(status_icon(summary.state, 14., t))
             .child(
                 div()
                     .min_w_0()
@@ -837,7 +837,7 @@ impl TestsPanel {
             .cursor_pointer()
             .child(div().flex_none().w(px(12.)))
             .child(kind_icon(entry.project.kind, t).size(px(14.)).flex_none())
-            .child(status_icon(("tests-unlisted-state", ix), state, 14., t, cx))
+            .child(status_icon(state, 14., t))
             .child(
                 div()
                     .min_w_0()

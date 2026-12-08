@@ -1523,6 +1523,8 @@ impl Workspace {
         if let Some(view) = self.panels_of::<crate::pages::settings::SettingsView>(cx).into_iter().next() {
             view.update(cx, |view, cx| view.show(page, at, back, window, cx));
         }
+        // Opened over the start screen: Settings shows in its place.
+        crate::projects::settings_opened(self.weak.entity_id(), cx);
     }
 
     /// Leave the Settings page for view `back`.
@@ -1562,6 +1564,35 @@ impl Workspace {
             }
             Err(err) => notify(window, cx, NoticeLevel::Error, format!("The Flock flow can't open: {err}")),
         }
+    }
+
+    /// Open the editor on the flow a run ran (a task's Open flow ↗, a run's
+    /// Replay): yours or the project's that has `id`; else `ran`, the flow as
+    /// the run kept it, not saved: a new flow tried before its first save
+    /// (the one in the editor when it's still open there), or a flow deleted
+    /// since, which Restore flow brings back.
+    pub fn open_run_flow(&mut self, id: FlowId, ran: Option<dove_flow::Flow>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent_dir) = dove_agents::native::agent_dir() else {
+            notify(window, cx, NoticeLevel::Error, "The Flock flow can't open: no configuration folder");
+            return;
+        };
+        let root = (!self.blank).then(|| self.root(cx));
+        // `Some(from the project)` for a deleted flow.
+        let deleted = match FlowStore::open(&agent_dir).locate(root.as_deref(), &id) {
+            dove_flow::store::Whereabouts::User => return self.open_flow_editor(id, window, cx),
+            dove_flow::store::Whereabouts::Project(path) => return self.open_project_flow(path, window, cx),
+            dove_flow::store::Whereabouts::Deleted { project } => Some(project),
+            dove_flow::store::Whereabouts::Unsaved => None,
+        };
+        self.close_overlays(window, cx);
+        if deleted.is_none() && self.flow_editor.update(cx, |editor, cx| editor.reveal_unsaved(&id, window, cx)) {
+            return;
+        }
+        let Some(flow) = ran else {
+            notify(window, cx, NoticeLevel::Error, "The Flock flow can't open: it was never saved and the run didn't keep it");
+            return;
+        };
+        self.flow_editor.update(cx, |editor, cx| editor.open_ran(flow, deleted, root, window, cx));
     }
 
     /// Open the editor on the project flow file at `path` (`.dove/flows/<slug>.json`).
@@ -3194,7 +3225,7 @@ impl Workspace {
                 popups: self.shell_popups.downgrade(),
                 anchors,
                 open,
-                settings_page: false,
+                settings_page: self.views.current() == ViewKind::Settings,
                 views_off: false,
             };
         }
@@ -3478,8 +3509,10 @@ impl Render for Workspace {
             )
             .child(view_layer(self.dock_area.clone(), fade.as_ref().map_or(1., |(progress, _)| *progress)));
         // The first launch, or with no project open the start screen
-        // (crate::projects), in the views' place.
-        let canvas: AnyElement = match crate::projects::canvas(self.weak.entity_id(), cx) {
+        // (crate::projects), in the views' place; Settings opened from the
+        // start screen in its.
+        let settings = self.views.current() == ViewKind::Settings;
+        let canvas: AnyElement = match crate::projects::canvas(self.weak.entity_id(), settings, cx) {
             Some(canvas) => canvas,
             None => view_layers.into_any_element(),
         };
@@ -3792,6 +3825,8 @@ impl Render for Workspace {
             // whichever pane or page opened them: drawn here only, so each
             // shows once a frame.
             .children(crate::ai::overlay(window, cx))
+            // The model picker, whichever control opened it.
+            .children(crate::ai::picker::overlay(window, cx))
     }
 }
 

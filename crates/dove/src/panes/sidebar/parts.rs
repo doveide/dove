@@ -1,9 +1,7 @@
-//! Pieces the sidebar's tabs share: the spinner, the key hints that float
-//! under a row ("Enter create in dove-git/src · Esc cancel"), the Ask AI
-//! footer, the centred empty and loading states with their buttons, the
-//! progress bar and the skeleton rows.
-
-use std::time::Duration;
+//! Pieces the sidebar's tabs share: the key hints that float under a row
+//! ("Enter create in dove-git/src · Esc cancel"), the Ask AI footer, the
+//! centred empty and loading states with their buttons, the progress bar
+//! and the skeleton rows.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -12,21 +10,8 @@ use gpui_kit::*;
 
 use crate::{
     kit::Control as _,
-    motion::{self, Pace},
     theme::{Tokens, with_alpha},
 };
-
-/// A turning loader at `size`, still when motion is reduced.
-pub(crate) fn spinner(id: &'static str, size: f32, color: Hsla, cx: &App) -> AnyElement {
-    let icon = Icon::new(IconName::LoaderCircle).size(px(size)).text_color(color);
-    if motion::pace(cx) == Pace::Fast || cx.reduce_motion() {
-        return icon.into_any_element();
-    }
-    icon.with_animation(id, Animation::new(Duration::from_millis(900)).repeat(), |icon, turn| {
-        icon.transform(Transformation::rotate(percentage(turn)))
-    })
-    .into_any_element()
-}
 
 /// A hint chip: `keys` in mono, what they do, and a muted tail. Without
 /// keys ("Move into tests") the words are in full ink.

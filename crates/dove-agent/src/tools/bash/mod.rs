@@ -62,12 +62,19 @@ const MAX_TIMEOUT: u64 = 1800;
 /// Commands shorter than this (beyond the shell's own startup) don't report
 /// their wall time.
 const WALL_TIME_NOTICE: Duration = Duration::from_secs(1);
-/// A command that started at least this many processes, using this much CPU
-/// time each or less on average, gets a note on per-process cost: a shell
-/// loop starting a short program per item (Git Bash starts one in ~20–30 ms
-/// of wall time), not a build whose compilers each work for a while.
-const SPAWN_NOTICE: u64 = 200;
-const SPAWN_NOTICE_CPU: Duration = Duration::from_millis(50);
+/// When a command gets the note on per-process cost ([`spawn_notice`]).
+#[derive(Clone, Copy, Debug)]
+struct SpawnNote {
+    /// It started at least this many processes,
+    count: u64,
+    /// using this much CPU time each or less on average: a shell loop
+    /// starting a short program per item (Git Bash starts one in ~20–30 ms
+    /// of wall time), not a build whose compilers each work for a while.
+    cpu_each: Duration,
+}
+
+const SPAWN_NOTE: SpawnNote = SpawnNote { count: 200, cpu_each: Duration::from_millis(50) };
+
 /// How the result of a command handed over as a service, still running,
 /// begins ([`compose`]); [`check_outcome`] reads no verdict into it.
 const STILL_RUNNING: &str = "[Still running after ";
@@ -174,6 +181,8 @@ struct Call {
     timed: bool,
     /// Set when the requested timeout was changed.
     clamp_notice: Option<String>,
+    /// When the result notes the processes it started ([`SPAWN_NOTE`]).
+    spawn_note: SpawnNote,
 }
 
 fn prepare(args: &Json, cx: &ToolCx) -> Result<Call, String> {
@@ -197,7 +206,7 @@ fn prepare(args: &Json, cx: &ToolCx) -> Result<Call, String> {
         },
     };
     let timed = !matches!(args.get("timeout"), None | Some(Json::Null));
-    Ok(Call { line: line.to_owned(), dir, timeout, timed, clamp_notice })
+    Ok(Call { line: line.to_owned(), dir, timeout, timed, clamp_notice, spawn_note: SPAWN_NOTE })
 }
 
 /// `raw` resolved against the session's directory; it must be a directory.
@@ -396,7 +405,7 @@ impl Call {
             End::Aborted => {}
         }
         if !matches!(ran.end, End::Aborted)
-            && let Some(note) = ran.spawned.and_then(|spawned| spawn_notice(spawned, ran.elapsed))
+            && let Some(note) = ran.spawned.and_then(|spawned| spawn_notice(spawned, ran.elapsed, self.spawn_note))
         {
             notices.push(note);
         }
@@ -587,10 +596,10 @@ fn timeout_notice(flowing: bool, quiet: Duration, any_output: bool) -> String {
 }
 
 /// The per-process cost note, when what a command started in `elapsed`
-/// looks like a program started per item.
-fn spawn_notice(spawned: Spawned, elapsed: Duration) -> Option<String> {
+/// looks like a program started per item (`note`).
+fn spawn_notice(spawned: Spawned, elapsed: Duration, note: SpawnNote) -> Option<String> {
     let Spawned { count, cpu } = spawned;
-    if count < SPAWN_NOTICE || cpu > SPAWN_NOTICE_CPU * u32::try_from(count).unwrap_or(u32::MAX) {
+    if count < note.count || cpu > note.cpu_each * u32::try_from(count).unwrap_or(u32::MAX) {
         return None;
     }
     let seconds = elapsed.as_secs_f64();

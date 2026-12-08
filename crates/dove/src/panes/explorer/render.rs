@@ -18,11 +18,11 @@ use super::{
     git_letter,
 };
 use crate::{
-    kit::{Role, role_icon},
+    kit::{Role, role_icon, spinner},
     panes::{
         agents_panel::{self, CodeRef},
         file_icon, git_color, home_relative,
-        sidebar::parts::{ai_button, centred_state, hint, progress_bar, spinner, state_button, thousands},
+        sidebar::parts::{centred_state, hint, progress_bar, state_button, thousands},
     },
     theme::{Tokens, tokens, with_alpha},
 };
@@ -477,7 +477,7 @@ impl FileTree {
             .child(
                 h_flex()
                     .gap(px(6.))
-                    .child(spinner("tree-reading", 13., t.text_secondary, cx))
+                    .child(spinner(13., t.text_secondary))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Reading {} files", thousands(read))))
                     .child(div().flex_1())
                     .when_some(done, |this, done| {
@@ -550,26 +550,24 @@ impl FileTree {
             }))
     }
 
-    /// An empty project: the two ways to start.
+    /// An empty project: a new file or folder.
     fn render_empty(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let root = self.root(cx);
         let read_only = self.read_only(cx);
         let mut actions = h_flex().gap(px(8.)).pt(px(4.));
         if !read_only {
-            actions = actions.child(state_button("tree-empty-new-file", Some(IconName::Plus), "New file", t, cx.listener(
-                |this, _, window, cx| {
+            for (id, icon, label, folder) in
+                [("tree-empty-new-file", IconName::Plus, "New file", false), ("tree-empty-new-folder", IconName::FolderPlus, "New folder", true)]
+            {
+                actions = actions.child(state_button(id, Some(icon), label, t, cx.listener(move |this, _, window, cx| {
                     let root = this.root(cx);
-                    this.start_new(root, false, window, cx);
-                },
-            )));
+                    this.start_new(root, folder, window, cx);
+                })));
+            }
         }
-        actions = actions.child(ai_button("tree-empty-ai", "Start with AI", t, move |_, window, cx| {
-            agents_panel::new_task_with(vec![CodeRef { path: root.clone(), lines: None, text: None }], window, cx);
-        }));
         centred_state(
             Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary).into_any_element(),
             "This folder is empty",
-            "Add a file, or describe what you want to build and agents will set it up.",
+            if read_only { "Nothing here yet." } else { "Add a file or a folder." },
             vec![actions.into_any_element()],
             t,
         )
@@ -781,6 +779,9 @@ impl Render for FileTree {
                                 cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)),
                             )
                             .size_full()
+                            // Room for the first and last rows' focus ring
+                            // (drawn outside the row), which the list clips.
+                            .pt(px(4.))
                             .pb(px(4.)),
                         )
                     }),

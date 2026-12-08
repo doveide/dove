@@ -15,7 +15,7 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, Sizable as _, spinner::Spinner};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -343,7 +343,7 @@ impl FilePanel {
     /// circle (76810 "Opening build.log"). The editor tab bar draws it.
     pub(crate) fn loading_icon(&self, t: &Tokens) -> Option<AnyElement> {
         self.loading.as_ref().map(|_| {
-            Spinner::new().icon(Icon::new(IconName::LoaderCircle)).with_size(px(13.)).color(t.text_secondary).into_any_element()
+            crate::kit::spinner(13., t.text_secondary).into_any_element()
         })
     }
 }

@@ -2,9 +2,10 @@
 ;   ISCC /DAppVersion=0.1.0 /DSourceExe=C:\...\dove.exe /DOutputDir=C:\...\target\windows dove.iss
 ; and adds /DSigned with /Sdovesign=<command> when the release is signed.
 ;
-; It installs dove.exe alone, for all users. dove relaunches itself as administrator on every
-; start (crates/dove/src/elevate.rs), so the exe must sit where only an administrator can
-; replace it: Program Files, never a per-user folder.
+; It installs dove.exe alone, for all users. dove can relaunch itself as administrator when it
+; starts (Settings > General > Run Dove as administrator; crates/dove/src/elevate.rs), so the
+; exe must sit where only an administrator can replace it: Program Files, never a per-user
+; folder.
 
 #ifndef AppVersion
   #error AppVersion is not set: build with tools/release/bundle-windows.ps1

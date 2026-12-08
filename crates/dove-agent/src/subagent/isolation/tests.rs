@@ -44,12 +44,22 @@ impl Scratch {
         fs::read_to_string(self.project().join(rel)).unwrap()
     }
 
-    /// A repository with `a.txt`, `b.txt` and `c.txt` committed.
+    /// A repository with `a.txt`, `b.txt` and `c.txt` committed. The commit's
+    /// automatic maintenance runs before it returns, as on Windows: on macOS
+    /// and Linux git detaches it by default, and it would still be running
+    /// (and pruning worktree entries it finds half-made) while a test goes on.
     fn repo() -> Self {
         let scratch = Self::new();
         let project = scratch.project();
         run_git(&project, &["init", "-q"]);
-        for (key, value) in [("user.name", "Test"), ("user.email", "test@example.com"), ("core.autocrlf", "false")] {
+        let settings = [
+            ("user.name", "Test"),
+            ("user.email", "test@example.com"),
+            ("core.autocrlf", "false"),
+            ("maintenance.autoDetach", "false"),
+            ("gc.autoDetach", "false"),
+        ];
+        for (key, value) in settings {
             run_git(&project, &["config", key, value]);
         }
         scratch.write("a.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
@@ -154,6 +164,23 @@ fn workers_started_together_each_get_their_copy() {
         assert_eq!(fs::read_to_string(isolation.cwd().join("b.txt")).unwrap(), "bee\n");
         assert_eq!(isolation.finish(MergeMode::Patch, true), Merged::Nothing);
     }
+}
+
+/// `git worktree add` makes its entry in `.git/worktrees`, then locks it.
+/// A worker started in that instant commits the lead's tree in its copy,
+/// and git's automatic maintenance after a commit prunes an unlocked entry
+/// with nothing in it yet: the add then failed ("could not open
+/// '.git/worktrees/Worker4/locked' for writing", workers started together
+/// on a slow machine). Here the entry stays half-made the whole time.
+#[test]
+fn a_worker_starting_leaves_a_worktree_being_added_alone() {
+    let s = Scratch::repo();
+    let being_added = s.project().join(".git").join("worktrees").join("Worker2");
+    fs::create_dir_all(&being_added).unwrap();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    assert!(being_added.is_dir(), "the entry of the worktree being added was pruned");
+    fs::remove_dir(&being_added).unwrap();
+    assert_eq!(worker.finish(MergeMode::Patch, true), Merged::Nothing);
 }
 
 #[test]

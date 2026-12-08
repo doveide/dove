@@ -433,9 +433,22 @@ fn assert_dialog(h: &Harness, output: &ToolOutput, subject: &str) -> i64 {
     assert_said(h, output, subject, BOX, true)
 }
 
+/// Presses `button` in `window` through the `computer` tool. On a loaded
+/// machine UI Automation now and then fails to reach a window it read a
+/// moment before ("An event was unable to invoke any of the subscribers",
+/// a slow arm64 runner): the press is made again, a few times.
 fn press(h: &Harness, window: i64, button: &str) {
-    let pressed = h.run(&ComputerTool::new(), json!({ "op": "click", "window": window, "element": button }));
-    assert!(!pressed.is_error && h.text(&pressed).starts_with(&format!("Invoked Button \"{button}\"")), "{}", h.text(&pressed));
+    const TRIES: usize = 3;
+    for tried in 1..=TRIES {
+        let pressed = h.run(&ComputerTool::new(), json!({ "op": "click", "window": window, "element": button }));
+        let text = h.text(&pressed);
+        if tried < TRIES && pressed.is_error && text.starts_with("UI Automation couldn't reach the window") {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        assert!(!pressed.is_error && text.starts_with(&format!("Invoked Button \"{button}\"")), "{text}");
+        return;
+    }
 }
 
 /// Done-when 1 of #113: a desktop program that puts up a dialog on start.

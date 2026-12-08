@@ -109,11 +109,13 @@ impl Render for BringDialog {
         let t = tokens(cx);
         let found = &self.found;
         let from = if self.source == Source::VsCode { "VS Code" } else { "Cursor" };
-        let pill = match (self.both, self.source) {
+        // Nothing found: neither editor is named as found.
+        let pill = found.present.then_some(match (self.both, self.source) {
             (true, _) => "found VS Code and Cursor",
             (false, Source::VsCode) => "found VS Code",
             (false, Source::Cursor) => "found Cursor",
-        };
+        });
+        let title = if found.present { format!("Bring settings from {from}") } else { "Bring settings from VS Code or Cursor".to_string() };
         let theme_line = match &found.theme {
             Some((name, choice)) => format!("{name} becomes Dove's closest match, {}", choice.label()),
             None => "No theme set".to_string(),
@@ -215,8 +217,8 @@ impl Render for BringDialog {
         ui::card("bring-dialog", 540., &t)
             .child(ui::head_with(
                 Some(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.text).into_any_element()),
-                format!("Bring settings from {from}"),
-                Some(
+                title,
+                pill.map(|pill| {
                     div()
                         .id("bring-source")
                         .flex_none()
@@ -229,8 +231,8 @@ impl Render for BringDialog {
                         .text_color(t.text_muted)
                         .when(self.both, |this| this.cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.switch(cx))))
                         .child(pill)
-                        .into_any_element(),
-                ),
+                        .into_any_element()
+                }),
                 move |_, cx| {
                     let _ = this.update(cx, |_, cx| cx.emit(BringEvent::Close));
                 },
