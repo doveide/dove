@@ -331,6 +331,7 @@ impl TaskView {
         if let Some(worker) = self.agent_session.clone() {
             self.session_subscriptions.push(cx.observe(&worker, |this, _, cx| {
                 this.rebuild(cx);
+                this.sync_composer(cx);
                 cx.notify();
             }));
         }
@@ -523,11 +524,13 @@ impl TaskView {
     /// Tell the chat box what the task stands at.
     fn sync_composer(&mut self, cx: &mut Context<Self>) {
         let session = self.session.read(cx);
-        // An agent's own chat keeps Send while it works: a message there
-        // goes to it, and Stop is the task's (or the step's Pause).
-        // While the provider can't be reached, the turn waits on a retry:
-        // the box sends (76810), it doesn't offer Stop.
-        let busy = self.agent.is_none() && turn_runs(session) && !retrying(session);
+        // An agent's own chat: Stop while that agent works (it stops the
+        // agent, not the task), and a message there goes to it. A turn
+        // waiting to retry a provider is still at work: Stop ends it.
+        let busy = match &self.agent_session {
+            Some(worker) => worker.read(cx).is_working(),
+            None => turn_runs(session),
+        };
         let usage = session.usage();
         // Rewound, not yet final: the share the rewind keeps (15832 state 5).
         let rewound = self.pending_rewind.as_ref().filter(|_| self.agent.is_none()).map(|rewind| rewind.item);
@@ -586,7 +589,15 @@ impl TaskView {
                     self.send(text, attachments, window, cx);
                 }
             }
-            ComposerEvent::Stop => self.session.update(cx, |session, cx| session.cancel(cx)),
+            ComposerEvent::Stop => match self.agent.clone() {
+                Some(agent) => {
+                    let name = tasks::find_agent(self.session.read(cx).subagents(), &agent).map_or(agent, |found| Arc::from(found.name.as_str()));
+                    self.session.update(cx, |session, cx| {
+                        session.command(dove_agents::Command::StopWorker { name, reason: "The user pressed Stop in this agent's chat.".into() }, cx);
+                    });
+                }
+                None => self.session.update(cx, |session, cx| session.cancel(cx)),
+            },
             // The runtime lets a call waiting on the task run once Always
             // allow allows it; a guard's pause or a question still waits.
             ComposerEvent::PermissionPicked(permission) => tasks::set_permission(&self.session, *permission, cx),
@@ -1173,15 +1184,6 @@ impl TaskView {
         .detach();
     }
 
-    pub(super) fn retry_now(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        // The runtime waits out its back-off inside the turn: stop it and go
-        // on at once.
-        self.session.update(cx, |session, cx| {
-            session.cancel(cx);
-            session.prompt("Go on where you left off.".into(), Vec::new(), cx);
-        });
-    }
-
     pub(super) fn compact(&mut self, cx: &mut Context<Self>) {
         self.session.update(cx, |session, cx| session.compact(cx));
     }
@@ -1323,6 +1325,14 @@ impl TaskView {
         let loose: Vec<dove_agents::Approval> = session.approvals().filter(|approval| !held.contains(&approval.id)).cloned().collect();
         loose.iter().map(|approval| div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()).collect()
     }
+
+    /// In an agent's own chat, its request (Allow, a question): no plan
+    /// card holds it there.
+    fn render_agent_requests(&self, agent: &str, keyboard: bool, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let session = self.session.read(cx);
+        let request = tasks::find_agent(session.subagents(), agent).and_then(|agent| super::plan::approval_of(session.approvals(), agent)).cloned();
+        request.iter().map(|approval| div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()).collect()
+    }
 }
 
 /// Whether the plan card, `painted` where it is (`None`: the list drew only
@@ -1335,7 +1345,7 @@ fn plan_scrolled_away(painted: Option<Bounds<Pixels>>, viewport: Bounds<Pixels>)
 /// Put `files` back as they were before the agents changed them, and close
 /// the tabs of the ones that go (a file they made). Returns what each file
 /// held before (for Undo), and whether every one is back.
-fn undo_files(files: &[FileChanges], window: &mut Window, cx: &mut App) -> (Vec<(PathBuf, Option<String>)>, bool) {
+pub(super) fn undo_files(files: &[FileChanges], window: &mut Window, cx: &mut App) -> (Vec<(PathBuf, Option<String>)>, bool) {
     let plan = undo_plan(files, |path| std::fs::read_to_string(path).ok());
     let restored = plan.steps.iter().map(|(path, _)| (path.clone(), std::fs::read_to_string(path).ok())).collect();
     let errors = apply_undo(&plan);
@@ -1395,12 +1405,6 @@ pub(super) fn context_after(items: &[Item], from: usize, used: f32) -> f32 {
 /// chat box keeps Send, and nothing in its chat is being written.
 pub(super) fn turn_runs(session: &AgentSession) -> bool {
     session.is_working() && !session.is_held() && session.turn_started().is_some()
-}
-
-/// The turn waits to retry a provider it couldn't reach: its last item is
-/// the "Retrying in …" warning.
-fn retrying(session: &AgentSession) -> bool {
-    matches!(session.items().last(), Some(Item::Notice { level: NoticeLevel::Warning, text, .. }) if chat::retry_delay(text).is_some())
 }
 
 /// A message that never left: the last of yours, followed only by an
@@ -1627,7 +1631,11 @@ impl Render for TaskView {
             .size_full()
         };
         let ready = self.render_ready(&t, cx);
-        let loose = if self.agent.is_none() { self.render_loose_requests(window.last_input_was_keyboard(), &t, cx) } else { Vec::new() };
+        let keyboard = window.last_input_was_keyboard();
+        let loose = match self.agent.clone() {
+            None => self.render_loose_requests(keyboard, &t, cx),
+            Some(agent) => self.render_agent_requests(&agent, keyboard, &t, cx),
+        };
         // Not while a rewind waits on you: its card is what to look at.
         let latest = (self.scrolled_up() && self.rewind.is_none()).then(|| {
             let list = self.list.clone();
@@ -1667,10 +1675,7 @@ impl Render for TaskView {
         // Its steps say what each agent does: no plan card under them.
         let pinned = pinned.filter(|_| flow.is_none());
         // Its turn runs: Enter queues, Ctrl+Enter steers (the hint under the box).
-        let busy = self.agent.is_none() && {
-            let session = self.session.read(cx);
-            turn_runs(session) && !retrying(session)
-        };
+        let busy = self.agent.is_none() && turn_runs(self.session.read(cx));
         // An agent's chat says "Steer Worker…" while it works.
         let placeholder = self.placeholder(cx);
         if placeholder != self.placeholder {

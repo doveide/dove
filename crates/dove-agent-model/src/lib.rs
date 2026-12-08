@@ -16,7 +16,7 @@ mod tools;
 
 pub use card::{
     BuildCard, BuildJob, BuildState, CardDiagnostic, DebugCard, DebugState, EditCard, EditCardFile, EditHunk, Frame, Local,
-    LspCard, Place, Reference, RenamedFile, ServiceCard, ServiceState, Severity, SourceLine, TestFailure, ToolCard, WebCard,
+    LspCard, McpArgument, McpCard, McpHit, Place, Reference, RenamedFile, ServiceCard, ServiceState, Severity, SourceLine, TestFailure, ToolCard, WebCard,
     WebSource,
 };
 pub use flow::{BudgetState, ChosenBy, FlowChoice, FlowEvent, NodePath, NodeState, Pulse, RunId, RunOutcome, TriggerPayload};
@@ -349,6 +349,9 @@ pub struct PermissionRequest {
     pub safer: Option<String>,
     /// The name of the project the call works in ("dove").
     pub project: Option<String>,
+    /// The MCP server whose tool it would use, as people name it
+    /// ("GitHub").
+    pub server: Option<String>,
 }
 
 /// The kinds of action a permission card tells apart.
@@ -389,6 +392,10 @@ pub enum FactMark {
     Download,
     Undo,
     Eye,
+    /// Acts outside dove (an MCP tool that changes things).
+    Outside,
+    /// Uses a login of yours.
+    Key,
 }
 
 /// What a push sends: `feat/x → origin`, `3 commits · 4 files · +38 −11`,
@@ -570,6 +577,11 @@ pub enum Command {
     /// computer): it ends at once, and the result its lead reads is
     /// `reason`. Like any stopped agent it can be resumed later.
     StopWorker { name: Arc<str>, reason: String },
+    /// The user stops one running tool call (Stop under a running command):
+    /// item `item` of agent `agent` (a Flock worker's name, `None` for the
+    /// session's own agent). What it started is killed, its result says
+    /// the user stopped it, and the turn goes on.
+    StopCall { agent: Option<Arc<str>>, item: ItemId },
     /// Pause (`held`) or resume Flock agent `agent`, or every agent of the
     /// session, the lead too (`None`). A paused agent stops before its next
     /// request to the model (a tool already running finishes) and waits

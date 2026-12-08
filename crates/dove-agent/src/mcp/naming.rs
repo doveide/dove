@@ -31,6 +31,40 @@ pub fn server_title(server: &str) -> String {
     }
 }
 
+/// How an MCP tool is named to people: `create_issue`, `create-issue`,
+/// `create.issue` and `createIssue` read "create issue"; a word with
+/// capitals after its first letter keeps them ("list PRs", "get URL").
+pub fn tool_words(tool: &str) -> String {
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut last: Option<char> = None;
+    for c in tool.chars() {
+        if !c.is_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            last = None;
+            continue;
+        }
+        if c.is_uppercase() && last.is_some_and(|last| last.is_lowercase() || last.is_ascii_digit()) {
+            words.push(std::mem::take(&mut word));
+        }
+        word.push(c);
+        last = Some(c);
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    if words.is_empty() {
+        return tool.to_owned();
+    }
+    let words: Vec<String> = words
+        .into_iter()
+        .map(|word| if word.chars().skip(1).any(char::is_uppercase) { word } else { word.to_lowercase() })
+        .collect();
+    words.join(" ")
+}
+
 /// The tool name dove gives `tool` of the MCP server `server`.
 ///
 /// Both parts are lowercased and reduced to `a-z`, `0-9` and single `_`
@@ -94,6 +128,18 @@ mod tests {
         assert_eq!(server_title("github"), "GitHub");
         assert_eq!(server_title("slack"), "Slack");
         assert_eq!(server_title("-pro"), "-pro");
+    }
+
+    #[test]
+    fn tools_read_as_words() {
+        assert_eq!(tool_words("create_issue"), "create issue");
+        assert_eq!(tool_words("create-issue"), "create issue");
+        assert_eq!(tool_words("createIssue"), "create issue");
+        assert_eq!(tool_words("Create_Issue"), "create issue");
+        assert_eq!(tool_words("listPRs"), "list PRs");
+        assert_eq!(tool_words("get_URL"), "get URL");
+        assert_eq!(tool_words("browser.navigate__v2"), "browser navigate v2");
+        assert_eq!(tool_words("___"), "___", "nothing to read: as it is");
     }
 
     #[test]

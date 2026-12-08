@@ -24,6 +24,7 @@ pub mod prompt;
 pub mod roles;
 pub mod runtime;
 pub mod session;
+mod stops;
 pub mod subagent;
 pub mod team;
 pub mod tools;

@@ -11,6 +11,8 @@
 //! ("Agents panel · interactions" › Plan row ⋯). Clicking an agent's step
 //! opens its own chat.
 
+mod team;
+
 use std::sync::Arc;
 
 use dove_agents::{Approval, PlanStatus, Status, Subagent, ToolKind, ToolStatus};
@@ -203,9 +205,13 @@ impl TaskView {
             .collect()
     }
 
-    /// The Plan card.
+    /// The Plan card; once the lead started agents, the team it started
+    /// ([`team`]).
     pub(super) fn render_plan(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let steps = self.plan_steps(cx);
+        if self.session.read(cx).subagents().iter().any(|agent| agent.parent.is_none()) {
+            return self.render_team(steps, t, window, cx);
+        }
         let session = self.session.read(cx);
         let done = steps.iter().filter(|step| step.finished).count();
         let total = steps.len().max(1);
@@ -562,16 +568,17 @@ impl TaskView {
             .into_any_element()
     }
 
-    /// A guard's pause as 151912 draws one ("Looks stuck"): "⟳ Paused: same
-    /// failing command ×3" with who it paused at the right, what tripped it,
-    /// and Stop, then Change approach and Continue.
+    /// A guard's pause (cell 199977 "A guard steps in"): "Guard · tests
+    /// before push" with whom it paused at the right, why the guard is
+    /// there, and Stop, then Change approach and Continue.
     fn render_guard_pause(&self, approval: &Approval, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
-        let what = session
-            .guard_pause(&approval.id)
-            .map(crate::panes::agent::guard_subject)
+        let firing = session.guard_pause(&approval.id);
+        let what = firing
+            .map(|firing| firing.name.clone())
             .or_else(|| crate::approvals::guard_pause(&approval.title).map(str::to_owned))
             .unwrap_or_else(|| approval.title.to_string());
+        let why = firing.map(|firing| firing.why.trim().to_string()).filter(|why| !why.is_empty()).or_else(|| approval.detail.clone());
         let who = tasks::request_parts(&approval.title, None)
             .agent
             .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| agent.name.clone()))
@@ -586,36 +593,35 @@ impl TaskView {
         };
         v_flex()
             .w_full()
-            .gap(px(10.))
-            .p(px(12.))
-            .rounded(px(10.))
-            .bg(with_alpha(t.yellow, 0x0d))
+            .gap(px(8.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(with_alpha(t.yellow, 0x0f))
             .border_1()
-            .border_color(with_alpha(t.yellow, 0x66))
+            .border_color(with_alpha(t.yellow, 0x59))
             .child(
                 h_flex()
                     .w_full()
                     .gap(px(6.))
-                    .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(t.yellow))
+                    .child(Icon::new(IconName::ShieldQuestionMark).size(px(15.)).text_color(t.yellow))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .text_size(px(12.))
+                            .line_height(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.yellow)
-                            .child(SharedString::from(format!("Paused: {what}"))),
+                            .text_color(t.text)
+                            .child(SharedString::from(format!("Guard · {what}"))),
                     )
                     .child(div().flex_1())
-                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(who))),
+                    .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(SharedString::from(format!("paused {who}")))),
             )
-            .children(approval.detail.clone().map(|detail| {
-                div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(SharedString::from(detail))
-            }))
+            .children(why.map(|why| div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(why))))
             .child(
                 h_flex()
                     .w_full()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .children(button(dove_agents::GUARD_STOP, "Stop", false))
                     .child(div().flex_1())
                     .children(button(dove_agents::GUARD_CHANGE, "Change approach", false))

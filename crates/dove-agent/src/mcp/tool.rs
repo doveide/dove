@@ -10,14 +10,18 @@
 
 use std::sync::Arc;
 
+use dove_agent_model::{McpArgument, McpCard, ToolCard};
 use dove_llm::{Content, Json, ToolSpec};
 use serde_json::{Map, json};
 
 use super::{deferred::validate_result, hub::Caller, naming::mcp_tool_name};
-use crate::tools::{Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier};
+use crate::tools::{Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, util};
 
 /// Characters of text kept as the summary beside a structured result.
 const SUMMARY_CHARS: usize = 600;
+/// Arguments a call's card keeps, and characters of each one's value.
+const CARD_ARGUMENTS: usize = 12;
+const CARD_VALUE_CHARS: usize = 400;
 
 /// A server's tool, called through the hub.
 pub(crate) struct McpTool {
@@ -81,12 +85,44 @@ impl Tool for McpTool {
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
         self.caller.call(self, prepare_args(args, &self.schema), cx)
     }
+
+    /// Its server, its own name there and what it is sent, for the chat.
+    fn card(&self, args: &Json) -> Option<ToolCard> {
+        Some(ToolCard::Mcp(McpCard::Call {
+            server: self.server.clone(),
+            mcp_name: self.mcp_name.clone(),
+            arguments: card_arguments(args),
+            signed_in: self.caller.signed_in(&self.server),
+        }))
+    }
 }
 
 impl std::fmt::Debug for McpTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpTool").field("name", &self.name).finish_non_exhaustive()
     }
+}
+
+/// A call's arguments as its card shows them: a string as it is, a list of
+/// strings joined by commas, anything else as JSON, each clipped; nulls
+/// left out.
+fn card_arguments(args: &Json) -> Vec<McpArgument> {
+    let Some(object) = args.as_object() else { return Vec::new() };
+    object
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .take(CARD_ARGUMENTS)
+        .map(|(name, value)| {
+            let value = match value {
+                Json::String(text) => text.clone(),
+                Json::Array(items) if !items.is_empty() && items.iter().all(Json::is_string) => {
+                    items.iter().filter_map(Json::as_str).collect::<Vec<_>>().join(", ")
+                },
+                other => other.to_string(),
+            };
+            McpArgument { name: name.clone(), value: util::truncate_chars(&value, CARD_VALUE_CHARS).0.into_owned() }
+        })
+        .collect()
 }
 
 /// `schema` as a JSON Schema object for a tool's parameters: `$schema`

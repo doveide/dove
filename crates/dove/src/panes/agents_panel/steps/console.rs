@@ -1,21 +1,37 @@
-//! A shell command: "Running" over its "$ cargo check -p dove-git" line
-//! while it runs, then "Ran  cargo check  passed  2.4s" ("Steps arrive as
-//! it works", "Open it again any time"); opened, the command and the end
-//! of its output. Live output, exit codes and the console's own cards are
-//! the console module's to add (cells "A command while it runs", "A
-//! command that failed").
+//! A shell command (cells "A command, while it runs" and "A command that
+//! failed"): "Running  12s ◌" over its `$ cargo test …` line, the last
+//! lines of its output live under it, Stop (it alone is killed, the agent
+//! goes on) and "Open in Terminal →" (its whole output in a terminal tab,
+//! where you can take over); once done, "Ran  cargo check  passed  2.4s",
+//! opening to the command and the end of its output. A command that failed
+//! shows its exit code ("exit 101  14s") and, without opening, the lines
+//! that matter. Under a finished one, Run in terminal types it into a new
+//! terminal without running it, and "Show full output →", when its output
+//! is longer than what shows, opens all of it read-only in a pane. One that
+//! waits for your answer is "Wants to run" over its command.
 
-use dove_agents::{ToolCall, ToolKind};
+use std::path::PathBuf;
+
+use dove_agents::{Command, ItemId, ToolCall, ToolKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Badge, Body, End, GroupLine, Kind, Object, Step, count, group_end};
-use crate::panes::agents_panel::task_view::TaskView;
+use crate::{
+    kit::Btn,
+    panes::agents_panel::{chat::From, task_view::TaskView},
+    theme::Tokens,
+};
 
 /// The output lines an opened command shows.
 const TAIL: usize = 12;
+/// The live lines under a running command.
+const LIVE: usize = 5;
+/// The lines of a failed command's output it shows.
+const MATTER: usize = 8;
+/// The lines kept after a line that matters ("  left: 150").
+const AFTER: usize = 3;
 
 pub(super) const ID: &str = "console";
 
@@ -30,49 +46,82 @@ impl Kind for Console {
         call.kind == ToolKind::Execute && call.title.starts_with("$ ")
     }
 
+    fn timed(&self) -> bool {
+        true
+    }
+
     fn step(&self, call: &ToolCall, mut step: Step) -> Step {
         step.icon = IconName::SquareTerminal;
-        if step.end == End::Running {
+        match step.end.clone() {
             // The command shows under it, whole.
-            step.object = Object::Nothing;
-            step.shows_body = true;
-        } else {
-            step.object = Object::Code(command(call).into());
-            step.opens = true;
-        }
-        if matches!(step.end, End::Took(_)) {
-            step.badge = Some(Badge::pill("passed", super::Tone::Good));
+            End::Running => {
+                step.verb = "Running".into();
+                step.object = Object::Nothing;
+                step.shows_body = true;
+            }
+            End::NeedsYou => {
+                step.verb = "Wants to run".into();
+                step.object = Object::Nothing;
+                step.shows_body = true;
+            }
+            // Its exit code, and the lines that matter under it.
+            End::Failed(_) => {
+                step.verb = "Ran".into();
+                step.object = Object::Nothing;
+                step.end = End::Failed(failure(&call.output).map(SharedString::from));
+                step.shows_body = true;
+            }
+            End::Took(_) => {
+                step.verb = "Ran".into();
+                step.object = Object::Code(command(call).into());
+                step.badge = Some(Badge::pill("passed", super::Tone::Good));
+                step.opens = true;
+            }
+            End::Stopped | End::NeverRan => {
+                step.object = Object::Code(command(call).into());
+                step.opens = true;
+            }
         }
         step
     }
 
-    fn body(&self, call: &ToolCall, step: &Step, body: &Body, _: &mut Context<TaskView>) -> Option<AnyElement> {
+    fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let line = h_flex()
-            .w_full()
-            .gap(px(6.))
-            .py(px(4.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .bg(t.shade(0x47))
-            .font_family(t.mono_font.clone())
-            .text_size(px(11.5))
-            .child(div().flex_none().text_color(t.text_faint).child("$"))
-            .child(div().min_w_0().truncate().text_color(t.text).child(SharedString::from(call.title.trim_start_matches("$ ").to_string())));
-        let tail: Vec<SharedString> = if step.end == End::Running {
-            Vec::new()
-        } else {
-            let lines: Vec<&str> = call.output.trim_end().lines().collect();
-            lines[lines.len().saturating_sub(TAIL)..].iter().map(|line| SharedString::from(line.to_string())).collect()
-        };
-        Some(
-            v_flex()
-                .w_full()
-                .pl(px(body.indent))
-                .gap(px(5.))
-                .child(line)
-                .when(!tail.is_empty(), |this| {
-                    this.child(
+        let mut under = v_flex().w_full().pl(px(body.indent)).gap(px(5.)).child(command_block(call, t));
+        match step.end {
+            End::NeedsYou => {}
+            End::Running => {
+                // Its last lines with words in them.
+                let mut lines = live(&call.output, LIVE * 4);
+                lines.retain(|line| !line.trim().is_empty());
+                let lines = lines.split_off(lines.len().saturating_sub(LIVE));
+                if !lines.is_empty() {
+                    let last = lines.len() - 1;
+                    under = under.child(output_block(t).children(lines.into_iter().enumerate().map(|(ix, line)| {
+                        let (line, color) = if ix == last { (format!("{line}\u{258d}"), t.text) } else { (line, t.text_secondary) };
+                        div().whitespace_nowrap().overflow_hidden().text_color(color).child(SharedString::from(line))
+                    })));
+                }
+                under = under.child(self.actions(call, body, cx));
+            }
+            End::Failed(_) => {
+                let lines = matter(&call.output);
+                let cut = printed(&call.output) > lines.len();
+                if !lines.is_empty() {
+                    under = under.child(output_block(t).bg(crate::theme::with_alpha(t.red, 0x12)).children(lines.into_iter().map(|(line, bad)| {
+                        div().whitespace_nowrap().overflow_hidden().text_color(if bad { t.error_text } else { t.text_secondary }).child(SharedString::from(line))
+                    })));
+                }
+                under = under.child(self.finished(call, body, cut, cx));
+            }
+            End::Took(_) | End::Stopped | End::NeverRan => {
+                let mut lines = live(&call.output, TAIL + 1);
+                let cut = lines.len() > TAIL;
+                if cut {
+                    lines.remove(0);
+                }
+                if !lines.is_empty() {
+                    under = under.child(
                         v_flex()
                             .w_full()
                             .px(px(8.))
@@ -80,11 +129,13 @@ impl Kind for Console {
                             .text_size(px(11.))
                             .line_height(px(15.))
                             .text_color(t.text_muted)
-                            .children(tail.into_iter().map(|line| div().whitespace_nowrap().overflow_hidden().child(line))),
-                    )
-                })
-                .into_any_element(),
-        )
+                            .children(lines.into_iter().map(|line| div().whitespace_nowrap().overflow_hidden().child(SharedString::from(line)))),
+                    );
+                }
+                under = under.child(self.finished(call, body, cut, cx));
+            }
+        }
+        Some(under.into_any_element())
     }
 
     fn group(&self, _: &[&ToolCall], steps: &[&Step]) -> GroupLine {
@@ -98,7 +149,327 @@ impl Kind for Console {
     }
 }
 
+impl Console {
+    /// Stop, and "Open in Terminal →" at the right.
+    fn actions(&self, call: &ToolCall, body: &Body, cx: &mut Context<TaskView>) -> Div {
+        let (from, item) = (body.at.from, call.id.clone());
+        let view = cx.entity().downgrade();
+        let stop = {
+            let item = item.clone();
+            Btn::new(body.at.id("stop"), "Stop").tooltip("Stop this command; the agent goes on").on_click(move |_, _, cx| {
+                let _ = view.update(cx, |view, cx| view.stop_command(from, item.clone(), cx));
+            })
+        };
+        let open = super::card::link(body.at.id("open-terminal"), "Open in Terminal \u{2192}", body.t)
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.open_command_terminal(from, item.clone(), window, cx)));
+        h_flex().w_full().gap(px(6.)).child(stop).child(div().flex_1()).child(open)
+    }
+
+    /// Run in terminal, and "Show full output →" at the right when the
+    /// output is longer than what shows (`cut`).
+    fn finished(&self, call: &ToolCall, body: &Body, cut: bool, cx: &mut Context<TaskView>) -> Div {
+        let (from, item) = (body.at.from, call.id.clone());
+        let (line, dir) = (command_line(call), ran_in(call));
+        let run = Btn::new(body.at.id("run-in-terminal"), "Run in terminal")
+            .tooltip("Type this command into a new terminal, without running it")
+            .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.type_in_terminal(from, dir.clone(), &line, window, cx)));
+        let full = cut.then(|| {
+            super::card::link(body.at.id("full-output"), "Show full output \u{2192}", body.t)
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| view.open_call_output(from, item.clone(), window, cx)))
+        });
+        h_flex().w_full().gap(px(6.)).child(run).child(div().flex_1()).children(full)
+    }
+}
+
+impl TaskView {
+    /// The name of the agent whose transcript `from` is; `None`: the
+    /// task's own.
+    fn agent_named(&self, from: From, cx: &App) -> Option<std::sync::Arc<str>> {
+        match from {
+            From::Shown => self.agent.clone(),
+            From::Agent(ix) => self.session.read(cx).subagents().get(ix).map(|agent| agent.name.as_str().into()),
+        }
+    }
+
+    /// Stop command `item` of `from`'s transcript: it alone is killed, its
+    /// agent reads that you stopped it and goes on.
+    fn stop_command(&mut self, from: From, item: ItemId, cx: &mut Context<Self>) {
+        let agent = self.agent_named(from, cx);
+        self.session.update(cx, |session, cx| {
+            session.command(Command::StopCall { agent, item }, cx);
+        });
+    }
+
+    /// The whole output of command `item` of `from`'s transcript, in the
+    /// agent's terminal tab.
+    fn open_command_terminal(&mut self, from: From, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.source(from, cx) else { return };
+        let agent = self.agent_named(from, cx);
+        let Some(feed) = crate::panes::terminal::CommandFeed::new(self.session.clone(), agent, source, item, cx) else { return };
+        let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.show_agent_command(feed, window, cx));
+        });
+    }
+
+    /// The whole output of call `item` of `from`'s transcript, read-only,
+    /// in a pane of the code view.
+    fn open_call_output(&mut self, from: From, item: ItemId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.source(from, cx) else { return };
+        let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.open_tool_output(source, item, window, cx));
+        });
+    }
+
+    /// `line` typed into a new terminal where `from`'s agent ran it (its
+    /// folder, or `dir` in it), not run.
+    fn type_in_terminal(&mut self, from: From, dir: Option<PathBuf>, line: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.source(from, cx) else { return };
+        let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.workspace.clone()) else { return };
+        let folder = source.read(cx).cwd();
+        let cwd = dir.map_or_else(|| folder.to_path_buf(), |dir| folder.join(dir));
+        let line = line.to_owned();
+        window.defer(cx, move |window, cx| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.type_unrun_in_new_terminal(cwd, &line, window, cx));
+        });
+    }
+}
+
+/// `$ cargo test -p dove-git gutter::` in a dark box.
+fn command_block(call: &ToolCall, t: &Tokens) -> Div {
+    h_flex()
+        .w_full()
+        .gap(px(6.))
+        .py(px(4.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(t.shade(0x47))
+        .font_family(t.mono_font.clone())
+        .text_size(px(11.5))
+        .child(div().flex_none().text_color(t.text_faint).child("$"))
+        .child(div().min_w_0().truncate().text_color(t.text).child(SharedString::from(command(call))))
+}
+
+/// The dark box output lines go in.
+fn output_block(t: &Tokens) -> Div {
+    v_flex()
+        .w_full()
+        .py(px(6.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .bg(t.shade(0x47))
+        .font_family(t.mono_font.clone())
+        .text_size(px(11.))
+        .line_height(px(16.))
+}
+
 /// A command as its line shows it: the first line of what it ran.
 pub(super) fn command(call: &ToolCall) -> String {
     call.title.trim_start_matches("$ ").lines().next().unwrap_or_default().trim().to_string()
+}
+
+/// The command line a call ran, whole: its `command` argument, else its
+/// title without the prompt sign (a session saved without arguments).
+fn command_line(call: &ToolCall) -> String {
+    let command = call.input.as_ref().and_then(|input| input.get("command")).and_then(|command| command.as_str());
+    match command.filter(|command| !command.trim().is_empty()) {
+        Some(command) => command.trim_end().to_owned(),
+        None => call.title.strip_prefix("$ ").unwrap_or(&call.title).to_owned(),
+    }
+}
+
+/// The folder a call ran in, from its `cwd` argument (against its
+/// session's folder); `None`: the session's folder.
+fn ran_in(call: &ToolCall) -> Option<PathBuf> {
+    let dir = call.input.as_ref()?.get("cwd")?.as_str()?.trim();
+    (!dir.is_empty()).then(|| PathBuf::from(dir))
+}
+
+/// The lines a command printed, blank lines and dove's notes left out.
+fn printed(output: &str) -> usize {
+    live(output, usize::MAX).iter().filter(|line| !line.trim().is_empty() && !is_note(line)).count()
+}
+
+/// The last `n` lines of what a command printed as a terminal shows them:
+/// colours gone, a line redrawn (`\r`) as its last drawing, trailing blank
+/// lines dropped.
+pub(super) fn live(output: &str, n: usize) -> Vec<String> {
+    let text = dove_build::ansi::strip(output);
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            line.rsplit('\r').next().unwrap_or(line).trim_end().to_string()
+        })
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let from = lines.len().saturating_sub(n);
+    lines.split_off(from)
+}
+
+/// What failed, from the end of the result: "exit 101", "timed out",
+/// "crashed", "killed"; `None` when it doesn't say.
+pub(super) fn failure(output: &str) -> Option<String> {
+    let output = output.trim_end();
+    if output.starts_with("[Stopped at the ") {
+        return Some("timed out".to_string());
+    }
+    output.lines().rev().find_map(|line| {
+        let line = line.trim();
+        if let Some(code) = line.strip_prefix("Exit code ").and_then(|rest| rest.strip_suffix('.')) {
+            return code.parse::<i64>().ok().map(|code| format!("exit {code}"));
+        }
+        if line.starts_with("Exit status 0x") {
+            return Some("crashed".to_string());
+        }
+        line.starts_with("Killed by ").then(|| "killed".to_string())
+    })
+}
+
+/// What dove adds to a command's output for the model, not what it
+/// printed: its exit status, notes and where the full output is.
+fn is_note(line: &str) -> bool {
+    const NOTES: &[&str] = &[
+        "Exit code ",
+        "Exit status ",
+        "Killed by ",
+        "Ran for ",
+        "Could not save the full output",
+        "The command ended without an exit code",
+        "[check:",
+        "[Stopped at the ",
+        "(no output)",
+    ];
+    NOTES.iter().any(|note| line.starts_with(note)) || line.contains("artifact://")
+}
+
+/// A line of the noise around what failed: a test runner's headings and
+/// passing tests, a panic's header (its message follows), the runner's
+/// own "error: test failed".
+fn is_noise(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty()
+        || trimmed == "failures:"
+        || trimmed.starts_with("---- ")
+        || trimmed.starts_with("note: ")
+        || trimmed.starts_with("running ")
+        || trimmed.starts_with("test result:")
+        || trimmed.starts_with("thread '")
+        || trimmed.starts_with("error: test failed")
+        || trimmed.ends_with(" ... ok")
+        || trimmed.ends_with(" ... ignored")
+}
+
+/// A line that says what failed.
+fn is_bad(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    line.contains("FAILED")
+        || lower.starts_with("error")
+        || lower.contains("panicked")
+        || lower.contains("assertion")
+        || lower.contains("traceback")
+        || lower.contains("exception")
+        || lower.contains(" failed")
+        || lower.starts_with("fatal")
+}
+
+/// The lines of a failed command's output that matter, `true` for those
+/// that say what failed: each such line with the lines right after it
+/// ("  left: 150"), else its last lines.
+pub(super) fn matter(output: &str) -> Vec<(String, bool)> {
+    let lines: Vec<String> = live(output, usize::MAX).into_iter().filter(|line| !is_note(line)).collect();
+    let mut shown: Vec<(String, bool)> = Vec::new();
+    let mut ix = 0;
+    while ix < lines.len() && shown.len() < MATTER {
+        let line = &lines[ix];
+        ix += 1;
+        // A failing test listed again under "failures:".
+        let repeated = shown.iter().any(|(seen, bad)| *bad && seen.contains(line.trim()));
+        if is_noise(line) || !is_bad(line) || repeated {
+            continue;
+        }
+        shown.push((line.clone(), true));
+        let mut after = 0;
+        while ix < lines.len() && after < AFTER && shown.len() < MATTER && !is_noise(&lines[ix]) && !is_bad(&lines[ix]) {
+            shown.push((lines[ix].clone(), false));
+            ix += 1;
+            after += 1;
+        }
+    }
+    if shown.is_empty() {
+        let tail = lines.iter().filter(|line| !line.trim().is_empty()).cloned().collect::<Vec<_>>();
+        let from = tail.len().saturating_sub(MATTER.min(6));
+        return tail[from..].iter().map(|line| (line.clone(), false)).collect();
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use super::*;
+
+    /// What `bash` returns for a `cargo test` with a failing test.
+    const CARGO_FAILED: &str = "   Compiling dove-git v0.1.0\n    Finished `test` profile in 8.42s\n     Running unittests src/lib.rs\n\nrunning 2 tests\ntest gutter::default_delay ... ok\ntest gutter::zero_means_off ... FAILED\n\nfailures:\n\n---- gutter::zero_means_off stdout ----\nthread 'gutter::zero_means_off' panicked at src/gutter.rs:141:5:\nassertion `left == right` failed\n  left: 150ms\n right: 0ns\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\n\nfailures:\n    gutter::zero_means_off\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n\nerror: test failed, to rerun pass `--lib`\n\nExit code 101.";
+
+    #[test]
+    fn a_failed_command_says_its_exit_code() {
+        assert_eq!(failure(CARGO_FAILED).as_deref(), Some("exit 101"));
+        assert_eq!(failure("boom\n\nRan for 14 s.\nExit code 3.").as_deref(), Some("exit 3"));
+        assert_eq!(failure("[Stopped at the 60 s timeout]\nwaiting…").as_deref(), Some("timed out"));
+        assert_eq!(failure("x\n\nExit status 0xC0000005 (access violation).").as_deref(), Some("crashed"));
+        assert_eq!(failure("Can't run it: no shell"), None);
+    }
+
+    #[test]
+    fn a_failed_test_run_shows_the_failure_and_its_values_not_the_noise() {
+        let lines = matter(CARGO_FAILED);
+        assert_eq!(
+            lines,
+            vec![
+                ("test gutter::zero_means_off ... FAILED".to_string(), true),
+                ("assertion `left == right` failed".to_string(), true),
+                ("  left: 150ms".to_string(), false),
+                (" right: 0ns".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failure_with_nothing_to_point_at_shows_its_last_lines() {
+        let lines = matter("one\ntwo\nthree\n\nExit code 1.");
+        assert_eq!(lines, vec![("one".to_string(), false), ("two".to_string(), false), ("three".to_string(), false)]);
+    }
+
+    #[test]
+    fn a_compile_error_is_what_matters() {
+        let lines = matter("   Compiling a v0.1.0\nerror[E0425]: cannot find value `x` in this scope\n --> src/main.rs:2:5\n  |\n\nExit code 101.");
+        assert_eq!(lines[0], ("error[E0425]: cannot find value `x` in this scope".to_string(), true));
+        assert_eq!(lines[1], (" --> src/main.rs:2:5".to_string(), false));
+    }
+
+    #[test]
+    fn the_live_lines_are_the_last_drawn_and_without_colours() {
+        let output = "\u{1b}[32m   Compiling\u{1b}[0m a\nBuilding [=>  ] 1/3\rBuilding [==> ] 2/3\r\ntest a ... ok\ntest b ...";
+        assert_eq!(live(output, 3), vec!["Building [==> ] 2/3", "test a ... ok", "test b ..."]);
+        assert_eq!(live("a\n\n\n", 5), vec!["a"]);
+    }
+
+    #[test]
+    fn a_finished_command_types_in_whole_where_it_ran_and_counts_what_it_printed() {
+        let input = serde_json::json!({ "command": "cargo build \\\n  --release\n", "cwd": " crates/dove " });
+        let mut call = ToolCall { id: "c".into(), kind: ToolKind::Execute, title: "$ cargo build \\".into(), status: dove_agents::ToolStatus::Done, output: String::new(), locations: Vec::new(), diff: None, duration: None, card: None, input: Some(input), exit: None };
+        assert_eq!(command_line(&call), "cargo build \\\n  --release");
+        assert_eq!(ran_in(&call), Some(PathBuf::from("crates/dove")));
+        // A session saved without arguments: its title, the session's folder.
+        call.input = None;
+        assert_eq!(command_line(&call), "cargo build \\");
+        assert_eq!(ran_in(&call), None);
+        // Blank lines and dove's notes are not what it printed.
+        assert_eq!(printed("one\n\ntwo\nRan for 14 s.\nExit code 1."), 2);
+    }
 }

@@ -454,6 +454,8 @@ impl RunPage {
     // The debug console.
 
     fn render_console(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        // An agent's session: whose it is, and Take over.
+        let strip = debugger::driver::strip("run-console", t, cx).map(|strip| div().w_full().pb(px(10.)).font_family(t.ui_font.clone()).child(strip));
         let store = self.debug.read(cx);
         let lines: Vec<AnyElement> = store
             .console()
@@ -504,6 +506,7 @@ impl RunPage {
                     .gap(px(3.))
                     .font_family(t.mono_font.clone())
                     .text_size(px(12.))
+                    .children(strip)
                     .children(lines)
                     .children(explain)
                     .child(input),

@@ -26,8 +26,19 @@ use gpui_kit::*;
 const SCOPE_WAIT: Duration = Duration::from_secs(2);
 
 /// Emits [`ServiceStarted`] for the workspaces and the Run view's
-/// background processes.
-pub struct ServiceTabs;
+/// background processes, and finds a service by its process (its card in
+/// the chat stops it and opens its terminal).
+#[derive(Default)]
+pub struct ServiceTabs {
+    feeds: Vec<dove_agent::tools::service::WeakServiceFeed>,
+}
+
+impl ServiceTabs {
+    /// The service of process `pid`, while anything still holds it.
+    pub fn find(&self, pid: u32) -> Option<ServiceFeed> {
+        self.feeds.iter().rev().filter_map(|feed| feed.upgrade()).find(|feed| feed.pid() == pid)
+    }
+}
 
 /// An agent started (or restarted) a service.
 pub struct ServiceStarted(pub ServiceFeed);
@@ -49,13 +60,17 @@ impl Global for ToolWatchGlobal {}
 
 fn global(cx: &mut App) -> &ToolWatchGlobal {
     if !cx.has_global::<ToolWatchGlobal>() {
-        let tabs = cx.new(|_| ServiceTabs);
+        let tabs = cx.new(|_| ServiceTabs::default());
         let (services, started) = smol::channel::unbounded::<ServiceFeed>();
         let (builds, requests) = smol::channel::unbounded::<BuildRequest>();
         let emitter = tabs.clone();
         cx.spawn(async move |cx| {
             while let Ok(feed) = started.recv().await {
-                emitter.update(cx, |_, cx| cx.emit(ServiceStarted(feed)));
+                emitter.update(cx, |tabs, cx| {
+                    tabs.feeds.retain(|feed| feed.upgrade().is_some());
+                    tabs.feeds.push(feed.downgrade());
+                    cx.emit(ServiceStarted(feed));
+                });
             }
         })
         .detach();

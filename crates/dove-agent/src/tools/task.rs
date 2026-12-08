@@ -238,7 +238,11 @@ fn report_text(result: &TaskResult) -> String {
 /// text back (the Flock bus's briefing, the agent pane, review replies).
 fn envelope(result: &TaskResult, output: &str) -> String {
     let model = result.model.as_deref().map(|model| format!(" model=\"{}\"", attribute(model))).unwrap_or_default();
-    let status = if result.exit_code == 0 { "done" } else { "failed" };
+    let status = match (result.exit_code, result.stopped) {
+        (0, _) => "done",
+        (_, true) => "stopped",
+        _ => "failed",
+    };
     format!(
         "<{REPORT_TAG} from=\"{}\" agent=\"{}\"{model} status=\"{status}\" took=\"{}\">\n<output>\n{output}\n</output>\n</{REPORT_TAG}>",
         attribute(&result.id),
@@ -593,7 +597,7 @@ impl Tool for TaskTool {
         }
         if !blocking.is_empty() {
             let results = spawner.run_batch(cx.call_id, &context, blocking, cx.abort);
-            failed &= results.iter().all(|result| result.exit_code != 0);
+            failed &= results.iter().all(|result| result.exit_code != 0 && !result.stopped);
             parts.extend(results.iter().map(|result| render_result(result, cx)));
         }
         let text = parts.join("\n\n");
@@ -643,6 +647,7 @@ mod tests {
                     agent: task.agent.clone().unwrap_or_else(|| "worker".into()),
                     model: task.model.clone(),
                     exit_code: 0,
+                    stopped: false,
                     output: self.output.clone(),
                     structured_output: None,
                     usage: Usage::default(),
@@ -838,6 +843,7 @@ mod tests {
             agent: "worker".into(),
             model: None,
             exit_code: 1,
+            stopped: false,
             output: "  \n".into(),
             structured_output: None,
             usage: Usage::default(),

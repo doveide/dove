@@ -50,6 +50,8 @@ enum CardIcon {
     Dot(Hsla),
     Alert,
     Spinner,
+    /// An agent's mark: the session it drives.
+    Role(Role),
 }
 
 impl RunPage {
@@ -281,6 +283,11 @@ impl RunPage {
                     actions: vec![self.stop_debug_button()],
                 },
             }),
+        };
+        // An agent's session: "Tester · dove-git tests" with its mark.
+        let debug_card = match (debug_card, debugger::driver::agent(store, cx).filter(|agent| !agent.taken)) {
+            (Some(card), Some(agent)) => Some(Card { icon: CardIcon::Role(agent.role), title: format!("{} \u{b7} {}", agent.name, card.title).into(), ..card }),
+            (card, _) => card,
         };
         if debug_card.is_some() {
             return debug_card;
@@ -1472,6 +1479,7 @@ fn render_card(card: Card, t: &Tokens) -> AnyElement {
         CardIcon::Dot(color) => div().flex_none().size(px(8.)).rounded_full().bg(color).into_any_element(),
         CardIcon::Alert => Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(card.tone).into_any_element(),
         CardIcon::Spinner => spinner(13., t.text_muted).into_any_element(),
+        CardIcon::Role(role) => role_icon(role, 15., t).into_any_element(),
     };
     let has_actions = !card.actions.is_empty();
     v_flex()

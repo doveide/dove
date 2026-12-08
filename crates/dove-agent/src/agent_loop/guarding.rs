@@ -221,6 +221,11 @@ impl Agent {
         // called by its own name is a known tool.
         let calls = self.resolved_calls(&tool_calls(message));
         if !cut {
+            // A pattern that matched in a call's arguments acts on that call.
+            self.guards.place(|block| match message.content.get(block) {
+                Some(Content::ToolCall { id, .. }) => Some(id.clone()),
+                _ => None,
+            });
             let tools = self.callable_names();
             self.guards.set_tools(tools.clone());
             let planned: Vec<Planned> =

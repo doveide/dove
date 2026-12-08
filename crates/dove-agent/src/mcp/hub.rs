@@ -82,6 +82,11 @@ pub trait McpAuth: Send + Sync {
     fn token(&self, server_url: &str) -> Option<String>;
     /// The server refused the token it was given.
     fn rejected(&self, server_url: &str);
+    /// A login for the server at `server_url` is stored (it may need a
+    /// refresh); nothing is fetched.
+    fn signed_in(&self, _server_url: &str) -> bool {
+        false
+    }
 }
 
 /// What subscribers hear.
@@ -702,6 +707,13 @@ impl Caller {
             Some(inner) => inner.call(tool, args, cx),
             None => tool::failure(&tool.server, &tool.mcp_name, SHUT_DOWN),
         }
+    }
+
+    /// Whether `server` is a remote server dove has a login for.
+    pub(crate) fn signed_in(&self, server: &str) -> bool {
+        let Some(inner) = self.0.upgrade() else { return false };
+        let url = inner.lock().servers.iter().find(|known| known.config.name == server).and_then(|known| known.config.url().map(str::to_owned));
+        url.zip(inner.cx.auth.as_ref()).is_some_and(|(url, auth)| auth.signed_in(&url))
     }
 }
 

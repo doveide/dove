@@ -340,9 +340,10 @@ impl Context {
     }
 }
 
-/// Cooperative cancellation, shared by clones.
+/// Cooperative cancellation, shared by clones. A [`linked`](Self::linked)
+/// signal is aborted on its own or with the one it was linked to.
 #[derive(Clone, Debug, Default)]
-pub struct AbortSignal(Arc<AtomicBool>);
+pub struct AbortSignal(Arc<AtomicBool>, Option<Arc<AbortSignal>>);
 
 impl AbortSignal {
     pub fn abort(&self) {
@@ -350,7 +351,13 @@ impl AbortSignal {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.load(Ordering::SeqCst) || self.1.as_ref().is_some_and(|parent| parent.is_aborted())
+    }
+
+    /// A signal of its own that `self` aborting aborts too (one tool call
+    /// of a turn: stopping it leaves the turn going).
+    pub fn linked(&self) -> Self {
+        Self(Arc::default(), Some(Arc::new(self.clone())))
     }
 }
 
