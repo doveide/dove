@@ -225,6 +225,11 @@ impl UndoPlan {
     pub fn is_clean(&self) -> bool {
         self.edited_since.is_empty() && self.unrestorable.is_empty()
     }
+
+    /// The files the undo removes (the edits made them).
+    pub(crate) fn removed(&self) -> Vec<PathBuf> {
+        self.steps.iter().filter(|(_, action)| *action == UndoAction::Remove).map(|(path, _)| path.clone()).collect()
+    }
 }
 
 /// Line endings aside, the same text.

@@ -11,8 +11,8 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    Icon,
-    dock::{BasePanelView, DockArea, PanelHandle, TabGroupContext},
+    Icon, Placement,
+    dock::{BasePanelView, ClosePanel, DockArea, DockPlacement, PanelHandle, PanelId, TabGroupContext},
     kbd::Kbd,
     tooltip::{ManagedTooltipExt as _, Tooltip},
 };
@@ -21,7 +21,10 @@ use gpui_kit::*;
 
 use super::menus::{self, MenuSlot, with_keys};
 use crate::{
-    actions::{BuildProject, CheckProject, MaximizeBottomPanel, NewTerminal, RunProject, TestProject, ToggleTerminalDock},
+    actions::{
+        BuildProject, CheckProject, MaximizeBottomPanel, NewTerminal, RunProject, SplitDown, SplitRight, TestProject,
+        ToggleTerminalDock,
+    },
     kit::{self, Btn, Control as _, MenuItem, Role},
     palette::keys_for,
     panes::{
@@ -123,7 +126,14 @@ pub(super) fn render(
     let menu = menus::slot(ElementId::NamedInteger("dove-panel-menu".into(), node.as_u64()), window, cx);
     let covered = cover.read(cx).shown && terminals(group, cx) == 0;
     let shown = (!covered).then(|| group.active_panel().map(|panel| panel.panel_id(cx))).flatten();
-    let maximized = area.upgrade().is_some_and(|area| area.read(cx).arrangement().bottom_maximized);
+    let (maximized, in_bottom) = area
+        .upgrade()
+        .map(|area| {
+            let area = area.read(cx);
+            let in_bottom = area.layout(DockPlacement::Bottom).is_some_and(|tree| tree.find_node(node).is_some());
+            (area.arrangement().bottom_maximized, in_bottom)
+        })
+        .unwrap_or_default();
     let shells = group
         .panels()
         .iter()
@@ -139,15 +149,19 @@ pub(super) fn render(
             continue;
         }
         let look = look(panel, shells, cx);
-        let selected = shown == Some(panel.panel_id(cx));
-        let tab = render_tab(group, ix, &look, selected, &cover, cx);
+        let id = panel.panel_id(cx);
+        let selected = shown == Some(id);
+        let hovered = window.use_keyed_state(ElementId::NamedInteger("dove-panel-tab-hover".into(), id.as_u64()), cx, |_, _| false);
+        let ends = TabEnds { id, hovered, workspace: workspace.clone(), menu: menu.clone() };
+        let tab = render_tab(group, ix, &look, selected, &cover, &ends, cx);
         match look {
             Look::Agent { .. } => agents.push(tab),
             _ => plain.push(tab),
         }
     }
-    // With no terminal open, a Terminal tab still starts one.
-    if shells == 0 && agents.is_empty() {
+    // With no terminal open, the bottom panel's Terminal tab still starts
+    // one (a side dock's group is no terminal panel).
+    if in_bottom && shells == 0 && agents.is_empty() {
         plain.push(placeholder_tab(&cover, covered, cx));
     }
 
@@ -184,9 +198,19 @@ pub(super) fn render(
         )
         .child(div().flex_1())
         .child(new_button(node.as_u64() as usize, workspace, &menu, cx))
-        .child(maximize_button(node.as_u64() as usize, maximized, workspace, cx))
+        .when(in_bottom, |this| this.child(maximize_button(node.as_u64() as usize, maximized, workspace, cx)))
         .children(menus::overlay(&menu, cx))
         .into_any_element()
+}
+
+/// What a tab needs for its ✕ and its right-click menu.
+struct TabEnds {
+    id: PanelId,
+    /// Whether the pointer is over the tab: its ✕ shows then (and on the
+    /// shown tab), so the others hug their label as in the design.
+    hovered: Entity<bool>,
+    workspace: WeakEntity<Workspace>,
+    menu: Entity<MenuSlot>,
 }
 
 fn render_tab(
@@ -195,9 +219,16 @@ fn render_tab(
     look: &Look,
     selected: bool,
     cover: &Entity<Cover>,
+    ends: &TabEnds,
     cx: &App,
 ) -> AnyElement {
     let t = tokens(cx);
+    let label = match look {
+        Look::Shell { label, .. } | Look::Other(label) => label.clone(),
+        Look::Agent { name, .. } => name.clone(),
+        Look::Problems(_) => "Problems".into(),
+    };
+    let show_close = selected || *ends.hovered.read(cx);
     let (underline, filled) = match look {
         Look::Agent { status: RunStatus::Failed, .. } => (t.red, true),
         Look::Agent { role, .. } => (role.color(&t), true),
@@ -280,7 +311,74 @@ fn render_tab(
                 }
             }
         })
+        .on_hover({
+            let hovered = ends.hovered.clone();
+            move |inside, _, cx| {
+                hovered.update(cx, |hovered, cx| {
+                    if hovered != inside {
+                        *hovered = *inside;
+                        cx.notify();
+                    }
+                })
+            }
+        })
+        .when(show_close, |tab| tab.child(close_button(ix, &label, ends, cx)))
+        .on_mouse_down(MouseButton::Right, {
+            let (id, workspace, slot) = (ends.id, ends.workspace.clone(), ends.menu.clone());
+            move |event, window, cx| {
+                cx.stop_propagation();
+                let items = tab_menu(id, &workspace, cx);
+                menus::open(&slot, id.as_u64(), items, event.position + TAB_MENU_OFFSET, Anchor::TopLeft, TAB_MENU_WIDTH, window, cx);
+            }
+        })
         .into_any_element()
+}
+
+/// A tab's right-click menu's width, and where it opens from the pointer.
+const TAB_MENU_WIDTH: f32 = 220.;
+const TAB_MENU_OFFSET: Point<Pixels> = Point { x: px(4.), y: px(14.) };
+
+/// A tab's ✕, as the editor tabs' (16px, a 14px X, lit under the pointer).
+fn close_button(ix: usize, label: &SharedString, ends: &TabEnds, cx: &App) -> impl IntoElement {
+    let t = tokens(cx);
+    let (id, workspace) = (ends.id, ends.workspace.clone());
+    div()
+        .id(("dove-panel-tab-close", ix))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.))
+        .rounded(px(4.))
+        .role(accesskit::Role::Button)
+        .aria_label(format!("Close {label}"))
+        .text_color(t.text_muted)
+        .hover(|style| style.bg(t.veil(0x14)).text_color(t.text))
+        .child(Icon::new(IconName::X).size(px(14.)))
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            super::close_panel(&workspace, id, window, cx);
+        })
+}
+
+/// A bottom-panel tab's right-click menu: close it, or split its block
+/// with a new terminal.
+fn tab_menu(id: PanelId, workspace: &WeakEntity<Workspace>, cx: &App) -> Vec<MenuItem> {
+    let close = workspace.clone();
+    let split = |side: Placement| {
+        let workspace = workspace.clone();
+        move |window: &mut Window, cx: &mut App| {
+            let _ = workspace.update(cx, |workspace, cx| workspace.split_beside(Some(id), side, window, cx));
+        }
+    };
+    vec![
+        with_keys(MenuItem::new("Close"), keys_for(&ClosePanel, cx)).on_select(move |window, cx| {
+            super::close_panel(&close, id, window, cx);
+        }),
+        MenuItem::separator(),
+        with_keys(MenuItem::new("Split right"), keys_for(&SplitRight, cx)).on_select(split(Placement::Right)),
+        with_keys(MenuItem::new("Split down"), keys_for(&SplitDown, cx)).on_select(split(Placement::Bottom)),
+    ]
 }
 
 /// The spinner of a shell that is starting, the warning of one that

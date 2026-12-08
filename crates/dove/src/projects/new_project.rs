@@ -277,6 +277,10 @@ impl Render for NewProjectDialog {
                             .child(
                                 div()
                                     .flex_1()
+                                    // Its error wraps under the field rather
+                                    // than widening the column (and pushing In
+                                    // off the card).
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))
@@ -289,6 +293,7 @@ impl Render for NewProjectDialog {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(6.))

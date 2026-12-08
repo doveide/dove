@@ -87,8 +87,10 @@ pub fn load(root: &Path) -> Result<Branches> {
         Some(branches.remove(ix))
     });
     let dirty = git(root, &["status", "--porcelain"]).map(|out| out.lines().filter(|line| !line.is_empty()).count()).unwrap_or(0);
+    // A fetch that failed left FETCH_HEAD empty: it fetched nothing.
     let fetched = crate::projects::git_dir(root)
         .and_then(|dir| std::fs::metadata(dir.join("FETCH_HEAD")).ok())
+        .filter(|meta| meta.len() > 0)
         .and_then(|meta| meta.modified().ok());
     Ok(Branches { current, others: branches, dirty, fetched })
 }
@@ -175,6 +177,20 @@ pub fn switch(root: &Path, branch: &str) -> Result<()> {
 pub fn is_blocked_by_changes(error: &str) -> bool {
     let error = error.to_lowercase();
     error.contains("would be overwritten") || error.contains("commit your changes or stash them")
+}
+
+/// What to say when switching to `branch` was refused for the changes git
+/// names in `error` (its tab-indented lines): which of your files are in
+/// the way, and how to get through.
+pub fn blocked_message(error: &str, branch: &str) -> String {
+    let files: Vec<&str> = error.lines().filter_map(|line| line.strip_prefix('\t')).map(str::trim).filter(|file| !file.is_empty()).collect();
+    let yours = match files.as_slice() {
+        [] => "Your changes".to_owned(),
+        [one] => format!("Your changes to {one}"),
+        [one, two] => format!("Your changes to {one} and {two}"),
+        [one, rest @ ..] => format!("Your changes to {one} and {} more files", rest.len()),
+    };
+    format!("{yours} would be overwritten by {branch}. Stash them to switch.")
 }
 
 /// Stash every uncommitted change (untracked files too), then check
@@ -348,6 +364,9 @@ mod tests {
         ));
         assert!(is_blocked_by_changes("Please commit your changes or stash them before you switch branches."));
         assert!(!is_blocked_by_changes("fatal: invalid reference: nope"));
+        let refused = "error: Your local changes to the following files would be overwritten by checkout:\n\tsrc/main.rs\n\tsrc/lib.rs\nPlease commit your changes or stash them before you switch branches.\nAborting";
+        assert_eq!(blocked_message(refused, "feature"), "Your changes to src/main.rs and src/lib.rs would be overwritten by feature. Stash them to switch.");
+        assert_eq!(blocked_message("Please commit your changes or stash them", "x"), "Your changes would be overwritten by x. Stash them to switch.");
     }
 
     #[test]

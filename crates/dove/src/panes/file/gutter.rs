@@ -42,7 +42,35 @@ pub(super) fn install(editor: &Entity<EditorState>, cx: &mut App) {
         editor.set_scrollbar_renderer(Some(Rc::new(scrollbar)));
         // The hover card lights its word as a chip (12972).
         editor.set_hover_highlight(false);
+        // A folded line ends in ⋯; clicking it unfolds the block.
+        editor.set_fold_placeholder_renderer(Some(Rc::new(fold_placeholder)), cx);
     });
+}
+
+/// The pill after a folded line's text: three dots on a veil, as code
+/// editors mark a fold. It paints with the theme it finds, so a theme change
+/// needs nothing here.
+fn fold_placeholder(_line: usize) -> AnyElement {
+    const MARGIN: Pixels = px(6.);
+    const PILL_WIDTH: Pixels = px(22.);
+    const PILL_HEIGHT: Pixels = px(14.);
+    const DOT: Pixels = px(2.5);
+    canvas(
+        |_, _, _| {},
+        |bounds, _, window, cx| {
+            let t = tokens(cx);
+            let pill = Bounds::new(point(bounds.left() + MARGIN, bounds.top()), gpui_kit::size(PILL_WIDTH, PILL_HEIGHT));
+            window.paint_quad(fill(pill, t.veil(0x1f)).corner_radii(px(4.)));
+            let middle = pill.center();
+            for step in [-4., 0., 4.] {
+                let dot = Bounds::new(point(middle.x + px(step) - DOT / 2., middle.y - DOT / 2.), gpui_kit::size(DOT, DOT));
+                window.paint_quad(fill(dot, t.text_muted).corner_radii(DOT / 2.));
+            }
+        },
+    )
+    .w(MARGIN + PILL_WIDTH)
+    .h(PILL_HEIGHT)
+    .into_any_element()
 }
 
 /// The track and thumb, in the theme's veils; the overview ruler's marks

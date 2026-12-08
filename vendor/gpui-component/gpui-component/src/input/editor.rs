@@ -336,6 +336,43 @@ mod tests {
         cx.read(|cx| assert_eq!(state.read(cx).text().to_string(), "if enabled:\n  "));
     }
 
+    /// Enter accepts the highlighted completion and types nothing else, and
+    /// one undo takes the whole completion back.
+    #[gpui::test]
+    fn enter_on_a_completion_inserts_no_newline(cx: &mut TestAppContext) {
+        use lsp_types::CompletionItem;
+        cx.update(crate::init);
+        let mut state = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| EditorState::new(window, cx).language("plaintext"));
+            state = Some(editor.clone());
+            Harness {
+                state: editor,
+                text_size: None,
+            }
+        });
+        let state = state.unwrap();
+        VisualTestContext::update(cx, |window, cx| {
+            state.update(cx, |state, cx| {
+                state.set_value("x fo", window, cx);
+                state.set_selected_range(4..4, cx);
+                state.focus(window, cx);
+                let item = CompletionItem {
+                    label: "foo".into(),
+                    ..Default::default()
+                };
+                state.present_completion_items(2, "fo", vec![item], cx);
+            });
+        });
+        VisualTestContext::update(cx, |window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.read(|cx| assert_eq!(state.read(cx).text().to_string(), "x foo"));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+        cx.read(|cx| assert_eq!(state.read(cx).text().to_string(), "x fo"));
+    }
+
     #[gpui::test]
     fn aliases_share_config_even_when_registered_before_init(cx: &mut TestAppContext) {
         use crate::input::{AutoClosingPair, language_config::LanguageConfig, set_language_config};

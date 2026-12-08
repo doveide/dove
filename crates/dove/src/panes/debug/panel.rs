@@ -1041,7 +1041,7 @@ impl Panel for DebugPanel {
                 PopupMenuItem::new("Edit launch.json")
                     .icon(IconName::FileCog)
                     .on_click(move |_, window, cx| {
-                        let path = launch_json(&root);
+                        let path = launch_json(&root, cx);
                         let _ = workspace.update(cx, |workspace, cx| workspace.open_file(path, window, cx));
                     }),
             )
@@ -1058,39 +1058,70 @@ impl Panel for DebugPanel {
     }
 }
 
-/// The project's `.dove/launch.json`, written first (with the adapters'
-/// type names explained) when there is none.
-pub(crate) fn launch_json(root: &std::path::Path) -> PathBuf {
-    let path = root.join(".dove").join("launch.json");
-    if !path.exists() {
-        let name = root
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "app".into());
-        let template = format!(
-            r#"{{
+/// The start of a new `launch.json`: the adapters' type names explained,
+/// then its configurations.
+const LAUNCH_JSON_HEAD: &str = r#"{
     // F5 debugs the first configuration. "type" picks the adapter:
     // "lldb-dap" or "lldb" (CodeLLDB) for C, C++, Rust, Zig and Swift,
     // "go" (Delve), "debugpy" (Python), "pwa-node" (JavaScript, TypeScript)
     // and "coreclr" (netcoredbg, .NET). Without this file dove debugs what
-    // Run runs. ${{workspaceFolder}}, ${{file}} and ${{env:NAME}} are expanded.
+    // Run runs. ${workspaceFolder}, ${file} and ${env:NAME} are expanded.
     "configurations": [
-        {{
-            "name": "{name}",
-            "type": "lldb-dap",
-            "request": "launch",
-            "program": "${{workspaceFolder}}/build/{name}",
-            "args": [],
-            "cwd": "${{workspaceFolder}}"
-        }}
-    ]
-}}
-"#
-        );
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(root));
-        let _ = std::fs::write(&path, template);
+"#;
+
+/// The project's `.dove/launch.json`, written first (with a configuration
+/// for what Run runs) when there is none.
+pub(crate) fn launch_json(root: &Path, cx: &App) -> PathBuf {
+    let path = root.join(".dove").join("launch.json");
+    if !path.exists() {
+        let _ = write_launch_json(&path, &configuration_for_run(root, &[], cx));
     }
     path
+}
+
+/// Add a configuration for what Run runs, named apart from the others, to
+/// the project's `launch.json` (`.dove`'s, else `.vscode`'s; `.dove`'s is
+/// written when there is neither): the file and the line its name is on.
+pub(crate) fn add_configuration(root: &Path, cx: &App) -> Result<(PathBuf, u32), String> {
+    let taken: Vec<String> = dove_dap::launch::load_file(root, None).map(|configs| configs.into_iter().map(|config| config.name).collect()).unwrap_or_default();
+    let entry = configuration_for_run(root, &taken, cx);
+    let Some(path) = [".dove", ".vscode"].iter().map(|dir| root.join(dir).join("launch.json")).find(|path| path.is_file()) else {
+        let path = root.join(".dove").join("launch.json");
+        write_launch_json(&path, &entry).map_err(|err| format!("Couldn't write {}: {err}", path.display()))?;
+        return Ok((path, LAUNCH_JSON_HEAD.matches('\n').count() as u32 + 2));
+    };
+    let text = std::fs::read_to_string(&path).map_err(|err| format!("Couldn't read {}: {err}", path.display()))?;
+    let (text, line) = dove_dap::launch::add_entry(&text, &entry).ok_or_else(|| format!("{} has no \"configurations\" list to add to", path.display()))?;
+    std::fs::write(&path, text).map_err(|err| format!("Couldn't write {}: {err}", path.display()))?;
+    Ok((path, line as u32 + 2))
+}
+
+fn write_launch_json(path: &Path, entry: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, format!("{LAUNCH_JSON_HEAD}{entry}\n    ]\n}}\n"))
+}
+
+/// A `launch.json` configuration for what Run runs (the project's kind
+/// picks the adapter and where its program is), else a program named
+/// after the folder to fill in; its name is not one of `taken`.
+fn configuration_for_run(root: &Path, taken: &[String], cx: &App) -> String {
+    let config = crate::panes::build::run_target(cx).and_then(|(project, options, selection)| dove_dap::launch::target_config(&project, &options, &selection).ok());
+    let base = config.as_ref().map_or_else(|| root.file_name().map_or_else(|| "app".to_owned(), |name| name.to_string_lossy().into_owned()), |config| config.name.clone());
+    let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base} {n}") }).find(|name| !taken.contains(name)).unwrap_or_default();
+    match config {
+        Some(mut config) => {
+            config.name = name;
+            dove_dap::launch::entry_text(&config, root)
+        }
+        None => {
+            let name = serde_json::Value::String(name).to_string();
+            format!(
+                "        {{\n            \"name\": {name},\n            \"type\": \"lldb-dap\",\n            \"request\": \"launch\",\n            \"program\": \"${{workspaceFolder}}/\",\n            \"args\": [],\n            \"cwd\": \"${{workspaceFolder}}\"\n        }}"
+            )
+        }
+    }
 }
 
 impl Render for DebugPanel {

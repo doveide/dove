@@ -455,7 +455,7 @@ impl RunPage {
                     )
                     .child(
                         h_flex().pt(px(4.)).child(Btn::new("run-add-config", "Add one yourself").on_click(cx.listener(
-                            |this, _, window, cx| this.edit_configurations(window, cx),
+                            |this, _, window, cx| this.add_configuration(window, cx),
                         ))),
                     )
                     .child(ai_button("run-set-up", "Set up from this project", t).on_click(cx.listener(|this, _, window, cx| {
@@ -1278,6 +1278,28 @@ impl RunPage {
                 }
             }
         }
+        // launch.json's programs, run as they are without the debugger.
+        match dove_dap::launch::load_file(&self.root(cx), None) {
+            Ok(configs) => {
+                let runnable = configs.into_iter().filter(|config| {
+                    config.request == dove_dap::RequestKind::Launch && config.program.is_some() && matches!(config.adapter, dove_dap::AdapterId::LldbDap | dove_dap::AdapterId::CodeLldb)
+                });
+                for config in runnable {
+                    let run = this.clone();
+                    let (name, description) = (config.name.clone(), config.description.clone());
+                    items.push(MenuItem::new(name).icon(IconName::Play).detail(description).on_select(move |window, cx| {
+                        let config = config.clone();
+                        let _ = run.update(cx, |this, cx| this.run_config(config, window, cx));
+                    }));
+                }
+            }
+            Err(error) => {
+                let edit = this.clone();
+                items.push(MenuItem::new("launch.json can't be read").icon(IconName::TriangleAlert).detail(error).on_select(move |window, cx| {
+                    let _ = edit.update(cx, |this, cx| this.edit_configurations(window, cx));
+                }));
+            }
+        }
         for entry in &self.tests.read(cx).projects {
             for package in &entry.packages {
                 let (project, package_name) = (entry.key.clone(), package.name.clone());
@@ -1314,7 +1336,7 @@ impl RunPage {
         }));
         let add = this.clone();
         items.push(MenuItem::new("Add a configuration…").icon(IconName::Plus).on_select(move |window, cx| {
-            let _ = add.update(cx, |this, cx| this.edit_configurations(window, cx));
+            let _ = add.update(cx, |this, cx| this.add_configuration(window, cx));
         }));
         let edit = this;
         items.push(MenuItem::new("Edit configurations").icon(IconName::SlidersHorizontal).on_select(move |window, cx| {
@@ -1326,8 +1348,17 @@ impl RunPage {
     /// Open the project's launch configurations (written first when there
     /// are none).
     pub(crate) fn edit_configurations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let path = debugger::panel::launch_json(&self.root(cx));
+        let path = debugger::panel::launch_json(&self.root(cx), cx);
         self.open_in_code(path, 1, window, cx);
+    }
+
+    /// Add a configuration for what Run runs to launch.json and open it
+    /// there, to make it what you want; the Run menu lists it.
+    pub(crate) fn add_configuration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match debugger::panel::add_configuration(&self.root(cx), cx) {
+            Ok((path, line)) => self.open_in_code(path, line, window, cx),
+            Err(message) => crate::workspace::notify(window, cx, crate::project::NoticeLevel::Error, message),
+        }
     }
 
     /// Ask an agent to set the project's run and test commands up.

@@ -45,6 +45,18 @@ const SIGN: f32 = 18.;
 const CODE_X: f32 = NUMBER * 2. + SIGN;
 /// The code font's advance at 12.5px, for placing things after a line.
 const ADVANCE: f32 = 7.5;
+/// A hunk's header.
+const HEADER: f32 = 30.;
+/// "Before · … | After · …" over a side-by-side diff.
+const COLUMNS: f32 = 26.;
+/// "STAGED" over a section: its padding and one 10.5px line (the
+/// workspace's 1.21 line height).
+const STRIP: f32 = 16. + 10.5 * 1.21;
+/// "N more hunks": its padding and one 12px line.
+const MORE: f32 = 20. + 12. * 1.21;
+/// How far past the list's visible part rows are built: a wheel turn eases
+/// the list along before the next build.
+const OVERSCAN: f32 = 600.;
 
 /// What can be done to a part of the shown file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,7 +425,8 @@ impl ChangesPage {
     pub(super) fn render_attribution(&mut self, group: &Group, file: &ChangeFile, reviewing: bool, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let role = super::file_role(&group.task.session, file, cx);
         let wrote = reviewing && file.old_path.is_none();
-        let what = if wrote { format!("{} wrote this file", role.label()) } else if reviewing { format!("{} changed this file", role.label()) } else { format!("{} changed this file in {}", role.label(), group.task.title) };
+        let who = super::file_agent(&group.task.session, file, cx);
+        let what = if wrote { format!("{who} wrote this file") } else if reviewing { format!("{who} changed this file") } else { format!("{who} changed this file in {}", group.task.title) };
         let note: SharedString = if reviewing {
             review_step(&group.task.session, file, cx).map_or_else(|| "not kept yet".into(), |step| format!("for {step}").into())
         } else {
@@ -443,7 +456,7 @@ impl ChangesPage {
     }
 
     /// The hunks, or why there are none.
-    pub(super) fn render_body(&mut self, path: &Path, whole: bool, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_body(&mut self, path: &Path, whole: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let centered = |child: Div| div().flex().flex_1().items_center().justify_center().child(child).into_any_element();
         match &self.diff.status {
@@ -465,11 +478,6 @@ impl ChangesPage {
             return centered(self.render_too_big(path, lines, &t, cx));
         }
         let split = self.diff.split;
-        let mut list = div().id("changes-diff-rows").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.diff.scroll).pb(px(10.));
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if split {
-            rows.push(split_columns(self.diff.sections.first().map(|section| section.kind), &t).into_any_element());
-        }
         // The line to reveal: its section, hunk and row.
         let reveal = self.diff.reveal.take().and_then(|line| {
             self.diff.sections.iter().enumerate().find_map(|(ix, section)| section.diff.row_of_line(line, split).map(|(hunk, row)| (ix, hunk, row)))
@@ -479,63 +487,73 @@ impl ChangesPage {
         {
             self.diff.expanded = true;
         }
+        if let Some((section, _, row)) = reveal
+            && let Some((header, top)) = self.row_place(section, row, whole)
+        {
+            // A few rows above the line stay in sight, its header too.
+            let offset = self.diff.scroll.offset();
+            self.diff.scroll.set_offset(point(offset.x, px(-(top - 3. * ROW).max(header))));
+            // Near the end the list stops short of that: build again where
+            // it stopped.
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
+        let scrolled = -f32::from(self.diff.scroll.offset().y);
+        let mut sight = Sight { top: scrolled - OVERSCAN, bottom: scrolled + f32::from(window.viewport_size().height) + OVERSCAN, y: 0., gap: 0., rows: Vec::new() };
+        if split && sight.sees(COLUMNS) {
+            sight.push(COLUMNS, split_columns(self.diff.sections.first().map(|section| section.kind), &t).into_any_element());
+        }
         let several = self.diff.sections.len() > 1;
-        let mut target = None;
         for ix in 0..self.diff.sections.len() {
-            if several {
-                rows.push(section_strip(self.diff.sections[ix].kind, &t).into_any_element());
+            if several && sight.sees(STRIP) {
+                sight.push(STRIP, section_strip(self.diff.sections[ix].kind, &t).into_any_element());
             }
-            let wanted = reveal.filter(|(section, ..)| *section == ix).map(|(_, _, row)| row);
-            self.render_section(ix, whole, wanted, &mut rows, &mut target, &t, cx);
+            self.render_section(ix, whole, &mut sight, &t, cx);
         }
-        if let Some(at) = target {
-            self.diff.scroll.scroll_to_top_of_item(at);
-        }
-        list = list.children(rows).children(self.render_line_tools(&t, cx));
+        sight.close_gap();
+        let list = div()
+            .id("changes-diff-rows")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.diff.scroll)
+            .pb(px(10.))
+            .children(sight.rows)
+            .children(self.render_line_tools(whole, &t, cx));
         div().flex().flex_col().flex_1().min_h_0().relative().child(list).into_any_element()
     }
 
-    /// One section's hunks, pushed onto `out` row by row (so a row can be
-    /// scrolled to by its place in the list). `target` gets the place of
-    /// row `wanted`, a few rows above it in sight.
-    #[allow(clippy::too_many_arguments)] // The section, where its rows go and the row to find; bundling them would only rename the same values.
-    fn render_section(&mut self, ix: usize, whole: bool, wanted: Option<usize>, out: &mut Vec<AnyElement>, target: &mut Option<usize>, t: &Tokens, cx: &mut Context<Self>) {
+    /// One section's hunks: the rows in `sight` built, the rest blank space.
+    fn render_section(&mut self, ix: usize, whole: bool, sight: &mut Sight, t: &Tokens, cx: &mut Context<Self>) {
         let section = &self.diff.sections[ix];
         let file = section.diff.clone();
         let colors = section.colors.clone();
         let kind = section.kind;
         let split = self.diff.split;
-        let mut found = |rows: &std::ops::Range<usize>, header: usize, out: &Vec<AnyElement>| {
-            if let Some(row) = wanted.filter(|row| rows.contains(row)) {
-                // A few rows above the line stay in sight, its header too.
-                *target = Some((out.len() + row - rows.start).saturating_sub(3).max(header));
-            }
-        };
         // A file that is all new shows whole, with no hunk headers.
         let all_new = file.old.is_empty() && whole;
         let total = file.hunks.len();
         let shown = if all_new { total } else { hunks::shown(total, self.diff.expanded) };
         for (number, hunk) in file.hunks.iter().take(shown).enumerate() {
-            let header = out.len();
-            if !all_new {
-                out.push(self.render_hunk_header(ix, number, hunk, kind, t, cx).into_any_element());
+            if !all_new && sight.sees(HEADER) {
+                sight.push(HEADER, self.render_hunk_header(ix, number, hunk, kind, t, cx).into_any_element());
             }
-            if split {
-                found(&hunk.side_rows, header, out);
-                for row in hunk.side_rows.clone() {
-                    out.push(side_row(&file, &colors, row, t));
-                }
-            } else {
-                found(&hunk.rows, header, out);
-                for row in hunk.rows.clone() {
-                    out.push(self.render_row(ix, row, &file, &colors, kind, t, cx));
-                }
+            let rows = if split { hunk.side_rows.clone() } else { hunk.rows.clone() };
+            let seen = sight.rows_in_sight(rows.len());
+            for row in rows.start + seen.start..rows.start + seen.end {
+                let element = if split { side_row(&file, &colors, row, t) } else { self.render_row(ix, row, &file, &colors, kind, t, cx) };
+                sight.push(ROW, element);
             }
+            sight.skip((rows.len() - seen.end) as f32 * ROW);
         }
-        if shown < total {
+        if shown < total && sight.sees(MORE) {
             let more = total - shown;
-            out.push(
+            sight.push(
+                MORE,
                 div()
+                    .flex_none()
+                    .h(px(MORE))
                     .py(px(10.))
                     .px(px(14.))
                     .child(
@@ -566,7 +584,7 @@ impl ChangesPage {
             .flex_none()
             .items_center()
             .gap(px(12.))
-            .h(px(30.))
+            .h(px(HEADER))
             .pl(px(14.))
             .pr(px(12.))
             .bg(t.veil(0x08))
@@ -732,7 +750,7 @@ impl ChangesPage {
 
     /// The bar over picked lines: how many, Keep, Undo, Ask, Back to the
     /// agent.
-    fn render_line_tools(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_line_tools(&self, whole: bool, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let picked = self.diff.picked?;
         if self.diff.dragging {
             return None;
@@ -789,7 +807,8 @@ impl ChangesPage {
         let ask_rows = rows.clone();
         // Above the first picked row: rows above it, hunk headers included,
         // are counted from the section's position in the list.
-        let top = self.row_top(picked.section, rows.start) - 40.;
+        let (_, top) = self.row_place(picked.section, rows.start, whole)?;
+        let top = top - 40.;
         Some(
             div()
                 .absolute()
@@ -831,25 +850,36 @@ impl ChangesPage {
         )
     }
 
-    /// Where row `row` of section `section` is, from the top of the list.
-    fn row_top(&self, section: usize, row: usize) -> f32 {
-        let mut top = if self.diff.split { 26. } else { 0. };
+    /// Where row `row` of section `section` is from the top of the list, and
+    /// where its hunk's header is (its first row when it has none), as
+    /// [`Self::render_body`] places them.
+    fn row_place(&self, section: usize, row: usize, whole: bool) -> Option<(f32, f32)> {
+        let split = self.diff.split;
+        let mut top = if split { COLUMNS } else { 0. };
         let several = self.diff.sections.len() > 1;
         for (ix, current) in self.diff.sections.iter().enumerate() {
             if several {
-                top += 26.;
+                top += STRIP;
             }
+            let all_new = current.diff.old.is_empty() && whole;
             let total = current.diff.hunks.len();
-            let shown = hunks::shown(total, self.diff.expanded);
+            let shown = if all_new { total } else { hunks::shown(total, self.diff.expanded) };
             for hunk in current.diff.hunks.iter().take(shown) {
-                top += 30.;
-                if ix == section && hunk.rows.contains(&row) {
-                    return top + (row - hunk.rows.start) as f32 * ROW;
+                let header = top;
+                if !all_new {
+                    top += HEADER;
                 }
-                top += hunk.rows.len() as f32 * ROW;
+                let rows = if split { &hunk.side_rows } else { &hunk.rows };
+                if ix == section && rows.contains(&row) {
+                    return Some((header, top + (row - rows.start) as f32 * ROW));
+                }
+                top += rows.len() as f32 * ROW;
+            }
+            if shown < total {
+                top += MORE;
             }
         }
-        top
+        None
     }
 
     /// "This change is too big to show right away".
@@ -886,6 +916,13 @@ pub enum HunkAct {
     Discard,
 }
 
+/// The file at `path` as it is now, to bring back after some of its lines
+/// are thrown away.
+fn undone_file(root: Option<&Path>, path: &Path) -> Option<super::Undone> {
+    let relative = path.strip_prefix(root?).ok()?.to_string_lossy().replace('\\', "/");
+    Some(super::Undone { path: relative, bytes: Some(std::fs::read(path).ok()?), at: std::time::Instant::now() })
+}
+
 impl ChangesPage {
     /// Act on hunk `number` of section `section`.
     fn act_on_hunk(&mut self, section: usize, number: usize, act: HunkAct, window: &mut Window, cx: &mut Context<Self>) {
@@ -898,6 +935,9 @@ impl ChangesPage {
         let Some(at) = self.diff.sections.get(section) else { return };
         let (set, file, revision, diff) = (at.set.clone(), at.file, at.revision, at.diff.clone());
         let Some(part) = diff.part_of_rows(rows.clone()) else { return };
+        // Your lines thrown away: the file as it was, to bring back from
+        // History or with Ctrl+Z, as a whole file undone is.
+        let undone = if act == HunkAct::Discard { undone_file(self.root.as_deref(), &at.path) } else { None };
         let task = match act {
             HunkAct::Keep => {
                 let text = diff.with_rows(rows);
@@ -916,8 +956,20 @@ impl ChangesPage {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Err(error) = result {
-                    Self::fail(window, cx, error);
+                match result {
+                    Err(error) => Self::fail(window, cx, error),
+                    Ok(_) => {
+                        if let Some(undone) = undone {
+                            let (name, _) = model::name_and_folder(&undone.path);
+                            crate::workspace::notify(window, cx, crate::project::NoticeLevel::Info, format!("Undid lines in {name}. Ctrl+Z or History \u{203a} Bring back puts them back."));
+                            this.undone.push(undone);
+                            // The Ctrl+Z the notice offers reaches the page,
+                            // unless a text box has the keys.
+                            if !this.focus_handle.contains_focused(window, cx) {
+                                this.focus_handle.focus(window, cx);
+                            }
+                        }
+                    }
                 }
                 if agent {
                     this.after_keep_or_undo(&set, cx);
@@ -1057,7 +1109,7 @@ fn split_columns(kind: Option<SectionKind>, t: &Tokens) -> Div {
         .flex()
         .flex_none()
         .items_center()
-        .h(px(26.))
+        .h(px(COLUMNS))
         .px(px(14.))
         .border_b_1()
         .border_color(t.veil(0x0f))
@@ -1073,7 +1125,60 @@ fn section_strip(kind: SectionKind, t: &Tokens) -> Div {
         SectionKind::Staged => "Staged · goes into the next commit",
         _ => "Not staged",
     };
-    super::files::section(crate::kit::section_label(label, t.text_muted), None).pt(px(10.)).pb(px(6.))
+    super::files::section(crate::kit::section_label(label, t.text_muted), None).h(px(STRIP)).pt(px(10.)).pb(px(6.))
+}
+
+/// The part of the diff's list in sight (with a margin) while the list is
+/// built: only what is there is built, the rest is blank space of the same
+/// height, so a change of thousands of lines costs what a screenful does
+/// and the list scrolls as far as it would with every row in it.
+struct Sight {
+    top: f32,
+    bottom: f32,
+    /// How far down the list has come.
+    y: f32,
+    /// Blank space not placed yet.
+    gap: f32,
+    rows: Vec<AnyElement>,
+}
+
+impl Sight {
+    /// Whether something `height` tall, next in the list, is in sight; if
+    /// not, it is passed as blank space.
+    fn sees(&mut self, height: f32) -> bool {
+        let seen = self.y + height > self.top && self.y < self.bottom;
+        if !seen {
+            self.skip(height);
+        }
+        seen
+    }
+
+    fn skip(&mut self, height: f32) {
+        self.gap += height;
+        self.y += height;
+    }
+
+    fn push(&mut self, height: f32, row: AnyElement) {
+        self.close_gap();
+        self.rows.push(row);
+        self.y += height;
+    }
+
+    fn close_gap(&mut self) {
+        if self.gap > 0. {
+            self.rows.push(div().flex_none().h(px(self.gap)).into_any_element());
+            self.gap = 0.;
+        }
+    }
+
+    /// Of the next `count` line rows, the ones in sight; those above it are
+    /// passed as blank space.
+    fn rows_in_sight(&mut self, count: usize) -> Range<usize> {
+        let first = (((self.top - self.y) / ROW).floor().max(0.) as usize).min(count);
+        let end = (((self.bottom - self.y) / ROW).ceil().max(0.) as usize).clamp(first, count);
+        self.skip(first as f32 * ROW);
+        first..end
+    }
 }
 
 /// "Kept. This file is now part of your changes."
@@ -1098,4 +1203,25 @@ fn review_step(session: &Entity<crate::agents::AgentSession>, file: &ChangeFile,
     let path = file.new_path.as_deref().or(file.old_path.as_deref())?;
     let session = session.read(cx);
     super::review::step_of_edit(session.items(), session.cwd(), path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::prelude::v1::test;
+
+    #[test]
+    fn lines_undone_keep_the_whole_file_to_bring_back() {
+        let root = std::env::temp_dir().join(format!("dove-undone-lines-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src").join("lib.rs");
+        std::fs::write(&file, "kept\nthrown away\n").unwrap();
+        let undone = undone_file(Some(root.as_path()), &file).unwrap();
+        // Bring back writes it to the repository's root joined with this.
+        assert_eq!(undone.path, "src/lib.rs");
+        assert_eq!(undone.bytes.as_deref(), Some(&b"kept\nthrown away\n"[..]), "the file as it was before its lines went");
+        assert!(undone_file(None, &file).is_none());
+        assert!(undone_file(Some(root.join("elsewhere").as_path()), &file).is_none(), "a file outside the repository");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

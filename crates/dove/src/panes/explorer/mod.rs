@@ -13,11 +13,13 @@
 //! (Del) moves to the Recycle Bin (the Trash on macOS and Linux) after asking.
 //! Dragging rows onto a folder moves them there (the folder lights up and
 //! a hint says where they go; Esc cancels), files dropped from the system
-//! are copied in. Right-click menus hold the file and folder actions, then
-//! AI and agents, then Git. Hovering an agent's label shows what it is
-//! doing there, with Keep, Review and Open chat. A folder that can't be
-//! read says why on its row, with Retry. [`ops`] does the file work
-//! without the UI.
+//! are copied in. Ctrl+X or Ctrl+C and then Ctrl+V move or copy the
+//! selected items into the selected folder (a cut item shows dimmed until
+//! it is pasted; Esc forgets the cut). Right-click menus hold the file and
+//! folder actions, then AI and agents, then Git. Hovering an agent's label
+//! shows what it is doing there, with Keep, Review and Open chat. A folder
+//! that can't be read says why on its row, with Retry. [`ops`] does the
+//! file work without the UI.
 
 mod card;
 mod menus;
@@ -71,6 +73,13 @@ actions!(
         OpenToSide,
         /// Copy the selected items' absolute paths.
         CopyPath,
+        /// Cut the selected items: Paste moves them.
+        CutEntries,
+        /// Copy the selected items: Paste copies them.
+        CopyEntries,
+        /// Move or copy what was cut or copied into the selected folder (or
+        /// the selected file's folder).
+        PasteEntries,
         /// Search the selected folder (or the selected file's folder).
         SearchInFolder,
         /// Move the selection up or down a row; with Shift, widen it.
@@ -102,6 +111,15 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("shift-alt-c", CopyPath, context),
         KeyBinding::new("ctrl-alt-n", NewFile, context),
         KeyBinding::new("shift-alt-f", SearchInFolder, context),
+        KeyBinding::new("ctrl-x", CutEntries, context),
+        KeyBinding::new("ctrl-c", CopyEntries, context),
+        KeyBinding::new("ctrl-v", PasteEntries, context),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-x", CutEntries, context),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", CopyEntries, context),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-v", PasteEntries, context),
         KeyBinding::new("up", SelectPrevious, context),
         KeyBinding::new("down", SelectNext, context),
         KeyBinding::new("shift-up", ExtendPrevious, context),
@@ -286,6 +304,14 @@ struct NameEdit {
     _subscription: Subscription,
 }
 
+/// The items cut or copied in the tree, for Paste.
+#[derive(Clone, Debug)]
+struct Clipped {
+    paths: Vec<PathBuf>,
+    /// Cut: Paste moves them (once); else it copies them.
+    cut: bool,
+}
+
 /// The agent mark a row shows: the agent's role, and which of
 /// [`FileTree::marks`] it is (for the hover card).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -347,6 +373,8 @@ pub struct FileTree {
     edit: Option<NameEdit>,
     /// Where the name field is drawn, to put its hint under it.
     field_bounds: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// What Ctrl+X or Ctrl+C took, for Ctrl+V.
+    clipped: Option<Clipped>,
     /// The open right-click menu.
     menu: Option<(Entity<Menu>, Subscription)>,
     /// The agent card: which file's mark, and where the pointer was.
@@ -444,6 +472,7 @@ impl FileTree {
             marks_task: None,
             edit: None,
             field_bounds: Rc::default(),
+            clipped: None,
             menu: None,
             card: None,
             card_hovered: false,
@@ -1397,17 +1426,17 @@ impl FileTree {
         .detach();
     }
 
-    /// Move the dragged `paths` into `folder`, or say why not.
-    fn move_into(&mut self, paths: &[PathBuf], folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Move `paths` into `folder`, or say why not. Whether anything moves.
+    fn move_into(&mut self, paths: &[PathBuf], folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.read_only(cx) {
-            return;
+            return false;
         }
         let plan = match ops::move_plan(paths, &folder, Path::exists) {
-            Ok(plan) if plan.is_empty() => return,
+            Ok(plan) if plan.is_empty() => return false,
             Ok(plan) => plan,
             Err(reason) => {
                 notify(window, cx, NoticeLevel::Error, reason);
-                return;
+                return false;
             }
         };
         let moves: Vec<FileMove> =
@@ -1418,9 +1447,11 @@ impl FileTree {
         } else {
             self.move_now(plan, Some(folder), window, cx);
         }
+        true
     }
 
-    /// Copy files dropped from the system into `folder`.
+    /// Copy `paths` (dropped from the system, or copied in the tree) into
+    /// `folder`; a name it has already gets `name copy`.
     fn copy_in(&mut self, paths: Vec<PathBuf>, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_only(cx) {
             return;
@@ -1430,23 +1461,24 @@ impl FileTree {
             let results = cx
                 .background_executor()
                 .spawn(async move {
-                    paths
+                    ops::copy_plan(&paths, &into, Path::exists)
                         .into_iter()
-                        .filter_map(|path| {
-                            let name = path.file_name()?.to_owned();
-                            let to = into.join(&name);
-                            let to = if to.exists() { ops::copy_path(&to, path.is_dir(), Path::exists) } else { to };
-                            Some((path.clone(), ops::copy_recursive(&path, &to).map(|()| to)))
+                        .map(|(from, to)| {
+                            to.and_then(|to| {
+                                ops::copy_recursive(&from, &to)
+                                    .map(|()| to)
+                                    .map_err(|err| format!("Couldn't copy {}: {err}", from.display()))
+                            })
                         })
                         .collect::<Vec<_>>()
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let mut last = None;
-                for (from, result) in results {
+                for result in results {
                     match result {
                         Ok(to) => last = Some(to),
-                        Err(err) => notify(window, cx, NoticeLevel::Error, format!("Couldn't copy {}: {err}", from.display())),
+                        Err(reason) => notify(window, cx, NoticeLevel::Error, reason),
                     }
                 }
                 this.expanded.insert(folder);
@@ -1454,6 +1486,44 @@ impl FileTree {
             });
         })
         .detach();
+    }
+
+    /// Cut (`cut`) or copy `paths` for Paste. A cut item shows dimmed until
+    /// it is pasted.
+    fn clip(&mut self, paths: Vec<PathBuf>, cut: bool, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|path| *path != root).collect();
+        if paths.is_empty() || (cut && self.read_only(cx)) {
+            return;
+        }
+        self.clipped = Some(Clipped { paths, cut });
+        cx.notify();
+    }
+
+    /// Whether Paste has something to paste.
+    fn can_paste(&self, cx: &App) -> bool {
+        self.clipped.is_some() && !self.read_only(cx)
+    }
+
+    /// Move what was cut, or copy what was copied, into `folder`. What went
+    /// away since is left out; a cut is pasted once. A paste on a folder
+    /// that was copied itself goes beside it (`src copy`), not into it.
+    fn paste_into(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(clipped) = self.clipped.clone() else {
+            return;
+        };
+        let folder = match folder.parent() {
+            Some(parent) if clipped.paths.contains(&folder) => parent.to_path_buf(),
+            _ => folder,
+        };
+        let paths: Vec<PathBuf> = clipped.paths.into_iter().filter(|path| path.exists()).collect();
+        if clipped.cut {
+            if self.move_into(&paths, folder, window, cx) {
+                self.clipped = None;
+            }
+        } else {
+            self.copy_in(paths, folder, window, cx);
+        }
     }
 
     /// After a file operation: read the folders again and select `select`
@@ -1542,6 +1612,10 @@ impl FileTree {
             self.drop_imports = None;
         }
         self.card = None;
+        // Esc forgets a cut, as Explorer and VS Code do.
+        if self.clipped.as_ref().is_some_and(|clipped| clipped.cut) {
+            self.clipped = None;
+        }
         cx.notify();
     }
 
@@ -1570,6 +1644,7 @@ impl FileTree {
                     "depth": row.depth,
                     "kind": kind,
                     "mark": mark.map(|mark| mark.role.label()),
+                    "markAgent": mark.and_then(|mark| self.marks.get(mark.mark)).map(|mark| mark.name.as_ref()),
                     "unreadable": self.children.get(&row.path).and_then(|listing| listing.as_ref().err()).map(|err| err.text.clone()),
                 })
             })

@@ -54,7 +54,7 @@ pub fn start(cx: &mut App) {
                     let now = SystemTime::now();
                     let mut fetched = Vec::new();
                     for (root, minutes) in projects {
-                        let last = dove_git::sync::last_fetch(&root).into_iter().chain(attempts.get(&root).copied()).max();
+                        let last = dove_git::sync::last_fetch(&root).map(|fetch| fetch.at).into_iter().chain(attempts.get(&root).copied()).max();
                         if !is_due(minutes, last, now) || !dove_git::sync::remotes(&root).is_ok_and(|remotes| !remotes.is_empty()) {
                             continue;
                         }

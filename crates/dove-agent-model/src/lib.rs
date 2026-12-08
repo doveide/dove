@@ -543,7 +543,9 @@ pub enum Command {
     /// or replayed), dropping it and everything after it from the agent's
     /// context. Answered by [`Event::Rewound`], or by a warning
     /// [`Item::Notice`] when the agent can't (no rewind, cancelled, unknown).
-    Rewind { user_index: usize },
+    /// `files_undone`: the user put back the files the dropped part changed;
+    /// otherwise the agent is told they stay as that part left them.
+    Rewind { user_index: usize, files_undone: bool },
     /// Set the reasoning effort by name (`"low"`, `"high"`, ...); `None`
     /// turns thinking off.
     SetThinking { level: Option<Arc<str>> },

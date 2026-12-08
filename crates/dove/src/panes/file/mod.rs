@@ -90,6 +90,9 @@ actions!(
         PeekImplementations,
         /// Ctrl F2: a cursor on every occurrence of the word.
         ChangeAllOccurrences,
+        /// Ctrl D: select the word at the caret, then add the next
+        /// occurrence of the selection as another cursor.
+        AddNextOccurrence,
         /// Ctrl /: comment the selected lines, or uncomment them.
         ToggleLineComment,
         /// Ctrl Shift [: fold the block around the cursor.
@@ -112,6 +115,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-alt-f12", PeekReferences, editor),
         KeyBinding::new("ctrl-shift-f12", PeekImplementations, editor),
         KeyBinding::new("ctrl-f2", ChangeAllOccurrences, editor),
+        KeyBinding::new(crate::actions::secondary!("d"), AddNextOccurrence, editor),
         // Ctrl / shows the keys (`actions::ShowKeys`); the line comment is
         // Ctrl K Ctrl C (`palette::CHORDS`).
         KeyBinding::new("ctrl-shift-[", FoldHere, editor),
@@ -721,6 +725,14 @@ impl FilePanel {
     /// Whether the buffer has changes not yet saved.
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// The editor's text when it differs from the file as last saved or
+    /// read, checked now: `is_dirty` follows the editor's change events, so
+    /// it lags an edit made earlier in the same update.
+    pub fn unsaved_text(&self, cx: &App) -> Option<String> {
+        let text = self.editor.read(cx).text();
+        (*text != self.saved.as_str()).then(|| text.to_string())
     }
 
     /// Read the file again (the debugger wrote a frame's disassembly to it
@@ -1821,6 +1833,8 @@ impl Render for FilePanel {
             .on_action(cx.listener(|this, _: &crate::actions::ToggleBlame, _, cx| this.toggle_blame(cx)))
             .on_action(cx.listener(|this, _: &crate::actions::ShowFileHistory, _, cx| this.open_file_history(cx)))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::RevertFile, window, cx| this.revert(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ReloadFromDisk, window, cx| this.reload_from_disk(window, cx)))
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close(window, cx)))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(false, cx)))
             .on_action(cx.listener(|this, _: &CopyRelativePath, _, cx| this.copy_path(true, cx)))
@@ -1854,6 +1868,15 @@ impl Render for FilePanel {
                     cx.stop_propagation();
                 }
             }))
+            // An Escape the editor left (no extra cursors, suggestion or menu
+            // to dismiss) closes the find bar, as in code editors.
+            .on_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                if this.find_open {
+                    this.close_find(window, cx);
+                } else {
+                    cx.propagate();
+                }
+            }))
             // Tab jumps to the next edit, or makes it, ahead of the editor's
             // indent; a suggestion or the completion menu keeps Tab.
             .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
@@ -1868,6 +1891,7 @@ impl Render for FilePanel {
                 this.peek(peek::Peek::Implementations, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ChangeAllOccurrences, _, cx| this.select_all_occurrences(cx)))
+            .on_action(cx.listener(|this, _: &AddNextOccurrence, _, cx| this.add_next_occurrence(cx)))
             .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| this.toggle_line_comments(window, cx)))
             .on_action(cx.listener(|this, _: &FoldHere, _, cx| {
                 let line = this.editor.read(cx).cursor_position().line as usize;

@@ -12,10 +12,10 @@ use gpui_kit::*;
 use gpui_kit::component::{h_flex, v_flex};
 
 use super::{
-    CONTEXT, CancelTree, CollapseOrParent, CopyPath, DeleteEntry, DraggedEntries, EditTarget, ExpandOrChild,
-    ExtendNext, ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide, ROW_GAP,
-    ROW_PAD, RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent, card::DragGhost,
-    git_letter,
+    CONTEXT, CancelTree, CollapseOrParent, CopyEntries, CopyPath, CutEntries, DeleteEntry, DraggedEntries, EditTarget,
+    ExpandOrChild, ExtendNext, ExtendPrevious, FileTree, INDENT, NewFile, NewFolder, OpenSelected, OpenToSide,
+    PasteEntries, ROW_GAP, ROW_PAD, RenameEntry, RowKind, SearchInFolder, SelectNext, SelectPrevious, TreeEvent,
+    card::DragGhost, git_letter,
 };
 use crate::{
     kit::{Role, role_icon, spinner},
@@ -74,7 +74,12 @@ impl FileTree {
         // readers").
         let keyed = selected && self.focus_handle.is_focused(window);
         let hovered = self.hovered == Some(ix);
-        let dimmed = self.dragging.iter().any(|path| row.path.starts_with(path));
+        // Rows being dragged, and items cut until they are pasted.
+        let cut = self
+            .clipped
+            .as_ref()
+            .is_some_and(|clipped| clipped.cut && clipped.paths.iter().any(|path| row.path.starts_with(path)));
+        let dimmed = cut || self.dragging.iter().any(|path| row.path.starts_with(path));
         let target = row.is_dir && self.drop_target.as_ref() == Some(&row.path);
         let project = self.deps.project.read(cx);
         let muted = row.name.starts_with('.') || is_ignored(project, &row.path, row.is_dir);
@@ -251,18 +256,19 @@ impl FileTree {
             .into_any_element()
     }
 
-    /// The agent's mark and role at a row's right ("✎ Worker"); hovering it
+    /// The agent's mark and name at a row's right ("✎ Parser"); hovering it
     /// opens the agent card, which hangs from the label's bottom left.
     fn render_mark(&self, ix: usize, role: Role, mark: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let drawn = bounds.clone();
+        let name = self.marks.get(mark).map_or_else(|| SharedString::new_static(role.label()), |mark| mark.name.clone());
         h_flex()
             .id(("tree-mark", ix))
             .relative()
             .flex_none()
             .gap(px(6.))
             .child(role_icon(role, if role == Role::Worker { 13. } else { 15. }, t))
-            .child(div().text_size(px(12.)).text_color(t.text_muted).child(role.label()))
+            .child(div().text_size(px(12.)).text_color(t.text_muted).child(name))
             .child(canvas(move |at, _, _| drawn.set(at), |_, _, _, _| {}).absolute().size_full())
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 this.hover_label(mark, *hovered, bounds.get().bottom_left(), cx);
@@ -695,13 +701,34 @@ impl Render for FileTree {
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenToSide, window, cx| {
-                if let Some((path, false)) = this.current() {
+                // Ctrl+Enter in the name field is the field's.
+                if this.edit.is_none()
+                    && let Some((path, false)) = this.current()
+                {
                     this.open_to_side(path, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| {
                 let paths: Vec<PathBuf> = this.selected_entries().into_iter().map(|(path, _)| path).collect();
                 this.copy_paths(&paths, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CutEntries, _, cx| {
+                if this.edit.is_none() {
+                    let paths = this.selected_entries().into_iter().map(|(path, _)| path).collect();
+                    this.clip(paths, true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CopyEntries, _, cx| {
+                if this.edit.is_none() {
+                    let paths = this.selected_entries().into_iter().map(|(path, _)| path).collect();
+                    this.clip(paths, false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PasteEntries, window, cx| {
+                if this.edit.is_none() {
+                    let folder = this.target_folder(cx);
+                    this.paste_into(folder, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SearchInFolder, _, cx| {
                 let folder = this.target_folder(cx);
@@ -714,6 +741,12 @@ impl Render for FileTree {
             .on_action(cx.listener(|this, _: &CollapseOrParent, _, cx| this.collapse_or_parent(cx)))
             .on_action(cx.listener(|this, _: &ExpandOrChild, _, cx| this.expand_or_child(cx)))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+                // The name field's Enter reaches the tree too (a one-line
+                // field passes it on): it is the field's, which makes the
+                // item or says why it can't, and must not open the selection.
+                if this.edit.is_some() {
+                    return;
+                }
                 if let Some(ix) = this.selection.last().and_then(|path| this.row_of(path)) {
                     this.activate(ix, false, window, cx);
                 }

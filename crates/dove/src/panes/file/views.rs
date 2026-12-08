@@ -59,13 +59,15 @@ impl FilePanel {
                 source.rendered,
                 editor.text().clone(),
                 source.saved.clone(),
-                editor.cursor_position(),
+                editor.cursor(),
             )
         };
         let mut this = Self::new(deps, path, rendered, window, cx);
         if this.syncs() {
             this.take_view_text(&text, &saved, window, cx);
-            this.editor.update(cx, |editor, cx| editor.set_cursor_position(cursor, window, cx));
+            // Placed without focusing: the split focuses the pane it adds,
+            // and a view that took focus here would take it from its source.
+            this.editor.update(cx, |editor, cx| editor.set_selected_range(cursor..cursor, cx));
         }
         this
     }

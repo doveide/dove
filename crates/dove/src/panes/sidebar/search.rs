@@ -429,8 +429,9 @@ impl SearchView {
                 return;
             }
         };
+        let root = self.deps.project.read(cx).root().to_path_buf();
+        let buffers = self.unsaved_buffers(&root, cx);
         let project = self.deps.project.read(cx);
-        let root = project.root().to_path_buf();
         let hidden = if self.include_ignored { None } else { crate::pages::settings::general::hidden(Some(&root)) };
         let scope = Scope { folder: None, include, exclude, hidden };
         let indexed = (!self.include_ignored).then(|| project.files().clone());
@@ -445,7 +446,23 @@ impl SearchView {
                     Some(files) => files,
                     None => Arc::new(find::all_files(&root, &cancel)),
                 };
-                find::search(&root, &files, &scope, &matcher, &cancel, |batch| sender.try_send(batch).is_ok());
+                // A file with unsaved edits is searched as its editor has it
+                // (a replace changes open files there), not as on disk.
+                let found: Vec<FileHits> = buffers
+                    .iter()
+                    .filter(|(relative, ..)| scope.takes(relative) && files.iter().any(|file| file == relative))
+                    .filter_map(|(relative, path, text)| {
+                        let hits = find::find_in_text(text, &matcher);
+                        (!hits.is_empty()).then(|| FileHits { path: path.clone(), relative: relative.clone(), hits })
+                    })
+                    .collect();
+                if !found.is_empty() {
+                    let _ = sender.try_send(Batch { found, searched: 0, total: files.len(), done: false });
+                }
+                find::search(&root, &files, &scope, &matcher, &cancel, |mut batch| {
+                    batch.found.retain(|file| !buffers.iter().any(|(relative, ..)| *relative == file.relative));
+                    sender.try_send(batch).is_ok()
+                });
             })
         };
         let task = cx.spawn(async move |this, cx| {
@@ -657,6 +674,41 @@ impl SearchView {
         });
     }
 
+    /// The open files under `root` with unsaved edits: each one's path
+    /// relative to `root` (`/` separated, as the search lists them), its
+    /// path and its editor's text.
+    fn unsaved_buffers(&self, root: &Path, cx: &App) -> Vec<(String, PathBuf, String)> {
+        let Some(workspace) = self.deps.workspace.upgrade() else {
+            return Vec::new();
+        };
+        let mut buffers: Vec<(String, PathBuf, String)> = Vec::new();
+        for panel in workspace.read(cx).file_panels_under(root, cx) {
+            let panel = panel.read(cx);
+            let Ok(relative) = panel.path().strip_prefix(root) else {
+                continue;
+            };
+            let relative: Vec<String> = relative.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+            let relative = relative.join("/");
+            if buffers.iter().any(|(held, ..)| *held == relative) {
+                continue;
+            }
+            if let Some(text) = panel.unsaved_text(cx) {
+                buffers.push((relative, panel.path().to_path_buf(), text));
+            }
+        }
+        buffers
+    }
+
+    /// Search again after a replace (or its undo): the files and lines the
+    /// user left out stay out.
+    fn search_again(&mut self, cx: &mut Context<Self>) {
+        let (files, lines) = (self.skip_files.clone(), self.skip_lines.clone());
+        self.search(cx);
+        self.skip_files = files;
+        self.skip_lines = lines;
+        self.rebuild(cx);
+    }
+
     /// The text of `path`: its editor's when it is open, else on disk.
     fn text_of(&self, path: &Path, cx: &App) -> Option<String> {
         match self.open_editor(path, cx) {
@@ -822,7 +874,7 @@ impl SearchView {
             }
         };
         self.show_after(title, waits, window, cx);
-        self.search(cx);
+        self.search_again(cx);
     }
 
     /// Put `after` in place of `before` in `path`: one edit in its editor
@@ -924,7 +976,7 @@ impl SearchView {
             text.push_str(&format!("; {moved} changed since and stayed as they are"));
         }
         notify(window, cx, NoticeLevel::Success, text);
-        self.search(cx);
+        self.search_again(cx);
     }
 
     /// Replace with AI: the card over the code with the lines found.

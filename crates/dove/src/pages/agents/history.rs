@@ -79,7 +79,7 @@ pub fn load(root: &Path, known: &[Past]) -> anyhow::Result<Loaded> {
         // Its agents' edits are in their own transcripts.
         for (name, _) in &came.agents {
             let Ok(items) = dove_agents::native::worker_transcript(&chat.id, name) else { continue };
-            for item in items {
+            for (item, _) in items {
                 if let dove_agents::Item::Tool(call) = item
                     && call.status == dove_agents::ToolStatus::Done
                     && matches!(call.kind, dove_agents::ToolKind::Edit | dove_agents::ToolKind::Delete | dove_agents::ToolKind::Move)

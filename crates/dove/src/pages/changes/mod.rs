@@ -105,8 +105,10 @@ pub struct Group {
 
 /// What the left column says above the commit box after an action.
 enum Banner {
-    /// "Committed 9f2c1e4 · Undo".
-    Committed { id: String },
+    /// "Committed 9f2c1e4 · Undo": Undo takes back that commit only, and
+    /// the banner goes once HEAD is elsewhere (another commit, a merge,
+    /// another branch).
+    Committed { made: dove_git::sync::Made },
     /// "Kept 3 files from gutter debounce · Undo".
     Kept { set: Entity<ChangeSet>, mark: KeepMark, files: usize, task: SharedString, role: Role },
 }
@@ -123,6 +125,8 @@ pub struct Undone {
 enum Dialog {
     /// "Undo your changes to Cargo.toml?"
     UndoMine { path: String, added: usize, removed: usize, at: Point<Pixels> },
+    /// "Delete old-experiment?" for a branch whose work is merged nowhere.
+    DeleteBranch { name: String, at: Point<Pixels> },
 }
 
 pub struct ChangesPage {
@@ -195,10 +199,14 @@ impl ChangesPage {
         for input in [&side.branch_query, &side.filter] {
             subscriptions.push(cx.subscribe(input, |_, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify()));
         }
-        subscriptions.push(cx.subscribe_in(&side.new_branch_name, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
-            if let gpui_kit::component::input::InputEvent::PressEnter { .. } = event {
-                this.make_branch(window, cx);
+        subscriptions.push(cx.subscribe_in(&side.new_branch_name, window, |this, _, event: &gpui_kit::component::input::InputEvent, window, cx| match event {
+            gpui_kit::component::input::InputEvent::PressEnter { .. } => this.make_branch(window, cx),
+            // What the field says under it follows the name typed.
+            gpui_kit::component::input::InputEvent::Change => {
+                this.side.new_branch_error = None;
+                cx.notify();
             }
+            _ => {}
         }));
         let mut this = Self {
             deps,
@@ -214,7 +222,7 @@ impl ChangesPage {
             diff: diff::DiffState::default(),
             side,
             conflict: conflict::ConflictState::default(),
-            ask: cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx).placeholder("Tell Worker what to change")),
+            ask: cx.new(|cx| gpui_kit::component::input::TextareaState::new(window, cx).placeholder("Tell AI what to change")),
             commit: commit::CommitState::new(window, cx),
             menu: None,
             dialog: None,
@@ -265,6 +273,7 @@ impl ChangesPage {
             }
         }
         self.read_repo(cx);
+        self.refresh_branches(cx);
     }
 
     /// Read the repository's state off the UI thread.
@@ -287,11 +296,22 @@ impl ChangesPage {
             let read = job.await;
             let _ = this.update(cx, |this, cx| {
                 this.reading = None;
+                // A git change came while reading: what was read may be from
+                // before it, and the next read tells.
+                let again = std::mem::take(&mut this.read_again);
                 match read {
-                    Ok(snapshot) => this.snapshot = Some(Arc::new(snapshot)),
+                    Ok(snapshot) => {
+                        if !again
+                            && let Some(Banner::Committed { made }) = &this.banner
+                            && (snapshot.refs.head.as_deref() != Some(made.id.as_str()) || snapshot.refs.head_branch != made.branch)
+                        {
+                            this.banner = None;
+                        }
+                        this.snapshot = Some(Arc::new(snapshot));
+                    }
                     Err(error) => log::warn!("reading the repository: {error:#}"),
                 }
-                if std::mem::take(&mut this.read_again) {
+                if again {
                     this.read_repo(cx);
                 }
                 cx.notify();
@@ -637,6 +657,12 @@ pub(crate) fn file_role(session: &Entity<AgentSession>, file: &ChangeFile, cx: &
         .map_or(Role::Worker, |agent| Role::of_agent(agent.agent.as_deref().unwrap_or("worker")))
 }
 
+/// The name of the agent that changed `file` ([`file_role`]'s agent):
+/// "Parser", or "AI" for the task's own agent.
+pub(crate) fn file_agent(session: &Entity<AgentSession>, file: &ChangeFile, cx: &App) -> SharedString {
+    file.agents.last().map_or(SharedString::new_static(tasks::LEAD_NAME), |name| tasks::agent_name(session.read(cx), name))
+}
+
 impl EventEmitter<PanelEvent> for ChangesPage {}
 
 impl Focusable for ChangesPage {
@@ -681,11 +707,32 @@ impl Render for ChangesPage {
             .bg(t.hairline)
             .gap(px(1.))
             .overflow_hidden()
+            // A click in the page that no text box (or other control) took
+            // focuses the page, so its keys (Esc, Ctrl+Z) reach it.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.focus_handle.contains_focused(window, cx) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
             // Esc closes a menu or a question before it leaves the view.
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && (this.menu.take().is_some() || this.dialog.take().is_some() || this.side.work.ask.take().is_some()) {
+            // Ctrl+Z (not in a text box) brings back what was undone last.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let keys = &event.keystroke;
+                if keys.key == "escape" && !keys.modifiers.modified() && (this.menu.take().is_some() || this.dialog.take().is_some() || this.side.work.ask.take().is_some()) {
                     cx.stop_propagation();
                     cx.notify();
+                } else if keys.key == "z"
+                    && (keys.modifiers.control || keys.modifiers.platform)
+                    && !keys.modifiers.shift
+                    && !keys.modifiers.alt
+                    && this.focus_handle.is_focused(window)
+                    && let Some(last) = this.undone().len().checked_sub(1)
+                {
+                    cx.stop_propagation();
+                    this.bring_back(last, window, cx);
                 }
             }));
         let Some(root) = self.root.clone() else {
