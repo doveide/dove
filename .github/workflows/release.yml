@@ -160,6 +160,10 @@ jobs:
         env:
           # whisper.cpp for any x64 CPU (#59), as bundle-windows.ps1 builds it.
           GGML_NATIVE: "OFF"
+          # LLVM's linker, which ships with Rust, instead of MSVC's link.exe. dove's link is in the
+          # last 7 min of the build, when nothing else compiles beside it (#187). The smoke test
+          # checks what this could change: no runtime DLL imports, and dove.pdb's line tables.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
         run: cargo build --release --locked -p dove
 
       - name: Pack the setup and the zips
