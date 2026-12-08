@@ -265,7 +265,14 @@ fn image(abs: &Path, display: &str, len: u64) -> ToolOutput {
     }
     match load_image(abs) {
         Ok(image) => {
-            let text = format!("{display}: {}×{} {}, {}", image.width, image.height, image.mime, util::format_bytes(len as usize));
+            let text = format!(
+                "{display}: {}×{} {}, {}{}",
+                image.width,
+                image.height,
+                image.mime,
+                util::format_bytes(len as usize),
+                image.seen_at()
+            );
             let mut output = util::ok(text);
             output.content.push(image.content());
             output

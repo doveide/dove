@@ -66,7 +66,7 @@ use crate::{
             compaction_trigger, condensed_tokens, estimate_tokens, in_place_notes, needs_compaction, pays_to_compact, plan_compaction,
             summary_max_tokens, summary_requests,
         },
-        context::{TURN_END, TURN_START, build_context, interrupted_turn},
+        context::{TURN_END, TURN_START, build_context, interrupted_turn, sent_from},
         owner,
         title::{TITLE_PROMPT, parse_title, title_messages},
     },
@@ -81,7 +81,7 @@ use crate::{
         AskAnswer, AskQuestion, Concurrency, EditStore, Hosted, PlanItem, PlanState, Scratch, ShownImage, Tier, Tool, ToolCx, ToolOutput,
         ToolTier, ToolUi, Turn, Yielded, edit,
         gateway::{self, Gateway},
-        image::load_image,
+        image::{FIT_EDGE, fit_images, load_image, remove_images},
         message::flock_tools,
         plan::{self, PlanTool},
         task::{TaskStream, early_item, format_duration},
@@ -2969,6 +2969,9 @@ impl Agent {
     /// overflow compaction, credential refresh.
     fn step(&mut self) -> Step {
         let (mut attempt, mut overflowed, mut reauthed, mut loops, mut resumed) = (0, false, false, 0, 0);
+        // Images refused as too large: 1 once made smaller, 2 once the
+        // oldest were removed too.
+        let mut images_fitted = 0;
         loop {
             if self.abort.is_aborted() {
                 return Step::Aborted;
@@ -3136,7 +3139,8 @@ impl Agent {
             // A reply cut short as a loop is sampled again, but not forever:
             // a model that keeps looping ends the turn.
             let looped = dove_llm::is_loop_error(&error);
-            match classify_error(None, &error) {
+            let class = classify_error(None, &error);
+            match class {
                 ErrorClass::Retryable if looped && loops >= MAX_LOOP_RESAMPLES => {}
                 ErrorClass::Retryable if attempt < self.shared.hooks.max_retries => {
                     // The attempt is paid for even though it is sampled again.
@@ -3182,16 +3186,53 @@ impl Agent {
                     }
                     continue;
                 }
+                // The request is fixable: its images made smaller, then (if
+                // still refused) the oldest of them removed, and sent again.
+                ErrorClass::ImageTooLarge { limit } if images_fitted < 2 => {
+                    self.account_aside(&model, &mut message);
+                    self.fail_streamed_tools(&error);
+                    if images_fitted == 0 {
+                        images_fitted = 1;
+                        let edge = limit.map_or(FIT_EDGE, |limit| limit.min(FIT_EDGE));
+                        let shrunk = self.change_history_images(|content| fit_images(content, edge));
+                        if shrunk > 0 {
+                            let images = if shrunk == 1 { "image" } else { "images" };
+                            self.notice(NoticeLevel::Info, format!("Made {shrunk} earlier {images} smaller to fit the provider's limit."));
+                            continue;
+                        }
+                    }
+                    images_fitted = 2;
+                    let sent = self.log.context().map_or(0, |context| {
+                        context
+                            .messages
+                            .iter()
+                            .map(|message| match message {
+                                Message::User(UserMessage { content, .. }) | Message::ToolResult(ToolResultMessage { content, .. }) => {
+                                    content.iter().filter(|block| matches!(block, Content::Image { .. })).count()
+                                }
+                                Message::Assistant(_) => 0,
+                            })
+                            .sum()
+                    });
+                    // The newest half, four at most, stay for the model to see.
+                    let mut keep = (sent / 2).min(KEPT_IMAGES);
+                    let removed = self.change_history_images(|content| remove_images(content, &mut keep));
+                    if removed > 0 {
+                        let images = if removed == 1 { "image" } else { "images" };
+                        self.notice(
+                            NoticeLevel::Info,
+                            format!("Removed {removed} older {images} from the conversation to fit the provider's limit."),
+                        );
+                        continue;
+                    }
+                }
                 _ => {}
             }
             // A trouble that can be waited out (a key, an outage) pauses the
             // agent with its work kept and asks how to go on. A model that
             // keeps looping is not one: its turn ends.
-            let paused = if looped {
-                None
-            } else {
-                self.pause(&model, classify_error(None, &error), &error, auth.credential_id, resumed < pausing::MAX_AUTO_RESUMES)
-            };
+            let paused =
+                if looped { None } else { self.pause(&model, class, &error, auth.credential_id, resumed < pausing::MAX_AUTO_RESUMES) };
             if let Some(pausing::Paused::Again | pausing::Paused::Back) = paused {
                 self.account_aside(&model, &mut message);
                 self.fail_streamed_tools(&error);
@@ -3209,6 +3250,14 @@ impl Agent {
             let sent_back = match paused {
                 Some(pausing::Paused::SentBack(why)) => Some(why),
                 _ => None,
+            };
+            let error = match class {
+                ErrorClass::ImageTooLarge { .. } => format!(
+                    "{error}\nThe provider refuses an image in this conversation as too large, and making the \
+                     images smaller and removing older ones didn't help. The work so far is kept; a new chat \
+                     goes on without them."
+                ),
+                _ => error,
             };
             // A provider failure ends the turn with the error message saved.
             self.account(&model, &mut message);
@@ -5174,6 +5223,52 @@ impl Agent {
         }
     }
 
+    /// The images of the messages a request sends, changed by `change` (each
+    /// message's blocks, newest message first) and saved in place of the
+    /// old ones: in the session store, or in this agent's own transcript and
+    /// its copy on the Flock bus. How many images changed.
+    fn change_history_images(&mut self, mut change: impl FnMut(&mut [Content]) -> usize) -> usize {
+        let mut branch = match self.log.branch() {
+            Ok(branch) => branch,
+            Err(error) => {
+                log::warn!("can't read the session to fit its images: {error:#}");
+                return 0;
+            }
+        };
+        let from = sent_from(&branch);
+        let mut changed = 0;
+        for entry in branch.drain(from..).rev() {
+            let EntryBody::Message { mut message } = entry.body else { continue };
+            let content = match &mut message {
+                Message::User(UserMessage { content, .. }) | Message::ToolResult(ToolResultMessage { content, .. }) => content,
+                Message::Assistant(_) => continue,
+            };
+            let count = change(content);
+            if count == 0 {
+                continue;
+            }
+            changed += count;
+            let body = EntryBody::Message { message };
+            match &mut self.log {
+                Log::Store { store, session: Some(session), .. } => {
+                    if let Err(error) = store.replace_body(session, &entry.id, &body) {
+                        log::warn!("can't save a message with smaller images: {error:#}");
+                    }
+                }
+                Log::Store { session: None, .. } => {}
+                Log::Memory { entries } => {
+                    if let Some(kept) = entries.iter_mut().find(|kept| kept.id == entry.id) {
+                        kept.body = body;
+                        if let Some(flock) = &self.flock {
+                            flock.save_entry(kept);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     /// Price the message (unless the provider did), add it to the totals and
     /// report usage.
     fn account(&mut self, model: &Model, message: &mut AssistantMessage) {
@@ -5436,6 +5531,11 @@ const MAX_YIELD_REMINDERS: u32 = 3;
 /// server) cut short as a loop: at most three attempts in all, this one
 /// plus two.
 const MAX_LOOP_RESAMPLES: u32 = 2;
+
+/// The newest images a request keeps, at most, when a provider still
+/// refuses its images once they were made smaller: well under any
+/// provider's count for a request with "many" images (Anthropic's is 20).
+const KEPT_IMAGES: usize = 4;
 
 /// The result of calls a queued user message skipped (the steer arrived
 /// before they started).

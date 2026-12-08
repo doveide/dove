@@ -195,7 +195,12 @@ fn part(block: &Json) -> Option<Content> {
     let get = |key: &str| block.get(key).and_then(Json::as_str);
     Some(match get("type")? {
         "text" => text(get("text").unwrap_or_default().to_owned()),
-        "image" => Content::Image { data: get("data")?.to_owned(), mime_type: get("mimeType").unwrap_or("image/png").to_owned() },
+        "image" => {
+            let mut image = Content::Image { data: get("data")?.to_owned(), mime_type: get("mimeType").unwrap_or("image/png").to_owned() };
+            // Sent no larger than an image file would be.
+            crate::tools::image::fit_images(std::slice::from_mut(&mut image), crate::tools::image::FIT_EDGE);
+            image
+        }
         "audio" => {
             let bytes = get("data").map_or(0, |data| data.len() * 3 / 4);
             text(format!("[Audio ({}, about {bytes} bytes) not shown]", get("mimeType").unwrap_or("unknown type")))

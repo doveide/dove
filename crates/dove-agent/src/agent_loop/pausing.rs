@@ -99,6 +99,9 @@ pub(crate) fn trouble(class: ErrorClass, error: &str) -> Option<Trouble> {
                 .any(|word| text.contains(word));
             (text.contains("model") && gone).then_some(Trouble::Retired)
         }
+        // Still refused after its images were made smaller and removed:
+        // waiting doesn't change the request.
+        ErrorClass::ImageTooLarge { .. } => None,
     }
 }
 

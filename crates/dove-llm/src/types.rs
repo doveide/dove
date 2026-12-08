@@ -446,6 +446,11 @@ pub enum ErrorClass {
     Overflow,
     /// 401/403: refresh or disable the credential.
     Auth,
+    /// An image in the request is too large for the provider (a request
+    /// with many images allows smaller ones than one with few): make the
+    /// conversation's images smaller, then retry. `limit`: the largest
+    /// side in pixels, when the provider said.
+    ImageTooLarge { limit: Option<u32> },
     /// Anything else: end the turn with `StopReason::Error`.
     Fatal,
 }
