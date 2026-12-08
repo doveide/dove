@@ -47,8 +47,11 @@ crates/
                    reply, resolve, submit a review) with parsers tested on recorded answers, and
                    what dove keeps of them beside the repository (last seen, unsent comments)
     palette.rs     the flight sheet (command palette and file finder)
-    settings_sheet.rs  the settings sheet (Appearance, Navigation, Desktop dock, Toolchains,
-                   Providers, Models & roles, Live Share, MCP)
+    settings_sheet.rs  the settings sheet (Appearance, Navigation, Desktop dock, Permissions,
+                   Toolchains, Providers, Models & roles, Live Share, MCP)
+    permissions/   macOS permissions: which dove lists and what each row shows (model.rs), the
+                   checks and prompts (macos.rs), the shared row (view.rs) and
+                   Settings → Permissions (page.rs)
     first_run/     the first run: Flock's card and sign-in, MCP sharing, languages, theme,
                    pace, keymap presets, VS Code import, cloning; its step state machine
     desktop_dock/  the desktop dock: its window and drag (view.rs), snap geometry (snap.rs),

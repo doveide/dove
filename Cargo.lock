@@ -2255,6 +2255,7 @@ name = "dove"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "block2 0.6.2",
  "chrono",
  "core-graphics 0.24.0",
  "dove-agent",
@@ -2285,6 +2286,7 @@ dependencies = [
  "nucleo-matcher",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "raw-window-handle",
  "serde",
  "serde_json",

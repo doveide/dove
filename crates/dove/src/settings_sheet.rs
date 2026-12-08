@@ -1,6 +1,7 @@
 //! The settings sheet: a glass window over a scrim with a sidebar of pages
-//! (Appearance, Navigation, Desktop dock, Toolchains, Providers, Models &
-//! roles, Guards, Live Share, MCP servers) and cards of settings rows.
+//! (Appearance, Navigation, Desktop dock, Permissions on macOS, Toolchains,
+//! Providers, Models & roles, Guards, Live Share, MCP servers) and cards of
+//! settings rows.
 //!
 //! Every row here changes something real. A change is written straight to
 //! `settings.json` (load, modify, save), applied live where it can be (theme,
@@ -21,7 +22,8 @@
 //! Providers and Models & roles are pages of their own entities
 //! ([`ProvidersPage`], [`ModelsPage`]) drawn in the content column under
 //! the sheet's header; their data is read when the page opens. Desktop dock
-//! is the dock's own page entity ([`DesktopDockPage`]).
+//! is the dock's own page entity ([`DesktopDockPage`]), Permissions the
+//! permissions' ([`PermissionsPage`]).
 
 pub(crate) mod flock_flows;
 mod guards;
@@ -62,6 +64,7 @@ use crate::{
     desktop_dock::DesktopDockPage,
     lean, lsp, motion,
     panes::{PaneDeps, file_icon, home_relative},
+    permissions::{self, PermissionsPage},
     settings::{self, DockLabels, Material, NestMode, Pace, Settings, ShareNetwork},
     theme::{Tokens, tokens},
     toolchains::{self, Toolchain},
@@ -86,6 +89,8 @@ pub enum SettingsPage {
     Appearance,
     Navigation,
     DesktopDock,
+    /// macOS only.
+    Permissions,
     Toolchains,
     Providers,
     Models,
@@ -94,13 +99,14 @@ pub enum SettingsPage {
     Mcp,
 }
 
-const PAGE_COUNT: usize = 9;
+const PAGE_COUNT: usize = 10;
 
 impl SettingsPage {
     const ALL: [SettingsPage; PAGE_COUNT] = [
         SettingsPage::Appearance,
         SettingsPage::Navigation,
         SettingsPage::DesktopDock,
+        SettingsPage::Permissions,
         SettingsPage::Toolchains,
         SettingsPage::Providers,
         SettingsPage::Models,
@@ -113,11 +119,29 @@ impl SettingsPage {
         self as usize
     }
 
-    /// The page below (`down`) or above this one in the list; the first and
-    /// the last stay where they are.
+    /// Whether the sidebar lists the page on this OS: Permissions only on
+    /// macOS.
+    fn shown(self) -> bool {
+        self != SettingsPage::Permissions || cfg!(target_os = "macos")
+    }
+
+    /// The pages the sidebar lists, in order.
+    fn listed() -> impl Iterator<Item = SettingsPage> {
+        Self::ALL.into_iter().filter(|page| page.shown())
+    }
+
+    /// Where the page sits in the sidebar.
+    fn slot(self) -> usize {
+        Self::listed().position(|page| page == self).unwrap_or(0)
+    }
+
+    /// The listed page below (`down`) or above this one; the first and the
+    /// last stay where they are.
     fn neighbour(self, down: bool) -> SettingsPage {
-        let index = if down { (self.index() + 1).min(PAGE_COUNT - 1) } else { self.index().saturating_sub(1) };
-        Self::ALL[index]
+        let listed: Vec<SettingsPage> = Self::listed().collect();
+        let slot = self.slot();
+        let slot = if down { (slot + 1).min(listed.len() - 1) } else { slot.saturating_sub(1) };
+        listed[slot]
     }
 
     fn title(self) -> &'static str {
@@ -126,6 +150,7 @@ impl SettingsPage {
             SettingsPage::Navigation => "Navigation",
             SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => "Notifications",
             SettingsPage::DesktopDock => "Desktop dock",
+            SettingsPage::Permissions => "Permissions",
             SettingsPage::Toolchains => "Toolchains",
             SettingsPage::Providers => "Providers",
             SettingsPage::Models => "Models & roles",
@@ -147,6 +172,10 @@ impl SettingsPage {
             SettingsPage::DesktopDock => {
                 "When Dove is minimized, a small dock stays on your desktop with live agents, progress and \
                  anything that needs you."
+            }
+            SettingsPage::Permissions => {
+                "What dove may use on this Mac. Each switch is macOS's own: dove asks for it, or opens the pane \
+                 of System Settings where you turn it on."
             }
             SettingsPage::Toolchains => {
                 "Compilers, build tools, language servers and debuggers found on this machine."
@@ -174,6 +203,7 @@ impl SettingsPage {
             SettingsPage::Navigation => IconName::Navigation,
             SettingsPage::DesktopDock if !crate::desktop_dock::platform::supported() => IconName::Bell,
             SettingsPage::DesktopDock => IconName::PictureInPicture2,
+            SettingsPage::Permissions => IconName::Hand,
             SettingsPage::Toolchains => IconName::Wrench,
             SettingsPage::Providers => IconName::Lock,
             SettingsPage::Models => IconName::Layers,
@@ -715,6 +745,7 @@ pub struct SettingsSheet {
     providers: Entity<ProvidersPage>,
     models: Entity<ModelsPage>,
     desktop_dock: Entity<DesktopDockPage>,
+    permissions: Entity<PermissionsPage>,
     guards: Entity<GuardsPage>,
     /// Toolchains › Language servers.
     language_servers: Entity<LanguageServersPage>,
@@ -752,6 +783,7 @@ impl SettingsSheet {
         let mcp_field = cx.new(|cx| InputState::new(window, cx));
         let models = cx.new(|cx| ModelsPage::new(window, cx));
         let desktop_dock = cx.new(DesktopDockPage::new);
+        let permissions = cx.new(PermissionsPage::new);
         let guards = cx.new(GuardsPage::new);
         let language_servers = cx.new(|cx| LanguageServersPage::new(window, cx));
         let share_name = cx.new(|cx| {
@@ -863,6 +895,7 @@ impl SettingsSheet {
             providers,
             models,
             desktop_dock,
+            permissions,
             guards,
             language_servers,
             share_name,
@@ -908,6 +941,7 @@ impl SettingsSheet {
             SettingsPage::Providers => self.providers.update(cx, |providers, cx| providers.reload(cx)),
             SettingsPage::Models => self.models.update(cx, |models, cx| models.reload(cx)),
             SettingsPage::DesktopDock => self.desktop_dock.update(cx, |page, cx| page.reload(cx)),
+            SettingsPage::Permissions => self.permissions.update(cx, |page, cx| page.reload(cx)),
             SettingsPage::Guards => {
                 let root = project_root(cx);
                 self.guards.update(cx, |page, cx| page.reload(root, cx))
@@ -1291,6 +1325,7 @@ impl SettingsSheet {
             (SettingsPage::Providers, true),
             (SettingsPage::Models, true),
             (SettingsPage::DesktopDock, true),
+            (SettingsPage::Permissions, !hit(&permissions::haystack())),
             (SettingsPage::Guards, true),
             (SettingsPage::Mcp, self.mcp_matches.is_empty()),
         ];
@@ -1505,7 +1540,7 @@ impl SettingsSheet {
 
     fn render_sidebar(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let searching = !self.query.is_empty();
-        let thumb_top = px((NAV_HEIGHT + NAV_GAP) * self.page.index() as f32);
+        let thumb_top = px((NAV_HEIGHT + NAV_GAP) * self.page.slot() as f32);
 
         let nav = v_flex()
             .relative()
@@ -1526,7 +1561,7 @@ impl SettingsSheet {
                         |thumb, top| thumb.top(top),
                     ),
             )
-            .children(SettingsPage::ALL.into_iter().map(|page| {
+            .children(SettingsPage::listed().map(|page| {
                 let selected = page == self.page && !searching;
                 let dimmed = searching && !self.page_matches[page.index()];
                 let hover = t.hover_bg;
@@ -1714,6 +1749,7 @@ impl SettingsSheet {
             SettingsPage::Toolchains
             | SettingsPage::Mcp
             | SettingsPage::DesktopDock
+            | SettingsPage::Permissions
             | SettingsPage::Guards => 16.,
             SettingsPage::Providers => 14.,
             SettingsPage::Models => 12.,
@@ -1767,6 +1803,8 @@ impl SettingsSheet {
             content = content.children(self.render_groups(&rows, false, &mut index, t, cx));
         } else if self.page == SettingsPage::DesktopDock {
             content = content.child(self.desktop_dock.clone());
+        } else if self.page == SettingsPage::Permissions {
+            content = content.child(self.permissions.clone());
         } else if self.page == SettingsPage::Guards {
             content = content.child(self.guards.clone());
         } else if self.page == SettingsPage::Mcp {
@@ -2623,7 +2661,7 @@ fn section_label(text: impl Into<SharedString>, t: &Tokens) -> Div {
 }
 
 /// A dot and a word on a faint tile of `color`: "detected", "signed in".
-fn status_pill(text: SharedString, color: Hsla, t: &Tokens) -> Div {
+pub(crate) fn status_pill(text: SharedString, color: Hsla, t: &Tokens) -> Div {
     h_flex()
         .min_w_0()
         .gap(px(5.))
@@ -2885,6 +2923,22 @@ mod tests {
 
     fn remote(signed_in: bool, status: Option<McpStatus>) -> McpServerAuth {
         McpServerAuth { name: "apollo".into(), url: Some("https://mcp.apollo.io/mcp".into()), signed_in, status, needs_approval: None }
+    }
+
+    #[test]
+    fn the_sidebar_lists_permissions_on_macos_only_and_steps_over_it_elsewhere() {
+        let macos = cfg!(target_os = "macos");
+        let listed: Vec<SettingsPage> = SettingsPage::listed().collect();
+        assert_eq!(listed.contains(&SettingsPage::Permissions), macos);
+        for (slot, page) in listed.iter().enumerate() {
+            assert_eq!(page.slot(), slot);
+        }
+        let after_dock = if macos { SettingsPage::Permissions } else { SettingsPage::Toolchains };
+        assert_eq!(SettingsPage::DesktopDock.neighbour(true), after_dock);
+        let before_toolchains = if macos { SettingsPage::Permissions } else { SettingsPage::DesktopDock };
+        assert_eq!(SettingsPage::Toolchains.neighbour(false), before_toolchains);
+        assert_eq!(SettingsPage::Appearance.neighbour(false), SettingsPage::Appearance);
+        assert_eq!(SettingsPage::Mcp.neighbour(true), SettingsPage::Mcp);
     }
 
     #[test]

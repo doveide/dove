@@ -41,6 +41,7 @@ mod lsp;
 pub mod motion;
 mod palette;
 mod panes;
+mod permissions;
 mod pr_flock;
 mod project;
 mod projects;
@@ -216,6 +217,8 @@ fn main() {
             // The saved Flock flows (the composer's chip) and their triggers.
             flow_triggers::init(cx);
             desktop_dock::DesktopDock::init(cx);
+            // macOS permissions: checked now and each time a window comes back.
+            permissions::Permissions::init(cx);
             driving::DrivingIndicator::init(cx);
             actions::bind_keys(cx);
             first_run::keymap::install(settings.keymap, cx);
@@ -254,6 +257,7 @@ fn main() {
                 |window, _, cx| {
                     // The desktop dock shows while this window is minimized.
                     desktop_dock::DesktopDock::attach_main(window, cx);
+                    permissions::Permissions::attach(window, cx);
                     // Once the window has its notification layer.
                     if let Some(log) = last_crash {
                         window.defer(cx, move |window, cx| crash::notice(log, window, cx));
@@ -305,7 +309,10 @@ fn reopen(folder: Option<PathBuf>, fallback: PathBuf, cx: &mut App) {
         window_size(cx),
         cx,
         lean::detect,
-        |window, _, cx| desktop_dock::DesktopDock::attach_main(window, cx),
+        |window, _, cx| {
+            desktop_dock::DesktopDock::attach_main(window, cx);
+            permissions::Permissions::attach(window, cx);
+        },
     );
     if let Err(err) = opened {
         log::warn!("could not open a window: {err:#}");

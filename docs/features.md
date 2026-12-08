@@ -1254,6 +1254,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   show the eight snap points (corners and edge centres, 48 px magnet, 16 px margin); the
   left and right edges turn it vertical, with a hover card per agent. Its place is kept
   per monitor; size, opacity and staying on top are settings.
+- **Permissions** (macOS; Settings → Permissions) — one row per permission dove may use:
+  Notifications, Microphone (push-to-talk), Full Disk Access and Developer Tools (both
+  optional). Each says what it is for and shows its live status (On ✓, Off, Not asked, or
+  "macOS doesn't say" for Developer Tools, which macOS never reports); its button brings up
+  macOS's own prompt (Allow) or opens the right pane of System Settings (Open Settings). The
+  rows are checked at launch and again each time dove's window comes back, so a row turns
+  green when you return from System Settings.
 - **Debugger** (`crates/dove-dap`, `panes/debug`) — any language through the Debug Adapter
   Protocol: lldb-dap or CodeLLDB (C, C++, Rust, Zig, Swift), Delve (Go), debugpy (Python),
   vscode-js-debug (JavaScript, TypeScript, with its child sessions) and netcoredbg (.NET),
