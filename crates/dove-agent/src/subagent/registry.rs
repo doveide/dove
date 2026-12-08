@@ -110,6 +110,20 @@ impl Desk {
         self.relay(id, |approval| Command::GuardAnswer { approval, answer: answer.clone() })
     }
 
+    /// The user started answering relayed guard pause `id`
+    /// ([`Command::HoldGuard`]): its agent stops counting down; the request
+    /// stays. False when `id` isn't a relayed request.
+    pub fn hold_guard(&self, id: &str) -> bool {
+        let mut queue = self.queue();
+        let queue = &mut *queue;
+        let Some(ticket) = queue.shown.iter_mut().chain(queue.waiting.iter_mut()).find(|ticket| &*ticket.approval.id == id) else {
+            return false;
+        };
+        ticket.approval.expires_at = None;
+        let _ = ticket.reply.send(Inbox::Ui(Command::HoldGuard { approval: ticket.approval.id.clone() }));
+        true
+    }
+
     fn relay(&self, id: &str, command: impl FnOnce(Arc<str>) -> Command) -> bool {
         let mut queue = self.queue();
         let ticket = if queue.shown.as_ref().is_some_and(|ticket| &*ticket.approval.id == id) {

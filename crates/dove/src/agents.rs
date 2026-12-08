@@ -1301,6 +1301,25 @@ impl AgentSession {
         }
     }
 
+    /// The user started answering guard pause `approval` (opened Change
+    /// approach): it stops counting down to going on by itself and waits.
+    pub fn hold_guard(&mut self, approval: Arc<str>, cx: &mut Context<Self>) {
+        if self.send_core(Command::HoldGuard { approval: approval.clone() }) {
+            for pending in self.approvals.iter_mut().filter(|pending| pending.id == approval) {
+                pending.expires_at = None;
+            }
+            for worker in &self.workers {
+                worker.session.update(cx, |worker, cx| {
+                    for pending in worker.approvals.iter_mut().filter(|pending| pending.id == approval) {
+                        pending.expires_at = None;
+                    }
+                    cx.notify();
+                });
+            }
+        }
+        self.flush(cx);
+    }
+
     /// The Flock flow it runs and its current or last run; `None` until the
     /// backend names it (or for an agent without flows).
     pub fn flow(&self) -> Option<&FlowView> {
@@ -2800,6 +2819,7 @@ pub(crate) mod tests {
                 label: "Allow".into(),
                 kind: ApprovalKind::AllowOnce,
             }],
+            expires_at: None,
         };
         let events = apply(&mut session, vec![Event::ApprovalRequested(approval)]);
         assert!(events.contains(&AgentSessionEvent::Activity));
@@ -3639,6 +3659,7 @@ pub(crate) mod tests {
                 label: "Approve".into(),
                 kind: ApprovalKind::AllowOnce,
             }],
+            expires_at: None,
         };
         apply(&mut worker, vec![Event::ApprovalRequested(approval)]);
         assert!(worker.needs_you());

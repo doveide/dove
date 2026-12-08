@@ -478,6 +478,7 @@ mod tests {
             dropped: None,
             pause: None,
             answer: None,
+            continued_after_ms: None,
             agent: None,
             tokens_saved: None,
             tokens_wasted: 0,

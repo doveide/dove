@@ -82,6 +82,7 @@ pub(super) fn ask_me_first(run: &FlowRun, path: &NodePath, question: &str, token
             ApprovalOption { id: APPROVE.into(), label: "Approve".into(), kind: ApprovalKind::AllowOnce },
             ApprovalOption { id: DECLINE.into(), label: "Decline".into(), kind: ApprovalKind::RejectOnce },
         ],
+        expires_at: None,
     };
     run.set_node(path, NodeState::NeedsYou, None);
     let answer = ask(run, approval, abort);

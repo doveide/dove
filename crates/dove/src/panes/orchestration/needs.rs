@@ -134,6 +134,12 @@ impl NeedsPanel {
             composer.set_placeholder(if guard { "What should it do instead?" } else { "Your answer…" }, window, cx);
             composer
         });
+        // Answering: a guard's pause stops counting down and waits for it.
+        if guard {
+            let session = orchestration.read(cx).session().clone();
+            let approval = id.clone();
+            session.update(cx, |session, cx| session.hold_guard(approval, cx));
+        }
         let approval = id.clone();
         let subscription = cx.subscribe_in(&input, window, move |this, _, event: &ComposerEvent, _, cx| {
             if let ComposerEvent::Submit { text, .. } = event {
@@ -275,10 +281,14 @@ impl NeedsPanel {
             {
                 let approval = session.approvals().find(|approval| approval.id == *id)?.clone();
                 let who = worker.as_deref().map_or_else(|| session.info().name.to_string(), str::to_string);
-                let heading = match session.guard_pause(&approval.id) {
+                let mut heading = match session.guard_pause(&approval.id) {
                     Some(firing) => format!("Guard · {} · paused {who}", crate::panes::agent::guard_subject(firing)),
                     None => format!("Guard · paused {who}"),
                 };
+                if let Some(expires_at) = approval.expires_at {
+                    let countdown = crate::panes::agent::guard_countdown(expires_at, crate::panes::agent::now_ms());
+                    heading.push_str(&format!(" · {countdown}"));
+                }
                 let changing = self.directing.as_ref().is_some_and(|(open, _)| *open == approval.id);
                 let mut buttons: Vec<AnyElement> = Vec::new();
                 for (ix, (option, label, primary)) in

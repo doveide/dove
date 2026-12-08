@@ -640,11 +640,13 @@ pub(crate) struct Agent {
     /// Triggers that fired while a run went (`Command::Fire`), run after it.
     queued_fires: VecDeque<(NodePath, TriggerPayload)>,
     /// Guards ([`crate::guards`]): this agent's, the scan of the response
-    /// streaming now, pause answers that came in, and the calls the last
-    /// batch ran (for the behaviour detectors).
+    /// streaming now, pause answers that came in, pauses the user started
+    /// answering (no longer counting down), and the calls the last batch ran
+    /// (for the behaviour detectors).
     guards: Guards,
     scan: Option<StreamScan>,
     guard_answers: VecDeque<(Arc<str>, dove_agent_model::GuardAnswer)>,
+    guard_holds: Vec<Arc<str>>,
     ran_calls: Vec<RanCall>,
     guard_problems: Vec<dove_agent_model::GuardProblem>,
     /// The user's corrections, for learned guards (the lead's).
@@ -779,6 +781,7 @@ impl Agent {
             guards: guarding::no_guards(shared.agent_dir.clone()),
             scan: None,
             guard_answers: VecDeque::new(),
+            guard_holds: Vec::new(),
             ran_calls: Vec::new(),
             guard_problems: Vec::new(),
             learner: learning::Learner::default(),
@@ -944,6 +947,7 @@ impl Agent {
             guards: guarding::no_guards(agent_dir),
             scan: None,
             guard_answers: VecDeque::new(),
+            guard_holds: Vec::new(),
             ran_calls: Vec::new(),
             guard_problems: Vec::new(),
             learner: learning::Learner::default(),
@@ -1812,6 +1816,11 @@ impl Agent {
                     desk.answer_guard(&approval, &answer);
                 }
             },
+            Command::HoldGuard { approval } => {
+                if let Some(desk) = &self.desk {
+                    desk.hold_guard(&approval);
+                }
+            },
         }
     }
 
@@ -1864,6 +1873,11 @@ impl Agent {
             Command::GuardAnswer { approval, answer } => {
                 if !self.desk.as_ref().is_some_and(|desk| desk.answer_guard(&approval, &answer)) {
                     self.guard_answers.push_back((approval, answer));
+                }
+            },
+            Command::HoldGuard { approval } => {
+                if !self.desk.as_ref().is_some_and(|desk| desk.hold_guard(&approval)) {
+                    self.guard_holds.push(approval);
                 }
             },
         }

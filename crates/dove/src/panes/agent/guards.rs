@@ -140,11 +140,60 @@ pub(crate) fn outcome(firing: &GuardFiring, call: Option<&ToolCall>) -> String {
         },
         GuardResponse::Pause => match &firing.answer {
             None => "paused · needs you".into(),
-            Some(GuardAnswer::Continue) => "paused · you let it go on".into(),
+            Some(GuardAnswer::Continue) => match firing.continued_after_ms {
+                Some(waited) => format!("paused · {}", continued_text(waited)),
+                None => "paused · you let it go on".into(),
+            },
             Some(GuardAnswer::ChangeApproach(_)) => "paused · you changed its approach".into(),
             Some(GuardAnswer::Stop) => "paused · you stopped it".into(),
         },
     }
+}
+
+/// An unanswered pause that went on by itself: "continued after 30 s (no
+/// answer)", "continued (no one to ask)" for a run nobody watches (0).
+pub(crate) fn continued_text(waited_ms: u64) -> String {
+    match waited_ms.div_ceil(1000) {
+        0 => "continued (no one to ask)".into(),
+        secs if secs >= 120 && secs % 60 == 0 => format!("continued after {} min (no answer)", secs / 60),
+        secs => format!("continued after {secs} s (no answer)"),
+    }
+}
+
+/// A pause's countdown to going on by itself ([`dove_agents::Approval::expires_at`],
+/// unix ms): "Continuing in 12 s", "Continuing in 9 min" past 90 s.
+pub(crate) fn countdown_text(expires_at: i64, now_ms: i64) -> String {
+    let left = expires_at.saturating_sub(now_ms);
+    if left <= 0 {
+        return "Continuing…".into();
+    }
+    let secs = (left + 999) / 1000;
+    if secs > 90 { format!("Continuing in {} min", (secs + 59) / 60) } else { format!("Continuing in {secs} s") }
+}
+
+/// When a countdown's text next changes, from `now_ms`: at the next whole
+/// second left, or a minute's while it shows minutes; `None` once it
+/// expired.
+pub(crate) fn countdown_change(expires_at: i64, now_ms: i64) -> Option<Duration> {
+    let left = expires_at.saturating_sub(now_ms);
+    if left <= 0 {
+        return None;
+    }
+    let step = if left > 90_000 { 60_000 } else { 1000 };
+    let mut wait = match left % step {
+        0 => step,
+        rest => rest,
+    };
+    if left > 90_000 {
+        // Seconds from 90 s on.
+        wait = wait.min(left - 90_000);
+    }
+    Some(Duration::from_millis(u64::try_from(wait).unwrap_or(1000)))
+}
+
+/// The wall clock in unix ms, for [`countdown_text`].
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The chip's middle: what a behaviour guard saw ("same failing command
@@ -603,5 +652,31 @@ fn source_path(path: &std::path::Path, cwd: &std::path::Path) -> String {
     match path.strip_prefix(cwd) {
         Ok(rest) => rest.display().to_string().replace('\\', "/"),
         Err(_) => home_relative(path).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{continued_text, countdown_change, countdown_text};
+
+    #[test]
+    fn an_unanswered_pause_counts_down_then_says_it_went_on() {
+        assert_eq!(countdown_text(30_000, 0), "Continuing in 30 s");
+        assert_eq!(countdown_text(30_000, 100), "Continuing in 30 s", "29.9 s left reads 30");
+        assert_eq!(countdown_text(30_000, 29_500), "Continuing in 1 s");
+        assert_eq!(countdown_text(30_000, 30_000), "Continuing…");
+        assert_eq!(countdown_text(600_000, 0), "Continuing in 10 min");
+        assert_eq!(countdown_change(30_000, 100), Some(Duration::from_millis(900)));
+        assert_eq!(countdown_change(30_000, 0), Some(Duration::from_secs(1)));
+        assert_eq!(countdown_change(600_000, 0), Some(Duration::from_secs(60)));
+        assert_eq!(countdown_change(600_000, 30_000), Some(Duration::from_secs(30)), "10 min reads 9 min at 540 s");
+        assert_eq!(countdown_change(95_000, 0), Some(Duration::from_secs(5)), "seconds from 90 s");
+        assert_eq!(countdown_change(30_000, 31_000), None);
+        assert_eq!(continued_text(30_000), "continued after 30 s (no answer)");
+        assert_eq!(continued_text(120_000), "continued after 2 min (no answer)");
+        assert_eq!(continued_text(90_000), "continued after 90 s (no answer)");
+        assert_eq!(continued_text(0), "continued (no one to ask)");
     }
 }

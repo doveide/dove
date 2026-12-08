@@ -558,6 +558,10 @@ impl Composer {
         let option = |id: &str| approval.options.iter().position(|option| option.id.as_ref() == id);
         let (go_on, change, stop) = (option(GUARD_CONTINUE), option(GUARD_CHANGE), option(GUARD_STOP));
         let changing = self.direction.as_ref().map(|(field, _)| field.clone());
+        let countdown = approval
+            .expires_at
+            .filter(|_| changing.is_none())
+            .map(|expires_at| SharedString::from(super::super::guard_countdown(expires_at, super::super::now_ms())));
         let hover = t.hover_bg;
         let accent = t.accent;
         let button = |id: &'static str, label: &'static str, primary: bool| {
@@ -703,7 +707,27 @@ impl Composer {
                                 )
                             }),
                     )
-                    .child(h_flex().flex_none().gap(px(8.)).children(buttons)),
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(countdown, |row, countdown| {
+                                row.child(
+                                    div()
+                                        .id("composer-guard-countdown")
+                                        .flex_none()
+                                        .text_size(px(11.5))
+                                        .text_color(t.text_muted)
+                                        .child(countdown)
+                                        .managed_tooltip(|window, cx| {
+                                            Tooltip::new("Unanswered, it goes on as if you clicked Continue. Change approach stops the countdown.")
+                                                .build(window, cx)
+                                        }),
+                                )
+                            })
+                            .children(buttons),
+                    ),
             )
             .children(field.map(|field| div().w_full().pl(px(24.)).child(field)));
         rise_in(dock, ElementId::Name(SharedString::from(approval.id.clone())), cx)

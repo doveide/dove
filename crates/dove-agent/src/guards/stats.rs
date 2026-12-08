@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS firings (
     tokens_wasted INTEGER NOT NULL DEFAULT 0,
     judge_cost_usd REAL NOT NULL DEFAULT 0,
     false_alarm INTEGER NOT NULL DEFAULT 0,
-    at INTEGER NOT NULL
+    at INTEGER NOT NULL,
+    auto INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS firings_guard ON firings (guard);
 CREATE TABLE IF NOT EXISTS backtest_marks (
@@ -53,6 +54,13 @@ pub(crate) fn open(agent_dir: &Path) -> anyhow::Result<Connection> {
     let db = Connection::open(&path).with_context(|| format!("can't open {}", path.display()))?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     db.execute_batch(SCHEMA)?;
+    // `auto` (a pause that continued on its own) came later: older
+    // databases get the column.
+    let has_auto: bool =
+        db.query_row("SELECT COUNT(*) FROM pragma_table_info('firings') WHERE name = 'auto'", [], |row| row.get::<_, i64>(0))? > 0;
+    if !has_auto {
+        db.execute_batch("ALTER TABLE firings ADD COLUMN auto INTEGER NOT NULL DEFAULT 0")?;
+    }
     Ok(db)
 }
 
@@ -69,9 +77,9 @@ pub(crate) fn record(agent_dir: &Path, session: Option<&str>, firing: &GuardFiri
         _ => 0.0,
     };
     db.execute(
-        "INSERT INTO firings (id, guard, session, response, tokens_saved, tokens_wasted, judge_cost_usd, at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-         ON CONFLICT (id) DO UPDATE SET response = ?4, tokens_saved = ?5, tokens_wasted = ?6, judge_cost_usd = ?7",
+        "INSERT INTO firings (id, guard, session, response, tokens_saved, tokens_wasted, judge_cost_usd, at, auto)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT (id) DO UPDATE SET response = ?4, tokens_saved = ?5, tokens_wasted = ?6, judge_cost_usd = ?7, auto = ?9",
         params![
             &*firing.id,
             &*firing.guard,
@@ -80,7 +88,8 @@ pub(crate) fn record(agent_dir: &Path, session: Option<&str>, firing: &GuardFiri
             firing.tokens_saved.unwrap_or(0) as i64,
             firing.tokens_wasted as i64,
             judge,
-            firing.at
+            firing.at,
+            firing.continued_after_ms.is_some() as i64
         ],
     )?;
     // Guards another firing acted for: fires, not nudges or pauses.
@@ -102,7 +111,7 @@ pub fn stats(agent_dir: &Path) -> Vec<GuardStats> {
         let mut statement = db.prepare(
             "SELECT guard, COUNT(*),
                     SUM(response = 'nudge'), SUM(response = 'rewind'), SUM(response = 'pause'),
-                    SUM(false_alarm), SUM(tokens_saved), SUM(tokens_wasted), SUM(judge_cost_usd), MAX(at)
+                    SUM(false_alarm), SUM(tokens_saved), SUM(tokens_wasted), SUM(judge_cost_usd), MAX(at), SUM(auto)
              FROM firings GROUP BY guard ORDER BY MAX(at) DESC",
         )?;
         let rows = statement.query_map([], |row| {
@@ -117,6 +126,7 @@ pub fn stats(agent_dir: &Path) -> Vec<GuardStats> {
                 tokens_wasted: row.get::<_, i64>(7)? as u64,
                 judge_cost_usd: row.get(8)?,
                 last_at: row.get(9)?,
+                auto_continues: row.get::<_, i64>(10)? as u64,
                 ..GuardStats::default()
             })
         })?;

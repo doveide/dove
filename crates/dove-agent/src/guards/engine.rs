@@ -530,6 +530,7 @@ impl Guards {
             dropped: None,
             pause: None,
             answer: None,
+            continued_after_ms: None,
             agent: self.agent.clone(),
             tokens_saved: None,
             tokens_wasted,

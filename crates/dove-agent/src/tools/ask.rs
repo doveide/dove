@@ -116,6 +116,7 @@ impl AskQuestion {
             detail: (!details.is_empty()).then(|| details.join("\n")),
             tool: None,
             options,
+            expires_at: None,
         }
     }
 

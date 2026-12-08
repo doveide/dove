@@ -21,10 +21,11 @@
 //!   first) and queued prompts (Queued, with Send now / edit / remove);
 //!   then the approval dock (Enter takes the
 //!   first allow, Esc denies). A guard's pause docks there as Continue /
-//!   Change approach / Stop; Change approach opens a field for the new
-//!   direction. An `ask` question docks with its choices, ticks and Send
-//!   when it takes several, and "Other…", which opens a field for the
-//!   user's own answer.
+//!   Change approach / Stop, with "Continuing in N s" while it counts down
+//!   to going on by itself; Change approach opens a field for the new
+//!   direction (and stops the countdown). An `ask` question docks with its
+//!   choices, ticks and Send when it takes several, and "Other…", which
+//!   opens a field for the user's own answer.
 //! - Dictation: the mic or Ctrl+Space held; see [`voice`].
 //!
 //! Every other place that writes to an agent (a watch view's lead, the
@@ -133,6 +134,8 @@ pub struct ApprovalView {
     /// are Continue / Change approach / Stop, and Change approach takes a
     /// direction.
     pub guard: Option<SharedString>,
+    /// When an unanswered guard pause goes on by itself (unix ms).
+    pub expires_at: Option<i64>,
 }
 
 /// The context window as the ring shows it.
@@ -198,6 +201,9 @@ pub enum ComposerEvent {
     ApprovalChosen { approval: Arc<str>, option: Arc<str> },
     /// The user answered a guard's pause (Change approach with its text).
     GuardAnswer { approval: Arc<str>, answer: GuardAnswer },
+    /// The user started answering a guard's pause (opened Change approach):
+    /// it stops counting down.
+    GuardHold { approval: Arc<str> },
     /// Open the model picker at [`Composer::model_anchor`].
     ModelPicker,
     /// Run the chat on the Flock flow `id` (`flock`: the built-in) from
@@ -324,6 +330,8 @@ pub struct Composer {
     /// approach", or an `ask` question's own answer ("Other…"), with its
     /// subscription.
     direction: Option<(Entity<InputState>, Subscription)>,
+    /// Redraws the docked guard pause's countdown when its text changes.
+    countdown: Option<Task<()>>,
     /// The options ticked in the docked `ask` question that takes several.
     picked: Vec<Arc<str>>,
     attachments: Vec<Attachment>,
@@ -432,6 +440,7 @@ impl Composer {
             queue_labels: Vec::new(),
             approval: None,
             direction: None,
+            countdown: None,
             picked: Vec::new(),
             attachments: Vec::new(),
             quotes: Vec::new(),
@@ -563,8 +572,24 @@ impl Composer {
                 self.picked.clear();
             }
             self.approval = approval;
+            self.countdown = None;
+            self.arm_countdown(cx);
             cx.notify();
         }
+    }
+
+    /// Redraw when the docked pause's "Continuing in N s" next reads
+    /// differently, until it expires.
+    fn arm_countdown(&mut self, cx: &mut Context<Self>) {
+        let Some(expires_at) = self.approval.as_ref().and_then(|approval| approval.expires_at) else { return };
+        let Some(wait) = super::guard_countdown_change(expires_at, super::now_ms()) else { return };
+        self.countdown = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.arm_countdown(cx);
+                cx.notify();
+            });
+        }));
     }
 
     /// Open the docked approval's field, focused: a guard pause's "Change
@@ -590,6 +615,12 @@ impl Composer {
         });
         field.read(cx).focus_handle(cx).focus(window, cx);
         self.direction = Some((field, subscription));
+        // Answering: the pause waits for it.
+        if let Some(approval) = self.approval.as_mut().filter(|approval| approval.guard.is_some() && approval.expires_at.is_some()) {
+            approval.expires_at = None;
+            self.countdown = None;
+            cx.emit(ComposerEvent::GuardHold { approval: approval.id.clone() });
+        }
         cx.notify();
     }
 
