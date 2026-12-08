@@ -2252,7 +2252,7 @@ dependencies = [
 
 [[package]]
 name = "dove"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "dove-agent"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "ast-grep-core",
@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "dove-agent-model"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "dove-agents"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dove-agent",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "dove-build"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dirs 6.0.0",
  "dove-home",
@@ -2389,14 +2389,14 @@ dependencies = [
 
 [[package]]
 name = "dove-ctl"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "dove-dap"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -2416,14 +2416,14 @@ dependencies = [
 
 [[package]]
 name = "dove-diff"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "imara-diff",
 ]
 
 [[package]]
 name = "dove-disasm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dove-build",
  "gimli",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "dove-flow"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "dove-git"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dove-diff",
@@ -2456,14 +2456,14 @@ dependencies = [
 
 [[package]]
 name = "dove-home"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dirs 6.0.0",
 ]
 
 [[package]]
 name = "dove-llm"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2490,7 +2490,7 @@ dependencies = [
 
 [[package]]
 name = "dove-lsp"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dove-build",
@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "dove-profile"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dove-build",
  "dove-home",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "dove-remote"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "dove-home",
@@ -2544,7 +2544,7 @@ dependencies = [
 
 [[package]]
 name = "dove-review"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dove-diff",
  "serde",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "dove-share"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "iroh",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "dove-terminal"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2579,7 +2579,7 @@ dependencies = [
 
 [[package]]
 name = "dove-tests"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "dirs 6.0.0",
  "dove-build",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "dove-voice"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "cpal",
