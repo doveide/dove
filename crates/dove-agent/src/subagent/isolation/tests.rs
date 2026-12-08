@@ -157,6 +157,20 @@ fn workers_started_together_each_get_their_copy() {
 }
 
 #[test]
+fn making_a_copy_leaves_a_siblings_half_made_worktree_alone() {
+    let s = Scratch::repo();
+    // Auto maintenance runs inside the command that starts it, not after it.
+    run_git(&s.project(), &["config", "maintenance.autoDetach", "false"]);
+    // `git worktree add` makes its entry, then writes `locked` into it: in
+    // between, a prune deletes it, and the sibling's `add` fails.
+    let half_made = s.project().join(".git").join("worktrees").join("Worker2");
+    fs::create_dir_all(&half_made).unwrap();
+    let worker = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
+    assert!(half_made.is_dir(), "the sibling's entry was pruned");
+    assert_eq!(worker.finish(MergeMode::Patch, true), Merged::Nothing);
+}
+
+#[test]
 fn the_same_lines_conflict_and_the_patch_is_saved() {
     let s = Scratch::repo();
     let first = Isolation::create(&s.project(), &s.worktrees(), "Worker1").unwrap();
