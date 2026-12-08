@@ -200,14 +200,9 @@ pub fn counts(cx: &App) -> (usize, usize) {
     })
 }
 
-/// How files are told apart: Windows paths are case-insensitive.
+/// How files are told apart: as the file system does ([`dove_os::paths::path_key`]).
 fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    if cfg!(windows) {
-        text.replace('/', "\\").to_lowercase()
-    } else {
-        text.into_owned()
-    }
+    dove_os::paths::path_key(path).to_string_lossy().into_owned()
 }
 
 fn severity_rank(severity: Severity) -> u8 {

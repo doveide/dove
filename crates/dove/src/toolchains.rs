@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dove_os::open::Package;
 use gpui_kit::SharedString;
 
 /// How long a tool may take to print its version before it is killed.
@@ -188,8 +189,8 @@ static CHAINS: [ChainSpec; 3] = [
 /// Detect the installed toolchains. Blocking work runs on background
 /// threads; await this from `cx.background_executor().spawn(..)`.
 pub async fn detect() -> Vec<Toolchain> {
-    let dirs: Arc<[PathBuf]> = search_dirs().into();
-    let go: Option<Arc<Path>> = find("go", &dirs).map(Arc::from);
+    let dirs: Arc<[PathBuf]> = dove_os::paths::program_dirs().into();
+    let go: Option<Arc<Path>> = dove_os::paths::which_in("go", dirs.iter()).map(Arc::from);
 
     // Start every probe before awaiting any, so they run concurrently.
     let pending: Vec<Vec<_>> = CHAINS
@@ -256,86 +257,12 @@ fn rust_channel(version: &str) -> (&str, &str) {
     }
 }
 
-/// Folders to look for tools in: `PATH` first, then the usual install
-/// locations (a GUI launched before an installer ran has a stale `PATH`).
-fn search_dirs() -> Vec<PathBuf> {
-    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
-        candidates.push(PathBuf::from(cargo_home).join("bin"));
-    }
-    if let Some(gobin) = std::env::var_os("GOBIN") {
-        candidates.push(PathBuf::from(gobin));
-    }
-    if let Some(gopath) = std::env::var_os("GOPATH") {
-        candidates.extend(std::env::split_paths(&gopath).map(|dir| dir.join("bin")));
-    }
-    if let Some(home) = dove_home::home_dir() {
-        candidates.push(home.join(".cargo").join("bin"));
-        candidates.push(home.join("go").join("bin"));
-    }
-    if cfg!(windows) {
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        for folder in [r"LLVM\bin", r"CMake\bin", r"Go\bin"] {
-            candidates.push(program_files.join(folder));
-        }
-    } else {
-        for folder in ["/usr/local/go/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
-            candidates.push(PathBuf::from(folder));
-        }
-    }
-
-    let mut unique: Vec<PathBuf> = Vec::with_capacity(candidates.len());
-    for dir in candidates {
-        if dir.as_os_str().is_empty() || unique.iter().any(|seen| same_dir(seen, &dir)) {
-            continue;
-        }
-        unique.push(dir);
-    }
-    unique
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-    } else {
-        a == b
-    }
-}
-
-/// The first executable named `program` in `dirs`.
-fn find(program: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
-    let file = if cfg!(windows) {
-        format!("{program}.exe")
-    } else {
-        program.to_owned()
-    };
-    dirs.iter().map(|dir| dir.join(&file)).find(|path| path.is_file())
-}
-
-/// Where `program` is installed, looked up like the toolchain probes (on
-/// `PATH`, then the usual install folders). On Windows npm and pip shims
-/// (`.cmd`, `.bat`) count too. Touches the file system: call it off the
-/// main thread.
-pub fn find_program(program: &str) -> Option<PathBuf> {
-    let dirs = search_dirs();
-    if !cfg!(windows) {
-        return find(program, &dirs);
-    }
-    dirs.iter()
-        .flat_map(|dir| ["exe", "cmd", "bat"].map(|extension| dir.join(format!("{program}.{extension}"))))
-        .find(|path| path.is_file())
-}
-
-/// Where `program` is installed (as [`find_program`] finds it) and the
-/// version it prints for `args`, when it runs. `None` when it is missing or
-/// doesn't run, like the Microsoft Store's `python.exe` stub. Blocking.
+/// Where `program` is installed (`dove_os::paths::find_program`: on `PATH`,
+/// then the usual install folders) and the version it prints for `args`,
+/// when it runs. `None` when it is missing or doesn't run, like the
+/// Microsoft Store's `python.exe` stub. Blocking.
 pub fn probe_program(program: &str, args: &[&str]) -> Option<(PathBuf, Option<String>)> {
-    let path = find_program(program)?;
+    let path = dove_os::paths::find_program(program)?;
     let output = run(&path, args)?;
     output.usable().then(|| {
         let version = parse_version(&output.text);
@@ -346,7 +273,7 @@ pub fn probe_program(program: &str, args: &[&str]) -> Option<(PathBuf, Option<St
 /// Find the first available program for `spec` and read its version.
 fn probe(spec: &Spec, dirs: &[PathBuf], go: Option<&Path>) -> Tool {
     for candidate in spec.probes {
-        let Some(path) = find(candidate.program, dirs) else {
+        let Some(path) = dove_os::paths::which_in(candidate.program, dirs) else {
             continue;
         };
         let version = match candidate.query {
@@ -400,12 +327,7 @@ fn run(program: &Path, args: &[impl AsRef<OsStr>]) -> Option<Output> {
         .stdin(Stdio::null())
         .stdout(writer.try_clone().ok()?)
         .stderr(writer);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().ok()?;
     // Close our copies of the write end so the reader sees end-of-file when
     // the tool exits.
@@ -531,28 +453,31 @@ fn parse_go_module_version(output: &str) -> Option<String> {
     })
 }
 
-/// A language's compiler or runtime that winget installs (Settings ›
-/// Editor › Languages; the old first run's language installs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Package {
-    /// What the button says: "Install LLVM".
-    pub name: &'static str,
-    /// winget's id.
-    pub id: &'static str,
-}
-
-impl Package {
-    /// winget's arguments that install it.
-    pub fn winget_args(self) -> Vec<String> {
-        ["install", "-e", "--accept-package-agreements", "--accept-source-agreements", "--id", self.id].map(str::to_owned).to_vec()
-    }
-}
-
-const LLVM: Package = Package { name: "LLVM", id: "LLVM.LLVM" };
-const RUST: Package = Package { name: "Rust", id: "Rustlang.Rustup" };
-const GO: Package = Package { name: "Go", id: "GoLang.Go" };
-const PYTHON: Package = Package { name: "Python", id: "Python.Python.3.13" };
-const NODE: Package = Package { name: "Node.js", id: "OpenJS.NodeJS.LTS" };
+/// A language's compiler or runtime, as each package manager names it
+/// (Settings › Editor › Languages installs it with this machine's one).
+const LLVM: Package =
+    Package { name: "LLVM", winget: "LLVM.LLVM", brew: "llvm", apt: "clang", dnf: "clang", pacman: "clang", zypper: "clang" };
+const RUST: Package = Package {
+    name: "Rust",
+    winget: "Rustlang.Rustup",
+    brew: "rust",
+    apt: "rustc cargo",
+    dnf: "rust cargo",
+    pacman: "rust",
+    zypper: "rust cargo",
+};
+const GO: Package = Package { name: "Go", winget: "GoLang.Go", brew: "go", apt: "golang-go", dnf: "golang", pacman: "go", zypper: "go" };
+const PYTHON: Package = Package {
+    name: "Python",
+    winget: "Python.Python.3.13",
+    brew: "python@3.13",
+    apt: "python3",
+    dnf: "python3",
+    pacman: "python",
+    zypper: "python3",
+};
+const NODE: Package =
+    Package { name: "Node.js", winget: "OpenJS.NodeJS.LTS", brew: "node", apt: "nodejs npm", dnf: "nodejs npm", pacman: "nodejs npm", zypper: "" };
 
 /// The package that brings `language`'s compiler (a language id of the
 /// servers' registry).
@@ -589,45 +514,6 @@ pub async fn compilers() -> Vec<(&'static str, Option<SharedString>)> {
     let chains = detect().await;
     let compiler = |name: &str| chains.iter().find(|chain| chain.name == name && chain.detected()).and_then(|chain| chain.headline.clone());
     vec![("c", compiler("C / C++")), ("rust", compiler("Rust")), ("go", compiler("Go")), ("python", python.await)]
-}
-
-/// Run `program args` in a console window of its own titled `title` and
-/// wait until it closes (winget shows its progress there; dove has no
-/// console to share). `Ok(true)` when it exited with status 0; a failing
-/// command keeps its window open until a key is pressed, so its error can
-/// be read. Blocking: call it off the UI thread.
-#[cfg(windows)]
-pub fn run_in_console(title: &str, program: &Path, args: &[String]) -> Result<bool, String> {
-    use std::os::windows::process::CommandExt as _;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-    fn quote(arg: &str) -> String {
-        if !arg.is_empty() && !arg.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
-            return arg.to_owned();
-        }
-        format!("\"{}\"", arg.replace('"', "\\\""))
-    }
-
-    // The program is always quoted: with `cmd /S` the quotes pair up, so
-    // `||` and `&` below stay inside the outer cmd's quotes and reach the
-    // inner one.
-    let mut line = vec![format!("\"{}\"", program.to_string_lossy())];
-    line.extend(args.iter().map(|arg| quote(arg)));
-    let line = format!("{} || (pause & exit /b 1)", line.join(" "));
-    let title = title.replace('"', "'");
-    let status = Command::new("cmd.exe")
-        .args(["/D", "/S", "/C"])
-        .raw_arg(format!("\"start \"{title}\" /WAIT cmd.exe /D /S /C \"{line}\"\""))
-        .creation_flags(CREATE_NO_WINDOW)
-        .status()
-        .map_err(|error| format!("couldn't open a console: {error}"))?;
-    Ok(status.success())
-}
-
-#[cfg(not(windows))]
-pub fn run_in_console(_title: &str, _program: &Path, _args: &[String]) -> Result<bool, String> {
-    Err("opening a console isn't supported on this platform".to_owned())
 }
 
 #[cfg(test)]
@@ -788,10 +674,9 @@ mod tests {
     #[test]
     fn missing_compilers_install_with_winget() {
         assert_eq!(language_package("c").map(|package| package.name), Some("LLVM"));
-        assert_eq!(language_package("rust").map(|package| package.id), Some("Rustlang.Rustup"));
+        assert_eq!(language_package("rust").map(|package| package.winget), Some("Rustlang.Rustup"));
         assert_eq!(language_package("markdown"), None);
         // gopls needs Go: the same package as Go's compiler, one install.
         assert_eq!(runtime_package(dove_lsp::registry::Toolchain::Go), language_package("go").unwrap());
-        assert_eq!(GO.winget_args(), ["install", "-e", "--accept-package-agreements", "--accept-source-agreements", "--id", "GoLang.Go"]);
     }
 }

@@ -11,6 +11,8 @@ use std::{
 };
 
 use dove_llm::Json;
+use dove_os::process::ProcessTree;
+use process_wrap::tokio::ChildWrapper;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt as _,
     model::{ClientConfig, ProgressNotificationParam},
@@ -294,9 +296,9 @@ async fn connect_stdio(
     }
 }
 
-/// Start the server process: no console window, inside a Job Object that
-/// ends its whole tree when dove lets go of it (its own process group on
-/// Unix), stdin/stdout piped, stderr captured.
+/// Start the server process: no console window, in a process tree
+/// ([`ProcessTree`]) that ends whole when dove lets go of it, stdin/stdout
+/// piped, stderr captured.
 fn spawn(
     command: &str,
     args: &[String],
@@ -306,46 +308,83 @@ fn spawn(
     let mut process = tokio::process::Command::new(program(command, env));
     process.args(args).envs(env.iter().map(|(key, value)| (key, value))).current_dir(cwd);
     let mut wrapped = process_wrap::tokio::CommandWrap::from(process);
-    #[cfg(windows)]
-    {
-        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-        wrapped.wrap(process_wrap::tokio::CreationFlags(CREATE_NO_WINDOW));
-        wrapped.wrap(process_wrap::tokio::JobObject);
-    }
-    #[cfg(unix)]
-    wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());
+    wrapped.wrap(Tree);
     wrapped.wrap(process_wrap::tokio::KillOnDrop);
     TokioChildProcess::builder(wrapped).stderr(Stdio::piped()).spawn()
 }
 
-/// The program to run for `command`: on Windows a bare name is looked up
-/// on `PATH` with `PATHEXT` (the server's own `env` first), so `npx` finds
-/// `npx.cmd`.
-fn program(command: &str, env: &[(String, String)]) -> PathBuf {
-    if !cfg!(windows) {
-        return PathBuf::from(command);
+/// Puts the server in a [`ProcessTree`] of its own.
+#[derive(Debug)]
+struct Tree;
+
+impl process_wrap::tokio::CommandWrapper for Tree {
+    fn pre_spawn(&mut self, command: &mut tokio::process::Command, _core: &process_wrap::tokio::CommandWrap) -> std::io::Result<()> {
+        ProcessTree::prepare(command.as_std_mut());
+        Ok(())
     }
+
+    fn wrap_child(
+        &mut self,
+        mut inner: Box<dyn ChildWrapper>,
+        _core: &process_wrap::tokio::CommandWrap,
+    ) -> std::io::Result<Box<dyn ChildWrapper>> {
+        let adopted = inner.id().ok_or_else(|| std::io::Error::other("the server ended at once")).and_then(ProcessTree::adopt_pid);
+        match adopted {
+            Ok(tree) => Ok(Box::new(TreeChild { inner, tree })),
+            Err(error) => {
+                let _ = inner.start_kill();
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The server's process and its tree: killing it, or dropping it, kills
+/// everything the server started.
+#[derive(Debug)]
+struct TreeChild {
+    inner: Box<dyn ChildWrapper>,
+    tree: ProcessTree,
+}
+
+impl ChildWrapper for TreeChild {
+    fn inner(&self) -> &dyn ChildWrapper {
+        self.inner.as_ref()
+    }
+
+    fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
+        self.inner.as_mut()
+    }
+
+    fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
+        let TreeChild { inner, tree } = *self;
+        // The tree is left to end with dove: dropping it would kill the child.
+        std::mem::forget(tree);
+        inner
+    }
+
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        self.tree.kill();
+        Ok(())
+    }
+}
+
+/// The program to run for `command`: a bare name is looked up on `PATH`
+/// (the server's own `env` first, and its `PATHEXT` on Windows), so `npx`
+/// finds `npx.cmd`.
+fn program(command: &str, env: &[(String, String)]) -> PathBuf {
     let path = Path::new(command);
     if path.extension().is_some() || path.components().count() > 1 {
         return path.to_path_buf();
     }
     let var = |name: &str| {
         env.iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-            .map(|(_, value)| value.clone())
-            .or_else(|| std::env::var(name).ok())
+            .find(|(key, _)| dove_os::paths::same_text(key, name))
+            .map(|(_, value)| std::ffi::OsString::from(value))
+            .or_else(|| std::env::var_os(name))
     };
-    let extensions = var("PATHEXT").unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
     let dirs = var("PATH").unwrap_or_default();
-    for dir in std::env::split_paths(&dirs) {
-        for extension in extensions.split(';').filter(|extension| !extension.is_empty()) {
-            let candidate = dir.join(format!("{command}{extension}"));
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    path.to_path_buf()
+    dove_os::paths::which_on(command, &dirs, var("PATHEXT").as_deref()).unwrap_or_else(|| path.to_path_buf())
 }
 
 async fn connect_remote(
@@ -509,7 +548,7 @@ pub(super) fn cap_instructions(text: &str) -> Option<String> {
 /// A directory as a `file:` URI (RFC 8089): `file:///C:/a%20b` for a drive
 /// path, `file://host/share/x` for UNC, `file:///x` on Unix.
 pub(super) fn file_uri(path: &Path) -> String {
-    file_uri_of(&path.to_string_lossy(), cfg!(windows))
+    file_uri_of(&path.to_string_lossy(), dove_os::paths::DRIVES)
 }
 
 pub(super) fn file_uri_of(path: &str, windows: bool) -> String {

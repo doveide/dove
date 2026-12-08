@@ -7,13 +7,14 @@
 //! main window, what was already said ([`Memory`]). Listing a program's
 //! windows is cheap and done on a clock of its own, whatever the program
 //! prints ([`super::Lookout::dialog`]); a window is read (its controls,
-//! or its UI Automation tree) only once it is shaped like a dialog and
-//! has stood for a while, and a read takes [`READ`] at most.
+//! or its element tree) only once it is shaped like a dialog and has
+//! stood for a while, and a read takes [`READ`] at most.
 //!
-//! Windows only ([`dialog::WATCHED`]): elsewhere no window is listed, and
-//! a program stopped at a dialog is reported as stalled, a minute in.
-//! Windows' administrator prompt is not a window of the program, nor one
-//! that can be listed: a program waiting for it is reported as stalled.
+//! Where other programs' windows can't be listed ([`watches_windows`]
+//! false: Wayland) a program stopped at a dialog is reported as stalled,
+//! a minute in. Windows' administrator prompt is not a window of the
+//! program, nor one that can be listed: a program waiting for it is
+//! reported as stalled.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -36,8 +37,10 @@ use crate::tools::{
     image_output, util,
 };
 
-/// Whether a program's windows are looked at on this platform.
-pub(crate) const WATCHES_WINDOWS: bool = dialog::WATCHED;
+/// Whether a program's windows are looked at in this session.
+pub(crate) fn watches_windows() -> bool {
+    dialog::watched()
+}
 
 /// The longest reading one window may hold a wait: its controls are
 /// asked for their text one after the other until this has passed or one
@@ -58,8 +61,9 @@ pub(crate) enum Shape {
     Framed,
 }
 
-/// The window class of a dialog box.
-const DIALOG_CLASS: &str = "#32770";
+/// The window classes of a dialog box: Windows' class, a macOS window's
+/// Accessibility subrole, an X11 window's `_NET_WM_WINDOW_TYPE`.
+const DIALOG_CLASSES: [&str; 4] = ["#32770", "AXDialog", "AXSystemDialog", "dialog"];
 
 /// The dialogs Windows Installer shows for a package (with a close box,
 /// or without): pages of an installer, never a program's own window.
@@ -78,7 +82,7 @@ pub(crate) fn shape(window: &TopWindow) -> Option<Shape> {
     if !window.shown || NEVER.contains(&class) {
         return None;
     }
-    if class == DIALOG_CLASS || INSTALLER_CLASSES.contains(&class) || (window.modal && window.caption) {
+    if DIALOG_CLASSES.contains(&class) || INSTALLER_CLASSES.contains(&class) || (window.modal && window.caption) {
         Some(Shape::Dialog)
     } else if window.caption && !window.sizes && !window.tool {
         Some(Shape::Framed)
@@ -542,8 +546,10 @@ pub(super) fn next(reason: &WaitReason, reach: Reach<'_>) -> String {
 mod tests {
     use std::cell::{Cell, RefCell};
 
+    use dove_os::process::Census;
+
     use super::*;
-    use crate::tools::{bash::tree::Census, waiting::Lookout};
+    use crate::tools::waiting::Lookout;
 
     const LIMITS: Limits =
         Limits { look: Duration::from_millis(250), prompt: Duration::from_secs(1), guess: Duration::from_secs(5), stalled: Duration::from_secs(60) };
@@ -571,6 +577,9 @@ mod tests {
             (TopWindow { caption: false, ..window("#32770") },            Some(Shape::Dialog), "a dialog box drawn without a title bar"),
             (TopWindow { owned: true, modal: true, ..main.clone() },      Some(Shape::Dialog), "a form shown modally: its owner is disabled"),
             (TopWindow { owned: true, modal: true, ..window("SunAwtDialog") }, Some(Shape::Dialog), "a toolkit's modal dialog"),
+            (TopWindow { owned: true, ..window("AXDialog") },             Some(Shape::Dialog), "a Mac app's dialog"),
+            (TopWindow { sizes: true, ..window("dialog") },               Some(Shape::Dialog), "an X11 window typed a dialog"),
+            (TopWindow { sizes: true, ..window("AXStandardWindow") },     None,                "a Mac app's own window"),
             (window("Qt6QWindowIcon"),                                    Some(Shape::Framed), "a toolkit's dialog without an owner"),
             (TopWindow { owned: true, ..window("Qt6QWindowIcon") },       Some(Shape::Framed), "one that belongs to a window it leaves enabled"),
             (main.clone(),                                                None,                "a program's main window"),

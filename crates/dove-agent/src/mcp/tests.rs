@@ -507,26 +507,20 @@ fn a_project_server_waits_for_approval() {
     hub.shutdown(Duration::from_secs(5));
 }
 
-#[cfg(windows)]
 #[test]
 fn a_local_server_s_own_children_end_with_it() {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-    };
     let scratch = Scratch::new("tree");
     let hub = McpHub::start(vec![stdio("test", &scratch, "grandchild")], vec![], None);
     hub.wait_ready(Duration::from_secs(30));
     assert_eq!(status(&hub, "test"), McpStatus::Connected);
     let pid: u32 = std::fs::read_to_string(scratch.0.join("grandchild.pid")).unwrap().trim().parse().unwrap();
-    // SAFETY: plain Win32 calls on a handle this test owns.
-    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-    assert!(!process.is_null(), "the grandchild runs");
+    assert!(dove_os::process::alive(pid), "the grandchild runs");
     hub.shutdown(Duration::from_secs(5));
-    // SAFETY: as above.
-    let ended = unsafe { WaitForSingleObject(process, 10_000) } == WAIT_OBJECT_0;
-    unsafe { CloseHandle(process) };
-    assert!(ended, "the server's own child ended with it");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while dove_os::process::alive(pid) {
+        assert!(std::time::Instant::now() < deadline, "the server's own child ended with it");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // ---------------------------------------------------------------- HTTP

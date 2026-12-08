@@ -53,9 +53,13 @@ pub struct Place {
 }
 
 impl Place {
-    /// "gutter.rs:61": the file's name and line, as the log shows it.
+    /// "gutter.rs:61": the file's name and line, as the log shows it. The
+    /// name follows the last `/` or `\` on every OS: a program's output can
+    /// name another system's paths (a cross build, a Windows tool under
+    /// Wine or WSL).
     pub fn label(&self) -> String {
-        let name = self.path.file_name().map_or_else(|| self.path.to_string_lossy(), |name| name.to_string_lossy());
+        let path = self.path.to_string_lossy();
+        let name = path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or(&path);
         format!("{name}:{}", self.line)
     }
 }

@@ -26,7 +26,7 @@ pub fn resolve_path_in(cwd: &Path, raw: &str, scratch: Option<&Scratch>) -> Path
     let raw = unquote(raw.trim());
     let mapped = scratch.and_then(|scratch| scratch.map_path(raw));
     let raw = mapped.as_deref().unwrap_or(raw);
-    let expanded = expand_home(raw).unwrap_or_else(|| PathBuf::from(msys_drive(raw).unwrap_or_else(|| raw.to_owned())));
+    let expanded = expand_home(raw).unwrap_or_else(|| PathBuf::from(dove_os::paths::from_msys(raw).unwrap_or_else(|| raw.to_owned())));
     let joined = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
     lexical_normalize(&joined)
 }
@@ -50,21 +50,6 @@ fn expand_home(raw: &str) -> Option<PathBuf> {
     let home = home_dir()?;
     let rest = rest.trim_start_matches(['/', '\\']);
     Some(if rest.is_empty() { home } else { home.join(rest) })
-}
-
-/// `/c` or `/c/...` (any drive letter) as `C:/...`; Windows only.
-fn msys_drive(raw: &str) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let rest = raw.strip_prefix('/')?;
-    let mut chars = rest.chars();
-    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
-    let tail = chars.as_str();
-    if !(tail.is_empty() || tail.starts_with('/')) {
-        return None;
-    }
-    Some(format!("{}:/{}", letter.to_ascii_uppercase(), tail.trim_start_matches('/')))
 }
 
 /// Fold `.` and `..` components lexically.
@@ -116,7 +101,7 @@ pub fn display_path(cwd: &Path, path: &Path) -> String {
     if base.is_empty() {
         return full;
     }
-    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let same = |a: &str, b: &str| dove_os::paths::same_text(a, b);
     if full.len() == base.len() && same(&full, base) {
         return ".".to_owned();
     }

@@ -44,7 +44,7 @@ use crate::{
     kit::{self, Role},
     panes::{file::FilePanel, file_icon, problems},
     project::NoticeLevel,
-    projects::{model, picker},
+    projects::picker,
     tasks::{self, Column},
     theme::{Tokens, tokens, with_alpha},
     workspace::{Workspace, notify},
@@ -636,7 +636,7 @@ impl ShellPopups {
         let sessions = agent_worktrees(cx);
         let session_of = |branch: &&branches::Branch| {
             let tree = branch.worktree.as_ref()?;
-            sessions.iter().position(|(cwd, _, _)| model::contains(tree, cwd))
+            sessions.iter().position(|(cwd, _, _)| dove_os::paths::within(tree, cwd))
         };
         let (mut agents, mine): (Vec<_>, Vec<_>) = branches.others.iter().partition(|branch| session_of(branch).is_some());
         // The latest task's branch first.
@@ -662,7 +662,7 @@ impl ShellPopups {
                 let tree = branch.worktree.clone().unwrap_or_default();
                 let (role, task) = sessions
                     .iter()
-                    .find(|(cwd, _, _)| model::contains(&tree, cwd))
+                    .find(|(cwd, _, _)| dove_os::paths::within(&tree, cwd))
                     .map(|(_, role, title)| (*role, title.clone()))
                     .unwrap_or((Role::Worker, SharedString::default()));
                 // The task's title only when the row shows it whole (25417:
@@ -743,7 +743,7 @@ impl ShellPopups {
 
     fn agent_targets(&self, cx: &App) -> Vec<Target> {
         let (needs, lines) = self.agent_rows(cx);
-        let mut targets: Vec<Target> = needs.iter().map(|need| Target::Allow(need.session.clone(), need.id.clone())).collect();
+        let mut targets: Vec<Target> = needs.iter().map(NeedRow::target).collect();
         targets.extend(lines.iter().map(|line| Target::OpenTask(line.session.clone())));
         targets.extend([Target::PauseAll, Target::OpenAgents]);
         targets
@@ -761,8 +761,9 @@ impl ShellPopups {
                     .iter()
                     .find(|agent| agent.activity.as_ref() == "needs you")
                     .map_or(Role::Ai, |agent| agent.role);
-                let title = crate::palette::request_label(role, request).into();
-                needs.push(NeedRow { session: task.session.clone(), id: request.id.clone(), role, title });
+                let title = request.paused().unwrap_or_else(|| crate::palette::request_label(role, request)).into();
+                let allows = request.waits == tasks::Waits::Permission;
+                needs.push(NeedRow { session: task.session.clone(), id: request.id.clone(), role, title, allows });
             }
             if matches!(task.column, Column::NeedsYou | Column::Working) {
                 if task.agents.is_empty() {
@@ -1102,12 +1103,24 @@ impl ShellPopups {
     }
 }
 
-/// A request the agents popup offers to allow.
+/// A request the agents popup offers to allow; a pause or a question, to
+/// open ([`tasks::offers`]).
 struct NeedRow {
     session: Entity<AgentSession>,
     id: Arc<str>,
     role: Role,
     title: SharedString,
+    allows: bool,
+}
+
+impl NeedRow {
+    fn target(&self) -> Target {
+        if self.allows { Target::Allow(self.session.clone(), self.id.clone()) } else { Target::OpenTask(self.session.clone()) }
+    }
+
+    fn answer(&self) -> &'static str {
+        if self.allows { "Allow" } else { "Open" }
+    }
 }
 
 /// An agent the agents popup lists.
@@ -1424,7 +1437,7 @@ impl ShellPopups {
                 let ix = slot;
                 slot += 1;
                 let (allow, open) = (self.this.clone(), self.this.clone());
-                let target = Target::Allow(need.session.clone(), need.id.clone());
+                let (target, answer) = (need.target(), need.answer());
                 let open_target = Target::OpenTask(need.session.clone());
                 block = block.child(
                     div()
@@ -1445,7 +1458,7 @@ impl ShellPopups {
                             div()
                                 .id(("agents-popup-allow", ix))
                                 .role(accesskit::Role::Button)
-                                .aria_label("Allow")
+                                .aria_label(answer)
                                 .aria_selected(selected == ix)
                                 .flex_none()
                                 .py(px(3.))
@@ -1462,7 +1475,7 @@ impl ShellPopups {
                                     cx.stop_propagation();
                                     let _ = allow.update(cx, |this, cx| this.run(target.clone(), window, cx));
                                 })
-                                .child("Allow"),
+                                .child(answer),
                         ),
                 );
             }

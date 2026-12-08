@@ -6,7 +6,7 @@
 //! this window"; Show flashes it.
 //!
 //! Its window lies over the driven one, takes no input and never the focus
-//! ([`super::native::input_transparent`]); it draws only while something
+//! ([`crate::desktop_dock::platform::input_transparent`]); it draws only while something
 //! moves.
 
 use std::time::{Duration, Instant};

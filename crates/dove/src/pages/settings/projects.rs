@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use dove_os::paths::same_path;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,7 +15,7 @@ use serde_json::Value;
 use super::kit;
 use crate::{
     panes::PaneDeps,
-    projects::model::{ago, same_path},
+    projects::model::ago,
     settings::{
         Settings,
         registry::{Choice, Control, Def, Page, PageDef, Setting},

@@ -1,6 +1,7 @@
 //! "While you are in another tab": a task that needs you shows a small
-//! notice in the corner, with the same buttons as its card. Open task
-//! takes you to it on the Agents board.
+//! notice in the corner, with the answers every place offers for what it
+//! waits on ([`tasks::offers`]). Open task takes you to it on the Agents
+//! board.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use crate::{
     actions::ShowAgentsView,
     agents::AgentSession,
     kit::{Btn, IconBtn, Role, role_icon},
-    tasks::{self, Answer, Column},
+    tasks::{self, Answer, Column, Does},
     theme::{tokens, with_alpha},
 };
 
@@ -69,10 +70,8 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx:
         .filter(|task| task.column == Column::NeedsYou && Some(task.session.entity_id()) != shown)
         .find(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))?;
     let session = task.session.clone();
-    // The request the task summary names (a wait that retries by itself is
-    // none), not merely its first approval.
-    let named = task.request.as_ref()?.id.clone();
-    let approval: Approval = session.read(cx).approvals().find(|approval| approval.id == named)?.clone();
+    let named = task.request.as_ref()?;
+    let approval: Approval = session.read(cx).approvals().find(|approval| approval.id == named.id)?.clone();
     let t = tokens(cx);
     let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
     let role = match &parts.agent {
@@ -80,16 +79,37 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx:
         None if task.agents.len() == 1 => task.agents[0].role,
         None => Role::Ai,
     };
-    let ask = board::ask(role.label(), &parts);
-    // A run's own pause (a server not responding, Ask me, a spend limit)
-    // has its answers in the run, where they say what they do: here only
-    // Open task, never an Allow that silently restarts something.
-    let mine = crate::flow_runs::is_mine(&approval);
-    let allow = !mine && tasks::option_for(&approval, Answer::Allow).is_some();
-    let deny = !mine && tasks::option_for(&approval, Answer::Deny).is_some();
+    let mut ask = board::ask(role.label(), &parts);
+    // A pause says what it stopped, and offers its own answers: never an
+    // Allow that a guard reads as Stop or that silently restarts a server.
+    if let Some(paused) = named.paused() {
+        ask.line = paused;
+        ask.command = None;
+    }
     let request = approval.id.clone();
-    let (open, allow_session, deny_session) = (session.clone(), session.clone(), session.clone());
-    let (allow_request, deny_request, close_request) = (request.clone(), request.clone(), request.clone());
+    let buttons: Vec<Btn> = named
+        .offers
+        .iter()
+        .filter(|offer| offer.does != Does::Open && offer.answer != Some(Answer::AlwaysAllow))
+        .map(|offer| {
+            let (session, request, offer) = (session.clone(), request.clone(), offer.clone());
+            // A permission's keep their ids (notice-allow, notice-deny).
+            let id = match (&offer.answer, &offer.does) {
+                (Some(Answer::Allow), _) => "notice-allow".to_owned(),
+                (Some(Answer::Deny), _) => "notice-deny".to_owned(),
+                (_, Does::Send(option)) => format!("notice-{option}"),
+                (_, Does::Open) => "notice-answer".to_owned(),
+            };
+            let button = Btn::new(SharedString::from(id), offer.label.clone());
+            let button = if offer.primary { button.primary() } else { button };
+            button.on_click(move |_, _, cx| {
+                tasks::offers::send(&session, &request, &offer, cx);
+            })
+        })
+        .collect();
+
+    let open = session.clone();
+    let close_request = request.clone();
     Some(
         div()
             .absolute()
@@ -162,24 +182,17 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx:
                                 .child(command),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(Btn::new("notice-open", "Open task").on_click(move |_, window, cx| open_task(open.clone(), window, cx)))
-                            .child(div().flex_1())
-                            .when(deny, |this| {
-                                this.child(Btn::new("notice-deny", "Deny").on_click(move |_, _, cx| {
-                                    tasks::answer(&deny_session, &deny_request, Answer::Deny, cx);
-                                }))
-                            })
-                            .when(allow, |this| {
-                                this.child(Btn::new("notice-allow", "Allow").primary().on_click(move |_, _, cx| {
-                                    tasks::answer(&allow_session, &allow_request, Answer::Allow, cx);
-                                }))
-                            }),
-                    ),
+                    .map(|this| {
+                        let open = Btn::new("notice-open", "Open task").on_click(move |_, window, cx| open_task(open.clone(), window, cx));
+                        if buttons.len() < 3 {
+                            return this.child(div().flex().items_center().gap(px(6.)).child(open).child(div().flex_1()).children(buttons));
+                        }
+                        // A guard's three answers fill the line, as on its card
+                        // (Stop · Change approach · Continue): Open task goes under.
+                        let mut buttons = buttons.into_iter();
+                        this.child(div().flex().items_center().gap(px(6.)).children(buttons.next()).child(div().flex_1()).children(buttons))
+                            .child(div().flex().child(open))
+                    }),
             )
             .into_any_element(),
     )

@@ -60,7 +60,7 @@ fn case_follows_the_platform() {
     h.write_file("B.rs", "");
     let found = ok(&h, json!({ "patterns": ["src/*.rs"] }));
     let order = ok(&h, json!({ "patterns": ["/*.rs"] }));
-    if cfg!(windows) {
+    if dove_os::paths::CASE_INSENSITIVE {
         assert_eq!(found, "Src/\n  Main.RS\n\n1 file");
         assert_eq!(order, "a.rs\nB.rs\n\n2 files");
     } else {

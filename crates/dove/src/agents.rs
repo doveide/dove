@@ -757,7 +757,12 @@ impl AgentSession {
         // services and builds show in terminal tabs and the Build pane, and
         // its `lsp` tool asks the editor's language servers.
         crate::lsp::serve_agents(cx);
-        let tools = vec![capture::screenshot_tool(capture), crate::panes::debug::agent::agent_tool(cx)];
+        // The screenshot tool only where this OS can capture a window (not
+        // under Wayland).
+        let mut tools = vec![crate::panes::debug::agent::agent_tool(cx)];
+        if dove_os::window::supported(dove_os::window::Op::Capture) {
+            tools.insert(0, capture::screenshot_tool(capture));
+        }
         let watch = crate::tool_watch::watch(cx);
         let started = dove_agents::native::start_watched(options, tools, watch);
         match started {

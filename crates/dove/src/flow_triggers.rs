@@ -494,11 +494,7 @@ fn gh_json(root: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
     let program = crate::panes::flow::gh::program().ok_or("GitHub's gh isn't installed")?;
     let mut command = std::process::Command::new(program);
     command.args(args).current_dir(root).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     let out = command.output().map_err(|error| error.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
@@ -621,7 +617,7 @@ fn trigger_nodes(flow: &Flow) -> impl Iterator<Item = (&NodeId, &NodeKind)> {
 
 /// `path` relative to `root` with `/` separators, when it is inside.
 fn relative(root: &Path, path: &Path) -> Option<String> {
-    if !crate::projects::model::contains(root, path) {
+    if !dove_os::paths::within(root, path) {
         return None;
     }
     let root = root.to_string_lossy().replace('\\', "/");
@@ -633,7 +629,7 @@ fn relative(root: &Path, path: &Path) -> Option<String> {
 /// A file-save trigger's glob: `*` crosses folders, so `*.rs` matches any
 /// Rust file and `src/**/*.ts` what it says.
 fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
-    globset::GlobBuilder::new(pattern.trim()).literal_separator(false).case_insensitive(cfg!(windows)).build().ok().map(|glob| glob.compile_matcher())
+    globset::GlobBuilder::new(pattern.trim()).literal_separator(false).case_insensitive(dove_os::paths::CASE_INSENSITIVE).build().ok().map(|glob| glob.compile_matcher())
 }
 
 impl Triggers {
@@ -1036,10 +1032,10 @@ mod tests {
 
     #[test]
     fn saved_files_match_the_glob_relative_to_the_project() {
-        let root = Path::new(if cfg!(windows) { r"C:\work\kestrel" } else { "/work/kestrel" });
+        let root = Path::new(if dove_os::paths::DRIVES { r"C:\work\kestrel" } else { "/work/kestrel" });
         let file = root.join("src").join("net").join("auth.rs");
         assert_eq!(relative(root, &file).as_deref(), Some("src/net/auth.rs"));
-        assert_eq!(relative(root, Path::new(if cfg!(windows) { r"C:\elsewhere\a.rs" } else { "/elsewhere/a.rs" })), None);
+        assert_eq!(relative(root, Path::new(if dove_os::paths::DRIVES { r"C:\elsewhere\a.rs" } else { "/elsewhere/a.rs" })), None);
         assert!(compile_glob("*.rs").unwrap().is_match("src/net/auth.rs"));
         assert!(compile_glob("src/**/*.rs").unwrap().is_match("src/net/auth.rs"));
         assert!(!compile_glob("docs/*.md").unwrap().is_match("src/net/auth.rs"));

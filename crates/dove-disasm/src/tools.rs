@@ -60,29 +60,26 @@ pub fn rescan() {
     cache().lock().unwrap().clear();
 }
 
-fn exe(name: &str) -> String {
-    format!("{name}{}", std::env::consts::EXE_SUFFIX)
-}
-
 fn search(name: &str) -> Option<PathBuf> {
-    if let Some(path) = dove_build::which(name) {
+    if let Some(path) = dove_os::paths::find_program(name) {
         return Some(path);
     }
     // Distributions install versioned names (llvm-objdump-19).
-    if !cfg!(windows) {
-        for version in (10..=30).rev() {
-            if let Some(path) = dove_build::which(&format!("{name}-{version}")) {
-                return Some(path);
-            }
+    for version in (10..=30).rev() {
+        if let Some(path) = dove_os::paths::find_program(&format!("{name}-{version}")) {
+            return Some(path);
         }
     }
     install_dirs()
         .into_iter()
-        .map(|dir| dir.join(exe(name)))
+        .map(|dir| dir.join(dove_os::paths::exe(name)))
         .find(|path| path.is_file())
 }
 
-/// Folders that hold LLVM tools outside `PATH`, in the order to try them.
+/// Folders that hold LLVM tools outside `PATH`, in the order to try them:
+/// rustup's `llvm-tools`, then wherever each system puts LLVM (Program
+/// Files and Visual Studio's component, Homebrew's and Xcode's,
+/// `/usr/lib/llvm-*`).
 fn install_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     // rustup's `llvm-tools` component.
@@ -90,54 +87,45 @@ fn install_dirs() -> Vec<PathBuf> {
         && let Ok(entries) = std::fs::read_dir(sysroot.join("lib").join("rustlib")) {
             for entry in entries.flatten() {
                 let bin = entry.path().join("bin");
-                if bin.join(exe("llvm-objdump")).is_file() {
+                if bin.join(dove_os::paths::exe("llvm-objdump")).is_file() {
                     dirs.push(bin);
                 }
             }
         }
-    if cfg!(windows) {
-        let arch = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-            let Some(root) = std::env::var_os(var).map(PathBuf::from) else {
-                continue;
-            };
-            dirs.push(root.join("LLVM").join("bin"));
-            // Visual Studio's clang/LLVM component, newest version first.
-            let studio = root.join("Microsoft Visual Studio");
-            let mut found = Vec::new();
-            for version in read_dirs(&studio) {
-                for edition in read_dirs(&version) {
-                    let bin = edition.join("VC").join("Tools").join("Llvm").join(arch).join("bin");
-                    if bin.is_dir() {
-                        found.push(bin);
-                    }
+    let arch = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
+    for root in dove_os::paths::app_roots() {
+        dirs.push(root.join("LLVM").join("bin"));
+        // Visual Studio's clang/LLVM component, newest version first.
+        let studio = root.join("Microsoft Visual Studio");
+        let mut found = Vec::new();
+        for version in read_dirs(&studio) {
+            for edition in read_dirs(&version) {
+                let bin = edition.join("VC").join("Tools").join("Llvm").join(arch).join("bin");
+                if bin.is_dir() {
+                    found.push(bin);
                 }
             }
-            found.sort();
-            found.reverse();
-            dirs.extend(found);
         }
-    } else if cfg!(target_os = "macos") {
-        dirs.push(PathBuf::from("/opt/homebrew/opt/llvm/bin"));
-        dirs.push(PathBuf::from("/usr/local/opt/llvm/bin"));
-        if let Ok(output) = process::run(
-            process::hidden("xcrun").args(["--find", "llvm-objdump"]),
-            None,
-            &Cancel::new(),
-        ) && output.success
-            && let Some(dir) = Path::new(output.stdout.trim()).parent()
-        {
-            dirs.push(dir.to_path_buf());
-        }
-    } else {
-        let mut found: Vec<PathBuf> = read_dirs(Path::new("/usr/lib"))
-            .into_iter()
-            .filter(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("llvm-")))
-            .map(|dir| dir.join("bin"))
-            .collect();
-        found.sort_by_key(|dir| std::cmp::Reverse(llvm_version(dir)));
+        found.sort();
+        found.reverse();
         dirs.extend(found);
     }
+    dirs.push(PathBuf::from("/opt/homebrew/opt/llvm/bin"));
+    dirs.push(PathBuf::from("/usr/local/opt/llvm/bin"));
+    if let Some(xcrun) = dove_os::paths::which("xcrun")
+        && let Ok(output) = process::run(process::hidden(&xcrun).args(["--find", "llvm-objdump"]), None, &Cancel::new())
+        && output.success
+        && let Some(dir) = Path::new(output.stdout.trim()).parent()
+    {
+        dirs.push(dir.to_path_buf());
+    }
+    let mut found: Vec<PathBuf> = read_dirs(Path::new("/usr/lib"))
+        .into_iter()
+        .filter(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().starts_with("llvm-")))
+        .map(|dir| dir.join("bin"))
+        .collect();
+    found.sort_by_key(|dir| std::cmp::Reverse(llvm_version(dir)));
+    dirs.extend(found);
     dirs
 }
 
@@ -163,7 +151,7 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
 
 /// rustc's sysroot, where rustup's `llvm-tools` component installs.
 static SYSROOT: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-    let rustc = dove_build::which("rustc")?;
+    let rustc = dove_os::paths::find_program("rustc")?;
     let output = process::run(
         process::hidden(rustc).args(["--print", "sysroot"]),
         None,
@@ -188,16 +176,20 @@ pub struct InstallPlan {
     pub what: &'static str,
 }
 
+/// LLVM as each package manager names it.
+const LLVM: dove_os::open::Package =
+    dove_os::open::Package { name: "LLVM", winget: "LLVM.LLVM", brew: "llvm", apt: "llvm", dnf: "llvm", pacman: "llvm", zypper: "llvm" };
+
 /// A way to install `missing`: rustup's `llvm-tools` when only the
 /// disassembler is missing (it has no llvm-mca), else the full LLVM through
-/// winget on Windows or Homebrew on macOS. `None` when no package manager
-/// can do it without a password (Linux distributions need `sudo`).
+/// the package manager (winget, Homebrew). `None` when none can do it
+/// without a password (Linux distributions need `sudo`).
 pub fn install_plan(missing: &[Tool]) -> Option<InstallPlan> {
     if missing.is_empty() {
         return None;
     }
     let needs_full = missing.iter().any(|tool| *tool != Tool::Objdump);
-    if !needs_full && let Some(rustup) = dove_build::which("rustup") {
+    if !needs_full && let Some(rustup) = dove_os::paths::find_program("rustup") {
         return Some(InstallPlan {
             program: rustup,
             args: vec!["component".into(), "add".into(), "llvm-tools".into()],
@@ -205,46 +197,15 @@ pub fn install_plan(missing: &[Tool]) -> Option<InstallPlan> {
             what: "LLVM tools",
         });
     }
-    if cfg!(windows)
-        && let Some(winget) = dove_build::which("winget")
-    {
-        let args: Vec<String> = [
-            "install",
-            "--id",
-            "LLVM.LLVM",
-            "-e",
-            "--silent",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-        ]
-        .map(String::from)
-        .to_vec();
-        return Some(InstallPlan {
-            display: format!("winget {}", args.join(" ")),
-            program: winget,
-            args,
-            what: "LLVM",
-        });
-    }
-    if cfg!(target_os = "macos")
-        && let Some(brew) = dove_build::which("brew")
-    {
-        return Some(InstallPlan {
-            program: brew,
-            args: vec!["install".into(), "llvm".into()],
-            display: "brew install llvm".into(),
-            what: "LLVM",
-        });
-    }
-    None
+    let install = dove_os::open::install_command(&LLVM, true).filter(|install| !install.needs_password())?;
+    Some(InstallPlan { display: install.to_string(), program: install.program, args: install.args, what: "LLVM" })
 }
 
 /// What to tell the user when [`install_plan`] has nothing.
-pub fn manual_install_hint() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "Install LLVM with your package manager (for example `sudo apt install llvm`)"
-    } else {
-        "Install LLVM from https://releases.llvm.org"
+pub fn manual_install_hint() -> String {
+    match dove_os::open::install_command(&LLVM, true) {
+        Some(install) => format!("Install LLVM with `{install}`"),
+        None => "Install LLVM from https://releases.llvm.org".to_owned(),
     }
 }
 

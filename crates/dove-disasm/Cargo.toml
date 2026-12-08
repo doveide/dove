@@ -7,7 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-dove-build.workspace = true
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 object = { version = "0.37", default-features = false, features = ["read", "std", "compression"] }

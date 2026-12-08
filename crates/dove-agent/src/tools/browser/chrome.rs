@@ -15,10 +15,10 @@ use std::{
 };
 
 use dove_llm::{AbortSignal, Json};
+use dove_os::process::ProcessTree;
 use serde_json::json;
 
 use super::cdp::Cdp;
-use crate::tools::bash::tree::ProcessTree;
 
 /// One DevTools call's limit, unless the op says otherwise.
 pub(super) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -122,39 +122,22 @@ pub(super) fn find_browser() -> Option<PathBuf> {
     candidates().into_iter().find(|path| path.is_file())
 }
 
-#[cfg(windows)]
+/// Chrome, Edge and Chromium as installed apps (below Program Files or
+/// `%LOCALAPPDATA%`, in `/Applications`), then on `PATH` (Linux packages).
 fn candidates() -> Vec<PathBuf> {
-    let roots: Vec<PathBuf> =
-        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
-    let mut found = Vec::new();
-    for suffix in
-        ["Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe", "Chromium/Application/chrome.exe"]
-    {
-        found.extend(roots.iter().map(|root| root.join(suffix)));
-    }
+    const INSTALLED: [&str; 6] = [
+        "Google/Chrome/Application/chrome.exe",
+        "Google Chrome.app/Contents/MacOS/Google Chrome",
+        "Microsoft/Edge/Application/msedge.exe",
+        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "Chromium/Application/chrome.exe",
+        "Chromium.app/Contents/MacOS/Chromium",
+    ];
+    const ON_PATH: [&str; 6] = ["google-chrome", "google-chrome-stable", "microsoft-edge", "microsoft-edge-stable", "chromium", "chromium-browser"];
+    let roots = dove_os::paths::app_roots();
+    let mut found: Vec<PathBuf> = INSTALLED.iter().flat_map(|suffix| roots.iter().map(move |root| root.join(suffix))).collect();
+    found.extend(ON_PATH.iter().filter_map(|name| dove_os::paths::which(name)));
     found
-}
-
-#[cfg(target_os = "macos")]
-fn candidates() -> Vec<PathBuf> {
-    [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    ]
-    .iter()
-    .map(PathBuf::from)
-    .collect()
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn candidates() -> Vec<PathBuf> {
-    let Some(path) = std::env::var_os("PATH") else { return Vec::new() };
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    ["google-chrome", "google-chrome-stable", "microsoft-edge", "microsoft-edge-stable", "chromium", "chromium-browser"]
-        .iter()
-        .flat_map(|name| dirs.iter().map(move |dir| dir.join(name)))
-        .collect()
 }
 
 /// `DevToolsActivePort`: the port, then the browser's WebSocket path.
@@ -198,38 +181,11 @@ fn sweep_stale_profiles() {
         if let Some(pid) = owner
             && pid != std::process::id()
             && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            && !process_alive(pid)
+            && !dove_os::process::alive(pid)
         {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
-}
-
-/// Whether `pid` runs; `true` when that can't be told (keep the profile).
-#[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE},
-        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
-    // SAFETY: querying and closing a handle we opened.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return GetLastError() != ERROR_INVALID_PARAMETER;
-        }
-        let mut code = 0u32;
-        let queried = GetExitCodeProcess(handle, &mut code);
-        CloseHandle(handle);
-        queried == 0 || code == STILL_ACTIVE as u32
-    }
-}
-
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return false };
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
 }
 
 /// Start a browser with a fresh profile, headless unless `headed`.
@@ -269,16 +225,7 @@ fn start(exe: &Path, profile: PathBuf, headed: bool, abort: &AbortSignal) -> Res
         command.arg(position);
     }
     command.arg("about:blank").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::tools::bash::tree::CREATION_FLAGS);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
+    ProcessTree::prepare(&mut command);
     // The port file of an earlier run of this profile is stale.
     let port_file = profile.join("DevToolsActivePort");
     let _ = fs::remove_file(&port_file);
@@ -547,7 +494,5 @@ mod tests {
         assert_eq!(profile_owner("dove-browser-live"), None);
         assert_eq!(profile_owner("dove-browser-url-123"), None);
         assert_eq!(profile_owner("dove-browser-12-x"), None);
-        assert!(process_alive(std::process::id()));
-        assert!(!process_alive(4_000_000_000), "no such process");
     }
 }

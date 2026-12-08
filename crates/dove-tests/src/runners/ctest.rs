@@ -144,9 +144,9 @@ fn native_target(test: ListedTest, build: &Path) -> Result<DebugTarget, String> 
 
 /// `ctest`: on `PATH`, or next to `cmake`.
 fn find_ctest() -> Option<PathBuf> {
-    dove_build::which("ctest").or_else(|| {
-        let cmake = dove_build::which("cmake")?;
-        let ctest = cmake.with_file_name(if cfg!(windows) { "ctest.exe" } else { "ctest" });
+    dove_os::paths::find_program("ctest").or_else(|| {
+        let cmake = dove_os::paths::find_program("cmake")?;
+        let ctest = cmake.with_file_name(dove_os::paths::exe("ctest"));
         ctest.is_file().then_some(ctest)
     })
 }

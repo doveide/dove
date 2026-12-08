@@ -124,7 +124,7 @@ fn real_case(abs: &Path) -> PathBuf {
 }
 
 fn same_key(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) { util::slash(a).eq_ignore_ascii_case(&util::slash(b)) } else { a == b }
+    dove_os::paths::same_text(util::slash(a), util::slash(b))
 }
 
 /// Group the entries' changes by file, in the order files first appear.

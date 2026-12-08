@@ -20,10 +20,11 @@ use gpui_kit::*;
 use crate::{
     actions::*,
     panes::debug::{RestartDebugging, ShowDebug, StartDebugging, StopDebugging, ToggleBreakpoint},
+    project::NoticeLevel,
     projects::ProjectSwitcher,
 };
 
-actions!(dove, [About, Quit]);
+actions!(dove, [About, Quit, InstallCommand]);
 
 /// Whether the window draws the menus itself: not where the system has a
 /// menu bar for them.
@@ -42,6 +43,7 @@ pub fn install(cx: &mut App) {
             drop(window.prompt(PromptLevel::Info, "dove", Some(&detail), &["OK"], cx));
         })
     });
+    cx.on_action(|_: &InstallCommand, cx| install_command(cx));
     #[cfg(target_os = "macos")]
     macos::bind(cx);
     // The dove mark's menu reads them from gpui-component.
@@ -68,7 +70,11 @@ fn menus() -> Vec<Menu> {
             Item::separator(),
             Item::action("Exit", Quit),
         ]);
-        help.extend([Item::separator(), Item::action("About dove", About)]);
+        help.extend([
+            Item::separator(),
+            Item::action("Install \"dove\" Command…", InstallCommand),
+            Item::action("About dove", About),
+        ]);
     }
     let mut menus = vec![
         Menu::new("File").items(file),
@@ -253,6 +259,45 @@ fn item(
     }
 }
 
+/// Put the `dove` command where new terminals find it
+/// ([`dove_os::cli::install`]) and say how that went.
+fn install_command(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        // Off the main thread: macOS may wait on the password prompt.
+        let result = cx.background_executor().spawn(async { dove_os::cli::install("dove") }).await;
+        let (level, text) = match result {
+            // The password prompt was cancelled: nothing to say.
+            Ok(None) => return,
+            Ok(Some(installed)) if installed.on_path => (
+                NoticeLevel::Success,
+                format!("Installed the dove command ({}): run `dove .` in a new terminal", installed.at.display()),
+            ),
+            Ok(Some(installed)) => (
+                NoticeLevel::Success,
+                format!(
+                    "Installed the dove command ({}). Add {} to your PATH (most systems do at the next login), then run `dove .` in a terminal",
+                    installed.at.display(),
+                    installed.at.parent().unwrap_or(&installed.at).display(),
+                ),
+            ),
+            Err(err) => (NoticeLevel::Error, format!("Couldn't install the dove command: {err}")),
+        };
+        cx.update(|cx| notify(cx, level, text));
+    })
+    .detach();
+}
+
+/// Toast `text` on the active project window, else on the first one: the
+/// password prompt may have taken the focus. Never on the desktop dock's
+/// or another helper window. (A native alert doesn't show in dove.)
+fn notify(cx: &mut App, level: NoticeLevel, text: String) {
+    let projects = crate::projects::project_windows(cx);
+    let window = cx.active_window().filter(|window| projects.contains(window)).or_else(|| projects.first().copied());
+    if let Some(window) = window {
+        window.update(cx, |_, window, cx| crate::workspace::notify(window, cx, level, text)).ok();
+    }
+}
+
 /// Run `f` on the focused dove window, if there is one.
 fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
     if let Some(window) = cx.active_window() {
@@ -267,11 +312,10 @@ fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
 mod macos {
     use gpui_kit::*;
 
-    use super::{About, Quit, with_active_window};
+    use super::{About, InstallCommand, Quit, with_active_window};
     use crate::actions::{CloseWindow, OpenSettings};
-    use crate::project::NoticeLevel;
 
-    actions!(dove, [InstallCommand, Hide, HideOthers, ShowAll, Minimize, Zoom]);
+    actions!(dove, [Hide, HideOthers, ShowAll, Minimize, Zoom]);
 
     pub fn bind(cx: &mut App) {
         cx.bind_keys([
@@ -285,23 +329,6 @@ mod macos {
         cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
         cx.on_action(|_: &Minimize, cx| with_active_window(cx, |window, _| window.minimize_window()));
         cx.on_action(|_: &Zoom, cx| with_active_window(cx, |window, _| window.zoom_window()));
-        cx.on_action(|_: &InstallCommand, cx| {
-            cx.spawn(async move |cx| {
-                // Off the main thread: it may wait on the password prompt.
-                let result = cx.background_executor().spawn(async { crate::cli::install_command() }).await;
-                let (level, text) = match result {
-                    // The password prompt was cancelled: nothing to say.
-                    Ok(false) => return,
-                    Ok(true) => (
-                        NoticeLevel::Success,
-                        format!("Installed the dove command ({}): run `dove .` in a terminal", crate::cli::COMMAND_LINK),
-                    ),
-                    Err(err) => (NoticeLevel::Error, format!("Couldn't install the dove command: {err:#}")),
-                };
-                cx.update(|cx| notify(cx, level, text));
-            })
-            .detach();
-        });
     }
 
     pub fn app_menu() -> Menu {
@@ -329,16 +356,5 @@ mod macos {
             MenuItem::separator(),
             MenuItem::action("Close Window", CloseWindow),
         ])
-    }
-
-    /// Toast `text` on the active project window, else on the first one: the
-    /// password prompt may have taken the focus. Never on the desktop dock's
-    /// or another helper window. (A native alert doesn't show in dove.)
-    fn notify(cx: &mut App, level: NoticeLevel, text: String) {
-        let projects = crate::projects::project_windows(cx);
-        let window = cx.active_window().filter(|window| projects.contains(window)).or_else(|| projects.first().copied());
-        if let Some(window) = window {
-            window.update(cx, |_, window, cx| crate::workspace::notify(window, cx, level, text)).ok();
-        }
     }
 }

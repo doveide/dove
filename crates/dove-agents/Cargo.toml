@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# How the file system compares paths (Claude Code's project keys).
+dove-os.workspace = true
 dove-agent-model.workspace = true
 dove-agent.workspace = true
 # Flock flows: resolving a session's flow from the user's flows (and `flock --flow`).

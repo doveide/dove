@@ -158,7 +158,7 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 fn key(path: &Path) -> String {
     let text = path.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    if cfg!(windows) { text.replace('/', "\\").to_lowercase() } else { text.to_owned() }
+    dove_os::paths::path_key(Path::new(text)).to_string_lossy().into_owned()
 }
 
 impl Standalone {
@@ -559,8 +559,8 @@ mod tests {
         let set = tool.breakpoints();
         assert_eq!(set.len(), 2);
         assert_eq!(set[0].condition.as_deref(), Some("i == 2"));
-        assert_eq!(tool.clear_breakpoints(Some(Path::new("C:\\X\\MAIN.CPP")), Some(9)), usize::from(cfg!(windows)));
-        assert_eq!(tool.clear_breakpoints(None, None), if cfg!(windows) { 1 } else { 2 });
+        assert_eq!(tool.clear_breakpoints(Some(Path::new("C:\\X\\MAIN.CPP")), Some(9)), usize::from(dove_os::paths::CASE_INSENSITIVE));
+        assert_eq!(tool.clear_breakpoints(None, None), if dove_os::paths::CASE_INSENSITIVE { 1 } else { 2 });
         assert!(tool.breakpoints().is_empty());
     }
 }

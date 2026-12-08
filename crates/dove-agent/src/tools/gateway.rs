@@ -472,7 +472,7 @@ mod tests {
         let (direct, gateway) = lead();
         assert_eq!(names(&direct), ["read", "write", "edit", "bash", "search", "files", "plan", "ask", "task", "tools", "tool"]);
         let mut expected = vec!["show_image", "lsp", "browser", "web", "service", "build"];
-        if cfg!(windows) {
+        if dove_os::desktop::supported() {
             expected.push("computer");
         }
         assert_eq!(gateway.names(), expected);

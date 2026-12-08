@@ -149,12 +149,7 @@ pub fn diff_texts(old: &str, new: &str, old_name: &str, new_name: &str) -> Optio
     // `--no-index` exits 1 when the files differ: read its output either way.
     let mut command = std::process::Command::new("git");
     command.args(["diff", "--no-index", "--no-color", "-U4"]).arg(&a).arg(&b).current_dir(&dir);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let out = command.output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let _ = std::fs::remove_file(&a);

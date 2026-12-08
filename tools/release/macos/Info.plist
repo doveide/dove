@@ -34,5 +34,18 @@
 	<!-- Push-to-talk (dove-voice). Without it macOS ends dove when the microphone opens. -->
 	<key>NSMicrophoneUsageDescription</key>
 	<string>dove listens while you hold push-to-talk and turns your speech into text on this Mac.</string>
+	<!-- Z.AI's sign-in redirect (zcode://): the system hands it to the running dove,
+	     which passes it to the waiting login (dove-os ipc::scheme). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>io.github.doveide.dove.oauth</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>zcode</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

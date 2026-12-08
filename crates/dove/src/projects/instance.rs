@@ -1,6 +1,6 @@
 //! One dove per user, as VS Code does: a launch while dove runs hands its
-//! folder (or a bare "show yourself") to the running instance over a named
-//! pipe (a Unix socket off Windows) and exits; the running one opens the
+//! folder (or a bare "show yourself") to the running instance over the
+//! user's `dove-instance` endpoint (`dove_os::ipc`) and exits; the running one opens the
 //! folder as a project, or shows it when it is open, and comes to the front.
 //!
 //! `--new-instance` (implied by `DOVE_AUTOMATION=1`, which the automation
@@ -14,6 +14,8 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+
+use dove_os::ipc::{Endpoint, Stream};
 
 use gpui_kit::*;
 
@@ -123,20 +125,8 @@ impl Request {
 }
 
 /// The user's instance endpoint.
-#[cfg(windows)]
-fn endpoint() -> String {
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let user: String = user.chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-    format!(r"\\.\pipe\dove-instance-{user}")
-}
-
-#[cfg(not(windows))]
-fn endpoint() -> PathBuf {
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let user = std::env::var("USER").unwrap_or_default();
-    dir.join(format!("dove-instance-{user}.sock"))
+fn endpoint() -> Endpoint {
+    Endpoint::for_user("dove-instance")
 }
 
 /// Hand `request` to the running instance. True when one took it (this
@@ -160,29 +150,10 @@ pub fn hand_off(request: &Request) -> bool {
     wait.recv_timeout(ACK_TIMEOUT).unwrap_or(true)
 }
 
-#[cfg(windows)]
-type Stream = std::fs::File;
-#[cfg(not(windows))]
-type Stream = std::os::unix::net::UnixStream;
-
-#[cfg(windows)]
+/// The running instance, when there is one. Every pipe instance serving
+/// another launch: wait a second for one.
 fn connect() -> Option<Stream> {
-    /// Every instance of the pipe is serving another launch.
-    const ERROR_PIPE_BUSY: i32 = 231;
-    let name = endpoint();
-    for _ in 0..40 {
-        match std::fs::OpenOptions::new().read(true).write(true).open(&name) {
-            Ok(file) => return Some(file),
-            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return None,
-        }
-    }
-    None
-}
-
-#[cfg(not(windows))]
-fn connect() -> Option<Stream> {
-    std::os::unix::net::UnixStream::connect(endpoint()).ok()
+    endpoint().connect(Duration::from_secs(1)).ok()
 }
 
 /// Serve the instance endpoint: each request opens its folder in (or shows)
@@ -236,53 +207,31 @@ fn take(request: Request, cx: &mut App) -> bool {
     false
 }
 
-/// Read one request per connection; a fresh pipe instance is up before a
-/// connection is handled, so launches never find the name missing.
-#[cfg(windows)]
+/// Read one request per connection, each on a thread of its own.
 fn listen(requests: &smol::channel::Sender<(Request, Stream)>) {
-    let name = endpoint();
-    let mut first = true;
-    loop {
-        match crate::automation::pipe::accept(&name, first) {
-            Ok(file) => {
-                first = false;
-                let requests = requests.clone();
-                let _ = std::thread::Builder::new()
-                    .name("dove-instance-client".into())
-                    .spawn(move || read_request(file, &requests));
-            }
-            Err(err) => {
-                // Another dove owns the name (two launched at once): this
-                // one runs on its own.
-                log::warn!("dove instance pipe {name}: {err}");
-                if first {
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn listen(requests: &smol::channel::Sender<(Request, Stream)>) {
-    let path = endpoint();
-    // A socket left by a dove that crashed: nobody answers on it.
-    if std::os::unix::net::UnixStream::connect(&path).is_err() {
-        let _ = std::fs::remove_file(&path);
-    }
-    let listener = match std::os::unix::net::UnixListener::bind(&path) {
+    let endpoint = endpoint();
+    let mut listener = match endpoint.listen() {
         Ok(listener) => listener,
         Err(err) => {
-            log::warn!("dove instance socket {}: {err}", path.display());
+            // Another dove owns the name (two launched at once): this one
+            // runs on its own.
+            log::warn!("dove instance endpoint {}: {err}", endpoint.path().display());
             return;
         }
     };
-    for stream in listener.incoming().flatten() {
-        let requests = requests.clone();
-        let _ = std::thread::Builder::new()
-            .name("dove-instance-client".into())
-            .spawn(move || read_request(stream, &requests));
+    loop {
+        match listener.accept() {
+            Ok(stream) => {
+                let requests = requests.clone();
+                let _ = std::thread::Builder::new()
+                    .name("dove-instance-client".into())
+                    .spawn(move || read_request(stream, &requests));
+            }
+            Err(err) => {
+                log::warn!("dove instance endpoint {}: {err}", endpoint.path().display());
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
     }
 }
 

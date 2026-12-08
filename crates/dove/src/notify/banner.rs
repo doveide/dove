@@ -65,7 +65,9 @@ pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
     let spending = kind == super::Kind::Spending;
     let shared = kind == super::Kind::SharedFlow;
     let bare = spending || shared;
-    let action = entry.notice.actions.iter().position(|action| action.label.as_ref() != "Deny");
+    // Its one button: the main answer (Allow, a pause's Continue), else the
+    // first that isn't Deny.
+    let action = entry.notice.actions.iter().position(|action| action.primary).or_else(|| entry.notice.actions.iter().position(|action| action.label.as_ref() != "Deny"));
     let label = action.and_then(|ix| entry.notice.actions.get(ix)).map(|action| (action.label.clone(), action.primary));
     let sub = entry.notice.note.clone().unwrap_or_else(|| entry.notice.detail.clone());
     Some(

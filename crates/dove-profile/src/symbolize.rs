@@ -22,26 +22,12 @@ use crate::model::{Builder, Profile};
 /// Binaries bigger than this are not read for their image base.
 const MAX_BINARY: u64 = 1 << 30;
 
-/// Where `llvm-symbolizer` is: on `PATH`, or where LLVM installs.
+/// Where `llvm-symbolizer` is: on `PATH` or where LLVM installs, under its
+/// own name or a distribution's versioned one (`llvm-symbolizer-19`).
 pub fn find_symbolizer() -> Option<PathBuf> {
-    if let Some(path) = dove_build::which("llvm-symbolizer") {
-        return Some(path);
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(dir) = std::env::var_os(var) {
-                candidates.push(PathBuf::from(dir).join("LLVM").join("bin").join("llvm-symbolizer.exe"));
-            }
-        }
-    } else {
-        candidates.push(PathBuf::from("/opt/homebrew/opt/llvm/bin/llvm-symbolizer"));
-        candidates.push(PathBuf::from("/usr/local/opt/llvm/bin/llvm-symbolizer"));
-        for version in (14..=24).rev() {
-            candidates.push(PathBuf::from(format!("/usr/bin/llvm-symbolizer-{version}")));
-        }
-    }
-    candidates.into_iter().find(|path| path.is_file())
+    std::iter::once("llvm-symbolizer".to_owned())
+        .chain((14..=24).rev().map(|version| format!("llvm-symbolizer-{version}")))
+        .find_map(|name| dove_os::paths::find_program(&name))
 }
 
 /// System libraries: their debug info is not on disk, and nobody opens
@@ -99,11 +85,7 @@ pub fn symbolize(symbolizer: &Path, binary: &Path, addresses: &[u64]) -> std::io
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     let input: String = addresses.iter().map(|address| format!("0x{address:x}\n")).collect();

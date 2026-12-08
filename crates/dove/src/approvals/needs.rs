@@ -2,10 +2,11 @@
 //! opens them all, across tasks — who asks in which task and since when,
 //! what, and Open / Deny / Allow once (Delete, Install, Push…) to answer
 //! without switching tasks. A task that waits on you with no request card
-//! (a guard's pause, a question in its chat) gets an Open row, so the
+//! (a guard's pause, a paused tool, a question in its chat) gets an Open
+//! row, with the pause's own answers ([`crate::tasks::offers`]), so the
 //! popover lists as many rows as the status bar counts ([`cards_or_one`]).
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use dove_agents::{Approval, RequestKind};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -16,7 +17,7 @@ use super::{ago, asker, short};
 use crate::{
     agents::{AgentSession, AgentStore},
     kit::{Role, dot, role_icon},
-    tasks::{Column, TaskSummary},
+    tasks::{Answer, Column, Does, Offer, TaskSummary},
     theme::tokens,
 };
 
@@ -168,62 +169,91 @@ pub fn render_needs(cx: &App) -> AnyElement {
     }
     for (ix, task) in others.into_iter().enumerate() {
         let role = task.agents.iter().find(|agent| agent.needs_you).map_or(Role::Ai, |agent| agent.role);
-        // A guard's pause says what it stopped ("Paused: same failing
-        // command ×3"); a question waits in the chat.
+        // A pause says what it stopped ("Paused: same failing command
+        // ×3"); a question waits in the chat.
         let what = match &task.request {
-            Some(request) => match guard_pause(&request.title) {
-                Some(what) => format!("Paused: {what}"),
-                None => crate::palette::request_label(role, request),
-            },
+            Some(request) => request.paused().unwrap_or_else(|| crate::palette::request_label(role, request)),
             None => "Waiting for your answer".to_owned(),
         };
+        // A pause's own answers (Stop · Change approach · Continue), as
+        // every place offers them; anything else is answered in the task.
+        let answers: Vec<(Arc<str>, Offer)> = task
+            .request
+            .iter()
+            .flat_map(|request| request.offers.iter().filter(|offer| offer.does != Does::Open && offer.answer != Some(Answer::AlwaysAllow)).map(|offer| (request.id.clone(), offer.clone())))
+            .collect();
         let since = ago(task.last_activity.elapsed());
         let last = first_other + ix + 1 == count;
         let show = task.session.clone();
         let hover = t.veil(0x0d);
-        card = card.child(
-            h_flex()
-                .w_full()
-                .gap(px(6.))
-                .py(px(9.))
-                .px(px(10.))
-                .when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)))
-                .child(role_icon(role, if role == Role::Worker { 13. } else { 15. }, &t))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(2.))
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(role.label()))
-                                .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(task.title.clone()))
-                                .child(div().flex_1())
-                                .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(since)),
-                        )
-                        .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("needs-open-task-{}", task.session.entity_id())))
-                        .flex_none()
-                        .py(px(3.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(t.veil(0x24))
-                        .text_size(px(12.))
-                        .line_height(px(15.))
-                        .text_color(t.text)
-                        .cursor_pointer()
-                        .hover(move |this| this.bg(hover))
-                        .child("Open")
-                        .on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx)),
-                ),
-        );
+        let open = div()
+            .id(SharedString::from(format!("needs-open-task-{}", task.session.entity_id())))
+            .flex_none()
+            .py(px(3.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.veil(0x24))
+            .text_size(px(12.))
+            .line_height(px(15.))
+            .text_color(t.text)
+            .cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .child("Open")
+            .on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx));
+        let head = h_flex()
+            .w_full()
+            .gap(px(6.))
+            .child(role_icon(role, if role == Role::Worker { 13. } else { 15. }, &t))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(div().flex_none().text_size(px(12.)).line_height(px(15.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(role.label()))
+                            .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(task.title.clone()))
+                            .child(div().flex_1())
+                            .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(since)),
+                    )
+                    .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
+            );
+        let row = div().flex().flex_col().gap(px(6.)).py(px(9.)).px(px(10.)).when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)));
+        card = card.child(if answers.is_empty() {
+            row.child(head.child(open))
+        } else {
+            let entity = task.session.entity_id();
+            let buttons = answers.into_iter().map(|(approval, offer)| {
+                let session = task.session.clone();
+                let slug = match &offer.does {
+                    Does::Send(option) => option.to_string(),
+                    Does::Open => String::new(),
+                };
+                let answer = div()
+                    .id(SharedString::from(format!("needs-answer-{entity}-{slug}")))
+                    .flex_none()
+                    .py(px(3.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .line_height(px(15.))
+                    .cursor_pointer()
+                    .child(offer.label.clone());
+                let answer = if offer.primary {
+                    answer.bg(t.primary).font_weight(FontWeight::SEMIBOLD).text_color(t.on_primary).hover(|this| this.opacity(0.88))
+                } else {
+                    answer.border_1().border_color(t.veil(0x24)).text_color(t.text).hover(move |this| this.bg(hover))
+                };
+                answer.on_click(move |_, _, cx| {
+                    crate::tasks::offers::send(&session, &approval, &offer, cx);
+                })
+            });
+            row.child(head).child(h_flex().w_full().gap(px(6.)).child(div().flex_1()).child(open).children(buttons))
+        });
     }
     card.into_any_element()
 }

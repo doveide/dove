@@ -1,0 +1,36 @@
+use std::path::{Path, PathBuf};
+
+use super::{Shell, WslDistro};
+
+pub(super) fn list() -> Vec<Shell> {
+    super::unix_list(&std::fs::read_to_string("/etc/shells").unwrap_or_default())
+}
+
+pub(super) fn default() -> Shell {
+    super::unix_default()
+}
+
+pub(super) fn bash() -> Option<PathBuf> {
+    Some(super::unix_bash())
+}
+
+/// Windows PowerShell exists only on Windows.
+pub(super) fn windows_powershell() -> Option<PathBuf> {
+    None
+}
+
+pub(super) fn powershell_history(home: &Path) -> Option<PathBuf> {
+    Some(super::unix_powershell_history(home))
+}
+
+/// A desktop session starts apps with the user's environment already.
+pub(super) fn adopt_login_env() {}
+
+/// WSL exists only on Windows.
+pub(super) fn wsl_distros() -> Vec<WslDistro> {
+    Vec::new()
+}
+
+pub(super) fn wsl_home(_distro: &str) -> Option<String> {
+    None
+}

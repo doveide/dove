@@ -324,11 +324,7 @@ fn disk_blob(path: &Path, budget: &mut Budget<'_>) -> io::Result<Option<Blob>> {
     if metadata.is_symlink() {
         let target = fs::read_link(path)?;
         let target = target.to_string_lossy();
-        let target = if cfg!(windows) {
-            target.replace('\\', "/")
-        } else {
-            target.into_owned()
-        };
+        let target = dove_os::paths::forward_slashes(&target);
         return Ok(Some(budget.blob(target.as_bytes())));
     }
     if !metadata.is_file() {

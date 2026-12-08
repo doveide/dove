@@ -202,15 +202,11 @@ impl Persisted {
 }
 
 /// How paths are told apart: adapters report the same file with other
-/// slashes, case (Windows) or a `\\?\` prefix.
+/// slashes, case (where the file system ignores it) or a `\\?\` prefix.
 pub fn path_key(path: &Path) -> String {
     let text = path.to_string_lossy();
     let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    if cfg!(windows) {
-        text.replace('/', "\\").to_lowercase()
-    } else {
-        text.to_owned()
-    }
+    dove_os::paths::path_key(Path::new(text)).to_string_lossy().into_owned()
 }
 
 /// How a value is coloured: by what it looks like, since adapters give

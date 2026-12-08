@@ -156,18 +156,13 @@ fn git_command(git: &Path) -> Command {
         // Never wait on a terminal prompt for credentials.
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // CREATE_NO_WINDOW: no console flashes from the IDE.
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     command
 }
 
 /// Run the clone, reporting each progress line, then how it ended.
 fn run(url: &str, dest: &Path, full: bool, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) {
-    let git = crate::toolchains::find_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    let git = dove_os::paths::find_program("git").unwrap_or_else(|| PathBuf::from("git"));
     if let Some(parent) = dest.parent()
         && let Err(err) = std::fs::create_dir_all(parent)
     {

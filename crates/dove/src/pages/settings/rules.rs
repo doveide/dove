@@ -246,10 +246,11 @@ impl RulesView {
             let default = store::value(id, None).as_str().unwrap_or("ask").to_owned();
             (default, Scope::User)
         };
+        let deleted = format!("they go to {}", dove_os::trash::NAME);
         let kinds: [(&'static str, IconName, Filter, &str, &str, &str); 4] = [
             (ids::ALLOW_EDIT, IconName::Pencil, Filter::Files, "Edit files in this project", "changes still wait for you to Keep them", "Edit files in the project"),
             (ids::ALLOW_RUN, IconName::Terminal, Filter::Commands, "Any command", "runs without asking", "Any other command"),
-            (ids::ALLOW_DELETE, IconName::Trash, Filter::Files, "Delete files in this project", "they go to the Recycle Bin", "Delete files in the project"),
+            (ids::ALLOW_DELETE, IconName::Trash, Filter::Files, "Delete files in this project", &deleted, "Delete files in the project"),
             (ids::ALLOW_INTERNET, IconName::Globe, Filter::Internet, "Any website", "looks things up without asking", "Any other website"),
         ];
         for (id, icon, kind, allowed, note, asks) in kinds {

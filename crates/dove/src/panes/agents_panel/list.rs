@@ -26,7 +26,7 @@ use super::AgentsPanel;
 use crate::{
     agents::{AgentSession, AgentStore},
     kit::{Btn, Control as _, Role, ring, role_icon},
-    tasks::{self, Answer, Column, TaskSummary},
+    tasks::{self, Answer, Column, Does, Offer, TaskSummary},
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -215,7 +215,8 @@ impl TasksList {
             .into_any_element()
     }
 
-    /// "Reviewer wants to run" with the command, Deny and Allow.
+    /// "Reviewer wants to run" with the command, Deny and Allow; a pause
+    /// says what it stopped, with its own answers ([`tasks::offers`]).
     fn render_request(&self, task: &TaskSummary, request: &tasks::Request, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let parts = tasks::request_parts(&request.title, request.detail.as_deref());
         let who = parts
@@ -223,19 +224,32 @@ impl TasksList {
             .as_deref()
             .and_then(|name| tasks::find_agent(task.session.read(cx).subagents(), name).map(tasks::agent_role))
             .map_or("AI", Role::label);
-        let what = match (&parts.command, &parts.subject) {
-            (None, Some(subject)) => format!("{who} {} {subject}", parts.verb),
+        let paused = request.paused();
+        let what = match (&paused, &parts.command, &parts.subject) {
+            (Some(paused), _, _) => paused.clone(),
+            (None, None, Some(subject)) => format!("{who} {} {subject}", parts.verb),
             _ => format!("{who} {}", parts.verb),
         };
         let deleting = parts.verb == "wants to delete";
-        let answer = |label: &'static str, answer: Answer| {
-            let (session, id) = (task.session.clone(), request.id.clone());
-            let button = Btn::new(SharedString::from(format!("{label}-{}-{}", task.session.entity_id(), request.id)), label).compact();
-            let button = if answer == Answer::Allow { button.primary() } else { button };
-            button.on_click(move |_, _, cx| {
-                tasks::answer(&session, &id, answer, cx);
-            })
+        // Always allow needs more room than a row has.
+        let offers: Vec<&Offer> = request.offers.iter().filter(|offer| offer.answer != Some(Answer::AlwaysAllow)).collect();
+        let answer = |offer: &Offer, cx: &mut Context<Self>| {
+            let (session, id, offer) = (task.session.clone(), request.id.clone(), offer.clone());
+            let button = Btn::new(SharedString::from(format!("{}-{}-{}", offer.label, task.session.entity_id(), request.id)), offer.label.clone()).compact();
+            let button = if offer.primary { button.primary() } else { button };
+            if offer.does == Does::Open {
+                button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open(session.clone(), window, cx)))
+            } else {
+                button.on_click(move |_, _, cx| {
+                    tasks::offers::send(&session, &id, &offer, cx);
+                })
+            }
         };
+        // The first answer on the left (Deny, Stop), unless See files is
+        // there (6110) or it is the only one.
+        let left = (!deleting && offers.len() > 1).then(|| answer(offers[0], cx));
+        let right: Vec<Btn> = offers[usize::from(left.is_some())..].iter().map(|offer| answer(offer, cx)).collect();
+        let paused_card = paused.is_some();
         let files = task.session.clone();
         v_flex()
             .w_full()
@@ -247,7 +261,7 @@ impl TasksList {
             .bg(with_alpha(t.yellow, 0x12))
             .border_1()
             .border_color(with_alpha(t.yellow, 0x47))
-            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(SharedString::from(what)))
+            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(if paused_card { t.yellow } else { t.text_secondary }).child(SharedString::from(what)))
             .children(parts.command.map(|command| {
                 div()
                     .w_full()
@@ -275,18 +289,16 @@ impl TasksList {
                                 .on_click(move |_, window, cx| crate::pages::changes::review_task(files.clone(), None, window, cx)),
                         )
                     })
-                    // Deny on the left, unless See files is there (6110).
-                    .when(!deleting, |this| this.child(answer("Deny", Answer::Deny)))
+                    .children(left)
                     .child(div().flex_1())
-                    .when(deleting, |this| this.child(answer("Deny", Answer::Deny)))
-                    .child(answer("Allow", Answer::Allow)),
+                    .children(right),
             )
             .into_any_element()
     }
 
     /// A request on its own (the roomy list's NEEDS YOU): "👁 Reviewer
     /// wants to run a command  now", the command, Deny / Always allow /
-    /// Allow.
+    /// Allow; a pause "Paused: …" with its own answers.
     fn render_ask(&self, task: &TaskSummary, request: &tasks::Request, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let parts = tasks::request_parts(&request.title, request.detail.as_deref());
         let role = parts
@@ -294,20 +306,66 @@ impl TasksList {
             .as_deref()
             .and_then(|name| tasks::find_agent(task.session.read(cx).subagents(), name).map(tasks::agent_role))
             .unwrap_or(Role::Ai);
-        let what = match (&parts.command, &parts.subject) {
-            (Some(_), _) => format!("{} a command", parts.verb),
-            (None, Some(subject)) => format!("{} {subject}", parts.verb),
-            (None, None) => parts.verb.to_string(),
+        let what = match (request.paused(), &parts.command, &parts.subject) {
+            (Some(paused), _, _) => paused,
+            (None, Some(_), _) => format!("{} a command", parts.verb),
+            (None, None, Some(subject)) => format!("{} {subject}", parts.verb),
+            (None, None, None) => parts.verb.to_string(),
         };
         let age = tasks::age(task.last_activity.elapsed(), false);
-        let answer = |answer: Answer| {
-            let (session, request) = (task.session.clone(), request.id.clone());
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+        let list = cx.entity().downgrade();
+        let answer = |offer: &Offer| {
+            let (session, request, offer, list) = (task.session.clone(), request.id.clone(), offer.clone(), list.clone());
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
-                tasks::answer(&session, &request, answer, cx);
+                match offer.does {
+                    Does::Open => {
+                        let _ = list.update(cx, |list, cx| list.open(session.clone(), window, cx));
+                    },
+                    Does::Send(_) => {
+                        tasks::offers::send(&session, &request, &offer, cx);
+                    },
+                }
             }
         };
-        let hover = t.text;
+        let slug = |offer: &Offer| -> String {
+            match (offer.answer, &offer.does) {
+                (Some(Answer::Deny), _) => "deny".into(),
+                (Some(Answer::AlwaysAllow), _) => "always".into(),
+                (Some(Answer::Allow), _) => "allow".into(),
+                (None, Does::Send(option)) => option.to_string(),
+                (None, Does::Open) => "open".into(),
+            }
+        };
+        let mut answers = h_flex().w_full().gap(px(8.));
+        // The first answer on the left (Deny, Stop), the rest right; a lone
+        // one right.
+        if request.offers.len() < 2 {
+            answers = answers.child(div().flex_1());
+        }
+        for (ix, offer) in request.offers.iter().enumerate() {
+            let id = SharedString::from(format!("ask-{}-{}-{}", slug(offer), task.session.entity_id(), request.id));
+            if offer.answer == Some(Answer::AlwaysAllow) {
+                let hover = t.text;
+                answers = answers.child(
+                    div()
+                        .id(id)
+                        .control(accesskit::Role::Button, "Always allow", t)
+                        .text_size(px(12.))
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .hover(move |this| this.text_color(hover))
+                        .child(offer.label.clone())
+                        .on_click(answer(offer)),
+                );
+                continue;
+            }
+            let button = Btn::new(id, offer.label.clone()).tall();
+            answers = answers.child(if offer.primary { button.primary() } else { button.outline() }.on_click(answer(offer)));
+            if ix == 0 && request.offers.len() > 1 {
+                answers = answers.child(div().flex_1());
+            }
+        }
         let session = task.session.clone();
         v_flex()
             .id(SharedString::from(format!("task-ask-{}-{}", task.session.entity_id(), request.id)))
@@ -348,25 +406,7 @@ impl TasksList {
                     .whitespace_nowrap()
                     .child(SharedString::from(command))
             }))
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap(px(8.))
-                    .child(Btn::new(SharedString::from(format!("ask-deny-{}-{}", task.session.entity_id(), request.id)), "Deny").outline().tall().on_click(answer(Answer::Deny)))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("ask-always-{}-{}", task.session.entity_id(), request.id)))
-                            .control(accesskit::Role::Button, "Always allow", t)
-                            .text_size(px(12.))
-                            .text_color(t.text_secondary)
-                            .cursor_pointer()
-                            .hover(move |this| this.text_color(hover))
-                            .child("Always allow")
-                            .on_click(answer(Answer::AlwaysAllow)),
-                    )
-                    .child(Btn::new(SharedString::from(format!("ask-allow-{}-{}", task.session.entity_id(), request.id)), "Allow").primary().tall().on_click(answer(Answer::Allow))),
-            )
+            .child(answers)
             .into_any_element()
     }
 

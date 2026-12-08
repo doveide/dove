@@ -2,16 +2,17 @@
 //! of it, or a region) as a PNG under `agent_dir/screenshots`, sees it, and
 //! shows it in the chat (`Item::Image`, source `Screenshot`).
 //!
-//! The UI keeps a [`CaptureTarget`] current (the window's handle and scale,
+//! The UI keeps a [`CaptureTarget`] current (the window's id and scale,
 //! the panes' titles and bounds); the tool runs on a tool thread and reads
-//! the pixels with `PrintWindow` (DirectComposition content included), or
-//! from the screen when that comes back empty; on macOS, from the window
-//! server.
+//! the pixels through `dove_os::window::capture` (on Windows `PrintWindow`
+//! with DirectComposition content, else the screen; the window server on
+//! macOS; X11's `GetImage` on Linux).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dove_agent::tools::{HostTool, ToolCx, ToolOutput, image_output};
 use dove_agents::model::ImageSource;
+use dove_os::window::WindowId;
 use gpui_kit::{Bounds, Pixels, Window};
 use serde_json::{Value, json};
 
@@ -23,8 +24,8 @@ pub struct CaptureTarget {
 
 #[derive(Default)]
 struct TargetState {
-    /// The window's `HWND` (Windows) or window number (macOS), as an integer.
-    hwnd: Option<isize>,
+    /// The window, once the UI recorded it.
+    window: Option<WindowId>,
     /// Physical pixels per logical pixel.
     scale: f32,
     /// Pane titles and their bounds in window coordinates (logical px).
@@ -39,8 +40,11 @@ impl CaptureTarget {
     /// Capture `window` (its handle and scale factor). Call it again when
     /// the window's scale may have changed (in render is fine: it's cheap).
     pub fn set_window(&self, window: &Window) {
+        use raw_window_handle::HasWindowHandle;
+        // Fully qualified: `Window::window_handle` is also an inherent method.
+        let id = HasWindowHandle::window_handle(window).ok().and_then(|handle| dove_os::window::id(handle.as_raw()));
         let mut state = self.state();
-        state.hwnd = window_handle(window);
+        state.window = id;
         state.scale = window.scale_factor();
     }
 
@@ -57,57 +61,23 @@ impl CaptureTarget {
     }
 
     /// The whole client area as RGBA: (width, height, pixels). Call it off
-    /// the UI thread: `PrintWindow` waits for the window to paint.
+    /// the UI thread: on Windows the capture waits for the window to paint.
     #[cfg(automation)]
     pub fn capture_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
-        let hwnd = self.state().hwnd.ok_or("dove's window isn't available to capture.")?;
-        capture_window(hwnd)
+        let window = self.state().window.ok_or("dove's window isn't available to capture.")?;
+        capture_window(window)
     }
 
-    /// The window's `HWND` as an integer, once the UI recorded it.
-    #[cfg(windows)]
-    pub fn hwnd(&self) -> Option<isize> {
-        self.state().hwnd
+    /// The window, once the UI recorded it: what the automation `record`
+    /// (GPUI's Windows frame tap) follows.
+    #[cfg(frame_tap)]
+    pub fn window(&self) -> Option<WindowId> {
+        self.state().window
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, TargetState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-#[cfg(windows)]
-fn window_handle(window: &Window) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    // Fully qualified: `Window::window_handle` is also an inherent method.
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
-        _ => None,
-    }
-}
-
-/// The window's number (`CGWindowID`), which the window server captures by.
-#[cfg(target_os = "macos")]
-fn window_handle(window: &Window) -> Option<isize> {
-    use objc2::{msg_send, runtime::AnyObject};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let RawWindowHandle::AppKit(appkit) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
-        return None;
-    };
-    // SAFETY: a live `NSView` of this window, read on the UI thread.
-    unsafe {
-        let view = appkit.ns_view.as_ptr().cast::<AnyObject>();
-        let ns_window: *mut AnyObject = msg_send![view, window];
-        if ns_window.is_null() {
-            return None;
-        }
-        let number: isize = msg_send![ns_window, windowNumber];
-        (number > 0).then_some(number)
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn window_handle(_window: &Window) -> Option<isize> {
-    None
 }
 
 /// The `screenshot` tool for `target`.
@@ -178,14 +148,14 @@ impl HostTool for ScreenshotTool {
 impl ScreenshotTool {
     fn capture(&self, args: &Value, cx: &ToolCx) -> Result<ToolOutput, String> {
         let target = args.get("target").and_then(Value::as_str).map(str::trim).unwrap_or("window");
-        let (hwnd, crop, label) = {
+        let (window, crop, label) = {
             let state = self.target.state();
-            let hwnd = state.hwnd.ok_or("dove's window isn't available to capture.")?;
+            let window = state.window.ok_or("dove's window isn't available to capture.")?;
             let scale = if state.scale > 0.0 { state.scale } else { 1.0 };
             let (crop, label) = resolve_target(target, args.get("region"), &state.panes, scale)?;
-            (hwnd, crop, label)
+            (window, crop, label)
         };
-        let (width, height, pixels) = capture_window(hwnd)?;
+        let (width, height, pixels) = capture_window(window)?;
         let (width, height, pixels) = match crop {
             Some(crop) => crop_rgba(width, height, &pixels, crop)?,
             None => (width, height, pixels),
@@ -316,152 +286,10 @@ fn crop_rgba(width: u32, height: u32, pixels: &[u8], crop: Crop) -> Result<(u32,
     Ok((cropped_width as u32, cropped_height as u32, out))
 }
 
-/// The client area of `hwnd` as RGBA: `PrintWindow` with full content,
-/// else the screen under the window.
-#[cfg(windows)]
-fn capture_window(hwnd: isize) -> Result<(u32, u32, Vec<u8>), String> {
-    use windows::Win32::{
-        Foundation::{HWND, POINT, RECT},
-        Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, ClientToScreen, CreateCompatibleBitmap,
-            CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, ROP_CODE,
-            ReleaseDC, SRCCOPY, SelectObject,
-        },
-        Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow},
-        UI::WindowsAndMessaging::{GetClientRect, IsIconic, PW_RENDERFULLCONTENT},
-    };
-
-    /// The bitmap's pixels, top-down BGRA turned RGBA (opaque).
-    unsafe fn read_bits(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let rows = unsafe {
-            GetDIBits(dc, bitmap, 0, height as u32, Some(pixels.as_mut_ptr().cast()), &raw mut info, DIB_RGB_COLORS)
-        };
-        if rows != height {
-            return None;
-        }
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        Some(pixels)
-    }
-
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            return Err("dove's window is minimized; restore it to take a screenshot.".into());
-        }
-        let mut rect = RECT::default();
-        GetClientRect(hwnd, &raw mut rect).map_err(|error| format!("Can't measure dove's window: {error}"))?;
-        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-        if width <= 0 || height <= 0 {
-            return Err("dove's window has no visible area.".into());
-        }
-        let window_dc = GetDC(Some(hwnd));
-        if window_dc.is_invalid() {
-            return Err("Can't reach dove's window to capture it.".into());
-        }
-        let memory_dc = CreateCompatibleDC(Some(window_dc));
-        let bitmap = CreateCompatibleBitmap(window_dc, width, height);
-        let result = (|| {
-            if memory_dc.is_invalid() || bitmap.is_invalid() {
-                return Err("Can't allocate the screenshot.".to_owned());
-            }
-            let previous = SelectObject(memory_dc, bitmap.into());
-            let printed = PrintWindow(hwnd, memory_dc, PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT)).as_bool();
-            SelectObject(memory_dc, previous);
-            let pixels = if printed { read_bits(memory_dc, bitmap, width, height) } else { None };
-            // A composed surface PrintWindow couldn't render comes back black:
-            // copy what the screen shows there instead.
-            let blank = |pixels: &Vec<u8>| pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] == [0, 0, 0]);
-            match pixels {
-                Some(pixels) if !blank(&pixels) => Ok(pixels),
-                _ => {
-                    let mut origin = POINT::default();
-                    let _ = ClientToScreen(hwnd, &raw mut origin);
-                    let screen = GetDC(None);
-                    let previous = SelectObject(memory_dc, bitmap.into());
-                    let copied = BitBlt(
-                        memory_dc,
-                        0,
-                        0,
-                        width,
-                        height,
-                        Some(screen),
-                        origin.x,
-                        origin.y,
-                        ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
-                    );
-                    SelectObject(memory_dc, previous);
-                    ReleaseDC(None, screen);
-                    copied.map_err(|error| format!("Can't copy dove's window: {error}"))?;
-                    read_bits(memory_dc, bitmap, width, height).ok_or_else(|| "Can't read the screenshot's pixels.".to_owned())
-                },
-            }
-        })();
-        if !bitmap.is_invalid() {
-            let _ = DeleteObject(bitmap.into());
-        }
-        if !memory_dc.is_invalid() {
-            let _ = DeleteDC(memory_dc);
-        }
-        ReleaseDC(Some(hwnd), window_dc);
-        result.map(|pixels| (width as u32, height as u32, pixels))
-    }
-}
-
-/// The window numbered `id` as RGBA, from the window server: a process may
-/// read its own windows without the Screen Recording permission. dove's
-/// window has no title bar of the system's, so this is the client area.
-#[cfg(target_os = "macos")]
-fn capture_window(id: isize) -> Result<(u32, u32, Vec<u8>), String> {
-    use core_graphics::{
-        geometry::{CGPoint, CGRect, CGSize},
-        window::{
-            create_image, kCGWindowImageBestResolution, kCGWindowImageBoundsIgnoreFraming,
-            kCGWindowListOptionIncludingWindow,
-        },
-    };
-    // `CGRectNull`: the window's own bounds.
-    let null = CGRect::new(&CGPoint::new(f64::INFINITY, f64::INFINITY), &CGSize::new(0., 0.));
-    let image = create_image(
-        null,
-        kCGWindowListOptionIncludingWindow,
-        id as u32,
-        kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution,
-    )
-    .ok_or("macOS returned no image of dove's window (is it minimized?).")?;
-    let (width, height, stride) = (image.width(), image.height(), image.bytes_per_row());
-    if width == 0 || height == 0 || image.bits_per_pixel() != 32 {
-        return Err("macOS returned an image of dove's window in a format dove can't read.".into());
-    }
-    let data = image.data();
-    // Rows of premultiplied BGRA, each padded to `stride`: RGBA, opaque.
-    let mut pixels = Vec::with_capacity(width * height * 4);
-    for row in data.bytes().chunks(stride).take(height) {
-        for pixel in row[..width * 4].as_chunks::<4>().0 {
-            pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
-        }
-    }
-    Ok((width as u32, height as u32, pixels))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn capture_window(_hwnd: isize) -> Result<(u32, u32, Vec<u8>), String> {
-    Err("Screenshots of dove are only supported on Windows and macOS.".into())
+/// dove's window as RGBA.
+fn capture_window(window: WindowId) -> Result<(u32, u32, Vec<u8>), String> {
+    let image = dove_os::window::capture(window).map_err(|error| format!("Can't capture dove's window: {error}."))?;
+    Ok((image.width, image.height, image.rgba))
 }
 
 fn error_output(text: String) -> ToolOutput {

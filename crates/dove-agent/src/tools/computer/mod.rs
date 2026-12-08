@@ -1,7 +1,9 @@
-//! `computer`: see and drive native windows (Windows only). One tool, one
-//! `op` per call: list windows, screenshot a window or a monitor, read a
-//! window's UI Automation tree, and focus, click, move, drag, scroll, type,
-//! press keys, read or set the clipboard.
+//! `computer`: see and drive native windows, wherever
+//! [`dove_os::desktop::supported`] (Windows, macOS, Linux on X11). One
+//! tool, one `op` per call: list windows, screenshot a window or a
+//! monitor, read a window's element tree (UI Automation, Accessibility,
+//! AT-SPI), and focus, click, move, drag, scroll, type, press keys, read or
+//! set the clipboard.
 //!
 //! Every op that acts names one window and fails rather than touch
 //! another: a point must land on that window (or a popup of it), keys go
@@ -17,16 +19,14 @@
 
 pub(crate) mod dialog;
 pub mod driving;
-#[cfg(windows)]
-mod hotkey;
-#[cfg(any(windows, test))]
 mod keys;
-#[cfg(windows)]
-mod win;
+mod ops;
 
 use std::sync::Mutex;
 
 use dove_llm::{Json, ToolSpec};
+use dove_os::desktop::{self, Monitor, Node, Window};
+pub use dove_os::desktop::Rect;
 use serde_json::json;
 
 pub use self::dialog::{Button, Picture};
@@ -46,15 +46,30 @@ impl ComputerTool {
     }
 }
 
-const DESCRIPTION: &str = "See and drive native windows on this computer. `windows` lists them (id, title, process, \
-bounds). `screenshot` shows a `window` (or a `monitor`). `tree` reads a window's UI Automation elements (role, name, \
+/// What the model is told of the tool, in this OS's words: its element
+/// tree's name, the modifier its apps' shortcuts use.
+fn description() -> String {
+    let keys = if desktop::COMMAND_KEY { "\"cmd+s\", \"cmd+shift+z enter\"" } else { "\"ctrl+s\", \"alt+f enter\"" };
+    let permissions = if cfg!(target_os = "macos") {
+        " Driving and elements need dove to have the Accessibility permission, titles and screenshots the Screen \
+         Recording one; an op without them says which the user has to grant."
+    } else {
+        ""
+    };
+    format!(
+        "See and drive native windows on this computer. `windows` lists them (id, title, process, \
+bounds). `screenshot` shows a `window` (or a `monitor`). `tree` reads a window's {} elements (role, name, \
 value, bounds, ids like e12). `focus`, `click` (`button`, `count` 2 = double), `move`, `drag` (to `to`), `scroll` \
-(`dy`/`dx` notches), `type` (`text`) and `key` (`keys`: \"ctrl+s\", \"alt+f enter\", \"tab*3\") act on the one \
+(`dy`/`dx` notches), `type` (`text`) and `key` (`keys`: {keys}, \"tab*3\") act on the one \
 `window` you name and fail rather than touch another. Act on an `element` (an id from `tree`, or its name) where you \
 can, else on `x`,`y` in pixels of that window's screenshot. `clipboard_get`/`clipboard_set` only when the user asks. \
 dove's own windows only by id; password fields are refused. On acting ops give `plan`: the steps you're about to \
-take, this one first, a few words each (\"Click in the text area\", \"Type the greeting\", \"Press Ctrl+S\"); the user \
-sees it before you first act on a window and can say Not now.";
+take, this one first, a few words each (\"Click in the text area\", \"Type the greeting\", \"Press {}\"); the user \
+sees it before you first act on a window and can say Not now.{permissions}",
+        desktop::ELEMENTS,
+        if desktop::COMMAND_KEY { "Cmd+S" } else { "Ctrl+S" },
+    )
+}
 
 /// The ops that only read.
 const READ_OPS: [&str; 3] = ["windows", "screenshot", "tree"];
@@ -63,7 +78,7 @@ impl Tool for ComputerTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "computer".into(),
-            description: DESCRIPTION.into(),
+            description: description(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -113,46 +128,25 @@ impl Tool for ComputerTool {
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
-        #[cfg(windows)]
-        {
-            win::run(&args, cx, &self.cleared)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (args, cx, &self.cleared);
-            util::err("The computer tool is only available on Windows.")
-        }
+        ops::run(&args, cx, &self.cleared)
     }
 }
 
-/// A rectangle in physical screen pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rect {
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-}
-
-impl Rect {
-    pub fn center(&self) -> (i32, i32) {
-        (self.x + self.w / 2, self.y + self.h / 2)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.w <= 0 || self.h <= 0
-    }
+/// `data` (`width`×`height`, RGBA with `alpha`, else RGB) as a PNG into
+/// `out`.
+pub(crate) fn encode_png(out: impl std::io::Write, width: u32, height: u32, alpha: bool, data: &[u8]) -> Result<(), png::EncodingError> {
+    let mut encoder = png::Encoder::new(out, width, height);
+    encoder.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.write_header()?.write_image_data(data)
 }
 
 /// Most steps of a `plan` kept, and characters of each.
-#[cfg(any(windows, test))]
 const PLAN_STEPS: usize = 8;
-#[cfg(any(windows, test))]
 const STEP_CHARS: usize = 80;
 
 /// `plan`: the steps the model says it is about to take, this op's first;
 /// blank ones dropped, at most [`PLAN_STEPS`] of [`STEP_CHARS`] each.
-#[cfg(any(windows, test))]
 pub(crate) fn plan_arg(args: &Json) -> Vec<String> {
     let Some(steps) = args.get("plan").and_then(Json::as_array) else {
         return Vec::new();
@@ -168,7 +162,6 @@ pub(crate) fn plan_arg(args: &Json) -> Vec<String> {
 }
 
 /// `text` cut to `max` characters, with an ellipsis when cut.
-#[cfg(any(windows, test))]
 fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
@@ -179,7 +172,6 @@ fn clip(text: &str, max: usize) -> String {
 }
 
 /// `keys` as people write them: `ctrl+s` → `Ctrl+S`, `tab*3` → `Tab ×3`.
-#[cfg(any(windows, test))]
 fn keys_label(keys: &str) -> String {
     let cap = |part: &str| {
         let mut chars = part.chars();
@@ -199,7 +191,6 @@ fn keys_label(keys: &str) -> String {
 }
 
 /// An `element` as a step names it: “Save”, or `element e12` for an id.
-#[cfg(any(windows, test))]
 fn element_label(spec: &str) -> String {
     let spec = spec.trim();
     let id = spec.strip_prefix(['e', 'E']).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
@@ -209,7 +200,6 @@ fn element_label(spec: &str) -> String {
 /// What an acting op does, as a step the user reads: `Click “Save”`,
 /// `Type “Hello”`, `Press Ctrl+S`. The heads-up and the step list show it
 /// where the model gave no `plan`.
-#[cfg(any(windows, test))]
 pub(crate) fn step_of(op: &str, args: &Json) -> String {
     let element = util::str_arg(args, "element").filter(|spec| !spec.trim().is_empty()).map(element_label);
     let at = || match (util::num_arg(args, "x"), util::num_arg(args, "y")) {
@@ -273,7 +263,6 @@ pub(crate) fn step_of(op: &str, args: &Json) -> String {
 
 /// The scale a capture of `w`×`h` pixels is shown at: whole up to 1568 px on
 /// the long side and 1.15 megapixels, which models see without resizing.
-#[cfg(any(windows, test))]
 pub(crate) fn fit_scale(w: u32, h: u32) -> f64 {
     if w == 0 || h == 0 {
         return 1.0;
@@ -285,7 +274,6 @@ pub(crate) fn fit_scale(w: u32, h: u32) -> f64 {
 
 /// `rgba` (`w`×`h`) as RGB at `scale` (≤ 1), each pixel the mean of the
 /// source pixels it covers.
-#[cfg(any(windows, test))]
 pub(crate) fn downscale_rgb(w: u32, h: u32, rgba: &[u8], scale: f64) -> (u32, u32, Vec<u8>) {
     let (dw, dh) = (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1));
     let mut out = Vec::with_capacity(dw as usize * dh as usize * 3);
@@ -321,25 +309,7 @@ pub(crate) fn downscale_rgb(w: u32, h: u32, rgba: &[u8], scale: f64) -> (u32, u3
     (dw, dh, out)
 }
 
-/// A top-level window.
-#[cfg(any(windows, test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WindowInfo {
-    pub id: isize,
-    pub title: String,
-    pub process: String,
-    pub pid: u32,
-    /// The visible frame, in physical screen pixels.
-    pub bounds: Rect,
-    pub visible: bool,
-    pub minimized: bool,
-    pub foreground: bool,
-    /// One of dove's own windows.
-    pub dove: bool,
-}
-
 /// A window id as `window` gives it: `65812`, `"65812"` or `"0x10114"`.
-#[cfg(any(windows, test))]
 pub(crate) fn window_id(value: &Json) -> Option<isize> {
     if let Some(id) = value.as_i64() {
         return isize::try_from(id).ok();
@@ -351,7 +321,6 @@ pub(crate) fn window_id(value: &Json) -> Option<isize> {
     }
 }
 
-#[cfg(any(windows, test))]
 fn process_stem(process: &str) -> &str {
     process.strip_suffix(".exe").or_else(|| process.strip_suffix(".EXE")).unwrap_or(process)
 }
@@ -359,8 +328,7 @@ fn process_stem(process: &str) -> &str {
 /// The window `query` names among `windows`: by id (any window, dove's too),
 /// else the one visible window whose title (exactly, else in part) or
 /// process name matches; dove's windows never match by text.
-#[cfg(any(windows, test))]
-pub(crate) fn match_window<'a>(query: &Json, windows: &'a [WindowInfo]) -> Result<&'a WindowInfo, String> {
+pub(crate) fn match_window<'a>(query: &Json, windows: &'a [Window]) -> Result<&'a Window, String> {
     if let Some(id) = window_id(query) {
         return windows
             .iter()
@@ -372,15 +340,15 @@ pub(crate) fn match_window<'a>(query: &Json, windows: &'a [WindowInfo]) -> Resul
         return Err("Name the `window` to act on: its id from op `windows`, or text of its title.".into());
     }
     let needle = text.to_lowercase();
-    let candidates: Vec<&WindowInfo> = windows.iter().filter(|window| window.visible && !window.title.is_empty()).collect();
-    let tiers: [&dyn Fn(&WindowInfo) -> bool; 3] = [
+    let candidates: Vec<&Window> = windows.iter().filter(|window| window.visible && !window.title.is_empty()).collect();
+    let tiers: [&dyn Fn(&Window) -> bool; 3] = [
         &|window| window.title.to_lowercase() == needle,
         &|window| window.title.to_lowercase().contains(&needle),
         &|window| process_stem(&window.process.to_lowercase()) == process_stem(&needle),
     ];
     for matches in tiers {
-        let found: Vec<&WindowInfo> = candidates.iter().copied().filter(|window| matches(window)).collect();
-        let (dove, others): (Vec<&WindowInfo>, Vec<&WindowInfo>) = found.into_iter().partition(|window| window.dove);
+        let found: Vec<&Window> = candidates.iter().copied().filter(|window| matches(window)).collect();
+        let (dove, others): (Vec<&Window>, Vec<&Window>) = found.into_iter().partition(|window| window.dove);
         match others.as_slice() {
             [one] => return Ok(one),
             [] if !dove.is_empty() => {
@@ -400,8 +368,7 @@ pub(crate) fn match_window<'a>(query: &Json, windows: &'a [WindowInfo]) -> Resul
 }
 
 /// The `windows` listing, front to back.
-#[cfg(windows)]
-pub(crate) fn format_windows(windows: &[WindowInfo], monitors: &[(Rect, bool)], all: bool) -> String {
+pub(crate) fn format_windows(windows: &[Window], monitors: &[Monitor], all: bool) -> String {
     let mut out = String::from("Windows (front to back; id \"title\" process x,y w×h):\n");
     let mut shown = 0;
     for window in windows.iter().filter(|window| all || (window.visible && !window.title.is_empty())) {
@@ -430,7 +397,7 @@ pub(crate) fn format_windows(windows: &[WindowInfo], monitors: &[(Rect, bool)], 
     let monitors: Vec<String> = monitors
         .iter()
         .enumerate()
-        .map(|(ix, (r, primary))| {
+        .map(|(ix, Monitor { rect: r, primary })| {
             format!("{}: {},{} {}×{}{}", ix + 1, r.x, r.y, r.w, r.h, if *primary { " (primary)" } else { "" })
         })
         .collect();
@@ -438,56 +405,22 @@ pub(crate) fn format_windows(windows: &[WindowInfo], monitors: &[(Rect, bool)], 
     out
 }
 
-/// A UI Automation element read for `tree`, carrying `E` (the live element).
-#[cfg(any(windows, test))]
-#[derive(Debug)]
-pub(crate) struct Node<E> {
-    pub role: &'static str,
-    pub name: String,
-    pub value: Option<String>,
-    pub rect: Rect,
-    pub focused: bool,
-    pub enabled: bool,
-    pub password: bool,
-    pub toggled: Option<bool>,
-    pub focusable: bool,
-    pub children: Vec<Node<E>>,
-    pub element: E,
-}
-
-/// UI Automation control type ids (50000…) by name.
-#[cfg(any(windows, test))]
-pub(crate) fn role_name(control_type: i32) -> &'static str {
-    const ROLES: [&str; 41] = [
-        "Button", "Calendar", "CheckBox", "ComboBox", "Edit", "Hyperlink", "Image", "ListItem", "List", "Menu", "MenuBar",
-        "MenuItem", "ProgressBar", "RadioButton", "ScrollBar", "Slider", "Spinner", "StatusBar", "Tab", "TabItem", "Text",
-        "ToolBar", "ToolTip", "Tree", "TreeItem", "Custom", "Group", "Thumb", "DataGrid", "DataItem", "Document",
-        "SplitButton", "Window", "Pane", "Header", "HeaderItem", "Table", "TitleBar", "Separator", "SemanticZoom", "AppBar",
-    ];
-    usize::try_from(control_type - 50000).ok().and_then(|ix| ROLES.get(ix)).copied().unwrap_or("Element")
-}
-
-#[cfg(any(windows, test))]
-impl<E> Node<E> {
-    /// A container with nothing to say: its children show in its place.
-    fn transparent(&self) -> bool {
-        self.name.is_empty()
-            && self.value.is_none()
-            && !self.focused
-            && !self.focusable
-            && matches!(self.role, "Pane" | "Group" | "Custom" | "Element")
-    }
+/// A container with nothing to say: its children show in its place.
+fn transparent<E>(node: &Node<E>) -> bool {
+    node.name.is_empty()
+        && node.value.is_none()
+        && !node.focused
+        && !node.focusable
+        && matches!(node.role, "Pane" | "Group" | "Custom" | "Element")
 }
 
 /// How `tree` maps screen pixels to the window's screenshot.
-#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct View {
     pub origin: (i32, i32),
     pub scale: f64,
 }
 
-#[cfg(any(windows, test))]
 impl View {
     pub fn image_rect(&self, r: Rect) -> (i64, i64, i64, i64) {
         let s = self.scale;
@@ -506,7 +439,6 @@ impl View {
 }
 
 /// Limits of a rendered tree.
-#[cfg(any(windows, test))]
 pub(crate) struct TreeLimits {
     pub depth: usize,
     pub lines: usize,
@@ -515,7 +447,6 @@ pub(crate) struct TreeLimits {
 
 /// `root` as indented lines, `Role "name" eN = "value" @x,y w×h flags`, in
 /// the coordinates of the window's screenshot. `id` names each element shown.
-#[cfg(any(windows, test))]
 pub(crate) fn render_tree<E>(root: &Node<E>, view: View, limits: &TreeLimits, id: &mut dyn FnMut(&E) -> u32) -> String {
     let mut out = String::new();
     let mut lines = 0usize;
@@ -532,7 +463,7 @@ pub(crate) fn render_tree<E>(root: &Node<E>, view: View, limits: &TreeLimits, id
         lines: &mut usize,
         hidden: &mut usize,
     ) {
-        let shown = root || !node.transparent();
+        let shown = root || !transparent(node);
         let mut child_level = level;
         if shown {
             if *lines >= limits.lines {
@@ -594,7 +525,6 @@ pub(crate) fn render_tree<E>(root: &Node<E>, view: View, limits: &TreeLimits, id
 
 /// The element named `name` (and `role`) under `root`: the one exact
 /// (case-insensitive) match, else the one partial match.
-#[cfg(any(windows, test))]
 pub(crate) fn find_by_name<'a, E>(root: &'a Node<E>, name: &str, role: Option<&str>) -> Result<&'a Node<E>, String> {
     fn collect<'a, E>(node: &'a Node<E>, into: &mut Vec<&'a Node<E>>) {
         into.push(node);
@@ -636,8 +566,8 @@ pub(crate) fn find_by_name<'a, E>(root: &'a Node<E>, name: &str, role: Option<&s
 mod tests {
     use super::*;
 
-    fn window(id: isize, title: &str, process: &str, dove: bool) -> WindowInfo {
-        WindowInfo {
+    fn window(id: isize, title: &str, process: &str, dove: bool) -> Window {
+        Window {
             id,
             title: title.into(),
             process: process.into(),
@@ -758,9 +688,6 @@ mod tests {
         assert_eq!(find_by_name(&root, "Save", Some("menuitem")).unwrap().element, 3);
         assert!(find_by_name(&root, "s", None).unwrap_err().contains("matches 3 elements"));
         assert!(find_by_name(&root, "Open", None).unwrap_err().contains("No element named"));
-        assert_eq!(role_name(50000), "Button");
-        assert_eq!(role_name(50040), "AppBar");
-        assert_eq!(role_name(1), "Element");
     }
 
     #[test]

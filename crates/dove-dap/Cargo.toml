@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
 dove-build.workspace = true
 anyhow.workspace = true
 dove-home.workspace = true
@@ -24,7 +26,6 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 
 [dev-dependencies]
 tempfile = "3"
-dirs.workspace = true
 
 [lints]
 workspace = true

@@ -28,7 +28,6 @@ mod crash;
 mod desktop_dock;
 mod diagram;
 mod driving;
-#[cfg(any(windows, test))]
 mod elevate;
 mod first_run;
 mod flow_editor;
@@ -55,8 +54,6 @@ mod projects;
 mod remote;
 mod settings;
 mod shell;
-#[cfg(target_os = "macos")]
-mod shell_env;
 mod spending;
 mod tasks;
 mod theme;
@@ -78,7 +75,7 @@ use crate::settings::Settings;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn usage() -> ! {
-    cli::attach_console();
+    dove_os::process::attach_parent_console();
     println!(
         "dove {}\n\nUsage: dove [--new-instance] [--foreground] [FOLDER]\n\nOpens FOLDER in the running dove, or starts dove and returns.\n\n  --new-instance  run apart from the running dove: open only FOLDER, restore and save nothing\n  --foreground    start dove in this terminal and wait for it",
         VERSION
@@ -97,7 +94,7 @@ fn folder_argument(path: PathBuf) -> PathBuf {
     if path.is_dir() {
         return workspace::dunce_canonical(&path);
     }
-    cli::attach_console();
+    dove_os::process::attach_parent_console();
     eprintln!("dove: {} is not a folder", path.display());
     std::process::exit(2);
 }
@@ -108,7 +105,7 @@ fn main() {
     pages::settings::restart::wait_for_previous();
     // A short-lived copy launched by the desktop forwards the sign-in redirect
     // to the dove waiting for it and exits, without opening a second window.
-    if dove_llm::auth::scheme::relay_if_asked() {
+    if dove_os::ipc::scheme::relay_if_asked() {
         return;
     }
     // Every panic goes to a crash log; one of the terminal daemon's doesn't
@@ -121,17 +118,16 @@ fn main() {
     // Before anything is started: a tool that can't load a DLL exits instead
     // of putting Windows' "System Error" box on the screen. After the daemon
     // has branched off, which keeps Windows' own mode for the terminals.
-    dove_agent::hard_errors::silence();
+    dove_os::process::silence_error_boxes();
     // Opened from Finder or the Dock: the login shell's PATH and the rest,
-    // before any thread starts (`shell_env`).
-    #[cfg(target_os = "macos")]
-    shell_env::adopt_if_launched_by_launchd();
+    // before any thread starts.
+    dove_os::shells::adopt_login_env();
     let mut args = projects::instance::parse_args(std::env::args_os().skip(1));
     if args.help {
         usage();
     }
     if args.version {
-        cli::attach_console();
+        dove_os::process::attach_parent_console();
         println!("dove {VERSION}");
         std::process::exit(0);
     }
@@ -157,9 +153,8 @@ fn main() {
         .as_deref()
         .map(workspace::dunce_canonical)
         .unwrap_or_else(|| PathBuf::from("."));
-    // dove runs as administrator (the profiler's recorder needs it): a
-    // launch without the rights relaunches through UAC and exits here.
-    #[cfg(windows)]
+    // dove runs as administrator on Windows (the profiler's recorder needs
+    // it): a launch without the rights relaunches through UAC and exits here.
     elevate::ensure(&args, &fallback, automation);
     let mut settings = Settings::load();
     // One dove per user: a launch while dove runs hands its folder over and
@@ -205,11 +200,21 @@ fn main() {
     let last_crash = crash::take_last();
 
     let app = gpui_kit::application().with_assets(assets::DoveAssets);
-    // macOS: a click on the Dock icon while no window is open opens one.
-    let reopen_fallback = fallback.clone();
+    // macOS: a click on the Dock icon while no window is open opens one
+    // (and takes the menu bar's item away, as the tray's Open Dove does).
     app.on_reopen(move |cx| {
         if main_instance && !has_project_window(cx) {
-            reopen(None, reopen_fallback.clone(), cx);
+            notify::tray::reopen(cx);
+        }
+    });
+    // URLs the system hands the running app (macOS: the `zcode://` sign-in
+    // redirect the bundle's Info.plist claims) go to the login waiting for
+    // them; elsewhere they arrive as a relaunch (`relay_if_asked`).
+    app.on_open_urls(|urls| {
+        for url in urls {
+            if !dove_os::ipc::scheme::deliver(&url) {
+                log::info!("ignored an opened URL no sign-in waits for");
+            }
         }
     });
     app
@@ -265,14 +270,16 @@ fn main() {
             // A Mac app stays in the Dock with no window open (the main
             // instance; `reopen` opens one again). Elsewhere dove quits,
             // unless agents still work and Settings › Notifications keeps
-            // Dove in the tray then. This handler decides alone: GPUI's own
-            // quit on the last window closing would leave the tray dead.
+            // Dove in the tray then (on a Mac its menu bar item shows
+            // then). This handler decides alone: GPUI's own quit on the
+            // last window closing would leave the tray dead.
             cx.set_quit_mode(QuitMode::Explicit);
             cx.on_window_closed(move |cx, _| {
-                if cx.windows().is_empty()
-                    && !(cfg!(target_os = "macos") && main_instance)
-                    && !(notify::tray::may_keep_running(main_instance) && notify::tray::keep_running(cx))
-                {
+                if !cx.windows().is_empty() {
+                    return;
+                }
+                let kept = notify::tray::may_keep_running(main_instance) && notify::tray::keep_running(cx);
+                if !kept && !(dove_os::tray::lives_in_dock() && main_instance) {
                     cx.quit();
                 }
             })

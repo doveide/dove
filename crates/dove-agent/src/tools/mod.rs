@@ -317,7 +317,8 @@ pub struct Watch {
 }
 
 /// read, write, edit, bash, search, files, plan, ask, task, show_image, lsp,
-/// browser, web, service, build (and on Windows computer) — fresh instances
+/// browser, web, service, build (and computer where
+/// [`dove_os::desktop::supported`]) — fresh instances
 /// per session (plan keeps the session's plan, browser its tabs). `yield`
 /// is added for subagents only ([`yield_::YieldTool`]); swap `task` for one
 /// built from the discovered agents ([`task::TaskTool::new`]), `web` for
@@ -341,7 +342,7 @@ pub fn builtin_tools() -> Vec<Arc<dyn Tool>> {
         Arc::new(service::ServiceTool::new(service::Services::new(None))),
         Arc::new(build::BuildTool::new(None)),
     ];
-    if cfg!(windows) {
+    if dove_os::desktop::supported() {
         tools.push(Arc::new(computer::ComputerTool::new()));
     }
     tools
@@ -371,7 +372,7 @@ mod tests {
         let mut expected = vec![
             "read", "write", "edit", "bash", "search", "files", "plan", "ask", "task", "show_image", "lsp", "browser", "web", "service", "build",
         ];
-        if cfg!(windows) {
+        if dove_os::desktop::supported() {
             expected.push("computer");
         }
         assert_eq!(names, expected);

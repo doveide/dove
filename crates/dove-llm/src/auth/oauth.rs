@@ -494,7 +494,7 @@ pub(crate) fn run_callback_flow<T>(
 
 /// The custom-scheme receiver for a `native_scheme` flow; setup failures
 /// leave the paste prompt as the way in.
-fn native_receiver(callback: &CallbackSpec, redirect_uri: &str, ui: &dyn LoginUi) -> Option<super::scheme::SchemeReceiver> {
+fn native_receiver(callback: &CallbackSpec, redirect_uri: &str, ui: &dyn LoginUi) -> Option<dove_os::ipc::scheme::Receiver> {
     if !callback.native_scheme {
         return None;
     }
@@ -502,10 +502,10 @@ fn native_receiver(callback: &CallbackSpec, redirect_uri: &str, ui: &dyn LoginUi
     if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    match super::scheme::SchemeReceiver::start(scheme) {
+    match dove_os::ipc::scheme::Receiver::start(scheme) {
         Ok(receiver) => receiver,
         Err(err) => {
-            let warning = format!("Couldn't catch the {scheme}:// callback ({err:#}); paste the redirect URL instead");
+            let warning = format!("Couldn't catch the {scheme}:// callback ({err}); paste the redirect URL instead");
             log::warn!("{warning}");
             ui.progress(&warning);
             None
@@ -514,7 +514,7 @@ fn native_receiver(callback: &CallbackSpec, redirect_uri: &str, ui: &dyn LoginUi
 }
 
 fn wait_native(
-    receiver: &super::scheme::SchemeReceiver,
+    receiver: &dove_os::ipc::scheme::Receiver,
     redirect_uri: &str,
     state: &str,
     done: &AtomicBool,

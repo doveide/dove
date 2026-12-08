@@ -1,7 +1,6 @@
 //! The Files panel's file operations without its UI: the folder a new item
 //! goes into, whether a typed name can be used, creating nested paths,
-//! copies, where open files go when a rename moves them, and the Recycle
-//! Bin (the Trash on macOS).
+//! copies, and where open files go when a rename moves them.
 
 use std::{
     fs, io,
@@ -52,7 +51,7 @@ pub(crate) fn resolve_name(typed: &str, parent: &Path, current: Option<&Path>) -
         }
     }
     if let Some(current) = current
-        && (path == current || same_item(&path, current))
+        && dove_os::paths::same_path(&path, current)
     {
         return Ok(path);
     }
@@ -76,23 +75,8 @@ fn check_part(part: &str) -> Result<(), String> {
     if part.chars().any(char::is_control) {
         return Err("A name can't contain control characters".into());
     }
-    if cfg!(windows) {
-        if let Some(bad) = part.chars().find(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
-            return Err(format!("A name can't contain {bad}"));
-        }
-        // Windows drops them, so the item would get another name.
-        if part.ends_with('.') || part.ends_with(' ') {
-            return Err("A name can't end with a dot or a space".into());
-        }
-        let device = part.split('.').next().unwrap_or(part).trim_end().to_ascii_uppercase();
-        let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((device.starts_with("COM") || device.starts_with("LPT"))
-                && device.len() == 4
-                && device.as_bytes()[3].is_ascii_digit()
-                && device.as_bytes()[3] != b'0');
-        if reserved {
-            return Err(format!("“{device}” is reserved by Windows"));
-        }
+    if let Some(why) = dove_os::paths::reserved_name(part) {
+        return Err(why);
     }
     Ok(())
 }
@@ -103,12 +87,6 @@ fn shown(parent: &Path, path: &Path) -> String {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
-}
-
-/// Whether two paths name one item: the same apart from case where the file
-/// system ignores it (a case-only rename).
-fn same_item(a: &Path, b: &Path) -> bool {
-    cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 /// Create the file (empty) or folder at `path`, and the folders missing
@@ -204,82 +182,6 @@ pub(crate) fn move_plan(paths: &[PathBuf], folder: &Path, exists: impl Fn(&Path)
     }
     Ok(plan)
 }
-
-/// Move `path` (a file, or a folder with everything in it) to the Recycle
-/// Bin. Where it can't go there (a drive without one), the shell asks before
-/// deleting it for good.
-#[cfg(windows)]
-pub(crate) fn recycle(path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt as _;
-    use windows::{
-        Win32::UI::Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
-            SHFILEOPSTRUCTW, SHFileOperationW,
-        },
-        core::PCWSTR,
-    };
-
-    // The shell takes neither `\\?\` paths nor relative ones.
-    let path = std::path::absolute(path)?;
-    let text = path.as_os_str().to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    // A list of paths, each ended by a NUL, the list by another.
-    let mut from: Vec<u16> = std::ffi::OsStr::new(text).encode_wide().collect();
-    from.extend([0, 0]);
-    let flags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING;
-    let mut operation = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: flags.0 as u16,
-        ..Default::default()
-    };
-    // SAFETY: `operation` points at `from`, which outlives the call.
-    let code = unsafe { SHFileOperationW(&mut operation) };
-    if code != 0 {
-        return Err(io::Error::other(format!("the shell could not move it (error {code:#x})")));
-    }
-    if operation.fAnyOperationsAborted.as_bool() {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "it was not moved"));
-    }
-    Ok(())
-}
-
-/// Move `path` (a file, or a folder with everything in it) to the Trash.
-#[cfg(target_os = "macos")]
-pub(crate) fn recycle(path: &Path) -> io::Result<()> {
-    trash(path).map(drop)
-}
-
-/// Move `path` to the Trash and say where it is there (the Trash renames an
-/// item whose name it already holds).
-#[cfg(target_os = "macos")]
-fn trash(path: &Path) -> io::Result<PathBuf> {
-    use objc2_foundation::{NSFileManager, NSURL};
-
-    let path = std::path::absolute(path)?;
-    // The file manager's objects are released when the pool ends: this runs
-    // on a background thread, which has none of its own.
-    objc2::rc::autoreleasepool(|_| {
-        let url = NSURL::from_file_path(&path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "macOS can't name this path"))?;
-        let mut trashed = None;
-        NSFileManager::defaultManager()
-            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut trashed))
-            .map_err(|err| io::Error::other(err.localizedDescription().to_string()))?;
-        trashed
-            .and_then(|url| url.to_file_path())
-            .ok_or_else(|| io::Error::other("macOS did not say where it went"))
-    })
-}
-
-/// dove moves items to the Recycle Bin on Windows and the Trash on macOS.
-#[cfg(not(any(windows, target_os = "macos")))]
-pub(crate) fn recycle(_: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "dove can't move items to the Trash on this system yet"))
-}
-
-/// Where Delete moves an item, as the system names it.
-pub(crate) const BIN: &str = if cfg!(windows) { "the Recycle Bin" } else { "the Trash" };
 
 #[cfg(test)]
 mod tests {
@@ -413,21 +315,6 @@ mod tests {
         assert_eq!(fs::read_to_string(to.join("a.rs")).unwrap(), "fn a() {}");
         assert_eq!(fs::read_to_string(to.join("deep").join("b.rs")).unwrap(), "fn b() {}");
         assert!(copy_recursive(&from.join("a.rs"), &to.join("a.rs")).is_err(), "never over a file");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_deleted_item_is_in_the_trash_with_everything_in_it() {
-        let dir = scratch("trash");
-        let folder = dir.join("old code");
-        fs::create_dir_all(folder.join("deep")).unwrap();
-        fs::write(folder.join("deep").join("b.rs"), "fn b() {}").unwrap();
-        let trashed = trash(&folder).unwrap();
-        assert!(!folder.exists(), "it left the project");
-        assert_eq!(fs::read_to_string(trashed.join("deep").join("b.rs")).unwrap(), "fn b() {}");
-        assert!(trash(&folder).is_err(), "nothing is there to move any more");
-        let _ = fs::remove_dir_all(&trashed);
         let _ = fs::remove_dir_all(&dir);
     }
 

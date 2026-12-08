@@ -20,10 +20,6 @@ use std::{io::Read as _, path::Path};
 
 pub use model::{Builder, Frame, Func, Module, Profile, Sample, Source, Stack, Thread};
 
-/// Child processes start without a console window.
-#[cfg(windows)]
-pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 /// Profiles bigger than this (decompressed) are refused.
 const MAX_PROFILE: u64 = 2 << 30;
 

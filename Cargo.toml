@@ -22,6 +22,7 @@ members = [
     "crates/dove-home",
     "crates/dove-flow",
     "crates/dove-share",
+    "crates/dove-os",
 ]
 default-members = ["crates/dove"]
 # The vendored crates are patches of dependencies, not workspace members.
@@ -42,6 +43,8 @@ too_many_arguments = "allow"
 large_enum_variant = "allow"
 
 [workspace.dependencies]
+# Every OS primitive (processes, notifications, tray, trash, windows, input...) behind one API.
+dove-os = { path = "crates/dove-os" }
 dove-terminal = { path = "crates/dove-terminal" }
 dove-git = { path = "crates/dove-git" }
 dove-agents = { path = "crates/dove-agents" }
@@ -155,6 +158,30 @@ tokio = { version = "1", features = ["rt", "sync", "time"] }
 http = "1"
 # Tests only: serves rmcp's StreamableHttpService on localhost.
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# dove-os (ipc, window): native window handles from GPUI, the Win32 API, the
+# registry, AppKit and the window server, X11 (pure Rust, no libxcb).
+raw-window-handle = "0.6"
+windows = "0.62"
+winreg = "0.55"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+core-graphics = "0.24"
+core-foundation = "0.10"
+x11rb = { version = "0.13", default-features = false }
+# dove-os (spawn, process): Job Objects, consoles, tokens (Win32), signals and libproc (Unix).
+windows-sys = "0.61"
+libc = "0.2"
+# dove-os (notify, tray, badge, sound): AppKit's menu bar, Dock and sounds, the
+# User Notifications framework and its blocks (macOS); the session D-Bus and a
+# StatusNotifierItem tray (Linux). zbus and ksni run on async-io, never tokio:
+# zbus is one crate for every user in the build, and the others need no runtime.
+objc2-app-kit = { version = "0.3", default-features = false }
+objc2-user-notifications = { version = "0.3", default-features = false }
+block2 = "0.6"
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+# dove-os (trash): the freedesktop.org Trash on Linux and other unix.
+trash = { version = "5.2", default-features = false, features = ["chrono", "freedesktop"] }
 
 # gpui-base and gpui-component at the same revision, patched for the code
 # editor's gutter (see vendor/README.md). Same names and versions, so every

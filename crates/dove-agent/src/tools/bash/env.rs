@@ -65,15 +65,10 @@ const NON_INTERACTIVE: &[(&str, &str)] = &[
     ("GH_NO_UPDATE_NOTIFIER", "1"),
 ];
 
-/// Python on Windows otherwise writes to pipes in the ANSI code page.
-#[cfg(windows)]
-const PLATFORM: &[(&str, &str)] = &[("PYTHONIOENCODING", "utf-8"), ("PYTHONUTF8", "1")];
-#[cfg(not(windows))]
-const PLATFORM: &[(&str, &str)] = &[];
-
-/// The non-interactive environment for this platform.
+/// The non-interactive environment for this platform, with what makes
+/// programs write UTF-8 into the pipes ([`dove_os::spawn::UTF8_PIPES`]).
 pub fn non_interactive_env() -> impl Iterator<Item = (&'static str, &'static str)> {
-    NON_INTERACTIVE.iter().chain(PLATFORM).copied()
+    NON_INTERACTIVE.iter().chain(dove_os::spawn::UTF8_PIPES).copied()
 }
 
 /// The model providers' keys: never in an agent's commands (Settings ›

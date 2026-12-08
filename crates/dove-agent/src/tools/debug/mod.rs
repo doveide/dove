@@ -251,7 +251,7 @@ fn timeout_arg(args: &Json) -> Duration {
 /// A path the adapter takes: absolute, with this system's separators.
 fn resolve_file(cwd: &Path, raw: &str) -> PathBuf {
     let path = util::resolve_path(cwd, raw);
-    if cfg!(windows) { PathBuf::from(path.to_string_lossy().replace('/', "\\")) } else { path }
+    dove_os::paths::native_separators(&path).into_owned()
 }
 
 fn block<T>(future: impl Future<Output = Result<T, dove_dap::client::ClientError>>) -> Result<T, String> {

@@ -334,7 +334,10 @@ pub fn post(notice: Notice, cx: &mut App) {
     if notice.kind != Kind::NeedsYou && notice.source.as_ref().is_some_and(|(key, _)| muted.iter().any(|muted| muted == key.as_ref())) {
         return;
     }
-    let channels = notice.kind.channels();
+    let mut channels = notice.kind.channels();
+    // Where the OS can't show Dove's notifications (Settings says why),
+    // Dove's banner and list stand in.
+    channels.windows &= toast::available();
     let now = Local::now();
     let route = route(channels, in_front(cx), store::get(ids::ONLY_AWAY, None), quiet(now, cx));
     log::info!("notification ({:?}): {} — {:?}", notice.kind, notice.title, route);
@@ -368,8 +371,10 @@ pub fn post(notice: Notice, cx: &mut App) {
     if route.banner {
         banner::show(id, cx);
     }
-    if route.sound {
-        play_sound();
+    if route.sound
+        && let Err(error) = dove_os::sound::notice()
+    {
+        log::warn!("playing the notification sound: {error}");
     }
     changed(cx);
 }
@@ -738,33 +743,6 @@ pub fn act(id: u64, ix: usize, window: &mut Window, cx: &mut App) {
     mark_read(id, cx);
     if let Some(action) = entry.notice.actions.get(ix) {
         (action.run)(window, cx);
-    }
-}
-
-/// The system's notification sound.
-pub fn play_sound() {
-    #[cfg(windows)]
-    {
-        // user32's MessageBeep; the `windows` crate's binding needs a
-        // feature dove doesn't otherwise build.
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn MessageBeep(kind: u32) -> i32;
-        }
-        /// MB_ICONASTERISK: the system's "information" sound.
-        const ASTERISK: u32 = 0x40;
-        // SAFETY: MessageBeep takes a sound type and only queues the sound.
-        if unsafe { MessageBeep(ASTERISK) } == 0 {
-            log::warn!("playing the notification sound: {}", std::io::Error::last_os_error());
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("afplay").arg("/System/Library/Sounds/Glass.aiff").spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("canberra-gtk-play").args(["-i", "message-new-instant"]).spawn();
     }
 }
 

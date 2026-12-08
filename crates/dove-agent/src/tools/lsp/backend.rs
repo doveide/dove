@@ -11,6 +11,7 @@ use std::{
     thread,
 };
 
+use dove_os::paths::same_path;
 use dove_lsp::{
     ApplyEditRequest, Backoff, Client, Event, LanguageServer, ServerConfig, ServerInfo, ServerState, lsp_types as lsp,
     path_to_uri, uri_to_path,
@@ -263,28 +264,6 @@ pub(crate) fn backend() -> &'static dyn LspBackend {
     }
 }
 
-pub(super) fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        let a = a.to_string_lossy().replace('\\', "/");
-        let b = b.to_string_lossy().replace('\\', "/");
-        a.trim_end_matches('/').eq_ignore_ascii_case(b.trim_end_matches('/'))
-    } else {
-        a == b
-    }
-}
-
-/// Whether `path` is `root` or lies inside it.
-fn holds(root: &Path, path: &Path) -> bool {
-    if cfg!(windows) {
-        let root = root.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let path = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
-        let root = root.trim_end_matches('/');
-        path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    } else {
-        path.starts_with(root)
-    }
-}
-
 /// Which of `roots` (the workspace roots servers run for) serves `path`
 /// asked about from `root`: the one at `root`, else the deepest one that
 /// holds the file.
@@ -295,7 +274,7 @@ pub fn root_for<'a>(roots: impl IntoIterator<Item = &'a Path>, root: &Path, path
             return Some(index);
         }
         let depth = candidate.components().count();
-        if holds(candidate, path) && best.is_none_or(|(_, deepest)| depth > deepest) {
+        if dove_os::paths::within(candidate, path) && best.is_none_or(|(_, deepest)| depth > deepest) {
             best = Some((index, depth));
         }
     }
@@ -621,44 +600,17 @@ pub(super) fn no_server_for(path: &Path) -> String {
 /// (`~/.cargo/bin`, Go's, LLVM's). A rustup proxy whose component isn't
 /// installed ("Unknown binary 'rust-analyzer.exe'") doesn't count.
 fn find_program(program: &str) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
-    if let Some(gobin) = std::env::var_os("GOBIN") {
-        dirs.push(PathBuf::from(gobin));
-    }
-    if let Some(home) = crate::tools::util::home_dir() {
-        dirs.push(home.join(".cargo").join("bin"));
-        dirs.push(home.join("go").join("bin"));
-    }
-    if cfg!(windows) {
-        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        dirs.push(program_files.join(r"LLVM\bin"));
-        dirs.push(program_files.join(r"Go\bin"));
-    }
-    let names: Vec<String> = if cfg!(windows) {
-        ["exe", "cmd", "bat"].iter().map(|extension| format!("{program}.{extension}")).collect()
-    } else {
-        vec![program.to_owned()]
-    };
-    dirs.iter()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
-        .filter(|path| path.is_file())
-        .find(|path| {
-            let proxy = path.parent().is_some_and(|dir| dir.ends_with(Path::new(".cargo").join("bin")));
-            !proxy || runs(path)
-        })
+    dove_os::paths::programs_in(program, dove_os::paths::program_dirs()).find(|path| {
+        let proxy = path.parent().is_some_and(|dir| dir.ends_with(Path::new(".cargo").join("bin")));
+        !proxy || runs(path)
+    })
 }
 
 /// Whether `program --version` succeeds.
 fn runs(program: &Path) -> bool {
     let mut command = std::process::Command::new(program);
     command.arg("--version").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     command.status().is_ok_and(|status| status.success())
 }
 
@@ -707,7 +659,7 @@ mod tests {
         std::fs::write(dir.join("go.mod"), "module x\n").unwrap();
         assert_eq!(Language::of_project(&dir), Some(Language::Go));
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(same_path(Path::new(r"C:\a\B"), Path::new("c:/a/b/")) || !cfg!(windows));
+        assert!(same_path(Path::new(r"C:\a\B"), Path::new("c:/a/b/")) || !dove_os::paths::CASE_INSENSITIVE);
     }
 
     #[test]

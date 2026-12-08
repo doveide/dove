@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+# The automation endpoints (named pipes / sockets).
+dove-os.workspace = true
 
 [lints]
 workspace = true

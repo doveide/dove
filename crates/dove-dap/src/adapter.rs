@@ -7,6 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
+use dove_os::paths::exe;
 use serde::{Deserialize, Serialize};
 
 /// A debug adapter dove knows how to start.
@@ -224,31 +225,8 @@ pub(crate) struct Env<'a> {
 
 impl Env<'static> {
     pub fn current() -> Self {
-        let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
-        if cfg!(windows) {
-            let program_files = std::env::var_os("ProgramFiles")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-            for folder in [r"LLVM\bin", r"Go\bin", r"nodejs", r"dotnet"] {
-                dirs.push(program_files.join(folder));
-            }
-        } else {
-            for folder in [
-                "/opt/homebrew/opt/llvm/bin",
-                "/usr/local/opt/llvm/bin",
-                "/usr/local/go/bin",
-                "/usr/local/bin",
-                "/opt/homebrew/bin",
-                "/usr/bin",
-            ] {
-                dirs.push(PathBuf::from(folder));
-            }
-        }
-        dirs.retain(|dir| !dir.as_os_str().is_empty());
         Env {
-            dirs,
+            dirs: dove_os::paths::program_dirs(),
             home: dove_home::home_dir(),
             adapters: adapters_dir(),
             gobin: std::env::var_os("GOBIN").map(PathBuf::from).filter(|dir| !dir.as_os_str().is_empty()),
@@ -258,45 +236,22 @@ impl Env<'static> {
 }
 
 impl Env<'_> {
-    /// The first program `name` in [`Env::dirs`] (`.exe`, `.cmd` or `.bat`
-    /// on Windows).
+    /// The first program `name` in [`Env::dirs`].
     pub fn which(&self, name: &str) -> Option<PathBuf> {
-        self.dirs.iter().find_map(|dir| executable(dir, name))
+        dove_os::paths::which_in(name, &self.dirs)
     }
-}
-
-/// `dir/name` when it is a program (with an `.exe`, `.cmd` or `.bat`
-/// extension on Windows).
-fn executable(dir: &Path, name: &str) -> Option<PathBuf> {
-    let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
-    extensions.iter().find_map(|extension| {
-        let candidate = dir.join(format!("{name}{extension}"));
-        candidate.is_file().then_some(candidate)
-    })
 }
 
 /// Run `program` without a console window; its stdout when it succeeded.
 pub(crate) fn run_tool(program: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    no_window(&mut command);
+    dove_os::spawn::quiet(&mut command);
     let output = command.output().ok()?;
     output
         .status
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// Keep a child process from opening a console window on Windows.
-pub(crate) fn no_window(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
 }
 
 pub(crate) fn find_in(id: AdapterId, env: &Env) -> Option<AdapterCommand> {
@@ -310,8 +265,7 @@ pub(crate) fn find_in(id: AdapterId, env: &Env) -> Option<AdapterCommand> {
     match id {
         AdapterId::LldbDap => find_lldb_dap(env).map(|program| command(program, &[], Connect::Stdio)),
         AdapterId::CodeLldb => {
-            let name = if cfg!(windows) { "codelldb.exe" } else { "codelldb" };
-            let program = env.adapters.as_ref()?.join("codelldb").join("extension").join("adapter").join(name);
+            let program = env.adapters.as_ref()?.join("codelldb").join("extension").join("adapter").join(exe("codelldb"));
             program
                 .is_file()
                 .then(|| command(program, &["--port", "{port}"], Connect::Tcp))
@@ -336,8 +290,7 @@ pub(crate) fn find_in(id: AdapterId, env: &Env) -> Option<AdapterCommand> {
         AdapterId::Netcoredbg => env
             .which("netcoredbg")
             .or_else(|| {
-                let name = if cfg!(windows) { "netcoredbg.exe" } else { "netcoredbg" };
-                find_file(&env.adapters.as_ref()?.join("netcoredbg"), name, 3)
+                find_file(&env.adapters.as_ref()?.join("netcoredbg"), &exe("netcoredbg"), 3)
             })
             .map(|program| command(program, &["--interpreter=vscode"], Connect::Stdio)),
     }
@@ -381,7 +334,7 @@ fn find_dlv(env: &Env) -> Option<PathBuf> {
     if let Some(found) = env.which("dlv") {
         return Some(found);
     }
-    if let Some(found) = env.gobin.as_deref().and_then(|dir| executable(dir, "dlv")) {
+    if let Some(found) = env.gobin.as_deref().and_then(|dir| dove_os::paths::which_in("dlv", [dir])) {
         return Some(found);
     }
     let gopath = env
@@ -395,7 +348,7 @@ fn find_dlv(env: &Env) -> Option<PathBuf> {
                 .collect::<Vec<_>>()
         });
     let home = env.home.iter().map(|home| home.join("go").join("bin"));
-    gopath.chain(home).find_map(|dir| executable(&dir, "dlv"))
+    gopath.chain(home).find_map(|dir| dove_os::paths::which_in("dlv", [dir]))
 }
 
 /// A Python 3 that runs (not the Windows Store's placeholder), as the real
@@ -404,12 +357,10 @@ pub(crate) fn find_python(env: &Env) -> Option<PathBuf> {
     pythons(env).next()
 }
 
+/// The Python 3 interpreters: the `py` launcher (Windows' python.org
+/// install), then `python3` and `python`.
 fn pythons<'a>(env: &'a Env) -> impl Iterator<Item = PathBuf> + 'a {
-    let launchers: &[(&str, &[&str])] = if cfg!(windows) {
-        &[("py", &["-3"]), ("python3", &[]), ("python", &[])]
-    } else {
-        &[("python3", &[]), ("python", &[])]
-    };
+    let launchers: &[(&str, &[&str])] = &[("py", &["-3"]), ("python3", &[]), ("python", &[])];
     launchers.iter().filter_map(|(name, pre)| {
         let program = env.which(name)?;
         let mut args = pre.to_vec();
@@ -484,13 +435,11 @@ mod tests {
 
     use super::*;
 
-    fn exe(name: &str) -> String {
-        format!("{name}{}", std::env::consts::EXE_SUFFIX)
-    }
-
+    /// An empty program (executable where files have the bit).
     fn touch(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"").unwrap();
+        dove_os::paths::make_executable(path, None).unwrap();
     }
 
     #[test]

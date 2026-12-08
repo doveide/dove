@@ -303,7 +303,7 @@ fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     let path = path.strip_prefix("//?/").unwrap_or(&path);
     let path = path.trim_end_matches('/');
-    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
+    dove_os::paths::fold_case(path)
 }
 
 #[cfg(test)]

@@ -752,7 +752,7 @@ pub fn csv(uses: &[super::Use]) -> String {
 
 fn export(cx: &mut App) {
     let text = csv(super::uses(cx));
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(std::path::PathBuf::from).unwrap_or_default();
+    let home = dove_os::paths::home_dir().unwrap_or_default();
     let picked = cx.prompt_for_new_path(&home, Some("dove-spending.csv"));
     cx.spawn(async move |_| {
         let Ok(Ok(Some(path))) = picked.await else { return };

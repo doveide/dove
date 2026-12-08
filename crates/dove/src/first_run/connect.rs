@@ -128,8 +128,8 @@ pub fn count_models(body: &str) -> Option<usize> {
 }
 
 fn installed(program: &str, folders: &[&str]) -> bool {
-    crate::toolchains::find_program(program).is_some()
-        || std::env::var_os("LOCALAPPDATA").is_some_and(|base| folders.iter().any(|folder| std::path::Path::new(&base).join("Programs").join(folder).is_dir()))
+    dove_os::paths::find_program(program).is_some()
+        || dove_os::paths::app_roots().iter().any(|root| folders.iter().any(|folder| root.join(folder).is_dir()))
         || dove_home::home_dir().is_some_and(|home| home.join(format!(".{program}")).is_dir())
 }
 
@@ -678,7 +678,7 @@ impl FirstRun {
                 )
             });
         let line = |icon: IconName, color: Hsla, text: String, ink: Hsla| div().flex().items_start().gap(px(7.)).child(div().pt(px(1.5)).child(Icon::new(icon).size(px(12.)).text_color(color))).child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(ink).child(text));
-        let safe = line(IconName::Lock, t.text_muted, format!("Saved in {}. Never written into your project, and only ever sent to {name}.", providers::keychain()), t.text_muted);
+        let safe = line(IconName::Lock, t.text_muted, format!("Saved in {}. Never written into your project, and only ever sent to {name}.", dove_os::secrets::keychain_label()), t.text_muted);
         let mut panel = div().flex().flex_col().gap(px(10.)).pt(px(14.)).pb(px(14.)).px(px(16.)).rounded(px(10.)).bg(t.veil(0x08)).border_1().border_color(t.veil(0x14)).child(header);
         let models_line = |count: usize| {
             let names: Vec<String> = models::picker_models(cx).into_iter().filter(|(choice, _)| *choice.provider == **id).map(|(choice, _)| choice.name.to_string()).collect();

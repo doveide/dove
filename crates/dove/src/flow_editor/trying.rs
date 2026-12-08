@@ -115,12 +115,7 @@ pub fn run_order(graph: &Graph) -> Vec<NodeId> {
 fn git(dir: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
     let mut command = Command::new("git");
     command.arg("-C").arg(dir).args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // No console window flashing up.
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     command.output()
 }
 

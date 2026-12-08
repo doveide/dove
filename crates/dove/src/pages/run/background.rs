@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io::{BufRead as _, BufReader, Read},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -186,24 +186,15 @@ impl Background {
     /// Run `command` in `cwd` in the background (through the system's
     /// shell), with `env` set on top of dove's.
     pub fn start(&mut self, command: String, cwd: PathBuf, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Result<u64, String> {
-        let mut shell = shell_command(&command);
+        let mut shell = dove_os::spawn::shell_line(&command);
         shell
             .current_dir(&cwd)
             .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            shell.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            shell.process_group(0);
-        }
+        // Its own process group, so Stop reaches what it starts.
+        dove_os::spawn::own_group(dove_os::spawn::quiet(&mut shell));
         let mut child = shell.spawn().map_err(|err| format!("Could not start {command}: {err}"))?;
         let key = self.next_key();
         let pid = child.id();
@@ -254,7 +245,7 @@ impl Background {
             Origin::Own { stopped } => {
                 stopped.store(true, Ordering::SeqCst);
                 let pid = process.pid;
-                cx.background_executor().spawn(async move { dove_build::kill_tree(pid) }).detach();
+                cx.background_executor().spawn(async move { dove_os::process::kill_tree(pid) }).detach();
             }
         }
         // A row that only said its port was taken goes.
@@ -289,7 +280,7 @@ impl Background {
             return;
         };
         let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().spawn(async move { dove_build::kill_tree(owner.pid) }).await;
+            cx.background_executor().spawn(async move { dove_os::process::kill_tree(owner.pid) }).await;
             let _ = this.update(cx, |this, cx| {
                 let _ = this.restart(key, None, cx);
             });
@@ -413,18 +404,6 @@ fn read_pipe(pipe: impl Read + Send + 'static, sender: smol::channel::Sender<Eve
     })
 }
 
-fn shell_command(command: &str) -> Command {
-    if cfg!(windows) {
-        let mut shell = Command::new("cmd");
-        shell.args(["/D", "/S", "/C", command]);
-        shell
-    } else {
-        let mut shell = Command::new("sh");
-        shell.args(["-c", command]);
-        shell
-    }
-}
-
 /// The port a server's output says it listens on: `http://localhost:5173/`,
 /// `127.0.0.1:8000`, `0.0.0.0:3000`, `[::]:8080`.
 pub fn served_port(line: &str) -> Option<u16> {
@@ -492,7 +471,7 @@ pub fn with_port(command: &str, port: u16) -> String {
 
 /// Who listens on TCP `port` on this machine. Blocking.
 fn port_owner(port: u16) -> Option<PortOwner> {
-    let pid = listening_pid(port)?;
+    let pid = dove_os::process::listening_pid(port)?;
     let mut system = sysinfo::System::new();
     let sys_pid = sysinfo::Pid::from_u32(pid);
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[sys_pid]));
@@ -504,44 +483,6 @@ fn port_owner(port: u16) -> Option<PortOwner> {
             .map(|process| process.name().to_string_lossy().trim_end_matches(".exe").to_owned())
             .unwrap_or_else(|| format!("pid {pid}")),
         running_for: process.map(|process| Duration::from_secs(process.run_time())),
-    })
-}
-
-#[cfg(windows)]
-fn listening_pid(port: u16) -> Option<u32> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = Command::new("netstat")
-        .args(["-ano", "-p", "TCP"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    netstat_listener(&String::from_utf8_lossy(&output.stdout), port)
-}
-
-#[cfg(unix)]
-fn listening_pid(port: u16) -> Option<u32> {
-    let output = Command::new("lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| line.trim().parse().ok())
-}
-
-/// The process listening on `port` in `netstat -ano` output.
-#[cfg_attr(not(windows), allow(dead_code))] // Read on Windows; tested everywhere.
-fn netstat_listener(text: &str, port: u16) -> Option<u32> {
-    let suffix = format!(":{port}");
-    text.lines().find_map(|line| {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        match fields.as_slice() {
-            [_, local, _, state, pid] if local.ends_with(&suffix) && state.eq_ignore_ascii_case("LISTENING") => pid.parse().ok(),
-            _ => None,
-        }
     })
 }
 
@@ -602,21 +543,6 @@ mod tests {
         assert_eq!(with_port("npm run dev", 5174), "npm run dev -- --port 5174");
         assert_eq!(with_port("vite", 5174), "vite --port 5174");
         assert_eq!(with_port("npm run dev -- --host", 5174), "npm run dev -- --host --port 5174");
-    }
-
-    #[test]
-    fn netstat_names_the_listener() {
-        let text = "
-Active Connections
-
-  Proto  Local Address          Foreign Address        State           PID
-  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1112
-  TCP    127.0.0.1:51730        127.0.0.1:5173         ESTABLISHED     900
-  TCP    [::1]:5173             [::]:0                 LISTENING       4412
-";
-        assert_eq!(netstat_listener(text, 5173), Some(4412));
-        assert_eq!(netstat_listener(text, 135), Some(1112));
-        assert_eq!(netstat_listener(text, 8080), None);
     }
 
     #[test]

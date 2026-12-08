@@ -128,7 +128,7 @@ impl Drop for CommandRun<'_> {
 }
 
 fn fold(key: &Path) -> PathBuf {
-    if cfg!(windows) { PathBuf::from(key.to_string_lossy().to_lowercase()) } else { key.to_path_buf() }
+    dove_os::paths::path_key(key)
 }
 
 impl EditStore {

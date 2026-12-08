@@ -66,11 +66,7 @@ pub(crate) fn init(cx: &mut App) {
 pub(crate) fn start_in(root: &Path, open_file: Option<&Path>) -> std::path::PathBuf {
     match store::get::<String>("terminal.start_in", Some(root)).as_str() {
         "file" => open_file.and_then(Path::parent).filter(|dir| dir.is_dir()).unwrap_or(root).to_path_buf(),
-        "home" => std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(std::path::PathBuf::from)
-            .filter(|home| home.is_dir())
-            .unwrap_or_else(|| root.to_path_buf()),
+        "home" => dove_os::paths::home_dir().filter(|home| home.is_dir()).unwrap_or_else(|| root.to_path_buf()),
         _ => root.to_path_buf(),
     }
 }

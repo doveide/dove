@@ -172,24 +172,30 @@ pub(crate) fn run_in_terminal(deps: &PaneDeps, program: PathBuf, args: &[&str], 
     });
 }
 
-/// Install the GitHub CLI, sign in, or publish the repository, in a dove
-/// terminal (they all ask questions).
+/// The GitHub CLI as each package manager names it.
+const GH: dove_os::open::Package =
+    dove_os::open::Package { name: "GitHub CLI", winget: "GitHub.cli", brew: "gh", apt: "gh", dnf: "gh", pacman: "github-cli", zypper: "gh" };
+
+/// Install the GitHub CLI (with this machine's package manager), sign in,
+/// or publish the repository, in a dove terminal (they all ask questions).
 pub(crate) fn connect_github(deps: &PaneDeps, status: &GhStatus, window: &mut Window, cx: &mut App) {
-    let (program, args): (PathBuf, &[&str]) = match status {
-        GhStatus::Missing if cfg!(windows) => ("winget".into(), &["install", "--id", "GitHub.cli", "-e"]),
-        GhStatus::Missing if cfg!(target_os = "macos") => ("brew".into(), &["install", "gh"]),
-        GhStatus::Missing => {
-            cx.open_url("https://github.com/cli/cli#installation");
-            return;
-        }
+    let (program, args): (PathBuf, Vec<String>) = match status {
+        GhStatus::Missing => match dove_os::open::install_command(&GH, false) {
+            Some(install) => (install.program, install.args),
+            None => {
+                cx.open_url("https://github.com/cli/cli#installation");
+                return;
+            }
+        },
         // By its path when it is installed but not on `PATH`.
         GhStatus::SignedOut => {
-            let program = dove_build::which("gh").map(|_| "gh".into()).or_else(gh::program);
-            (program.unwrap_or_else(|| "gh".into()), &["auth", "login"])
+            let program = dove_os::paths::find_program("gh").map(|_| "gh".into()).or_else(gh::program);
+            (program.unwrap_or_else(|| "gh".into()), vec!["auth".into(), "login".into()])
         }
-        GhStatus::Ready { .. } => ("gh".into(), &["repo", "create"]),
+        GhStatus::Ready { .. } => ("gh".into(), vec!["repo".into(), "create".into()]),
     };
-    run_in_terminal(deps, program, args, window, cx);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_in_terminal(deps, program, &args, window, cx);
 }
 
 /// The GitHub affordance for the header, when GitHub isn't fully there.

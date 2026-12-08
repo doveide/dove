@@ -10,7 +10,7 @@
 //! hint under it (Enter makes it, nested paths and all; Esc or a click
 //! elsewhere cancels). Rename (F2) edits the name in place with the
 //! extension left out of the selection, and open files follow it. Delete
-//! (Del) moves to the Recycle Bin (the Trash on macOS) after asking.
+//! (Del) moves to the Recycle Bin (the Trash on macOS and Linux) after asking.
 //! Dragging rows onto a folder moves them there (the folder lights up and
 //! a hint says where they go; Esc cancels), files dropped from the system
 //! are copied in. Right-click menus hold the file and folder actions, then
@@ -36,6 +36,7 @@ use std::{
 };
 
 use dove_git::ChangeKind;
+use dove_os::trash;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::*;
 #[cfg(automation)]
@@ -1284,7 +1285,7 @@ impl FileTree {
         });
     }
 
-    /// Ask, then move `paths` to the Recycle Bin or the Trash ([`ops::BIN`])
+    /// Ask, then move `paths` to the Recycle Bin or the Trash ([`trash::NAME`])
     /// and close their file panes.
     fn delete(&mut self, paths: Vec<(PathBuf, bool)>, window: &mut Window, cx: &mut Context<Self>) {
         let root = self.root(cx);
@@ -1304,16 +1305,16 @@ impl FileTree {
             let name = |path: &Path| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             let (title, mut detail) = match paths.as_slice() {
                 [(path, is_dir)] => (
-                    format!("Move {} to {}?", name(path), ops::BIN),
+                    format!("Move {} to {}?", name(path), trash::NAME),
                     if *is_dir {
-                        format!("The folder and everything in it can be restored from {}.", ops::BIN)
+                        format!("The folder and everything in it can be restored from {}.", trash::NAME)
                     } else {
-                        format!("It can be restored from {}.", ops::BIN)
+                        format!("It can be restored from {}.", trash::NAME)
                     },
                 ),
                 many => (
-                    format!("Move {} items to {}?", many.len(), ops::BIN),
-                    format!("They can be restored from {}.", ops::BIN),
+                    format!("Move {} items to {}?", many.len(), trash::NAME),
+                    format!("They can be restored from {}.", trash::NAME),
                 ),
             };
             if unsaved {
@@ -1336,7 +1337,7 @@ impl FileTree {
                         .background_executor()
                         .spawn(async move {
                             targets.into_iter().map(|path| {
-                                let result = ops::recycle(&path);
+                                let result = trash::trash(&path, trash::Otherwise::Ask);
                                 (path, result)
                             }).collect::<Vec<_>>()
                         })
@@ -1349,7 +1350,7 @@ impl FileTree {
                                     window,
                                     cx,
                                     NoticeLevel::Error,
-                                    format!("Could not move {} to {}: {err}", name(&path), ops::BIN),
+                                    format!("Could not move {} to {}: {err}", name(&path), trash::NAME),
                                 ),
                             }
                         }

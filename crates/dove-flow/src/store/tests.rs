@@ -297,7 +297,7 @@ fn a_project_key_is_its_repository_root_from_a_subfolder_or_another_worktree() {
     assert!(!key.contains('\\'), "{key}");
     assert!(!key.ends_with('/'), "{key}");
     let expected = main.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) {
+    if dove_os::paths::DRIVES {
         assert_eq!(key, expected.to_lowercase());
         assert_eq!(project_key(Path::new("C:\\Users\\Me\\Plain\\")), "c:/users/me/plain");
         assert_eq!(project_key(Path::new("C:\\")), "c:/");

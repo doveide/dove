@@ -282,7 +282,7 @@ fn open_in_wsl(hosts: &Entity<Hosts>, distro: String, dir: String, window: &mut 
             let home = cx.background_executor().spawn({
                 let distro = distro.clone();
                 let needs_home = dir.starts_with('~');
-                async move { if needs_home { wsl_home(&distro) } else { None } }
+                async move { if needs_home { dove_os::shells::wsl_home(&distro) } else { None } }
             });
             let home = home.await.unwrap_or_else(|| "/".into());
             let _ = cx.update(|window, cx| {
@@ -346,16 +346,6 @@ fn connect_then_open(
             });
         })
         .detach();
-}
-
-/// The Linux home of a WSL distro's default user.
-fn wsl_home(distro: &str) -> Option<String> {
-    let mut command = std::process::Command::new("wsl.exe");
-    command.args(["-d", distro, "-e", "sh", "-c", "printf %s \"$HOME\""]);
-    wsl::hide_console(&mut command);
-    let output = command.output().ok().filter(|output| output.status.success())?;
-    let home = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    home.starts_with('/').then_some(home)
 }
 
 /// An SSH host typed into the search field: `[user@]host[:port]`.

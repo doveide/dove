@@ -108,7 +108,7 @@ pub fn names(cwd: &Path, roots: &[PathBuf], path: &Path) -> Names {
 pub fn order_key(shown: &str) -> String {
     // `/` becomes the lowest character, so comparing whole strings compares
     // component by component: `a/z` sorts before `a.rs` and `a-b`.
-    let folded = if cfg!(windows) { shown.to_lowercase() } else { shown.to_owned() };
+    let folded = dove_os::paths::fold_case(shown);
     folded.replace('/', "\0")
 }
 
@@ -125,7 +125,7 @@ impl Patterns {
     /// `what` names the argument in an error (`include`).
     pub fn new(cwd: &Path, patterns: &[String], what: &str) -> Result<Self, String> {
         let mut builder = GitignoreBuilder::new(cwd);
-        builder.case_insensitive(cfg!(windows)).map_err(|error| error.to_string())?;
+        builder.case_insensitive(dove_os::paths::CASE_INSENSITIVE).map_err(|error| error.to_string())?;
         for pattern in patterns {
             let line = pattern.strip_prefix("./").unwrap_or(pattern);
             builder

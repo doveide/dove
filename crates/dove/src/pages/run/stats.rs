@@ -49,8 +49,8 @@ impl Sampler {
         Some(Reading {
             cpu: process.cpu_usage().max(0.),
             memory: process.memory(),
-            threads: threads(self.pid),
-            handles: handles(self.pid),
+            threads: dove_os::process::threads(self.pid),
+            handles: dove_os::process::handles(self.pid),
         })
     }
 }
@@ -58,96 +58,6 @@ impl Sampler {
 /// What the stat under the sparklines is called on this system.
 pub fn handles_label() -> &'static str {
     if cfg!(windows) { "Handles" } else { "Open files" }
-}
-
-#[cfg(target_os = "linux")]
-fn threads(pid: u32) -> Option<u32> {
-    Some(std::fs::read_dir(format!("/proc/{pid}/task")).ok()?.count() as u32)
-}
-
-#[cfg(target_os = "linux")]
-fn handles(pid: u32) -> Option<u32> {
-    Some(std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?.count() as u32)
-}
-
-#[cfg(windows)]
-fn threads(pid: u32) -> Option<u32> {
-    use std::ffi::c_void;
-    // Toolhelp's thread walk (kernel32), declared here: the `windows`
-    // crate's ToolHelp feature would rebuild gpui's copy of it.
-    #[repr(C)]
-    struct ThreadEntry32 {
-        size: u32,
-        usage: u32,
-        thread_id: u32,
-        owner_process_id: u32,
-        base_priority: i32,
-        delta_priority: i32,
-        flags: u32,
-    }
-    const TH32CS_SNAPTHREAD: u32 = 0x4;
-    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
-        fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
-        fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-    // SAFETY: the snapshot handle is checked before use and closed once; the
-    // entry is a properly sized THREADENTRY32 the calls write into.
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entry = ThreadEntry32 {
-            size: std::mem::size_of::<ThreadEntry32>() as u32,
-            usage: 0,
-            thread_id: 0,
-            owner_process_id: 0,
-            base_priority: 0,
-            delta_priority: 0,
-            flags: 0,
-        };
-        let mut count = 0;
-        let mut more = Thread32First(snapshot, &mut entry) != 0;
-        while more {
-            if entry.owner_process_id == pid {
-                count += 1;
-            }
-            more = Thread32Next(snapshot, &mut entry) != 0;
-        }
-        CloseHandle(snapshot);
-        (count > 0).then_some(count)
-    }
-}
-
-#[cfg(windows)]
-fn handles(pid: u32) -> Option<u32> {
-    use windows::Win32::{
-        Foundation::CloseHandle,
-        System::Threading::{GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
-    };
-    // SAFETY: the process handle is checked and closed; the count is
-    // written into a local.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut count = 0u32;
-        let read = GetProcessHandleCount(process, &mut count);
-        let _ = CloseHandle(process);
-        read.ok().map(|()| count)
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn threads(_: u32) -> Option<u32> {
-    None
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn handles(_: u32) -> Option<u32> {
-    None
 }
 
 /// The last [`SAMPLES`] readings.
