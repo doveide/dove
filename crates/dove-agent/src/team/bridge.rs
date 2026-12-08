@@ -172,10 +172,15 @@ impl Bridge {
     pub fn person_left(&self, id: &str) {
         let shared = &self.shared;
         let person = shared.team.teammates().into_iter().find(|teammate| teammate.person.id == id).map(|teammate| teammate.person);
-        let gone = lock(&shared.proxies).remove(id);
+        // Off the team and the bus at once: `sync` reads the team under this
+        // lock, so their agents arriving meanwhile can't bring them back.
+        let gone = {
+            let mut proxies = lock(&shared.proxies);
+            shared.team.remove_person(id);
+            proxies.remove(id)
+        };
         drop(gone);
         lock(&shared.agents).remove(id);
-        shared.team.remove_person(id);
         if let Some(person) = person {
             shared.hub.notice(&format!("{} left; their agents (@{}/…) are gone.", person.name, person.handle));
         }
@@ -270,13 +275,16 @@ impl Shared {
 
     /// `id`'s proxies match the agents their dove last published.
     fn sync(&self, id: &str) {
+        // The team is read under the lock: a sync that read it earlier can't
+        // undo a later one, nor bring back someone who left.
+        let mut proxies = lock(&self.proxies);
         let Some(teammate) = self.team.teammates().into_iter().find(|teammate| teammate.person.id == id) else {
-            let gone = lock(&self.proxies).remove(id);
+            let gone = proxies.remove(id);
+            drop(proxies);
             drop(gone);
             return;
         };
         let person = &teammate.person;
-        let mut proxies = lock(&self.proxies);
         let mut old = proxies.remove(id).unwrap_or_default();
         // A new handle renames them all.
         old.retain(|proxy| proxy.handle == person.handle);
@@ -653,6 +661,19 @@ mod tests {
         fn send(&self, _: Option<&str>, _: TeamPayload) {}
     }
 
+    /// A dove's lead, as published.
+    fn lead() -> AgentInfo {
+        AgentInfo {
+            name: "Flock".into(),
+            role: "lead".into(),
+            lead: true,
+            status: "working".into(),
+            task: None,
+            activity: None,
+            files: Vec::new(),
+        }
+    }
+
     #[test]
     fn agents_sent_before_the_join_apply_on_it() {
         let root = std::env::temp_dir().join(format!("dove-bridge-early-{}", std::process::id()));
@@ -661,21 +682,38 @@ mod tests {
         let hub = Hub::new();
         let alice = hub.join_root(None, None, Arc::new(|_| {}));
         let bridge = Bridge::on(hub, team, Arc::new(Nowhere));
-        let lead = AgentInfo {
-            name: "Flock".into(),
-            role: "lead".into(),
-            lead: true,
-            status: "working".into(),
-            task: None,
-            activity: None,
-            files: Vec::new(),
-        };
-        bridge.receive("b", TeamPayload::Agents { agents: vec![lead] });
+        bridge.receive("b", TeamPayload::Agents { agents: vec![lead()] });
         assert!(!roster(&alice).contains("@bob/"), "not in the session yet");
         bridge.person_joined(&person("b", "Bob", "bob"));
         let listed = roster(&alice);
         registry().close(&root);
         assert!(listed.contains("- @bob/Flock — Bob's lead, working\n"), "{listed}");
         assert_eq!(alice.send(Some("@bob"), "hi", None, false, &[]).unwrap().receipts[0].1, Receipt::Remote);
+    }
+
+    #[test]
+    fn a_teammate_who_leaves_as_their_agents_arrive_stays_gone() {
+        let root = std::env::temp_dir().join(format!("dove-bridge-leaving-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let team = registry().open(&root);
+        let hub = Hub::new();
+        let alice = hub.join_root(None, None, Arc::new(|_| {}));
+        let bridge = Arc::new(Bridge::on(hub, team, Arc::new(Nowhere)));
+        // Rounds, as the two interleave differently each time.
+        let left_behind = (0..2000).find_map(|round| {
+            bridge.person_joined(&person("b", "Bob", "bob"));
+            let arriving = {
+                let bridge = bridge.clone();
+                thread::spawn(move || bridge.receive("b", TeamPayload::Agents { agents: vec![lead()] }))
+            };
+            bridge.person_left("b");
+            arriving.join().unwrap();
+            // Their notices would pile up.
+            alice.briefing();
+            let listed = roster(&alice);
+            listed.contains("@bob/").then(|| format!("round {round}: {listed}"))
+        });
+        registry().close(&root);
+        assert_eq!(left_behind, None);
     }
 }
