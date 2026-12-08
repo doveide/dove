@@ -200,7 +200,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     the chat (an image card) without sending it to the model. The IDE gives the lead a
     `screenshot` tool (`target`: `window`, `pane:<title>` or `region`) that captures dove's own
     window to `%APPDATA%\dove\agent\screenshots\<target>-<HHMMSS>.png`, shows it in the chat and lets the
-    model see it. Shown images and attachments come back when a session is resumed.
+    model see it (on Windows, macOS and Linux under X11; under Wayland, which lets no app
+    capture a window, the lead has no `screenshot` tool). Shown images and attachments come
+    back when a session is resumed.
   - **Code you send** — hover › Ask Flock, a problem's Explain and Ask about the selection
     send the question with its code (the language server's declaration, the lines around
     it) as markdown fences, unchanged for the model; the prompt card shows the question as
@@ -284,7 +286,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     the program they wait on is waiting for someone, and the result says for what, so the agent
     acts on it like on any failure instead of sitting out a timeout. Other waits don't look yet:
     `build` (its builds, checks and test runs go through dove's own runners), `debug`, `browser`
-    and `computer`. A program's dialogs (Windows) and a web app that is up and broken are the
+    and `computer`. A program's dialogs and a web app that is up and broken are the
     two entries after this one.
     - *A question.* A program that printed a question (`Continue? [y/N]`, `Password:`, `Press
       any key`, a last line ending in `?`, `:` or `>`) and is blocked reading the answer is a
@@ -325,7 +327,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
       session shows as needing you, and the dock's toast and the system notification say the
       question (for every `ask`: the question itself, where they used to show what its first
       choice implies).
-  - **Dialogs of a program an agent runs** (Windows) — the same waits list the top-level
+  - **Dialogs of a program an agent runs** (Windows, macOS, Linux on X11) — the same waits list the top-level
     windows of the program's processes four times a second, whatever the program prints
     meanwhile, and a dialog ends the wait: a message box, the C runtime's assertion or `abort`
     box, a task dialog, a "save changes?" box, an installer's wizard page. A window is one when
@@ -386,8 +388,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
       is taken for the program's main window: it is reported as stalled, a minute in.
     - A window only framed like a dialog, of a program that keeps printing: the frame alone is
       not enough, so it is not read.
-    - macOS and Linux: no window is looked at (macOS has no computer use yet, Linux no window
-      listing here). A program stopped at a dialog there is reported as stalled, a minute in.
+    - macOS reads a window's kind and its elements through Accessibility (dove needs that
+      permission, else no window reads as a dialog); Linux on X11 lists windows by their EWMH
+      type and reads them through AT-SPI (an app without accessibility reads as nothing). On
+      Wayland no window is looked at: a program stopped at a dialog is reported as stalled, a
+      minute in.
     - The `debug` tool's waits look for neither dialogs nor questions yet.
   - **Web apps that are up and broken** — a port that answers and a page that loaded are not
     yet an app that works, and the agent is told when it isn't. `service` `start` with
@@ -433,18 +438,24 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     local page's. Whether a line is of a local page is decided when it happens, so what another
     site did stays marked after the tab went on to localhost; a blank page that another page
     opened is that page's.
-  - **Native apps** (Windows) — every Flock agent, in the IDE and the `flock` CLI, has one
-    `computer` tool: `windows` lists the top-level windows (id, title, process, bounds),
-    `screenshot` captures a window or a monitor (scaled to at most 1568 px and 1.15 MP, the
-    scale reported), `tree` reads a window's UI Automation elements (role, name, value, bounds in
-    the screenshot's pixels, ids like `e12`), and `focus`, `click`, `move`, `drag`, `scroll`,
-    `type`, `key` (`ctrl+s`, `alt+f enter`, `tab*3`) act on one named window, on an element
-    (invoked, toggled or selected through its pattern where it has one) or a point of the
-    screenshot; `clipboard_get`/`clipboard_set` only by op. Every op that acts is `exec` (asks
+  - **Native apps** (Windows, macOS, Linux on X11) — every Flock agent, in the IDE and the
+    `flock` CLI, has one `computer` tool: `windows` lists the top-level windows (id, title,
+    process, bounds), `screenshot` captures a window or a monitor (scaled to at most 1568 px and
+    1.15 MP, the scale reported), `tree` reads a window's elements (UI Automation on Windows,
+    Accessibility on macOS, AT-SPI on Linux: role, name, value, bounds in the screenshot's pixels,
+    ids like `e12`), and `focus`, `click`, `move`, `drag`, `scroll`, `type`, `key` (`ctrl+s`,
+    `alt+f enter`, `tab*3`; on macOS `cmd+s` too) act on one named window, on an element
+    (invoked, toggled or selected through its pattern or action where it has one) or a point of
+    the screenshot; `clipboard_get`/`clipboard_set` only by op. On macOS dove needs the
+    Accessibility permission to drive and read elements and the Screen Recording one for titles
+    and screenshots (an op without them says which to grant in System Settings, and macOS asks
+    once). On Linux it works in an X11 session (XTest input, the CLIPBOARD selection); on
+    Wayland, which lets no app see or drive another's windows, the tool isn't offered. Every op
+    that acts is `exec` (asks
     under `approvals.mode: write`) and fails rather than touch another window: a point must land
     on that window or its popup, keys go only while it has the focus, element ids are checked
     against it. dove's own windows are reachable only by id, password fields never, the Windows
-    key not at all. Acting ops take an optional `plan` (the next steps in a few words each).
+    (Super) key not at all. Acting ops take an optional `plan` (the next steps in a few words each).
     Before an agent first acts on a window, and again when it moves to another one, dove shows a
     heads-up in the bottom-right corner of the primary screen: who wants the computer and for
     what, the window (its icon, title and exe; Show flashes its dashed outline), what it will do
@@ -878,7 +889,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     website in this project or all projects, or only for this task), with a toast naming the
     rule and Undo; Install without scripts for an install; See the changes for a push. A request
     you said no to shows in the chat as "You said no to …" with your reason, the agent's next
-    step under it (not as a run that failed). Files an agent deletes go to the Recycle Bin. A
+    step under it (not as a run that failed). Files an agent deletes go to the Recycle Bin (the Trash on macOS and Linux). A
     call a Never rule stops shows what was blocked and what the agent did instead, with Allow
     this once and Edit the rule. The status bar's "need
     you" counts every waiting request across tasks (and a task waiting on you without one, such
@@ -919,6 +930,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     with *Open the page again*, a paste field and Cancel; a device login shows its code big with
     Copy and *Open page*; logins of their own ask first (GitHub Enterprise domain, Snowflake
     account URL); logins with an account risk (Google Antigravity's suspensions) say so first.
+    Z.AI's redirect (`zcode://`) comes back to dove by itself while its login waits: on
+    Windows dove is the link's handler for that long; on Linux dove becomes it (a hidden
+    `dove-url-zcode.desktop`, set with `xdg-mime`) unless another app already is; on macOS
+    `dove.app` claims the scheme. Otherwise the paste field takes the redirect URL.
     Claude has two providers that can both be connected: *Claude (Pro/Max)* (`anthropic`, the
     subscription's browser sign-in or `ANTHROPIC_OAUTH_TOKEN`) and *Anthropic API*
     (`anthropic-api`, a Console key or `ANTHROPIC_API_KEY`, priced per token), with the same
@@ -941,7 +956,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   Anthropic and OpenAI also offer "Have Claude Pro or Max? Sign in with it instead" (ChatGPT Plus
   or Pro), and every sign-in provider is under All;
   each key checked as it is typed (hidden, it shows its start and end, "sk-proj-•••7HcB", so a
-  wrong paste can be told apart) and saved in the system's keychain; Ollama and LM Studio
+  wrong paste can be told apart) and saved in the system's keychain (Windows Credential Manager, the macOS Keychain; on Linux an encrypted file in `~/.config/dove`); Ollama and LM Studio
   found installed or running (Get Ollama, Check again); offline, keys are saved and checked once
   back. **Who does what**: a model for Ask AI, Lead, Worker, Reviewer, Tester, small jobs and
   suggestions, leaning toward best results, a balance or the lowest cost, with what each costs a
@@ -972,7 +987,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder
   clicked, the clicked file's folder, or the top), Rename (F2), Duplicate (`name copy.ext`),
-  Delete (Del, or Cmd+Delete on macOS: moves it to the Recycle Bin, the Trash on macOS, after the in-app confirmation,
+  Delete (Del, or Cmd+Delete on macOS: moves it to the Recycle Bin, the Trash on macOS and Linux, after the in-app confirmation,
   Enter takes Move, its open tabs close), Copy path / Copy relative path, Reveal in File
   Explorer (Reveal in Finder on macOS), Open in
   terminal, and Open to the side for files; the ⋯ menu and an empty folder's buttons have New
@@ -1056,16 +1071,16 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     cancelled install leaves nothing behind and any earlier one as it was. npm servers run
     on Node.js: one on PATH (22.22 or newer), else dove installs its own with the first
     server that needs it. Servers built with Go or Python say so: Install Go (or Python) installs
-    it with winget in a console window, then looks everything up again; without winget, Get Go
-    links to it.
+    it with the system's package manager (winget, Homebrew, apt, dnf, pacman or zypper) in a
+    terminal window, then looks everything up again; without one, Get Go links to it.
   - **Settings › Editor › Languages** lists every language with its server,
     version, where it was found and its state (running, installed, missing, failed, off),
     with Install, Update (when dove's install is older than the registry's version) and
     Remove, a switch to turn the language's server off, and its own program and arguments.
     Node.js has its own row with Install and Remove. C / C++, Rust, Go and Python also show their
     compiler as found ("clang 19.1.7", "stable 1.91.1 · rustup"); a missing one says "LLVM not
-    installed" (Rust, Go, Python) with Install LLVM (Install Rust, …), which runs winget in a
-    console window and looks everything up again when it closes.
+    installed" (Rust, Go, Python) with Install LLVM (Install Rust, …), which runs the package
+    manager in a terminal window and looks everything up again when it closes.
   - `cargo test -p dove-lsp --test live -- --ignored` installs every server into the
     target folder and checks each answers on a small file (diagnostics, hover, completion).
 
@@ -1336,6 +1351,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   problems block at its first error without taking focus (Settings › Editor › Languages turns this
   off). The flight bar's build chip counts the build's steps, and the error count shows on
   the problems chip (on the build chip while the problems block isn't showing).
+  A program the Run view started shows its CPU, memory, threads and handles (open files on
+  macOS and Linux) under its sparklines on every OS, and a background command whose port is
+  taken names the program holding it (on Linux read from `/proc`, no `lsof` needed). A
+  background command line reaches the system shell as written, quotes included (`cmd` on
+  Windows, `sh` elsewhere).
 - **Test explorer** (`crates/dove-tests`) — one explorer for every test runner the folder
   uses: `cargo test` (or cargo nextest when installed), `go test`, CTest, pytest, vitest,
   jest, `node --test` and `dotnet test`, each found by its project markers and tool. Folders
@@ -1429,13 +1449,14 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   window lags behind the mouse while it is dragged); every state change animates with springs
   and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
   Windows light/dark theme.
-- **Desktop dock** (Windows) — when dove is minimized while agents run (or always, per
+- **Desktop dock** (Windows, and Linux under X11; not macOS, whose windows can't take the
+  mouse in only part of themselves, nor Wayland) — when dove is minimized while agents run (or always, per
   Settings › Agents › Desktop dock), a small glass bar floats on the desktop: the dove mark (click
   restores the window, double-click maximizes it or opens the agents manager, per setting),
   an avatar with a progress ring for each session and Flock worker (+N past three), "N needs
   you" and "N working · $cost". A question shows as a toast over it with Deny / Always /
   Allow once; done, failed and edit toasts follow the "Notify me when" chips, and a
-  Windows notification is posted when a full-screen app hides the dock. Hovering expands
+  system notification is posted when a full-screen app hides the dock (a click opens that agent). Hovering expands
   it into the project, branch and spend, the question, every agent with its progress and
   cost, and a "Steer …" field for the picked or lead agent; it stays open while that field
   has the keys or holds text or attachments, and after a send until the pointer leaves
@@ -1474,7 +1495,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   The **Loop analysis** pane under it runs llvm-mca on the loop around the selection
   (cycles per iteration, IPC, vector width, the bottleneck, branches and loads) and compares
   it with an -O3, -O2 or native-CPU build; the compiler's "not vectorized" remarks show as
-  pills in the editor. Missing LLVM tools are offered for install (winget, brew, rustup).
+  pills in the editor. Missing LLVM tools are offered for install (the system's package manager: winget, Homebrew, apt, dnf, pacman or zypper; or rustup).
 
 
 ## Keybindings
@@ -1512,7 +1533,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+\` | Toggle terminal dock |
 | Ctrl+\\ / Ctrl+Shift+\\ | Split focused pane right / down with a terminal |
 | Ctrl+B | Toggle the files block (in a path popover: pin that folder) |
-| F2 / Del (files block) | Rename the selected file or folder / move it to the Recycle Bin (on macOS: the Trash, also with Cmd+Delete) |
+| F2 / Del (files block) | Rename the selected file or folder / move it to the Recycle Bin (on macOS and Linux: the Trash; on macOS also with Cmd+Delete) |
 | Ctrl+Shift+G | Toggle git panel |
 | Ctrl+Alt+G | Changes view |
 | Esc (tool view) | Back to the code view (when the pane has no use for Esc) |
@@ -1564,10 +1585,10 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 ## Notifications and spending
 
 - The bell left of the settings gear lists what wants you: requests that need you (Deny / Allow in place), tasks ready to review or failed, flow runs, pull request reviews and spending warnings, grouped Needs you / Today / Yesterday. Its yellow count is what needs you; All | Needs you filters; Mark all read; each one's ⋯ marks it read, mutes that task or flow, or mutes every notification like it. The gear in the list pauses (1 hour, until tomorrow, until you resume) and clears it; while paused the bell says so and Windows says nothing.
-- Settings › Notifications: for each kind, In Dove, Windows and Sound (what needs you always shows in Dove); Windows notifications only while you're in another app, with or without details and buttons; Pause notifications; quiet hours 22:00 to 08:00. While Dove is in front a small banner in the corner stands in for Windows'. Your earlier Settings › Agents › Telling you choices are carried over the first time this Dove starts (a notice is now the Windows notification, a sound the sound).
-- Windows notifications carry the one useful button (Allow once, Review, Replay, Open PR); several tasks finishing together make one. A click brings Dove to what it is about.
+- Settings › Notifications: for each kind, In Dove, Windows and Sound (the middle column and its section are named for the system: Windows, macOS, or Desktop on Linux; what needs you always shows in Dove); Windows notifications only while you're in another app, with or without details and buttons; Pause notifications; quiet hours 22:00 to 08:00. While Dove is in front a small banner in the corner stands in for Windows'. Your earlier Settings › Agents › Telling you choices are carried over the first time this Dove starts (a notice is now the Windows notification, a sound the sound).
+- Windows notifications carry the one useful button (Allow once, Review, Replay, Open PR); several tasks finishing together make one. A click brings Dove to what it is about. On macOS they are the system's notifications, with the same buttons, when Dove runs from its app bundle; on Linux they go to the desktop's notification service (its buttons where it shows them). Where the system can't show them (macOS outside the app bundle, Linux without a notification service) Settings › Notifications says so, and Dove's corner banner and the bell stand in. The sound is the system's information sound, macOS' Glass, or the desktop sound theme's new-message sound on Linux.
 - Your own pull requests in the open projects are read through `gh` every few minutes: a review that asks for changes or approves, and new comments by others, are told ("lena-k asked for changes on PR #44") with Open PR and Fix with agents.
-- With "Keep agents working" on, closing the window while agents work leaves Dove in the tray; its menu says how many agents work and how many things need you, and offers Open Dove, Pause all agents, Pause notifications and Quit Dove. The taskbar icon shows how many things need you.
+- With "Keep agents working" on, closing the window while agents work leaves Dove in the tray; its menu says how many agents work and how many things need you, and offers Open Dove, Pause all agents, Pause notifications and Quit Dove. The taskbar icon shows how many things need you. On macOS Dove stays in the Dock, with the same menu in the menu bar and the count on its Dock icon. On Linux the tray is the desktop's status notifier area (KDE, or GNOME with the AppIndicator extension) and the count shows on docks that take it (Ubuntu's, Dash to Dock, KDE's task manager); without a status notifier area the setting is hidden and closing the last window quits.
 - Settings › Spending: today, this week and this month; the last 30 days (or 12 weeks) against the daily limit; where this month went by model, flow or project; a daily limit, a per-task limit, what happens when one is reached (pause and ask, or just tell), and a heads-up at a share of the daily limit with Raise for today. Prices you set count for models Dove has no price for (or first, if you choose); models on this computer are free. Export as CSV; Clear history stops counting what came before (nothing is deleted). The monthly budget of Settings › AI and models is replaced by the daily limit (its "when it's reached" choice carries over); each provider's own monthly budget stays.
 - The status bar shows today's spend once anything was spent, including what tasks at work spend mid-turn (a flow's long run reaches the daily limit while it runs, not when it ends); its popover lists the tasks that cost the most. A task's cost on its Plan card opens what it cost by agent and model against its limit, in a card under the plan's head as wide as the plan.
 - Before a big task: with a per-task limit set, a new task like at least three earlier ones that cost more than the limit asks first: what it may cost, the folder its prompt names and how many files are in it, what the similar tasks cost, and a limit for this task. Start with Settings' limit or with this task's own; × doesn't start it.

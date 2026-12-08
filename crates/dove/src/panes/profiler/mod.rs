@@ -634,7 +634,7 @@ impl Profiler {
             started: Instant::now(),
             // samply on Windows waits for the user to approve its elevated
             // helper; it says when recording started.
-            awaiting_approval: backend == Backend::Samply && cfg!(windows) && !dove_profile::sys::is_elevated(),
+            awaiting_approval: backend == Backend::Samply && cfg!(windows) && !dove_os::process::is_elevated(),
             processing: false,
             until_stopped,
         };

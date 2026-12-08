@@ -262,7 +262,7 @@ pub enum NodeKind {
         wait_mins: Option<u32>,
         #[serde(default)]
         if_no_answer: NoAnswer,
-        /// A Windows notification when it asks.
+        /// A system notification when it asks.
         #[serde(default = "yes")]
         notify: bool,
     },

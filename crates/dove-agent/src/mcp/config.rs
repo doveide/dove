@@ -389,7 +389,7 @@ fn project_key(cwd: &Path) -> String {
     let path = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let text = path.to_string_lossy().replace('\\', "/");
     let text = text.strip_prefix("//?/").unwrap_or(&text).trim_end_matches('/').to_owned();
-    if cfg!(windows) { text.to_lowercase() } else { text }
+    dove_os::paths::fold_case(text)
 }
 
 /// How a server the user adds starts (Settings › Tools and MCP servers ›

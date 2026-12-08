@@ -1,13 +1,10 @@
 //! The shell commands run in, chosen once per process.
 //!
-//! Windows prefers Git for Windows' bash (models write bash far more reliably
-//! than PowerShell) and never picks `System32\bash.exe`, which is WSL and runs
-//! in a different filesystem. Without Git it falls back to PowerShell.
+//! bash where there is one (models write bash far more reliably than
+//! PowerShell): on Windows Git for Windows' (`dove_os::shells::bash`), else
+//! PowerShell.
 
-#[cfg(windows)]
-use std::path::Path;
 use std::{
-    env,
     path::PathBuf,
     process::{Command, Stdio},
     sync::{LazyLock, Once},
@@ -64,7 +61,7 @@ impl Shell {
 
     /// Git Bash, which converts `/x`-looking arguments into Windows paths.
     pub(crate) fn is_git_bash(&self) -> bool {
-        cfg!(windows) && self.kind == ShellKind::Bash
+        dove_os::shells::MSYS && self.kind == ShellKind::Bash
     }
 
     /// Windows PowerShell 5 (`powershell.exe`), which lacks `&&` and `||`.
@@ -78,60 +75,11 @@ impl Shell {
 }
 
 fn detect() -> Shell {
-    #[cfg(windows)]
-    {
-        if let Some(program) = git_bash() {
-            return Shell { program, kind: ShellKind::Bash };
-        }
-        let program = on_path("pwsh.exe")
-            .or_else(|| on_path("powershell.exe"))
-            .or_else(|| {
-                let root = env::var_os("SystemRoot")?;
-                let path = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-                path.is_file().then_some(path)
-            })
-            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
-        Shell { program, kind: ShellKind::PowerShell }
+    if let Some(program) = dove_os::shells::bash() {
+        return Shell { program, kind: ShellKind::Bash };
     }
-    #[cfg(not(windows))]
-    {
-        let program = on_path("bash").unwrap_or_else(|| PathBuf::from("/bin/sh"));
-        Shell { program, kind: ShellKind::Bash }
-    }
-}
-
-fn on_path(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path).map(|dir| dir.join(name)).find(|candidate| candidate.is_file())
-}
-
-/// Git for Windows' `bin/bash.exe`: next to the `git.exe` on PATH (whose
-/// parent, grandparent or great-grandparent is the install root, for the
-/// `cmd/`, `bin/` and `mingw64/bin/` layouts), then the usual install roots.
-#[cfg(windows)]
-fn git_bash() -> Option<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(git) = on_path("git.exe") {
-        roots.extend(git.ancestors().skip(1).take(3).map(Path::to_path_buf));
-    }
-    for var in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
-        if let Some(dir) = env::var_os(var) {
-            roots.push(Path::new(&dir).join("Git"));
-        }
-    }
-    if let Some(local) = env::var_os("LOCALAPPDATA") {
-        roots.push(Path::new(&local).join("Programs").join("Git"));
-    }
-    roots
-        .into_iter()
-        .map(|root| root.join("bin").join("bash.exe"))
-        .find(|candidate| candidate.is_file() && !is_system32(candidate))
-}
-
-#[cfg(windows)]
-fn is_system32(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str().eq_ignore_ascii_case("system32") || part.as_os_str().eq_ignore_ascii_case("sysnative"))
+    let program = dove_os::shells::powershell().unwrap_or_else(|| PathBuf::from("powershell.exe"));
+    Shell { program, kind: ShellKind::PowerShell }
 }
 
 /// What starting the shell costs before the command's first instruction.
@@ -164,12 +112,7 @@ fn measure_startup(shell: &Shell) -> Duration {
         .filter_map(|_| {
             let mut command = shell.command(":");
             command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                command.creation_flags(CREATE_NO_WINDOW);
-            }
+            dove_os::spawn::quiet(&mut command);
             let started = Instant::now();
             let status = command.status().ok()?;
             status.success().then(|| started.elapsed())

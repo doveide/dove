@@ -2,9 +2,10 @@
 //! with the server found (its version and where), whether it runs, and
 //! Install, Update and Remove for the ones in dove's own folder. A language
 //! whose compiler is missing (C / C++, Rust, Go, Python), or whose server
-//! needs a runtime dove doesn't install, offers to install it with winget
-//! in a console window (the old first run's language installs); without
-//! winget a server's runtime links to its site. Each language can be switched
+//! needs a runtime dove doesn't install, offers to install it with the
+//! package manager (winget, Homebrew, apt...) in a terminal window (the old
+//! first run's language installs); without one a server's runtime links to
+//! its site. Each language can be switched
 //! off, or given a program and arguments of the user's. Node.js, which the
 //! npm-installed servers run on, has its own row. The rows sit in the
 //! Languages card, styled as the page's rows.
@@ -34,8 +35,9 @@ use crate::{
     panes::{file_icon, home_relative},
     settings::Settings,
     theme::{Tokens, tokens},
-    toolchains::{self, Package},
+    toolchains,
 };
+use dove_os::open::{Package, PackageManager};
 
 const ROW_HEIGHT: f32 = 58.;
 const ICON: f32 = 16.;
@@ -55,13 +57,13 @@ pub struct LanguageServersPage {
     path_field: Entity<InputState>,
     args_field: Entity<InputState>,
     installs: Entity<Installs>,
-    /// winget, when this machine has it: compilers and runtimes install
-    /// with it.
-    winget: Option<PathBuf>,
+    /// This machine's package manager (winget, Homebrew, apt...), when it
+    /// has one: compilers and runtimes install with it.
+    installer: Option<PackageManager>,
     /// Each language with a compiler package and its compiler as found
     /// ([`toolchains::compilers`]).
     compilers: Vec<(&'static str, Option<SharedString>)>,
-    /// The package installing in its console, and the last that failed.
+    /// The package installing in its terminal, and the last that failed.
     package: Option<(Package, Task<()>)>,
     package_failed: Option<Package>,
     _subscriptions: Vec<Subscription>,
@@ -98,7 +100,7 @@ impl LanguageServersPage {
             path_field,
             args_field,
             installs,
-            winget: None,
+            installer: None,
             compilers: Vec::new(),
             package: None,
             package_failed: None,
@@ -108,13 +110,15 @@ impl LanguageServersPage {
 
     /// Look every server up again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let work = cx.background_executor().spawn(async { (installs::survey(), toolchains::find_program("winget"), toolchains::compilers().await) });
+        let work = cx.background_executor().spawn(async {
+            (installs::survey(), dove_os::open::package_manager().map(|(manager, _)| manager), toolchains::compilers().await)
+        });
         self.scan = Some(cx.spawn(async move |this, cx| {
-            let ((rows, node), winget, compilers) = work.await;
+            let ((rows, node), installer, compilers) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.rows = Some(rows);
                 this.node = Some(node);
-                this.winget = winget;
+                this.installer = installer;
                 this.compilers = compilers;
                 this.scan = None;
                 cx.notify();
@@ -122,15 +126,17 @@ impl LanguageServersPage {
         }));
     }
 
-    /// Install `package` with winget in a console window, then look
-    /// everything up again.
+    /// Install `package` with the package manager in a terminal window,
+    /// then look everything up again.
     fn install_package(&mut self, package: Package, cx: &mut Context<Self>) {
-        let Some(winget) = self.winget.clone() else { return };
-        if self.package.is_some() {
+        if self.installer.is_none() || self.package.is_some() {
             return;
         }
         let title = format!("Installing {}", package.name);
-        let run = cx.background_executor().spawn(async move { toolchains::run_in_console(&title, &winget, &package.winget_args()) });
+        let run = cx.background_executor().spawn(async move {
+            let install = dove_os::open::install_command(&package, false).ok_or_else(|| "no package manager has it".to_owned())?;
+            dove_os::open::run_in_terminal(&title, &install.program, &install.args).map_err(|error| error.to_string())
+        });
         let task = cx.spawn(async move |this, cx| {
             let result = run.await;
             let _ = this.update(cx, |this, cx| {
@@ -446,11 +452,15 @@ impl LanguageServersPage {
             let installing = self.package.as_ref().map(|(running, _)| *running);
             if installing == Some(package) {
                 actions.push(accent_button(("language-package-installing", index), format!("Installing {}…", package.name), false, t).into_any_element());
-            } else if self.winget.is_some() && self.package_failed != Some(package) {
+            } else if let Some(manager) = self.installer.filter(|manager| manager.id(&package).is_some())
+                && self.package_failed != Some(package)
+            {
                 actions.push(
                     accent_button(("language-package-install", index), format!("Install {}", package.name), installing.is_none(), t)
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.install_package(package, cx)))
-                        .managed_tooltip(move |window, cx| Tooltip::new(format!("Installs {} with winget in a console window", package.name)).build(window, cx))
+                        .managed_tooltip(move |window, cx| {
+                            Tooltip::new(format!("Installs {} with {} in a terminal window", package.name, manager.name())).build(window, cx)
+                        })
                         .into_any_element(),
                 );
             } else if let Some(toolchain) = needs {

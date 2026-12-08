@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+use dove_os::paths::same_path;
 use serde::{Deserialize, Serialize};
 
 /// Recently opened projects kept, most recent first.
@@ -61,29 +62,6 @@ pub struct ProjectsSettings {
     pub none_open: bool,
     /// Projects pinned to the top of the start screen's list, in pin order.
     pub pinned: Vec<PathBuf>,
-}
-
-/// Whether `a` and `b` name the same folder (case-insensitively on Windows,
-/// as layouts and run configurations key folders).
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    } else {
-        a == b
-    }
-}
-
-/// Whether `path` is `root` or inside it. On Windows case and the slash
-/// don't matter: git names a worktree `C:/a/b` where dove made `C:\a\b`.
-pub fn contains(root: &Path, path: &Path) -> bool {
-    if cfg!(windows) {
-        let root = root.to_string_lossy().to_lowercase().replace('\\', "/");
-        let path = path.to_string_lossy().to_lowercase().replace('\\', "/");
-        let root = root.trim_end_matches('/');
-        path == root || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
-    } else {
-        path.starts_with(root)
-    }
 }
 
 /// The projects open in a window, in pill order, and the one shown. Empty
@@ -1042,9 +1020,6 @@ mod tests {
         touch_recent(&mut recent, Path::new(r"C:\Code\Kestrel"), 1);
         touch_recent(&mut recent, Path::new(r"c:\code\kestrel"), 2);
         assert_eq!(recent.len(), 1);
-        assert!(contains(Path::new(r"C:\Code\Kestrel"), Path::new(r"c:\code\kestrel\src")));
-        assert!(!contains(Path::new(r"C:\Code\Kestrel"), Path::new(r"c:\code\kestrel2")));
-        assert!(contains(Path::new("C:/Data/dove/task-trees/task-tabs"), Path::new(r"C:/Data\dove\task-trees\task-tabs")));
     }
 
     #[test]

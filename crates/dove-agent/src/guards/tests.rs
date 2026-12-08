@@ -662,7 +662,7 @@ fn scratch_files_are_in_scope() {
     use crate::tools::Scratch;
     let mut behaviour = Behaviour::default();
     // Absolute on this platform.
-    let (cwd, temp) = if cfg!(windows) { ("C:/work/project", "C:/Users/me/AppData/Local/Temp") } else { ("/work/project", "/tmp") };
+    let (cwd, temp) = if dove_os::paths::DRIVES { ("C:/work/project", "C:/Users/me/AppData/Local/Temp") } else { ("/work/project", "/tmp") };
     let cwd = Path::new(cwd);
     let scratch = Scratch::new(Path::new(temp), "s1");
     let tools = vec!["write".to_owned()];
@@ -671,7 +671,7 @@ fn scratch_files_are_in_scope() {
         json!({ "path": format!("{temp}/dove/s1/data.csv") }),
         json!({ "files": [{ "path": "${TMPDIR}/a.py", "content": "" }, { "path": "$TEMP/b.py", "content": "" }] }),
     ];
-    if cfg!(windows) {
+    if dove_os::shells::MSYS {
         writes.push(json!({ "path": "/tmp/check.py" }));
     }
     for args in &writes {

@@ -6,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::*;
 
-use super::{ProjectShell, avatar, dashboard::progress_bar, model};
+use super::{ProjectShell, avatar, dashboard::progress_bar};
 use crate::{
     chrome::agent_stack::agent_logo,
     motion,
@@ -61,7 +61,7 @@ pub fn toasts(shell: &Entity<ProjectShell>, cx: &App) -> Option<AnyElement> {
     }
     let weak = shell.downgrade();
     for (ix, toast) in this.toasts.iter().enumerate() {
-        let status = this.statuses.iter().find(|status| model::same_path(&status.root, &toast.root));
+        let status = this.statuses.iter().find(|status| dove_os::paths::same_path(&status.root, &toast.root));
         let logo = toast.session.upgrade().map(|session| session.read(cx).info().clone());
         let root = toast.root.clone();
         let switch = weak.clone();

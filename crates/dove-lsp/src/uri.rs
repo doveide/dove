@@ -11,7 +11,7 @@ use lsp_types::Uri;
 /// `file:///C:/src/a%20b.cpp`, `\\host\share\x` becomes `file://host/share/x`.
 pub fn path_to_uri(path: &Path) -> Uri {
     let text = path.to_string_lossy();
-    let (authority, path_part) = if cfg!(windows) {
+    let (authority, path_part) = if dove_os::paths::DRIVES {
         let mut text = text.replace('\\', "/");
         if let Some(rest) = text.strip_prefix("//?/UNC/") {
             text = format!("//{rest}");
@@ -47,7 +47,7 @@ pub fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     };
     let path = percent_decode(path)?;
     let authority = percent_decode(authority)?;
-    if cfg!(windows) {
+    if dove_os::paths::DRIVES {
         let local = authority.is_empty() || authority.eq_ignore_ascii_case("localhost");
         let mut text = if local {
             // "/C:/src" (or "/c%3A/src", decoded above) is drive C.

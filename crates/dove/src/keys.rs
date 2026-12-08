@@ -508,7 +508,7 @@ fn waiting(cx: &App) -> Vec<Waiting> {
             let role = task.agents.iter().find(|agent| agent.activity.as_ref() == "needs you").map_or(Role::Ai, |agent| agent.role);
             Some(Waiting {
                 role,
-                label: crate::palette::request_label(role, &request).into(),
+                label: request.paused().unwrap_or_else(|| crate::palette::request_label(role, &request)).into(),
                 task: task.title.clone(),
                 session: task.session.clone(),
                 request: request.id,

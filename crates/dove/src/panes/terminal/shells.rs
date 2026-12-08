@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -85,11 +85,14 @@ pub(crate) fn default_command() -> (String, Vec<String>) {
             let program = if Path::new(&shell.program).is_file() {
                 shell.program
             } else {
-                dove_terminal::find_in_path(&shell.program)?.to_string_lossy().into_owned()
+                dove_os::paths::which(&shell.program)?.to_string_lossy().into_owned()
             };
             Some((program, shell.args))
         })
-        .unwrap_or_else(dove_terminal::default_shell)
+        .unwrap_or_else(|| {
+            let shell = dove_os::shells::default();
+            (shell.program.to_string_lossy().into_owned(), shell.args)
+        })
 }
 
 /// Moves the chosen shell to the front of `shells`, the others keeping
@@ -100,74 +103,16 @@ fn default_first(shells: &mut [Shell], chosen: &TerminalShell) {
     }
 }
 
+/// This machine's shells (`dove_os::shells::list`), the default first.
 fn find_shells() -> Vec<Shell> {
-    let (default, _) = dove_terminal::default_shell();
-    let default_stem = stem(&default);
-    let mut found = Vec::new();
-    #[cfg(windows)]
-    {
-        let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        if let Some(pwsh) = dove_terminal::find_in_path("pwsh.exe") {
-            found.push(Shell { name: "PowerShell".into(), program: pwsh.to_string_lossy().into_owned(), args: vec!["-NoLogo".into()] });
-        } else if let Some(powershell) = dove_terminal::find_in_path("powershell.exe") {
-            found.push(Shell { name: "Windows PowerShell".into(), program: powershell.to_string_lossy().into_owned(), args: vec!["-NoLogo".into()] });
-        }
-        if let Some(cmd) = dove_terminal::find_in_path("cmd.exe") {
-            found.push(Shell { name: "Command Prompt".into(), program: cmd.to_string_lossy().into_owned(), args: Vec::new() });
-        }
-        let git_bash = program_files.join("Git").join("bin").join("bash.exe");
-        if git_bash.is_file() {
-            found.push(Shell { name: "Git Bash".into(), program: git_bash.to_string_lossy().into_owned(), args: vec!["--login".into(), "-i".into()] });
-        }
-        if let Some(wsl) = dove_terminal::find_in_path("wsl.exe") {
-            for distro in wsl_distros(&wsl) {
-                found.push(Shell {
-                    name: format!("WSL \u{b7} {distro}").into(),
-                    program: wsl.to_string_lossy().into_owned(),
-                    args: vec!["-d".into(), distro],
-                });
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let listed = std::fs::read_to_string("/etc/shells").unwrap_or_default();
-        for line in listed.lines().map(str::trim).filter(|line| line.starts_with('/')) {
-            let name = stem(line);
-            if Path::new(line).is_file() && !found.iter().any(|shell: &Shell| shell.name.as_ref() == name) {
-                found.push(Shell { name: name.into(), program: line.to_string(), args: vec!["-l".into()] });
-            }
-        }
-    }
-    // The default shell first.
-    if let Some(ix) = found.iter().position(|shell| stem(&shell.program).eq_ignore_ascii_case(&default_stem)) {
-        let shell = found.remove(ix);
-        found.insert(0, shell);
-    }
-    found
+    dove_os::shells::list()
+        .into_iter()
+        .map(|shell| Shell { name: shell.name.into(), program: shell.program.to_string_lossy().into_owned(), args: shell.args })
+        .collect()
 }
 
 fn stem(program: &str) -> String {
     Path::new(program).file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default()
-}
-
-/// The distributions `wsl -l -q` names (it writes UTF-16).
-#[cfg(windows)]
-fn wsl_distros(wsl: &Path) -> Vec<String> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(output) = std::process::Command::new(wsl).args(["-l", "-q"]).creation_flags(CREATE_NO_WINDOW).output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    let wide: Vec<u16> = output.stdout.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-    String::from_utf16_lossy(&wide)
-        .lines()
-        .map(|line| line.trim_matches(|c: char| c.is_whitespace() || c == '\0').to_string())
-        .filter(|line| !line.is_empty())
-        .collect()
 }
 
 /// What the starting shell reads first, for "Taking longer than usual".
@@ -196,28 +141,12 @@ pub(crate) fn frequent_commands(count: usize) -> Vec<SharedString> {
         return commands.iter().take(count).cloned().collect();
     }
     let (default, _) = default_command();
-    let commands = history_file(&default)
+    let commands = dove_os::shells::history_file(Path::new(&default))
         .and_then(|path| std::fs::read(path).ok())
         .map(|bytes| most_frequent(&String::from_utf8_lossy(&bytes), 8))
         .unwrap_or_default();
     *cached = Some((Instant::now(), commands.clone()));
     commands.into_iter().take(count).collect()
-}
-
-fn history_file(shell: &str) -> Option<PathBuf> {
-    let home = dirs_home()?;
-    match stem(shell).to_ascii_lowercase().as_str() {
-        "pwsh" | "powershell" => std::env::var_os("APPDATA").map(|appdata| {
-            PathBuf::from(appdata).join(r"Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt")
-        }),
-        "zsh" => Some(home.join(".zsh_history")),
-        "fish" => Some(home.join(".local/share/fish/fish_history")),
-        _ => Some(home.join(".bash_history")),
-    }
-}
-
-fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
 /// Commands worth offering: not a bare `cd`, `ls`, `clear` or `exit`.
@@ -298,6 +227,10 @@ mod tests {
     #[test]
     fn startup_files_by_shell() {
         assert_eq!(startup_file("/bin/zsh"), "~/.zshrc");
-        assert_eq!(startup_file(r"C:\Program Files\PowerShell\7\pwsh.exe"), "your PowerShell profile");
+        assert_eq!(startup_file("/opt/microsoft/powershell/7/pwsh"), "your PowerShell profile");
+        if cfg!(windows) {
+            assert_eq!(startup_file(r"C:\Program Files\PowerShell\7\pwsh.exe"), "your PowerShell profile");
+        }
+        assert_eq!(startup_file("/usr/bin/nu"), "its startup files");
     }
 }

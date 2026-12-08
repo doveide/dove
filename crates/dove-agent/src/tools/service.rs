@@ -31,17 +31,15 @@ use std::{
 
 use dove_agent_model::{ServiceCard, ServiceState, ToolCard};
 use dove_llm::{Json, ToolSpec};
+use dove_os::process::{Census, ProcessTree, Stdin};
 use regex::Regex;
 use serde_json::json;
 
 use super::{
     Scratch, Tier, Tool, ToolCx, ToolOutput, ToolTier,
-    bash::{
-        session_command, shell,
-        tree::{Census, ProcessTree},
-    },
+    bash::{session_command, shell},
     util,
-    waiting::{FirstPage, Limits, Lookout, Reach, Stdin, WaitReason, first_page},
+    waiting::{FirstPage, Limits, Lookout, Reach, WaitReason, first_page},
 };
 
 /// Output lines kept per service (older ones stay in its log file).
@@ -740,38 +738,6 @@ impl Drop for Services {
     }
 }
 
-/// The process's running services, killed when it exits, for an exit that
-/// skips the sessions' teardown (`process::exit`, a session never closed).
-/// Windows needs no list: a service's job is closed with the process, and
-/// closing it kills what is in it (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
-#[cfg(unix)]
-mod at_exit {
-    use std::sync::{Arc, Mutex, Once, Weak};
-
-    use super::Service;
-
-    static LIVE: Mutex<Vec<Weak<Service>>> = Mutex::new(Vec::new());
-
-    pub(super) fn register(service: &Arc<Service>) {
-        static HOOK: Once = Once::new();
-        // SAFETY: `kill_all` is a plain `extern "C" fn()` that never unwinds.
-        HOOK.call_once(|| unsafe {
-            libc::atexit(kill_all);
-        });
-        let mut live = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        live.retain(|service| service.strong_count() > 0);
-        live.push(Arc::downgrade(service));
-    }
-
-    extern "C" fn kill_all() {
-        // A thread holding the list at exit: leave it (never block exit).
-        let Ok(live) = LIVE.try_lock() else { return };
-        for service in live.iter().filter_map(Weak::upgrade) {
-            service.tree.kill();
-        }
-    }
-}
-
 /// Start `spec` as service `name`.
 fn spawn(name: &str, spec: Spec, artifacts_dir: &Path, limits: Limits) -> Result<Arc<Service>, String> {
     let (reader, stdin) = Stdin::pipe().map_err(|error| format!("Failed to start the command: {error}"))?;
@@ -784,16 +750,7 @@ fn spawn(name: &str, spec: Spec, artifacts_dir: &Path, limits: Limits) -> Result
     for (key, value) in &spec.env {
         process.env(key, value);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        process.creation_flags(super::bash::tree::CREATION_FLAGS);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        process.process_group(0);
-    }
+    ProcessTree::prepare(&mut process);
     let mut child = process
         .spawn()
         .map_err(|error| format!("Failed to start {}: {error}", shell().program.display()))?;
@@ -873,8 +830,9 @@ impl Service {
             changed: Condvar::new(),
             spec,
         });
-        #[cfg(unix)]
-        at_exit::register(&service);
+        // Killed when dove exits, even past the sessions' teardown
+        // (`process::exit`, a session never closed).
+        service.tree.kill_at_exit();
         service
     }
 }

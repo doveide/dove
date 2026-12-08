@@ -103,11 +103,7 @@ fn write_key(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = std::path::PathBuf::from(temp);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
+    dove_os::paths::owner_only(&mut options);
     let written = options.open(&temp).and_then(|mut file| file.write_all(bytes));
     let linked = written.and_then(|()| std::fs::hard_link(&temp, path));
     let _ = std::fs::remove_file(&temp);

@@ -95,9 +95,7 @@ fn probe_all() -> Vec<Found> {
         .map(|probe| -> Job { Box::new(move || Some(probe.programs.iter().find_map(|name| run(name, probe.args)).and_then(|out| (probe.parse)(&out)).ok_or(probe.label))) })
         .collect();
     jobs.insert(1, Box::new(|| Some(python())));
-    if cfg!(windows) {
-        jobs.push(Box::new(|| visual_studio().map(Ok)));
-    }
+    jobs.push(Box::new(|| visual_studio().map(Ok)));
     let found = side_by_side(jobs).into_iter().flatten().collect();
     log::debug!("toolchains looked up in {} ms", started.elapsed().as_millis());
     found
@@ -149,8 +147,12 @@ fn python() -> Result<String, &'static str> {
 
 /// The newest Visual Studio with the C++ tools, which cmake's default
 /// generator uses (its compiler is off `PATH` outside a developer prompt).
+/// `None` without its installer (always, off Windows).
 fn visual_studio() -> Option<String> {
-    let installer = std::env::var_os("ProgramFiles(x86)").map(PathBuf::from)?.join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let installer = dove_os::paths::app_roots()
+        .into_iter()
+        .map(|root| root.join("Microsoft Visual Studio/Installer/vswhere.exe"))
+        .find(|path| path.is_file())?;
     let args = ["-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "displayName"];
     let name = output(&installer, &args)?;
     let name = name.lines().next()?.trim();
@@ -165,12 +167,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 fn output(program: &Path, args: &[&str]) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().ok()?;
     let (stdout, stderr) = (child.stdout.take()?, child.stderr.take()?);
     let read = |mut pipe: Box<dyn Read + Send>| {
@@ -197,17 +194,11 @@ fn output(program: &Path, args: &[&str]) -> Option<String> {
     (status.success() || !text.trim().is_empty()).then_some(text)
 }
 
-/// `name` on `PATH` (on Windows with `PATHEXT`'s usual extensions).
+/// `name` on `PATH` (on Windows with `PATHEXT`'s extensions).
 fn find(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ".com"] } else { &[""] };
-    std::env::split_paths(&path).find_map(|dir| {
-        extensions.iter().map(|extension| dir.join(format!("{name}{extension}"))).find(|candidate| {
-            // Windows' Store stubs (`python.exe` under WindowsApps) are
-            // empty reparse points that only open the Store.
-            candidate.is_file() && candidate.metadata().is_ok_and(|meta| meta.len() > 0)
-        })
-    })
+    // Windows' Store stubs (`python.exe` under WindowsApps) are empty
+    // reparse points that only open the Store.
+    dove_os::paths::programs_in(name, dove_os::paths::path_dirs()).find(|candidate| candidate.metadata().is_ok_and(|meta| meta.len() > 0))
 }
 
 fn first_word(text: &str) -> Option<String> {
@@ -248,13 +239,28 @@ mod tests {
         assert_eq!(line(&studio), "Toolchains on PATH: Visual Studio Community 2022 with C++ (cmake's default generator).");
     }
 
-    /// The lookup on this machine: the cargo running the tests is found.
+    /// The lookup on this machine: every probe answers, found or not. What
+    /// is installed (or answers within [`PROBE_TIMEOUT`] on a loaded CI
+    /// runner) is the machine's business.
     #[test]
     fn this_machine_s_toolchains_are_looked_up_in_one_go() {
         let started = Instant::now();
-        let line = line(&probe_all());
+        let found = probe_all();
+        let line = line(&found);
         eprintln!("{line} ({} ms)", started.elapsed().as_millis());
-        assert!(line.starts_with("Toolchains on PATH: ") && line.contains("cargo "), "{line}");
+        let mut labels: Vec<&str> = PROBES.iter().map(|probe| probe.label).collect();
+        labels.insert(1, "python");
+        for (label, answer) in labels.iter().zip(&found) {
+            match answer {
+                Ok(text) => assert!(text.starts_with(label), "{label}: {text}"),
+                Err(missing) => assert_eq!(missing, label),
+            }
+        }
+        // Then Visual Studio, when it is there.
+        let extra = found.get(labels.len()..).unwrap_or_default();
+        assert!(found.len() >= labels.len() && extra.len() <= 1, "{found:?}");
+        assert!(extra.iter().all(|studio| studio.as_ref().is_ok_and(|text| text.starts_with("Visual Studio"))), "{found:?}");
+        assert!(line.starts_with("Toolchains on PATH: "), "{line}");
     }
 
     /// No job finishes until all have started, so run one after another

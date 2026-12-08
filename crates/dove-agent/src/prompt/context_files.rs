@@ -78,7 +78,7 @@ fn lexical(path: &Path) -> PathBuf {
 /// A comparable spelling of a path: case-folded on Windows.
 fn key(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) { text.to_lowercase() } else { text }
+    dove_os::paths::fold_case(text)
 }
 
 /// The text of `path` when it is a usable context file: UTF-8, not binary,

@@ -83,13 +83,9 @@ pub fn location(var: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     ["GOOGLE_VERTEX_LOCATION", "GOOGLE_CLOUD_LOCATION", "VERTEX_LOCATION"].into_iter().find_map(var)
 }
 
-/// gcloud's user ADC file.
+/// gcloud's user ADC file (`%APPDATA%\gcloud`, `~/.config/gcloud`).
 pub fn user_adc_path() -> Option<PathBuf> {
-    let dir = match std::env::var_os("APPDATA").filter(|_| cfg!(windows)) {
-        Some(app_data) => PathBuf::from(app_data).join("gcloud"),
-        None => dove_home::home_dir()?.join(".config").join("gcloud"),
-    };
-    Some(dir.join("application_default_credentials.json"))
+    Some(dove_os::paths::tools_config_dir()?.join("gcloud").join("application_default_credentials.json"))
 }
 
 /// Where the token exchanges go; tests point them at a fake.

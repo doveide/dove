@@ -1,0 +1,123 @@
+[package]
+name = "dove-os"
+description = "Every operating-system primitive dove uses, one API with Windows, macOS and Linux implementations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dove-home = { path = "../dove-home" }
+log.workspace = true
+# Native windows (window), as GPUI hands them out.
+raw-window-handle.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    # WinRT toasts and their app id in the registry (notify).
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The URL-scheme handler under HKCU\Software\Classes (ipc::scheme), journaled.
+winreg.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+# Process trees (Job Objects), consoles, elevation, Toolhelp, the error mode
+# (spawn, process).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Signals, process groups, libproc (spawn, process).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+# NSFileManager and NSURL: the Finder's Trash (trash).
+objc2-foundation = { workspace = true, features = ["NSBundle", "NSData", "NSError", "NSFileManager", "NSGeometry", "NSSet", "NSString", "NSArray", "NSDictionary", "NSURL", "NSValue"] }
+# The menu bar item, the Dock badge and NSSound (tray, badge, sound); the
+# clipboard, apps and their icons (desktop).
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "libc",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSDockTile",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSound",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWorkspace",
+] }
+# Notifications inside the app bundle (notify).
+objc2-user-notifications = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "UNNotification",
+    "UNNotificationAction",
+    "UNNotificationCategory",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+block2.workspace = true
+# The window server: window lists, window images (window); input events and
+# scroll events (`highsierra`), the event tap (desktop).
+core-graphics = { workspace = true, features = ["highsierra"] }
+core-foundation.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# X11: monitors (randr), regions (shape), input from other apps (xtest: desktop).
+x11rb = { workspace = true, features = ["randr", "shape", "resource_manager", "xtest"] }
+# Notifications, the Dock count over the session bus, and the
+# StatusNotifierItem tray (notify, badge, tray); AT-SPI elements (desktop).
+zbus.workspace = true
+ksni.workspace = true
+
+# The freedesktop.org Trash (trash).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+trash.workspace = true
+
+[lints]
+workspace = true

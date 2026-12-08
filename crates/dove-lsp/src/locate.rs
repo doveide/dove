@@ -144,7 +144,7 @@ pub fn managed_command(server: &Server, dir: &Path, node: Option<&Path>, bin: Op
             program.extend(bin?.split(['/', '\\']));
             program
         }
-        Install::Go { .. } => dir.join(exe(&server.command)),
+        Install::Go { .. } => dir.join(dove_os::paths::exe(&server.command)),
         Install::Pip { module, .. } => {
             args.extend(["-m".to_owned(), module.clone()]);
             venv_python(&dir.join("venv"))
@@ -221,10 +221,6 @@ pub fn venv_python(venv: &Path) -> PathBuf {
     } else {
         venv.join("bin").join("python")
     }
-}
-
-fn exe(name: &str) -> String {
-    if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() }
 }
 
 /// Whether `version` ("v24.17.0", "22.22") is at least `min`, by number.

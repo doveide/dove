@@ -1567,7 +1567,7 @@ mod tests {
 
     #[test]
     fn folds_the_failed_command() {
-        let root = PathBuf::from(if cfg!(windows) { r"C:\k" } else { "/k" });
+        let root = PathBuf::from(if dove_os::paths::DRIVES { r"C:\k" } else { "/k" });
         let mut run = Run::new(1, Job::Build, root);
         run.push_line("[141/388] Building CXX object src/render/CMakeFiles/render.dir/queue.cpp.o");
         run.push_line("FAILED: src/render/CMakeFiles/render.dir/queue.cpp.o ");

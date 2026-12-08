@@ -9,7 +9,15 @@ use std::{sync::LazyLock, time::Duration};
 
 use regex::Regex;
 
-use super::{Detector, Limits, Seen, WaitReason, input};
+use super::{Detector, Limits, Seen, WaitReason};
+
+/// Whether a process `seen` is blocked reading its input: the pipe dove
+/// holds to it ([`dove_os::process::Stdin::read_waits`]), or a terminal it
+/// was stopped for (a process that reads the terminal from the background
+/// is stopped by `SIGTTIN`).
+fn reading(seen: &Seen<'_>) -> bool {
+    seen.stopped || seen.stdin.is_some_and(|stdin| stdin.read_waits(seen.pids))
+}
 
 /// A line longer than this is no question.
 const MAX_QUESTION: usize = 300;
@@ -130,7 +138,7 @@ pub(crate) struct Facts<'a> {
     pub idle: Option<Duration>,
     /// The end of its output.
     pub tail: &'a str,
-    /// A process of it is blocked reading its input ([`input::reading`]).
+    /// A process of it is blocked reading its input ([`reading`]).
     /// `false` is "not seen", never "it isn't": some readers can't be
     /// seen.
     pub reading: bool,
@@ -174,7 +182,7 @@ impl Detector for CommandLine {
         // the answer.
         if unread == read {
             unread
-        } else if input::reading(seen) {
+        } else if reading(seen) {
             read
         } else {
             unread

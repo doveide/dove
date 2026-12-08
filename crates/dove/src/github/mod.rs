@@ -312,12 +312,7 @@ fn gh(args: &[&str], cwd: &Path, input: Option<&str>) -> Result<String, GhError>
         .env("NO_COLOR", "1")
         .env("GH_PAGER", "")
         .env("GIT_TERMINAL_PROMPT", "0");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().map_err(|err| GhError::Other(format!("gh: {err}")))?;
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         stdin.write_all(input.as_bytes()).map_err(|err| GhError::Other(format!("gh: {err}")))?;

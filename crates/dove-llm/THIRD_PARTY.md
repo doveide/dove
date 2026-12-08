@@ -15,7 +15,7 @@ and its web search backends (`src/search/`) are ported from oh-my-pi,
 - **Login engines** (`src/auth/{common,api_key,oauth,oauth_code,device,refresh,engine}.rs`):
   `packages/ai/src/registry/engine/{common,api-key,oauth-code,device-code,refresh}.ts`
   and `registry/oauth/callback-server.ts`. The custom-scheme OAuth callback
-  receiver (`src/auth/scheme.rs`) ports the native one,
+  receiver (now `crates/dove-os/src/ipc/scheme`) ports the native one,
   `crates/pi-natives/src/oauth_callback/**`.
 - **Login hooks** (`src/auth/hooks/`): `packages/ai/src/registry/oauth/**`
   and `registry/hooks/**`, among them `{device-code,kimi,muse-code,xai-oauth,

@@ -14,6 +14,7 @@ use std::{
     time::Instant,
 };
 
+use dove_os::process::kill_tree;
 use smol::channel::{Receiver, Sender};
 
 use crate::{BuildEvent, Parser, Plan, Step};
@@ -121,18 +122,8 @@ fn run_step(step: &Step, sender: &Sender<BuildEvent>, control: &Control) -> std:
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Its own process group, so stopping it reaches the compilers it runs.
-        command.process_group(0);
-    }
+    // Its own process group, so stopping it reaches the compilers it runs.
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     let mut child = command.spawn()?;
     *control.pid.lock().unwrap_or_else(|err| err.into_inner()) = Some(child.id());
     // Stopped between the check and the spawn: don't let it run.
@@ -247,32 +238,6 @@ pub(crate) fn is_cargo_progress(segment: &str) -> bool {
     crate::ansi::strip(segment).trim_start().starts_with("Building [")
 }
 
-/// Kill process `pid` and every process it started.
-pub fn kill_tree(pid: u32) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        // The step leads its own process group (see `run_step`).
-        let _ = Command::new("kill")
-            .args(["-TERM", "--", &format!("-{pid}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -281,18 +246,14 @@ mod tests {
     use crate::{Job, Tool};
 
     fn shell(script: &str) -> Step {
-        let (program, args) = if cfg!(windows) {
-            ("cmd", vec!["/C".to_owned(), script.to_owned()])
-        } else {
-            ("sh", vec!["-c".to_owned(), script.to_owned()])
-        };
+        let shell = dove_os::spawn::shell_line_parts(script);
         Step {
-            program: program.into(),
-            args,
+            program: shell.program,
+            args: shell.args,
             cwd: std::env::temp_dir(),
             display: script.to_owned(),
             tool: Tool::CFamily,
-            env: Vec::new(),
+            env: shell.env,
         }
     }
 

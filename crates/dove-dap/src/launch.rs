@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn derives_a_cargo_target() {
-        if dove_build::which("cargo").is_none() {
+        if dove_os::paths::find_program("cargo").is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -952,7 +952,7 @@ mod tests {
 
     #[test]
     fn derives_a_go_target() {
-        if dove_build::which("go").is_none() {
+        if dove_os::paths::find_program("go").is_none() {
             return;
         }
         let dir = tempfile::tempdir().unwrap();

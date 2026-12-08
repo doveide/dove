@@ -9,6 +9,9 @@
 //! changes nobody has kept or undone yet), or it is done.
 
 pub mod budget;
+pub mod offers;
+
+pub use offers::{Does, Offer, Waits};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -86,13 +89,24 @@ pub struct AgentLine {
 }
 
 /// What a task waits on you for: an agent's request ("Reviewer wants to
-/// run") and what it asks about (the command).
+/// run") and what it asks about (the command), or a pause or a question,
+/// with the answers every place offers for it ([`offers::offers`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     /// The approval's id, to answer it.
     pub id: Arc<str>,
     pub title: SharedString,
     pub detail: Option<SharedString>,
+    pub waits: Waits,
+    pub offers: Vec<Offer>,
+}
+
+impl Request {
+    /// What a pause says it stopped ("Paused: same failing command ×3");
+    /// `None` for a permission or a question.
+    pub fn paused(&self) -> Option<String> {
+        offers::paused(self.waits, &self.title, self.detail.as_deref())
+    }
 }
 
 /// A task, summed up for a card, a row or a count.
@@ -207,8 +221,8 @@ fn project_filter(cx: &App) -> impl Fn(&AgentSession) -> bool + use<> {
 /// `root` (none: every task is) when it works in the project or in its
 /// task worktrees' folder `trees`.
 fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::Path>, cwd: &std::path::Path) -> bool {
-    use crate::projects::model::contains;
-    root.is_none_or(|root| contains(root, cwd)) || trees.is_some_and(|trees| contains(trees, cwd))
+    use dove_os::paths::within;
+    root.is_none_or(|root| within(root, cwd)) || trees.is_some_and(|trees| within(trees, cwd))
 }
 
 /// Agents working and what waits on you, over the project's tasks: the
@@ -267,6 +281,8 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
         id: approval.id.clone(),
         title: approval.title.clone().into(),
         detail: approval.detail.clone().map(SharedString::from),
+        waits: Waits::of(approval),
+        offers: offers::offers(approval),
     });
     // Held, it is no answer yet: nothing has read its prompt.
     let answer = waiting.is_none() && agents.is_empty() && files == 0;
@@ -765,9 +781,14 @@ pub enum Answer {
 
 /// The option of `approval` that gives `answer`: Always allow falls back
 /// to allowing once where the request offers no session grant (a
-/// dangerous command), Deny to any rejection.
+/// dangerous command), Deny to any rejection. Only a permission has them:
+/// a guard's Continue or a paused tool's Restart allow too, but are no
+/// Allow ([`offers::offers`] gives their answers).
 pub fn option_for(approval: &dove_agents::Approval, answer: Answer) -> Option<Arc<str>> {
     use dove_agents::ApprovalKind::*;
+    if Waits::of(approval) != Waits::Permission {
+        return None;
+    }
     let find = |kinds: &[dove_agents::ApprovalKind]| {
         kinds.iter().find_map(|kind| approval.options.iter().find(|option| option.kind == *kind)).map(|option| option.id.clone())
     };

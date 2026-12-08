@@ -75,7 +75,7 @@ impl Scratch {
                 return Some(format!("{}{rest}", self.slashed));
             }
         }
-        if !cfg!(windows) || !self.writable_in_lines() {
+        if !dove_os::shells::MSYS || !self.writable_in_lines() {
             return None;
         }
         let rest = raw.strip_prefix("/tmp").filter(|rest| below(rest))?;
@@ -90,7 +90,7 @@ impl Scratch {
     pub fn holds(&self, path: &Path) -> bool {
         let key = |path: &Path| {
             let text = util::slash(path).trim_end_matches('/').to_owned();
-            if cfg!(windows) { text.to_ascii_lowercase() } else { text }
+            dove_os::paths::fold_ascii_case(text)
         };
         let (path, dir) = (key(path), key(&self.dir));
         path.strip_prefix(&dir).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn tools_read_tmp_as_the_folder_on_windows() {
         let s = scratch();
-        if cfg!(windows) {
+        if dove_os::shells::MSYS {
             assert_eq!(s.map_path("/tmp/x/y.md").as_deref(), Some("C:/Users/me/AppData/Local/Temp/dove/s1/x/y.md"));
             assert_eq!(s.map_path("/tmp").as_deref(), Some("C:/Users/me/AppData/Local/Temp/dove/s1"));
             assert_eq!(s.map_path("/tmp/dove/s1/a").as_deref(), Some("C:/Users/me/AppData/Local/Temp/dove/s1/a"));
@@ -263,7 +263,7 @@ mod tests {
         assert!(s.holds(Path::new("C:/Users/me/AppData/Local/Temp/dove/s1/a/b.py")));
         assert!(!s.holds(Path::new("C:/Users/me/AppData/Local/Temp/dove/s10/a")));
         assert!(!s.holds(Path::new("C:/Users/me/AppData/Local/Temp/dove")));
-        if cfg!(windows) {
+        if dove_os::paths::CASE_INSENSITIVE {
             assert!(s.holds(Path::new(r"c:\users\me\AppData\Local\Temp\dove\S1\x")));
         }
     }

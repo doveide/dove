@@ -22,7 +22,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{sys, tools::Tool};
+use crate::tools::Tool;
 
 /// What to profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,7 +193,7 @@ pub fn invocation(target: &Target, backend: Backend, tool: &Path, out_dir: &Path
                 // recording started. It finds xperf itself: UAC starts it
                 // with the machine's environment, not this one.
                 env.push(("RUST_LOG".into(), "samply::windows=info".into()));
-                awaits_elevation = !sys::is_elevated();
+                awaits_elevation = !dove_os::process::is_elevated();
             }
             match target {
                 Target::Launch { program, args: rest, cwd } => {
@@ -458,8 +458,10 @@ impl Recording {
     /// Stop recording and keep what was recorded (Ctrl+C to the recorder).
     pub fn stop(&self) {
         self.control.stopping.store(true, Ordering::SeqCst);
-        if let Some(pid) = *self.control.pid.lock().unwrap_or_else(|err| err.into_inner()) {
-            sys::interrupt(pid);
+        if let Some(pid) = *self.control.pid.lock().unwrap_or_else(|err| err.into_inner())
+            && let Err(err) = dove_os::process::interrupt(pid)
+        {
+            log::warn!("could not send Ctrl+C to the recorder (pid {pid}): {err}");
         }
     }
 
@@ -467,7 +469,7 @@ impl Recording {
     pub fn cancel(&self) {
         self.control.cancelled.store(true, Ordering::SeqCst);
         if let Some(pid) = *self.control.pid.lock().unwrap_or_else(|err| err.into_inner()) {
-            dove_build::kill_tree(pid);
+            dove_os::process::kill_tree(pid);
         }
     }
 }
@@ -483,7 +485,7 @@ impl Drop for Recording {
 /// Whether samply recordings on this machine run through [`crate::etw`]:
 /// on Windows, when dove is elevated.
 pub fn records_etw_itself() -> bool {
-    cfg!(windows) && sys::is_elevated()
+    cfg!(windows) && dove_os::process::is_elevated()
 }
 
 /// Start recording `target` with `backend` (its tool at `tool`, unused for
@@ -550,12 +552,7 @@ pub fn start(target: &Target, backend: Backend, tool: Option<&Path>, out_dir: &P
     for (key, value) in &invocation.env {
         command.env(key, value);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // A console without a window, so Ctrl+C can reach it.
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().map_err(|err| Failure::Spawn(err.to_string()))?;
     *control.pid.lock().unwrap_or_else(|err| err.into_inner()) = Some(child.id());
     let _ = sender.send(Event::Line(display_command(&invocation)));
@@ -666,7 +663,7 @@ fn watch(
             }
             Some(Signal::Failed(reason, stuck)) => {
                 if stuck {
-                    dove_build::kill_tree(child.id());
+                    dove_os::process::kill_tree(child.id());
                 }
                 failure.get_or_insert(reason);
             }

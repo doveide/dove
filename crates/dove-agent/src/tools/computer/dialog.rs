@@ -3,41 +3,20 @@
 //! dialog its text, its buttons and a picture of it. A wait on a program
 //! reads these to find it stopped at a dialog (`tools/waiting/desktop.rs`).
 //!
-//! The reading is Win32 and UI Automation (`win.rs`); every function
-//! here answers on every platform, with nothing where windows can't be
-//! listed (macOS has no computer use yet, Linux no window listing).
-//! [`WATCHED`] says which it is.
+//! The reading is [`dove_os::desktop`]'s: a Win32 window's child controls,
+//! and every OS's element tree. [`watched`] says whether this session can
+//! look at other programs' windows at all (not on Wayland).
 
 use std::{sync::Arc, time::Instant};
 
-#[cfg(any(windows, test))]
-use super::Node;
+use dove_os::desktop::{self, Control, Node, Part, Patience, part};
+pub(crate) use dove_os::desktop::TopWindow;
 
-/// Whether the windows of a program are looked at on this platform.
-pub(crate) const WATCHED: bool = cfg!(windows);
+use super::{downscale_rgb, encode_png, fit_scale};
 
-/// A top-level window, as far as listing it tells.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TopWindow {
-    /// Its handle, as the `computer` tool's `windows` lists it.
-    pub id: isize,
-    pub pid: u32,
-    /// Its window class: `#32770` for a dialog box.
-    pub class: String,
-    pub title: String,
-    /// It is there to be seen: visible, not minimized, with an area.
-    pub shown: bool,
-    /// It has a title bar.
-    pub caption: bool,
-    /// Its title bar has a minimize or a maximize box, as a program's main
-    /// window has.
-    pub sizes: bool,
-    /// A floating tool window, kept off the taskbar.
-    pub tool: bool,
-    /// It belongs to another window, which it stays in front of.
-    pub owned: bool,
-    /// The window it belongs to is disabled while it is up: it is modal.
-    pub modal: bool,
+/// Whether the windows of a program are looked at in this session.
+pub(crate) fn watched() -> bool {
+    desktop::supported()
 }
 
 /// A button of a dialog that can be pressed.
@@ -84,7 +63,6 @@ pub(crate) struct Contents {
     pub unanswered: bool,
 }
 
-#[cfg(any(windows, test))]
 impl Contents {
     /// Whether there is nothing more to look for: it has both text and
     /// buttons.
@@ -114,59 +92,48 @@ impl Contents {
 /// The top-level windows of the processes `pids` (in ascending order),
 /// front to back. None where windows can't be listed.
 pub(crate) fn windows_of(pids: &[u32]) -> Vec<TopWindow> {
-    #[cfg(windows)]
-    {
-        super::win::windows_of(pids)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pids;
-        Vec::new()
-    }
+    desktop::top_windows(pids)
 }
 
 /// What window `id` says and offers, read by `until` at the latest;
-/// `None` when it can't be read (it is gone, or this platform reads no
-/// windows). A window that doesn't answer is read as far as Windows
-/// itself knows it, and says so ([`Contents::unanswered`]).
+/// `None` when it can't be read (it is gone, or this session reads no
+/// windows): from its child controls, and what those don't say (a task
+/// dialog draws its text itself, a toolkit's window everything) from its
+/// element tree.
+///
+/// A window that doesn't answer its first question, or any later one, is
+/// asked nothing more: its labels and buttons are read all the same (they
+/// are Windows' to say), and [`Contents::unanswered`] says the rest is
+/// missing. The element tree is asked only of a window that answered every
+/// question, with half a second for each of its own.
 pub(crate) fn read(id: isize, until: Instant) -> Option<Contents> {
-    #[cfg(windows)]
+    let read = desktop::controls(id, until)?;
+    let mut contents = from_controls(&read.controls, read.default);
+    if !contents.complete()
+        && !read.unanswered
+        && Instant::now() < until
+        && let Ok(tree) = desktop::ui_tree(id, Patience::Glance)
     {
-        super::win::read_dialog(id, until)
+        contents = contents.with(from_tree(&tree));
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (id, until);
-        None
-    }
+    contents.unanswered = read.unanswered;
+    Some(contents)
 }
 
 /// Window `id` alone, as it draws itself: also where it is covered or
 /// off-screen. `None` when it can't be captured. Asked of a window that
 /// answers only: the window itself does the drawing.
 pub(crate) fn picture(id: isize) -> Option<Picture> {
-    #[cfg(windows)]
-    {
-        super::win::picture(id)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = id;
-        None
-    }
+    let image = desktop::print_window(id)?;
+    let (width, height, rgb) = downscale_rgb(image.width, image.height, &image.rgba, fit_scale(image.width, image.height));
+    let mut png = Vec::new();
+    encode_png(&mut png, width, height, false, &rgb).ok()?;
+    Some(Picture { png: png.into(), width, height })
 }
 
 /// Whether window `id` is still up.
 pub(crate) fn open(id: isize) -> bool {
-    #[cfg(windows)]
-    {
-        super::win::is_open(id)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = id;
-        false
-    }
+    desktop::is_open(id)
 }
 
 /// Whether process `pid` runs with more rights than dove (as
@@ -174,104 +141,21 @@ pub(crate) fn open(id: isize) -> bool {
 /// their text read, but Windows keeps a program with fewer rights from
 /// picturing them or pressing their buttons.
 pub(crate) fn outranks(pid: u32) -> bool {
-    #[cfg(windows)]
-    {
-        super::win::outranks(pid)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = pid;
-        false
-    }
+    desktop::outranks(pid)
 }
 
 /// Most text kept of one control, and of a window in all.
-#[cfg(any(windows, test))]
 const PIECE_CHARS: usize = 1200;
-#[cfg(any(windows, test))]
 const TEXT_CHARS: usize = 3000;
 /// Most buttons kept.
-#[cfg(any(windows, test))]
 const MAX_BUTTONS: usize = 12;
-
-/// A child control of a window, as Win32 lists it.
-#[cfg(any(windows, test))]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Control {
-    /// Its window class: `Button`, `Static`, `Edit`, `msctls_progress32`
-    /// (WinForms wraps them: `WindowsForms10.BUTTON.app.0.141b42a_r6_ad1`).
-    pub class: String,
-    /// Its window style: for a button, which kind.
-    pub style: u32,
-    /// Its control id in the dialog.
-    pub id: i32,
-    pub text: String,
-    pub enabled: bool,
-}
-
-/// What a control is to someone reading a dialog.
-#[cfg(any(windows, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Part {
-    /// A push button; `true` when its style marks it the default.
-    Button(bool),
-    /// A check box or a radio button: a choice, named by its label.
-    Choice,
-    /// A label, or a group's title. Windows keeps its text itself.
-    Text,
-    /// A text box, whose text only the control can say; `true` when it
-    /// is there to be read and not typed into (a licence).
-    Box(bool),
-    /// A text box for a password: never read.
-    Secret,
-    Progress,
-    /// Something that only holds other controls (a page of a wizard, the
-    /// surface a task dialog draws on).
-    Holder,
-    Other,
-}
-
-/// Which [`Part`] a control of window class `class` and `style` is.
-#[cfg(any(windows, test))]
-pub(crate) fn part(class: &str, style: u32) -> Part {
-    /// `ES_PASSWORD`, `ES_READONLY`.
-    const PASSWORD: u32 = 0x20;
-    const READ_ONLY: u32 = 0x800;
-    let class = class.to_ascii_lowercase();
-    // A framework's wrapper names the Win32 class inside dots.
-    let is = |name: &str| class == name || class.contains(&format!(".{name}."));
-    if is("button") {
-        // The low four bits are the button's kind (`BS_PUSHBUTTON` …).
-        return match style & 0xF {
-            0x1 | 0xD | 0xF => Part::Button(true),
-            0x0 | 0xA | 0xB | 0xC | 0xE => Part::Button(false),
-            0x7 => Part::Text,
-            _ => Part::Choice,
-        };
-    }
-    if is("static") || is("syslink") {
-        Part::Text
-    } else if is("edit") {
-        if style & PASSWORD != 0 { Part::Secret } else { Part::Box(style & READ_ONLY != 0) }
-    } else if class.starts_with("richedit") || class.contains(".richedit") {
-        Part::Box(style & READ_ONLY != 0)
-    } else if is("msctls_progress32") {
-        Part::Progress
-    } else if class == "#32770" || class == "directuihwnd" || class == "ctrlnotifysink" {
-        Part::Holder
-    } else {
-        Part::Other
-    }
-}
 
 /// The ids Windows gives the buttons of a message box, which a dialog
 /// returns as its answer: `IDOK` to `IDCONTINUE`.
-#[cfg(any(windows, test))]
 const ANSWERS: std::ops::RangeInclusive<i32> = 1..=11;
 
 /// A control's label as it reads: without the `&` that marks its access
 /// key, on one line.
-#[cfg(any(windows, test))]
 fn label(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -289,14 +173,12 @@ fn label(text: &str) -> String {
 }
 
 /// Collects a window's [`Contents`] piece by piece, within the limits.
-#[cfg(any(windows, test))]
 #[derive(Default)]
 struct Reading {
     contents: Contents,
     chars: usize,
 }
 
-#[cfg(any(windows, test))]
 impl Reading {
     fn text(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n");
@@ -339,7 +221,6 @@ impl Reading {
 /// offers; `default_id` is the control id its dialog names as the default
 /// button. Where that names no button (a message box with OK alone gives
 /// its button another id), the buttons' styles say which it is.
-#[cfg(any(windows, test))]
 pub(crate) fn from_controls(controls: &[Control], default_id: Option<i32>) -> Contents {
     let pressable = |control: &Control| control.enabled && matches!(part(&control.class, control.style), Part::Button(_));
     let default_id = default_id.filter(|id| controls.iter().any(|control| control.id == *id && pressable(control)));
@@ -379,7 +260,6 @@ pub(crate) fn from_controls(controls: &[Control], default_id: Option<i32>) -> Co
 /// What a window whose UI Automation tree is `root` says and offers: for
 /// one drawn without child controls (a task dialog, a toolkit's own).
 /// The default button is the one with the keyboard focus.
-#[cfg(any(windows, test))]
 pub(crate) fn from_tree<E>(root: &Node<E>) -> Contents {
     fn walk<E>(node: &Node<E>, reading: &mut Reading) {
         match node.role {
@@ -428,33 +308,6 @@ mod tests {
 
     fn names(contents: &Contents) -> Vec<(&str, bool)> {
         contents.buttons.iter().map(|button| (button.name.as_str(), button.default)).collect()
-    }
-
-    #[test]
-    fn controls_are_told_apart_by_class_and_style() {
-        assert_eq!(part("Button", 0x5001_0000), Part::Button(false));
-        assert_eq!(part("Button", 0x5001_0001), Part::Button(true));
-        assert_eq!(part("Button", 0x5001_000E), Part::Button(false), "a command link");
-        assert_eq!(part("Button", 0x5001_000F), Part::Button(true));
-        assert_eq!(part("Button", 0x5001_000B), Part::Button(false), "drawn by its owner");
-        assert_eq!(part("Button", 0x5001_0003), Part::Choice, "a check box");
-        assert_eq!(part("Button", 0x5001_0009), Part::Choice, "a radio button");
-        assert_eq!(part("Button", 0x5000_0007), Part::Text, "a group box");
-        assert_eq!(part("Static", 0x5000_0000), Part::Text);
-        assert_eq!(part("SysLink", 0), Part::Text);
-        assert_eq!(part("Edit", 0x0080), Part::Box(false));
-        assert_eq!(part("Edit", 0x0804), Part::Box(true), "read-only, many lines: a licence");
-        assert_eq!(part("Edit", 0x00A0), Part::Secret);
-        assert_eq!(part("RICHEDIT50W", 0), Part::Box(false));
-        assert_eq!(part("RichEdit20A", 0x5021_0844), Part::Box(true));
-        assert_eq!(part("msctls_progress32", 0), Part::Progress);
-        assert_eq!(part("WindowsForms10.BUTTON.app.0.141b42a_r6_ad1", 0), Part::Button(false));
-        assert_eq!(part("WindowsForms10.STATIC.app.0.141b42a_r6_ad1", 0), Part::Text);
-        assert_eq!(part("WindowsForms10.msctls_progress32.app.0.141b42a_r6_ad1", 0), Part::Progress);
-        assert_eq!(part("#32770", 0), Part::Holder, "a wizard's page inside its window");
-        assert_eq!(part("DirectUIHWND", 0), Part::Holder, "what a task dialog draws on");
-        assert_eq!(part("SysListView32", 0), Part::Other);
-        assert_eq!(part("ButtonBar", 0), Part::Other);
     }
 
     #[test]

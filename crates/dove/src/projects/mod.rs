@@ -193,7 +193,7 @@ pub fn open_roots(cx: &App) -> Vec<PathBuf> {
     for (_, shell) in &shells.0 {
         let Some(shell) = shell.upgrade() else { continue };
         for root in shell.read(cx).set.roots() {
-            if !roots.iter().any(|known| model::same_path(known, root)) {
+            if !roots.iter().any(|known| dove_os::paths::same_path(known, root)) {
                 roots.push(root.clone());
             }
         }
@@ -760,7 +760,7 @@ impl ProjectShell {
             .flatten();
         let mut seen = HashMap::with_capacity(self.agent_states.len());
         for status in statuses {
-            let in_view = shown.as_deref().is_some_and(|root| model::same_path(root, &status.root));
+            let in_view = shown.as_deref().is_some_and(|root| dove_os::paths::same_path(root, &status.root));
             for agent in &status.agents {
                 let id = agent.session.entity_id();
                 seen.insert(id, agent.state);
@@ -826,7 +826,7 @@ impl ProjectShell {
             return;
         };
         self.unseen.remove(&key(&root));
-        self.toasts.retain(|toast| !model::same_path(&toast.root, &root));
+        self.toasts.retain(|toast| !dove_os::paths::same_path(&toast.root, &root));
         self.touch(&root);
         self.refresh_start(cx);
         self.install_deps(cx);
@@ -918,7 +918,7 @@ impl ProjectShell {
     fn ask_close(&mut self, root: Option<PathBuf>, running: Vec<Entity<AgentSession>>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let closing = if root.is_some() { Closing::Project } else { Closing::Window };
         // Closing a project leaves the window: agents may always go on.
-        let keep_possible = closing == Closing::Project || (cfg!(target_os = "macos") && self.persist) || crate::notify::tray::possible(self.persist);
+        let keep_possible = closing == Closing::Project || (dove_os::tray::lives_in_dock() && self.persist) || crate::notify::tray::possible(self.persist);
         if let Some(answer) = OnClose::remembered().filter(|answer| *answer != OnClose::Keep || keep_possible) {
             self.agents_on_close(answer, closing, &running, cx);
             return true;
@@ -926,7 +926,7 @@ impl ProjectShell {
         let mut names: Vec<String> = Vec::new();
         for session in &running {
             let cwd = session.read(cx).cwd().to_path_buf();
-            if let Some(root) = self.set.roots().iter().find(|root| model::contains(root, &cwd)) {
+            if let Some(root) = self.set.roots().iter().find(|root| dove_os::paths::within(root, &cwd)) {
                 let name = start::name_of(root);
                 if !names.contains(&name) {
                     names.push(name);
@@ -972,7 +972,7 @@ impl ProjectShell {
                 for session in running {
                     tasks::pause(session, None, cx);
                     let cwd = session.read(cx).cwd().to_path_buf();
-                    if let Some(root) = self.set.roots().iter().find(|root| model::contains(root, &cwd)) {
+                    if let Some(root) = self.set.roots().iter().find(|root| dove_os::paths::within(root, &cwd)) {
                         cx.default_global::<PausedOnClose>().0.push((root.clone(), session.downgrade()));
                     }
                 }
@@ -1296,10 +1296,10 @@ impl ProjectShell {
             let Some(new) = paths.into_iter().next() else { return };
             let _ = this.update(cx, |this, cx| {
                 let new = workspace::dunce_canonical(&new);
-                if let Some(project) = this.recent.iter_mut().find(|project| model::same_path(&project.path, &old)) {
+                if let Some(project) = this.recent.iter_mut().find(|project| dove_os::paths::same_path(&project.path, &old)) {
                     project.path = new.clone();
                 }
-                if let Some(pin) = this.pinned.iter_mut().find(|pin| model::same_path(pin, &old)) {
+                if let Some(pin) = this.pinned.iter_mut().find(|pin| dove_os::paths::same_path(pin, &old)) {
                     *pin = new;
                 }
                 let mut stored = Settings::load();
@@ -1348,27 +1348,14 @@ impl ProjectShell {
     }
 
     /// "Sign git in with gh auth login": a terminal running it, in the shown
-    /// project's Terminal, or a console window with no project open.
+    /// project's Terminal, or a terminal window with no project open.
     fn sign_in_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.projects.is_empty() {
             window.dispatch_action(Box::new(crate::actions::SignInToGitHub), cx);
             return;
         }
         let Some((program, args)) = crate::github::login_command() else { return };
-        let mut command = if cfg!(windows) {
-            let mut command = std::process::Command::new("cmd");
-            command.args(["/c", "start", "GitHub sign-in", "cmd", "/k"]).arg(&program).args(&args);
-            command
-        } else if cfg!(target_os = "macos") {
-            let mut command = std::process::Command::new("open");
-            command.args(["-a", "Terminal"]).arg(&program).args(["--args"]).args(&args);
-            command
-        } else {
-            let mut command = std::process::Command::new("x-terminal-emulator");
-            command.arg("-e").arg(&program).args(&args);
-            command
-        };
-        if let Err(err) = command.spawn() {
+        if let Err(err) = dove_os::open::start_in_terminal("GitHub sign-in", &program, &args) {
             notify(window, cx, NoticeLevel::Error, format!("Couldn't open a terminal: {err}"));
         }
     }
@@ -1563,7 +1550,7 @@ impl ProjectShell {
 /// `root` opens again: the agents its close paused go on.
 fn resume_paused(root: &Path, cx: &mut App) {
     let Some(paused) = cx.try_global::<PausedOnClose>().filter(|paused| !paused.0.is_empty()) else { return };
-    let (now, later): (Vec<_>, Vec<_>) = paused.0.iter().cloned().partition(|(known, _)| model::same_path(known, root));
+    let (now, later): (Vec<_>, Vec<_>) = paused.0.iter().cloned().partition(|(known, _)| dove_os::paths::same_path(known, root));
     cx.global_mut::<PausedOnClose>().0 = later;
     for session in now.into_iter().filter_map(|(_, session)| session.upgrade()) {
         tasks::resume(&session, None, cx);
@@ -1577,7 +1564,7 @@ fn running_agents(root: &Path, cx: &App) -> Vec<Entity<AgentSession>> {
         .iter()
         .filter(|session| {
             let session = session.read(cx);
-            model::contains(root, session.cwd()) && AgentState::of(session).is_running()
+            dove_os::paths::within(root, session.cwd()) && AgentState::of(session).is_running()
         })
         .cloned()
         .collect()
@@ -1595,7 +1582,7 @@ fn merge_recent(stored: &[RecentProject], ours: &[RecentProject]) -> Vec<RecentP
     all.sort_by_key(|project| std::cmp::Reverse(project.opened));
     let mut out: Vec<RecentProject> = Vec::with_capacity(all.len());
     for project in all {
-        if !out.iter().any(|kept| model::same_path(&kept.path, &project.path)) {
+        if !out.iter().any(|kept| dove_os::paths::same_path(&kept.path, &project.path)) {
             out.push(project);
         }
     }

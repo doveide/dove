@@ -7,119 +7,165 @@
   ],
   "tools": [
     {
-      "description": "Read a file, a directory or a tool's saved output.\n\nA file comes back as numbered lines, `  12 | text`, ending with one line such as `lines 1–400 of 2,310 · v3K7Q9A · next: offset 401`. The `v…` part is the file's version: `edit` (`lines`, `block`) and `write` (to replace a file) ask for it.\n\n- `path`: a file, a directory or `artifact://<id>`.\n- `offset`, `limit`: the first line and how many lines (default the first 400).\n- `ranges`: several spans at once, e.g. `[[10, 40], [200, 230]]`.\n- `raw`: the text without line numbers and without cutting long lines.\n- `hidden`: for a directory, also list gitignored entries.\n- `paths`: several files in one call instead of `path`, each {path, offset?, limit?}; they share one result's size. Read every file you will need this way, in one call.\n\nDirectories are listed two levels deep; build output, dependency and version-control folders show as one line with a count. Images come back as images; other binary files are named by type.\n\nExample: {\"path\": \"src/parser.rs\", \"offset\": 120, \"limit\": 80}\n\nDon't copy the `  12 | ` prefixes into an edit or write: they are not part of the file.",
       "name": "read",
+      "description": "Read a file, a directory or a tool's saved output.\n\nA file comes back as numbered lines, `  12 | text`, ending with one line such as `lines 1–400 of 2,310 · v3K7Q9A · next: offset 401`. The `v…` part is the file's version: `edit` (`lines`, `block`) and `write` (to replace a file) ask for it.\n\n- `path`: a file, a directory or `artifact://<id>`.\n- `offset`, `limit`: the first line and how many lines (default the first 400).\n- `ranges`: several spans at once, e.g. `[[10, 40], [200, 230]]`.\n- `raw`: the text without line numbers and without cutting long lines.\n- `hidden`: for a directory, also list gitignored entries.\n- `paths`: several files in one call instead of `path`, each {path, offset?, limit?}; they share one result's size. Read every file you will need this way, in one call.\n\nDirectories are listed two levels deep; build output, dependency and version-control folders show as one line with a count. Images come back as images; other binary files are named by type.\n\nExample: {\"path\": \"src/parser.rs\", \"offset\": 120, \"limit\": 80}\n\nDon't copy the `  12 | ` prefixes into an edit or write: they are not part of the file.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "hidden": {
-            "description": "Directories: list gitignored entries too.",
-            "type": "boolean"
-          },
-          "limit": {
-            "description": "Lines to show; default 400.",
-            "maximum": 2000,
-            "minimum": 1,
-            "type": "integer"
+          "path": {
+            "type": "string",
+            "description": "File, directory or artifact://<id>."
           },
           "offset": {
-            "description": "First line to show (1-based).",
+            "type": "integer",
             "minimum": 1,
-            "type": "integer"
+            "description": "First line to show (1-based)."
           },
-          "path": {
-            "description": "File, directory or artifact://<id>.",
-            "type": "string"
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2000,
+            "description": "Lines to show; default 400."
+          },
+          "ranges": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "description": "Spans to show, [from, to] each, instead of offset/limit."
+          },
+          "raw": {
+            "type": "boolean",
+            "description": "No line numbers, long lines whole."
+          },
+          "hidden": {
+            "type": "boolean",
+            "description": "Directories: list gitignored entries too."
           },
           "paths": {
-            "description": "Several files: {path, offset?, limit?} each.",
+            "type": "array",
             "items": {
               "type": "object"
             },
-            "type": "array"
-          },
-          "ranges": {
-            "description": "Spans to show, [from, to] each, instead of offset/limit.",
-            "items": {
-              "items": {
-                "minimum": 1,
-                "type": "integer"
-              },
-              "maxItems": 2,
-              "minItems": 2,
-              "type": "array"
-            },
-            "type": "array"
-          },
-          "raw": {
-            "description": "No line numbers, long lines whole.",
-            "type": "boolean"
+            "description": "Several files: {path, offset?, limit?} each."
           }
-        },
-        "type": "object"
+        }
       },
       "strict": false
     },
     {
-      "description": "Create a file, or replace a whole file.\n\n- `path`: the file; missing folders are created. `$TMPDIR/…` is the session's temp folder, for scratch files.\n- `content`: the complete new text.\n- `files`: several files in one call instead, each with these fields. Send every file whose content you already know together.\n- An existing file you created (with this tool or a command of yours), read or edited in this session is replaced as is. One you haven't seen, or that someone else changed since you last did, needs `version` (its current one, `v3K7Q9A`) or `overwrite: true`.\n\nA replaced file keeps its BOM and line endings (CRLF stays CRLF). To change part of a file, use `edit`.\n\nSeveral new files (a module and its tests): one `write` with `files`, or one `write` call each, all in the same step.\n\nExample: {\"path\": \"src/config.rs\", \"content\": \"pub const PORT: u16 = 8080;\\n\"}",
       "name": "write",
+      "description": "Create a file, or replace a whole file.\n\n- `path`: the file; missing folders are created. `$TMPDIR/…` is the session's temp folder, for scratch files.\n- `content`: the complete new text.\n- `files`: several files in one call instead, each with these fields. Send every file whose content you already know together.\n- An existing file you created (with this tool or a command of yours), read or edited in this session is replaced as is. One you haven't seen, or that someone else changed since you last did, needs `version` (its current one, `v3K7Q9A`) or `overwrite: true`.\n\nA replaced file keeps its BOM and line endings (CRLF stays CRLF). To change part of a file, use `edit`.\n\nSeveral new files (a module and its tests): one `write` with `files`, or one `write` call each, all in the same step.\n\nExample: {\"path\": \"src/config.rs\", \"content\": \"pub const PORT: u16 = 8080;\\n\"}",
       "parameters": {
+        "type": "object",
         "properties": {
+          "path": {
+            "type": "string",
+            "description": "The file to create or replace."
+          },
           "content": {
-            "description": "The whole new text.",
-            "type": "string"
+            "type": "string",
+            "description": "The whole new text."
+          },
+          "version": {
+            "type": "string",
+            "description": "The existing file's current version (replacing only)."
+          },
+          "overwrite": {
+            "type": "boolean",
+            "description": "Replace an existing file without naming its version."
           },
           "files": {
+            "type": "array",
             "description": "Several files: objects with the fields above.",
             "items": {
               "type": "object"
-            },
-            "type": "array"
-          },
-          "overwrite": {
-            "description": "Replace an existing file without naming its version.",
-            "type": "boolean"
-          },
-          "path": {
-            "description": "The file to create or replace.",
-            "type": "string"
-          },
-          "version": {
-            "description": "The existing file's current version (replacing only).",
-            "type": "string"
+            }
           }
-        },
-        "type": "object"
+        }
       },
       "strict": false
     },
     {
-      "description": "Change files. `kind` picks the format; several files go in one call as `files: [{kind, path, …}, …]`. Every change of a call lands or none does: when one can't apply, nothing is written, and the result lists the ones that would apply (with their lines) and why the others can't. Each result shows the changed lines and the file's new version. Make every edit a fix needs in the same step.\n\nlines: replace numbered lines of the version you read. `version` from the read; `changes`: [{from, to, expect, text}]: lines from–to become `text`, `expect` is [line from, line to] as you read them. Insert with to = from - 1; delete with text \"\". All numbers refer to that version, so changes in one call never shift each other.\n{\"kind\": \"lines\", \"path\": \"src/app.py\", \"version\": \"v3K7Q9A\", \"changes\": [{\"from\": 12, \"to\": 13, \"expect\": [\"def load(path):\", \"    return open(path)\"], \"text\": \"def load(path):\\n    return open(path, encoding='utf-8')\"}]}\n\nreplace: swap exact text. `edits`: [{old, new, all?}]. Each `old` must occur once in the file (or set `all: true`); copy it from the file with enough lines to be unique. If only indentation differs, the match still counts and `new` is re-indented.\ndiff: a unified diff in `diff`, placed by its unchanged and `-` lines; @@ numbers are only hints. `path` is needed only without ---/+++ headers.\nblock: a whole function, method, class or struct by name. `symbol` (Type::method when the name alone is ambiguous), `version`, `op`: replace | delete | insert_before | insert_after, `text`. replace keeps the doc comment above the block.\nfile: `op`: delete, or move with `to` (never replaces an existing file). Moving code between files is a block delete plus a block insert in one call.\n\nMost common mistake: numbers from an old read. After an edit, take numbers and version from its result, which shows the new numbering.",
       "name": "edit",
+      "description": "Change files. `kind` picks the format; several files go in one call as `files: [{kind, path, …}, …]`. Every change of a call lands or none does: when one can't apply, nothing is written, and the result lists the ones that would apply (with their lines) and why the others can't. Each result shows the changed lines and the file's new version. Make every edit a fix needs in the same step.\n\nlines: replace numbered lines of the version you read. `version` from the read; `changes`: [{from, to, expect, text}]: lines from–to become `text`, `expect` is [line from, line to] as you read them. Insert with to = from - 1; delete with text \"\". All numbers refer to that version, so changes in one call never shift each other.\n{\"kind\": \"lines\", \"path\": \"src/app.py\", \"version\": \"v3K7Q9A\", \"changes\": [{\"from\": 12, \"to\": 13, \"expect\": [\"def load(path):\", \"    return open(path)\"], \"text\": \"def load(path):\\n    return open(path, encoding='utf-8')\"}]}\n\nreplace: swap exact text. `edits`: [{old, new, all?}]. Each `old` must occur once in the file (or set `all: true`); copy it from the file with enough lines to be unique. If only indentation differs, the match still counts and `new` is re-indented.\ndiff: a unified diff in `diff`, placed by its unchanged and `-` lines; @@ numbers are only hints. `path` is needed only without ---/+++ headers.\nblock: a whole function, method, class or struct by name. `symbol` (Type::method when the name alone is ambiguous), `version`, `op`: replace | delete | insert_before | insert_after, `text`. replace keeps the doc comment above the block.\nfile: `op`: delete, or move with `to` (never replaces an existing file). Moving code between files is a block delete plus a block insert in one call.\n\nMost common mistake: numbers from an old read. After an edit, take numbers and version from its result, which shows the new numbering.",
       "parameters": {
+        "type": "object",
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "replace",
+              "lines",
+              "diff",
+              "block",
+              "file"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "description": "The file."
+          },
+          "edits": {
+            "type": "array",
+            "description": "replace: text swaps, applied in order.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "old": {
+                  "type": "string",
+                  "description": "Exact text now in the file."
+                },
+                "new": {
+                  "type": "string",
+                  "description": "Text to put in its place."
+                },
+                "all": {
+                  "type": "boolean",
+                  "description": "Replace every occurrence."
+                }
+              },
+              "required": [
+                "old",
+                "new"
+              ]
+            }
+          },
+          "version": {
+            "type": "string",
+            "description": "lines, block: the version your read ended with."
+          },
           "changes": {
+            "type": "array",
             "description": "lines: line ranges of that version and their new text.",
             "items": {
+              "type": "object",
               "properties": {
+                "from": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "to": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Last line replaced; from - 1 inserts."
+                },
                 "expect": {
-                  "description": "[line from, line to] as read.",
+                  "type": "array",
                   "items": {
                     "type": "string"
                   },
-                  "type": "array"
-                },
-                "from": {
-                  "minimum": 1,
-                  "type": "integer"
+                  "description": "[line from, line to] as read."
                 },
                 "text": {
-                  "description": "The new lines; \"\" deletes.",
-                  "type": "string"
-                },
-                "to": {
-                  "description": "Last line replaced; from - 1 inserts.",
-                  "minimum": 0,
-                  "type": "integer"
+                  "type": "string",
+                  "description": "The new lines; \"\" deletes."
                 }
               },
               "required": [
@@ -127,63 +173,23 @@
                 "to",
                 "expect",
                 "text"
-              ],
-              "type": "object"
-            },
-            "type": "array"
+              ]
+            }
           },
           "diff": {
-            "description": "diff: a unified diff.",
-            "type": "string"
+            "type": "string",
+            "description": "diff: a unified diff."
           },
-          "edits": {
-            "description": "replace: text swaps, applied in order.",
-            "items": {
-              "properties": {
-                "all": {
-                  "description": "Replace every occurrence.",
-                  "type": "boolean"
-                },
-                "new": {
-                  "description": "Text to put in its place.",
-                  "type": "string"
-                },
-                "old": {
-                  "description": "Exact text now in the file.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "old",
-                "new"
-              ],
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "files": {
-            "description": "Changes to several files, all or nothing; each item has the fields above.",
-            "items": {
-              "type": "object"
-            },
-            "type": "array"
-          },
-          "kind": {
-            "enum": [
-              "replace",
-              "lines",
-              "diff",
-              "block",
-              "file"
-            ],
-            "type": "string"
+          "symbol": {
+            "type": "string",
+            "description": "block: the name of a function, method, class or struct."
           },
           "line": {
-            "description": "block: the line it starts on, to pick among same-named blocks.",
-            "type": "integer"
+            "type": "integer",
+            "description": "block: the line it starts on, to pick among same-named blocks."
           },
           "op": {
-            "description": "block: what to do with it; file: delete or move.",
+            "type": "string",
             "enum": [
               "replace",
               "delete",
@@ -191,359 +197,326 @@
               "insert_after",
               "move"
             ],
-            "type": "string"
-          },
-          "path": {
-            "description": "The file.",
-            "type": "string"
-          },
-          "symbol": {
-            "description": "block: the name of a function, method, class or struct.",
-            "type": "string"
+            "description": "block: what to do with it; file: delete or move."
           },
           "text": {
-            "description": "block: the new text.",
-            "type": "string"
+            "type": "string",
+            "description": "block: the new text."
           },
           "to": {
-            "description": "file move: the new path.",
-            "type": "string"
+            "type": "string",
+            "description": "file move: the new path."
           },
-          "version": {
-            "description": "lines, block: the version your read ended with.",
-            "type": "string"
+          "files": {
+            "type": "array",
+            "description": "Changes to several files, all or nothing; each item has the fields above.",
+            "items": {
+              "type": "object"
+            }
           }
-        },
-        "type": "object"
+        }
       },
       "strict": false
     },
     {
-      "description": "Run a command line in a shell and get back what it printed (stdout and stderr together, in order) and how it exited.\n\nParameters:\n- `command`: the command line. Chain steps that depend on each other with `&&`; commands that don't go in separate `bash` calls of the same step, which run at the same time.\n- `cwd`: folder to run in, relative to the session folder (the default). A command that starts with `cd <dir> &&` runs the rest in that folder the same way.\n- `timeout`: seconds until the command and everything it started are killed; default 120 (2 min), at most 1800 (30 min). Larger values are lowered to the maximum.\n\nNothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that asks anyway reads the end of its input instead of an answer; when it fails for that, the result names the question. Then run it again so that it doesn't ask, or start it with the `service` tool and answer with `send`. A command that prints nothing and does no work for a minute, on a call that set no `timeout`, isn't held to the default one: the call ends saying so, and the command keeps running as a service to `wait` for, read or `stop`. Give a command that is meant to sit silent (a `sleep`, a wait on another machine) a `timeout`: it is then waited for that long. On Windows a command that puts up a dialog (a message box, an assertion) is kept the same way, `timeout` or not: the call ends with the dialog's title, text and buttons and a picture of it, and the command keeps running as a service whose dialog the `computer` tool can answer.\nProcesses left in the background (`&`, `nohup`) are stopped when the command finishes; start servers and watchers with the `service` tool.\nPut scratch files in `$TMPDIR` (also `TMP` and `TEMP`): a folder of this session's own, deleted when it ends.\nLong output is cut down to its start and end (mostly the end when the command fails), with colors and progress redraws removed and repeated lines merged; a test or build command that is the whole command line and passes comes back as its summary lines (counts, timing). The full output is then saved as `artifact://<id>`; open it with `read`. A test or build inside a longer line (a pipe, `&&`, `;`) gets a `[check: …]` line with its own exit status, and one run again on files unchanged since its last run says so.\n\nExample: {\"command\": \"cargo test -p parser\", \"cwd\": \"crates\", \"timeout\": 600}\n\nAvoid trimming output yourself with `| head` or `| tail`: it hides the errors you need, and the tool already shortens output while keeping all of it.\n\nShell: Git Bash on Windows, so use bash syntax throughout: environment variables are `$TEMP`, not `%TEMP%`; set one with `export X=1`; list and copy with `ls` and `cp`. A lone `&` backgrounds the command to its left instead of chaining. Both `C:/dir` and `/c/dir` work as paths, and `/tmp` is `$TMPDIR`. PowerShell runs only when called: `powershell -NoProfile -Command '...'`.\nStarting a program costs ~20–30 ms here: do per-item work inside one program (python, awk), not in a loop that starts one per item.\nBefore starting a Windows program, Git Bash rewrites any argument that looks like a Unix path (`/x`), so `cmd /c`, `findstr /i` or `git log --format=/...` get garbled arguments; prefix such commands with `MSYS_NO_PATHCONV=1`.\nNative programs (Python, node) can't open the shell's own path names: `/tmp/...` written in a script file, `/c/...`, or what `pwd` prints. Give them Windows paths: `$TMPDIR` is one, and `$(cygpath -w \"$PWD\")` converts the rest.\n`sed -i` here rewrites CRLF line endings to LF; change CRLF files with `edit`.",
       "name": "bash",
+      "description": "Run a command line in a shell and get back what it printed (stdout and stderr together, in order) and how it exited.\n\nParameters:\n- `command`: the command line. Chain steps that depend on each other with `&&`; commands that don't go in separate `bash` calls of the same step, which run at the same time.\n- `cwd`: folder to run in, relative to the session folder (the default). A command that starts with `cd <dir> &&` runs the rest in that folder the same way.\n- `timeout`: seconds until the command and everything it started are killed; default 120 (2 min), at most 1800 (30 min). Larger values are lowered to the maximum.\n\nNothing is interactive: stdin is closed, pagers print straight through, editors exit at once, and git, package managers and cloud CLIs are told not to prompt (`CI=true`, `GIT_TERMINAL_PROMPT=0`, `TERM=dumb`, `NO_COLOR=1`). A program that asks anyway reads the end of its input instead of an answer; when it fails for that, the result names the question. Then run it again so that it doesn't ask, or start it with the `service` tool and answer with `send`. A command that prints nothing and does no work for a minute, on a call that set no `timeout`, isn't held to the default one: the call ends saying so, and the command keeps running as a service to `wait` for, read or `stop`. Give a command that is meant to sit silent (a `sleep`, a wait on another machine) a `timeout`: it is then waited for that long. A command that puts up a dialog (a message box, an assertion) is kept the same way, `timeout` or not: the call ends with the dialog's title, text and buttons and a picture of it, and the command keeps running as a service whose dialog the `computer` tool can answer.\nProcesses left in the background (`&`, `nohup`) are stopped when the command finishes; start servers and watchers with the `service` tool.\nPut scratch files in `$TMPDIR` (also `TMP` and `TEMP`): a folder of this session's own, deleted when it ends.\nLong output is cut down to its start and end (mostly the end when the command fails), with colors and progress redraws removed and repeated lines merged; a test or build command that is the whole command line and passes comes back as its summary lines (counts, timing). The full output is then saved as `artifact://<id>`; open it with `read`. A test or build inside a longer line (a pipe, `&&`, `;`) gets a `[check: …]` line with its own exit status, and one run again on files unchanged since its last run says so.\n\nExample: {\"command\": \"cargo test -p parser\", \"cwd\": \"crates\", \"timeout\": 600}\n\nAvoid trimming output yourself with `| head` or `| tail`: it hides the errors you need, and the tool already shortens output while keeping all of it.\n\nShell: Git Bash on Windows, so use bash syntax throughout: environment variables are `$TEMP`, not `%TEMP%`; set one with `export X=1`; list and copy with `ls` and `cp`. A lone `&` backgrounds the command to its left instead of chaining. Both `C:/dir` and `/c/dir` work as paths, and `/tmp` is `$TMPDIR`. PowerShell runs only when called: `powershell -NoProfile -Command '...'`.\nStarting a program costs ~20–30 ms here: do per-item work inside one program (python, awk), not in a loop that starts one per item.\nBefore starting a Windows program, Git Bash rewrites any argument that looks like a Unix path (`/x`), so `cmd /c`, `findstr /i` or `git log --format=/...` get garbled arguments; prefix such commands with `MSYS_NO_PATHCONV=1`.\nNative programs (Python, node) can't open the shell's own path names: `/tmp/...` written in a script file, `/c/...`, or what `pwd` prints. Give them Windows paths: `$TMPDIR` is one, and `$(cygpath -w \"$PWD\")` converts the rest.\n`sed -i` here rewrites CRLF line endings to LF; change CRLF files with `edit`.",
       "parameters": {
+        "type": "object",
         "properties": {
           "command": {
-            "description": "Command line for the shell.",
-            "type": "string"
-          },
-          "cwd": {
-            "description": "Folder to run in, relative to the session folder (the default).",
-            "type": "string"
+            "type": "string",
+            "description": "Command line for the shell."
           },
           "timeout": {
-            "description": "Seconds to wait before killing the command: 120 by default, 1800 at most.",
-            "type": "number"
+            "type": "number",
+            "description": "Seconds to wait before killing the command: 120 by default, 1800 at most."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Folder to run in, relative to the session folder (the default)."
           }
         },
         "required": [
           "command"
-        ],
-        "type": "object"
+        ]
       },
       "strict": false
     },
     {
-      "description": "Search the contents of files. `query` is plain text unless `regex: true`; case is ignored unless the query contains a capital letter (`case` overrides). Results are grouped by file, one numbered row per matching line (`  12 | text`) with `around` lines of context (`  13 : text`). Searches the project unless `paths` narrows it, skipping hidden and git-ignored files; `include`/`exclude` take globs such as `*.rs` or `tests/`. When the footer offers a cursor, pass it with the same arguments for the next page.\nExample: {\"query\": \"fn parse_\", \"include\": [\"*.rs\"], \"around\": 2}",
       "name": "search",
+      "description": "Search the contents of files. `query` is plain text unless `regex: true`; case is ignored unless the query contains a capital letter (`case` overrides). Results are grouped by file, one numbered row per matching line (`  12 | text`) with `around` lines of context (`  13 : text`). Searches the project unless `paths` narrows it, skipping hidden and git-ignored files; `include`/`exclude` take globs such as `*.rs` or `tests/`. When the footer offers a cursor, pass it with the same arguments for the next page.\nExample: {\"query\": \"fn parse_\", \"include\": [\"*.rs\"], \"around\": 2}",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "around": {
-            "description": "Context lines before and after each match (default 0, at most 10)",
-            "type": "integer"
+          "query": {
+            "type": "string",
+            "description": "Text to find (a regex with `regex: true`)"
+          },
+          "regex": {
+            "type": "boolean",
+            "description": "Read `query` as a regular expression (default false)"
+          },
+          "paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Files or folders to search (default: the project)"
+          },
+          "include": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Only files matching these globs"
+          },
+          "exclude": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Leave out files and folders matching these globs"
           },
           "case": {
-            "description": "smart (default): exact only when the query has a capital letter",
+            "type": "string",
             "enum": [
               "smart",
               "exact",
               "ignore"
             ],
-            "type": "string"
+            "description": "smart (default): exact only when the query has a capital letter"
           },
-          "cursor": {
-            "description": "The previous page's cursor, to continue",
-            "type": "string"
-          },
-          "exclude": {
-            "description": "Leave out files and folders matching these globs",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "include": {
-            "description": "Only files matching these globs",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "around": {
+            "type": "integer",
+            "description": "Context lines before and after each match (default 0, at most 10)"
           },
           "limit": {
-            "description": "Matches per page (default 100, at most 500)",
-            "type": "integer"
+            "type": "integer",
+            "description": "Matches per page (default 100, at most 500)"
           },
-          "paths": {
-            "description": "Files or folders to search (default: the project)",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
-          },
-          "query": {
-            "description": "Text to find (a regex with `regex: true`)",
-            "type": "string"
-          },
-          "regex": {
-            "description": "Read `query` as a regular expression (default false)",
-            "type": "boolean"
+          "cursor": {
+            "type": "string",
+            "description": "The previous page's cursor, to continue"
           }
         },
         "required": [
           "query"
         ],
-        "type": "object"
+        "additionalProperties": false
       },
       "strict": false
     },
     {
-      "description": "Find files by path. `patterns` are gitignore-style globs matched against paths relative to the project: `*.rs` matches at any depth, `src/**/*.ts` only under src, `docs/` everything in that folder. Lists the matching files sorted, as an indented tree with folders ending in `/`. Hidden and git-ignored files are left out unless `hidden`/`ignored` is true. When the footer offers a cursor, pass it with the same arguments for the next page.\nExample: {\"patterns\": [\"*.toml\", \"docs/**/*.md\"]}",
       "name": "files",
+      "description": "Find files by path. `patterns` are gitignore-style globs matched against paths relative to the project: `*.rs` matches at any depth, `src/**/*.ts` only under src, `docs/` everything in that folder. Lists the matching files sorted, as an indented tree with folders ending in `/`. Hidden and git-ignored files are left out unless `hidden`/`ignored` is true. When the footer offers a cursor, pass it with the same arguments for the next page.\nExample: {\"patterns\": [\"*.toml\", \"docs/**/*.md\"]}",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "cursor": {
-            "description": "The previous page's cursor, to continue",
-            "type": "string"
-          },
-          "hidden": {
-            "description": "Include dot files and folders (default false)",
-            "type": "boolean"
-          },
-          "ignored": {
-            "description": "Include files .gitignore excludes (default false)",
-            "type": "boolean"
-          },
-          "limit": {
-            "description": "Files per page (default 250, at most 1000)",
-            "type": "integer"
+          "patterns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Globs; a file matching any of them is listed"
           },
           "paths": {
-            "description": "Folders to look in (default: the project)",
+            "type": "array",
             "items": {
               "type": "string"
             },
-            "type": "array"
+            "description": "Folders to look in (default: the project)"
           },
-          "patterns": {
-            "description": "Globs; a file matching any of them is listed",
-            "items": {
-              "type": "string"
-            },
-            "type": "array"
+          "hidden": {
+            "type": "boolean",
+            "description": "Include dot files and folders (default false)"
+          },
+          "ignored": {
+            "type": "boolean",
+            "description": "Include files .gitignore excludes (default false)"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Files per page (default 250, at most 1000)"
+          },
+          "cursor": {
+            "type": "string",
+            "description": "The previous page's cursor, to continue"
           }
         },
         "required": [
           "patterns"
         ],
-        "type": "object"
+        "additionalProperties": false
       },
       "strict": false
     },
     {
-      "description": "Keep a short plan for work with several steps: numbered items, each `todo`, `doing`, `done`, `blocked` or `dropped`. The user sees it in the chat.\n\n- `set`: replace the whole plan with [{text, status?, note?, id?}]. dove numbers new items; send an item's `id` to keep its number. At most 30 items.\n- `update`: change items by number: [{id, status?, text?, note?}]. Returns the changed rows.\n- `view: true`: show the whole plan.\n\nOne item is `doing` at a time: starting another puts the old one back to `todo`. `blocked` and `dropped` need a `note` saying why. Rows read `[ ]` todo, `[>]` doing, `[x]` done, `[!]` blocked, `[-]` dropped.\n\nExample: {\"update\": [{\"id\": 2, \"status\": \"done\"}, {\"id\": 3, \"status\": \"doing\"}]}\n\nSend `plan` in the same step as the work it describes: a new plan with its first action, a tick with the calls that finish the item or start the next. A step that only updates the plan costs a whole model call. Close the plan with your final reply: its text and the `update` that marks the last items done go in one message, and the turn ends there. Avoid re-sending the whole plan with `set` to tick one item: use `update`.",
       "name": "plan",
+      "description": "Keep a short plan for work with several steps: numbered items, each `todo`, `doing`, `done`, `blocked` or `dropped`. The user sees it in the chat.\n\n- `set`: replace the whole plan with [{text, status?, note?, id?}]. dove numbers new items; send an item's `id` to keep its number. At most 30 items.\n- `update`: change items by number: [{id, status?, text?, note?}]. Returns the changed rows.\n- `view: true`: show the whole plan.\n\nOne item is `doing` at a time: starting another puts the old one back to `todo`. `blocked` and `dropped` need a `note` saying why. Rows read `[ ]` todo, `[>]` doing, `[x]` done, `[!]` blocked, `[-]` dropped.\n\nExample: {\"update\": [{\"id\": 2, \"status\": \"done\"}, {\"id\": 3, \"status\": \"doing\"}]}\n\nSend `plan` in the same step as the work it describes: a new plan with its first action, a tick with the calls that finish the item or start the next. A step that only updates the plan costs a whole model call. Close the plan with your final reply: its text and the `update` that marks the last items done go in one message, and the turn ends there. Avoid re-sending the whole plan with `set` to tick one item: use `update`.",
       "parameters": {
+        "type": "object",
         "properties": {
           "set": {
+            "type": "array",
             "description": "The whole new plan, in order.",
             "items": {
+              "type": "object",
               "properties": {
                 "id": {
-                  "description": "Keep this item's number.",
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Keep this item's number."
                 },
-                "note": {
-                  "description": "Why it is blocked or dropped, or a short remark.",
+                "text": {
                   "type": "string"
                 },
                 "status": {
+                  "type": "string",
                   "enum": [
                     "todo",
                     "doing",
                     "done",
                     "blocked",
                     "dropped"
-                  ],
-                  "type": "string"
+                  ]
                 },
-                "text": {
-                  "type": "string"
+                "note": {
+                  "type": "string",
+                  "description": "Why it is blocked or dropped, or a short remark."
                 }
               },
               "required": [
                 "text"
-              ],
-              "type": "object"
-            },
-            "type": "array"
+              ]
+            }
           },
           "update": {
+            "type": "array",
             "description": "Changes to items, by number.",
             "items": {
+              "type": "object",
               "properties": {
                 "id": {
                   "type": "integer"
                 },
-                "note": {
-                  "description": "Why it is blocked or dropped, or a short remark.",
-                  "type": "string"
-                },
                 "status": {
+                  "type": "string",
                   "enum": [
                     "todo",
                     "doing",
                     "done",
                     "blocked",
                     "dropped"
-                  ],
-                  "type": "string"
+                  ]
                 },
                 "text": {
                   "type": "string"
+                },
+                "note": {
+                  "type": "string",
+                  "description": "Why it is blocked or dropped, or a short remark."
                 }
               },
               "required": [
                 "id"
-              ],
-              "type": "object"
-            },
-            "type": "array"
+              ]
+            }
           },
           "view": {
-            "description": "Show the whole plan.",
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Show the whole plan."
           }
-        },
-        "type": "object"
+        }
       },
       "strict": false
     },
     {
-      "description": "Ask the user one or more questions and wait for the answers. Use it when the work can't go on without a decision only the user can make: a choice between approaches, a requirement nobody wrote down, which of several matches they meant. Look up what your tools can find instead of asking it, and put everything you need into one call.\n\nEach question appears in dove's Needs you list:\n- `id`: a short key; its answer comes back under it.\n- `text`: the question itself.\n- `options`: the choices, each a `label` and optionally a `detail` (one line on what it implies).\n- `multiple`: the user may take several options.\n- `other`: the user may write an answer of their own instead (default true). A question without options takes a written answer only.\n- `recommended`: the label of the option you suggest; it is listed first and marked.\n\nThe reply has one line per question, `id: answer`: several options joined with `, `, written answers in quotes. The user may dismiss the questions instead; then go on with your best judgment, or stop and say what you need.\n\nExample: {\"questions\": [{\"id\": \"target\", \"text\": \"Which platforms should the release build cover?\", \"options\": [{\"label\": \"Windows only\", \"detail\": \"what the CI already builds\"}, {\"label\": \"Windows and Linux\"}], \"multiple\": false, \"recommended\": \"Windows only\"}]}",
       "name": "ask",
+      "description": "Ask the user one or more questions and wait for the answers. Use it when the work can't go on without a decision only the user can make: a choice between approaches, a requirement nobody wrote down, which of several matches they meant. Look up what your tools can find instead of asking it, and put everything you need into one call.\n\nEach question appears in dove's Needs you list:\n- `id`: a short key; its answer comes back under it.\n- `text`: the question itself.\n- `options`: the choices, each a `label` and optionally a `detail` (one line on what it implies).\n- `multiple`: the user may take several options.\n- `other`: the user may write an answer of their own instead (default true). A question without options takes a written answer only.\n- `recommended`: the label of the option you suggest; it is listed first and marked.\n\nThe reply has one line per question, `id: answer`: several options joined with `, `, written answers in quotes. The user may dismiss the questions instead; then go on with your best judgment, or stop and say what you need.\n\nExample: {\"questions\": [{\"id\": \"target\", \"text\": \"Which platforms should the release build cover?\", \"options\": [{\"label\": \"Windows only\", \"detail\": \"what the CI already builds\"}, {\"label\": \"Windows and Linux\"}], \"multiple\": false, \"recommended\": \"Windows only\"}]}",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
           "questions": {
+            "type": "array",
             "items": {
+              "type": "object",
               "properties": {
                 "id": {
                   "type": "string"
                 },
-                "multiple": {
-                  "type": "boolean"
+                "text": {
+                  "type": "string"
                 },
                 "options": {
+                  "type": "array",
                   "items": {
+                    "type": "object",
                     "properties": {
-                      "detail": {
+                      "label": {
                         "type": "string"
                       },
-                      "label": {
+                      "detail": {
                         "type": "string"
                       }
                     },
                     "required": [
                       "label"
-                    ],
-                    "type": "object"
-                  },
-                  "type": "array"
+                    ]
+                  }
+                },
+                "multiple": {
+                  "type": "boolean"
                 },
                 "other": {
                   "type": "boolean"
                 },
                 "recommended": {
                   "type": "string"
-                },
-                "text": {
-                  "type": "string"
                 }
               },
               "required": [
                 "id",
                 "text"
-              ],
-              "type": "object"
-            },
-            "type": "array"
+              ]
+            }
           }
         },
         "required": [
           "questions"
         ],
-        "type": "object"
+        "additionalProperties": false
       },
       "strict": false
     },
     {
-      "description": "Start agents that work alongside you, one per entry of `tasks`. An agent sees only the batch's `context` and its own `task`, never this conversation.\n\nThey run in the background: `task` returns their names at once; each result reaches you as a message, and `wait_agents` waits for them. `blocking: true` (for the call or one item) waits inside the call and returns the results instead. Write `context` first and the longest task first: an agent starts as soon as its entry is written.\n\n# Fields\n- `context`: what every agent needs once: the goal, shared interfaces, who owns which files.\n- `task`: a self-contained assignment: the files it may touch, the change, how to tell it is done.\n- `agent`: which definition runs it (below); omit for `worker`.\n- `effort`: `low` for lookups and fully specified edits, `medium` for ordinary changes, `high` for subtle logic; `xhigh`/`max` for the hardest. Omitted: the definition's, else yours.\n- `name`: a CamelCase id (≤ 32 characters); generated when omitted.\n- `outputSchema`: a JSON schema its result must match.\n- `resume`: the name of a finished or stopped agent of this session, to continue its transcript with `task` as the new instruction (send a failed check back to whoever made the change).\n- `isolated`: work in its own copy of the project with its own build directory; its changes merge back when it finishes (a conflict leaves your tree untouched and names the files). For 4+ agents building at once, or overlapping files. `merge`: `\"markers\"` merges a conflict with markers, `\"review\"` leaves it for the user.\n\n# Agents\n- `worker`: Makes changes in the project: implements features, fixes bugs, refactors, writes tests. Reads, edits, builds and tests; the default agent.\n- `runner` (read-only, structured result): Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick.\n- `reviewer` (read-only, structured result): Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix.",
       "name": "task",
+      "description": "Start agents that work alongside you, one per entry of `tasks`. An agent sees only the batch's `context` and its own `task`, never this conversation.\n\nThey run in the background: `task` returns their names at once; each result reaches you as a message, and `wait_agents` waits for them. `blocking: true` (for the call or one item) waits inside the call and returns the results instead. Write `context` first and the longest task first: an agent starts as soon as its entry is written.\n\n# Fields\n- `context`: what every agent needs once: the goal, shared interfaces, who owns which files.\n- `task`: a self-contained assignment: the files it may touch, the change, how to tell it is done.\n- `agent`: which definition runs it (below); omit for `worker`.\n- `effort`: `low` for lookups and fully specified edits, `medium` for ordinary changes, `high` for subtle logic; `xhigh`/`max` for the hardest. Omitted: the definition's, else yours.\n- `name`: a CamelCase id (≤ 32 characters); generated when omitted.\n- `outputSchema`: a JSON schema its result must match.\n- `resume`: the name of a finished or stopped agent of this session, to continue its transcript with `task` as the new instruction (send a failed check back to whoever made the change).\n- `isolated`: work in its own copy of the project with its own build directory; its changes merge back when it finishes (a conflict leaves your tree untouched and names the files). For 4+ agents building at once, or overlapping files. `merge`: `\"markers\"` merges a conflict with markers, `\"review\"` leaves it for the user.\n\n# Agents\n- `worker`: Makes changes in the project: implements features, fixes bugs, refactors, writes tests. Reads, edits, builds and tests; the default agent.\n- `runner` (read-only, structured result): Reads the code to answer a question about it: where something is, how it works, what uses it. Read-only and quick.\n- `reviewer` (read-only, structured result): Reviews a diff, a set of files or a worker's report and returns a verdict with concrete issues, each with its location and fix.",
       "parameters": {
-        "additionalProperties": false,
+        "type": "object",
         "properties": {
-          "blocking": {
-            "description": "Wait for every item inside this call",
-            "type": "boolean"
-          },
           "context": {
             "type": "string"
           },
+          "blocking": {
+            "type": "boolean",
+            "description": "Wait for every item inside this call"
+          },
           "tasks": {
+            "type": "array",
             "items": {
+              "type": "object",
               "properties": {
-                "agent": {
-                  "type": "string"
-                },
-                "blocking": {
-                  "type": "boolean"
-                },
-                "effort": {
-                  "enum": [
-                    "low",
-                    "medium",
-                    "high",
-                    "xhigh",
-                    "max"
-                  ],
-                  "type": "string"
-                },
-                "isolated": {
-                  "type": "boolean"
-                },
-                "merge": {
-                  "enum": [
-                    "patch",
-                    "markers",
-                    "review"
-                  ],
-                  "type": "string"
-                },
-                "model": {
-                  "type": "string"
-                },
                 "name": {
                   "type": "string"
                 },
-                "outputSchema": {
-                  "type": "object"
+                "agent": {
+                  "type": "string"
                 },
-                "resume": {
+                "task": {
                   "type": "string"
                 },
                 "role": {
+                  "type": "string",
                   "enum": [
                     "lead",
                     "worker",
@@ -553,68 +526,95 @@
                     "@worker",
                     "@runner",
                     "@reviewer"
-                  ],
+                  ]
+                },
+                "model": {
                   "type": "string"
                 },
-                "task": {
+                "effort": {
+                  "type": "string",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high",
+                    "xhigh",
+                    "max"
+                  ]
+                },
+                "outputSchema": {
+                  "type": "object"
+                },
+                "blocking": {
+                  "type": "boolean"
+                },
+                "resume": {
                   "type": "string"
+                },
+                "isolated": {
+                  "type": "boolean"
+                },
+                "merge": {
+                  "type": "string",
+                  "enum": [
+                    "patch",
+                    "markers",
+                    "review"
+                  ]
                 }
               },
               "required": [
                 "task"
-              ],
-              "type": "object"
-            },
-            "type": "array"
+              ]
+            }
           }
         },
         "required": [
           "context",
           "tasks"
         ],
-        "type": "object"
+        "additionalProperties": false
       },
       "strict": false
     },
     {
-      "description": "Your on-demand tools (listed under Tools in your instructions): no arguments lists them with their purpose, `query` finds them by what they do, `names` shows their full descriptions and parameters. Run one with `tool`.",
       "name": "tools",
+      "description": "Your on-demand tools (listed under Tools in your instructions): no arguments lists them with their purpose, `query` finds them by what they do, `names` shows their full descriptions and parameters. Run one with `tool`.",
       "parameters": {
+        "type": "object",
         "properties": {
+          "query": {
+            "type": "string",
+            "description": "Words for what you need done"
+          },
           "names": {
-            "description": "Tools to explain",
+            "type": "array",
             "items": {
               "type": "string"
             },
-            "type": "array"
-          },
-          "query": {
-            "description": "Words for what you need done",
-            "type": "string"
+            "description": "Tools to explain"
           }
-        },
-        "type": "object"
+        }
       },
       "strict": false
     },
     {
-      "description": "Run an on-demand tool (listed under Tools in your instructions) by name, with its own arguments in `args`: {\"name\": \"browser\", \"args\": {\"op\": \"open\", \"url\": \"…\"}}. A call missing a required argument returns the tool's parameters.",
       "name": "tool",
+      "description": "Run an on-demand tool (listed under Tools in your instructions) by name, with its own arguments in `args`: {\"name\": \"browser\", \"args\": {\"op\": \"open\", \"url\": \"…\"}}. A call missing a required argument returns the tool's parameters.",
       "parameters": {
+        "type": "object",
         "properties": {
-          "args": {
-            "description": "Its arguments",
-            "type": "object"
-          },
           "name": {
-            "description": "The tool to run",
-            "type": "string"
+            "type": "string",
+            "description": "The tool to run"
+          },
+          "args": {
+            "type": "object",
+            "description": "Its arguments"
           }
         },
         "required": [
           "name"
-        ],
-        "type": "object"
+        ]
       },
       "strict": false
     }

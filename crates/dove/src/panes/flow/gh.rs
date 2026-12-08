@@ -506,25 +506,13 @@ pub fn set_task(root: &Path, kind: &str, number: u64, index: usize, done: bool) 
     gh_run(&[kind, "edit", &number, "--body", &updated], Some(root)).map(drop)
 }
 
-/// Where `gh` is: on PATH, or where its installers put it (dove's own PATH
-/// predates an install made from the board).
+/// Where `gh` is: on PATH or in the usual install folders, or where its
+/// Windows installer puts it (`GitHub CLI` under Program Files or
+/// `%LOCALAPPDATA%\Programs`; dove's own PATH predates an install made from
+/// the board).
 pub fn program() -> Option<std::path::PathBuf> {
-    if let Some(found) = dove_build::which("gh") {
-        return Some(found);
-    }
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if cfg!(windows) {
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-            if let Some(base) = std::env::var_os(var) {
-                let base = std::path::PathBuf::from(base);
-                candidates.push(base.join("GitHub CLI").join("gh.exe"));
-                candidates.push(base.join("Programs").join("GitHub CLI").join("gh.exe"));
-            }
-        }
-    } else {
-        candidates.extend(["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"].map(Into::into));
-    }
-    candidates.into_iter().find(|candidate| candidate.is_file())
+    dove_os::paths::find_program("gh")
+        .or_else(|| dove_os::paths::which_in("gh", dove_os::paths::app_roots().into_iter().map(|root| root.join("GitHub CLI"))))
 }
 
 fn gh_out(args: &[&str], cwd: Option<&Path>) -> Result<String> {

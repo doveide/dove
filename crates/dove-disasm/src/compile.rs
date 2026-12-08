@@ -554,7 +554,7 @@ struct CargoTarget {
 }
 
 fn cargo_source(root: &Path, binary: &Binary, function: &Function) -> Option<Source> {
-    let cargo = dove_build::which("cargo")?;
+    let cargo = dove_os::paths::find_program("cargo")?;
     let output = process::run(
         process::hidden(&cargo)
             .args(["metadata", "--no-deps", "--format-version", "1"])
@@ -625,7 +625,7 @@ fn cargo_rustc(
     rustc_args: &[&str],
     cancel: &Cancel,
 ) -> Result<process::Output, String> {
-    let cargo = dove_build::which("cargo").ok_or("cargo is not installed")?;
+    let cargo = dove_os::paths::find_program("cargo").ok_or("cargo is not installed")?;
     let mut args: Vec<String> = vec!["rustc".into(), "--profile".into(), profile.into()];
     args.extend(selection.iter().cloned());
     args.push("--target-dir".into());
@@ -716,8 +716,8 @@ pub fn remarks(source: &Source, cancel: &Cancel) -> Result<Vec<Remark>, String> 
             }
         }
         Source::Go { root, package } => {
-            let go = dove_build::which("go").ok_or("go is not installed")?;
-            let out = scratch(if cfg!(windows) { "go-remarks.exe" } else { "go-remarks" });
+            let go = dove_os::paths::find_program("go").ok_or("go is not installed")?;
+            let out = scratch(&dove_os::paths::exe("go-remarks"));
             let args = vec![
                 "build".to_owned(),
                 "-gcflags=-m -d=ssa/check_bce/debug=1".to_owned(),

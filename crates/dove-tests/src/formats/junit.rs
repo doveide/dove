@@ -255,7 +255,7 @@ pub(crate) fn relative_path(root: &Path, path: &str) -> Option<String> {
     let root = root.to_string_lossy().replace('\\', "/");
     let root = root.trim_end_matches('/');
     let head = path.get(..root.len())?;
-    let same = if cfg!(windows) { head.eq_ignore_ascii_case(root) } else { head == root };
+    let same = dove_os::paths::same_text(head, root);
     if !same {
         return None;
     }

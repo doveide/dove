@@ -12,7 +12,7 @@ impl ChangesPage {
     pub(super) fn render_no_git(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let folder = self.deps.project.read(cx).root().to_path_buf();
-        let home = dirs_home().and_then(|home| folder.strip_prefix(&home).ok().map(|rest| format!("~/{}", rest.to_string_lossy().replace('\\', "/"))));
+        let home = dove_os::paths::home_dir().and_then(|home| folder.strip_prefix(&home).ok().map(|rest| format!("~/{}", rest.to_string_lossy().replace('\\', "/"))));
         let shown = home.unwrap_or_else(|| folder.to_string_lossy().into_owned());
         let init = folder.clone();
         div()
@@ -146,8 +146,4 @@ impl ChangesPage {
             cx,
         );
     }
-}
-
-fn dirs_home() -> Option<std::path::PathBuf> {
-    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(Into::into)
 }

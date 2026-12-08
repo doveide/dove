@@ -1069,11 +1069,12 @@ impl Palette {
                 let role = task.agents.iter().find(|agent| agent.activity.as_ref() == "needs you").map_or(Role::Ai, |agent| agent.role);
                 entries.push(Entry::Row(Row {
                     glyph: Glyph::Role(role),
-                    label: request_label(role, request).into(),
+                    label: request.paused().unwrap_or_else(|| request_label(role, request)).into(),
                     ai: false,
                     detail: Some(task.title.clone()),
                     keys: None,
-                    allow: Some((task.session.clone(), request.id.clone())),
+                    // A pause is no permission: its row opens the task.
+                    allow: (request.waits == tasks::Waits::Permission).then(|| (task.session.clone(), request.id.clone())),
                     disabled: false,
                     run: Run::Task(task.session.clone()),
                     tag: None,
@@ -2406,7 +2407,13 @@ mod tests {
 
     #[test]
     fn a_request_row_says_who_wants_what_in_a_few_words() {
-        let request = |title: &str, detail: Option<&str>| tasks::Request { id: "1".into(), title: title.to_string().into(), detail: detail.map(|detail| detail.to_string().into()) };
+        let request = |title: &str, detail: Option<&str>| tasks::Request {
+            id: "1".into(),
+            title: title.to_string().into(),
+            detail: detail.map(|detail| detail.to_string().into()),
+            waits: tasks::Waits::Permission,
+            offers: Vec::new(),
+        };
         assert_eq!(request_label(Role::Reviewer, &request("[Reviewer1] $ cargo test -p dove-git gutter::", None)), "Reviewer wants to run cargo test");
         assert_eq!(request_label(Role::Tester, &request("$ npm", None)), "Tester wants to run npm");
         assert_eq!(request_label(Role::Worker, &request("[Worker2] Delete crates/dove/src/settings_v1/mod.rs", None)), "Worker wants to delete crates/dove/src/settings_v1/mod.rs");

@@ -54,6 +54,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use dove_build::{Diagnostic, Related, Severity};
+use dove_os::paths::same_path;
 use dove_lsp::{
     ApplyEditRequest, Backoff, Client, Event, LanguageServer, PositionEncoding, ServerConfig, ServerInfo,
     install::{Blocked, Plan},
@@ -2524,7 +2525,7 @@ fn look_up(language: &'static Language, root: &Path, settings: &crate::settings:
     if !settings.enabled {
         return Lookup::Off;
     }
-    let machine = Machine::current(&toolchains::find_program);
+    let machine = Machine::current(&dove_os::paths::find_program);
     let custom = Custom { path: settings.path.clone(), args: settings.args.clone() };
     let Some(found) = locate::locate(registry(), language, &machine, &custom) else {
         return Lookup::Missing(offer(language, &machine));
@@ -2584,15 +2585,6 @@ fn compile_commands_dir(root: &Path) -> Option<PathBuf> {
         })
         .max_by_key(|(modified, _): &(SystemTime, PathBuf)| *modified)
         .map(|(_, dir)| dir)
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
-        normalize(a) == normalize(b)
-    } else {
-        a == b
-    }
 }
 
 /// The edits of a whole-file format that touch only `lines` (a line's

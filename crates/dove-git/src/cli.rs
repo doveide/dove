@@ -28,12 +28,7 @@ pub(crate) fn command(program: &str, root: &Path) -> Command {
         // Paths as they are, not octal-escaped.
         command.args(["-c", "core.quotepath=off"]);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     command
 }
 

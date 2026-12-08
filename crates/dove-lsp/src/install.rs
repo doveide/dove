@@ -487,7 +487,7 @@ fn download(fetch: &dyn Fetch, asset: &Asset, dest: &Path, on_progress: &mut dyn
                 io::copy(&mut { file }, &mut target)?;
             }
             drop(target);
-            set_executable(&out, None)
+            Ok(dove_os::paths::make_executable(&out, None)?)
         }
     })();
     let _ = fs::remove_file(&archive);
@@ -557,12 +557,9 @@ fn npm_install(
         .env("npm_config_cache", servers.join(CACHE_DIR).join("npm"))
         .env("npm_config_update_notifier", "false");
     // Install scripts run `node`: this one.
-    if let Some(dir) = node.parent() {
-        let mut path = std::ffi::OsString::from(dir);
-        if let Some(rest) = std::env::var_os("PATH") {
-            path.push(if cfg!(windows) { ";" } else { ":" });
-            path.push(rest);
-        }
+    if let Some(dir) = node.parent()
+        && let Ok(path) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(dove_os::paths::path_dirs()))
+    {
         command.env("PATH", path);
     }
     run(command, on_progress, cancel)
@@ -590,7 +587,7 @@ fn check_integrity(dest: &Path, package: &str, integrity: &str) -> Result<()> {
 pub fn probe(program: &Path, args: &[String], timeout: Duration) -> Option<String> {
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    no_window(&mut command);
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().ok()?;
     let (lines, received) = mpsc::channel();
     let readers = [
@@ -610,7 +607,7 @@ pub fn probe(program: &Path, args: &[String], timeout: Duration) -> Option<Strin
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                dove_build::kill_tree(child.id());
+                dove_os::process::kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 return None;
@@ -627,7 +624,7 @@ pub fn probe(program: &Path, args: &[String], timeout: Duration) -> Option<Strin
 /// it (and what it started) when cancelled.
 fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    no_window(&mut command);
+    dove_os::spawn::quiet(&mut command);
     let display = format!(
         "{} {}",
         Path::new(command.get_program()).file_stem().unwrap_or_default().to_string_lossy(),
@@ -643,7 +640,7 @@ fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &Ato
     let mut last = Vec::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
-            dove_build::kill_tree(child.id());
+            dove_os::process::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             bail!("cancelled");
@@ -671,17 +668,6 @@ fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &Ato
         bail!("{display} failed ({status}):\n{}", last.join("\n"));
     }
     Ok(())
-}
-
-pub(crate) fn no_window(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
 }
 
 /// `root` joined with archive member `name`, split on `/` and `\`. `None`
@@ -731,7 +717,7 @@ fn unzip(file: File, dest: &Path, cancel: &AtomicBool) -> Result<()> {
         let mut file = File::create(&out).with_context(|| format!("creating {}", out.display()))?;
         io::copy(&mut member, &mut file)?;
         drop(file);
-        set_executable(&out, mode)?;
+        dove_os::paths::make_executable(&out, mode)?;
     }
     Ok(())
 }
@@ -757,19 +743,6 @@ fn untar(reader: impl Read, dest: &Path, cancel: &AtomicBool) -> Result<()> {
             entry.unpack(&out).with_context(|| format!("extracting {name}"))?;
         }
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, mode: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = mode.map(|mode| mode & 0o777).filter(|mode| *mode != 0).unwrap_or(0o755);
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_executable(_: &Path, _: Option<u32>) -> Result<()> {
     Ok(())
 }
 

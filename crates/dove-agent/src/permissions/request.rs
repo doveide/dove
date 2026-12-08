@@ -103,7 +103,7 @@ fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
             PermissionRequest {
                 kind: RequestKind::Delete,
                 subject,
-                facts: vec![fact(FactMark::Warn, "Deleted for good: a command doesn't use the Recycle Bin")],
+                facts: vec![fact(FactMark::Warn, format!("Deleted for good: a command doesn't use {}", dove_os::trash::NAME))],
                 files,
                 ..Default::default()
             }
@@ -346,7 +346,7 @@ fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> 
         return PermissionRequest {
             kind: RequestKind::Delete,
             subject: files.first().cloned().unwrap_or_default(),
-            facts: vec![fact(FactMark::Undo, "Go to the Recycle Bin. Undo works from the task.")],
+            facts: vec![fact(FactMark::Undo, format!("Go to {}. Undo works from the task.", dove_os::trash::NAME))],
             files,
             ..Default::default()
         };
@@ -632,8 +632,13 @@ mod tests {
 
     #[test]
     fn an_edit_outside_the_project_shows_its_lines_and_reach() {
-        let cwd = Path::new("C:/code/dove");
-        let args = json!({ "path": "C:/Users/you/.cargo/config.toml", "content": "[target.x86_64-pc-windows-msvc]\nlinker = \"rust-lld\"" });
+        // Absolute paths of this OS: `C:/…` is a relative path on Unix.
+        let (cwd, config) = if cfg!(windows) {
+            (Path::new("C:/code/dove"), "C:/Users/you/.cargo/config.toml")
+        } else {
+            (Path::new("/code/dove"), "/Users/you/.cargo/config.toml")
+        };
+        let args = json!({ "path": config, "content": "[target.x86_64-pc-windows-msvc]\nlinker = \"rust-lld\"" });
         let request = describe("write", &args, Tier::Write, Some(cwd), Some("Use the mold linker.".into()));
         assert_eq!(request.kind, RequestKind::EditOutside);
         assert_eq!(request.facts[0].text, "Affects every Rust project on this computer");

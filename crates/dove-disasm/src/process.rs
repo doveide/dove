@@ -59,14 +59,8 @@ impl std::fmt::Display for RunError {
 
 /// `command` hidden from the desktop.
 pub fn hidden(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[allow(unused_mut)]
     let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // CREATE_NO_WINDOW: no console flashes from the IDE.
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     command
 }
 
@@ -98,7 +92,7 @@ pub fn run(command: &mut Command, stdin: Option<Vec<u8>>, cancel: &Cancel) -> Re
     let stderr = reader(child.stderr.take().map(|pipe| Box::new(pipe) as Box<dyn Read + Send>));
     let status = loop {
         if cancel.is_cancelled() {
-            dove_build::kill_tree(child.id());
+            dove_os::process::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             return Err(RunError::Cancelled);

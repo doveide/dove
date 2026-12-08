@@ -1,6 +1,7 @@
 //! "3 agents are working in dove" (147295's "Closing a project while agents
 //! work"): closing the window, or its last project, while agents work asks
-//! once what to do with them: keep them working (Dove stays in the tray),
+//! once what to do with them: keep them working (Dove stays in the tray, or
+//! the Dock on a Mac),
 //! pause them (they go on when the project opens again) or stop them (what
 //! they did stays to review). "Don't ask again" keeps the answer in
 //! Settings › Projects › Closing a window.
@@ -92,6 +93,7 @@ impl CloseAgentsDialog {
 
     fn detail(&self, choice: OnClose) -> String {
         match (choice, self.closing) {
+            (OnClose::Keep, Closing::Window) if dove_os::tray::lives_in_dock() => "Dove stays in the Dock and tells you when they need you".into(),
             (OnClose::Keep, Closing::Window) => "Dove stays in the tray and tells you when they need you".into(),
             (OnClose::Keep, Closing::Project) => "Dove tells you when they need you".into(),
             (OnClose::Pause, _) => format!("They pick up where they left off when you open {}", self.name),

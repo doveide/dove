@@ -95,11 +95,7 @@ impl LineMap {
 
     fn file_index(&mut self, path: PathBuf) -> u32 {
         // Debug info mixes separators ("C:/proj\src/a.cpp"): use the platform's.
-        let path = if cfg!(windows) {
-            PathBuf::from(path.to_string_lossy().replace('/', "\\"))
-        } else {
-            path
-        };
+        let path = dove_os::paths::native_separators(&path).into_owned();
         match self.files.iter().position(|file| *file == path) {
             Some(ix) => ix as u32,
             None => {
@@ -442,7 +438,7 @@ pub fn normalize(path: &Path) -> String {
     let joined = parts.join("/");
     let joined = if joined.is_empty() && text.starts_with('/') { "/".to_owned() } else { joined };
     let joined = joined.replace("//", "/");
-    if cfg!(windows) { joined.to_lowercase() } else { joined }
+    dove_os::paths::fold_case(joined)
 }
 
 /// Whether a debug-info path (perhaps relative) names `wanted` (normalized).
@@ -796,7 +792,7 @@ mod tests {
         assert_eq!(normalize(Path::new("/a/b/../c/./d.c")), normalize(Path::new("/a/c/d.c")));
         assert!(same_file("src/d.c", &normalize(Path::new("/home/me/proj/src/d.c"))));
         assert!(!same_file("/other/src/d.c", &normalize(Path::new("/home/me/proj/src/d.c"))));
-        if cfg!(windows) {
+        if dove_os::paths::DRIVES {
             assert_eq!(normalize(Path::new(r"C:\Src\A.cpp")), normalize(Path::new("c:/src/a.cpp")));
         }
     }

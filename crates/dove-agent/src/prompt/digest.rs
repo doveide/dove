@@ -620,14 +620,10 @@ fn toolchains(manifests: &[Manifest], root: &Path) -> Vec<&'static str> {
 }
 
 /// Whether `PATH` holds a program named `name` (`python` also as
-/// `python3`, `py`; on Windows as an `.exe`, `.cmd`, `.bat` or `.com`).
+/// `python3`, `py`).
 fn on_path(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else { return false };
     let names: &[&str] = if name == "python" { &["python", "python3", "py"] } else { &[name] };
-    let extensions: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ".com"] } else { &[""] };
-    std::env::split_paths(&path).any(|dir| {
-        names.iter().any(|name| extensions.iter().any(|extension| dir.join(format!("{name}{extension}")).is_file()))
-    })
+    names.iter().any(|name| dove_os::paths::which(name).is_some())
 }
 
 #[cfg(test)]

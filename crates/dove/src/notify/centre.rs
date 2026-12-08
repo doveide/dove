@@ -206,7 +206,7 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
                     .text_size(px(12.))
                     .line_height(px(17.))
                     .text_color(t.text_secondary)
-                    .child(format!("Paused until {until}. Windows won't show any; they still collect here.")),
+                    .child(format!("Paused until {until}. They still collect here, but {} won't show any.", dove_os::notify::SYSTEM_NAME)),
             )
     });
 
@@ -304,13 +304,13 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
 }
 
 /// The foot's line: where else notifications show.
-fn footnote() -> &'static str {
+fn footnote() -> String {
     let only_away: bool = crate::settings::store::get(super::ids::ONLY_AWAY, None);
     let windows = Kind::ALL.iter().any(|kind| kind.channels().windows);
     match (windows, only_away) {
-        (false, _) => "Windows notifications are off",
-        (true, true) => "Also shown by Windows when you're in another app",
-        (true, false) => "Also shown by Windows",
+        (false, _) => format!("{} are off", dove_os::notify::NOTIFICATIONS_TITLE),
+        (true, true) => format!("Also shown by {} when you're in another app", dove_os::notify::SYSTEM_NAME),
+        (true, false) => format!("Also shown by {}", dove_os::notify::SYSTEM_NAME),
     }
 }
 
@@ -386,8 +386,9 @@ fn row(entry: &Entry, popups: &WeakEntity<ShellPopups>, now: chrono::DateTime<Lo
         .map(|(ix, action)| {
             let popups = popups.clone();
             let button = Btn::new(SharedString::from(format!("notify-act-{id}-{ix}")), action.label.clone()).on_click(move |_, window, cx| {
-                // Allow and Deny answer in place; the rest open something.
-                let stays = kind == Kind::NeedsYou && entry_label(id, ix, cx).is_some_and(|label| label == "Allow" || label == "Deny");
+                // What needs you is answered in place (Allow, Deny, a
+                // pause's Continue); the rest, Open among them, open something.
+                let stays = kind == Kind::NeedsYou && entry_label(id, ix, cx).is_some_and(|label| label != "Open");
                 if !stays {
                     close_popover(&popups, window, cx);
                 }

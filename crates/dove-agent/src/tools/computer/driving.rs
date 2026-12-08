@@ -10,7 +10,7 @@
 
 use std::{
     sync::{
-        Arc, Condvar, Mutex, PoisonError,
+        Arc, Condvar, LazyLock, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -280,36 +280,28 @@ pub fn heads_up(request: HeadsUp, abort: &AbortSignal) -> Result<(), String> {
 /// Window `id`'s visible frame now (physical screen pixels), while it is
 /// shown and not minimized.
 pub fn window_frame(id: isize) -> Option<Rect> {
-    #[cfg(windows)]
-    {
-        super::win::live_frame(id)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = id;
-        None
-    }
+    dove_os::desktop::frame(id)
 }
+
+/// Signalled by every Esc while [`esc_stops`] is on (coalesced).
+static PRESSES: LazyLock<smol::channel::Receiver<()>> = LazyLock::new(|| {
+    let (pressed, presses) = smol::channel::bounded(1);
+    dove_os::desktop::on_stop_key(move || {
+        let _ = pressed.try_send(());
+    });
+    presses
+});
 
 /// While on, Esc pressed anywhere (a global hotkey) signals [`esc_presses`];
 /// the `key` op's own Esc goes through to its window.
 pub fn esc_stops(on: bool) {
-    #[cfg(windows)]
-    super::hotkey::set(on);
-    #[cfg(not(windows))]
-    let _ = on;
+    LazyLock::force(&PRESSES);
+    dove_os::desktop::stop_key(on);
 }
 
 /// A signal for every Esc while [`esc_stops`] is on (coalesced).
 pub fn esc_presses() -> smol::channel::Receiver<()> {
-    #[cfg(windows)]
-    {
-        super::hotkey::presses()
-    }
-    #[cfg(not(windows))]
-    {
-        smol::channel::bounded(1).1
-    }
+    PRESSES.clone()
 }
 
 #[cfg(test)]

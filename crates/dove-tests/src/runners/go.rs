@@ -37,7 +37,7 @@ impl TestRunner for GoRunner {
             let Some(module) = Module::read(dir) else {
                 continue;
             };
-            let Some(program) = go.get_or_insert_with(|| dove_build::which("go")).clone() else {
+            let Some(program) = go.get_or_insert_with(|| dove_os::paths::find_program("go")).clone() else {
                 return Vec::new();
             };
             projects.push(Project {
@@ -116,7 +116,7 @@ impl TestRunner for GoRunner {
 
     fn debug(&self, project: &Project, case: &TestCase) -> Result<Command, String> {
         let (package, name) = case.id.split_once(SEP).ok_or_else(|| format!("{} is not a go test id", case.id))?;
-        let dlv = dove_build::which("dlv").ok_or(
+        let dlv = dove_os::paths::find_program("dlv").ok_or(
             "Delve (dlv) is not installed: go install github.com/go-delve/delve/cmd/dlv@latest",
         )?;
         let dir = Module::of(&project.root).package_dir(package);

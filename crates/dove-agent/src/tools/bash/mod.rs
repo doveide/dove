@@ -16,7 +16,6 @@ mod run;
 mod shell;
 mod sink;
 mod status;
-pub mod tree;
 
 #[cfg(test)]
 mod tests;
@@ -29,6 +28,7 @@ use std::{
 };
 
 use dove_llm::{Json, ToolSpec};
+use dove_os::process::{ProcessTree, Spawned};
 use serde_json::json;
 
 pub use checks::CheckRuns;
@@ -41,7 +41,6 @@ use self::{
     render::{FAILED, PASSED, View},
     run::{End, Ran, Watch},
     sink::{Body, Captured, Sink},
-    tree::Spawned,
 };
 use super::{
     Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, numbered,
@@ -303,7 +302,7 @@ impl Call {
             let _ = std::fs::remove_file(file);
             process.env(checks::STATUS_ENV, file.to_string_lossy().replace('\\', "/"));
         }
-        tree::prepare(&mut process);
+        ProcessTree::prepare(&mut process);
 
         let mut sink = Sink::new(artifact_path(cx.artifacts_dir, &id));
         let program = shell.program.display().to_string();
@@ -674,14 +673,15 @@ const KEPT: &str = " A command that prints nothing and does no work for a minute
 /// And where a process can be seen stopped for the terminal (Unix).
 const STOPPED: &str = "; one found waiting on the terminal is stopped, its question quoted";
 
-/// What `bash` does about a command that puts up a dialog (Windows): in a
+/// What `bash` does about a command that puts up a dialog (where dialogs
+/// are watched: [`waiting::watches_windows`]): in a
 /// session it is kept like a silent one, `timeout` or not (nobody can
 /// press the button once the call is over), outside one it is stopped,
 /// once the dialog has stood over an idle program for ten seconds.
-const DIALOG_KEPT: &str = " On Windows a command that puts up a dialog (a message box, an assertion) is kept the same way, \
+const DIALOG_KEPT: &str = " A command that puts up a dialog (a message box, an assertion) is kept the same way, \
                            `timeout` or not: the call ends with the dialog's title, text and buttons and a picture of it, \
                            and the command keeps running as a service whose dialog the `computer` tool can answer.";
-const DIALOG_STOPPED: &str = " On Windows a command that puts up a dialog (a message box, an assertion) and leaves it up for \
+const DIALOG_STOPPED: &str = " A command that puts up a dialog (a message box, an assertion) and leaves it up for \
                               ten seconds, doing nothing else, is stopped, and the result has the dialog's title, text and \
                               buttons and a picture of it.";
 
@@ -690,7 +690,7 @@ const DIALOG_STOPPED: &str = " On Windows a command that puts up a dialog (a mes
 fn description(shell: &Shell, in_session: bool) -> String {
     let kept = if in_session { KEPT } else { "" };
     let stopped = if in_session && cfg!(unix) { STOPPED } else { "" };
-    let dialog = if !cfg!(windows) { "" } else if in_session { DIALOG_KEPT } else { DIALOG_STOPPED };
+    let dialog = if !waiting::watches_windows() { "" } else if in_session { DIALOG_KEPT } else { DIALOG_STOPPED };
     let mut text = format!(
         "Run a command line in a shell and get back what it printed (stdout and stderr together, in order) and how it exited.\n\
          \n\
@@ -712,7 +712,7 @@ fn description(shell: &Shell, in_session: bool) -> String {
     );
     text.push('\n');
     text.push_str(&match shell.kind {
-        ShellKind::Bash if cfg!(windows) => "Shell: Git Bash on Windows, so use bash syntax throughout: environment variables are `$TEMP`, not `%TEMP%`; set one with `export X=1`; list and copy with `ls` and `cp`. A lone `&` backgrounds the command to its left instead of chaining. Both `C:/dir` and `/c/dir` work as paths, and `/tmp` is `$TMPDIR`. PowerShell runs only when called: `powershell -NoProfile -Command '...'`.\n\
+        ShellKind::Bash if dove_os::shells::MSYS => "Shell: Git Bash on Windows, so use bash syntax throughout: environment variables are `$TEMP`, not `%TEMP%`; set one with `export X=1`; list and copy with `ls` and `cp`. A lone `&` backgrounds the command to its left instead of chaining. Both `C:/dir` and `/c/dir` work as paths, and `/tmp` is `$TMPDIR`. PowerShell runs only when called: `powershell -NoProfile -Command '...'`.\n\
              Starting a program costs ~20–30 ms here: do per-item work inside one program (python, awk), not in a loop that starts one per item.\n\
              Before starting a Windows program, Git Bash rewrites any argument that looks like a Unix path (`/x`), so `cmd /c`, `findstr /i` or `git log --format=/...` get garbled arguments; prefix such commands with `MSYS_NO_PATHCONV=1`.\n\
              Native programs (Python, node) can't open the shell's own path names: `/tmp/...` written in a script file, `/c/...`, or what `pwd` prints. Give them Windows paths: `$TMPDIR` is one, and `$(cygpath -w \"$PWD\")` converts the rest.\n\

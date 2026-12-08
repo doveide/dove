@@ -27,7 +27,7 @@ use std::{
     collections::BTreeMap,
     io::Read,
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -499,15 +499,9 @@ fn run_secret_command(command: &str) -> Option<String> {
     if command.is_empty() {
         return None;
     }
-    #[cfg(windows)]
-    let mut child = Command::new("cmd");
-    #[cfg(windows)]
-    child.args(["/C", command]);
-    #[cfg(not(windows))]
-    let mut child = Command::new("sh");
-    #[cfg(not(windows))]
-    child.args(["-c", command]);
-    let mut child = child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = dove_os::spawn::shell_line(command);
+    let mut child =
+        dove_os::spawn::quiet(&mut child).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut out = String::new();

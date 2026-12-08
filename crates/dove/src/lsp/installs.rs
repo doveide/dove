@@ -154,7 +154,7 @@ impl Installs {
         let folder = folder(server).to_owned();
         let verb = if self.has_install(server) { "Updating" } else { "Installing" };
         self.run(folder.clone(), verb, cx, move |progress, cancel| {
-            let which = toolchains::find_program;
+            let which = dove_os::paths::find_program;
             let machine = Machine::current(&which);
             let plan = install::plan(registry(), server, &machine).map_err(|blocked| format!("{} can't be installed: {blocked}", server.id))?;
             install::execute(&plan, server, &Http, progress, cancel).map_err(|err| format!("{err:#}"))?;
@@ -344,7 +344,7 @@ pub struct NodeRow {
 /// Look for every language's server and Node.js, for the Toolchains page.
 /// Blocking: it looks through folders and runs version probes.
 pub fn survey() -> (Vec<LanguageRow>, NodeRow) {
-    let which = toolchains::find_program;
+    let which = dove_os::paths::find_program;
     let machine = Machine::current(&which);
     let settings = Settings::load().language_servers;
     let rows = registry()

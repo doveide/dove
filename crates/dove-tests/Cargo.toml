@@ -7,8 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
 dove-build.workspace = true
-dirs.workspace = true
 regex.workspace = true
 roxmltree.workspace = true
 serde.workspace = true

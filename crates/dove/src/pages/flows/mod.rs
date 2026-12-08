@@ -373,7 +373,7 @@ impl FlowsPage {
 
     /// "Export as a file…": the flow's JSON wherever the user picks.
     pub(crate) fn export(flow: Arc<Flow>, cx: &mut App) {
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+        let home = dove_os::paths::home_dir().unwrap_or_default();
         let suggested = format!("{}.json", project::slug(&flow.name));
         let picked = cx.prompt_for_new_path(&home, Some(&suggested));
         cx.spawn(async move |cx| {

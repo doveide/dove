@@ -111,11 +111,19 @@ fn main() {
         None => "Updated with Dove".into(),
     };
     println!("cargo:rustc-env=DOVE_PRICES_UPDATED={prices}");
-    // `cfg(automation)`: where the automation server runs (src/automation).
+    // `cfg(automation)`: where the automation server runs (src/automation):
+    // every OS with a dove_os::ipc endpoint.
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     println!("cargo:rustc-check-cfg=cfg(automation)");
-    if matches!(target_os.as_str(), "windows" | "macos") {
+    if matches!(target_os.as_str(), "windows" | "macos" | "linux") {
         println!("cargo:rustc-cfg=automation");
+    }
+    // `cfg(frame_tap)`: GPUI's frame tap (a dove patch in the vendored
+    // gpui-pre-windows, the only GPUI platform crate that has one), which
+    // the automation `record` reads frames from.
+    println!("cargo:rustc-check-cfg=cfg(frame_tap)");
+    if target_os == "windows" {
+        println!("cargo:rustc-cfg=frame_tap");
     }
     let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     if target_os == "windows" {

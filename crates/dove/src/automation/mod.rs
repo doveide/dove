@@ -1,7 +1,8 @@
-//! Opt-in automation: with `DOVE_AUTOMATION=1`, dove serves the named pipe
-//! `\\.\pipe\dove-automation-<pid>` on Windows and the socket
-//! `$TMPDIR/dove-automation-<pid>.sock` on macOS (`cfg(automation)`, set in
-//! build.rs; the name goes to stderr), so a script can
+//! Opt-in automation: with `DOVE_AUTOMATION=1`, dove serves the endpoint
+//! `dove-automation-<pid>` (`dove_os::ipc`: the named pipe
+//! `\\.\pipe\dove-automation-<pid>` on Windows, a socket of that name in the
+//! runtime directory elsewhere; `cfg(automation)`, set in build.rs; the name
+//! goes to stderr), so a script can
 //! drive the real UI without OS input, e.g. while the desktop is locked.
 //!
 //! Each line on the pipe is a JSON request ([`protocol`]); the answer is one
@@ -14,11 +15,9 @@
 //!
 //! `crates/dove-ctl` is the command-line client.
 
-#[cfg(windows)]
-pub(crate) mod pipe;
 #[cfg(any(automation, test))]
 pub mod protocol;
-#[cfg(windows)]
+#[cfg(frame_tap)]
 mod record;
 
 use std::{
@@ -28,8 +27,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-#[cfg(windows)]
-use std::fs::File;
 #[cfg(automation)]
 use std::{
     io::{BufRead, BufReader, Write},
@@ -38,6 +35,8 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(automation)]
+use dove_os::ipc::{Endpoint, Stream};
 
 use gpui_kit::*;
 #[cfg(automation)]
@@ -120,7 +119,7 @@ enum Work {
     /// Have every window draw a frame (no waiting): a recording of the
     /// other windows gets each one's latest frame (the tap hands a frame
     /// over at the next present).
-    #[cfg(windows)]
+    #[cfg(frame_tap)]
     RefreshAll,
 }
 
@@ -139,15 +138,15 @@ pub fn start(window: &Window, cx: &mut App) {
     #[cfg(not(automation))]
     {
         let _ = window;
-        eprintln!("dove: {ENV_VAR} is only supported on Windows and macOS");
+        eprintln!("dove: {ENV_VAR} is only supported on Windows, macOS and Linux");
         cx.quit();
     }
     #[cfg(automation)]
     {
         RECORDING.store(true, Ordering::Relaxed);
         record_frame_sources(true);
-        let name = endpoint(std::process::id());
-        eprintln!("dove: automation pipe {name}");
+        let endpoint = endpoint(std::process::id());
+        eprintln!("dove: automation pipe {}", endpoint.path().display());
         let (jobs, queue) = smol::channel::unbounded::<Job>();
         let capture = AgentStore::read_global(cx).capture_target().clone();
         let dock_capture = CaptureTarget::new();
@@ -156,7 +155,7 @@ pub fn start(window: &Window, cx: &mut App) {
             Captures { main: capture.clone(), dock: dock_capture.clone(), driving: driving_capture.clone() };
         let spawned = thread::Builder::new()
             .name("dove-automation".into())
-            .spawn(move || listen(&name, &jobs, &captures));
+            .spawn(move || listen(&endpoint, &jobs, &captures));
         if let Err(error) = spawned {
             eprintln!("dove: can't start the automation server: {error}");
             return;
@@ -189,7 +188,7 @@ pub fn start(window: &Window, cx: &mut App) {
                         },
                         Err(error) => Err(error),
                     },
-                    #[cfg(windows)]
+                    #[cfg(frame_tap)]
                     Work::RefreshAll => {
                         cx.update(|cx| {
                             for handle in cx.windows() {
@@ -235,60 +234,29 @@ fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Re
     }
 }
 
-/// Where dove `pid` listens: a named pipe on Windows, a socket in the
-/// temporary folder on macOS.
-#[cfg(windows)]
-fn endpoint(pid: u32) -> String {
-    format!(r"\\.\pipe\dove-automation-{pid}")
+/// Where dove `pid` listens.
+#[cfg(automation)]
+fn endpoint(pid: u32) -> Endpoint {
+    Endpoint::for_name(&format!("dove-automation-{pid}"))
 }
 
-#[cfg(target_os = "macos")]
-fn endpoint(pid: u32) -> String {
-    std::env::temp_dir().join(format!("dove-automation-{pid}.sock")).to_string_lossy().into_owned()
-}
-
-/// One connected client.
-#[cfg(windows)]
-type Client = File;
-#[cfg(target_os = "macos")]
-type Client = std::os::unix::net::UnixStream;
-
-/// Accept clients on the socket `name` until the process ends, each on a
-/// thread.
-#[cfg(target_os = "macos")]
-fn listen(name: &str, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
-    // A socket left by an earlier process with this pid.
-    let _ = std::fs::remove_file(name);
-    let listener = match std::os::unix::net::UnixListener::bind(name) {
+/// Accept clients on `endpoint` until the process ends, each on a thread.
+#[cfg(automation)]
+fn listen(endpoint: &Endpoint, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
+    let mut listener = match endpoint.listen() {
         Ok(listener) => listener,
-        Err(error) => return eprintln!("dove: automation socket {name}: {error}"),
+        Err(error) => return eprintln!("dove: automation endpoint {}: {error}", endpoint.path().display()),
     };
-    for client in listener.incoming().flatten() {
-        let (jobs, captures) = (jobs.clone(), captures.clone());
-        let _ = thread::Builder::new()
-            .name("dove-automation-client".into())
-            .spawn(move || serve(&client, &jobs, &captures));
-    }
-}
-
-/// Accept clients on `name` until the process ends, each on a thread.
-#[cfg(windows)]
-fn listen(name: &str, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
-    let mut first = true;
     loop {
-        match pipe::accept(name, first) {
-            Ok(file) => {
-                first = false;
+        match listener.accept() {
+            Ok(client) => {
                 let (jobs, captures) = (jobs.clone(), captures.clone());
                 let _ = thread::Builder::new()
                     .name("dove-automation-client".into())
-                    .spawn(move || serve(&file, &jobs, &captures));
+                    .spawn(move || serve(&client, &jobs, &captures));
             },
             Err(error) => {
-                eprintln!("dove: automation pipe {name}: {error}");
-                if first {
-                    return;
-                }
+                eprintln!("dove: automation endpoint {}: {error}", endpoint.path().display());
                 thread::sleep(Duration::from_secs(1));
             },
         }
@@ -297,7 +265,7 @@ fn listen(name: &str, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
 
 /// Answer one client's requests, a line each, until it disconnects or quits.
 #[cfg(automation)]
-fn serve(file: &Client, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
+fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) {
     let write = |line: String| -> bool {
         let mut writer = file;
         writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n")).is_ok()
@@ -320,8 +288,7 @@ fn serve(file: &Client, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
             Command::Quit => {
                 // Answer before dove exits, and make sure the client has it.
                 write(protocol::response(id.as_ref(), Ok(Value::Null)));
-                #[cfg(windows)]
-                let _ = file.sync_all();
+                let _ = file.drain();
                 let _ = on_ui(jobs, Work::Run(Target::Main, Command::Quit));
                 return;
             },
@@ -340,7 +307,7 @@ fn serve(file: &Client, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
             },
             // Takes the frames off the UI thread, for as long as it runs:
             // this connection waits; others go on driving the window.
-            #[cfg(windows)]
+            #[cfg(frame_tap)]
             Command::Record { dir, fps, seconds, others } => match window {
                 Target::Main => {
                     let jobs = jobs.clone();
@@ -352,9 +319,10 @@ fn serve(file: &Client, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                     });
                     captures
                         .main
-                        .hwnd()
+                        .window()
                         .ok_or_else(|| "dove's window isn't available to record".to_owned())
-                        .and_then(|hwnd| {
+                        .and_then(|window| {
+                            let hwnd = window.0;
                             record::record(
                                 hwnd,
                                 &dir,
@@ -369,10 +337,10 @@ fn serve(file: &Client, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                 },
                 _ => Err("`record` records the main window (and with `others` the rest)".into()),
             },
-            #[cfg(windows)]
+            #[cfg(frame_tap)]
             Command::RecordStop => Ok(record::stop()),
-            #[cfg(not(windows))]
-            Command::Record { .. } | Command::RecordStop => Err("`record` is only supported on Windows".into()),
+            #[cfg(not(frame_tap))]
+            Command::Record { .. } | Command::RecordStop => Err("`record` needs GPUI's frame tap, which only its Windows platform has".into()),
             command => on_ui(jobs, Work::Run(window, command)),
         };
         if !write(protocol::response(id.as_ref(), result)) {

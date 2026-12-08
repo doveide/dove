@@ -80,7 +80,7 @@ fn go_pprof_finds_the_hot_function_and_its_lines() {
 fn records_a_real_profile_with_samply() {
     let dir = std::env::temp_dir().join(format!("dove-profile-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join(if cfg!(windows) { "hot.exe" } else { "hot" });
+    let exe = dir.join(dove_os::paths::exe("hot"));
     let status = Command::new("rustc")
         .args(["-O", "-g", "-o"])
         .arg(&exe)

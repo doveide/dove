@@ -626,41 +626,22 @@ fn write_sso_token(path: &Path, token: &Value) -> std::io::Result<()> {
 
 // ----- credential_process ----------------------------------------------------------------
 
-/// `.cmd`/`.bat` helpers run through `cmd.exe /d /s /c "<command>"` with
-/// the command line passed verbatim (Rust's argument quoting would escape
-/// its quotes for `cmd`).
-#[cfg(windows)]
-fn batch_command(command: &str, program: &str) -> Option<std::process::Command> {
-    use std::os::windows::process::CommandExt as _;
-    if !(program.ends_with(".cmd") || program.ends_with(".bat")) {
-        return None;
-    }
-    let mut process = std::process::Command::new("cmd.exe");
-    process.args(["/d", "/s", "/c"]).raw_arg(format!("\"{command}\""));
-    Some(process)
-}
-
-#[cfg(not(windows))]
-fn batch_command(_command: &str, _program: &str) -> Option<std::process::Command> {
-    None
-}
-
 fn credential_process(profile: &str, command: &str) -> anyhow::Result<AwsCredentials> {
     let tokens = if cfg!(windows) { tokenize_windows(command)? } else { tokenize_posix(command)? };
     let Some(program) = tokens.first() else { bail!("AWS credential_process for profile '{profile}' is empty.") };
     let lower = program.to_ascii_lowercase();
-    let mut process = batch_command(command, &lower).unwrap_or_else(|| {
+    // `.cmd`/`.bat` helpers run through the system shell with the command
+    // line passed verbatim (Rust's argument quoting would escape its quotes
+    // for `cmd`).
+    let mut process = if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        dove_os::spawn::shell_line(command)
+    } else {
         let mut process = std::process::Command::new(program);
         process.args(&tokens[1..]);
         process
-    });
+    };
     process.stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut process);
     let output = process.output().with_context(|| format!("running the credential_process of AWS profile '{profile}'"))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     if !output.status.success() {

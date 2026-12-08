@@ -24,7 +24,6 @@
 //! monitors) Esc isn't taken globally: Stop alone stops ([`place`]).
 
 mod heads_up;
-mod native;
 mod overlay;
 pub(crate) mod place;
 mod steps;
@@ -739,10 +738,10 @@ fn open_popup<V: Render>(
         inactive_frame_interval: None,
         ..WindowOptions::default()
     };
-    let mut handles = None;
+    let mut native = None;
     let opened = gpui_kit::open_window(options, cx, |window, cx| {
         window.set_window_title(title);
-        handles = Some((platform::native(window), native::hwnd(window)));
+        native = platform::native(window);
         cx.new(|cx| build(window, cx))
     });
     let (handle, view) = match opened {
@@ -756,16 +755,15 @@ fn open_popup<V: Render>(
     // 88% opaque) under the content: over the driven window that was a
     // dark veil, and dark squares at the cards' round corners.
     let _ = handle.update(cx, |_, window, cx| crate::desktop_dock::transparent_root(window, cx));
-    let (native, hwnd) = handles.unwrap_or((None, None));
     cx.spawn(async move |_| {
-        if let Some(hwnd) = hwnd {
-            if input_transparent {
-                native::input_transparent(hwnd);
-            } else {
-                native::never_activate(hwnd);
-            }
-        }
         if let Some(native) = native {
+            // Clicks on the outline reach the window under it, in any app;
+            // the others never take the focus from the driven window.
+            if input_transparent {
+                platform::input_transparent(native);
+            } else {
+                platform::never_activate(native);
+            }
             platform::clear_backdrop(native);
             platform::set_rect(native, rect);
             platform::set_topmost(native, true);

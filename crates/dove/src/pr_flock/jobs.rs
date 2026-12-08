@@ -352,9 +352,9 @@ pub fn relative(tree: &Path, file: &Path) -> Option<String> {
     };
     let (tree, file) = (plain(tree), plain(file));
     let tree = tree.trim_end_matches('/');
-    // Windows paths may differ in case.
+    // Paths may differ in case where the file system ignores it.
     let head = file.get(..tree.len())?;
-    let same = if cfg!(windows) { head.eq_ignore_ascii_case(tree) } else { head == tree };
+    let same = dove_os::paths::same_text(head, tree);
     let rest = file[tree.len()..].strip_prefix('/')?;
     (same && !rest.is_empty()).then(|| rest.to_owned())
 }
