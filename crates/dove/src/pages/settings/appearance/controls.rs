@@ -15,7 +15,7 @@ use crate::{
         registry::{Choice, Def},
         store::{self, RowCx},
     },
-    theme::{Accent, Tokens, tokens},
+    theme::{Accent, ThemeId, ThemePreview, tokens},
 };
 
 /// Monospaced families dove offers when they are installed, beside the
@@ -90,11 +90,26 @@ pub fn code_font(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     dynamic_select(row, code_font_choices(cx), cx)
 }
 
+/// Settings › Appearance › Accessibility › Code text size: Text's own
+/// setting (it is registered once), its stepper here too.
+pub fn code_size(row: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
+    let Some(setting) = crate::settings::registry::find("appearance.code_size") else {
+        return div().into_any_element();
+    };
+    let value = store::shown(setting.id, &row.scope);
+    let scope_key = match &row.scope {
+        store::Scope::User => "user".to_string(),
+        store::Scope::Project(root) => root.to_string_lossy().to_string(),
+    };
+    let key: SharedString = format!("{}@{scope_key}@accessibility", setting.id).into();
+    let field = kit::stepper_field(ElementId::Name(format!("stepper-field-{key}").into()), setting, row.scope.clone(), window, cx);
+    kit::stepper(key, &field, &value, setting, row.scope.clone(), window, cx).0
+}
+
 /// One theme's little window: a side bar of three lines and a code area of
 /// four, in that theme's own colours.
-fn preview(theme: &Tokens, function: Hsla) -> Div {
+fn preview(theme: ThemePreview) -> Div {
     let bar = |width: f32, color: Hsla| div().w(px(width)).h(px(4.)).rounded(px(2.)).bg(color);
-    let faint = if theme.dark { theme.veil(0x26) } else { theme.veil(0x1f) };
     div()
         .flex()
         .size_full()
@@ -107,10 +122,10 @@ fn preview(theme: &Tokens, function: Hsla) -> Div {
                 .h_full()
                 .pt(px(10.))
                 .pl(px(8.))
-                .bg(theme.chrome_bg)
-                .child(bar(22., faint))
-                .child(bar(18., faint))
-                .child(bar(24., theme.blue)),
+                .bg(theme.side)
+                .child(bar(22., theme.side_line))
+                .child(bar(18., theme.side_line))
+                .child(bar(24., theme.accent)),
         )
         .child(
             div()
@@ -121,11 +136,11 @@ fn preview(theme: &Tokens, function: Hsla) -> Div {
                 .h_full()
                 .pt(px(10.))
                 .pl(px(8.))
-                .bg(theme.panel_bg)
-                .child(bar(60., theme.syntax.keyword))
-                .child(bar(78., theme.text_faint))
-                .child(bar(44., function))
-                .child(bar(70., theme.text_faint)),
+                .bg(theme.code)
+                .child(bar(60., theme.keyword))
+                .child(bar(78., theme.code_line))
+                .child(bar(44., theme.function))
+                .child(bar(70., theme.code_line)),
         )
 }
 
@@ -134,8 +149,7 @@ fn preview(theme: &Tokens, function: Hsla) -> Div {
 pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let t = tokens(cx);
     let current = crate::theme::preference(cx);
-    let dark = crate::theme::Tokens::dark();
-    let light = crate::theme::Tokens::light();
+    let (system_dark, system_light) = ThemeId::system_preview();
     let card = |choice: ThemeChoice, label: &'static str, face: Div| {
         let picked = choice == current;
         div()
@@ -178,8 +192,8 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let system = div()
         .flex()
         .size_full()
-        .child(div().w_1_2().h_full().bg(dark.panel_bg))
-        .child(div().w_1_2().h_full().bg(light.chrome_bg));
+        .child(div().w_1_2().h_full().bg(system_dark))
+        .child(div().w_1_2().h_full().bg(system_light));
     div()
         .flex()
         .items_center()
@@ -188,10 +202,8 @@ pub fn themes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .pt(px(16.))
         .px(px(14.))
         .pb(px(14.))
-        .child(card(ThemeChoice::Dark, "Dark", preview(&dark, dark.syntax.function)))
-        // The design's Light card draws its function line in a brighter orange
-        // than light code uses, so it reads at this size.
-        .child(card(ThemeChoice::Light, "Light", preview(&light, rgb(0xff9f0a).into())))
+        .child(card(ThemeChoice::Dark, "Dark", preview(ThemeId::Dark.preview())))
+        .child(card(ThemeChoice::Light, "Light", preview(ThemeId::Light.preview())))
         .child(card(ThemeChoice::System, "Match the system", system))
         .into_any_element()
 }
@@ -214,7 +226,7 @@ pub fn accents(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .id(accent.id())
                 .size(px(18.))
                 .rounded(px(9.))
-                .bg(accent.color(t.dark))
+                .bg(accent.swatch(t.dark))
                 .cursor_pointer()
                 .when(accent == current, |this| this.border_2().border_color(gpui_kit::white()))
                 .managed_tooltip(move |window, cx| Tooltip::new(accent.label()).build(window, cx))

@@ -460,8 +460,11 @@ try {
     Assert ($shown.ExitCode -eq 2 -and $shown.Text -match 'is not a folder') 'a folder that is none is said on the console, with exit code 2'
     Assert ((Get-ShortcutTarget $startMenu) -eq $installed) 'the Start menu shortcut opens it'
     $dove = Start-Dove $installed -Shortcut $startMenu
+    # A first launch opens no folder (the first-launch screen picks one);
+    # a later one with no project opens the folder it starts in, the home
+    # folder. Never the install folder the shortcut would otherwise start in.
     $root = (Send-Dove $dove '{"cmd":"state"}' | ConvertFrom-Json).workspace.root
-    Assert ($root -ieq $dove.Home) "opened from it with no project yet, dove shows the home folder, not $installDir"
+    Assert ((-not $root) -or ($root -ieq $dove.Home)) "opened from it with no project yet, dove opens no folder or the home folder, not $installDir (got `"$root`")"
     Send-Dove $dove '{"cmd":"quit"}' | Out-Null
     Assert ($dove.Process.WaitForExit(15000)) 'and closes when told to quit'
     Assert (-not (Test-Path $desktop)) 'no desktop icon unless asked for'

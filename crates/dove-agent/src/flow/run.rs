@@ -88,6 +88,9 @@ pub(crate) struct RunCx {
     /// Tells the session's agent loop that the run moved on (the entry was
     /// reached, the run finished).
     pub wake: Arc<dyn Fn() + Send + Sync>,
+    /// The chat so far, when the run started (agents with "The task's
+    /// conversation" switched on read it).
+    pub conversation: Arc<str>,
 }
 
 /// A delegated copy whose result its parent is about to read
@@ -144,6 +147,10 @@ pub(crate) struct FlowRun {
     items: AtomicU64,
     state: Mutex<State>,
     changed: Condvar,
+    /// What the Runs tab keeps of it (`flow::record`).
+    record: OnceLock<Arc<super::record::Recorder>>,
+    /// Models a "run again from a step" picked for its step, this run only.
+    overrides: OnceLock<HashMap<NodePath, String>>,
 }
 
 #[derive(Default)]
@@ -171,10 +178,21 @@ struct State {
     rounds: HashMap<NodePath, u8>,
     /// Retries taken on back-edges outside a continuation.
     retries: HashMap<Arc<str>, u8>,
+    /// Steps whose paused copy you sent back to the step before it ("Have
+    /// Analyst send less"): that copy's end is dropped, not a failure.
+    sent_back: HashSet<NodePath>,
     /// Nodes this run activated.
     reached: HashSet<NodePath>,
     /// Agent nodes the flow itself started (not delegated by a parent).
     flow_started: HashSet<NodePath>,
+    /// Flow-started copies per node not yet continued: a copy that finds
+    /// none was asked by another agent (a "can ask" wire).
+    flow_pending: HashMap<NodePath, u32>,
+    /// Times each node was asked this run.
+    asked: HashMap<NodePath, u32>,
+    /// A node with several `then` wires into one input waits for all of
+    /// them: the wires that arrived this round, by node and input.
+    exec_joins: HashMap<(NodePath, String), HashSet<Arc<str>>>,
     /// Copies whose continuation ran.
     continued: HashSet<String>,
     /// Copies per node: started, finished, failed; and who runs now.
@@ -186,6 +204,8 @@ struct State {
     /// Activations that failed with nothing wired to take the failure.
     failures: Vec<String>,
     spend: HashMap<Option<NodePath>, f64>,
+    /// Tokens (in, out) per node, every copy's.
+    tokens: HashMap<NodePath, (u64, u64)>,
     spend_sent: Option<Instant>,
     spend_dirty: bool,
     settling: bool,
@@ -269,6 +289,9 @@ impl FlowRun {
     pub fn new(compiled: Arc<Compiled>, trigger: NodePath, payload: Payload, cx: RunCx) -> Arc<Self> {
         let id: RunId = uuid::Uuid::now_v7().to_string().into();
         let budget = Budget::new(id.clone(), compiled.flow.name.clone(), compiled.limits.budget, cx.emit.clone(), cx.desk.clone());
+        if compiled.limits.on_budget == dove_flow::model::OnBudget::Stop {
+            budget.stop_at_limit();
+        }
         let gates = Gates::new(&compiled);
         Arc::new_cyclic(|me| Self {
             id,
@@ -286,6 +309,8 @@ impl FlowRun {
             items: AtomicU64::new(0),
             state: Mutex::default(),
             changed: Condvar::new(),
+            record: OnceLock::new(),
+            overrides: OnceLock::new(),
             compiled,
         })
     }
@@ -294,10 +319,26 @@ impl FlowRun {
         self.me.upgrade().expect("a run is alive while it runs")
     }
 
+    /// A question to an agent of this run that already finished brings it
+    /// back, through the run's spawner, to answer.
+    fn connect_reviver(self: &Arc<Self>) {
+        let Some(flock) = self.spawner.get().and_then(|spawner| spawner.flock.clone()) else { return };
+        let run = Arc::downgrade(self);
+        flock.set_reviver(Some(Arc::new(move |revive| {
+            if let Some(run) = run.upgrade()
+                && let Some(spawner) = run.spawner.get()
+            {
+                spawner.answer_finished(revive);
+            }
+        })));
+    }
+
     /// Emit `FlowEvent::RunStarted` and move the first tokens; `spawner`
     /// starts the agents the flow itself runs.
     pub fn start(self: &Arc<Self>, spawner: Spawner) {
         let _ = self.spawner.set(spawner);
+        self.connect_reviver();
+        self.begin_record();
         self.event(FlowEvent::RunStarted {
             run: self.id.clone(),
             trigger: self.trigger.clone(),
@@ -307,10 +348,57 @@ impl FlowRun {
         let trigger = self.trigger.clone();
         self.enter(&trigger);
         self.set_node(&trigger, NodeState::Done, None);
+        if let Some(again) = self.payload.data.as_ref().and_then(|data| data.get("againFrom")).cloned()
+            && self.start_again(&again)
+        {
+            self.leave(&trigger);
+            return;
+        }
         let payload = Payload { from: Some(trigger.clone()), ..self.payload.clone() };
         self.fire(&trigger, "task", &payload);
         self.fire(&trigger, "then", &payload);
         self.leave(&trigger);
+    }
+
+    /// "Run again from a step" (`payload.data.againFrom`: `run`, `node`,
+    /// and `model`, a selector for that step this run only): the steps that
+    /// finished before it in that run are kept, not run again (their
+    /// results reach their inputs as they did), and the run starts at it.
+    /// `false`: that run or step isn't there, so it runs from the start.
+    fn start_again(&self, again: &Json) -> bool {
+        let (Some(run), Some(node)) = (again.get("run").and_then(Json::as_str), again.get("node").and_then(Json::as_str)) else { return false };
+        let Some(record) = dove_flow::runs::RunStore::open(&self.cx.shared.agent_dir).find(run) else { return false };
+        let Some(start) = record.steps().into_iter().find(|step| step.node == node).map(|step| step.from) else { return false };
+        if self.node(node).is_none() {
+            return false;
+        }
+        if let Some(model) = again.get("model").and_then(Json::as_str).filter(|model| !model.is_empty()) {
+            let _ = self.overrides.set(HashMap::from([(NodePath::from(node), model.to_owned())]));
+        }
+        let kept = format!("kept from #{}", record.head.number);
+        for step in dove_flow::runs::kept_before(&record, node) {
+            let path = NodePath::from(step.node.as_str());
+            self.lock().reached.insert(path.clone());
+            self.set_node(&path, NodeState::Done, Some(kept.clone()));
+        }
+        let flow = &self.compiled.flow;
+        for stamped in record.events.iter().take_while(|stamped| stamped.t < start) {
+            if let dove_flow::runs::Ev::Wire { wire, text, files, .. } = &stamped.ev
+                && !text.is_empty()
+                && let (Some(to), Some(port)) = (dove_flow::runs::wire_to(flow, wire), dove_flow::runs::wire_port(flow, wire))
+            {
+                let from = dove_flow::runs::wire_from(flow, wire).map(NodePath::from);
+                let payload = Payload { from, text: text.clone(), data: None, files: files.clone(), ok: Some(true) };
+                self.lock().data.entry((NodePath::from(to), port)).or_default().push(payload);
+            }
+        }
+        self.activate(NodePath::from(node), "start".to_owned(), self.payload.clone());
+        true
+    }
+
+    /// The model a "run again" picked for `node`, this run only.
+    pub fn model_override(&self, node: &NodePath) -> Option<String> {
+        self.overrides.get()?.get(node).cloned()
     }
 
     /// [`Self::start`] for a run that goes on after dove's closing cut it
@@ -319,6 +407,8 @@ impl FlowRun {
     /// results are in the agent's transcript) and don't run again.
     pub fn start_at_entry(self: &Arc<Self>, spawner: Spawner) {
         let _ = self.spawner.set(spawner);
+        self.connect_reviver();
+        self.begin_record();
         self.event(FlowEvent::RunStarted {
             run: self.id.clone(),
             trigger: self.trigger.clone(),
@@ -403,10 +493,38 @@ impl FlowRun {
         }
         let mut out = String::from("# Inputs\n");
         for payload in latest {
-            let from = payload.from.as_ref().map_or_else(|| "input".to_owned(), |from| self.title(from));
+            let from = payload.from.as_ref().map_or_else(|| "input".to_owned(), |from| self.input_name(from));
             out.push_str(&format!("\n## {from}\n{}\n", payload.text.trim()));
         }
         out
+    }
+
+    /// An input's heading: the source's output name and the source
+    /// ("pseudocode · from Analyst"), or just the source's title.
+    fn input_name(&self, from: &NodePath) -> String {
+        let named = self.node(from).and_then(|node| node.kind.agent()).and_then(|agent| agent.returns.as_ref());
+        match named.map(|returns| returns.name.trim()).filter(|name| !name.is_empty()) {
+            Some(name) => format!("{name} · from {}", self.title(from)),
+            None => self.title(from),
+        }
+    }
+
+    /// Whether another agent may ask `node` (a "can ask" wire into it), and
+    /// how many times a run in all.
+    fn ask_limit(&self, node: &NodePath) -> Option<u32> {
+        let (prefix, id) = split(node);
+        let graph = graph_at(&self.compiled.flow, prefix)?;
+        let asks: Vec<u32> = graph
+            .wires
+            .iter()
+            .filter_map(|wire| {
+                let ask = wire.ask.as_ref()?;
+                let into = wire.to.node.as_str() == id && wire.kind == WireKind::HandsWorkTo;
+                let back = ask.both_ways && wire.from.node.as_str() == id;
+                (into || back).then_some(u32::from(ask.max.max(1)))
+            })
+            .collect();
+        (!asks.is_empty()).then(|| asks.iter().sum())
     }
 
     // ===== continuations =====
@@ -417,11 +535,21 @@ impl FlowRun {
     /// parent reads.
     pub fn continuation(&self, copy: CopyRun<'_>, result: TaskResult, spawner: &Spawner) -> TaskResult {
         let node = copy.node.clone();
-        let flow_run = {
+        let (flow_run, flow_copy) = {
             let mut state = self.lock();
             state.continued.insert(result.id.clone());
-            state.flow_started.contains(&node)
+            let pending = state.flow_pending.entry(node.clone()).or_default();
+            let flow_copy = *pending > 0;
+            *pending = pending.saturating_sub(1);
+            (state.flow_started.contains(&node), flow_copy)
         };
+        // An agent another one asked answers it, and nothing runs after.
+        if !flow_copy && self.ask_limit(&node).is_some() {
+            return result;
+        }
+        if self.lock().sent_back.remove(&node) {
+            return result;
+        }
         if result.exit_code != 0 {
             if flow_run {
                 self.fail(format!("{}: {}", self.title(&node), first_line(&result.output, "failed")));
@@ -469,7 +597,7 @@ impl FlowRun {
                 WireKind::HandsWorkTo => self.give_work(&hop, payload),
                 WireKind::CanTalk => {},
                 WireKind::RunsNext => {
-                    self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload));
+                    self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     if hop.to == *cont.copy.node {
                         self.cont_retry(cont, from, &hop, payload);
                         continue;
@@ -480,6 +608,7 @@ impl FlowRun {
                             // A sibling, under the same parent.
                             let task = self.agent_task(&hop.to, payload);
                             self.lock().reached.insert(hop.to.clone());
+                            *self.lock().flow_pending.entry(hop.to.clone()).or_default() += 1;
                             let result = cont.spawner.run_node(&hop.to, task, "", cont.copy.abort);
                             cont.siblings.push(result);
                         },
@@ -541,7 +670,7 @@ impl FlowRun {
                 WireKind::Results => self.deliver(&hop, payload),
                 WireKind::HandsWorkTo => self.give_work(&hop, payload),
                 WireKind::RunsNext => {
-                    self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload));
+                    self.pulse(&hop, Pulse::Token, self.token_label(from, port, payload), payload);
                     self.next(&hop, payload);
                 },
                 WireKind::CanTalk => {},
@@ -571,6 +700,11 @@ impl FlowRun {
                 *used
             };
             if used > allowed {
+                if self.goes_on(hop) && let Some(from) = payload.from.clone() {
+                    // "After that: go on": the check's other way out, as if it passed.
+                    self.fire(&from, "yes", payload);
+                    return;
+                }
                 let from = payload.from.as_ref().map_or_else(String::new, |from| self.title(from));
                 self.fail(format!("{}: {from} no — gave up after {allowed} retries", self.title(&hop.to)));
                 return;
@@ -580,7 +714,70 @@ impl FlowRun {
             self.activate(hop.to.clone(), "retry".to_owned(), retry);
             return;
         }
+        if !self.all_arrived(hop) {
+            return;
+        }
         self.activate(hop.to.clone(), hop.port.clone(), payload.clone());
+    }
+
+    /// Whether a back-edge goes on (fires its check's `yes`) once its limit is reached.
+    fn goes_on(&self, hop: &Hop) -> bool {
+        let (prefix, id) = split(&hop.wire);
+        graph_at(&self.compiled.flow, prefix)
+            .and_then(|graph| graph.wires.iter().find(|wire| wire.id.as_str() == id))
+            .is_some_and(|wire| wire.after_limit == dove_flow::AfterLimit::GoOn)
+    }
+
+    /// A node with several `then` wires (no loops back) into one input runs
+    /// once all of them fired: "waits for both". Each one that arrives is
+    /// kept until the round completes.
+    fn all_arrived(&self, hop: &Hop) -> bool {
+        let (prefix, id) = split(&hop.to);
+        let Some(graph) = graph_at(&self.compiled.flow, prefix) else { return true };
+        let wires: Vec<String> = graph
+            .wires
+            .iter()
+            // Only `then`s join: a check's yes and no, or a loop's done and
+            // gave up, are one way or the other, never both.
+            .filter(|wire| wire.kind == WireKind::RunsNext && wire.retry.is_none() && wire.from.port.as_str() == "then")
+            .filter(|wire| wire.to.node.as_str() == id && wire.to.port.as_str() == hop.port)
+            .map(|wire| format!("{prefix}{}", wire.id))
+            .collect();
+        if wires.len() < 2 || !wires.iter().any(|wire| wire.as_str() == hop.wire.as_ref()) {
+            return true;
+        }
+        // Only branches one `then` pin started together ("At the same
+        // time") join; ways that exclude each other never both arrive.
+        let sources: Vec<&str> = graph
+            .wires
+            .iter()
+            .filter(|wire| wires.iter().any(|id| id.as_str() == format!("{prefix}{}", wire.id)))
+            .map(|wire| wire.from.node.as_str())
+            .collect();
+        let forked = graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.from.port.as_str() == "then").any(|fork| {
+            graph
+                .wires
+                .iter()
+                .filter(|other| other.kind == WireKind::RunsNext && other.from == fork.from && sources.contains(&other.to.node.as_str()))
+                .count()
+                >= 2
+        });
+        if !forked {
+            return true;
+        }
+        let mut state = self.lock();
+        let key = (hop.to.clone(), hop.port.clone());
+        let arrived = state.exec_joins.entry(key.clone()).or_default();
+        arrived.insert(hop.wire.clone());
+        let done = wires.iter().all(|wire| arrived.contains(wire.as_str()));
+        if done {
+            state.exec_joins.remove(&key);
+        } else {
+            let count = state.exec_joins.get(&key).map_or(0, HashSet::len);
+            drop(state);
+            self.set_node(&hop.to, NodeState::Waiting, Some(format!("{count} of {} arrived", wires.len())));
+        }
+        done
     }
 
     /// A back-edge into the entry agent after its turn: the chat's agent
@@ -619,7 +816,7 @@ impl FlowRun {
     /// Work reaches `hop.to`'s `task`: kept, and it starts the node when its
     /// `start` isn't wired.
     fn give_work(&self, hop: &Hop, payload: &Payload) {
-        self.pulse(hop, Pulse::Token, "task".to_owned());
+        self.pulse(hop, Pulse::Token, "task".to_owned(), payload);
         self.lock().work.insert(hop.to.clone(), payload.clone());
         let Some(node) = self.node(&hop.to) else { return };
         let starts = matches!(node.kind, NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } | NodeKind::Parallel { .. });
@@ -635,7 +832,7 @@ impl FlowRun {
 
     /// A result reaches a data input.
     fn deliver(&self, hop: &Hop, payload: &Payload) {
-        self.pulse(hop, Pulse::Result, self.result_label(payload));
+        self.pulse(hop, Pulse::Result, self.result_label(payload), payload);
         self.lock().data.entry((hop.to.clone(), hop.port.clone())).or_default().push(payload.clone());
         let Some(node) = self.node(&hop.to) else { return };
         if let NodeKind::WaitForAll { .. } = node.kind {
@@ -720,6 +917,12 @@ impl FlowRun {
     pub(super) fn exec(&self, path: &NodePath, port: &str, payload: &Payload, cwd: &Path, abort: &AbortSignal) -> Vec<(String, Payload)> {
         let Some(node) = self.node(path) else { return Vec::new() };
         self.lock().reached.insert(path.clone());
+        if node.off {
+            // Turned off: what came in goes straight on, nothing else happens.
+            self.set_node(path, NodeState::Done, Some("turned off".into()));
+            let through = Payload { from: Some(path.clone()), ..payload.clone() };
+            return ["then", "yes", "approved", "body"].iter().map(|port| ((*port).to_owned(), through.clone())).collect();
+        }
         match &node.kind {
             NodeKind::Agent(_) | NodeKind::TeamLead(_) => {
                 if Some(path) == self.compiled.entry.as_ref() {
@@ -750,10 +953,11 @@ impl FlowRun {
             NodeKind::LoopUntil { condition, max_rounds } => {
                 control::loop_until(self, path, port, condition, *max_rounds, payload, abort)
             },
-            NodeKind::AskMeFirst { question } => control::ask_me_first(self, path, question, payload, abort),
+            NodeKind::AskMeFirst { .. } => control::ask_me_first(self, path, &node.kind, payload, abort),
             NodeKind::RunCommand { .. }
             | NodeKind::RunTests { .. }
             | NodeKind::Build { .. }
+            | NodeKind::OpenPullRequest { .. }
             | NodeKind::Commit { .. }
             | NodeKind::McpTool { .. } => tool_nodes::run(self, path, &node.kind, payload, cwd, abort),
             NodeKind::ReportToYou(_) => {
@@ -766,7 +970,10 @@ impl FlowRun {
             | NodeKind::OnPrompt
             | NodeKind::OnPrComment { .. }
             | NodeKind::OnFileSave { .. }
-            | NodeKind::OnSchedule { .. } => Vec::new(),
+            | NodeKind::OnSchedule { .. }
+            | NodeKind::OnMerge { .. }
+            | NodeKind::OnIssue { .. }
+            | NodeKind::OnPullRequest { .. } => Vec::new(),
         }
     }
 
@@ -781,10 +988,14 @@ impl FlowRun {
         if port == "retry" {
             task = format!("{task}\n\n{}", payload.text);
         }
-        self.lock().flow_started.insert(path.clone());
+        {
+            let mut state = self.lock();
+            state.flow_started.insert(path.clone());
+            *state.flow_pending.entry(path.clone()).or_default() += 1;
+        }
         let result = spawner.run_node(path, task, "", &self.abort);
         let continued = self.lock().continued.remove(&result.id);
-        if continued {
+        if continued || self.lock().sent_back.remove(path) {
             return;
         }
         // It never got as far as its continuation (it couldn't start, or it
@@ -813,7 +1024,39 @@ impl FlowRun {
             }
         });
         let inputs = self.inputs_block(&state, Some(path));
+        let sees = self.node(path).and_then(|node| node.kind.agent()).is_some_and(|agent| agent.sees_conversation);
+        let work = if sees && !self.cx.conversation.trim().is_empty() {
+            format!("# The conversation so far\n\n{}\n\n# Your task\n\n{work}", self.cx.conversation.trim())
+        } else {
+            work
+        };
+        // "Members get: Also the request": a member reads what the team node got.
+        let work = match self.team_of(path) {
+            Some((team, swarm)) if swarm.members_get_request && self.is_member(path) => match state.work.get(&team) {
+                Some(request) => format!("# The request the team got\n\n{}\n\n# Your task\n\n{work}", request.text.trim()),
+                None => work,
+            },
+            _ => work,
+        };
         if inputs.is_empty() { work } else { format!("{work}\n\n{inputs}") }
+    }
+
+    /// The team `path` is in: its team node's path and definition.
+    fn team_of(&self, path: &str) -> Option<(NodePath, &dove_flow::Swarm)> {
+        let (prefix, _) = split(path);
+        let team = prefix.trim_end_matches('/');
+        if team.is_empty() {
+            return None;
+        }
+        let NodeKind::Swarm { swarm } = &self.node(team)?.kind else { return None };
+        Some((team.into(), self.compiled.flow.swarms.get(swarm)?))
+    }
+
+    /// A team member: an agent inside a team that another one (the Lead) asks.
+    fn is_member(&self, path: &str) -> bool {
+        let (prefix, id) = split(path);
+        graph_at(&self.compiled.flow, prefix)
+            .is_some_and(|graph| graph.wires.iter().any(|wire| wire.to.node.as_str() == id && wire.from.port.as_str() == "hands"))
     }
 
     // ===== swarms =====
@@ -998,6 +1241,7 @@ impl FlowRun {
             state.session = Some(id.to_owned());
             (nodes_json(&state.nodes), state.saved_end.clone())
         };
+        self.record(dove_flow::runs::Ev::Session { id: id.to_owned() });
         let store = &self.cx.shared.sessions;
         if let Err(error) = store.flow_run_started(id, &self.id, &self.trigger, self.started_at) {
             log::warn!("can't save flow run {}: {error:#}", self.id);
@@ -1176,8 +1420,164 @@ impl FlowRun {
         self.event(FlowEvent::Node { run: self.id.clone(), node: node.clone(), state, detail });
     }
 
-    fn pulse(&self, hop: &Hop, pulse: Pulse, label: String) {
+    /// `node` finished its own work while what it started goes on (an Ask
+    /// me waits for you, the steps after it run in its continuation):
+    /// running reads as done, unless another copy of it still runs.
+    pub(super) fn settle_step(&self, node: &NodePath) {
+        let running = {
+            let state = self.lock();
+            state.nodes.get(node) == Some(&NodeState::Running) && state.running.values().filter(|running| *running == node).count() <= 1
+        };
+        if running {
+            self.set_node(node, NodeState::Done, None);
+        }
+    }
+
+    fn pulse(&self, hop: &Hop, pulse: Pulse, label: String, payload: &Payload) {
+        if let Some(record) = self.record.get() {
+            record.wire(&hop.wire, &label, payload, pulse == Pulse::Result);
+        }
         self.event(FlowEvent::Wire { run: self.id.clone(), wire: hop.wire.clone(), pulse, label });
+    }
+
+    /// Keep `ev` in the run's record (`dove_flow::runs`), when it keeps one.
+    pub(crate) fn record(&self, ev: dove_flow::runs::Ev) {
+        if let Some(record) = self.record.get() {
+            record.write(ev);
+        }
+    }
+
+    /// When it started (Unix ms).
+    pub(super) fn started_at(&self) -> i64 {
+        self.started_at
+    }
+
+    /// The work that started it.
+    pub(super) fn payload(&self) -> &Payload {
+        &self.payload
+    }
+
+    /// `#21`: its number in its flow's runs (0: not kept).
+    pub fn number(&self) -> u32 {
+        self.record.get().map_or(0, |record| record.number())
+    }
+
+    /// What reached each of `node`'s data inputs last, by port name.
+    pub(super) fn inputs_of(&self, node: &NodePath) -> Vec<(String, Payload)> {
+        let state = self.lock();
+        let mut out: Vec<(String, Payload)> = state
+            .data
+            .iter()
+            .filter(|((at, _), arrived)| at == node && !arrived.is_empty())
+            .filter_map(|((_, port), arrived)| Some((port.clone(), arrived.last()?.clone())))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// The agent nodes this run reached so far, in the graph's order (the
+    /// steps an Ask me node can send back).
+    pub(super) fn reached_agents(&self) -> Vec<NodePath> {
+        let state = self.lock();
+        let mut out: Vec<NodePath> = Vec::new();
+        let mut scopes = vec![(String::new(), &self.compiled.flow.graph)];
+        while let Some((prefix, graph)) = scopes.pop() {
+            for node in &graph.nodes {
+                let path: NodePath = format!("{prefix}{}", node.id).into();
+                if let NodeKind::Swarm { swarm } = &node.kind
+                    && let Some(swarm) = self.compiled.flow.swarms.get(swarm)
+                {
+                    scopes.push((format!("{path}/"), &swarm.graph));
+                }
+                if node.kind.agent().is_some() && state.reached.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    /// Run `node` again with `payload` added to its work (a send-back
+    /// from Ask me): its outputs go on as they did before.
+    pub(super) fn again(&self, node: NodePath, payload: Payload) {
+        self.activate(node, "retry".to_owned(), payload);
+    }
+
+    /// The largest input that reached `node` from another agent's step:
+    /// that step, its title and the input's name ("pseudocode", else the
+    /// port's): the step "Have Analyst send less" sends back.
+    pub(crate) fn largest_from_agent(&self, node: &NodePath) -> Option<(NodePath, String, String)> {
+        let (port, payload) = self
+            .inputs_of(node)
+            .into_iter()
+            .filter(|(_, payload)| payload.from.as_ref().and_then(|from| self.node(from)).is_some_and(|from| from.kind.agent().is_some()))
+            .max_by_key(|(_, payload)| payload.text.len())?;
+        let from = payload.from?;
+        let named = self.node(&from).and_then(|node| node.kind.agent()).and_then(|agent| agent.returns.as_ref()).map(|returns| returns.name.trim().to_owned());
+        let name = named.filter(|name| !name.is_empty()).unwrap_or(port);
+        Some((from.clone(), self.title(&from), name))
+    }
+
+    /// You asked `to` to send `stopped` less (its input was too much for
+    /// its model): `stopped`'s paused copy ends without failing the run,
+    /// and `to` runs again with `note`; its result reaches `stopped` again
+    /// as before.
+    pub(crate) fn send_back(&self, stopped: &NodePath, to: NodePath, how: &str, note: &str) {
+        self.record(dove_flow::runs::Ev::Resumed { node: stopped.to_string(), how: how.to_owned() });
+        self.lock().sent_back.insert(stopped.clone());
+        self.set_node(stopped, NodeState::Waiting, Some(format!("waits for {}", self.title(&to))));
+        let instruction = your_note(note);
+        if Some(&to) == self.compiled.entry.as_ref() {
+            // The entry agent's next turn, as a retry back-edge's would be.
+            {
+                let mut state = self.lock();
+                if state.entry_busy {
+                    return;
+                }
+                state.entry_busy = true;
+                state.entry_retry = Some(instruction);
+            }
+            self.set_node(&to, NodeState::Running, Some(format!("sends {} less", self.title(stopped))));
+            (self.cx.wake)();
+            return;
+        }
+        self.again(to, Payload { from: Some(stopped.clone()), ..Payload::text(instruction) });
+    }
+
+    /// An agent of `node` can't go on (`agent_loop::pausing`): it waits
+    /// for you, its work kept.
+    pub(crate) fn paused(&self, node: &NodePath, reason: &str, detail: &str) {
+        self.record(dove_flow::runs::Ev::Paused { node: node.to_string(), reason: reason.to_owned(), detail: detail.to_owned() });
+        self.set_node(node, NodeState::NeedsYou, Some(format!("Paused: {reason}")));
+    }
+
+    /// It went on (`how`: "You switched Reverser to Opus 5.5 via OpenRouter").
+    pub(crate) fn resumed(&self, node: &NodePath, how: &str) {
+        self.record(dove_flow::runs::Ev::Resumed { node: node.to_string(), how: how.to_owned() });
+        self.set_node(node, NodeState::Running, None);
+    }
+
+    /// An agent of `node` used `input` and `output` more tokens: the
+    /// record keeps the node's totals.
+    pub(crate) fn count_tokens(&self, node: &NodePath, input: u64, output: u64) {
+        let (input, output) = {
+            let mut state = self.lock();
+            let total = state.tokens.entry(node.clone()).or_default();
+            total.0 += input;
+            total.1 += output;
+            *total
+        };
+        self.record(dove_flow::runs::Ev::Tokens { node: node.to_string(), input, output });
+    }
+
+    /// Start keeping the run, once, before its first event.
+    fn begin_record(&self) {
+        let try_run = matches!(self.cx.shared.flow_choice(), dove_agent_model::FlowChoice::TestRun { .. });
+        if self.record.get().is_none()
+            && let Some(record) = super::record::Recorder::begin(self, try_run)
+        {
+            let _ = self.record.set(record);
+        }
     }
 
     /// What a token on a wire says: the port it left ("no", "approved").
@@ -1189,10 +1589,12 @@ impl FlowRun {
         }
     }
 
-    /// "findings · 3 results", "result".
+    /// "findings · 3 results"; text, how long it is ("212 lines", as 138643's
+    /// pill and the run's record say it); else "result".
     fn result_label(&self, payload: &Payload) -> String {
         match &payload.data {
             Some(Json::Array(items)) => format!("{} · {} {}", payload.from.as_ref().map_or("results".to_owned(), |from| self.port_name(from)), items.len(), if items.len() == 1 { "result" } else { "results" }),
+            _ if !payload.text.is_empty() => dove_flow::runs::lines(&payload.text),
             _ => "result".to_owned(),
         }
     }
@@ -1255,6 +1657,44 @@ impl FlowRun {
 
     /// A seat for a copy of `node` (the spawner, before it starts one).
     pub fn admit(&self, node: &NodePath, abort: &AbortSignal) -> Option<Admission> {
+        // A team's limits: questions to members and spend, a run.
+        if self.is_member(node)
+            && let Some((team, swarm)) = self.team_of(node)
+        {
+            let prefix = format!("{team}/");
+            let mut state = self.lock();
+            if let Some(limit) = swarm.spend {
+                let spent: f64 = state.spend.iter().filter(|(at, _)| at.as_ref().is_some_and(|at| at.starts_with(&prefix))).map(|(_, usd)| usd).sum();
+                if spent >= limit {
+                    drop(state);
+                    log::info!("flow: {} spent its {limit:.2} a run", self.title(&team));
+                    return None;
+                }
+            }
+            if let Some(limit) = swarm.questions {
+                let asked = state.asked.entry(format!("{prefix}*").into()).or_default();
+                if *asked >= u32::from(limit) {
+                    drop(state);
+                    log::info!("flow: {} asked its members {limit} times already", self.title(&team));
+                    return None;
+                }
+                *asked += 1;
+            }
+        }
+        // Asked by another agent: at most as often as its "can ask" wires say.
+        if let Some(limit) = self.ask_limit(node) {
+            let mut state = self.lock();
+            let flow_copy = state.flow_pending.get(node).copied().unwrap_or(0) > 0;
+            if !flow_copy {
+                let asked = state.asked.entry(node.clone()).or_default();
+                if *asked >= limit {
+                    drop(state);
+                    log::info!("flow: {} was asked {limit} times already", self.title(node));
+                    return None;
+                }
+                *asked += 1;
+            }
+        }
         self.gates.admit(node, abort)
     }
 
@@ -1295,6 +1735,9 @@ impl FlowRun {
     }
 
     pub(super) fn event(&self, event: FlowEvent) {
+        if let Some(record) = self.record.get() {
+            record.flow_event(&event);
+        }
         (self.emit)(Event::Flow(event));
     }
 
@@ -1358,7 +1801,7 @@ impl FlowRun {
     }
 
     /// What the live view and the chat call a node: its role or title.
-    pub(super) fn title(&self, path: &str) -> String {
+    pub(crate) fn title(&self, path: &str) -> String {
         let Some(node) = self.node(path) else { return path.to_owned() };
         match &node.kind {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => agent.role.clone(),
@@ -1388,6 +1831,10 @@ impl FlowRun {
             NodeKind::OnPrComment { .. } => "On PR comment".to_owned(),
             NodeKind::OnFileSave { .. } => "On file save".to_owned(),
             NodeKind::OnSchedule { .. } => "On schedule".to_owned(),
+            NodeKind::OnMerge { .. } => "On merge".to_owned(),
+            NodeKind::OnIssue { .. } => "On issue".to_owned(),
+            NodeKind::OnPullRequest { .. } => "On PR".to_owned(),
+            NodeKind::OpenPullRequest { .. } => "Open a pull request".to_owned(),
         }
     }
 
@@ -1443,6 +1890,11 @@ fn outcome_name(outcome: &RunOutcome) -> String {
 fn retry_instruction(check: &str, payload: &Payload) -> String {
     let output = tail(payload.text.trim(), 6000);
     format!("‘{check}’ said no after your change:\n\n{output}\n\nFix it, then yield your result again.")
+}
+
+/// What a step you sent back with a note is told.
+pub(super) fn your_note(note: &str) -> String {
+    format!("# Your note\n{}\n\nRedo your work with this in mind; what you did before is in your transcript.", note.trim())
 }
 
 /// The first non-empty line of `text`, else `fallback`.

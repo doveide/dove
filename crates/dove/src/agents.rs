@@ -1204,9 +1204,10 @@ impl AgentSession {
         })
     }
 
-    /// Waiting on the user: the backend says so or an approval is pending.
+    /// Waiting on the user: the backend says so or an approval is pending
+    /// (a busy provider's "Waiting on …" goes on by itself: not one).
     pub fn needs_you(&self) -> bool {
-        self.status == Status::NeedsYou || !self.approvals.is_empty()
+        self.status == Status::NeedsYou || self.approvals.iter().any(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id))
     }
 
     /// True while a turn runs (or the user is being asked something in one).
@@ -1811,11 +1812,14 @@ impl AgentSession {
                 }
             },
             Event::ApprovalRequested(approval) => {
+                // A wait that retries by itself (rate limited, sheet 151912)
+                // asks nothing of you: the task stays Working.
+                let asks = !crate::flow_runs::trouble::waits_by_itself(&approval.id);
                 match self.approvals.iter_mut().find(|pending| pending.id == approval.id) {
                     Some(pending) => *pending = approval,
                     None => self.approvals.push_back(approval),
                 }
-                if self.status != Status::NeedsYou {
+                if asks && self.status != Status::NeedsYou {
                     self.status = Status::NeedsYou;
                     applied.status = true;
                 }
@@ -1823,7 +1827,8 @@ impl AgentSession {
             }
             Event::ApprovalResolved { id } => {
                 self.approvals.retain(|pending| pending.id != id);
-                if self.approvals.is_empty() && self.status == Status::NeedsYou {
+                let still_asks = self.approvals.iter().any(|pending| !crate::flow_runs::trouble::waits_by_itself(&pending.id));
+                if !still_asks && self.status == Status::NeedsYou {
                     // The agent carries on with the turn; its next status
                     // event corrects this if not.
                     self.status = Status::Working;
@@ -2850,6 +2855,7 @@ pub(crate) mod tests {
         apply(&mut session, vec![Event::Status(Status::Working)]);
         let approval = Approval {
             id: "q".into(),
+            request: None,
             title: "Run cargo test?".into(),
             detail: None,
             tool: Some("t".into()),
@@ -2869,6 +2875,22 @@ pub(crate) mod tests {
         assert!(!session.needs_you());
         assert_eq!(session.status(), &Status::Working);
         assert_eq!(events, vec![AgentSessionEvent::StatusChanged, AgentSessionEvent::NeedsYouChanged]);
+    }
+
+    #[test]
+    fn a_wait_that_retries_by_itself_leaves_the_task_working() {
+        let mut session = session();
+        apply(&mut session, vec![Event::Status(Status::Working)]);
+        let approval = |id: &str| Approval { id: id.into(), request: None, title: "Rate limited".into(), detail: None, tool: None, options: Vec::new() };
+        apply(&mut session, vec![Event::ApprovalRequested(approval("Reverser-pause-wait-1"))]);
+        assert!(!session.needs_you());
+        assert_eq!(session.status(), &Status::Working);
+        // One that asks, then answered: back to Working with the wait still on.
+        apply(&mut session, vec![Event::ApprovalRequested(approval("q"))]);
+        assert_eq!(session.status(), &Status::NeedsYou);
+        apply(&mut session, vec![Event::ApprovalResolved { id: "q".into() }]);
+        assert_eq!(session.status(), &Status::Working);
+        assert!(!session.needs_you());
     }
 
     #[test]
@@ -3717,6 +3739,7 @@ pub(crate) mod tests {
 
         let approval = Approval {
             id: "Csv-approval-1".into(),
+            request: None,
             title: "Run cargo test?".into(),
             detail: None,
             tool: Some("e".into()),

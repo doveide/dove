@@ -84,13 +84,28 @@ pub struct Flow {
     /// Guards for every agent of the flow, on top of the session's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<GuardRef>,
+    /// Where a flow added from somewhere else came from (the link it was
+    /// added from, "pasted"); `None` for flows made here. Its first run asks
+    /// first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Swarm {
     pub name: String,
     pub graph: Graph,
+    /// Members also get the request the team node got ("Members get: Also
+    /// the request"); otherwise only what the Lead sends them.
+    #[serde(default, skip_serializing_if = "crate::model::is_false")]
+    pub members_get_request: bool,
+    /// At most this many questions to members a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<u16>,
+    /// At most this much (USD) spent by the team a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -98,6 +113,9 @@ pub struct Swarm {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub wires: Vec<Wire>,
+    /// Titled boxes drawn behind nodes ("Pull it out of IDA and understand it").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comments: Vec<Comment>,
 }
 
 impl Graph {
@@ -117,6 +135,94 @@ pub struct Node {
     pub at: Pos,
     #[serde(flatten)]
     pub kind: NodeKind,
+    /// What the node is called on the canvas ("Enough?", "Safe?"); blank:
+    /// its agent's role, its tool's title or its kind's name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// The colour its header and tile take; `None`: its kind's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<NodeColor>,
+    /// Turned off: a run passes through it as if it weren't there (its
+    /// `then` fires with what came in), and nothing it would do happens.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub off: bool,
+}
+
+impl Node {
+    pub fn new(id: NodeId, at: Pos, kind: NodeKind) -> Self {
+        Self { id, at, kind, name: String::new(), color: None, off: false }
+    }
+}
+
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// The swatches a node's details offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NodeColor {
+    Teal,
+    Indigo,
+    Pink,
+    Orange,
+    Blue,
+    Grey,
+    Green,
+    Yellow,
+}
+
+impl NodeColor {
+    /// The six a node's details offer, in order.
+    pub const SWATCHES: [NodeColor; 6] =
+        [NodeColor::Teal, NodeColor::Indigo, NodeColor::Pink, NodeColor::Orange, NodeColor::Blue, NodeColor::Grey];
+}
+
+/// A comment box on the canvas: a title over the nodes it frames.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment {
+    /// Unique in its graph (`c2`).
+    pub id: String,
+    pub at: Pos,
+    pub size: [f32; 2],
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<NodeColor>,
+}
+
+/// What a pin carries: the colour of its dot and what plugs into it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PinType {
+    #[default]
+    Text,
+    Files,
+    YesNo,
+    List,
+}
+
+impl PinType {
+    pub const ALL: [PinType; 4] = [PinType::Text, PinType::Files, PinType::YesNo, PinType::List];
+
+    /// "text", "files", "yes or no", "list".
+    pub fn word(self) -> &'static str {
+        match self {
+            PinType::Text => "text",
+            PinType::Files => "files",
+            PinType::YesNo => "yes or no",
+            PinType::List => "list",
+        }
+    }
+}
+
+/// What an agent returns: its output pin's type and name ("Text as explanation").
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Returns {
+    #[serde(default)]
+    pub ty: PinType,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -140,13 +246,34 @@ pub enum NodeKind {
     /// Joins `inputs` results (2..=8).
     WaitForAll { inputs: u8 },
     LoopUntil { condition: Condition, max_rounds: u8 },
-    /// An approval gate.
-    AskMeFirst { question: String },
+    /// An approval gate: the run waits for your answer ("Ask you").
+    AskMeFirst {
+        question: String,
+        /// The input pins shown with the question; empty: all of them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        show: Vec<String>,
+        #[serde(default)]
+        answers: AskAnswers,
+        /// Choices' answers, or a typed answer's suggestions.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        choices: Vec<String>,
+        /// How long it waits for an answer; `None`: as long as it takes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_mins: Option<u32>,
+        #[serde(default)]
+        if_no_answer: NoAnswer,
+        /// A Windows notification when it asks.
+        #[serde(default = "yes")]
+        notify: bool,
+    },
     // Tools
     RunCommand { title: String, command: String, #[serde(default)] timeout_secs: Option<u32> },
     RunTests { title: String, #[serde(default)] filter: Option<String> },
     Build { title: String, #[serde(default)] check_only: bool },
     Commit { message: CommitMessage, #[serde(default)] push: bool },
+    /// Commits what the run changed on a new branch, pushes it and opens a
+    /// pull request (`gh pr create`); `title` blank: written from the changes.
+    OpenPullRequest { #[serde(default)] title: String, #[serde(default)] draft: bool },
     /// One MCP tool call; string arguments are templates (`{summary}`).
     McpTool { title: String, server: String, tool: String, #[serde(default)] args: Map<String, Json> },
     // Triggers
@@ -154,6 +281,12 @@ pub enum NodeKind {
     OnPrComment { filter: PrCommentFilter },
     OnFileSave { pattern: String, #[serde(default = "default_debounce")] debounce_ms: u32 },
     OnSchedule { schedule: Schedule },
+    /// A pull request merged into `branch` (`None`: the repository's default branch).
+    OnMerge { #[serde(default)] branch: Option<String> },
+    /// A new GitHub issue (with `label`, when set).
+    OnIssue { #[serde(default)] label: Option<String> },
+    /// A pull request opened against `branch` (`None`: any).
+    OnPullRequest { #[serde(default)] branch: Option<String> },
     // Output
     ReportToYou(ReportNode),
 }
@@ -172,8 +305,45 @@ impl NodeKind {
     }
 
     pub fn is_trigger(&self) -> bool {
-        matches!(self, NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. })
+        matches!(self, NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. })
     }
+
+    /// An Ask me node asking `question`, answered with Approve / Change….
+    pub fn ask_me_first(question: impl Into<String>) -> Self {
+        NodeKind::AskMeFirst {
+            question: question.into(),
+            show: Vec::new(),
+            answers: AskAnswers::default(),
+            choices: Vec::new(),
+            wait_mins: None,
+            if_no_answer: NoAnswer::default(),
+            notify: true,
+        }
+    }
+}
+
+/// How an Ask me node is answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AskAnswers {
+    /// Approve, or Change…: send it back to a step with a note.
+    #[default]
+    ApproveChange,
+    /// One of its `choices`.
+    Choices,
+    /// Words of your own (its `choices` are suggestions).
+    Typed,
+}
+
+/// What an Ask me node does when nobody answers in time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NoAnswer {
+    /// "Stop the run": nothing is lost and it can be answered and resumed later.
+    #[default]
+    Stop,
+    /// Go on as if approved.
+    Approve,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -208,6 +378,16 @@ pub struct AgentNode {
     /// The parent may pick this agent's model per task (`routing: mixed`).
     #[serde(default)]
     pub parent_picks_model: bool,
+    /// Its output pin: type and name; `None`: text called `result`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub returns: Option<Returns>,
+    /// The task's conversation so far is sent along ("What it gets").
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sees_conversation: bool,
+    /// Without the project's files: no read, search or lsp tools, only what
+    /// is plugged in ("Project files, read only" switched off).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_project_files: bool,
     /// Guards for this agent only (its copies too), on top of the flow's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guards: Vec<GuardRef>,
@@ -328,6 +508,24 @@ pub struct FlowLimits {
     /// How deep hands-work-to nests, swarms included (the conductor or entry agent is 0).
     #[serde(default = "max_depth")]
     pub max_depth: u8,
+    /// What happens when a run reaches `budget`.
+    #[serde(default, skip_serializing_if = "OnBudget::is_pause")]
+    pub on_budget: OnBudget,
+}
+
+/// A run that reached its flow's limit: paused until you say, or stopped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OnBudget {
+    #[default]
+    Pause,
+    Stop,
+}
+
+impl OnBudget {
+    fn is_pause(&self) -> bool {
+        *self == OnBudget::Pause
+    }
 }
 
 fn max_agents() -> u16 {
@@ -340,7 +538,7 @@ fn max_depth() -> u8 {
 
 impl Default for FlowLimits {
     fn default() -> Self {
-        Self { budget: None, max_agents: max_agents(), max_depth: max_depth() }
+        Self { budget: None, max_agents: max_agents(), max_depth: max_depth(), on_budget: OnBudget::Pause }
     }
 }
 
@@ -366,6 +564,62 @@ pub struct Wire {
     /// A runs-next back-edge into an agent's `start`: at most this many retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<u8>,
+    /// A back-edge's limit reached: what happens next.
+    #[serde(default, skip_serializing_if = "AfterLimit::is_default")]
+    pub after_limit: AfterLimit,
+    /// An agent's `hands` into another's `task` drawn as "can ask": what
+    /// for, how often, and whether the other may ask back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<Ask>,
+    /// Reroute dots the wire bends through, in order (world units).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub via: Vec<Pos>,
+}
+
+impl Wire {
+    pub fn new(id: WireId, kind: WireKind, from: PortRef, to: PortRef) -> Self {
+        Self { id, kind, from, to, retry: None, after_limit: AfterLimit::default(), ask: None, via: Vec::new() }
+    }
+}
+
+/// What a loop does once its back-edge has gone round `retry` times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AfterLimit {
+    /// The run stops and says why.
+    #[default]
+    StopAndTell,
+    /// The check's other way out (its `yes`) fires as if it had passed.
+    GoOn,
+}
+
+impl AfterLimit {
+    fn is_default(&self) -> bool {
+        *self == AfterLimit::default()
+    }
+}
+
+/// "Reverser can ask Coder": what for, at most how many times a run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ask {
+    #[serde(default)]
+    pub purpose: String,
+    #[serde(default = "three")]
+    pub max: u8,
+    /// The asked agent may ask back.
+    #[serde(default)]
+    pub both_ways: bool,
+}
+
+impl Default for Ask {
+    fn default() -> Self {
+        Self { purpose: String::new(), max: three(), both_ways: false }
+    }
+}
+
+fn three() -> u8 {
+    3
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -393,8 +647,9 @@ pub enum Condition {
     Contains { text: String },
     /// A structured result's field (`verdict`) equals a value.
     Field { path: String, equals: Json },
-    /// The light model answers yes or no from the value.
-    Judge { question: String },
+    /// The light model (or `model`, a selector) answers yes or no from the
+    /// value, and says why on the Check's `reason`.
+    Judge { question: String, #[serde(default, skip_serializing_if = "String::is_empty")] model: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

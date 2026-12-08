@@ -17,7 +17,7 @@ use crate::{
     projects::model::{ago, same_path},
     settings::{
         Settings,
-        registry::{Control, Def, Page, PageDef, Setting},
+        registry::{Choice, Control, Def, Page, PageDef, Setting},
         store::{self, RowCx, Scope},
     },
     theme::{Tokens, tokens},
@@ -39,6 +39,21 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new("projects.changes", Page::Projects, "Project settings", "Settings this project changes", Def::Null, Control::Block(project_changes))
         .words(".dove/settings.json override reset project only"),
     Setting::new("projects.changes.note", Page::Projects, "Project settings", "", Def::Null, Control::NoteWith(saved_note)),
+    Setting::new(
+        crate::projects::close_agents::SETTING,
+        Page::Projects,
+        "Closing a window",
+        "Agents still working",
+        Def::Str("ask"),
+        Control::Select(&[
+            Choice::new(Def::Str("ask"), "Ask each time"),
+            Choice::new(Def::Str("keep"), "Keep them working").desc("Dove stays in the tray and tells you when they need you"),
+            Choice::new(Def::Str("pause"), "Pause them").desc("They pick up where they left off when the project opens again"),
+            Choice::new(Def::Str("stop"), "Stop them").desc("What they've done so far is kept to review"),
+        ]),
+    )
+    .desc("What closing the window, or its last project, does with them")
+    .words("close quit agents tray pause stop keep"),
 ];
 
 /// The window's shown project, if any.

@@ -1,216 +1,212 @@
-use dove_flow::model::{Flow, NodeId, PortId};
+use dove_flow::model::{AgentNode, FlowId, Graph, McpGrant, NodeId, PortRef, Returns, ToolGrants, Wire, WireId};
 
 use super::*;
 use core::prelude::v1::test;
 
-const REVERSE: &str = include_str!("../../../../dove-flow/tests/fixtures/reverse-engineering.dove-flow");
-const RESEARCH: &str = include_str!("../../../../dove-flow/tests/fixtures/research-build.dove-flow");
-
-/// Every node of a graph laid out, in drawing order, with which ports are wired.
-fn cards(flow: &Flow, graph: &dove_flow::model::Graph, reveal: &dyn Fn(&Node) -> bool) -> Vec<Card> {
-    graph
-        .nodes
-        .iter()
-        .map(|node| {
-            let wired = |port: &PortId| {
-                graph.wires.iter().any(|wire| {
-                    (wire.from.node == node.id && &wire.from.port == port) || (wire.to.node == node.id && &wire.to.port == port)
-                })
-            };
-            card(&flow.swarms, node, &wired, reveal(node), &[])
-        })
-        .collect()
+fn agent(role: &str, returns: Option<(&str, PinType)>) -> NodeKind {
+    NodeKind::Agent(AgentNode {
+        role: role.into(),
+        returns: returns.map(|(name, ty)| Returns { ty, name: name.into() }),
+        ..AgentNode::default()
+    })
 }
 
-/// The bounding box of a path's control polygon (covers the curve).
-fn path_bounds(path: &WirePath) -> Rect {
-    let mut rect: Option<Rect> = None;
-    for segment in &path.segments {
-        for point in segment {
-            let one = Rect { x: point[0], y: point[1], w: 0., h: 0. };
-            rect = Some(rect.map_or(one, |rect| rect.union(&one)));
-        }
-    }
-    rect.unwrap_or_default()
+fn node(id: &str, at: Pos, kind: NodeKind) -> Node {
+    Node::new(NodeId::new(id), at, kind)
 }
 
-fn laid_out(flow: &Flow) -> Vec<Card> {
-    cards(flow, &flow.graph, &|_| false)
+fn wire(id: &str, kind: WireKind, from: (&str, &str), to: (&str, &str)) -> Wire {
+    let end = |(node, port): (&str, &str)| PortRef { node: NodeId::new(node), port: PortId::new(port) };
+    Wire::new(WireId::new(id), kind, end(from), end(to))
 }
 
-fn close(a: Pos, b: Pos) -> bool {
-    (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3
-}
-
-#[test]
-fn an_agent_card_is_header_lines_then_port_rows() {
-    let flow: Flow = dove_flow::parse(REVERSE).unwrap();
-    let cards = laid_out(&flow);
-    // C++ Agent (n3): model chip, effort · purpose, tools; then start|then
-    // (the retry runs into start) and task|result.
-    let cpp = &cards[2];
-    assert_eq!(cpp.title, "C++ Agent");
-    assert_eq!(cpp.lines[0], Line::Chip("gpt-6-astra".into()));
-    assert_eq!(cpp.lines[1], Line::Muted("high · writes and fixes the engine's C++ code; builds and debugs it.".into()));
-    assert_eq!(cpp.lines[2], Line::Dim("terminal · edit files · debugger".into()));
-    assert_eq!(cpp.rows.len(), 2);
-    let names: Vec<&str> = cpp.ports.iter().map(|slot| slot.port.id.as_str()).collect();
-    assert_eq!(names, ["start", "then", "task", "result", "talk"]);
-    assert_eq!(cpp.size, [NODE_W, HEADER_H + 2. * BODY_PAD + CHIP_ROW_H + 2. * ROW_H + 2. * ROW_H]);
-
-    let origin = flow.graph.node(&NodeId::new("n3")).unwrap().at;
-    let first_row = HEADER_H + BODY_PAD + CHIP_ROW_H + 2. * ROW_H + ROW_H / 2.;
-    assert!(close(cpp.anchor(origin, &PortId::new("then"), None).unwrap(), [origin[0] + NODE_W, origin[1] + first_row]));
-    assert!(close(cpp.anchor(origin, &PortId::new("task"), None).unwrap(), [origin[0], origin[1] + first_row + ROW_H]));
-    // The talk diamond faces the other end: IDA Agent is below.
-    let below = [origin[0], origin[1] + 400.];
-    assert!(close(cpp.anchor(origin, &PortId::new("talk"), Some(below)).unwrap(), [origin[0] + NODE_W / 2., origin[1] + cpp.size[1]]));
-    assert!(close(cpp.anchor(origin, &PortId::new("talk"), Some([0., 0.])).unwrap(), [origin[0] + NODE_W / 2., origin[1]]));
-}
-
-#[test]
-fn optional_ports_show_while_wired_or_revealed() {
-    let flow: Flow = dove_flow::parse(REVERSE).unwrap();
-    let summarizer = flow.graph.node(&NodeId::new("n6")).unwrap();
-    let wired = |port: &PortId| port.as_str() == "task";
-    let quiet = card(&flow.swarms, summarizer, &wired, false, &[]);
-    let ids: Vec<&str> = quiet.ports.iter().map(|slot| slot.port.id.as_str()).collect();
-    // Its `result` is optional and unwired; `then` shows only when wired.
-    assert_eq!(ids, ["task"]);
-    let revealed = card(&flow.swarms, summarizer, &wired, true, &[]);
-    let ids: Vec<&str> = revealed.ports.iter().map(|slot| slot.port.id.as_str()).collect();
-    assert_eq!(ids, ["task", "hands", "start", "then", "inputs", "result", "talk"]);
-    assert!(revealed.size[1] > quiet.size[1]);
-    // A trigger's ports are required.
-    let prompt = card(&flow.swarms, flow.graph.node(&NodeId::new("n1")).unwrap(), &|_| false, false, &[]);
-    assert_eq!(prompt.rows.len(), 2);
-    assert_eq!(prompt.lines, vec![Line::Muted("Your message to Flock".into())]);
-}
-
-#[test]
-fn a_swarm_card_reads_its_lead_and_members() {
-    let flow: Flow = dove_flow::parse(RESEARCH).unwrap();
-    let cards = laid_out(&flow);
-    let research = &cards[2];
-    assert_eq!(research.title, "Research swarm");
-    assert_eq!(research.lines[0], Line::Chip("lead · claude-opus-5-5 · xhigh".into()));
-    assert_eq!(research.lines[1], Line::Muted("×8 researchers · ×4 docs readers".into()));
-    assert_eq!(research.lines[2], Line::Hint("Double-click to open".into()));
-    // Its output port is named by its Swarm output.
-    assert!(research.port(&PortId::new("findings")).is_some());
-}
-
-#[test]
-fn every_kind_lays_out_with_its_ports_inside_the_card() {
-    for text in [REVERSE, RESEARCH] {
-        let flow: Flow = dove_flow::parse(text).unwrap();
-        let graphs = std::iter::once(&flow.graph).chain(flow.swarms.values().map(|swarm| &swarm.graph));
-        for graph in graphs {
-            for (node, card) in graph.nodes.iter().zip(cards(&flow, graph, &|_| true)) {
-                assert!(card.size[1] >= HEADER_H, "{}", node.id);
-                for slot in &card.ports {
-                    assert!(slot.at[1] >= 0. && slot.at[1] <= card.size[1], "{} {}", node.id, slot.port.id);
-                }
-                // Every wire's ends have anchors.
-                for wire in graph.wires.iter().filter(|wire| wire.from.node == node.id) {
-                    assert!(card.port(&wire.from.port).is_some(), "{} {}", node.id, wire.from.port);
-                }
-            }
-        }
+fn flow(nodes: Vec<Node>, wires: Vec<Wire>) -> Flow {
+    Flow {
+        id: FlowId::new("f"),
+        name: "Reverse a function".into(),
+        summary: String::new(),
+        rev: 0,
+        limits: Default::default(),
+        talk: Default::default(),
+        graph: Graph { nodes, wires, comments: Vec::new() },
+        swarms: BTreeMap::new(),
+        template: None,
+        guards: Vec::new(),
+        origin: None,
     }
 }
 
-#[test]
-fn wires_are_hit_near_their_curve_and_labelled_at_the_middle() {
-    let path = wire_path(dove_flow::model::WireKind::Results, [0., 0.], [200., 100.], None);
-    assert!(close(path.label_at, [100., 50.]));
-    assert!(distance(&path, [100., 50.]) < 0.5);
-    assert!(distance(&path, [0., 0.]) < 0.5);
-    assert!(distance(&path, [200., 100.]) < 0.5);
-    assert!(distance(&path, [100., 80.]) > WIRE_HIT);
-    // A backwards wire loops out of its output first.
-    let back = s_curve([300., 0.], [0., 0.]);
-    assert!(back[1][0] > 300. && back[2][0] < 0.);
-    // A can-talk wire between aligned diamonds is straight.
-    let talk = wire_path(dove_flow::model::WireKind::CanTalk, [50., 0.], [50., 300.], None);
-    assert!(distance(&talk, [50., 150.]) < 1e-3);
-    assert!(close(talk.label_at, [50., 150.]));
+fn laid(flow: &Flow, id: &str, reveal: bool) -> Card {
+    let node = flow.graph.node(&NodeId::new(id)).unwrap();
+    card(&CardCx { flow, graph: &flow.graph, in_team: false, reveal, connecting: false, lifted: None }, node)
+}
+
+/// The design's first row: On task → Analyst (IDA · 3) → Reverser, which
+/// can ask Analyst for more.
+fn reverse() -> Flow {
+    let mut analyst = AgentNode { role: "Analyst".into(), model: "deepseek/deepseek-v4".into(), ..AgentNode::default() };
+    analyst.returns = Some(Returns { ty: PinType::Text, name: "pseudocode".into() });
+    analyst.tools = ToolGrants {
+        mcp: McpGrants::Some(BTreeMap::from([("ida".to_owned(), McpGrant::Only(["a", "b", "c"].iter().map(|t| t.to_string()).collect()))])),
+        ..ToolGrants::default()
+    };
+    flow(
+        vec![
+            node("task", [24., 70.], NodeKind::OnPrompt),
+            node("analyst", [212., 56.], NodeKind::Agent(analyst)),
+            node("reverser", [438., 56.], agent("Reverser", Some(("explanation", PinType::Text)))),
+        ],
+        vec![
+            wire("w1", WireKind::RunsNext, ("task", "then"), ("analyst", "start")),
+            wire("w2", WireKind::HandsWorkTo, ("task", "task"), ("analyst", "task")),
+            wire("w3", WireKind::RunsNext, ("analyst", "then"), ("reverser", "start")),
+            wire("w4", WireKind::Results, ("analyst", "result"), ("reverser", "inputs")),
+            Wire { ask: Some(Default::default()), ..wire("w5", WireKind::HandsWorkTo, ("reverser", "hands"), ("analyst", "task")) },
+        ],
+    )
 }
 
 #[test]
-fn a_retry_arcs_above_both_nodes_with_its_pill_at_the_apex() {
-    // Tests' `no` (right) back into C++ Agent's `start` (left).
-    let from = [778., 240.];
-    let to = [412., 210.];
-    let path = wire_path(dove_flow::model::WireKind::RunsNext, from, to, Some(148.));
-    assert!(close(path.segments[0][0], from));
-    assert!(close(path.segments.last().unwrap()[3], to));
-    let apex = 148. - RETRY_RISE;
-    assert!(close(path.label_at, [(412. - RETRY_OUT + 778. + RETRY_OUT) / 2., apex]));
-    let bounds = path_bounds(&path);
-    assert!((bounds.y - apex).abs() < 1e-3, "nothing above the apex");
-    assert!(bounds.x <= 412. - RETRY_OUT && bounds.right() >= 778. + RETRY_OUT);
-    // Continuous: each segment starts where the last ended.
-    for pair in path.segments.windows(2) {
-        assert!(close(pair[0][3], pair[1][0]));
+fn cards_take_the_designs_sizes() {
+    let flow = reverse();
+    // On task: head, then + request, "When you pick this flow".
+    assert_eq!(laid(&flow, "task", false).size, [150., 107.]);
+    // Analyst: start/then, request/pseudocode, the model, IDA · 3, "can be asked".
+    let analyst = laid(&flow, "analyst", false);
+    assert_eq!(analyst.size, [190., 163.]);
+    assert_eq!(analyst.helper.as_ref().map(|helper| helper.label.as_str()), Some("can be asked"));
+    assert_eq!(analyst.lines[1], Line::Tools(vec![ToolChip::Server("ida".into(), Some(3))]));
+    assert_eq!(ToolChip::Server("ida".into(), Some(3)).label(), "IDA · 3");
+}
+
+#[test]
+fn a_data_input_takes_a_row_per_wire_named_after_what_it_carries() {
+    let flow = reverse();
+    let reverser = laid(&flow, "reverser", false);
+    let labels: Vec<&str> = reverser.ports.iter().filter(|slot| slot.side == Side::Left).map(|slot| slot.label.as_str()).collect();
+    assert_eq!(labels, ["", "pseudocode"], "no request (unwired), the plugged input by its name");
+    // Hovered: still no "+ input" or request; those wait for a wire being dragged.
+    let open = laid(&flow, "reverser", true);
+    let labels: Vec<&str> = open.ports.iter().filter(|slot| slot.side == Side::Left).map(|slot| slot.label.as_str()).collect();
+    assert_eq!(labels, ["", "pseudocode"]);
+    // A wire being dragged: the request is offered too.
+    let node = flow.graph.node(&NodeId::new("reverser")).unwrap();
+    let dragging = card(&CardCx { flow: &flow, graph: &flow.graph, in_team: false, reveal: true, connecting: true, lifted: None }, node);
+    let labels: Vec<&str> = dragging.ports.iter().filter(|slot| slot.side == Side::Left).map(|slot| slot.label.as_str()).collect();
+    assert_eq!(labels, ["", "request", "pseudocode", "+ input"]);
+    // The wire into it meets its own row, not the port's first.
+    let w4 = flow.graph.wire(&WireId::new("w4")).unwrap();
+    let at = open.anchor([0., 0.], &PortId::new("inputs"), Some(w4)).unwrap();
+    assert_eq!(at, [PIN_INSET, open.pins_top() + PINS_TOP + ROW_H + ROW_H / 2.]);
+    // A can-ask wire meets the footers, at the bottom of both cards.
+    let w5 = flow.graph.wire(&WireId::new("w5")).unwrap();
+    let analyst = laid(&flow, "analyst", false);
+    let asked = analyst.anchor([0., 0.], &PortId::new("task"), Some(w5)).unwrap();
+    assert!(asked[1] > analyst.size[1] - HELPER_H, "{asked:?}");
+}
+
+#[test]
+fn two_inputs_that_read_the_same_take_their_sources_last_word() {
+    let flow = flow(
+        vec![
+            node("a", [0., 0.], agent("Answer A", Some(("answer", PinType::Text)))),
+            node("b", [0., 200.], agent("Answer B", Some(("answer", PinType::Text)))),
+            node("judge", [300., 100.], agent("Judge", None)),
+        ],
+        vec![
+            wire("w1", WireKind::Results, ("a", "result"), ("judge", "inputs")),
+            wire("w2", WireKind::Results, ("b", "result"), ("judge", "inputs")),
+            wire("w3", WireKind::RunsNext, ("a", "then"), ("judge", "start")),
+            wire("w4", WireKind::RunsNext, ("b", "then"), ("judge", "start")),
+        ],
+    );
+    let judge = laid(&flow, "judge", false);
+    let labels: Vec<&str> = judge.ports.iter().filter(|slot| slot.wire.is_some()).map(|slot| slot.label.as_str()).collect();
+    assert_eq!(labels, ["answer A", "answer B"]);
+    assert_eq!(judge.tag.as_deref(), Some("waits for both"));
+}
+
+#[test]
+fn wires_going_back_run_along_a_lane_and_loops_go_over_the_top() {
+    let upper = Rect { x: 600., y: 60., w: 170., h: 150. };
+    let lower = Rect { x: 200., y: 440., w: 190., h: 160. };
+    // Enough?'s yes back down to Coder: out right, along the gap between the rows, in from the left.
+    let path = route([758., 116.], [212., 486.], upper, lower, false);
+    assert_eq!(path.label_at[1], (upper.bottom() + lower.y) / 2.);
+    let ends = (path.segments[0][0], path.segments.last().unwrap()[3]);
+    assert_eq!(ends, ([758., 116.], [212., 486.]));
+    // A loop back to a node on the same row: above both.
+    let left = Rect { x: 200., y: 56., w: 190., h: 160. };
+    let loop_back = route([758., 138.], [212., 102.], upper, left, true);
+    assert_eq!(loop_back.label_at[1], 56. - LOOP_RISE);
+    // Data going back on the same row: under both, clear of the loop.
+    let back = route([758., 160.], [212., 150.], upper, left, false);
+    assert_eq!(back.label_at[1], left.bottom() + LOOP_RISE);
+    // Forward: one S-curve.
+    assert_eq!(route([100., 10.], [300., 50.], left, upper, false).segments.len(), 1);
+}
+
+#[test]
+fn a_wire_that_doesnt_fit_says_why_and_where_it_could_go() {
+    let rows = [("changes".to_owned(), PinType::Files), ("tests passed".to_owned(), PinType::YesNo)];
+    let [why, instead] = refusal("passed", PinType::YesNo, "changes", PinType::Files, &rows).unwrap();
+    assert_eq!(why, "changes takes files. passed is yes or no.");
+    assert_eq!(instead, "Plug it into tests passed, or use a Check to choose a path.");
+    assert_eq!(refusal("passed", PinType::YesNo, "tests passed", PinType::YesNo, &rows), None);
+}
+
+#[test]
+fn text_wraps_by_words() {
+    // A check's question as its card quotes it wraps as the design does
+    // (27 characters fit; the quotes make 29).
+    assert_eq!(wrap_lines("“Complete enough to rewrite?”", 152., 5.6), 2);
+    assert_eq!(wrap_lines("Complete enough to rewrite?", 152., 5.6), 1);
+    assert_eq!(wrap_lines("short", 152., 5.6), 1);
+    assert_eq!(wrap_lines("", 152., 5.6), 1);
+}
+
+#[test]
+fn rounded_corners_keep_the_path_joined() {
+    let segments = rounded(&[[0., 0.], [40., 0.], [40., 40.], [0., 40.]], 12.);
+    for pair in segments.windows(2) {
+        assert_eq!(pair[0][3], pair[1][0]);
     }
+    assert_eq!(segments.last().unwrap()[3], [0., 40.]);
 }
 
 #[test]
-fn levels_of_detail_follow_the_zoom() {
-    assert_eq!(lod(1.), Lod::Full);
-    assert_eq!(lod(LOD_PORTS), Lod::Full);
-    // A fitted large flow (about 50 %) still shows every card's content.
-    assert_eq!(lod(0.5), Lod::Full);
-    assert_eq!(lod(0.25), Lod::Ports);
-    assert_eq!(lod(LOD_HEADER), Lod::Ports);
-    assert_eq!(lod(0.15), Lod::Header);
-}
+fn a_node_whose_server_isnt_installed_says_so_and_offers_one_that_is() {
+    let kind = NodeKind::McpTool { title: "Decompiler".into(), server: "ghidra".into(), tool: "decompile_function".into(), args: Default::default() };
+    assert_eq!(missing_server(&kind, &["ida".to_owned()]), Some("ghidra"));
+    assert_eq!(missing_server(&kind, &["ghidra".to_owned()]), None);
+    let analyst = reverse().graph.node(&NodeId::new("analyst")).unwrap().kind.clone();
+    assert_eq!(missing_server(&analyst, &[]), Some("ida"));
+    assert_eq!(missing_server(&analyst, &["ida".to_owned()]), None);
 
-#[test]
-fn zooming_keeps_the_point_under_the_pointer() {
-    let view = Viewport { pan: [40., -30.], zoom: 0.75 };
-    let anchor = [612., 377.];
-    let under = view.to_world(anchor);
-    for zoom in [0.25, 0.5, 1., 1.5, 2.] {
-        let zoomed = view.zoom_about(zoom, anchor);
-        assert!(close(zoomed.to_world(anchor), under), "{zoom}");
-        assert!(close(zoomed.to_screen(under), anchor), "{zoom}");
-    }
-    // Clamped to 25 %–200 %.
-    assert_eq!(view.zoom_about(9., anchor).zoom, MAX_ZOOM);
-    assert_eq!(view.zoom_about(0.01, anchor).zoom, MIN_ZOOM);
-    assert_eq!(view.step(true, anchor).zoom, 0.9);
-    assert_eq!(view.step(false, anchor).zoom, 0.67);
-}
+    // A tool of the same name wins; else one starting with the same word.
+    let ida = |tools: &[&str]| ("ida".to_owned(), tools.iter().map(|tool| (*tool).to_owned()).collect::<Vec<_>>());
+    let tools = vec![("ghidra".to_owned(), vec!["decompile_function".to_owned()]), ida(&["list_funcs", "decompile"])];
+    assert_eq!(instead(&kind, &tools), Some(("ida".to_owned(), "decompile".to_owned())));
+    let exact = vec![ida(&["decompile"]), ("r2".to_owned(), vec!["decompile_function".to_owned()])];
+    assert_eq!(instead(&kind, &exact), Some(("r2".to_owned(), "decompile_function".to_owned())));
+    assert_eq!(instead(&kind, &[ida(&["list_funcs"])]), None);
+    // An agent with every Ghidra tool is offered IDA for what its purpose says ("decompiles").
+    let decompiler = NodeKind::Agent(AgentNode {
+        role: "Decompiler".into(),
+        purpose: "Decompiles in Ghidra and returns pseudocode".into(),
+        tools: ToolGrants { mcp: McpGrants::Some(BTreeMap::from([("ghidra".to_owned(), McpGrant::All)])), ..ToolGrants::default() },
+        ..AgentNode::default()
+    });
+    assert_eq!(instead(&decompiler, &tools[1..]), Some(("ida".to_owned(), String::new())));
+    assert_eq!(instead(&decompiler, &[ida(&["list_funcs"])]), None);
 
-#[test]
-fn fitting_centres_the_graph_and_never_zooms_past_100() {
-    let world = Rect { x: 100., y: 50., w: 400., h: 200. };
-    let fit = Viewport::fit(world, [1000., 800.]);
-    assert_eq!(fit.zoom, 1.);
-    assert!(close(fit.to_screen(world.center()), [500., 400.]));
-    let big = Rect { x: 0., y: 0., w: 3000., h: 1000. };
-    let fit = Viewport::fit(big, [1000., 800.]);
-    assert!((fit.zoom - (1000. - 2. * FIT_MARGIN) / 3000.).abs() < 1e-4);
-    let visible = fit.visible([1000., 800.]);
-    assert!(visible.x <= 0. && visible.right() >= 3000.);
-    // Never below 25 %.
-    assert_eq!(Viewport::fit(Rect { w: 9000., ..big }, [1000., 800.]).zoom, MIN_ZOOM);
-}
-
-#[test]
-fn model_labels_drop_provider_and_effort() {
-    assert_eq!(model_label("anthropic/claude-opus-5-5"), "claude-opus-5-5");
-    assert_eq!(model_label("openai/gpt-6-astra:high"), "gpt-6-astra");
-    assert_eq!(model_label("@worker"), "@worker");
-    assert_eq!(model_label("@lead:xhigh"), "@lead");
-    assert_eq!(model_label(""), "parent's model");
-    assert_eq!(model_label("ollama/qwen3:30b"), "qwen3:30b");
-}
-
-#[test]
-fn snapping_rounds_to_the_move_grid() {
-    assert_eq!(snap([13., 3.]), [16., 0.]);
-    assert_eq!(snap([-5., 4.1]), [-8., 8.]);
+    // A turned-off node's body is only the note and its buttons.
+    let flow = flow(vec![node("dec", [0., 0.], kind)], Vec::new());
+    let mut card = laid(&flow, "dec", false);
+    add_turned_off(&mut card, "ghidra", Some("ida"));
+    let line = Line::TurnedOff { text: "Turned off: the Ghidra MCP server isn't installed.".into(), instead: Some("IDA".into()) };
+    let inner = card.size[0] - 2. * BODY_X;
+    // (+1, as `card` sizes every card.)
+    assert_eq!(card.size[1], card.body_top() + BODY_TOP + line.height(inner) + BODY_BOTTOM + 1.);
+    assert_eq!(card.lines, vec![line]);
 }

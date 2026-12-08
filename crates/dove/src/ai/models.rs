@@ -99,6 +99,8 @@ pub fn choice(id: &str, cx: &App) -> Option<ModelChoice> {
 #[derive(Default)]
 pub struct Roles {
     pub list: Vec<RoleInfo>,
+    /// `roles` as the config sets them, any name (`ask` too).
+    pub configured: std::collections::HashMap<String, String>,
     loading: Option<Task<()>>,
 }
 
@@ -114,12 +116,13 @@ pub fn roles(cx: &mut App) -> Vec<RoleInfo> {
 
 /// Read the roles again (a role was set, a provider connected).
 pub fn reload_roles(cx: &mut App) {
-    let read = cx.background_executor().spawn(async { dove_agents::native::roles().unwrap_or_default() });
+    let read = cx.background_executor().spawn(async { (dove_agents::native::roles().unwrap_or_default(), read_configured()) });
     let task = cx.spawn(async move |cx| {
-        let list = read.await;
+        let (list, configured) = read.await;
         cx.update(|cx| {
             let roles = cx.default_global::<Roles>();
             roles.list = list;
+            roles.configured = configured;
             roles.loading = None;
             cx.refresh_windows();
         });
@@ -134,6 +137,24 @@ pub fn role_model(role: &str, cx: &mut App) -> Option<Arc<str>> {
         .find(|info| info.role == role)
         .and_then(|info| info.model)
         .map(|model| Arc::from(format!("{}/{}", model.provider, model.id)))
+}
+
+/// The model set for a role the runtime doesn't list itself (`ask`, Ask
+/// AI's), as `roles.<role>` in its config holds it.
+pub fn configured_role(role: &str, cx: &mut App) -> Option<String> {
+    roles(cx);
+    cx.global::<Roles>().configured.get(role).cloned()
+}
+
+/// `roles` of the runtime's `config.json`: every role's selector.
+fn read_configured() -> std::collections::HashMap<String, String> {
+    let Some(dir) = dove_agents::native::agent_dir() else { return Default::default() };
+    let config: Value = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+    config
+        .get("roles")
+        .and_then(Value::as_object)
+        .map(|roles| roles.iter().filter_map(|(role, model)| Some((role.clone(), model.as_str()?.to_string()))).collect())
+        .unwrap_or_default()
 }
 
 /// Run `roles` on `model` (`None`: back to their default), then read the

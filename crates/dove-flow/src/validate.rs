@@ -1,4 +1,4 @@
-//! Structural rules (F01–F18, W01–W07 of the design): pure and fast, run on
+//! Structural rules (F01–F18, W01–W04, W06, W07 of the design): pure and fast, run on
 //! every edit. The models' rules (C01, C02, C06: a node's model is in the
 //! list, signed in, thinks as hard as asked) run against an injected
 //! [`ModelAvailability`] ([`check_models`], [`validate_with`]); the MCP
@@ -21,8 +21,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::{
     model::{
-        AgentNode, Builtin, Destination, Effort, Flow, Graph, Node, NodeId, NodeKind, PrCommentFilter, Schedule, Swarm, SwarmId,
-        Wire, WireId, WireKind,
+        AgentNode, Builtin, Destination, Effort, Flow, Graph, Node, NodeId, NodeKind, PortRef, PrCommentFilter, Schedule, Swarm,
+        SwarmId, Wire, WireId, WireKind,
     },
     ports::{self, Port, PortType},
 };
@@ -363,12 +363,16 @@ pub fn activates(kind: &NodeKind, port: &str) -> bool {
         NodeKind::LoopUntil { .. } => port == "start",
         NodeKind::AskMeFirst { .. } => port == "ask",
         NodeKind::RunCommand { .. } | NodeKind::Commit { .. } | NodeKind::McpTool { .. } => port == "run",
+        NodeKind::OpenPullRequest { .. } => port == "open",
         NodeKind::WaitForAll { .. } | NodeKind::SwarmOutput { .. } | NodeKind::ReportToYou(_) => true,
         NodeKind::SwarmInput
         | NodeKind::OnPrompt
         | NodeKind::OnPrComment { .. }
         | NodeKind::OnFileSave { .. }
-        | NodeKind::OnSchedule { .. } => false,
+        | NodeKind::OnSchedule { .. }
+        | NodeKind::OnMerge { .. }
+        | NodeKind::OnIssue { .. }
+        | NodeKind::OnPullRequest { .. } => false,
     }
 }
 
@@ -412,6 +416,11 @@ fn gives(kind: WireKind) -> &'static str {
 
 /// A node as the problems name it: an agent's role, a tool's title, a
 /// swarm's name, else its kind.
+/// What a node is called: its own name when it has one, else [`node_label`].
+pub fn node_title(node: &Node, swarms: &BTreeMap<SwarmId, Swarm>) -> String {
+    if node.name.trim().is_empty() { node_label(&node.kind, swarms) } else { node.name.trim().to_owned() }
+}
+
 pub fn node_label(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> String {
     let or = |text: &str, fallback: &str| if text.trim().is_empty() { fallback.to_owned() } else { text.trim().to_owned() };
     match kind {
@@ -429,6 +438,7 @@ pub fn node_label(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> String 
         NodeKind::RunTests { title, .. } => or(title, "Run tests"),
         NodeKind::Build { title, .. } => or(title, "Build"),
         NodeKind::Commit { .. } => "Commit".to_owned(),
+        NodeKind::OpenPullRequest { .. } => "Open a pull request".to_owned(),
         NodeKind::McpTool { title, server, tool, .. } => {
             if title.trim().is_empty() && !server.trim().is_empty() {
                 format!("{} · {}", server_name(server), tool.trim())
@@ -440,6 +450,9 @@ pub fn node_label(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> String 
         NodeKind::OnPrComment { .. } => "On PR comment".to_owned(),
         NodeKind::OnFileSave { .. } => "On file save".to_owned(),
         NodeKind::OnSchedule { .. } => "On schedule".to_owned(),
+        NodeKind::OnMerge { .. } => "On merge".to_owned(),
+        NodeKind::OnIssue { .. } => "On issue".to_owned(),
+        NodeKind::OnPullRequest { .. } => "On PR".to_owned(),
         NodeKind::ReportToYou(_) => "Report to you".to_owned(),
     }
 }
@@ -555,11 +568,11 @@ fn flow_rules(flow: &Flow, top: &Scope, problems: &mut Vec<Problem>) {
     }
     if let Some(prompt) = prompts.first() {
         let front = front(top, &prompt.id);
-        if front.len() > 1 {
+        if front.len() > 1 && !waits_for_all(top, &front) {
             let mut at = vec![top.node_target(&prompt.id)];
             at.extend(front.iter().map(|node| top.node_target(&node.id)));
             let message = format!(
-                "On prompt starts {} agents; only one can answer you. Put a Parallel before them.",
+                "On prompt starts {} agents and nothing waits for them all; only one can answer you. Start them from one then pin and wire their thens into one node.",
                 count(front.len())
             );
             problems.push(error("F14", at, message));
@@ -581,8 +594,19 @@ fn flow_rules(flow: &Flow, top: &Scope, problems: &mut Vec<Problem>) {
     }
 }
 
+/// The agents `front` all start from one `then` pin ("At the same time")
+/// and one node's input gets each one's `then`: the run goes on there once
+/// all of them are done ("waits for both"), so one answer comes back. The
+/// conductor joins exactly these (`run.rs` `all_arrived`).
+fn waits_for_all(scope: &Scope, front: &[&Node]) -> bool {
+    let then = |link: &&Link| link.kind() == WireKind::RunsNext && link.wire.retry.is_none() && link.wire.from.port.as_str() == "then";
+    let all_from = |pin: &PortRef| front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.from == *pin && link.to.id == node.id));
+    let all_into = |pin: &PortRef| front.iter().all(|node| scope.links.iter().filter(then).any(|link| link.wire.to == *pin && link.from.id == node.id));
+    scope.links.iter().filter(then).any(|link| all_from(&link.wire.from)) && scope.links.iter().filter(then).any(|link| all_into(&link.wire.to))
+}
+
 // ---------------------------------------------------------------------------
-// One graph (F03, F04–F10, F16–F18, W01, W05)
+// One graph (F03, F04–F10, F16–F18, W01)
 
 fn graph_rules(scope: &Scope, problems: &mut Vec<Problem>) {
     problems.extend(scope.broken.iter().cloned());
@@ -615,7 +639,6 @@ fn graph_rules(scope: &Scope, problems: &mut Vec<Problem>) {
             dead_ends(scope, node, problems);
         }
     }
-    talk_rules(scope, &reached, problems);
 }
 
 /// F06: runs-next circles that don't go through Loop until or a retry.
@@ -895,6 +918,8 @@ fn mcp_missing(server: &str, tool: &str, args: &serde_json::Map<String, serde_js
 fn dead_ends(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
     let title = scope.label(&node.id);
     let ends: Vec<(&str, String)> = match &node.kind {
+        // A test or build node whose `then` is wired goes on either way.
+        NodeKind::RunTests { .. } | NodeKind::Build { .. } if scope.outgoing(&node.id, "then").next().is_some() => Vec::new(),
         NodeKind::RunTests { .. } => vec![("yes", "when tests pass".into()), ("no", "when tests fail".into())],
         NodeKind::Build { .. } => vec![("yes", "when the build passes".into()), ("no", "when the build fails".into())],
         NodeKind::Branch { .. } => vec![("yes", "when the branch says yes".into()), ("no", "when the branch says no".into())],
@@ -907,28 +932,6 @@ fn dead_ends(scope: &Scope, node: &Node, problems: &mut Vec<Problem>) {
         if scope.outgoing(&node.id, port).next().is_none() {
             let message = format!("‘{port}’ goes nowhere: {when}, the run ends there.");
             problems.push(warning("W01", vec![scope.node_target(&node.id)], message));
-        }
-    }
-}
-
-/// W05: can-talk between nodes of which one only runs after the other is done.
-fn talk_rules(scope: &Scope, reached: &HashSet<&NodeId>, problems: &mut Vec<Problem>) {
-    for link in scope.links.iter().filter(|link| link.kind() == WireKind::CanTalk && link.from.id != link.to.id) {
-        let (a, b) = (&link.from.id, &link.to.id);
-        if !reached.contains(a) || !reached.contains(b) {
-            continue;
-        }
-        let after = |first: &NodeId, second: &NodeId| {
-            // Copies of a delegated node finish one by one: a later copy
-            // may still run while an earlier one's continuation does.
-            let staggered = !scope.delegators(first).is_empty()
-                && scope.graph.node(first).and_then(|node| node.kind.agent()).is_some_and(|agent| agent.limits.copies > 1);
-            !staggered && !scope.reach(Some((first, "then"))).contains(second)
-        };
-        if after(a, b) || after(b, a) {
-            let message = format!("{} and {} never run together, so they can't talk.", scope.label(a), scope.label(b));
-            let at = vec![scope.wire_target(&link.wire.id), scope.node_target(a), scope.node_target(b)];
-            problems.push(warning("W05", at, message));
         }
     }
 }

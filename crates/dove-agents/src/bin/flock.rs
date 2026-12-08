@@ -1397,6 +1397,7 @@ mod tests {
             title: "[Base64] $ cargo test".into(),
             detail: None,
             tool: None,
+            request: None,
             options: options
                 .iter()
                 .map(|(id, kind)| dove_agents::model::ApprovalOption { id: (*id).into(), label: format!("{id} label"), kind: *kind })

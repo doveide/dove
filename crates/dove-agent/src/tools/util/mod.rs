@@ -2,6 +2,7 @@
 //! path handling, text-file conventions and truncation.
 
 mod paths;
+mod recycle;
 mod text;
 
 #[cfg(test)]
@@ -10,6 +11,7 @@ mod tests;
 use dove_llm::{Content, Json};
 
 pub use paths::{canonical_key, display_path, home_dir, lexical_normalize, resolve_path, resolve_path_in, slash};
+pub use recycle::recycle;
 pub use text::{
     TextFile, format_bytes, io_message, json_quote, normalize_to_lf, read_bytes, read_text_file, rename_over, replace_file, split_lines,
     temp_beside, truncate_bytes,

@@ -1,8 +1,9 @@
 //! The find bar ("Editor · more interactions", Find (Ctrl F)): a raised card
 //! at the code's top right with the query field and its Aa, W and .*
 //! options, "1 of 8", previous and next, "By meaning" and close. Matches
-//! are lit in the code (the current one brighter) and marked on the
-//! scrollbar. The chevron at the left opens the Replace row (Ctrl H).
+//! are lit in the code (the current one brighter, its line tinted) and
+//! marked on the scrollbar. The chevron at the left opens the Replace row
+//! (Ctrl H).
 //!
 //! By meaning: the query is a description; AI turns it into searches (the
 //! sidebar's, `sidebar::find`), and what they find in this file are the
@@ -13,8 +14,8 @@ use std::ops::Range;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _,
-    input::{Input, InputEvent, InputState, OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane,
-        RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _},
+    input::{Input, InputEvent, InputState, LineBackground, LineBackgroundCollection, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+        OverviewRulerLane, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt as _},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -52,6 +53,8 @@ pub(super) struct FindBar {
     /// Why the query matches nothing it could (a bad pattern, AI failing).
     error: Option<SharedString>,
     marks: RangeDecorationCollection,
+    /// The current match's line, tinted.
+    line: LineBackgroundCollection,
     ruler: OverviewRulerDecorationCollection,
     /// By meaning is picked: the query is a description.
     by_meaning: bool,
@@ -69,9 +72,10 @@ impl FilePanel {
         if self.find.is_none() {
             let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
             let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace"));
-            let (marks, ruler) = self.editor.update(cx, |editor, cx| {
+            let (marks, line, ruler) = self.editor.update(cx, |editor, cx| {
                 (
                     editor.create_range_decorations_collection(Vec::new(), cx),
+                    editor.create_line_backgrounds_collection(Vec::new(), cx),
                     editor.create_overview_ruler_decorations_collection(Vec::new(), cx),
                 )
             });
@@ -111,6 +115,7 @@ impl FilePanel {
                 current: None,
                 error: None,
                 marks,
+                line,
                 ruler,
                 by_meaning: false,
                 _subscriptions: subscriptions,
@@ -138,6 +143,7 @@ impl FilePanel {
         self.find_open = false;
         if let Some(find) = &mut self.find {
             find.marks.set(Vec::new(), cx);
+            find.line.set(Vec::new(), cx);
             find.ruler.set(Vec::new(), cx);
             find.meaning = Meaning::Off;
         }
@@ -172,8 +178,8 @@ impl FilePanel {
         self.show_find_marks(cx);
     }
 
-    /// Light the matches, the current one brighter, and mark them on the
-    /// scrollbar.
+    /// Light the matches, the current one brighter and its line tinted,
+    /// and mark them on the scrollbar.
     fn show_find_marks(&mut self, cx: &mut Context<Self>) {
         let t = tokens(cx);
         let Some(find) = &self.find else { return };
@@ -189,12 +195,18 @@ impl FilePanel {
                     .with_color(with_alpha(t.yellow, alpha))
             })
             .collect();
+        let line = find.current.and_then(|ix| find.matches.get(ix)).map(|range| {
+            let rope = self.editor.read(cx).text();
+            let row = rope.offset_to_point(range.start).row;
+            LineBackground::new(rope.line_start_offset(row)..rope.line_end_offset(row).max(range.end), with_alpha(t.yellow, 0x1f))
+        });
         let ruler = find
             .matches
             .iter()
             .map(|range| OverviewRulerDecoration::new(range.clone()).with_lane(OverviewRulerLane::Full).with_color(t.yellow))
             .collect();
         find.marks.set(marks, cx);
+        find.line.set(line.into_iter().collect(), cx);
         find.ruler.set(ruler, cx);
         cx.notify();
     }
@@ -339,6 +351,13 @@ impl FilePanel {
                 .child(Icon::new(icon).size(px(size)).text_color(if enabled { t.text_secondary } else { t.text_faint }))
         };
         let has_matches = !find.matches.is_empty();
+        // With the replace row the bar is 164414's: 400 wide, 28px fields,
+        // arrows and close in 22px boxes, and no By meaning (meaning
+        // matches aren't text to swap).
+        let replacing = find.replacing;
+        let boxed = |id: &'static str, icon: IconName, size: f32, enabled: bool| {
+            if replacing { icon_button(id, icon, size, enabled).size(px(22.)).rounded(px(5.)) } else { icon_button(id, icon, size, enabled) }
+        };
         let main = h_row()
             .gap(px(6.))
             .child(
@@ -356,8 +375,8 @@ impl FilePanel {
             )
             .child(
                 h_row()
-                    .w(px(200.))
-                    .h(px(26.))
+                    .when(replacing, |this| this.flex_1().min_w_0().h(px(28.)))
+                    .when(!replacing, |this| this.w(px(200.)).h(px(26.)))
                     .pl(px(8.))
                     .pr(px(4.))
                     .gap(px(4.))
@@ -393,52 +412,57 @@ impl FilePanel {
                     .text_color(if erred { t.red } else { t.text_secondary })
                     .child(count),
             )
-            .child(icon_button("find-prev", IconName::ChevronUp, 11., has_matches).on_click(
+            .child(boxed("find-prev", if replacing { IconName::ArrowUp } else { IconName::ChevronUp }, if replacing { 14. } else { 11. }, has_matches).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(-1, window, cx)),
             ))
-            .child(icon_button("find-next", IconName::ArrowDown, 12., has_matches).on_click(
+            .child(boxed("find-next", IconName::ArrowDown, 12., has_matches).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.step_find(1, window, cx)),
             ))
-            .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
-            .child(
-                h_row()
-                    .id("find-by-meaning")
-                    .gap(px(4.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .when(meaning, |this| this.bg(with_alpha(t.purple, 0x1f)))
-                    .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
-                    .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-                    .child(div().text_size(px(12.)).text_color(t.purple).whitespace_nowrap().child("By meaning"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_meaning(cx))),
-            )
-            .child(icon_button("find-close", IconName::X, 16., true).on_click(
+            .when(!replacing, |this| {
+                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))).child(
+                    h_row()
+                        .id("find-by-meaning")
+                        .gap(px(4.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .when(meaning, |this| this.bg(with_alpha(t.purple, 0x1f)))
+                        .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
+                        .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                        .child(div().text_size(px(12.)).text_color(t.purple).whitespace_nowrap().child("By meaning"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_meaning(cx))),
+                )
+            })
+            .child(boxed("find-close", IconName::X, 16., true).on_click(
                 cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)),
             ));
+        let replace_focused = find.replace.read(cx).focus_handle(cx).is_focused(window);
+        let total = find.matches.len();
         let replace_row = find.replacing.then(|| {
             h_row()
+                .w_full()
                 .gap(px(6.))
-                .pl(px(18.))
+                .pl(px(20.))
                 .child(
                     h_row()
-                        .w(px(200.))
-                        .h(px(26.))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.))
                         .pl(px(8.))
                         .pr(px(4.))
                         .rounded(px(6.))
                         .bg(t.input_bg)
-                        .border_1()
-                        .border_color(t.veil(0x14))
+                        .border(px(if replace_focused { 1.5 } else { 1. }))
+                        .border_color(if replace_focused { t.blue } else { t.veil(0x1a) })
                         .child(
                             div().flex_1().min_w_0().child(
                                 Input::new(&find.replace).small().appearance(false).px_0().text_size(px(12.5)).placeholder_color(t.text_faint),
                             ),
                         ),
                 )
-                .child(text_button("find-replace-one", "Replace", has_matches, &t).on_click(
+                .child(outline_button("find-replace-one", "Replace".into(), has_matches, &t).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.replace_current(window, cx)),
                 ))
-                .child(text_button("find-replace-all", "All", has_matches, &t).on_click(
+                .child(outline_button("find-replace-all", if total > 0 { format!("All {total}").into() } else { "All".into() }, has_matches, &t).on_click(
                     cx.listener(|this, _: &ClickEvent, window, cx| this.replace_all(window, cx)),
                 ))
         });
@@ -451,14 +475,13 @@ impl FilePanel {
                 .occlude()
                 .flex()
                 .flex_col()
-                .gap(px(5.))
-                .py(px(5.))
-                .px(px(6.))
+                .when(replacing, |this| this.w(px(400.)).gap(px(6.)).p(px(8.)))
+                .when(!replacing, |this| this.gap(px(5.)).py(px(5.)).px(px(6.)))
                 .bg(t.raised_bg)
                 .border_1()
                 .border_color(t.veil(0x1f))
                 .rounded(px(9.))
-                .shadow(vec![Tokens::drop_shadow(&t, 8., 20., 0x80)])
+                .shadow(vec![Tokens::drop_shadow(&t, 8., 20., if replacing { 0xa0 } else { 0x80 })])
                 .font_family(t.ui_font.clone())
                 .on_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| this.close_find(window, cx)))
                 .child(main)
@@ -502,18 +525,23 @@ fn option(id: &'static str, label: &'static str, on: bool, t: &Tokens) -> Statef
         .child(label)
 }
 
-fn text_button(id: &'static str, label: &'static str, enabled: bool, t: &Tokens) -> Stateful<Div> {
+/// The replace row's outlined buttons ("Replace", "All 8"): 23px, padded 3/10.
+fn outline_button(id: &'static str, label: SharedString, enabled: bool, t: &Tokens) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
-        .px(px(6.))
-        .h(px(22.))
+        .py(px(3.))
+        .px(px(10.))
         .flex()
         .items_center()
-        .rounded(px(5.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(t.veil(0x24))
         .text_size(px(12.))
-        .text_color(if enabled { t.text_secondary } else { t.text_faint })
-        .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d)).text_color(t.text)))
+        .line_height(px(15.))
+        .text_color(if enabled { t.text } else { t.text_faint })
+        .whitespace_nowrap()
+        .when(enabled, |this| this.cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
         .child(label)
 }
 

@@ -470,6 +470,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // dove patch (inline hint): with an AI suggestion showing, Ctrl →
+        // takes its next word instead of moving.
+        if M::accept_inline_completion_word(self, window, cx) {
+            return;
+        }
         self.move_all_cursors(
             |s, sel| {
                 let offset = s.next_end_of_word_at(sel.cursor_offset());

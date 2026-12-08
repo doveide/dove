@@ -166,12 +166,13 @@ fn reverse_engineering() -> Flow {
         name: "Reverse engineering".into(),
         summary: "IDA agent + summarizer swarm, C++ agent with a test loop".into(),
         rev: 0,
-        limits: FlowLimits { budget: Some(10.0), max_agents: 16, max_depth: 2 },
+        limits: FlowLimits { budget: Some(10.0), max_agents: 16, max_depth: 2, on_budget: Default::default() },
         talk: TalkMode::Wired,
-        graph: Graph { nodes, wires: wires.0 },
+        graph: Graph { comments: Vec::new(), nodes, wires: wires.0 },
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 
@@ -274,7 +275,7 @@ fn research_build() -> Flow {
         wires.add(WireKind::Results, "s3.result", "s5.findings");
         wires.add(WireKind::Results, "s4.result", "s5.findings");
         wires.add(WireKind::RunsNext, "s2.then", "s5.done");
-        Swarm { name: "Research swarm".into(), graph: Graph { nodes, wires: wires.0 } }
+        Swarm { name: "Research swarm".into(), graph: Graph { comments: Vec::new(), nodes, wires: wires.0 }, ..Swarm::default() }
     };
     let build = {
         let nodes = vec![
@@ -320,19 +321,20 @@ fn research_build() -> Flow {
         wires.add(WireKind::HandsWorkTo, "b2.hands", "b4.task");
         wires.add(WireKind::Results, "b2.result", "b5.result");
         wires.add(WireKind::RunsNext, "b2.then", "b5.done");
-        Swarm { name: "Build swarm".into(), graph: Graph { nodes, wires: wires.0 } }
+        Swarm { name: "Build swarm".into(), graph: Graph { comments: Vec::new(), nodes, wires: wires.0 }, ..Swarm::default() }
     };
     Flow {
         id: FlowId::default(),
         name: "Research + build".into(),
         summary: "Two swarms: researchers feed a build team; a synthesizer merges both.".into(),
         rev: 0,
-        limits: FlowLimits { budget: Some(10.0), max_agents: 16, max_depth: 2 },
+        limits: FlowLimits { budget: Some(10.0), max_agents: 16, max_depth: 2, on_budget: Default::default() },
         talk: TalkMode::Wired,
-        graph: Graph { nodes, wires: wires.0 },
+        graph: Graph { comments: Vec::new(), nodes, wires: wires.0 },
         swarms: BTreeMap::from([(SwarmId::new("research"), research), (SwarmId::new("build"), build)]),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 
@@ -412,12 +414,13 @@ fn web_app_team() -> Flow {
         name: "Web app team".into(),
         summary: "Lead → server, web and tests agents → reviewer".into(),
         rev: 0,
-        limits: FlowLimits { budget: Some(10.0), max_agents: 16, max_depth: 2 },
+        limits: FlowLimits { budget: Some(10.0), max_agents: 16, max_depth: 2, on_budget: Default::default() },
         talk: TalkMode::Wired,
-        graph: Graph { nodes, wires: wires.0 },
+        graph: Graph { comments: Vec::new(), nodes, wires: wires.0 },
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 
@@ -469,12 +472,13 @@ fn solo_reviewer() -> Flow {
         name: "Solo + reviewer".into(),
         summary: "One agent, a second model reviews every change".into(),
         rev: 0,
-        limits: FlowLimits { budget: Some(5.0), max_agents: 2, max_depth: 1 },
+        limits: FlowLimits { budget: Some(5.0), max_agents: 2, max_depth: 1, on_budget: Default::default() },
         talk: TalkMode::Wired,
-        graph: Graph { nodes, wires: wires.0 },
+        graph: Graph { comments: Vec::new(), nodes, wires: wires.0 },
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 
@@ -503,17 +507,18 @@ fn blank() -> Flow {
         rev: 0,
         limits: FlowLimits::default(),
         talk: TalkMode::Wired,
-        graph: Graph { nodes, wires: wires.0 },
+        graph: Graph { comments: Vec::new(), nodes, wires: wires.0 },
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 
 // Building blocks.
 
 fn node(id: &str, at: [f32; 2], kind: NodeKind) -> Node {
-    Node { id: NodeId::new(id), at, kind }
+    Node { name: String::new(), color: None, off: false, id: NodeId::new(id), at, kind }
 }
 
 /// An agent with no tools beyond the always-on ones, one copy.
@@ -569,7 +574,7 @@ impl Wires {
 
     fn push(&mut self, kind: WireKind, from: &str, to: &str, retry: Option<u8>) {
         let id = WireId::new(format!("{}{}", self.1, self.0.len() + 1));
-        self.0.push(Wire { id, kind, from: port(from), to: port(to), retry });
+        self.0.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id, kind, from: port(from), to: port(to), retry });
     }
 }
 

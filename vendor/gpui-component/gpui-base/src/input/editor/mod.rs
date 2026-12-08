@@ -107,6 +107,15 @@ impl InputModeKind for EditorMode {
         state.accept_inline_completion(window, cx)
     }
 
+    // dove patch (inline hint)
+    fn accept_inline_completion_word(
+        state: &mut InputBaseState<Self>,
+        window: &mut Window,
+        cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) -> bool {
+        state.accept_inline_completion_word(window, cx)
+    }
+
     fn has_inline_completion(state: &InputBaseState<Self>) -> bool {
         state.has_inline_completion()
     }
@@ -154,6 +163,15 @@ impl InputModeKind for EditorMode {
         cx: &mut gpui::Context<InputBaseState<Self>>,
     ) {
         state.handle_completion_trigger(range, text, window, cx);
+    }
+
+    // dove patch (inline hint): a fresh line asks for an inline suggestion.
+    fn on_line_break(
+        state: &mut InputBaseState<Self>,
+        window: &mut Window,
+        cx: &mut gpui::Context<InputBaseState<Self>>,
+    ) {
+        state.schedule_inline_completion(window, cx);
     }
 
     // dove patch (completion)

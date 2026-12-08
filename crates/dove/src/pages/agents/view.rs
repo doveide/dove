@@ -9,16 +9,19 @@ use gpui_kit::*;
 
 use super::{AgentsPage, OpenTask, Popup, TASK_WIDTH, board::{self, Day}, card::Card};
 use crate::{
-    kit::{Btn, IconBtn, section_label},
+    kit::{Btn, Control as _, IconBtn, section_label},
     tasks::{self, Column},
     theme::tokens,
 };
 
 impl AgentsPage {
-    /// "Tasks | Flows  in dove · 5 agents working" and the search.
+    /// "Tasks | Flows  in dove · 5 agents working" and the search; a
+    /// narrow window ("Agents board at 1024") drops the project, narrows
+    /// the search and starts tasks from "New task" instead of the composer.
     /// `total` tasks, `found` of them by the search.
     pub(super) fn render_header(&self, total: usize, found: usize, loading: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
+        let narrow = crate::narrow::Fit::of(window).board_tabs;
         let project = self.deps.project.read(cx).name();
         let (working, needs) = tasks::counts(cx);
         let state = if loading {
@@ -46,11 +49,11 @@ impl AgentsPage {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(7.))
-            .w(px(240.))
-            .h(px(28.))
-            .pl(px(10.))
-            .pr(px(if searching { 8. } else { 10. }))
+            .gap(px(if narrow { 6. } else { 7. }))
+            .w(px(if narrow && !focused && !searching { 112. } else { 240. }))
+            .h(px(if narrow { 25. } else { 28. }))
+            .pl(px(if narrow { 9. } else { 10. }))
+            .pr(px(if searching { 8. } else if narrow { 9. } else { 10. }))
             .rounded(px(7.))
             .map(|this| {
                 if focused {
@@ -60,17 +63,36 @@ impl AgentsPage {
                 }
             })
             .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(12.5))))
-            .child(div().flex_none().text_size(px(11.5)).text_color(if searching { t.text_muted } else { t.text_faint }).child(count))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().py_0().text_size(px(if narrow { 12. } else { 12.5 }))))
+            .when(!narrow || searching, |this| {
+                this.child(div().flex_none().text_size(px(11.5)).text_color(if searching { t.text_muted } else { t.text_faint }).child(count))
+            })
             .when(searching, |this| {
                 this.child(
                     IconBtn::new("clear-search", IconName::X)
+                        .name("Clear search")
                         .size(16., 16.)
                         .radius(4.)
                         .color(t.text_muted)
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
             });
+        if narrow {
+            return div()
+                .flex()
+                .flex_none()
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .pt(px(10.))
+                .px(px(16.))
+                .child(crate::pages::flows::tasks_flows_switch(false, &t))
+                .child(div().text_size(px(12.)).text_color(t.text_muted).whitespace_nowrap().child(state))
+                .child(div().flex_1())
+                .child(search)
+                .child(Btn::new("narrow-new-task", "New task").primary().tall().icon(IconName::Plus).on_click(cx.listener(|this, _, window, cx| this.compose(window, cx))))
+                .into_any_element();
+        }
         div()
             .flex()
             .flex_none()
@@ -83,45 +105,7 @@ impl AgentsPage {
             .bg(t.chrome_bg)
             .border_b_1()
             .border_color(t.veil(0x0f))
-            .child(
-                // Tasks is this board; Flows opens where flows are edited.
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(2.))
-                    .p(px(2.))
-                    .rounded(px(8.))
-                    .bg(t.veil(0x0f))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(24.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .bg(t.veil(0x24))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child("Tasks"),
-                    )
-                    .child(
-                        div()
-                            .id("show-flows")
-                            .flex()
-                            .items_center()
-                            .h(px(24.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .text_size(px(13.))
-                            .text_color(t.text_secondary)
-                            .cursor_pointer()
-                            .hover(|this| this.bg(t.veil(0x0d)))
-                            .on_click(|_, window, cx| crate::panes::agents_panel::flow_pick::open_flows(window, cx))
-                            .child("Flows"),
-                    ),
-            )
+            .child(crate::pages::flows::tasks_flows_switch(false, &t))
             .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child(format!("in {project} · {state}")))
             .child(div().flex_1())
             .child(search)
@@ -148,11 +132,19 @@ impl AgentsPage {
                 models.iter().find(|info| info.provider.as_deref().is_some_and(crate::ai::is_local_provider)).map(|info| info.id.clone())
             })
             .or_else(|| tasks::model_choices(cx).into_iter().find(|choice| crate::ai::is_local_provider(&choice.provider)).map(|choice| choice.id));
-        let spend = crate::ai::month_spend(cx).unwrap_or(0.);
-        let title = match crate::ai::budget(cx).filter(|budget| spend >= *budget) {
-            Some(budget) => format!("You've reached your {} budget for this month", board::dollars(budget)),
-            None => "You've reached your budget for this month".to_string(),
+        let over_task = held.iter().find_map(|session| {
+            let id = session.entity_id();
+            crate::spending::limit_of(id, cx).filter(|_| crate::spending::task_over(id, session.read(cx).usage().cost_usd, cx))
+        });
+        let (title, ends) = match (crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)), over_task) {
+            (Some(limit), _) => (format!("You've reached today's {} limit", board::dollars(limit)), "the day ends"),
+            (None, Some(limit)) => (format!("A task reached its {} limit", board::dollars(limit)), "you let it go on"),
+            (None, None) => ("You've reached a provider's budget for this month".to_string(), "the month ends"),
         };
+        // Today's limit: sheet 151912's banner, with the tasks it paused.
+        if let Some(limit) = crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)) {
+            return Some(crate::flow_runs::trouble::today_banner(limit, &held, cx));
+        }
         let first = held.first().cloned();
         Some(
             div()
@@ -179,15 +171,16 @@ impl AgentsPage {
                             div()
                                 .text_size(px(12.))
                                 .text_color(t.text_secondary)
-                                .child("You set it in Settings. Agents are paused until you raise it, switch to a local model, or the month ends."),
+                                .child(format!("You set it in Settings › Spending. Agents are paused until you raise it, switch to a local model, or {ends}.")),
                         ),
                 )
                 .child(div().flex_1())
-                .child(Btn::new("raise-budget", "Raise the budget").primary().on_click(|_, window, cx| {
-                    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
-                    window.defer(cx, move |window, cx| {
-                        workspace.update(cx, |workspace, cx| workspace.open_settings_at(crate::settings::registry::Page::Ai, Some("ai.spend"), window, cx));
-                    });
+                .child(Btn::new("raise-budget", if crate::spending::daily_reached(cx) { "Raise for today" } else { "Raise the budget" }).primary().on_click(|_, window, cx| {
+                    if crate::spending::daily_reached(cx) {
+                        crate::spending::raise_for_today(cx);
+                    } else {
+                        crate::spending::page::open(window, cx);
+                    }
                 }))
                 .when_some(local, |this, local| {
                     let held = held.clone();
@@ -204,6 +197,7 @@ impl AgentsPage {
                     this.child(
                         div()
                             .id("pick-cheaper")
+                            .control(gpui_kit::accesskit::Role::Button, "Pick a cheaper model", &t)
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
                             .cursor_pointer()
@@ -225,6 +219,10 @@ impl AgentsPage {
     /// banner comes first.
     pub(super) fn render_banner(&self, cards: &[Card], cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(banner) = self.render_budget_banner(cards, cx) {
+            return Some(banner);
+        }
+        // A key stopped working: the tasks it paused (flow_runs, frame 151255).
+        if let Some(banner) = crate::flow_runs::paused::banner(cx) {
             return Some(banner);
         }
         let t = tokens(cx);
@@ -337,6 +335,7 @@ impl AgentsPage {
                     this.child(
                         div()
                             .id("provider-page")
+                            .control(gpui_kit::accesskit::Role::Link, label, &t)
                             .text_size(px(12.))
                             .text_color(t.text_muted)
                             .cursor_pointer()
@@ -431,6 +430,122 @@ impl AgentsPage {
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(count.to_string()))
             .child(div().flex_1())
             .when_some(link.filter(|_| column != Column::Done || count > 0 || self.show_earlier), |this, link| this.child(link))
+    }
+
+    /// A narrow window's board ("Agents board at 1024"): the four columns
+    /// as a switch over a two-wide grid of the picked one's cards.
+    pub(super) fn render_narrow_board(
+        &self,
+        cards: &[Card],
+        columns: &[Vec<usize>; 4],
+        past: &[(usize, Day)],
+        earlier: usize,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = tokens(cx);
+        let searching = !self.query.trim().is_empty();
+        let picked = self.narrow_column(columns);
+        let picked_ix = Column::ALL.iter().position(|column| *column == picked).unwrap_or(0);
+        let switch = div()
+            .id("board-columns")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(8.))
+            .bg(t.veil(0x0f))
+            .role(gpui_kit::accesskit::Role::TabList)
+            .aria_label("Columns")
+            .children(Column::ALL.into_iter().enumerate().map(|(ix, column)| {
+                let on = column == picked;
+                let count = columns[ix].len() + if column == Column::Done { past.len() } else { 0 };
+                let mark = match column {
+                    Column::NeedsYou => div().size(px(8.)).rounded_full().bg(t.yellow).into_any_element(),
+                    Column::Working => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element(),
+                    Column::ReadyToReview => Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green).into_any_element(),
+                    Column::Done => Icon::new(IconName::Check).size(px(14.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element(),
+                };
+                let label = if column == Column::Done { "Done today" } else { column.label() };
+                let hover = t.veil(0x0d);
+                div()
+                    .id(("board-column", ix))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(5.))
+                    .pb(px(5.))
+                    .pl(px(10.))
+                    .pr(px(11.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(on, |this| this.bg(t.veil(0x24)))
+                    .when(!on, |this| this.hover(move |this| this.bg(hover)))
+                    .control(gpui_kit::accesskit::Role::Tab, format!("{label}, {count}"), &t)
+                    .aria_selected(on)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.narrow_column = Some(column);
+                        cx.notify();
+                    }))
+                    .child(mark)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if on { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(if on { t.text } else { t.text_secondary })
+                            .whitespace_nowrap()
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(if column == Column::NeedsYou && count > 0 { t.yellow } else { t.text_muted })
+                            .child(count.to_string()),
+                    )
+            }));
+        let shown: Vec<&Card> = columns[picked_ix].iter().map(|ix| &cards[*ix]).collect();
+        let body = if picked == Column::Done {
+            self.render_done_column(&shown, past, earlier, searching, cx).into_any_element()
+        } else if shown.is_empty() && searching {
+            no_matches(cx).into_any_element()
+        } else {
+            let mut grid = div().flex().flex_col().gap(px(10.));
+            for pair in shown.chunks(2) {
+                let mut row = div().flex().w_full().gap(px(10.));
+                for card in pair {
+                    row = row.child(div().flex_1().min_w_0().child(self.render_card(card, cx)));
+                }
+                if pair.len() == 1 {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(row);
+            }
+            grid.into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .gap(px(12.))
+            .pt(px(12.))
+            .px(px(16.))
+            .pb(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(switch)
+                    .child(div().flex_1())
+                    .child(div().text_size(px(11.5)).text_color(t.text_faint).whitespace_nowrap().child("Wider windows show all four side by side")),
+            )
+            .child(div().id("board-narrow-cards").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .into_any_element()
     }
 
     /// Done today, then (with the history open) the days before, and the
@@ -567,6 +682,7 @@ fn no_matches(cx: &App) -> Div {
 
 /// A blue text link ("Clear", "Show 6 earlier tasks").
 fn link(id: &'static str, label: impl Into<SharedString>, t: &crate::theme::Tokens) -> Stateful<Div> {
+    let label: SharedString = label.into();
     let hover = t.blue.opacity(0.8);
     div()
         .id(id)
@@ -576,5 +692,6 @@ fn link(id: &'static str, label: impl Into<SharedString>, t: &crate::theme::Toke
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |this| this.text_color(hover))
-        .child(label.into())
+        .control(gpui_kit::accesskit::Role::Link, label.clone(), t)
+        .child(label)
 }

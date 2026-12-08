@@ -1,0 +1,221 @@
+//! Settings › Notifications (frame 168760): on the left, "Tell me when"
+//! with each kind's In Dove, Windows and Sound (an agent that needs you
+//! always shows in Dove: its box is locked); on the right, how Windows
+//! notifications look, pausing and quiet hours, and what happens when the
+//! window is closed. The behaviour is [`crate::notify`]'s.
+
+use chrono::Local;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use serde_json::json;
+
+use super::kit;
+use crate::{
+    notify::{self, Kind, Pause, ids},
+    settings::{
+        registry::{Choice, Control, Def, Page, PageDef, Setting},
+        store::{self, RowCx, Scope},
+    },
+    theme::tokens,
+    kit::Control as _,
+};
+
+pub const PAGE: PageDef = PageDef {
+    id: Page::Notifications,
+    title: "Notifications",
+    subtitle: "What Dove tells you about, and where. Anything that needs you always shows in Dove, in the bell and on the Agents tab.",
+    icon: IconName::Bell,
+    settings: SETTINGS,
+};
+
+/// Rows the page doesn't draw: values the table and the bell keep.
+fn never_shown(_: &App) -> bool {
+    false
+}
+
+const WINDOWS: &str = "Windows notifications";
+const QUIET: &str = "Quiet";
+const CLOSED: &str = "When the window is closed";
+
+/// Pause notifications' choices; the value kept is when the pause ends
+/// ([`ids::PAUSED_UNTIL`]).
+const PAUSE_CHOICES: &[Choice] = &[
+    Choice::new(Def::Str("off"), "Off"),
+    Choice::new(Def::Str("hour"), "For 1 hour"),
+    Choice::new(Def::Str("morning"), "Until tomorrow").desc("Until 08:00."),
+    Choice::new(Def::Str("resume"), "Until I resume"),
+];
+
+/// A hidden channel setting of one kind.
+const fn channel(id: &'static str, on: bool) -> Setting {
+    Setting::new(id, Page::Notifications, "", "", Def::Bool(on), Control::Note("")).when(never_shown)
+}
+
+pub const SETTINGS: &[Setting] = &[
+    Setting::new("notify.table", Page::Notifications, "", "Tell me when", Def::Null, Control::Block(table))
+        .words("notify notification alert sound windows toast agent needs ready review fails flow schedule pull request spending shared"),
+    channel("notify.needs_you.windows", true),
+    channel("notify.needs_you.sound", true),
+    channel("notify.ready.dove", true),
+    channel("notify.ready.windows", true),
+    channel("notify.ready.sound", false),
+    channel("notify.failed.dove", true),
+    channel("notify.failed.windows", true),
+    channel("notify.failed.sound", false),
+    channel("notify.scheduled.dove", true),
+    channel("notify.scheduled.windows", false),
+    channel("notify.pull_request.dove", true),
+    channel("notify.pull_request.windows", true),
+    channel("notify.pull_request.sound", false),
+    channel("notify.spending.dove", true),
+    channel("notify.spending.windows", true),
+    channel("notify.spending.sound", false),
+    channel("notify.shared_flow.dove", true),
+    channel("notify.shared_flow.windows", false),
+    Setting::new(ids::ONLY_AWAY, Page::Notifications, WINDOWS, "Only when I'm in another app", Def::Bool(true), Control::Toggle)
+        .words("toast focus front banner"),
+    Setting::new(ids::DETAILS, Page::Notifications, WINDOWS, "Show the details", Def::Bool(true), Control::Toggle)
+        .desc("The command or question, not just \u{201c}an agent needs you\u{201d}")
+        .words("privacy toast text"),
+    Setting::new(ids::BUTTONS, Page::Notifications, WINDOWS, "Buttons on them", Def::Bool(true), Control::Toggle)
+        .desc("Allow once, Open")
+        .words("toast actions allow"),
+    Setting::new(ids::PAUSE, Page::Notifications, QUIET, "Pause notifications", Def::Null, Control::Custom(pause_select))
+        .words("pause mute snooze do not disturb"),
+    Setting::new(ids::QUIET, Page::Notifications, QUIET, "Quiet hours", Def::Bool(false), Control::Toggle)
+        .desc("22:00 to 08:00")
+        .words("night do not disturb sleep"),
+    Setting::new("notify.quiet.note", Page::Notifications, QUIET, "", Def::Null, Control::Note("While quiet, agents that need you simply wait.")),
+    Setting::new(ids::TRAY, Page::Notifications, CLOSED, "Keep agents working", Def::Bool(true), Control::Toggle)
+        .desc("Dove stays in the tray")
+        .words("tray background close quit"),
+    Setting::new(ids::TASKBAR_COUNT, Page::Notifications, CLOSED, "Count on the taskbar icon", Def::Bool(true), Control::Toggle)
+        .desc("How many things need you")
+        .words("badge taskbar count overlay")
+        .on_change(notify::tray::update),
+    Setting::new(ids::PAUSED_UNTIL, Page::Notifications, QUIET, "", Def::Int(0), Control::Note("")).when(never_shown),
+    Setting::new(ids::MUTED, Page::Notifications, QUIET, "", Def::Strs(&[]), Control::Note("")).when(never_shown),
+    Setting::new(ids::CARRIED, Page::Notifications, QUIET, "", Def::Bool(false), Control::Note("")).when(never_shown),
+];
+
+/// "Pause notifications": Off, or until when.
+fn pause_select(row: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let now = Local::now();
+    let current = match notify::paused_until(now) {
+        None => "off",
+        Some(until) if until >= notify::pause_end(Pause::UntilResumed, now) => "resume",
+        Some(until) if until > notify::pause_end(Pause::HourFromNow, now) => "morning",
+        Some(_) => "hour",
+    };
+    let _ = row;
+    kit::select(
+        "notify-pause",
+        PAUSE_CHOICES,
+        &json!(current),
+        None,
+        &t,
+        cx,
+        std::rc::Rc::new(|value: serde_json::Value, _, _: &mut Window, cx: &mut App| match value.as_str() {
+            Some("hour") => notify::pause(Pause::HourFromNow, cx),
+            Some("morning") => notify::pause(Pause::UntilMorning, cx),
+            Some("resume") => notify::pause(Pause::UntilResumed, cx),
+            _ => notify::resume(cx),
+        }),
+    )
+}
+
+/// The three columns' width.
+const COLUMN: f32 = 70.;
+
+/// "Tell me when": a row per kind, its In Dove, Windows and Sound.
+fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
+    let t = tokens(cx);
+    let head = |label: &'static str| {
+        div().flex().flex_none().justify_center().w(px(COLUMN)).text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(label)
+    };
+    let rows: Vec<AnyElement> = Kind::ALL
+        .iter()
+        .enumerate()
+        .map(|(ix, kind)| {
+            let kind = *kind;
+            let channels = kind.channels();
+            let (label, example) = kind.label();
+            let cell = |channel: &'static str, on: bool, shown: bool| {
+                let locked = kind == Kind::NeedsYou && channel == "dove";
+                let body = if !shown {
+                    div().text_size(px(12.)).text_color(t.text_faint).child("\u{2013}").into_any_element()
+                } else {
+                    div()
+                        .id(SharedString::from(format!("notify-{}-{channel}", kind.id())))
+                        .control(
+                            accesskit::Role::CheckBox,
+                            format!("{label}: {}", match channel { "dove" => "in Dove", "windows" => "from Windows", _ => "with a sound" }),
+                            &t,
+                        )
+                        .aria_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False })
+                        .aria_disabled(locked)
+                        .flex()
+                        .items_center()
+                        .gap(px(3.))
+                        .when(!locked, |this| {
+                            this.cursor_pointer().on_click(move |_, _, cx| {
+                                store::set(&kind.setting(channel), &Scope::User, Some(json!(!on)), cx);
+                            })
+                        })
+                        .child(kit::checkbox(on, &t))
+                        .when(locked, |this| this.child(Icon::new(IconName::Lock).size(px(15.)).text_color(t.text_faint)))
+                        .into_any_element()
+                };
+                div().flex().flex_none().justify_center().items_center().w(px(COLUMN)).child(body)
+            };
+            let (icon, hue, size) = (kind.icon(), kind.hue(&t), kind.icon_size());
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(48.))
+                .pl(px(14.))
+                .pr(px(8.))
+                .when(ix + 1 < Kind::ALL.len(), |this| this.border_b_1().border_color(t.veil(0x0f)))
+                .child(Icon::new(icon).size(px(size)).text_color(hue))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(2.))
+                        .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(label))
+                        .when_some(example, |this, example| {
+                            this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(example))
+                        }),
+                )
+                .child(cell("dove", channels.dove, true))
+                .child(cell("windows", channels.windows, true))
+                .child(cell("sound", channels.sound, kind.has_sound()))
+                .into_any_element()
+        })
+        .collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .pl(px(14.))
+                .pr(px(8.))
+                .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Tell me when"))
+                .child(head("In Dove"))
+                .child(head("Windows"))
+                .child(head("Sound")),
+        )
+        .child(kit::card(rows, &t))
+        .into_any_element()
+}

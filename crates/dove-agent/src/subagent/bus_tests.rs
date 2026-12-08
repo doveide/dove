@@ -742,7 +742,7 @@ fn a_flow_lets_agents_reach_only_kin_and_wired_peers_and_the_user_anyone() {
     talk.pairs.insert((a.clone(), b.clone()));
     talk.wires.insert((a.clone(), b.clone()), "w7".into());
     talk.wires.insert((b.clone(), a.clone()), "w7".into());
-    lead.set_flow(Some("lead".into()), Some(Arc::new(talk)));
+    lead.set_flow(Some("lead".into()), None, Some(Arc::new(talk)));
     lead.set_flow_run(Some("run-1".into()));
     let alice = lead.join_child("Alice", "a", "m", Some(a));
     let _bob = lead.join_child("Bob", "b", "m", Some(b));

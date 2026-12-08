@@ -41,6 +41,27 @@ use crate::{
 
 /// The review bar over a change.
 pub(crate) const BAR_HEIGHT: f32 = 26.;
+
+/// Each open file's lines an agent is changing right now (editing them, or
+/// at work in the file), and who.
+#[derive(Default)]
+struct EditingLines(HashMap<std::path::PathBuf, Vec<(Range<usize>, Role)>>);
+
+impl Global for EditingLines {}
+
+/// The agent changing 0-based `row` of `path` right now, if any: no AI
+/// suggestion shows there.
+pub(crate) fn agent_editing_line(path: &std::path::Path, row: usize, cx: &App) -> Option<Role> {
+    agent_editing_lines(path, row, cx).map(|(_, role)| role)
+}
+
+/// The lines around 0-based `row` of `path` an agent is changing right
+/// now, and the agent.
+pub(crate) fn agent_editing_lines(path: &std::path::Path, row: usize, cx: &App) -> Option<(Range<usize>, Role)> {
+    let lines = cx.try_global::<EditingLines>()?.0.get(path)?;
+    lines.iter().find(|(lines, _)| lines.contains(&row)).cloned()
+}
+
 /// Waits this long after a change to the sets or the buffer before placing
 /// the changes again.
 const SETTLE: Duration = Duration::from_millis(80);
@@ -332,6 +353,8 @@ impl FilePanel {
     /// Show `hunks`: their bars and removed lines in gaps, their added
     /// lines' fills, gutter bars and scrollbar marks.
     fn set_agent_hunks(&mut self, hunks: Vec<AgentHunk>, cx: &mut Context<Self>) {
+        self.agent_changes.hunks = hunks;
+        self.sync_editing_lines(cx);
         let t = tokens(cx);
         let rope = self.editor.read(cx).text().clone();
         let total = rope.len();
@@ -346,8 +369,9 @@ impl FilePanel {
         let mut gutter = Vec::new();
         let mut backgrounds = Vec::new();
         let mut ruler = Vec::new();
-        for hunk in &hunks {
-            let color = hunk.role.color(&t);
+        for hunk in &self.agent_changes.hunks {
+            // Gutter bars and ruler marks are solid: the vivid hue in both themes.
+            let color = crate::theme::vivid(hunk.role.color(&t));
             if !hunk.placed.lines.is_empty() {
                 let range = range_of(&hunk.placed.lines);
                 gutter.push(GutterDecoration::new(range.clone()).with_color(color));
@@ -361,12 +385,39 @@ impl FilePanel {
         self.agent_changes.gutter.set(gutter, cx);
         self.agent_changes.backgrounds.set(backgrounds, cx);
         self.agent_changes.ruler.set(ruler, cx);
-        self.agent_changes.hunks = hunks;
+        // The note under lines an agent is changing follows them.
+        self.sync_typing(cx);
         self.set_line_gaps(cx);
         // The git marks step aside for the agents' bars.
         let git = std::mem::take(&mut self.hunks);
         self.set_hunks(git, self.tracked, cx);
         cx.notify();
+    }
+
+    /// Lines an agent is changing right now: no AI suggestion there, and
+    /// the note under them says so. Its edits finish at once, so the agent
+    /// still at work in the file counts as changing its blocks; that can
+    /// start or end without the blocks changing, so the file pane checks
+    /// again as it draws. Whether the lines changed.
+    pub(super) fn sync_editing_lines(&mut self, cx: &mut Context<Self>) -> bool {
+        let at_work = self.agent_at_work_name(cx);
+        let editing: Vec<(Range<usize>, Role)> = self
+            .agent_changes
+            .hunks
+            .iter()
+            .filter(|hunk| hunk.editing || at_work.as_ref() == Some(&hunk.agent))
+            .map(|hunk| (hunk.placed.lines.start..hunk.placed.lines.end.max(hunk.placed.lines.start + 1), hunk.role))
+            .collect();
+        let editing_lines = &mut cx.default_global::<EditingLines>().0;
+        if editing_lines.get(&self.path).map_or(editing.is_empty(), |now| *now == editing) {
+            return false;
+        }
+        if editing.is_empty() {
+            editing_lines.remove(&self.path);
+        } else {
+            editing_lines.insert(self.path.clone(), editing);
+        }
+        true
     }
 
     /// The editor's gaps: each agent change's bar and removed lines, and
@@ -392,8 +443,11 @@ impl FilePanel {
             .collect();
         // The debugger's panic card, under the line that panicked.
         gaps.extend(self.debug.gaps());
-        // Ctrl+I's change, waiting for Keep or Undo.
-        gaps.extend(self.ai_change_gap(weak, cx));
+        // Explain's answer under its lines; Ctrl+I's change; the next
+        // edit's jump and the note where an agent is working.
+        gaps.extend(self.explain_gap(weak.clone()));
+        gaps.extend(self.typing_gaps(weak.clone()));
+        gaps.extend(self.ai_change_gaps(weak, cx));
         // The file's lines while comparing with a change on disk.
         gaps.extend(self.disk_gaps(cx));
         self.editor.update(cx, |editor, cx| editor.set_line_gaps(gaps, cx));
@@ -569,7 +623,7 @@ pub(super) fn removed_line(line: &str, line_height: Pixels, t: &Tokens) -> Div {
         .h(line_height)
         .bg(with_alpha(t.red, 0x12))
         .child(div().flex_none().w(px(44.)))
-        .child(div().flex_none().w(px(3.)).h_full().bg(t.red))
+        .child(div().flex_none().w(px(3.)).h_full().bg(crate::theme::vivid(t.red)))
         .child(div().flex_none().w(px(10.)))
         .child(
             div()

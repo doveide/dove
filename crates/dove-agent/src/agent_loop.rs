@@ -39,16 +39,18 @@ mod arguments;
 mod batching;
 mod drift;
 mod guarding;
+pub(crate) mod pausing;
 mod learning;
 pub(crate) mod resuming;
 mod settled;
+mod stalling;
 mod waiting;
 
 use crate::flow::{EntryOutcome, EntryWait, Payload, RunCx};
 use crate::guards::{engine::Guards, matcher::StreamScan};
 use guarding::{Guarded, RanCall};
 use crate::{
-    approval::{ALLOW_ALWAYS, ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
+    approval::{ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
     flow::{FlowRun, McpAllow, NodePath, RunMode, budget::{TaskBudget, usd}},
     mcp::{McpChange, McpStatus, deferred::McpSnapshot},
     prompt::{PromptInputs, agent_prompt, build_system_prompt},
@@ -70,10 +72,10 @@ use crate::{
         bus::{Hub, Member, Presence, SavedAgent, parse_message_ref},
         isolation::PathMap,
         policy,
-        registry::{Desk, Registry, Spawner, role_text, yield_reminder},
+        registry::{Desk, Registry, Spawner, default_name, role_text, yield_reminder},
     },
     tools::{
-        AskAnswer, AskQuestion, Concurrency, EditStore, Hosted, PlanItem, PlanState, Scratch, ShownImage, Tier, Tool,
+        AskAnswer, AskQuestion, Concurrency, EditStore, Hosted, PlanItem, PlanState, Scratch, ShownImage, Tier, Tool, ToolTier,
         ToolCx, ToolOutput, ToolUi, Turn, Yielded, image::load_image, message::flock_tools,
         task::{TaskStream, early_item, format_duration},
         plan::{self, PlanTool},
@@ -504,6 +506,8 @@ pub(crate) struct Agent {
     review_asked: bool,
     /// What of its spend has been charged to its runs (USD).
     charged: f64,
+    /// What of its tokens (in, out) has been counted to its run's step.
+    tokens_counted: (u64, u64),
     /// The run budget warnings it has been reminded of.
     budget_warnings: u64,
     /// Notes about MCP servers that connected after the freeze, for the
@@ -540,6 +544,9 @@ pub(crate) struct Agent {
     cards: Vec<(String, ToolCard)>,
     answers: VecDeque<(Arc<str>, Arc<str>)>,
     approval: Option<PendingApproval>,
+    /// The session's approval mode changed: the call waiting on the user
+    /// is judged again ([`Self::recheck_pending`]).
+    mode_changed: bool,
     ask: Option<PendingAsk>,
     /// Session totals.
     usage: Usage,
@@ -552,6 +559,8 @@ pub(crate) struct Agent {
     /// Steps since the last change to the project (a reminder to reply, or
     /// make the change, when they drift into scratch work after green checks).
     drift: drift::Drift,
+    /// The same failure again and again while it changes the same file.
+    stuck: stalling::Stuck,
     approvals_requested: u64,
     items: u64,
     /// A revived worker's: how many entries its earlier runs left. Its item
@@ -723,6 +732,7 @@ impl Agent {
             leads: true,
             review_asked: false,
             charged: 0.0,
+            tokens_counted: (0, 0),
             budget_warnings: 0,
             mcp_notes: Vec::new(),
             mcp_noted: HashMap::new(),
@@ -743,12 +753,14 @@ impl Agent {
             cards: Vec::new(),
             answers: VecDeque::new(),
             approval: None,
+            mode_changed: false,
             ask: None,
             usage: Usage::default(),
             requests: 0,
             batches: 0,
             settled: Default::default(),
             drift: Default::default(),
+            stuck: Default::default(),
             approvals_requested: 0,
             items: 0,
             revival: 0,
@@ -806,7 +818,9 @@ impl Agent {
         let mut tools = self.shared.agent_tools(&compiled, node.as_ref(), self.depth);
         if let Some(flock) = &self.flock {
             tools.extend(flock_tools(flock));
-            flock.set_flow(node.clone(), compiled.talk.clone());
+            // A user's flow names its entry agent as its node's copies would be.
+            let alias = agent.filter(|_| !compiled.is_builtin()).map(|agent| default_name(&agent.def.name, 0));
+            flock.set_flow(node.clone(), alias, compiled.talk.clone());
         }
         // The app's tools are the lead's; `debug` only where the flow grants it.
         let debugs = agent.is_none_or(|agent| agent.host_tools.contains(&"debug"));
@@ -884,6 +898,7 @@ impl Agent {
             leads: setup.leads,
             review_asked: false,
             charged: 0.0,
+            tokens_counted: (0, 0),
             budget_warnings: 0,
             mcp_notes: Vec::new(),
             mcp_noted: HashMap::new(),
@@ -905,12 +920,14 @@ impl Agent {
             cards: Vec::new(),
             answers: VecDeque::new(),
             approval: None,
+            mode_changed: false,
             ask: None,
             usage: Usage::default(),
             requests: 0,
             batches: 0,
             settled: Default::default(),
             drift: Default::default(),
+            stuck: Default::default(),
             approvals_requested: 0,
             items: 0,
             revival,
@@ -1713,7 +1730,26 @@ impl Agent {
             wake: Arc::new(move || {
                 let _ = ping.send(Inbox::Flow);
             }),
+            conversation: Arc::from(self.conversation_text()),
         }
+    }
+
+    /// The chat so far as plain text ("You: …" / "Dove: …"), for agent
+    /// nodes that get "The task's conversation".
+    fn conversation_text(&self) -> String {
+        let messages = self.log.context().map(|context| context.messages).unwrap_or_default();
+        let mut out = String::new();
+        for message in &messages {
+            let (who, text) = match message {
+                dove_llm::Message::User(user) => ("You", text_of(&user.content)),
+                dove_llm::Message::Assistant(reply) => ("Dove", text_of(&reply.content)),
+                dove_llm::Message::ToolResult(_) => continue,
+            };
+            if !text.trim().is_empty() {
+                out.push_str(&format!("{who}: {}\n\n", text.trim()));
+            }
+        }
+        out
     }
 
     /// `Command::SetFlow`: the session runs `choice` from its next prompt;
@@ -2329,6 +2365,16 @@ impl Agent {
         self.tx.clone()
     }
 
+    /// Why the agent makes its next call, in its own words: what its
+    /// latest message says before the calls (`None` when it says nothing).
+    fn latest_words(&self) -> Option<String> {
+        let context = self.log.context().ok()?;
+        match context.messages.iter().rev().find(|message| matches!(message, Message::Assistant(_)))? {
+            Message::Assistant(assistant) => crate::permissions::request::why_from(&text_of(&assistant.content)),
+            _ => None,
+        }
+    }
+
     fn last_assistant_text(&self) -> String {
         self.log
             .context()
@@ -2449,6 +2495,8 @@ impl Agent {
                 // Steps drifting from the deliverable: one reminder rides on the step.
                 self.drift.observe(&self.cwd, &self.run_ctx.scratch, &ran_calls, &mut results, settled.is_some());
                 waiting::note(&ran_calls, &mut results);
+                // A tool that stopped answering, or an agent that looks stuck, waits for you.
+                let stalled = self.stalls(&ran_calls, &mut results);
                 if let Some(auto) = &mut self.auto {
                     auto.ran(&ran_calls, &results);
                 }
@@ -2480,7 +2528,7 @@ impl Agent {
                     self.add_correction(correction);
                     closed_with_reply = false;
                 }
-                if self.abort.is_aborted() || after.stop {
+                if self.abort.is_aborted() || after.stop || stalled {
                     return TurnEnd::Aborted;
                 }
             } else if !calls.is_empty() {
@@ -2664,7 +2712,10 @@ impl Agent {
             let mark = Instant::now();
             let auth = match self.auth(&model) {
                 Ok(auth) => auth,
-                Err(error) => return self.fail(error),
+                Err(error) => match self.pause(&model, ErrorClass::Auth, &error, None) {
+                    Some(pausing::Paused::Again) => continue,
+                    _ => return self.fail(error),
+                },
             };
             let messages = match self.log.context() {
                 Ok(context) => context.messages,
@@ -2815,7 +2866,7 @@ impl Agent {
                         NoticeLevel::Warning,
                         format!("{error}. Retrying in {} (attempt {attempt} of {max}).", format_duration(delay)),
                     );
-                    if !self.backoff(delay) {
+                    if !self.wait_out(&model, &error, delay, attempt, max) {
                         return Step::Aborted;
                     }
                     continue;
@@ -2841,11 +2892,27 @@ impl Agent {
                 },
                 _ => {},
             }
+            // A trouble that can be waited out (a key, an outage) pauses the
+            // agent with its work kept and asks how to go on.
+            let paused = self.pause(&model, classify_error(None, &error), &error, auth.credential_id);
+            if let Some(pausing::Paused::Again) = paused {
+                self.account_aside(&model, &mut message);
+                self.fail_streamed_tools(&error);
+                attempt = 0;
+                continue;
+            }
+            let sent_back = match paused {
+                Some(pausing::Paused::SentBack(why)) => Some(why),
+                _ => None,
+            };
             // A provider failure ends the turn with the error message saved.
             self.account(&model, &mut message);
             let calls = tool_calls(&message);
             self.persist(EntryBody::Message { message: Message::Assistant(message) });
             self.placeholders(&calls, Unran::Failed(&error));
+            if let Some(why) = sent_back {
+                return Step::Failed(why);
+            }
             return self.fail(error);
         }
     }
@@ -3836,6 +3903,7 @@ impl Agent {
             turns: HashMap::new(),
         };
         loop {
+            self.recheck_pending(&batch);
             self.take_answers(&mut batch);
             if self.abort.is_aborted() {
                 break;
@@ -3942,17 +4010,7 @@ impl Agent {
             if batch.waits(&mode) {
                 return;
             }
-            // A gateway call (`mcp_call`) is judged as the tool it runs.
-            let (target, target_args) = tool.delegate(&args).unwrap_or_else(|| (name.clone(), args.clone()));
-            let mut tier = tool.tier_in(&args, &self.cwd);
-            // Scratch files in the session's temp folder change nothing of
-            // the user's: no edit approval for them.
-            if tier.tier == Tier::Write
-                && tier.override_reason.is_none()
-                && crate::guards::behaviour::writes_only_scratch(&target, &target_args, &self.cwd, &self.run_ctx.scratch)
-            {
-                tier.tier = Tier::Read;
-            }
+            let (target, target_args, tier) = self.judged(&*tool, &name, &args);
             match self.policy.decide_call(&target, &target_args, &tier, Some(&self.cwd)) {
                 Decision::Allow => {
                     let exclusive = mode == Concurrency::Exclusive;
@@ -3975,6 +4033,7 @@ impl Agent {
                 },
                 Decision::Prompt { reason } => {
                     self.approvals_requested += 1;
+                    let request = Box::new(crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), self.latest_words()));
                     let call = &batch.calls[at];
                     let detail = approval_detail(&target, &target_args);
                     match (&self.desk, &self.agent_name) {
@@ -3982,7 +4041,8 @@ impl Agent {
                         (Some(desk), Some(name)) if self.headless => {
                             let id: Arc<str> = format!("{name}-approval-{}", self.approvals_requested).into();
                             let title = format!("[{name}] {}", call.item.title);
-                            let approval = approval_request(&id, &target, &title, detail, reason.as_deref(), None);
+                            let mut approval = approval_request(&id, &target, &title, detail, reason.as_deref(), None);
+                            approval.request = Some(request);
                             // Its own transcript shows it too (its watch
                             // view), tied to its tool item; same id.
                             let mut own = approval.clone();
@@ -3993,7 +4053,7 @@ impl Agent {
                         },
                         _ => {
                             let id: Arc<str> = format!("approval-{}", self.approvals_requested).into();
-                            let approval = approval_request(
+                            let mut approval = approval_request(
                                 &id,
                                 &target,
                                 &call.item.title,
@@ -4001,6 +4061,7 @@ impl Agent {
                                 reason.as_deref(),
                                 Some(call.item.id.clone()),
                             );
+                            approval.request = Some(request);
                             self.approval = Some(PendingApproval { id, index: at });
                             (self.emit)(Event::ApprovalRequested(approval));
                         },
@@ -4010,6 +4071,48 @@ impl Agent {
                 },
             }
         }
+    }
+
+    /// What the policy judges of a call of `tool` (named `name`) with
+    /// `args`: the tool it runs (a gateway call, `mcp_call`, as the tool it
+    /// names), its arguments and its tier.
+    fn judged(&self, tool: &dyn Tool, name: &str, args: &Json) -> (String, Json, ToolTier) {
+        let (target, target_args) = tool.delegate(args).unwrap_or_else(|| (name.to_owned(), args.clone()));
+        let mut tier = tool.tier_in(args, &self.cwd);
+        // Scratch files in the session's temp folder change nothing of
+        // the user's: no edit approval for them.
+        if tier.tier == Tier::Write
+            && tier.override_reason.is_none()
+            && crate::guards::behaviour::writes_only_scratch(&target, &target_args, &self.cwd, &self.run_ctx.scratch)
+        {
+            tier.tier = Tier::Read;
+        }
+        (target, target_args, tier)
+    }
+
+    /// The mode changed while a call waits on the user (the task switched
+    /// to Always allow): the call is judged again, and one the new mode
+    /// lets run is allowed once; one it still asks about (a critical
+    /// command) keeps waiting.
+    fn recheck_pending(&mut self, batch: &Batch) {
+        if !std::mem::take(&mut self.mode_changed) {
+            return;
+        }
+        let Some(pending) = &self.approval else { return };
+        let call = &batch.calls[pending.index];
+        let Some(tool) = self.callable(&call.name) else { return };
+        let (target, target_args, tier) = self.judged(&*tool, &call.name, &call.args);
+        if self.policy.decide_call(&target, &target_args, &tier, Some(&self.cwd)) != Decision::Allow {
+            return;
+        }
+        let id = pending.id.clone();
+        // A worker's request shows on the session's desk: taken back there.
+        if self.headless
+            && let Some(desk) = &self.desk
+        {
+            desk.withdraw(&id);
+        }
+        self.answers.push_front((id, ALLOW_ONCE.into()));
     }
 
     fn start_call(&mut self, batch: &mut Batch, at: usize, tool: Arc<dyn Tool>, mode: Concurrency) {
@@ -4241,12 +4344,29 @@ impl Agent {
                 let at = pending.index;
                 let call = &batch.calls[at];
                 let (name, args) = (call.name.clone(), call.args.clone());
-                match &*option {
-                    ALLOW_ONCE | ALLOW_ALWAYS => {
-                        if &*option == ALLOW_ALWAYS {
-                            let (target, _) = self.effective_call(&name, &args);
-                            self.policy.grant(&target);
+                match crate::approval::answer(&option) {
+                    answer @ (crate::approval::Answer::Allow | crate::approval::Answer::AllowAlways | crate::approval::Answer::AllowWith(_)) => {
+                        let (target, target_args) = self.effective_call(&name, &args);
+                        if answer == crate::approval::Answer::AllowAlways {
+                            // Any website, for this task only: every way of
+                            // reaching the internet, not the tool (a `bash`
+                            // grant would let any command run unasked).
+                            let request = crate::permissions::request::describe(&target, &target_args, Tier::Exec, None, None);
+                            if request.kind == dove_agent_model::RequestKind::Internet {
+                                self.policy.grant_internet();
+                            } else {
+                                self.policy.grant(&target);
+                            }
                         }
+                        // The user's own version of the command runs instead.
+                        if let crate::approval::Answer::AllowWith(command) = answer
+                            && let Some(old) = args.get("command").and_then(Json::as_str)
+                        {
+                            let call = &mut batch.calls[at];
+                            call.item.title = call.item.title.replace(old, command);
+                            call.args["command"] = Json::String(command.to_owned());
+                        }
+                        let args = batch.calls[at].args.clone();
                         match self.callable(&name) {
                             Some(tool) => {
                                 let mode = tool.concurrency(&args);
@@ -4258,9 +4378,9 @@ impl Agent {
                             },
                         }
                     },
-                    _ => {
+                    crate::approval::Answer::Deny(reason) => {
                         let call_id = batch.calls[at].id.clone();
-                        self.finish_call(&mut batch.calls[at], error_output(DENIED.into()));
+                        self.finish_call(&mut batch.calls[at], error_output(crate::approval::denied(reason)));
                         self.learn_denied(&call_id);
                         batch.next = at + 1;
                     },
@@ -4410,9 +4530,16 @@ impl Agent {
 
     /// The session's own approval mode (its task's Ask or Always allow),
     /// for this agent and every agent of the session; an unknown name or
-    /// `None` follows the config again.
+    /// `None` follows the config again. A call waiting on the user is
+    /// judged again, and so are the workers' waiting on the session's desk.
     fn set_approval_mode(&mut self, mode: Option<&str>) {
         self.policy.set_session_mode(mode.and_then(ApprovalMode::parse));
+        self.mode_changed = true;
+        if !self.headless
+            && let Some(desk) = &self.desk
+        {
+            desk.mode_changed(mode);
+        }
     }
 
     fn set_wake(&mut self, wake: bool) {
@@ -4746,6 +4873,14 @@ impl Agent {
                 run.charge(self.node.as_ref(), delta);
             }
         }
+        // And its tokens to its step (the replay's "18.2K in · 2.4K out").
+        let counted = (self.usage.input + self.usage.cache_read + self.usage.cache_write, self.usage.output);
+        if counted != self.tokens_counted
+            && let (Some(run), Some(node)) = (&self.flow_run, &self.node)
+        {
+            run.count_tokens(node, counted.0.saturating_sub(self.tokens_counted.0), counted.1.saturating_sub(self.tokens_counted.1));
+            self.tokens_counted = counted;
+        }
         let messages = self.log.context().map(|context| context.messages).unwrap_or_default();
         let tokens = context_tokens.or_else(|| (!messages.is_empty()).then(|| self.context_tokens(&messages)));
         let window = self.model.as_ref().map(|model| u64::from(model.context_window)).filter(|window| *window > 0);
@@ -4889,7 +5024,6 @@ const MAX_LOOP_RESAMPLES: u32 = 2;
 /// before they started).
 pub(crate) const SKIPPED: &str = "Not run: a message from the user arrived mid-step and takes priority, so this \
                                   call was skipped and left the files as they were.";
-pub(crate) const DENIED: &str = "Not run: the user denied permission for this call.";
 
 /// Why a call has no real result.
 #[derive(Clone, Copy, Debug)]

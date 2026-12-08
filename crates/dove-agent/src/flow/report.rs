@@ -45,13 +45,17 @@ impl Vars {
         vars.insert("cost", usd(run.budget().spent()));
         vars.insert("duration", duration(run.elapsed()));
         let data = run.payload.data.as_ref();
-        let pr = data.and_then(|data| data.get("pr")).map(|pr| match pr {
-            Json::String(text) => text.clone(),
-            other => other.to_string(),
-        });
+        let number = |key: &str| {
+            data.and_then(|data| data.get(key)).map(|value| match value {
+                Json::String(text) => text.clone(),
+                other => other.to_string(),
+            })
+        };
         let url = data.and_then(|data| data.get("url").or_else(|| data.get("prUrl"))).and_then(Json::as_str).map(str::to_owned);
-        vars.insert("pr", pr.unwrap_or_default());
+        vars.insert("pr", number("pr").unwrap_or_default());
         vars.insert("pr_url", url.unwrap_or_default());
+        // On issue's run: the issue's number (`gh issue edit {issue} …`).
+        vars.insert("issue", number("issue").unwrap_or_default());
         Self(vars)
     }
 }
@@ -94,10 +98,16 @@ pub(super) fn render_args(args: &Map<String, Json>, vars: &Vars) -> Map<String, 
 /// One request to the light model (`@runner`, else the lead's): its text.
 /// What it cost is charged to the run.
 pub(super) fn light(run: &FlowRun, system: &str, user: &str, abort: &AbortSignal) -> Result<String, String> {
+    light_as(run, "", system, user, abort)
+}
+
+/// [`light`] on the model `selector` names (blank: the light one).
+pub(super) fn light_as(run: &FlowRun, selector: &str, system: &str, user: &str, abort: &AbortSignal) -> Result<String, String> {
     let shared = &run.cx.shared;
     let anchor = run.spawner.get().and_then(|spawner| spawner.model.clone());
-    let (model, _) = shared
-        .resolve_model_for("@runner", anchor.as_ref())
+    let picked = Some(selector.trim()).filter(|selector| !selector.is_empty()).and_then(|selector| shared.resolve_model_for(selector, anchor.as_ref()));
+    let (model, _) = picked
+        .or_else(|| shared.resolve_model_for("@runner", anchor.as_ref()))
         .or_else(|| anchor.clone().map(|model| (model, None)))
         .or_else(|| shared.lead_model())
         .ok_or("No model is available for the flow's own requests.")?;

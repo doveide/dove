@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
     changes::{Act, ChangeFile, ChangeSet, FileId, SideText},
-    kit::{role_icon, skeleton, skeleton_veiled},
+    kit::{Control as _, role_icon, skeleton, skeleton_veiled},
     panes::{diff_surface::compute::Highlights, file_icon, language_for},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -341,6 +341,8 @@ impl ChangesPage {
                     .child(
                         div()
                             .id("changes-viewed")
+                            .control(accesskit::Role::CheckBox, "Viewed", t)
+                            .aria_toggled(if viewed { accesskit::Toggled::True } else { accesskit::Toggled::False })
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -349,10 +351,11 @@ impl ChangesPage {
                             .child(super::files::checkbox(if viewed { model::Staged::All } else { model::Staged::No }, t))
                             .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Viewed")),
                     )
-                    .child(link("changes-next-file", "Next file", t.blue, cx.listener(|this, _, _, cx| this.next_review_file(cx))).text_size(px(12.))),
+                    .child(link("changes-next-file", "Next file", t.blue, t, cx.listener(|this, _, _, cx| this.next_review_file(cx))).text_size(px(12.))),
                 None => this.child(self.render_layout_switch(t, cx)).child(
                     div()
                         .id("changes-open-file")
+                        .control(accesskit::Role::Button, "Open file", t)
                         .flex()
                         .flex_none()
                         .items_center()
@@ -376,6 +379,8 @@ impl ChangesPage {
         let item = |id: &'static str, label: &'static str, on: bool, cx: &mut Context<Self>| {
             div()
                 .id(id)
+                .control(accesskit::Role::Tab, label, t)
+                .aria_selected(on)
                 .flex()
                 .items_center()
                 .h(px(18.))
@@ -534,7 +539,7 @@ impl ChangesPage {
                     .py(px(10.))
                     .px(px(14.))
                     .child(
-                        link(("changes-more-hunks", ix), if more == 1 { "1 more hunk".to_string() } else { format!("{more} more hunks") }, t.blue, cx.listener(|this, _, _, cx| {
+                        link(("changes-more-hunks", ix), if more == 1 { "1 more hunk".to_string() } else { format!("{more} more hunks") }, t.blue, t, cx.listener(|this, _, _, cx| {
                             this.diff.expanded = true;
                             cx.notify();
                         }))
@@ -548,7 +553,7 @@ impl ChangesPage {
     fn render_hunk_header(&self, section: usize, number: usize, hunk: &Hunk, kind: SectionKind, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let id = |what: &str| SharedString::from(format!("changes-hunk-{section}-{number}-{what}"));
         let action = |label: &'static str, color: Hsla, act: HunkAct, cx: &mut Context<Self>| {
-            link(id(label), label, color, cx.listener(move |this, _, window, cx| this.act_on_hunk(section, number, act, window, cx)))
+            link(id(label), label, color, t, cx.listener(move |this, _, window, cx| this.act_on_hunk(section, number, act, window, cx)))
         };
         let actions: Vec<Stateful<Div>> = match kind {
             SectionKind::Agent => vec![action("Undo hunk", t.text_secondary, HunkAct::Undo, cx), action("Keep hunk", t.blue, HunkAct::Keep, cx)],
@@ -680,6 +685,7 @@ impl ChangesPage {
         let chip = |id: &'static str, label: &'static str, color: Hsla, act: HunkAct, cx: &mut Context<Self>| {
             div()
                 .id(id)
+                .control(accesskit::Role::Button, label, t)
                 .py(px(1.))
                 .px(px(7.))
                 .rounded(px(4.))
@@ -713,6 +719,7 @@ impl ChangesPage {
             .child(
                 div()
                     .id("changes-ask-line")
+                    .control(accesskit::Role::Button, "Ask AI about this line", t)
                     .py(px(1.))
                     .px(px(5.))
                     .rounded(px(4.))
@@ -739,6 +746,7 @@ impl ChangesPage {
             let rows = rows.clone();
             div()
                 .id(id)
+                .control(accesskit::Role::Button, label, t)
                 .py(px(3.))
                 .px(px(8.))
                 .rounded(px(5.))
@@ -762,6 +770,7 @@ impl ChangesPage {
             let rows = rows.clone();
             div()
                 .id("changes-back-to-agent")
+                .control(accesskit::Role::Button, "Back to Worker", t)
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -801,6 +810,7 @@ impl ChangesPage {
                 .child(
                     div()
                         .id("changes-ask-lines")
+                        .control(accesskit::Role::Button, "Ask AI about these lines", t)
                         .flex()
                         .items_center()
                         .gap(px(5.))

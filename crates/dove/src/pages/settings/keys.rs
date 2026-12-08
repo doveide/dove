@@ -323,6 +323,23 @@ fn start_recording(name: &'static str, window: &mut Window, cx: &mut App) {
     cx.refresh_windows();
 }
 
+/// Ctrl K's Ctrl Enter on a command ("change its key"), once this page
+/// shows: the page searched for the command (`label`), recording new keys
+/// for its action (`name`) when the page lists it.
+pub fn change_key(name: &str, label: &str, window: &mut Window, cx: &mut App) {
+    ensure_ui(window, cx);
+    let ui = cx.default_global::<KeysUi>();
+    let listed = ui.entries.as_ref().and_then(|entries| entries.iter().find(|entry| entry.name() == name).map(Entry::name));
+    let search = ui.search.clone();
+    if let Some(search) = search {
+        search.update(cx, |search, cx| search.set_value(label.to_string(), window, cx));
+    }
+    match listed {
+        Some(name) => start_recording(name, window, cx),
+        None => cx.refresh_windows(),
+    }
+}
+
 /// The keys of an entry's recorded context: where its own bindings hold.
 fn own_context(name: &str, cx: &App) -> Option<String> {
     let keymap = cx.key_bindings();

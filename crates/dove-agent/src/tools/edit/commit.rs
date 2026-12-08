@@ -121,7 +121,7 @@ pub(super) fn commit(changes: &[Change]) -> Result<(), String> {
                 }
                 After::Delete => {
                     injected(&change.target)?;
-                    std::fs::remove_file(&change.target)?;
+                    util::recycle(&change.target)?;
                     Ok(vec![Undo::Restore(change.target.clone(), change.before.clone().unwrap_or_default())])
                 }
                 After::Move { dest, .. } => {

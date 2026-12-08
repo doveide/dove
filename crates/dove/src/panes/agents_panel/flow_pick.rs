@@ -6,7 +6,11 @@
 //! ([`FlowLibrary`]), the one in use checked; a flow a chat can't run is
 //! shown greyed with why.
 
-use std::{rc::Rc, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use dove_agents::FlowChoice;
 use dove_flow::BUILTIN_ID;
@@ -35,10 +39,11 @@ struct Choice {
     refused: Option<String>,
 }
 
-/// The default flow, then the saved ones as the library lists them.
-fn choices(library: &[LibraryFlow]) -> Vec<Choice> {
+/// The default flow, then the project's own (`.dove/flows`), then the
+/// user's saved ones, as the library lists them.
+fn choices(library: &[LibraryFlow], own: &[LibraryFlow]) -> Vec<Choice> {
     let mut out = vec![Choice { id: BUILTIN_ID.into(), name: DEFAULT.into(), refused: None }];
-    out.extend(library.iter().map(|saved| Choice { id: saved.id.as_str().into(), name: saved.name.clone(), refused: refusal(saved) }));
+    out.extend(own.iter().chain(library).map(|saved| Choice { id: saved.id.as_str().into(), name: saved.name.clone(), refused: refusal(saved) }));
     out
 }
 
@@ -57,31 +62,50 @@ fn refusal(saved: &LibraryFlow) -> Option<String> {
     }
 }
 
-/// The choice that runs flow `id`.
-fn choice_of(id: &str) -> FlowChoice {
-    if id == BUILTIN_ID { FlowChoice::Builtin } else { FlowChoice::Saved(id.into()) }
+/// The choice that runs flow `id`: a project flow (`project:<slug>`) runs
+/// its file in `root`.
+fn choice_of(id: &str, root: Option<&Path>) -> FlowChoice {
+    let slug = dove_flow::project::referenced(&dove_flow::model::FlowId::new(id)).map(str::to_owned);
+    match (slug, root) {
+        _ if id == BUILTIN_ID => FlowChoice::Builtin,
+        (Some(slug), Some(root)) => FlowChoice::File(dove_flow::project::dir(root).join(format!("{slug}.{}", dove_flow::project::EXTENSION))),
+        _ => FlowChoice::Saved(id.into()),
+    }
 }
 
-/// The flow id `choice` runs, for the menu's check (`None`: a file or a
-/// Test run, which the menu doesn't list).
-pub(super) fn id_of(choice: &FlowChoice) -> Option<&str> {
+/// The flow id `choice` runs, for the menu's check (a project flow's file:
+/// its `project:<slug>`; `None`: another file or a Test run, which the
+/// menu doesn't list).
+pub(super) fn id_of(choice: &FlowChoice) -> Option<String> {
     match choice {
-        FlowChoice::Builtin => Some(BUILTIN_ID),
-        FlowChoice::Saved(id) => Some(id),
+        FlowChoice::Builtin => Some(BUILTIN_ID.to_owned()),
+        FlowChoice::Saved(id) => Some(id.to_string()),
+        FlowChoice::File(path) if dove_flow::project::is_flow_file(path) => Some(dove_flow::project::reference(path).to_string()),
         FlowChoice::File(_) | FlowChoice::TestRun { .. } => None,
     }
+}
+
+/// The window's project, whose own flows the menu lists.
+fn project_root(cx: &App) -> Option<PathBuf> {
+    let project = cx.try_global::<crate::panes::PaneDeps>()?.project.read(cx);
+    (!project.is_none()).then(|| project.root().to_path_buf())
+}
+
+/// The menu's flows: the user's and the window's project's own.
+fn listed(cx: &App) -> (Vec<Choice>, Option<PathBuf>) {
+    let root = project_root(cx);
+    let Some(library) = FlowLibrary::global(cx) else { return (choices(&[], &[]), root) };
+    let library = library.read(cx);
+    let own = root.as_deref().map_or(&[][..], |root| library.project_flows(root));
+    (choices(library.flows(), own), root)
 }
 
 /// The "Flow" row and its submenu. `current` is the flow in use (`None`:
 /// the project's, or not known yet); `project` adds the project's flow as
 /// the first choice (the new-task box, where nothing runs yet).
 pub(super) fn flow_row(current: Option<&str>, project: bool, on_pick: OnPick, cx: &App) -> MenuItem {
-    let library = FlowLibrary::global(cx);
     let shown = match current {
-        Some(id) => choices(library.as_ref().map_or(&[][..], |library| library.read(cx).flows()))
-            .into_iter()
-            .find(|choice| &*choice.id == id)
-            .map(|choice| choice.name),
+        Some(id) => listed(cx).0.into_iter().find(|choice| &*choice.id == id).map(|choice| choice.name),
         None => project.then(|| PROJECT.to_string()),
     };
     let row = MenuItem::new("Flow").icon(IconName::Workflow).submenu(flow_items(current, project, on_pick, cx));
@@ -94,8 +118,7 @@ pub(super) fn flow_row(current: Option<&str>, project: bool, on_pick: OnPick, cx
 /// The flows to pick from, the one in use checked: the Flow row's
 /// submenu, and the menu of the Agents tab's flow chip.
 pub(super) fn flow_items(current: Option<&str>, project: bool, on_pick: OnPick, cx: &App) -> Vec<MenuItem> {
-    let library = FlowLibrary::global(cx);
-    let choices = choices(library.as_ref().map_or(&[][..], |library| library.read(cx).flows()));
+    let (choices, root) = listed(cx);
     let mut items = Vec::with_capacity(choices.len() + 2);
     if project {
         let pick = on_pick.clone();
@@ -104,11 +127,11 @@ pub(super) fn flow_items(current: Option<&str>, project: bool, on_pick: OnPick, 
     }
     items.extend(choices.into_iter().map(|choice| {
         let pick = on_pick.clone();
-        let id = choice.id.clone();
+        let (id, root) = (choice.id.clone(), root.clone());
         let row = MenuItem::new(choice.name).check_icon(current == Some(&*choice.id));
         match choice.refused {
             Some(why) => row.detail(why).disabled(true),
-            None => row.on_select(move |window, cx| pick(Some(choice_of(&id)), window, cx)),
+            None => row.on_select(move |window, cx| pick(Some(choice_of(&id, root.as_deref())), window, cx)),
         }
     }));
     items
@@ -117,33 +140,30 @@ pub(super) fn flow_items(current: Option<&str>, project: bool, on_pick: OnPick, 
 /// The name of the flow a task started in `cwd` runs: the picked one, else
 /// the one the project resolves to (its mapping, else the default), else
 /// the built-in "Default team".
-pub(super) fn flow_name(picked: Option<&FlowChoice>, cwd: &std::path::Path, cx: &App) -> SharedString {
+pub(super) fn flow_name(picked: Option<&FlowChoice>, cwd: &Path, cx: &App) -> SharedString {
     let library = FlowLibrary::global(cx);
     let library = library.as_ref().map(|library| library.read(cx));
     let id = match picked {
-        Some(choice) => id_of(choice).map(str::to_string),
+        Some(choice) => id_of(choice),
         None => library.and_then(|library| library.resolved(cwd)).map(|id| id.as_str().to_string()),
     };
-    named(id.as_deref(), library.map_or(&[][..], |library| library.flows())).into()
+    let root = project_root(cx);
+    let own = match (root.as_deref(), library) {
+        (Some(root), Some(library)) => library.project_flows(root),
+        _ => &[],
+    };
+    let flows = library.map_or(&[][..], |library| library.flows());
+    named(id.as_deref(), own, flows).into()
 }
 
 /// What flow `id` is called (`None` or the built-in: "Default team"; a
-/// saved flow no longer in the library: its id).
-fn named(id: Option<&str>, library: &[LibraryFlow]) -> String {
+/// flow no longer listed: its id).
+fn named(id: Option<&str>, own: &[LibraryFlow], library: &[LibraryFlow]) -> String {
     match id {
         None => DEFAULT.into(),
         Some(id) if id == BUILTIN_ID => DEFAULT.into(),
-        Some(id) => library.iter().find(|saved| saved.id.as_str() == id).map_or_else(|| id.to_string(), |saved| saved.name.clone()),
+        Some(id) => own.iter().chain(library).find(|saved| saved.id.as_str() == id).map_or_else(|| id.to_string(), |saved| saved.name.clone()),
     }
-}
-
-/// Where the user's flows are edited today (Settings › Agents, its flows
-/// section): the board's "Flows" switch and the flow chip's "Edit flows".
-pub(crate) fn open_flows(window: &mut Window, cx: &mut App) {
-    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
-    window.defer(cx, move |window, cx| {
-        workspace.update(cx, |workspace, cx| workspace.open_settings_at(crate::settings::registry::Page::Agents, Some("agents.flows"), window, cx));
-    });
 }
 
 #[cfg(test)]
@@ -167,14 +187,29 @@ mod tests {
             saved("broken", "Broken", true, 2, true),
             saved("gone", "Gone", true, 1, false),
         ];
-        let choices = choices(&library);
+        let choices = choices(&library, &[]);
         let got: Vec<(&str, Option<&str>)> = choices.iter().map(|choice| (&*choice.id, choice.refused.as_deref())).collect();
         assert_eq!(
             got,
             [(BUILTIN_ID, None), ("review", None), ("nightly", Some("no On prompt")), ("broken", Some("2 problems")), ("gone", Some("couldn't open"))]
         );
-        assert_eq!(choice_of(BUILTIN_ID), FlowChoice::Builtin);
-        assert_eq!(choice_of("review"), FlowChoice::Saved("review".into()));
+        assert_eq!(choice_of(BUILTIN_ID, None), FlowChoice::Builtin);
+        assert_eq!(choice_of("review", None), FlowChoice::Saved("review".into()));
+    }
+
+    /// The project's own flows come before the user's, and a pick runs the
+    /// project's file.
+    #[test]
+    fn project_flows_run_their_file() {
+        let own = [saved("project:triage", "Triage new issues", true, 0, true)];
+        let library = [saved("review", "Review first", true, 0, true)];
+        let ids: Vec<String> = choices(&library, &own).iter().map(|choice| choice.id.to_string()).collect();
+        assert_eq!(ids, [BUILTIN_ID, "project:triage", "review"]);
+        let root = Path::new("work");
+        let choice = choice_of("project:triage", Some(root));
+        assert_eq!(choice, FlowChoice::File(root.join(".dove").join("flows").join("triage.json")));
+        assert_eq!(id_of(&choice).as_deref(), Some("project:triage"));
+        assert_eq!(named(Some("project:triage"), &own, &library), "Triage new issues");
     }
 
     /// The chip names the built-in "Default team", a saved flow by its
@@ -182,9 +217,9 @@ mod tests {
     #[test]
     fn chip_names_the_flow() {
         let library = [saved("review", "Review first", true, 0, true)];
-        assert_eq!(named(None, &library), DEFAULT);
-        assert_eq!(named(Some(BUILTIN_ID), &library), DEFAULT);
-        assert_eq!(named(Some("review"), &library), "Review first");
-        assert_eq!(named(Some("gone"), &library), "gone");
+        assert_eq!(named(None, &[], &library), DEFAULT);
+        assert_eq!(named(Some(BUILTIN_ID), &[], &library), DEFAULT);
+        assert_eq!(named(Some("review"), &[], &library), "Review first");
+        assert_eq!(named(Some("gone"), &[], &library), "gone");
     }
 }

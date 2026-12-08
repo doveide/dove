@@ -59,6 +59,8 @@ pub struct ProjectsSettings {
     /// The main window was left with no project open: the next launch
     /// opens none either (a folder given on the command line still opens).
     pub none_open: bool,
+    /// Projects pinned to the top of the start screen's list, in pin order.
+    pub pinned: Vec<PathBuf>,
 }
 
 /// Whether `a` and `b` name the same folder (case-insensitively on Windows,
@@ -508,6 +510,249 @@ pub fn clone_progress(line: &str) -> Option<(String, f32)> {
     Some((phase.trim().to_string(), start + span * fraction))
 }
 
+/// One row of the start screen's recent projects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartRow {
+    pub path: PathBuf,
+    /// When it was last opened; `None` for a pinned project no longer among
+    /// the recent ones.
+    pub opened: Option<i64>,
+    pub pinned: bool,
+}
+
+/// The start screen's order: pinned projects first (in the order they were
+/// pinned), then the others, latest first.
+pub fn start_rows(recent: &[RecentProject], pinned: &[PathBuf]) -> Vec<StartRow> {
+    let opened = |path: &Path| recent.iter().find(|project| same_path(&project.path, path)).map(|project| project.opened);
+    let mut rows: Vec<StartRow> = pinned
+        .iter()
+        .map(|path| StartRow { path: path.clone(), opened: opened(path), pinned: true })
+        .collect();
+    let mut rest: Vec<&RecentProject> = recent.iter().filter(|project| !pinned.iter().any(|pin| same_path(pin, &project.path))).collect();
+    rest.sort_by_key(|project| std::cmp::Reverse(project.opened));
+    rows.extend(rest.into_iter().map(|project| StartRow { path: project.path.clone(), opened: Some(project.opened), pinned: false }));
+    rows
+}
+
+/// Pin `path` to the top, or unpin it.
+pub fn toggle_pin(pinned: &mut Vec<PathBuf>, path: &Path) {
+    match pinned.iter().position(|pin| same_path(pin, path)) {
+        Some(ix) => {
+            pinned.remove(ix);
+        }
+        None => pinned.push(path.to_path_buf()),
+    }
+}
+
+/// What "Remove from recent" took out, for its Undo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removed {
+    pub path: PathBuf,
+    pub recent: Option<(usize, RecentProject)>,
+    pub pin: Option<usize>,
+}
+
+/// Take `path` out of the recent projects and the pins (the folder stays).
+pub fn remove_recent(stored: &mut ProjectsSettings, path: &Path) -> Removed {
+    let recent = stored.recent.iter().position(|project| same_path(&project.path, path)).map(|ix| (ix, stored.recent.remove(ix)));
+    let pin = stored.pinned.iter().position(|pin| same_path(pin, path));
+    if let Some(ix) = pin {
+        stored.pinned.remove(ix);
+    }
+    Removed { path: path.to_path_buf(), recent, pin }
+}
+
+/// Undo [`remove_recent`]: the project back where it was.
+pub fn restore_recent(stored: &mut ProjectsSettings, removed: &Removed) {
+    if let Some((ix, project)) = &removed.recent
+        && !stored.recent.iter().any(|known| same_path(&known.path, &project.path))
+    {
+        stored.recent.insert((*ix).min(stored.recent.len()), project.clone());
+    }
+    if let Some(ix) = removed.pin
+        && !stored.pinned.iter().any(|pin| same_path(pin, &removed.path))
+    {
+        stored.pinned.insert(ix.min(stored.pinned.len()), removed.path.clone());
+    }
+}
+
+/// Whether a project named `name` at `path` matches what was typed in
+/// "Find a project": every word in its name or its folder.
+pub fn matches_project(name: &str, path: &Path, query: &str) -> bool {
+    let haystack = format!("{name} {}", path.display()).to_lowercase();
+    query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
+}
+
+/// What one line of `git clone --progress` says, read further than
+/// [`clone_progress`]: how much came so far and how fast.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneStats {
+    pub phase: String,
+    /// The clone as a whole, 0 to 1.
+    pub progress: f32,
+    /// "Receiving objects" only: bytes so far, bytes a second, and the share
+    /// of the objects received.
+    pub received: Option<u64>,
+    pub rate: Option<u64>,
+    pub receiving: Option<f32>,
+}
+
+/// [`clone_progress`] with the receiving phase's sizes:
+/// "Receiving objects:  62% (620/1000), 114.00 MiB | 12.00 MiB/s".
+pub fn clone_stats(line: &str) -> Option<CloneStats> {
+    let (phase, progress) = clone_progress(line)?;
+    let mut stats = CloneStats { phase, progress, received: None, rate: None, receiving: None };
+    if stats.phase == "Receiving objects" {
+        let rest = line.split_once(':').map_or("", |(_, rest)| rest);
+        stats.receiving = rest.trim().split('%').next().and_then(|percent| percent.trim().parse::<f32>().ok()).map(|percent| percent / 100.);
+        if let Some((_, sizes)) = rest.split_once("),") {
+            let mut parts = sizes.split('|');
+            stats.received = parts.next().and_then(parse_size);
+            stats.rate = parts.next().and_then(|rate| parse_size(rate.trim().trim_end_matches(", done.").trim_end_matches("/s")));
+        }
+    }
+    Some(stats)
+}
+
+/// The file ids of `git ls-tree -r` output, one a line: what a partial
+/// clone fetches before its checkout (submodules' commits left out).
+pub fn tree_blobs(listing: &str) -> String {
+    let mut ids = String::new();
+    for line in listing.lines() {
+        let mut fields = line.split('\t').next().unwrap_or("").split_whitespace();
+        if let (Some(_mode), Some("blob"), Some(id)) = (fields.next(), fields.next(), fields.next()) {
+            ids.push_str(id);
+            ids.push('\n');
+        }
+    }
+    ids
+}
+
+/// "114.00 MiB" → bytes.
+pub fn parse_size(text: &str) -> Option<u64> {
+    let text = text.trim().trim_end_matches(',');
+    let (number, unit) = text.split_once(char::is_whitespace)?;
+    let number: f64 = number.trim().parse().ok()?;
+    let scale = match unit.trim() {
+        "bytes" | "B" => 1.,
+        "KiB" => 1024.,
+        "MiB" => 1024. * 1024.,
+        "GiB" => 1024. * 1024. * 1024.,
+        _ => return None,
+    };
+    Some((number * scale) as u64)
+}
+
+/// Bytes as the clone says them: "184 MB", "820 KB", "1.4 GB".
+pub fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1024.;
+    let bytes = bytes as f64;
+    if bytes >= KB * KB * KB {
+        format!("{:.1} GB", bytes / (KB * KB * KB))
+    } else if bytes >= KB * KB {
+        format!("{:.0} MB", bytes / (KB * KB))
+    } else {
+        format!("{:.0} KB", (bytes / KB).max(1.))
+    }
+}
+
+/// What a clone phase is called on screen.
+pub fn phase_label(phase: &str) -> &'static str {
+    match phase {
+        "Enumerating objects" | "Counting objects" | "Compressing objects" => "Asking for files",
+        "Receiving objects" => "Getting files",
+        "Resolving deltas" => "Unpacking",
+        _ => "Writing files",
+    }
+}
+
+/// "114 MB of 184 MB · 12 MB/s" and "about 10 s left", from how much came
+/// so far, the share of objects that is, and the rate.
+pub fn clone_amounts(received: u64, receiving: f32, rate: Option<u64>) -> (String, Option<String>) {
+    let total = (receiving > 0.01).then(|| (received as f64 / f64::from(receiving)) as u64).filter(|total| *total >= received);
+    let mut amounts = match total {
+        Some(total) => format!("{} of {}", human_size(received), human_size(total)),
+        None => human_size(received),
+    };
+    if let Some(rate) = rate.filter(|rate| *rate > 0) {
+        amounts.push_str(&format!(" · {}/s", human_size(rate)));
+    }
+    let left = total.zip(rate.filter(|rate| *rate > 0)).map(|(total, rate)| {
+        let secs = (total.saturating_sub(received) / rate).max(1);
+        if secs < 60 { format!("about {secs} s left") } else { format!("about {} min left", secs.div_ceil(60)) }
+    });
+    (amounts, left)
+}
+
+/// Why a clone failed, from what git said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloneFailure {
+    /// Private, not signed in, or the link is wrong.
+    NoAccess,
+    /// The host can't be reached (offline, or a wrong host).
+    Unreachable(String),
+    /// The folder is already there.
+    Exists,
+    Other,
+}
+
+/// Read git's stderr for why the clone failed.
+pub fn classify_failure(stderr: &str) -> CloneFailure {
+    let lower = stderr.to_lowercase();
+    if lower.contains("already exists and is not an empty directory") {
+        CloneFailure::Exists
+    } else if lower.contains("could not resolve host") || lower.contains("failed to connect") || lower.contains("could not connect") || lower.contains("timed out") {
+        let host = lower
+            .split("could not resolve host:")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(str::to_string)
+            .or_else(|| {
+                stderr
+                    .split(['\'', ' ', '\n'])
+                    .find_map(|word| word.strip_prefix("https://").or_else(|| word.strip_prefix("http://")))
+                    .map(|rest| rest.split('/').next().unwrap_or(rest).to_string())
+            })
+            .unwrap_or_default();
+        CloneFailure::Unreachable(host)
+    } else if ["repository not found", "authentication failed", "could not read username", "permission denied", "access denied", "terminal prompts disabled", "does not appear to be a git repository", "403", "401"]
+        .iter()
+        .any(|sign| lower.contains(sign))
+    {
+        CloneFailure::NoAccess
+    } else {
+        CloneFailure::Other
+    }
+}
+
+/// The SSH link of an https link on a known forge:
+/// `https://github.com/acme/billing` → `git@github.com:acme/billing.git`.
+pub fn ssh_link(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://").or_else(|| url.trim().strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let path = path.trim_end_matches('/');
+    if !["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"].contains(&host) || path.split('/').filter(|part| !part.is_empty()).count() < 2 {
+        return None;
+    }
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    Some(format!("git@{host}:{path}.git"))
+}
+
+/// `owner/repo` of a GitHub link (https or SSH), for `gh repo view`.
+pub fn github_slug(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))
+        .or_else(|| url.strip_prefix("github.com/"))
+        .or_else(|| url.strip_prefix("git@github.com:"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    let mut parts = path.trim_end_matches('/').split('/');
+    let owner = parts.next().filter(|owner| !owner.is_empty())?;
+    let repo = parts.next().map(|repo| repo.strip_suffix(".git").unwrap_or(repo)).filter(|repo| !repo.is_empty())?;
+    Some(format!("{owner}/{repo}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -858,5 +1103,99 @@ mod tests {
         assert!((progress - 0.4).abs() < 1e-6);
         assert!(clone_progress("remote: Counting objects: 100% (5/5), done.").is_some());
         assert!(clone_progress("Cloning into 'repo'...").is_none());
+    }
+
+    #[test]
+    fn pinned_projects_come_first_then_the_latest() {
+        let recent = vec![
+            RecentProject { path: p("/c"), opened: 9 },
+            RecentProject { path: p("/old"), opened: 5 },
+            RecentProject { path: p("/k"), opened: 30 },
+        ];
+        let pinned = vec![p("/old"), p("/gone")];
+        let rows = start_rows(&recent, &pinned);
+        let order: Vec<&Path> = rows.iter().map(|row| row.path.as_path()).collect();
+        assert_eq!(order, [Path::new("/old"), Path::new("/gone"), Path::new("/k"), Path::new("/c")]);
+        assert_eq!((rows[0].opened, rows[0].pinned), (Some(5), true));
+        assert_eq!(rows[1].opened, None, "a pin outlives the recent list");
+        let mut pins = pinned.clone();
+        toggle_pin(&mut pins, Path::new("/old"));
+        assert_eq!(pins, vec![p("/gone")]);
+        toggle_pin(&mut pins, Path::new("/k"));
+        assert_eq!(pins, vec![p("/gone"), p("/k")]);
+    }
+
+    #[test]
+    fn removing_from_recent_undoes_to_the_same_place() {
+        let mut stored = ProjectsSettings {
+            recent: vec![RecentProject { path: p("/a"), opened: 3 }, RecentProject { path: p("/b"), opened: 2 }, RecentProject { path: p("/c"), opened: 1 }],
+            pinned: vec![p("/x"), p("/b")],
+            ..ProjectsSettings::default()
+        };
+        let before = stored.clone();
+        let removed = remove_recent(&mut stored, Path::new("/b"));
+        assert_eq!(stored.recent.len(), 2);
+        assert_eq!(stored.pinned, vec![p("/x")]);
+        restore_recent(&mut stored, &removed);
+        assert_eq!(stored, before);
+        // Undo twice doesn't add it twice.
+        restore_recent(&mut stored, &removed);
+        assert_eq!(stored, before);
+    }
+
+    #[test]
+    fn finding_a_project_matches_names_and_folders() {
+        assert!(matches_project("sp-site", Path::new("/code/sp-site"), "site"));
+        assert!(matches_project("docs", Path::new("/code/docs-site"), "SITE"));
+        assert!(matches_project("blog", Path::new("/home/me/code/blog"), "code blog"));
+        assert!(!matches_project("blog", Path::new("/code/blog"), "site"));
+    }
+
+    #[test]
+    fn clone_lines_give_sizes_speed_and_time_left() {
+        let stats = clone_stats("Receiving objects:  62% (620/1000), 114.00 MiB | 12.00 MiB/s").unwrap();
+        assert_eq!(stats.received, Some(114 * 1024 * 1024));
+        assert_eq!(stats.rate, Some(12 * 1024 * 1024));
+        assert_eq!(stats.receiving, Some(0.62));
+        let (amounts, left) = clone_amounts(stats.received.unwrap(), 0.62, stats.rate);
+        assert_eq!(amounts, "114 MB of 184 MB · 12 MB/s");
+        assert_eq!(left.as_deref(), Some("about 5 s left"));
+        let resolving = clone_stats("Resolving deltas:  50% (5/10)").unwrap();
+        assert_eq!((resolving.received, phase_label(&resolving.phase)), (None, "Unpacking"));
+        assert_eq!(parse_size("820.50 KiB"), Some(840_192));
+        assert_eq!(human_size(3 * 1024 * 1024 * 1024 / 2), "1.5 GB");
+        // Nothing to divide by yet: no total, no time left.
+        assert_eq!(clone_amounts(2048, 0., None), ("2 KB".to_string(), None));
+        // The last line ends with ", done.".
+        let done = clone_stats("Receiving objects: 100% (1000/1000), 184.00 MiB | 12.00 MiB/s, done.").unwrap();
+        assert_eq!((done.received, done.rate), (Some(184 * 1024 * 1024), Some(12 * 1024 * 1024)));
+    }
+
+    #[test]
+    fn a_partial_clone_fetches_the_files_of_its_tree() {
+        let listing = "100644 blob 1111111111111111111111111111111111111111\tREADME.md\n\
+                       160000 commit 2222222222222222222222222222222222222222\tvendor/lib\n\
+                       100755 blob 3333333333333333333333333333333333333333\tdir/run me.sh\n";
+        assert_eq!(tree_blobs(listing), "1111111111111111111111111111111111111111\n3333333333333333333333333333333333333333\n");
+        assert_eq!(tree_blobs(""), "");
+    }
+
+    #[test]
+    fn clone_failures_read_like_git_said_them() {
+        let no_access = "remote: Repository not found.\nfatal: Authentication failed for 'https://github.com/acme/billing/'";
+        assert_eq!(classify_failure(no_access), CloneFailure::NoAccess);
+        assert_eq!(classify_failure("fatal: could not read Username for 'https://github.com': terminal prompts disabled"), CloneFailure::NoAccess);
+        assert_eq!(
+            classify_failure("fatal: unable to access 'https://github.com/a/b/': Could not resolve host: github.com"),
+            CloneFailure::Unreachable("github.com".into())
+        );
+        assert_eq!(classify_failure("fatal: destination path 'dove' already exists and is not an empty directory."), CloneFailure::Exists);
+        assert_eq!(classify_failure("fatal: early EOF"), CloneFailure::Other);
+        assert_eq!(ssh_link("https://github.com/acme/billing").as_deref(), Some("git@github.com:acme/billing.git"));
+        assert_eq!(ssh_link("https://github.com/acme/billing.git/").as_deref(), Some("git@github.com:acme/billing.git"));
+        assert_eq!(ssh_link("https://example.com/a/b"), None);
+        assert_eq!(github_slug("https://github.com/dove-ide/dove").as_deref(), Some("dove-ide/dove"));
+        assert_eq!(github_slug("git@github.com:dove-ide/dove.git").as_deref(), Some("dove-ide/dove"));
+        assert_eq!(github_slug("https://gitlab.com/a/b"), None);
     }
 }

@@ -156,6 +156,8 @@ struct Server {
     instructions: Option<String>,
     live: Option<Live>,
     commands: Option<mpsc::UnboundedSender<Command>>,
+    /// What its newest local process wrote to stderr (kept after it stops).
+    log: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 #[derive(Clone)]
@@ -181,7 +183,7 @@ impl McpHub {
                     McpStatus::Connecting
                 };
                 let settled = status != McpStatus::Connecting;
-                Server { config, status, settled, attempts: 0, tools: Vec::new(), instructions: None, live: None, commands: None }
+                Server { config, status, settled, attempts: 0, tools: Vec::new(), instructions: None, live: None, commands: None, log: None }
             })
             .collect();
         let any_enabled = servers.iter().any(|server| server.config.enabled);
@@ -253,6 +255,15 @@ impl McpHub {
     /// Every configured server's status, in config order.
     pub fn statuses(&self) -> Vec<(String, McpStatus)> {
         self.inner.lock().servers.iter().map(|server| (server.config.name.clone(), server.status.clone())).collect()
+    }
+
+    /// The last lines `server`'s local process wrote to stderr, oldest
+    /// first (a run's "See its log"); empty for a remote server.
+    pub fn log(&self, server: &str) -> Vec<String> {
+        let state = self.inner.lock();
+        let log = state.servers.iter().find(|found| found.config.name == server).and_then(|found| found.log.clone());
+        drop(state);
+        log.map(|log| log.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap_or_default()
     }
 
     /// Every tool with its server's own name, servers in config order and
@@ -668,7 +679,10 @@ impl Inner {
                     return tool::failure(
                         server,
                         tool_name,
-                        &format!("timed out after {} ms; the server was told to cancel it", limit.as_millis()),
+                        &match limit.subsec_millis() {
+                            0 => format!("timed out after {} s; the server was told to cancel it", limit.as_secs()),
+                            _ => format!("timed out after {} ms; the server was told to cancel it", limit.as_millis()),
+                        },
                     );
                 },
                 End::Aborted => return tool::failure(server, tool_name, "aborted; the server was told to cancel the call"),
@@ -938,6 +952,9 @@ async fn supervise(
                 match connect_server(&config, &cx, &weak, &mut legacy_sse).await {
                     Ok(connection) => {
                         let stderr = connection.stderr.clone();
+                        if stderr.is_some() {
+                            inner.update(index, |server| server.log = stderr.clone());
+                        }
                         match serve(&inner, index, connection, &mut commands, &config).await {
                             Served::Stop => Mode::Stop,
                             Served::Reconnect => {

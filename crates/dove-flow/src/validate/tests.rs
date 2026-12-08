@@ -41,7 +41,7 @@ fn report() -> NodeKind {
 }
 
 fn n(id: &str, kind: NodeKind) -> Node {
-    Node { id: NodeId::new(id), at: [0.0, 0.0], kind }
+    Node { name: String::new(), color: None, off: false, id: NodeId::new(id), at: [0.0, 0.0], kind }
 }
 
 fn end(text: &str) -> PortRef {
@@ -50,7 +50,7 @@ fn end(text: &str) -> PortRef {
 }
 
 fn graph(nodes: Vec<Node>, wires: &[(&str, &str)], swarms: &BTreeMap<SwarmId, Swarm>) -> Graph {
-    let mut graph = Graph { nodes, wires: Vec::new() };
+    let mut graph = Graph { comments: Vec::new(), nodes, wires: Vec::new() };
     for (i, (from, to)) in wires.iter().enumerate() {
         let (from, to) = (end(from), end(to));
         let port = |end: &PortRef| ports::find(&graph.node(&end.node).unwrap().kind, swarms, &end.port);
@@ -58,7 +58,7 @@ fn graph(nodes: Vec<Node>, wires: &[(&str, &str)], swarms: &BTreeMap<SwarmId, Sw
             (Some(out), Some(into)) => ports::infer(&out, &into).unwrap_or(WireKind::RunsNext),
             _ => WireKind::RunsNext,
         };
-        graph.wires.push(Wire { id: WireId::new(format!("w{}", i + 1)), kind, from, to, retry: None });
+        graph.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new(format!("w{}", i + 1)), kind, from, to, retry: None });
     }
     graph
 }
@@ -69,12 +69,13 @@ fn make(nodes: Vec<Node>, wires: &[(&str, &str)]) -> Flow {
         name: "Test".into(),
         summary: String::new(),
         rev: 0,
-        limits: FlowLimits { budget: Some(10.0), max_agents: 32, max_depth: 2 },
+        limits: FlowLimits { budget: Some(10.0), max_agents: 32, max_depth: 2, on_budget: Default::default() },
         talk: TalkMode::Wired,
         graph: graph(nodes, wires, &BTreeMap::new()),
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 
@@ -274,6 +275,9 @@ fn f06_runs_next_circles_go_through_loop_until_or_a_retry() {
     // A node running itself.
     let mut own = base();
     own.graph.wires.push(Wire {
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
         id: WireId::new("w9"),
         kind: WireKind::RunsNext,
         from: end("lead.then"),
@@ -505,7 +509,7 @@ fn f12_delegation_fits_the_depth() {
         &[("s1.task", "s2.task"), ("s2.hands", "s3.task"), ("s3.hands", "s4.task"), ("s2.result", "s5.findings"), ("s2.then", "s5.done")],
         &swarms,
     );
-    swarms.insert(SwarmId::new("research"), Swarm { name: "Research swarm".into(), graph: inner });
+    swarms.insert(SwarmId::new("research"), Swarm { name: "Research swarm".into(), graph: inner, ..Swarm::default() });
     let mut nested = make(
         vec![
             n("p", NodeKind::OnPrompt),
@@ -565,7 +569,7 @@ fn f14_on_prompt_reaches_one_agent_first() {
         &one(&flow, "F14"),
         Severity::Error,
         &[node_at("p"), node_at("a"), node_at("b")],
-        "On prompt starts two agents; only one can answer you. Put a Parallel before them.",
+        "On prompt starts two agents and nothing waits for them all; only one can answer you. Start them from one then pin and wire their thens into one node.",
     );
     assert_eq!(entry_agent(&flow), None);
     // Through a tool node first is still one entry agent.
@@ -573,6 +577,19 @@ fn f14_on_prompt_reaches_one_agent_first() {
     let pre = flow_with_build(build);
     assert_eq!(entry_agent(&pre), Some(NodeId::new("a")));
     none(&pre, "F14");
+    // One then pin into both, and a Judge that waits for both (139811 "At the
+    // same time"): the Judge's answer is the one.
+    let both = |judged: bool| {
+        let mut wires = vec![("p.then", "a.start"), ("p.then", "b.start"), ("p.task", "a.task"), ("p.task", "b.task"), ("a.then", "j.start")];
+        if judged {
+            wires.push(("b.then", "j.start"));
+        }
+        make(vec![n("p", NodeKind::OnPrompt), n("a", agent("Answer A")), n("b", agent("Answer B")), n("j", agent("Judge"))], &wires)
+    };
+    none(&both(true), "F14");
+    assert_eq!(entry_agent(&both(true)), None, "the conductor runs both");
+    // Only one of them goes on to the Judge: nothing waits for the other.
+    one(&both(false), "F14");
 }
 
 fn flow_with_build(build: NodeKind) -> Flow {
@@ -591,6 +608,7 @@ fn f15_a_swarm_has_one_input_and_an_output() {
     flow.swarms.insert(SwarmId::new("s"), Swarm {
         name: "Research swarm".into(),
         graph: graph(vec![n("x", agent("Researcher"))], &[], &BTreeMap::new()),
+        ..Swarm::default()
     });
     let problems: Vec<Problem> = validate(&flow).into_iter().filter(|problem| problem.code == "F15").collect();
     let messages: Vec<&str> = problems.iter().map(|problem| problem.message.as_str()).collect();
@@ -615,7 +633,7 @@ fn f16_triggers_are_set_up() {
     let trigger = |kind: NodeKind| {
         let mut flow = base();
         flow.graph.nodes.push(n("t", kind));
-        flow.graph.wires.push(Wire { id: WireId::new("w9"), kind: WireKind::RunsNext, from: end("t.then"), to: end("r.report"), retry: None });
+        flow.graph.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w9"), kind: WireKind::RunsNext, from: end("t.then"), to: end("r.report"), retry: None });
         flow
     };
     let save = trigger(NodeKind::OnFileSave { pattern: " ".into(), debounce_ms: 500 });
@@ -687,7 +705,7 @@ fn w01_unwired_outcomes_end_the_run() {
     let command = NodeKind::RunCommand { title: "Deploy".into(), command: "make deploy".into(), timeout_secs: None };
     let flow = grow(vec![n("c", command)], &[("lead.then", "c.run")]);
     assert_eq!(one(&flow, "W01").message, "‘failed’ goes nowhere: when ‘Deploy’ fails, the run ends there.");
-    let ask = NodeKind::AskMeFirst { question: "Ship it?".into() };
+    let ask = NodeKind::ask_me_first("Ship it?");
     let flow = grow(vec![n("a", ask)], &[("lead.then", "a.ask"), ("a.approved", "r.report")]);
     assert_eq!(one(&flow, "W01").message, "‘declined’ goes nowhere: when you decline, the run ends there.");
 }
@@ -724,23 +742,6 @@ fn w04_one_debugger_one_copy() {
     });
     let flow = grow(vec![n("c", cpp)], &[("lead.hands", "c.task")]);
     assert_problem(&one(&flow, "W04"), Severity::Warning, &[node_at("c")], "C++ Agent can run 3 copies that would share one debugger. Set copies at once to 1.");
-}
-
-#[test]
-fn w05_talking_needs_running_together() {
-    let flow = make(
-        vec![n("p", NodeKind::OnPrompt), n("a", agent("Planner")), n("b", agent("Reviewer")), n("r", report())],
-        &[("p.then", "a.start"), ("p.task", "a.task"), ("a.then", "b.start"), ("a.result", "b.inputs"), ("b.then", "r.report"), ("a.talk", "b.talk")],
-    );
-    assert_problem(
-        &one(&flow, "W05"),
-        Severity::Warning,
-        &[wire_at("w6"), node_at("a"), node_at("b")],
-        "Planner and Reviewer never run together, so they can't talk.",
-    );
-    // Siblings a lead runs at once may talk.
-    let siblings = grow(vec![n("a", agent("Server")), n("b", agent("Web"))], &[("lead.hands", "a.task"), ("lead.hands", "b.task"), ("a.talk", "b.talk")]);
-    assert_eq!(validate(&siblings), []);
 }
 
 #[test]
@@ -910,7 +911,7 @@ fn random_kind(rng: &mut Rng, swarms: &[SwarmId]) -> NodeKind {
         6 => NodeKind::Parallel { lanes: rng.below(10) as u8 },
         7 => NodeKind::WaitForAll { inputs: rng.below(10) as u8 },
         8 => NodeKind::LoopUntil { condition: Condition::Contains { text: "ok".into() }, max_rounds: rng.below(25) as u8 },
-        9 => NodeKind::AskMeFirst { question: "Go?".into() },
+        9 => NodeKind::ask_me_first("Go?"),
         10 => NodeKind::RunCommand { title: "Run".into(), command: ["", "make"][rng.below(2)].into(), timeout_secs: None },
         11 => NodeKind::RunTests { title: "Tests".into(), filter: None },
         12 => NodeKind::Build { title: String::new(), check_only: false },
@@ -926,7 +927,7 @@ fn random_kind(rng: &mut Rng, swarms: &[SwarmId]) -> NodeKind {
 fn random_graph(rng: &mut Rng, swarms: &[SwarmId], all: &BTreeMap<SwarmId, Swarm>) -> Graph {
     let count = 1 + rng.below(9);
     let nodes: Vec<Node> = (0..count).map(|i| n(&format!("n{i}"), random_kind(rng, swarms))).collect();
-    let mut graph = Graph { nodes, wires: Vec::new() };
+    let mut graph = Graph { comments: Vec::new(), nodes, wires: Vec::new() };
     for i in 0..rng.below(16) {
         let a = &graph.nodes[rng.below(count)];
         let b = &graph.nodes[rng.below(count)];
@@ -943,6 +944,9 @@ fn random_graph(rng: &mut Rng, swarms: &[SwarmId], all: &BTreeMap<SwarmId, Swarm
         }
         let retry = [None, None, Some(0), Some(3)][rng.below(4)];
         graph.wires.push(Wire {
+            after_limit: Default::default(),
+            ask: None,
+            via: Vec::new(),
             id: WireId::new(format!("w{i}")),
             kind,
             from: PortRef { node: a.id.clone(), port: from.id.clone() },
@@ -959,7 +963,7 @@ fn random_flow(seed: u64) -> Flow {
     let mut swarms = BTreeMap::new();
     for id in &ids {
         let graph = random_graph(&mut rng, &ids, &swarms);
-        swarms.insert(id.clone(), Swarm { name: format!("Swarm {id}"), graph });
+        swarms.insert(id.clone(), Swarm { name: format!("Swarm {id}"), graph, ..Swarm::default() });
     }
     let graph = random_graph(&mut rng, &ids, &swarms);
     Flow {
@@ -971,12 +975,14 @@ fn random_flow(seed: u64) -> Flow {
             budget: [None, Some(1.0), Some(0.0)][rng.below(3)],
             max_agents: [0, 1, 8, 32][rng.below(4)],
             max_depth: rng.below(4) as u8,
+            on_budget: Default::default(),
         },
         talk: [TalkMode::Wired, TalkMode::Open][rng.below(2)],
         graph,
         swarms,
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 

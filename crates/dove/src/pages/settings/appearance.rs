@@ -42,6 +42,12 @@ const PACES: &[Choice] = &[
     Choice::new(Def::Str("Fast"), "Fast").desc("Animations cut to 80 ms at most."),
 ];
 
+const READ_OUT: &[Choice] = &[
+    Choice::new(Def::Str("everything"), "Everything"),
+    Choice::new(Def::Str("needs"), "Only what needs me"),
+    Choice::new(Def::Str("nothing"), "Nothing"),
+];
+
 /// Whether a software adapter draws dove (the lean look matters only there).
 fn software_adapter(cx: &App) -> bool {
     crate::lean::graphics(cx).is_some_and(|graphics| graphics.software)
@@ -123,6 +129,20 @@ pub const SETTINGS: &[Setting] = &[
         .words("animation speed motion")
         .legacy("/pace")
         .on_change(crate::motion::apply_pace),
+    Setting::new("appearance.less_motion", Page::Appearance, "Accessibility", "Less motion", Def::Bool(false), Control::Toggle)
+        .desc("No sliding panels or moving wires.")
+        .words("animation reduce motion accessibility")
+        .on_change(crate::motion::apply_motion),
+    Setting::new("appearance.strong_focus", Page::Appearance, "Accessibility", "Stronger focus rings", Def::Bool(false), Control::Toggle)
+        .desc("3 px and higher contrast.")
+        .words("keyboard focus ring outline contrast accessibility")
+        .on_change(|cx| cx.refresh_windows()),
+    Setting::new("appearance.a11y_code_size", Page::Appearance, "Accessibility", "Code text size", Def::Null, Control::Custom(controls::code_size))
+        .desc("The same as Text › Code text size.")
+        .words("font size bigger larger editor accessibility"),
+    Setting::new("appearance.read_progress", Page::Appearance, "Accessibility", "Read agents' progress", Def::Str("needs"), Control::Select(READ_OUT))
+        .desc("What Narrator or NVDA reads out as agents work.")
+        .words("screen reader narrator nvda announce accessibility"),
     Setting::new("appearance.graphics", Page::Appearance, "Graphics", "Graphics adapter", Def::Null, Control::Block(controls::graphics))
         .words("gpu graphics card adapter software rendering lean")
         .when(|cx| crate::lean::graphics(cx).is_some()),

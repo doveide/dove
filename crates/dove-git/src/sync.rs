@@ -320,9 +320,9 @@ pub fn incoming(root: &Path) -> Result<Vec<CommitInfo>> {
 }
 
 /// What [`log_lines`] reads.
-const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s";
+pub(crate) const LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%s";
 
-fn log_lines(text: &str) -> Result<Vec<CommitInfo>> {
+pub(crate) fn log_lines(text: &str) -> Result<Vec<CommitInfo>> {
     Ok(text
         .lines()
         .filter_map(|line| {
@@ -366,46 +366,51 @@ pub fn staged_patch(root: &Path) -> Result<String> {
 /// kept from a task.
 pub const ASSISTED: &str = "Assisted-by";
 
-/// `message` with an [`ASSISTED`] trailer per agent (none twice).
-pub fn with_assistants(message: &str, agents: &[String]) -> String {
-    let mut unique: Vec<&String> = Vec::new();
-    for agent in agents {
-        if !unique.contains(&agent) {
-            unique.push(agent);
+/// The trailer a commit names the tasks its kept files came from with
+/// ("Dove-Task: gutter debounce"), so blame and history link to them.
+pub const TASK: &str = "Dove-Task";
+
+/// `message` with an [`ASSISTED`] trailer per agent and a [`TASK`] trailer
+/// per task (none twice), in one trailer block.
+pub fn with_trailers(message: &str, agents: &[String], tasks: &[String]) -> String {
+    let mut trailers: Vec<String> = Vec::new();
+    for line in agents.iter().map(|agent| format!("{ASSISTED}: {agent}")).chain(tasks.iter().map(|task| format!("{TASK}: {}", task.replace('\n', " ")))) {
+        if !trailers.contains(&line) {
+            trailers.push(line);
         }
     }
-    let agents = unique;
-    if agents.is_empty() {
+    if trailers.is_empty() {
         return message.to_owned();
     }
-    let mut out = message.trim_end().to_owned();
-    out.push_str("\n\n");
-    for (ix, agent) in agents.iter().enumerate() {
-        if ix > 0 {
-            out.push('\n');
-        }
-        out.push_str(&format!("{ASSISTED}: {agent}"));
-    }
-    out.push('\n');
-    out
+    format!("{}\n\n{}\n", message.trim_end(), trailers.join("\n"))
 }
 
 /// The agents each of the commits `ids` names in its [`ASSISTED`]
 /// trailers, by commit id (commits naming none are left out).
 pub fn assisted(root: &Path, ids: &[String]) -> Result<std::collections::HashMap<String, Vec<String>>> {
+    trailer_values(root, ids, ASSISTED)
+}
+
+/// The tasks each of the commits `ids` names in its [`TASK`] trailers, by
+/// commit id (commits naming none are left out).
+pub fn tasks(root: &Path, ids: &[String]) -> Result<std::collections::HashMap<String, Vec<String>>> {
+    trailer_values(root, ids, TASK)
+}
+
+fn trailer_values(root: &Path, ids: &[String], key: &str) -> Result<std::collections::HashMap<String, Vec<String>>> {
     if ids.is_empty() {
         return Ok(Default::default());
     }
-    let format = format!("--format=%H%x00%(trailers:key={ASSISTED},valueonly,separator=%x01)");
+    let format = format!("--format=%H%x00%(trailers:key={key},valueonly,separator=%x01)");
     let mut args = vec!["log", "--no-walk=unsorted", format.as_str()];
     args.extend(ids.iter().map(String::as_str));
     let text = cli::git(root, &args)?;
     Ok(text
         .lines()
         .filter_map(|line| {
-            let (id, agents) = line.split_once('\0')?;
-            let agents: Vec<String> = agents.split('\x01').map(str::trim).filter(|agent| !agent.is_empty()).map(str::to_owned).collect();
-            (!agents.is_empty()).then(|| (id.to_owned(), agents))
+            let (id, values) = line.split_once('\0')?;
+            let values: Vec<String> = values.split('\x01').map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned).collect();
+            (!values.is_empty()).then(|| (id.to_owned(), values))
         })
         .collect())
 }
@@ -834,8 +839,8 @@ mod tests {
         commit(&root, "a.txt", "1");
         fs::write(root.join("a.txt"), "2").unwrap();
         cli::git(&root, &["add", "a.txt"]).unwrap();
-        let message = with_assistants("Make it two", &["Tester".into(), "Worker".into(), "Tester".into()]);
-        assert_eq!(message, "Make it two\n\nAssisted-by: Tester\nAssisted-by: Worker\n");
+        let message = with_trailers("Make it two", &["Tester".into(), "Worker".into(), "Tester".into()], &["gutter debounce".into()]);
+        assert_eq!(message, "Make it two\n\nAssisted-by: Tester\nAssisted-by: Worker\nDove-Task: gutter debounce\n");
         cli::git(&root, &["commit", "-q", "-m", &message]).unwrap();
         commit(&root, "b.txt", "1");
         assert_eq!(line_log(&root, "a.txt", 1, 10).unwrap().iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["Make it two", "a.txt: 1"]);
@@ -845,7 +850,8 @@ mod tests {
         let helped = assisted(&root, &ids).unwrap();
         assert_eq!(helped.len(), 1);
         assert_eq!(helped[&ids[0]], ["Tester", "Worker"]);
-        assert_eq!(with_assistants("Alone", &[]), "Alone");
+        assert_eq!(tasks(&root, &ids).unwrap()[&ids[0]], ["gutter debounce"]);
+        assert_eq!(with_trailers("Alone", &[], &[]), "Alone");
         let _ = fs::remove_dir_all(&root);
     }
 

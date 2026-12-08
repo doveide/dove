@@ -563,10 +563,17 @@ fn a_spent_run_budget_warns_pauses_every_agent_and_goes_on_when_the_user_raises_
     let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, script);
     h.until_idle();
     h.prompt("go");
-    let question = h.answer("Continue up to $5.25");
-    assert_eq!(question.title, "‘Budget’ has spent its $3.50 budget. Continue?");
+    // "Raise the flow's limit" to $5.25 (the UI saved it to the flow).
+    let raise = |h: &mut Harness, to: &str| {
+        let Event::ApprovalRequested(question) = h.until("a question", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
+        h.send(Command::Respond { approval: question.id.clone(), option: dove_agent_model::ask_reply(&["flow-budget-raise"], Some(to)) });
+        question
+    };
+    let question = raise(&mut h, "5.25");
+    assert_eq!(question.title, "‘Budget’ reached its $3.50 limit for a run.");
     let labels: Vec<&str> = question.options.iter().map(|option| option.label.as_str()).collect();
-    assert_eq!(labels, ["Continue up to $5.25", "Continue up to $7", "Stop the run"]);
+    assert!(labels[0].starts_with("Allow $") && labels[0].ends_with(" more, this run only"), "{labels:?}");
+    assert_eq!(labels[1..], ["Raise the flow's limit", "Stop and keep what's done"]);
     assert_eq!(h.request_count(), 4, "nobody asked the model while the run was paused");
     assert_eq!(h.budget_states()[..2], [(BudgetState::Warning, 3.5), (BudgetState::Paused, 3.5)]);
     // The worker was told at 80 %, then went on after the raise.
@@ -575,7 +582,7 @@ fn a_spent_run_budget_warns_pauses_every_agent_and_goes_on_when_the_user_raises_
     let last = worker.last().unwrap_or_else(|| panic!("no request of Worker1 among {names:?}"));
     assert!(user_texts(last).iter().any(|text| text.contains("The run has used 85 % of its $3.50 budget")), "{:?}", user_texts(last));
     // The lead's look ($6) pauses the run again; its answer waits for the raise.
-    h.answer("Continue up to $10.50");
+    raise(&mut h, "10.50");
     h.until_settled();
     let states = h.budget_states();
     assert!(states.contains(&(BudgetState::Warning, 5.25)) && states.contains(&(BudgetState::Ok, 10.5)), "{states:?}");
@@ -590,7 +597,7 @@ fn stopping_a_spent_run_stops_its_agents() {
     let mut h = Harness::start(dir.clone(), Some(FlowChoice::File(path)), None, workers(items, 3));
     h.until_idle();
     h.prompt("go");
-    h.answer("Stop the run");
+    h.answer("Stop and keep what's done");
     h.until_settled();
     let finished = h.seen.iter().find(|event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. }))).unwrap();
     assert!(matches!(finished, Event::Flow(FlowEvent::RunFinished { outcome: dove_agent_model::RunOutcome::Stopped, .. })), "{finished:?}");
@@ -649,7 +656,7 @@ fn many_agents_near_the_limit_overshoot_it_by_at_most_one_request() {
     assert_eq!(h.request_count(), asked_at, "nobody asks the model while the run is paused");
     let spent = asked_at as f64 * REQUEST_USD;
     assert!(spent <= 6.0 + REQUEST_USD, "spent ${spent} of $6: more than one request over");
-    let stop = question.options.iter().find(|option| option.label == "Stop the run").unwrap();
+    let stop = question.options.iter().find(|option| option.label == "Stop and keep what's done").unwrap();
     h.send(Command::Respond { approval: question.id.clone(), option: stop.id.clone() });
     h.until_settled();
     assert_eq!(h.request_count(), asked_at, "the stop ends them all");
@@ -1074,4 +1081,124 @@ fn only_an_agent_with_the_service_tool_gets_a_silent_command_kept_as_a_service()
     shared.services.stop_all();
     drop(shared);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The design's "can ask": Reverser, which runs after Analyst finished,
+/// asks it; Analyst asks nothing and does nothing else. The session's own
+/// agent (the flow's entry agent) answers a question in its briefing.
+fn asks_a_finished_agent(ctx: &Context) -> (Vec<Content>, StopReason) {
+    let done = results(ctx);
+    match me(ctx).as_str() {
+        "Analyst1" if user_texts(ctx).last().is_some_and(|text| text.contains("asks you (question")) => {
+            tool("yield", json!({ "result": "sub_1 adds its two arguments" }))
+        },
+        "Analyst1" => tool("yield", json!({ "result": "pseudocode of sub_1" })),
+        "Reverser1" if done.len() < 2 => {
+            tool("ask_agent", json!({ "to": "Analyst1", "question": "what does sub_1 do?", "timeout_seconds": 30 }))
+        },
+        "Reverser1" => tool("yield", json!({ "result": "rewritten" })),
+        "Flock" => {
+            let question = user_texts(ctx).last().and_then(|text| {
+                let id: String = text.split("question_id ").nth(1)?.chars().take_while(char::is_ascii_digit).collect();
+                id.parse::<i64>().ok()
+            });
+            match question {
+                Some(id) if !done.iter().any(|(tool, ..)| tool == "answer") => {
+                    tool("answer", json!({ "question_id": id, "text": "sub_1 adds its two arguments" }))
+                },
+                Some(_) => say("answered"),
+                None => say("pseudocode of sub_1"),
+            }
+        },
+        _ => say("ok"),
+    }
+}
+
+/// Reverser runs after Analyst and can ask it at most once.
+fn reverse_wires(first: Vec<Json>) -> Vec<Json> {
+    let mut ask = wire("w6", "canTalk", ("rev", "talk"), ("ana", "talk"));
+    ask["ask"] = json!({ "purpose": "to decompile more", "max": 1, "bothWays": false });
+    let mut wires = first;
+    wires.extend([
+        wire("w4", "runsNext", ("ana", "then"), ("rev", "start")),
+        wire("w5", "results", ("ana", "result"), ("rev", "inputs")),
+        ask,
+        wire("w7", "runsNext", ("rev", "then"), ("rep", "report")),
+    ]);
+    wires
+}
+
+/// What Reverser's two questions got: the answer, then the wire's "at most".
+fn assert_asked_once(h: &Harness) {
+    let asked = results(&h.last_of("Reverser1"));
+    assert!(!asked[0].2 && asked[0].1.contains("sub_1 adds its two arguments"), "the finished agent answered: {asked:?}");
+    assert!(asked[1].2 && asked[1].1.contains("You've asked @Analyst1 once this run"), "the wire's at most holds: {asked:?}");
+    assert_eq!(h.requests_of("Reverser1").len(), 3, "what follows the asked agent didn't run again");
+}
+
+/// An agent may ask one that finished before it started: the finished one
+/// comes back from its own transcript to answer, and nothing after it runs
+/// again; the wire's "at most" holds. (Planner, the flow's entry agent, is
+/// the session's own agent; Analyst is a copy the flow starts.)
+#[test]
+fn asking_an_agent_that_finished_resumes_it_for_the_answer_only() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let nodes = vec![
+        on_prompt(),
+        agent("plan", "agent", "Planner", "Plans the work.", &[], 1, None),
+        json!({ "id": "c", "at": [0, 0], "kind": "runCommand", "title": "Prepare", "command": "echo ready" }),
+        agent("ana", "agent", "Analyst", "Pulls the function out.", &[], 1, None),
+        agent("rev", "agent", "Reverser", "Explains it.", &[], 1, None),
+        report(),
+    ];
+    let wires = reverse_wires(vec![
+        wire("w1", "runsNext", ("p", "then"), ("plan", "start")),
+        wire("w3", "handsWorkTo", ("p", "task"), ("plan", "task")),
+        wire("w8", "runsNext", ("plan", "then"), ("c", "run")),
+        wire("w2", "runsNext", ("c", "then"), ("ana", "start")),
+        wire("w9", "results", ("plan", "result"), ("ana", "inputs")),
+    ]);
+    let path = whole_flow_file(&dir, "Reverse", nodes, wires);
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, asks_a_finished_agent);
+    h.until_idle();
+    h.prompt("reverse sub_1");
+    h.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    assert_asked_once(&h);
+    let analyst = h.requests_of("Analyst1");
+    assert_eq!(analyst.len(), 2, "it ran once and came back once, to answer");
+    let (first, back) = (&analyst[0], &analyst[1]);
+    assert!(user_texts(back).contains(&user_texts(first)[0]) && results(back).iter().any(|(tool, _, _)| tool == "yield"), "it went on from its own transcript");
+    assert!(user_texts(back).last().unwrap().contains("@Reverser1 asks you (question #"), "{:?}", user_texts(back));
+}
+
+/// The asked agent is the flow's entry agent (the session's own agent,
+/// done with its part): it answers to its node's name and answers from its
+/// session; its part of the flow doesn't go on again.
+#[test]
+fn asking_the_entry_agent_after_it_finished_gets_its_answer() {
+    let dir = scratch();
+    allow_everything(&dir);
+    let nodes = vec![
+        on_prompt(),
+        agent("ana", "agent", "Analyst", "Pulls the function out.", &[], 1, None),
+        agent("rev", "agent", "Reverser", "Explains it.", &[], 1, None),
+        report(),
+    ];
+    let wires = reverse_wires(vec![
+        wire("w1", "runsNext", ("p", "then"), ("ana", "start")),
+        wire("w3", "handsWorkTo", ("p", "task"), ("ana", "task")),
+    ]);
+    let path = whole_flow_file(&dir, "Reverse", nodes, wires);
+    let mut h = Harness::start(dir, Some(FlowChoice::File(path)), None, asks_a_finished_agent);
+    h.until_idle();
+    h.prompt("reverse sub_1");
+    h.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+
+    assert_asked_once(&h);
+    assert!(h.requests_of("Analyst1").is_empty(), "the entry agent isn't started a second time");
+    let lead = h.last_of("Flock");
+    assert!(user_texts(&lead).last().unwrap().contains("Question #"), "{:?}", user_texts(&lead));
+    assert!(user_texts(&lead).iter().any(|text| text.contains("reverse sub_1")), "it answered from its own session");
 }

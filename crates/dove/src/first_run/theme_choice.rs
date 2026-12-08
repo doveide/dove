@@ -24,21 +24,6 @@ pub enum ThemeChoice {
 }
 
 impl ThemeChoice {
-    pub const ALL: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::System];
-
-    /// The choice stored in `settings.theme`: Dark when nothing (or an
-    /// unknown name) is stored, as dove has always started.
-    pub fn from_setting(stored: Option<&str>) -> Self {
-        match stored {
-            Some(SYSTEM) => ThemeChoice::System,
-            Some(name) => match ThemeId::from_name(name) {
-                Some(ThemeId::Light) => ThemeChoice::Light,
-                _ => ThemeChoice::Dark,
-            },
-            None => ThemeChoice::Dark,
-        }
-    }
-
     /// The value stored in `settings.theme`.
     pub fn setting(self) -> &'static str {
         match self {
@@ -101,16 +86,6 @@ mod tests {
     // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are
     // plain tests.
     use std::prelude::rust_2024::test;
-
-    #[test]
-    fn stored_names_round_trip() {
-        for choice in ThemeChoice::ALL {
-            assert_eq!(ThemeChoice::from_setting(Some(choice.setting())), choice);
-        }
-        assert_eq!(ThemeChoice::from_setting(None), ThemeChoice::Dark);
-        assert_eq!(ThemeChoice::from_setting(Some("Dove Light")), ThemeChoice::Light);
-        assert_eq!(ThemeChoice::from_setting(Some("Solarized")), ThemeChoice::Dark);
-    }
 
     #[test]
     fn system_follows_the_appearance() {

@@ -18,6 +18,7 @@ use gpui_kit::*;
 use super::{COMPOSER_CONTEXT, Chip, Composer, SteerBox, keys, voice};
 use crate::{
     motion,
+    kit::Control as _,
     panes::file_icon,
     theme::{Tokens, tokens},
 };
@@ -86,6 +87,7 @@ impl Composer {
         let hover = t.hover_bg;
         let paperclip = dictating.is_none().then(|| {
             button("composer-attach")
+                .control(gpui_kit::accesskit::Role::Button, "Attach files", t)
                 .cursor_pointer()
                 .hover(move |this| this.bg(hover))
                 .child(Icon::new(IconName::Paperclip).size(px(14. * k)).text_color(t.text_secondary))
@@ -94,7 +96,7 @@ impl Composer {
         });
         let danger = t.danger;
         let listening = dictating.is_some();
-        let mic = button("composer-mic").cursor_pointer();
+        let mic = button("composer-mic").cursor_pointer().control(gpui_kit::accesskit::Role::Button, if listening { "Stop dictating" } else { "Dictate" }, t);
         let mic = if listening {
             mic.bg(danger.opacity(0.15))
                 .border_1()
@@ -115,6 +117,8 @@ impl Composer {
         let steers = self.send_kind() == keys::SendKind::Steer;
         let enter = self.key_hints.send.clone();
         let send = button("composer-send")
+            .control(gpui_kit::accesskit::Role::Button, if steers { "Steer" } else { "Send" }, t)
+            .aria_disabled(!can_send)
             .bg(t.primary)
             .child(Icon::new(IconName::ArrowUp).size(px(14. * k)).text_color(t.on_primary))
             .when(!self.can_send, |send| send.opacity(0.45))
@@ -212,6 +216,7 @@ impl Composer {
             let picked = name.clone();
             div()
                 .id(("composer-mention", ix))
+                .control(gpui_kit::accesskit::Role::Button, format!("Mention @{name}"), t)
                 .flex_none()
                 .px(px(8.))
                 .py(px(2.))
@@ -237,6 +242,7 @@ impl Composer {
             let picked: &'static str = name;
             h_flex()
                 .id(("composer-slash", ix))
+                .control(gpui_kit::accesskit::Role::Button, format!("/{name}: {about}"), t)
                 .flex_none()
                 .gap(px(8.))
                 .px(px(8.))
@@ -272,6 +278,7 @@ impl Composer {
         let hover = t.pill_bg;
         let add = div()
             .id("composer-chip-add")
+            .control(gpui_kit::accesskit::Role::Button, "Attach files", t)
             .w(px(22.))
             .h(px(20.))
             .flex_none()
@@ -329,8 +336,18 @@ impl Composer {
                 .into_any_element(),
             None => file_icon(&chip.path, t.text_muted, t).size(px(12.)).into_any_element(),
         };
+        let name = match &chip.lines {
+            Some(lines) => format!("{} {lines}: in the context, Enter takes it off", chip.name),
+            None => format!("{}: in the context, Enter takes it off", chip.name),
+        };
         h_flex()
             .id(("composer-chip", ix))
+            .control(gpui_kit::accesskit::Role::Button, name, t)
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.is_keyboard() {
+                    this.remove_chip(source, cx)
+                }
+            }))
             .group(chip.group.clone())
             .relative()
             .flex_none()

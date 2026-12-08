@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use gpui_kit::*;
 
-use crate::{motion, theme::Tokens};
+use crate::{
+    motion,
+    theme::{Tokens, vivid},
+};
 
 /// One loading pulse of a skeleton.
 const PULSE: Duration = Duration::from_millis(1400);
@@ -88,10 +91,11 @@ pub enum StepState {
 pub fn steps(states: &[StepState], width: f32, t: &Tokens) -> Div {
     div().flex().flex_none().items_center().gap(px(3.)).children(states.iter().map(|state| {
         let color = match state {
-            StepState::Done => t.text_secondary,
-            StepState::Active => t.blue,
-            StepState::Needs => t.yellow,
-            StepState::Failed => t.red,
+            StepState::Done => t.step_done,
+            // Solid marks: the vivid hues in both themes.
+            StepState::Active => vivid(t.blue),
+            StepState::Needs => vivid(t.yellow),
+            StepState::Failed => vivid(t.red),
             StepState::Todo => t.veil(0x1f),
         };
         div().flex_none().w(px(width)).h(px(4.)).rounded(px(2.)).bg(color)

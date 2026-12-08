@@ -448,6 +448,9 @@ pub struct LineAnnotation {
     range: Range<usize>,
     severity: DiagnosticSeverity,
     message: SharedString,
+    /// dove patch (line notes): drawn as quiet text in this colour, with no
+    /// pill or icon, at the right of the line (see [`Self::note`]).
+    note: Option<gpui::Hsla>,
 }
 
 impl LineAnnotation {
@@ -467,7 +470,24 @@ impl LineAnnotation {
             range,
             severity,
             message,
+            note: None,
         }
+    }
+
+    /// dove patch (line notes): a quiet note at the end of the line, in
+    /// `color`, with no pill: right-aligned in the editor (never over the
+    /// line's text), as an editor's blame of the current line. Any
+    /// diagnostic on the same line is drawn instead. Notes take no clicks;
+    /// where the last one was drawn is [`InputBaseState::line_note_bounds`].
+    pub fn note(range: Range<usize>, message: impl Into<SharedString>, color: gpui::Hsla) -> Self {
+        let mut note = Self::new(range, DiagnosticSeverity::Hint, message);
+        note.note = Some(color);
+        note
+    }
+
+    /// dove patch (line notes): the colour of a note, `None` for a pill.
+    pub fn note_color(&self) -> Option<gpui::Hsla> {
+        self.note
     }
 
     /// The tracked UTF-8 byte range.
@@ -483,8 +503,11 @@ impl LineAnnotation {
         &self.message
     }
 
-    /// Errors first, then warnings, information and hints.
+    /// Errors first, then warnings, information and hints; notes last.
     pub(crate) fn rank(&self) -> u8 {
+        if self.note.is_some() {
+            return 4;
+        }
         match self.severity {
             DiagnosticSeverity::Error => 0,
             DiagnosticSeverity::Warning => 1,

@@ -278,7 +278,7 @@ Marked `// dove patch (debug gutter)`.
 
 - `gpui-component/gpui-base/src/input/editor/decorations.rs`: `LineBackground { range, color }` (every line the range touches is filled; an empty range fills its line) and `LineBackgroundCollection` (`set`, `clear`, `dispose`, `get_ranges`), made with `EditorState::create_line_backgrounds_collection`. Ranges track edits as gutter decorations do (empty ranges kept).
 - `input/base/kind.rs`, `input/editor/mod.rs`: `EditorExtras::line_backgrounds`, `InputExtras::line_backgrounds` (visible spans), cleared and edit-adjusted with the other decorations; `input/mod.rs` exports the types, and `gpui-component/src/input/mod.rs` re-exports them (`gpui_kit::component::input`).
-- `input/base/element.rs`: `line_background_fills` picks each visible buffer line's fill (the last background covering it); `paint` fills the line's full row, text area and gutter, right after the folded-line backgrounds and before the active line's highlight, the selections and the text.
+- `input/base/element.rs`: `line_background_fills` picks each visible buffer line's fill (the last background covering it; a clear one only marks lines and leaves the fill to the others); `paint` fills the line's full row, text area and gutter, right after the folded-line backgrounds and before the active line's highlight, the selections and the text.
 
 dove's disassembly view draws its source ↔ assembly colour bands with it, and the debugger its execution line. Marked `// dove patch (line backgrounds)`.
 
@@ -343,6 +343,14 @@ dove's side (`crates/dove-lsp/src/client.rs` capabilities, `completionItem/resol
 
 dove's file panes draw an agent's change in them (the "Worker changed 4 lines here" bar and the lines it removed, struck through), Ctrl+I's change, and the file on disk while comparing (`crates/dove/src/panes/file/`). Marked `// dove patch (line gaps)`.
 
+## gpui-base, gpui-component: line margin and line notes
+
+- `gpui-component/gpui-base/src/input/editor/line_margin.rs` (new): `LineMargin { width, render }` and `MarginLine { line, top, height }`; `input/base/state.rs`: `EditorState::set_line_margin(Option<LineMargin>)`. `input/base/element.rs`: `prepaint_line_margin` hands the render function every visible buffer line's place (below its gap, past the inline completion's ghost lines, from the visible area's top) and prepaints the one element it returns at the gutter's left edge, `width` wide; it is painted over the gutter and under the line gaps, clipped to the input. The host moves its gutter geometry right by the width.
+- `input/editor/decorations.rs`: `LineAnnotation::note(range, message, color)`, a quiet note: ranked after every diagnostic, laid out as plain text in its colour (no pill, no icon), right-aligned 16px from the editor's right edge but never over the line's text or inline values, and taking no clicks; `input/base/state.rs`: `line_note_bounds()`, where the last frame drew one (published with the layout at the end of prepaint).
+- `input/mod.rs` and `gpui-component/src/input/mod.rs` export the types.
+
+dove's file panes draw git blame with them: who changed each line in the margin, and who changed the line you're on in a note (`crates/dove/src/panes/file/blame.rs`). Marked `// dove patch (line margin)` and `// dove patch (line notes)`.
+
 ## gpui-base: fold here
 
 - `gpui-component/gpui-base/src/input/editor/display_map/fold_map.rs`: `candidate_around(line)`, the start of the innermost fold candidate holding a buffer line; `display_map.rs`: `DisplayMap::fold_start_around`.
@@ -394,11 +402,12 @@ dove installs it from its theme (`panes::file::install_completion_look`), drawn 
 
 ## gpui-base, gpui-component: inline hint
 
-- `gpui-component/gpui-base/src/input/editor/lsp/completions.rs`: `InlineCompletionHint { ghost, key, key_font, key_text, key_background, label, label_font, label_text }` and `EditorState::set_inline_completion_hint(Option<…>)`; the inline suggestion shows beside the completion menu too (only the code-action menu holds it back).
-- `input/base/kind.rs`, `input/editor/mod.rs`: `InputModeKind::inline_completion_hint`, kept in `EditorExtras::inline_hint`.
-- `input/base/element.rs`: the ghost text in the hint's colour, then "Tab accept" after it with the key in a small box. `input/editor/indent.rs`: Tab takes the suggestion first and closes the completion menu beside it. `input/mod.rs` and `gpui-component/src/input/mod.rs` export the type.
+- `gpui-component/gpui-base/src/input/editor/lsp/completions.rs`: `InlineCompletionHint { ghost, key, key_font, key_text, key_background, label, label_font, label_text, more, tail }` and `EditorState::set_inline_completion_hint(Option<…>)`; the inline suggestion shows beside the completion menu too (only the code-action menu holds it back). `more` lists further keys with what they do ("Ctrl →", "one word"), `tail` the words after them ("· qwen3-coder on this computer"). `accept_inline_completion_word` takes the suggestion's next word (`first_word_end`, tested: what comes before the word and the word itself, a line break alone) and leaves the rest showing.
+- `input/base/kind.rs`, `input/editor/mod.rs`: `InputModeKind::inline_completion_hint` and `accept_inline_completion_word`, kept in `EditorExtras::inline_hint`. `input/base/movement.rs`: Ctrl → (move to next word) takes the suggestion's next word while one shows.
+- `input/base/element.rs`: the ghost text in the hint's colour, then each key in a small box followed by what it does ("Tab accept all  Ctrl → one word  Esc dismiss"), then the tail. `input/editor/indent.rs`: Tab takes the suggestion first and closes the completion menu beside it. `input/mod.rs` and `gpui-component/src/input/mod.rs` export the type.
+- `input/base/state.rs` `InputBaseState::enter`: Enter inserts its line break silently, so `on_text_typed` (which schedules the inline suggestion) never ran and a fresh line under code got no suggestion. With a single caret it now calls `InputModeKind::on_line_break` (`input/base/kind.rs`, default nothing), which the editor (`input/editor/mod.rs`) implements as `schedule_inline_completion`.
 
-dove's AI suggestion (`crates/dove/src/lsp/suggest.rs`) uses it. Marked `// dove patch (inline hint)`.
+dove's AI suggestion (`crates/dove/src/lsp/suggest.rs`) uses it. `EditorState::has_inline_completion` is public, so dove's own Tab (the next edit, `crates/dove/src/panes/file/typing.rs`) leaves Tab to a suggestion showing. Marked `// dove patch (inline hint)`.
 
 ## gpui-component: Go's `nil`
 
@@ -606,3 +615,22 @@ dove's Text size (the gear popover's stepper, Settings › Appearance, Ctrl + / 
 ## gpui-component: a theme loaded again replaces its namesake
 
 - `gpui-component/src/theme/registry.rs`: `ThemeRegistry::load_themes_from_str` replaces a theme of the same name instead of keeping the first. dove registers its themes again whenever Settings › Appearance changes the code font, its size or the accent (`theme::apply_look`); the registry's observer then re-applies the active theme from the registry, which put the launch-time fonts back over the new ones (an open editor kept its old code font and size). Marked `// dove patch`.
+
+## gpui-pre: a11y disabled and live regions
+
+- `gpui-pre/src/elements/div.rs`: `StatefulInteractiveElement::aria_disabled(bool)` reports a control that can't be used now as disabled (`Node::set_disabled`), and `aria_live(accesskit::Live)` makes an element a live region whose label a screen reader reads out when it changes (`Node::set_live`); both are fields of `AriaProperties`, written in `Interactivity::write_a11y_info`. dove's disabled buttons say so, and agents' progress is read out to Narrator or NVDA through a polite live region (Settings › Appearance › Read agents' progress). Marked `// dove patch (a11y disabled and live regions)`.
+
+## gpui-pre: a11y of cached views
+
+- `gpui-pre/src/view.rs`, `gpui-pre/src/window/a11y.rs`: a cached view whose prepaint is reused pushed no a11y nodes, so every cached view (each dock panel: the sidebar, the agents panel, the bottom panel's content) dropped out of the tree a screen reader or UI Automation sees until it next notified. While a11y is active, a cached view's prepaint now records what it added to the tree (`A11y::mark`, `A11y::record_since`: its nodes, their bounds, its focusable nodes, its focused node and active descendant), kept in `ViewElementState`. A reused prepaint replays it (`A11y::replay`), working out the focused node again, and hands on the previous frame's action listeners of those nodes, since their paint doesn't run again. Caching stays on: on Windows a11y never turns off once any UI Automation client has asked (gpui-pre-windows wires no deactivation), and many background apps ask. A view recorded while a11y was off prepaints again once. Marked `// dove patch (a11y of cached views)`.
+- `gpui-pre/src/window.rs`: the same for what a cached view draws deferred (`DeferredDraw::a11y`, recorded in `prepaint_deferred_draws` and replayed when the deferred draw is reused): a Settings dropdown's options, drawn with `defer_draw` from the Settings page's dock panel, dropped out of the tree on the next frame. Test `a11y_keeps_a_cached_views_deferred_draws`.
+
+## gpui-pre, gpui-base and gpui-component: a11y press
+
+UI Automation (Narrator, NVDA, Windows' own automation) presses a control with the one pattern its state allows: Invoke for a plain button, Expand/Collapse for anything with an expanded state, Select for a tab or list item, Toggle for a checkbox. GPUI answered only Click, so every menu button and tree row was impossible to press, and a button, menu item or link marked selected lost its Invoke without gaining a Select.
+
+- `gpui-pre/src/window.rs`: `Window::handle_a11y_action` clicks the node's centre for `Action::Expand` and `Action::Collapse` too (UI Automation asks only for the state the node isn't in, which a click toggles). Test `a11y_expand_and_collapse_press_a_menu_button`, in a cached view, with test-only `A11y::activate_for_test` and `A11y::last_tree_update` (`window/a11y.rs`, `window/a11y/debug.rs`).
+- `gpui-pre/src/elements/div.rs`: `Interactivity::write_a11y_info` advertises `Expand` or `Collapse` next to `Click` on a clickable node with an expanded state, and writes `aria_selected` only for list box options, list items, menu list options, tabs, tree items and grid cells.
+- `gpui-component/gpui-base/src/button.rs` and `gpui-component/gpui-component/src/button/button.rs`: `Selectable::open` (called by the popover, menu or dropdown a button triggers) also reports the button expanded or collapsed, so a dropdown's trigger button has Expand/Collapse (`gpui_component::Button` keeps a `popup_trigger` flag; gpui-base's is tested in `accessibility_role_label_and_disabled_action_surface`).
+
+Marked `// dove patch (a11y press)`.

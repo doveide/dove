@@ -42,6 +42,7 @@ pub enum Keymap {
 }
 
 impl Keymap {
+    #[cfg(test)]
     pub const ALL: [Keymap; 4] = [Keymap::Dove, Keymap::VsCode, Keymap::JetBrains, Keymap::Vim];
 
     pub fn label(self) -> &'static str {
@@ -50,26 +51,6 @@ impl Keymap {
             Keymap::VsCode => "VS Code",
             Keymap::JetBrains => "JetBrains",
             Keymap::Vim => "Vim",
-        }
-    }
-
-    /// What the preset changes, for its tooltip.
-    pub fn summary(self) -> &'static str {
-        match self {
-            Keymap::Dove => "dove's own shortcuts",
-            #[cfg(target_os = "macos")]
-            Keymap::VsCode => "F1 commands, Cmd+Shift+E files, Cmd+J terminal, on top of dove's",
-            #[cfg(not(target_os = "macos"))]
-            Keymap::VsCode => "F1 commands, Ctrl+Shift+E files, Ctrl+J terminal, on top of dove's",
-            #[cfg(target_os = "macos")]
-            Keymap::JetBrains => {
-                "Cmd+Shift+A actions, Cmd+Shift+N files, Alt+1 project, Cmd+K commit, Cmd+F9 build, Shift+F10 run"
-            }
-            #[cfg(not(target_os = "macos"))]
-            Keymap::JetBrains => {
-                "Ctrl+Shift+A actions, Ctrl+Shift+N files, Alt+1 project, Ctrl+K commit, Ctrl+F9 build, Shift+F10 run"
-            }
-            Keymap::Vim => "Ctrl+W then v / s / q / o to split, close and zoom in files",
         }
     }
 }
@@ -191,20 +172,6 @@ pub fn install(cx: &mut App) {
 /// bound its keys (a shortcut replaces those).
 pub fn install_user_keys(cx: &mut App) {
     apply_overrides(false, cx);
-}
-
-/// Switch from the bound preset `from` to `to`, live, and keep it as the
-/// chosen one. The user's shortcuts stay on top.
-pub fn switch(from: Keymap, to: Keymap, cx: &mut App) {
-    if from != to {
-        cx.bind_keys(switch_bindings(from, to, &actions::default_bindings()));
-        cx.default_global::<Applied>().preset = to;
-        apply_overrides(true, cx);
-    }
-    if chosen_preset() != to {
-        let value = serde_json::to_value(to).ok();
-        crate::settings::store::set(PRESET_ID, &crate::settings::store::Scope::User, value, cx);
-    }
 }
 
 /// Bind what the settings say now: the chosen preset and the user's

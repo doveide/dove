@@ -861,9 +861,43 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     model per role and roles of your own, context warning level, tasks at once (more wait for a
     free slot), telling you (a notice and/or a sound when a task needs you or is ready), resume
     interrupted tasks, Guards, Flock flows and the desktop dock.
+    **All permission rules ›** opens Permission rules: everything agents may do without asking,
+    what always asks and what is never allowed, for this project (saved in
+    `.dove/permissions.json`, to commit and share) and all projects, with where each rule came
+    from and how often it let a call through; find, filter (Commands, Internet, Files, Git), add,
+    edit and remove rules, and see what agents ran without asking this week. Built in: pushing
+    or opening a pull request always asks, even with Always allow on; edits outside the project
+    and changes to the rules themselves ask; your providers' API keys are never put in an
+    agent's commands.
+  - **An agent asks permission:** each request says what it wants (run a command, install a
+    package, edit a file, edit outside the project, delete files, use the internet, push or open
+    a pull request, an MCP tool, your computer), why in the agent's own words, and what it would
+    do or change (the lines of an edit, the files a delete removes, what a push sends). Answers:
+    Allow once; Deny, with an optional reason the agent gets; Always allow at the width you pick
+    (this exact command, the command with anything after it, any command of the program, a
+    website in this project or all projects, or only for this task), with a toast naming the
+    rule and Undo; Install without scripts for an install; See the changes for a push. A request
+    you said no to shows in the chat as "You said no to …" with your reason, the agent's next
+    step under it (not as a run that failed). Files an agent deletes go to the Recycle Bin. A
+    call a Never rule stops shows what was blocked and what the agent did instead, with Allow
+    this once and Edit the rule. The status bar's "need
+    you" counts every waiting request across tasks (and a task waiting on you without one, such
+    as a guard's pause, once: its row says what the guard stopped, "Paused: same failing
+    command ×3", with Open) and opens them all, to answer without switching. The same card
+    answers a request on the Agents board's task cards; in the Agents panel, once you use the
+    keyboard, its buttons show the keys that answer it (Alt D, Alt W, Alt A). A task at work
+    shows what it is doing under your message from the start: its steps ("Reading
+    settings.rs 4 s") over the outline of its reply, or the outline alone while it only
+    thinks; never an empty chat over Stop. While it waits on you only its card shows.
+    Switching a task to Always allow while it waits lets the waiting call run when Always allow
+    allows it (a push still asks); a guard's pause or a question keeps waiting for you. A
+    guard's pause shows in the chat as "Paused: same failing command ×3" with who it paused,
+    what tripped it, and Stop, Change approach and Continue.
   - **Tools and MCP servers:** each server with on/off, Sign in, Manage (its tools, its own answer
     for tools that read or change things, Edit `mcp.json`), Add a server (tested before it is
-    added) and Browse servers.
+    added) and Browse servers. **From your other tools** offers the servers Claude Code, Codex,
+    Gemini CLI, opencode, Copilot CLI or Cursor set up for every project that Dove lacks, added in
+    one click (Add them) to Dove's own `mcp.json`: the command or URL only, never keys or secrets.
   - **Git and GitHub:** your name and email and signing commits (git's own config), the default
     branch for new projects, the GitHub account (Sign in / Sign out through gh), pull requests in
     Changes, pulling by merge or rebase, checking for new commits every N minutes, pushing after
@@ -892,15 +926,48 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     key stored for Claude before the split moves to *Anthropic API* once, on open; when it was
     the only Claude credential it also stays, so settings naming `anthropic/…` keep working.
     Likewise `anthropic` falls back to `ANTHROPIC_API_KEY` without a subscription credential.
-- **First run** — on the very first launch (again from the palette's "Show welcome / first
-  run"), one card confirms what dove found: Flock (ready, or to sign in with one of the
-  catalog's first four subscription logins, or any provider in Settings, plus the
-  MCP servers other tools have that Flock lacks, added to it in one click), the languages (compilers and
-  tools found; a missing one installs with winget
-  or npm), the theme (Dusk, Ivory or matching Windows), the pace and the keys (Dove, VS Code,
-  JetBrains, or Vim's window keys). Then open a folder, clone a repository or connect to a
-  host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
-  is saved as it is made; settings from before the first run existed count as done.
+- **First launch** — on the very first launch (again from Help › Welcome) the window opens with
+  no project on three steps. **Project**: open a folder, **Clone from GitHub** (any git link:
+  what the repository is, through `gh` when it's on GitHub, where it goes, the whole history or
+  only recent history; the clone's real progress with sizes, speed and time left, Cancel, and
+  "Keep setting up" while it runs; when git can't get in, what it said, the SSH link and
+  `gh auth login` in a terminal, Try again), or **New project** (Empty, Rust app or library,
+  TypeScript, Python; git on by default); a folder without git is offered git; dropping a folder
+  anywhere on the window works on every step, and later too. "Bring my settings" lists what
+  comes over from VS Code or Cursor (theme, font, keys and the custom shortcuts Dove has a match
+  for, editor settings, extensions Dove has built in) before anything changes; Settings' import
+  brings the same shortcuts. A saved key shows in full with Show. **Connect a model**: a key found in the environment
+  offered, popular providers as tiles (or those on this computer, or all of them, searchable),
+  Anthropic and OpenAI also offer "Have Claude Pro or Max? Sign in with it instead" (ChatGPT Plus
+  or Pro), and every sign-in provider is under All;
+  each key checked as it is typed (hidden, it shows its start and end, "sk-proj-•••7HcB", so a
+  wrong paste can be told apart) and saved in the system's keychain; Ollama and LM Studio
+  found installed or running (Get Ollama, Check again); offline, keys are saved and checked once
+  back. **Who does what**: a model for Ask AI, Lead, Worker, Reviewer, Tester, small jobs and
+  suggestions, leaning toward best results, a balance or the lowest cost, with what each costs a
+  typical use and a daily spend limit. "Open dove" lands in the Code tab with the README open
+  and the Agents panel greeting: what was set up (the project and its files, the models, who
+  does what and the limit) and three first things to try, over a box that reads "Ask AI, or
+  describe a task" and starts on Ask (Always allow only if you chose it in Settings › Agents),
+  until a task starts or New task;
+  "Set this up later" or "Continue without AI" are fine too. Settings from before this first
+  launch count as done.
+- **Closing while agents work** — closing the last window (×, Alt+F4, Ctrl+Shift+W), or the
+  window's last project, while agents work in it asks once: keep them working (Dove stays in
+  the tray), pause them (they go on when the project opens again) or stop them (their work stays
+  to review). "Don't ask again" keeps the answer in Settings › Projects › Closing a window.
+- **Opening a big project** — while its files are read, Files says which ignored folders it
+  skips (from .gitignore) and greys them as "skipped", and the empty editor (or the Welcome
+  tab of a project with no README) says files can be opened and edited already.
+- **No project open** — the start screen: Open a folder (Ctrl+O), Clone from GitHub, New
+  project (Ctrl+Alt+N), bringing VS Code's settings, Settings and AI and models on the left;
+  the recent projects on the right, pinned first, each with its branch and when it was last
+  opened, Open and New window on hover, double-click to open, right-click for Open, Open in a new
+  window, Pin to the top, Show in File Explorer, Copy path and Remove from recent (Undo for a
+  few seconds; the folder stays). A folder that moved offers Locate… or Remove. Find a project
+  (Ctrl+F) filters by name and folder, and offers to open a folder when nothing matches. The
+  project picker's All projects shows it too; opening a project that another window has open
+  offers to switch to that window instead.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder
@@ -988,12 +1055,17 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     integrity, and the program must run, before the folder is put in place; a failed or
     cancelled install leaves nothing behind and any earlier one as it was. npm servers run
     on Node.js: one on PATH (22.22 or newer), else dove installs its own with the first
-    server that needs it. Servers built with Go or Python say so, with where to get them.
+    server that needs it. Servers built with Go or Python say so: Install Go (or Python) installs
+    it with winget in a console window, then looks everything up again; without winget, Get Go
+    links to it.
   - **Settings › Editor › Languages** lists every language with its server,
     version, where it was found and its state (running, installed, missing, failed, off),
     with Install, Update (when dove's install is older than the registry's version) and
     Remove, a switch to turn the language's server off, and its own program and arguments.
-    Node.js has its own row with Install and Remove.
+    Node.js has its own row with Install and Remove. C / C++, Rust, Go and Python also show their
+    compiler as found ("clang 19.1.7", "stable 1.91.1 · rustup"); a missing one says "LLVM not
+    installed" (Rust, Go, Python) with Install LLVM (Install Rust, …), which runs winget in a
+    console window and looks everything up again when it closes.
   - `cargo test -p dove-lsp --test live -- --ignored` installs every server into the
     target folder and checks each answers on a small file (diagnostics, hover, completion).
 
@@ -1017,6 +1089,69 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   edits come with the insertion, also when accepted before the server described the item.
   Files no server covers (Markdown, JSON, YAML, …), or whose server is starting or has
   nothing to offer, complete the words of the open documents in that language.
+- **Ask AI inside the editor** — AI in the code itself, every change kept or undone a piece
+  at a time:
+  - **Suggestions as you type** — once typing pauses at the end of a line (or on the fresh
+    line Enter leaves under code), gray text after the caret with "Tab accept all · Ctrl →
+    one word · Esc dismiss · the model" (a model on your computer reads "on this
+    computer"). Ctrl → takes the next word and leaves the
+    rest. None show where they are off: Settings › Editor › AI suggestions off in (a
+    language such as "Markdown", or files such as ".env files" or `*.md`), while paused,
+    and on lines an agent is changing — there a note under the lines says so ("No
+    suggestions on lines 40–43 while Worker changes them. Ctrl+I there asks to wait or take
+    over.") while the caret is on them.
+  - **Suggestions in the status bar** — "✦ Suggestions" (or "Suggestions off", "paused",
+    "off here") opens a popover: on or off, the model, what a suggestion costs on it
+    ("free · on this computer", "about $0.002 a suggestion"), the files they're off in
+    (× takes one out, Add offers the front file's language and kind of file), Pause for 1
+    hour (while paused: "Paused until 15:40" and Go on now) and All settings.
+  - **The next edit** — after you rename a name on a line, the line shows green and the
+    next place that still has the old name is pointed to under it ("↓ Tab jump to line 88
+    · same rename", "2 more after that"), its line lit with what it becomes ("→ self.wait"). Tab jumps there
+    with the old name selected (no selection toolbar over it), Tab again makes the same rename and points to the next;
+    Esc lets it go. A suggestion showing or the completion menu keep Tab.
+  - **Ctrl+I** — on a selection (or the caret's line) asks AI to change those lines as you
+    say ("Ask AI" or "Worker" writes it). The answer streams into the lines as it comes
+    ("Writing: …", Stop keeps what is written so far; the old lines not yet replaced dim
+    below), and the code stays where it was. Done, the
+    change shows in place as a diff: the bar says what was asked, how many changes and the
+    model, with Undo all and Keep all (Ctrl Y); each change has its removed lines on red,
+    its new ones on green with AI's purple in the gutter, and Undo / Keep beside it; the
+    bar counts down ("1 change left · 1 kept", Undo the rest / Keep the rest). Ctrl Z takes
+    back a line and the change follows; it ends when nothing is left to keep. A follow-up
+    field under the change (“Follow up: “also add a test for it”” until you type) has AI rewrite just
+    this change; changes already kept stay. A failed answer says why, with Try again.
+    Ctrl+I on an empty line writes new code there ("Write code at line N"), marked until
+    you keep it. On lines an agent is changing, Ctrl+I offers Wait (the change runs once
+    the agent is done) or Take over.
+  - **Explain** — the selection toolbar's, the right-click menu's and a problem's Explain
+    answer in a card under the code, with the model and what it cost ("Haiku 5 · $0.001"),
+    Continue in chat (the question and the lines go to the agents panel) and Esc to close.
+  - **Fix with AI** — a problem's hover card writes the fix in place, as a Ctrl+I change to
+    keep or undo.
+- **Find and replace** — Ctrl F in a file: the find bar (the current match's line tinted),
+  and with its replace row open (Ctrl H) Replace and "All N". The Search tab (Ctrl Shift F) finds across files:
+  - **Fields** — match case, whole word and patterns (`.*`; `$1` in the replacement puts
+    back what the brackets matched, and a bad pattern says what and where: "Unclosed
+    bracket after settled"), Only and Skip under Filters (Files › Find in folder fills
+    Only). ↓ in the field brings back recent searches, with "Clear recent searches".
+  - **Results with a replacement** — "15 of 21 will change · 3 files": each line shows the
+    old match on red and the new text on green; a file's box leaves it out (a dash when
+    only some lines are left out), a line's hover button leaves that line out or brings it
+    back; a file an agent is changing says "Worker is changing this file; waits for it".
+    Large searches stop listing after 2,000 lines and counting at 10,000 matches, and
+    suggest a filter.
+  - **Replace preview** — takes the place of the front file's code: its changes in place,
+    Replace all N, Skip file, and "N more changes in …".
+  - **Replace N in M files** — open files change in their editor, others on disk; files an
+    agent is changing are replaced once it is done. A card says what changed and what still
+    waits, with Undo; one Ctrl Z in the Search tab undoes all of it, across files.
+  - **Replace with AI** — describe the change ("rename the debounce field, not the
+    function"): AI goes through the matches, picks the ones to change and says why it
+    skipped the rest ("6 picked of 21 · Haiku 5 · $0.004"), with Ask AI's model (First
+    launch's Who does what); click a line to pick or skip it, then Preview or Replace N.
+  - **By meaning** — describe what you're looking for and press Enter (or Find it); AI
+    searches and lists the places, best first, each with a short reason.
 - **Git** — gutter and scrollbar marks for added/modified/deleted lines vs the index,
   "N vs index" badge, git panel with branch and ahead/behind, staged/unstaged files with
   per-file and bulk stage/unstage, line counts, commit box with amend.
@@ -1146,8 +1281,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
 - **Pull requests** (`github/`, `panes/pull_requests`; palette: Pull requests) — a block
   with the project's pull requests through `gh`, as the user signed in there (dove holds no
   token): Waiting for your review, Yours, Recently merged (folded). Rows show the review
-  state, the checks (✓ 12/12, running 4/9, ✗ 1 failing) and the comments, with a dot for
-  comments since you last opened the PR. A filter, Refresh, and a minute's refresh while
+  state, the checks (✓ 12/12, running 4/9, ✗ 1 failing) and the comments by others (yours
+  don't count), with a dot for comments since you last opened the PR. A filter, Refresh, and a minute's refresh while
   the block is drawn (a hidden block asks nothing). Enter or a click opens the PR in the
   Changes view, R with the Submit review popover up, F asks Flock to address its review.
   In Changes a PR is its head against where it left its base, fetched into
@@ -1288,8 +1423,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   halved copies for zoomed-out views; an SVG is rasterized again for the zoom); the picture
   reloads when the file changes on disk, and a file that doesn't decode says why. An SVG
   has an Image/Source toggle. Nothing draws at rest; a GIF plays only while it is shown.
-- **Themes and motion** — Dusk (warm charcoal, default) and Ivory (warm light) with a clay
-  accent; Glass, Clear or Solid window material (Solid only on Windows 10, where a blurred
+- **Themes and motion** — Dark (neutral grey, default) and Light (white panes on a pale grey
+  window, deeper hues for text and icons, the vivid hues for tints and marks), or Match the
+  system; an accent colour; Glass, Clear or Solid window material (Solid only on Windows 10, where a blurred
   window lags behind the mouse while it is dragged); every state change animates with springs
   and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
   Windows light/dark theme.
@@ -1366,7 +1502,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Alt+Shift+C / Ctrl+Alt+Shift+C (editor) | Copy the file's path / relative path |
 | Alt+Shift+R (editor) | Reveal the file in the files block |
 | Ctrl+Alt+\` (editor) | Terminal in the file's folder |
-| Ctrl+I (editor) | Ask Flock about the selection |
+| Ctrl+I (editor) | Change the selected lines (or write code on an empty line) with AI, in place |
 | Ctrl+. (editor) | Quick fix for the problem under the cursor |
 | F2 (editor) | Rename the symbol at the cursor |
 | Shift+Alt+F (editor) | Format the document |
@@ -1398,3 +1534,81 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 | Ctrl+Shift+C / Ctrl+Shift+V, Shift+Insert (terminal) | Copy / paste |
 | Shift+PageUp / PageDown (terminal) | Scroll back |
 
+
+## Narrow windows and the keyboard
+
+- Under 1200 px wide the Files sidebar becomes a rail of icons (Files, Search, Outline); a click opens it over the editor, its foot button keeps it docked. Under 1100 px the agents panel becomes a rail with the count of what needs you and the shown task's agents; it slides over the editor, and its pin keeps it docked. Under 1240 px the top bar's command field shortens to its icon and Ctrl K (rather than its words cut short); under 1100 px the branch chip leaves the top bar and the status bar keeps the branch, the agents, the line and the language; under 880 px the view tabs keep only their icons and counts. The Agents board shows one column at a time under 1200 px, picked above a two-wide grid. Under 1100 px Settings' list of pages becomes a picker at the top (with search beside it), and Changes goes one step at a time: the files, then the picked file's diff under "‹ Files".
+- File tabs that don't fit the bar go into a "+N" list, newest first, with "Close the ones you haven't touched"; the shown tab always stays in the bar.
+- On a narrow Agents board the header keeps the count of agents working, a short search and New task, which opens the composer (it closes again once the task starts, or with Esc).
+- Ctrl K's answers show the model and what the answer cost ("Haiku 5 · $0.002"). In the `?` list, "Ask AI instead" turns the box into a question to AI: Enter asks what you type. Ctrl K › `>` › "Keep the agent's change here" keeps the change at the cursor (Ctrl Y).
+- Ctrl K: a first character narrows the list and shows as a chip in the box (Backspace drops it). `?` lists them; `>` lists every command with where it belongs and its key (Ctrl Enter changes the key); `:` goes to a line (`88`, `88:12`, `settings.rs:44`), showing it first; `@` lists symbols in this file or the whole project (Tab switches; Shift Enter opens to the side; Ctrl T opens on the whole project); while no language server finds names, Whole project finds them where the code declares them (`fn`, `struct`, `enum`, `trait`, `class`, `def`…). `#` lists tasks (those going on, with what they wait for, then done and earlier ones, "done yesterday", which Enter reopens on the board; with nothing typed only the latest three done ones, so the flows and runs show under them), the flows (the Default team opens its roles in Settings; the project's and yours open in the flow editor) and past runs (Ctrl Enter opens a task in Code). Tab asks AI and the short answer stays in the box with links to the places it names (Continue in chat, Make it a task, Ask again). A name that matches nothing says the name you likely meant and offers to search inside files (Ctrl Shift F, also on its own), ask AI or start a task; while the project is still being read the list says how far along it is and adds what it finds.
+- Typing in any menu filters its rows ("dup  2 of 8"); Backspace takes a letter back, Escape clears it. Settings › Appearance › Accessibility has Less motion (no sliding panels or moving wires), Stronger focus rings, Code text size (the same setting as Text's) and Read agents' progress.
+- Ctrl / shows the keys for where you are (and those that work everywhere); type to find one, Enter runs it. The editor's line comment moved to Ctrl K Ctrl C.
+- F6 / Shift F6 move between Files, the editor, the terminal, the agents panel and the top bar (F6 pauses while debugging); the area is ringed and named for a moment. Ctrl 1–4 show Code, Agents, Changes and Run.
+- Ctrl Shift N lists what needs you (Enter goes there); Alt A allows, Alt D denies, Alt W allows for the rest of the task the request in view. On the Agents board, A and D answer the chosen card.
+- Every kit button, segmented control, rail button and status item is a Tab stop with a focus ring in the accent colour, and has a name and role for screen readers; so are the settings' links, lists, steppers and chips, Ctrl K's rows and the Start a task chips, and the context chips in the chat box (Enter on one takes it off). Screen readers hear the top bar's buttons by what they say ("Project: dove", "Branch: …", "Notifications, 1 need you"), the views as tabs, each status bar item with its value ("Problems: 1 errors, 0 warnings", "Language: Rust"), editor and panel tabs with whether they are unsaved or pinned, the board's cards ("Task: gutter debounce"), Tasks and Flows as tabs, a request's Deny, Always allow and Allow (with their keys), and the task box's Add context, context use, Ask / Always allow, flow, model, Dictate and Send; the window's minimize, maximize and close buttons are named too. The file tree is a tree that follows the row the keys are on; the editor is named after its file; the terminal is read by its title and its last lines. The Changes page (files, checkboxes, commit box, History / Branches / Pull requests, commits, pull requests and their threads), the sidebar's Search (options, results, Replace), its replace preview (Skip, each change, more changes) and AI's picks, Outline (symbols, Follow cursor), and the notification centre are Tab stops with names, roles and states too; so are the Run page (output filters, Follow new lines, Clear, places in the log and problems, Give to Worker, the test list's filters, groups and tests with how they stand, the debugger's sections, variables, watches, call stack, breakpoints and "Send this paused state to"), the agents panel's plan (each step and how it stands, Pause all, Edit plan, ⋯), rewind choices, Review, Latest, Send now and the back button, the notification banner (read out when it comes) and the tray menu, Settings › Notifications' checkboxes and Settings › Spending's switches, steppers, prices and Clear history. The sidebar, the agents panel and the bottom panel stay in what a screen reader sees between their updates. Agents' progress is read out through a live region. The "needs you" notice keeps clear of the agents panel (and its rail) on the right.
+
+## Blame, history and pull request reviews
+
+- Ctrl Alt B (or Blame in Ctrl K) shows, left of the line numbers, who last changed each line: the agent that helped (in its colour, the lines tinted) or the person, the commit's summary and its age, with a bar coloured by age (today, this week, older); Hide blame turns it off. Hovering a line shows its commit's card: the task an agent's change came from (Open the task), its size, See the change (the commit in Changes) and Line history.
+- With Settings › Git and GitHub › Blame on the current line on (it is off at first) and the column hidden, the line you're on carries a quiet note at its end ("you, 5 days ago · …"); hovering it shows the same card. The note never shows on an agent's change nobody kept, nor while a Ctrl+I change waits.
+- File history (Ctrl K) and Show line history (the line number's menu) open over the code: every commit that touched the file, filtered All / Agents / People, with the task each agent's commit came from; or how one line read after each commit that changed it, newest first, each change in red and green and the commit that wrote the line plain. Esc closes them. The top line's blame label stays whole while the code scrolls under the bars over it.
+- Commits of files kept from a task name the task (`Dove-Task:`) beside the agents that helped (`Assisted-by:`).
+- A pull request opens in the middle of Changes with its Conversation: who asked for changes, each open review thread with the code it is on, Reply (Enter sends), Draft a reply (AI writes one into the box, nothing is posted until you send it), Resolve; settled threads fold to a line. Fix with agents (also on a review notification) runs the review through agents and shows the run in the Conversation: its steps, each thread's fix as it goes, Open task, and Push and reply when its fixes wait for you; nothing is pushed before that. When no fix could be made it says so (Fix PR comments stopped) and leaves the threads to you. A failing check shows See log and Ask agents to fix. The footer says what stands between it and a merge and merges (Squash, Merge or Rebase) once nothing does; a merged pull request offers to delete its branch and, while you are not on it, to switch to the base and pull (asking, as Switch and Pull do, about changes not committed and about both sides having moved), and moves the tasks its commits came from to Done. Files and Checks list the pull request's files (Open the diff) and checks.
+- Switching branch in Changes › Branches with changes not committed asks what to do with them: bring them along (git refuses if they clash), put them aside (a stash named after the files), or commit them first (with the message in the box, or one AI writes). Agents working on their own branches are not touched.
+- Branches lists what was put aside ("lib.rs and Cargo.toml, from feat/gutter-debounce · 10 min ago · 2 files") with Apply (brings it back and drops it) and Drop. Hovering a branch offers Compare: the checked-out branch's commits ahead and behind it, and the files that differ with their lines added and removed; Swap turns it around.
+- Pull, when your branch and its remote both moved, asks how: put your commits on top (rebase, recommended when no line changed on both sides) or merge them together. Always do this sets Settings › Git and GitHub › When pulling and stops asking (Ask when both sides moved brings the question back).
+- Pull requests in Changes: Mine (open and merged), To review and All, each with its review state and comment count; New opens a pull request from the checked-out branch (or shows the one it already has): AI writes the title and description from its commits (Rewrite writes them again), reviewers from the repository's collaborators, Draft, and Pre-review with AI first. Dove pushes the branch if GitHub doesn't have it all, then shows the new pull request. The foot says `gh` is used and who it is signed in as.
+- A notification about a pull request (Open PR) opens its Conversation in Changes.
+
+## Notifications and spending
+
+- The bell left of the settings gear lists what wants you: requests that need you (Deny / Allow in place), tasks ready to review or failed, flow runs, pull request reviews and spending warnings, grouped Needs you / Today / Yesterday. Its yellow count is what needs you; All | Needs you filters; Mark all read; each one's ⋯ marks it read, mutes that task or flow, or mutes every notification like it. The gear in the list pauses (1 hour, until tomorrow, until you resume) and clears it; while paused the bell says so and Windows says nothing.
+- Settings › Notifications: for each kind, In Dove, Windows and Sound (what needs you always shows in Dove); Windows notifications only while you're in another app, with or without details and buttons; Pause notifications; quiet hours 22:00 to 08:00. While Dove is in front a small banner in the corner stands in for Windows'. Your earlier Settings › Agents › Telling you choices are carried over the first time this Dove starts (a notice is now the Windows notification, a sound the sound).
+- Windows notifications carry the one useful button (Allow once, Review, Replay, Open PR); several tasks finishing together make one. A click brings Dove to what it is about.
+- Your own pull requests in the open projects are read through `gh` every few minutes: a review that asks for changes or approves, and new comments by others, are told ("lena-k asked for changes on PR #44") with Open PR and Fix with agents.
+- With "Keep agents working" on, closing the window while agents work leaves Dove in the tray; its menu says how many agents work and how many things need you, and offers Open Dove, Pause all agents, Pause notifications and Quit Dove. The taskbar icon shows how many things need you.
+- Settings › Spending: today, this week and this month; the last 30 days (or 12 weeks) against the daily limit; where this month went by model, flow or project; a daily limit, a per-task limit, what happens when one is reached (pause and ask, or just tell), and a heads-up at a share of the daily limit with Raise for today. Prices you set count for models Dove has no price for (or first, if you choose); models on this computer are free. Export as CSV; Clear history stops counting what came before (nothing is deleted). The monthly budget of Settings › AI and models is replaced by the daily limit (its "when it's reached" choice carries over); each provider's own monthly budget stays.
+- The status bar shows today's spend once anything was spent, including what tasks at work spend mid-turn (a flow's long run reaches the daily limit while it runs, not when it ends); its popover lists the tasks that cost the most. A task's cost on its Plan card opens what it cost by agent and model against its limit, in a card under the plan's head as wide as the plan.
+- Before a big task: with a per-task limit set, a new task like at least three earlier ones that cost more than the limit asks first: what it may cost, the folder its prompt names and how many files are in it, what the similar tasks cost, and a limit for this task. Start with Settings' limit or with this task's own; × doesn't start it.
+
+## Flows page
+
+- Agents › Flows (the Tasks | Flows switch in the board's header, or "Edit flows" in the new-task box) lists every flow you can run: your own and the open project's `.dove/flows`, each card with its graph, who does what with which model, where it lives (Just me / This project), what a run costs, "used for new tasks" on the one new tasks start on, and a ⋯ menu (Edit, Use for new tasks in this project or in every project, Duplicate, Export as a file…, Copy as text, Keep it just for me or Move into this project, Open the file, Delete with Undo). Search flows filters the cards; Start from a template lists a few templates with See all.
+- Add flow: Empty flow, Describe it to AI…, From a template… and Import…. Import (Add a flow) takes a link (a GitHub file or gist), a `.json` or `.dove-flow` file, or pasted JSON; it shows the flow's graph, matches its models to yours (a model you don't have can be swapped), lists the tools it needs with Install for missing ones (without them the nodes that use them stay turned off) and the commands it runs, and asks where it goes: Just me, on this computer, or This project, in `.dove/flows`.
+- Templates: the ones that come with Dove and Community ones from GitHub's `dove-flow` topic; Preview shows the graph and how it works, Use this template makes your own copy.
+- Share (in the flow editor's header): move a flow between Just me (saved on this computer only) and This project (in `.dove/flows`, so anyone who clones the project gets it through git), copy its GitHub link, copy it as text, or export it as a file.
+- Versions: the saves on this computer plus, for a project flow, its git commits, each with what changed in one line ("Enough? uses Haiku 5 instead of Sonnet 5"). It opens on what changed since the last commit; pick two to compare: the graph shows what was added (green), changed (yellow) and removed (red), nodes and wires alike (a wire that differs says so on it, like "added: can ask for more"), the rest faded, with What changed in words (an agent's or a check's new model says both, "Enough? uses Haiku 5 · was Sonnet 5"; a result goes by the name its agent returns it under, "Coder gets the explanation"); Restore a version, or Copy B as a new flow.
+- When git leaves both sides of a merge in a flow file, its card and the code editor's banner offer Solve the merge: both sides as graphs, pick a side for each change (changes only one of you made are already in), then Save the merge and commit it.
+- Opening a `.dove/flows` file in the code editor shows "This is a Dove flow." with Open as a graph.
+- Triggers of every flow in an open project's `.dove/flows` are armed; besides On schedule and On PR comment, On merge, On issue and On PR fire (read through `gh` every two minutes, filtered by the node's branch or label), one run per item, with `{pr}` or `{issue}` in the prompt. Turned-off nodes don't fire.
+- A flow someone else made (added from a link, a file, a paste, or pulled into the project) asks once before its first run, task or trigger: where it came from and what it will do (models and what a run costs, tools, commands, files). Run it remembers the answer; Cancel drops that run.
+- When a git pull changes a project flow someone else edited, the bell says who changed which flow and what (from which commit), with See what changed, which opens the flow on its Versions tab. An open Versions tab picks up a pull, a save or a restore by itself.
+- Add a flow shows what needs you: nodes without a key or with a missing tool are outlined in yellow in its preview, which follows the models you pick. A dialog taller than the window scrolls.
+
+## Flow editor
+
+- Edit (a flow card, Add flow) opens the flow in the Agents view, between the top bar and the status bar. The header: ‹ Flows, the flow's name and summary (inside a team: the crumb, and ‹ Flow goes up), Edit | Runs | Versions, what's going on (saved, a change to keep, a problem, a try), Share (or Save flow for a flow that isn't saved yet), what a run costs about, Starts from… (which trigger starts it) and Try it. Click "1 problem" (or Try it while there is one) to go to the node it's about, inside its team if need be.
+- The left panel: Build with AI, Nodes and Flow. Nodes lists what you can add (Start, Agents, Decide, Do, Finish, and teams you saved for reuse). Drag a row onto the canvas, or click it to drop it in the middle. Flow has the name, a limit per run with what runs typically cost, what happens when the limit is reached (pause and ask, or stop), what starts it and where it's saved.
+- The canvas: drag from a pin to see what fits. Inputs that take it light up, one that doesn't turns red and says why, and letting go on nothing opens a search of what can take it (a new agent, a Check, inputs already there, Ask me, Report to you; a team comes from Nodes). Drag from "can ask" onto another agent to let it ask that one, and say what for, how often and both ways. An agent may ask one that already finished: it comes back from its own work to answer, nothing after it runs again, and "how often" is a limit per run. Click a wire that goes back to set its limit and what happens after. Double-click a wire for a reroute dot. Comments group nodes under a title. Hover a pin for its type, where it comes from and, after a try, what it carried last time ("212 lines, about 2K tokens"). Right-click a node to rename, change its model, duplicate, collapse into a team, turn it off (skipped in runs), ask AI to change it or delete it. Collapsing the selection into a team (Ctrl+G) adds a new Lead: it takes the work the selection got from outside, can ask each selected agent the flow doesn't already run, and its answer and its "then" are the team's. A Lead is one more level of handing work down, so when the flow's nesting limit is too low collapsing raises it as far as the team needs. Right-click the canvas for every node, a comment and paste. A node with a problem is red with the reason and a Fix (the same model through another provider, connect its provider, pick another, turn it off); Try it is off until it's fixed.
+- Inside a team with a Lead, the members sit in a row below the Lead with a dashed "Add a member" card after them (after anything else in that row): click it, or drag an agent from Nodes onto it, and the new member joins the row with the Lead able to ask it (Add a member in the right panel does the same). A member that can ask another member shows it on its card ("can ask Analyst") instead of a wire.
+- One then pin wired into two nodes runs them at the same time; a node that gets both their thens "waits for both" and runs once, after both are done. A flow whose On prompt starts several agents is fine as long as one node waits for them all; otherwise it's a problem, since only one could answer you.
+- A node whose model's provider isn't connected says so in plain words ("DeepSeek isn't connected. The same model is on OpenRouter."), with Fix offering that provider, Connect DeepSeek…, another model, or turning the node off.
+- A node that needs an MCP server you don't have is turned off and says so on the node ("Turned off: the Ghidra MCP server isn't installed."), with Install (it turns back on once the server is there) and, for a tool node, "Use IDA instead" when an installed server has a matching tool.
+- Keyboard on the canvas: Tab goes through the selected node's pins (Shift+Tab back; with no node selected Tab moves on to the next control), C on a focused pin lists the inputs already there that take it ("Connect pseudocode to…"), Enter opens details, arrows move the node, Del deletes; a bar at the bottom shows these keys while a pin has focus.
+- Try it runs the flow as it is on screen, including a Build with AI change you haven't kept, and never posts to Slack or other destinations (it says what it would post).
+- The right panel shows the selection. An agent: its model and effort, instructions, what it gets (each input, Add an input, the task's conversation, project files), whom it can ask, its tools and what it returns. A check: its model and question. Inside a team, or with a team selected: how it works, its members, what members get, its limits (questions to members, spend per run), and Save as a team you can reuse. Nothing selected: the models the flow runs on with what each costs a run, and who can ask whom.
+- Build with AI: say what the flow should do or what to change (select nodes first to talk about them). A model makes the change, it shows on the canvas dashed purple, and the answer lists what changed and what a run costs more or less. Keep saves it, and Undo puts the flow back.
+- Try it runs the flow on a sample request in a copy of your project (a git worktree), with each node's state live on the canvas. The left panel lists each node with its time and cost, what the try has cost so far, and earlier tries. Select a node to see what it got, whom it asked and what it's doing, then what it handed in as soon as it hands it in. Stop ends the try. When it's done, keep its changes (applied to your project) or throw them away.
+- In a narrow window the panels become drawers: a rail on the left opens Build with AI, Nodes or Flow over the canvas, and a selection's details slide in from the right.
+
+## Flow runs
+
+- The flow editor's Runs tab lists every run of the flow: tiles for the runs in the range (finished, failed, stopped), what a typical run costs and takes, and the step with the biggest share of the cost; filters (All, Finished, Failed, Stopped, Tries), a search over what runs were asked, and the range. Selecting a run shows its graph, each step with its time, tokens and cost, and what happened, with Replay, Run again from a step and Open task. Right-click a run to replay it, open its task, run it again (same request or from a step), compare it with another (pick the other run: each step side by side, the steps that went differently marked, and what the difference came from), copy a summary or delete it.
+- Replay draws the flow as it ran, nothing runs again: on the left what happened (click a moment to go there) and the cost by step; in the middle each node's state at that moment, the wires that just carried something lit with what they carried, and the player (play or pause at 1×, 2× or 4×, skipping time nobody worked, previous and next moment, jump to the failure, a track to scrub). On the right the moment: an exchange between agents in full with what each message cost, or a step's model, time, tokens, cost, what it got and what it gave back, with Copy conversation and Run again from here.
+- An Ask me node waits for you: the task's column shows the question, the input it asks about (Show all for the rest) and Approve, Change… (send it one step back with a note: that step runs again and the flow asks again) or Stop (what was done is kept). Choices show as buttons, a typed answer takes the flow's suggestions. Once answered, the column says what you approved, chose or typed ("You answered “src/hash.rs”") and which step works next. The board's card shows the question in short with Change and Approve, and the Code tab's Agents panel shows "Answering from the Code tab" with Open task, Change… and Approve while another task's flow asks.
+- A run of your flow that fails while Dove watches it says so through the bell ("Run #21 failed at Run tests") with Replay.
+- When a run can't continue, only the step that failed pauses and everything done so far is kept; the task's column says why and offers the quickest way on. A key that stopped working: the same model through another connected provider, Update key (every task paused on that key resumes with the new one), another model for that step, or stop; the board's banner lists the tasks paused on the key. A provider that doesn't answer: its status page, the same model through a provider that is connected (or Connect one that has it), or Keep waiting (Dove tries every minute and resumes by itself). Offline: the paused tasks resume when you're back; tasks on a model on this computer keep going. Too much for the model: the input's size against what the model takes, a model that takes it with what that step would cost, or Have Analyst send less (the step it came from does its work again, told to send only what's needed, and the paused step runs on what it sends). A retired model: its replacement for this run only, or saved in the flow for every step that used it. An MCP tool that stopped responding: See its log (what the server last wrote, opened in the editor), Skip the tool (the step goes on without it and says if it can't) or Restart its server (the step calls it again). An agent that keeps changing the same file while the same test fails: give it a hint, 3 more tries, or stop (it asks this in place of the Same failing command guard).
+- A provider that asks Dove to slow down is waited out by itself; when the wait takes a while the task shows "Waiting on Anthropic" with the countdown and the try, and Use OpenRouter now when the same model is connected there.
+- A run that reaches its flow's limit for a run pauses with "Reached this run's limit" (on the board: "Paused: reached this run's limit" with Fix): it says how many files the step's draft has so far; Allow a little more for this run only (the flow's limit stays), Raise the flow's limit (saved to the flow for every run from now on), or Stop and keep what's done. Reaching your daily limit pauses every task; the board says when the limit resets, lists the paused tasks, and offers Change limit and Allow $5 more today.
+- A task that went on after a pause records it: how long it was paused and why, what you switched, and that it resumed from that step with the earlier steps' work reused.

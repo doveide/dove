@@ -480,49 +480,33 @@ impl TerminalPanel {
             return;
         }
         self.request_shown = id;
-        let folder = self.service.as_ref().map(|feed| home_relative(feed.cwd())).unwrap_or_default();
         let after = request.map(|(approval, role, command)| {
             let session = owner.session.clone();
+            // 147773: "● Reviewer wants to run cargo bench. Answer in the
+            // Agents panel →", right under the output.
+            let line = format!("{} wants to run {}. Answer in the Agents panel \u{2192}", role.label(), crate::approvals::program(&command));
             let render = move |_: &mut Window, cx: &mut App| {
                 let t = tokens(cx);
                 let row = (FONT_SIZE * LINE_HEIGHT).round();
                 let (session, approval) = (session.clone(), approval.clone());
                 div()
+                    .id("dove-terminal-request")
+                    .h(row)
                     .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .h(row)
-                            .flex()
-                            .items_center()
-                            .font_family(t.mono_font.clone())
-                            .text_size(FONT_SIZE)
-                            .whitespace_nowrap()
-                            .child(div().text_color(t.text_muted).child(format!("{folder} $")))
-                            .child(div().text_color(t.text).child(format!("\u{a0}{command}"))),
-                    )
-                    .child(
-                        div()
-                            .id("dove-terminal-request")
-                            .h(row)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_size(px(12.))
-                            .text_color(t.yellow)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .child(div().size(px(6.)).rounded_full().bg(t.yellow))
-                            .child(format!("{} asked to run this. Allow it in the Agents panel \u{2192}", role.label()))
-                            // Not a selection of the output under it.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, window, cx| {
-                                crate::panes::agents_panel::show_request(session.clone(), approval.clone(), window, cx)
-                            }),
-                    )
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(t.yellow)
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .child(div().size(px(6.)).rounded_full().bg(t.yellow))
+                    .child(line.clone())
+                    // Not a selection of the output under it.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| crate::panes::agents_panel::show_request(session.clone(), approval.clone(), window, cx))
                     .into_any_element()
             };
-            AfterText { lines: 2, render: Rc::new(render) }
+            AfterText { lines: 1, render: Rc::new(render) }
         });
         view.update(cx, |view, cx| view.set_after_text(after, cx));
     }

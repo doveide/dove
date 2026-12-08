@@ -12,6 +12,25 @@ const MAX_NAME: usize = 64;
 /// Base-36 digits of the digest that ends an overlong name.
 const DIGEST_DIGITS: usize = 8;
 
+/// How an MCP server is named to people: `ida-pro` and `ida-mcp` are IDA,
+/// `github` GitHub, a short name in capitals, else its first letter capital.
+pub fn server_title(server: &str) -> String {
+    let lower = server.to_ascii_lowercase();
+    let base = ["-mcp-server", "_mcp_server", "-mcp", "_mcp", "-server", "_server", "-pro", "_pro"]
+        .iter()
+        .find_map(|suffix| lower.ends_with(suffix).then(|| &server[..server.len() - suffix.len()]))
+        .filter(|base| !base.is_empty())
+        .unwrap_or(server);
+    match base.to_ascii_lowercase().as_str() {
+        "github" => "GitHub".into(),
+        short if short.chars().count() <= 3 => base.to_uppercase(),
+        _ => {
+            let mut chars = base.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        },
+    }
+}
+
 /// The tool name dove gives `tool` of the MCP server `server`.
 ///
 /// Both parts are lowercased and reduced to `a-z`, `0-9` and single `_`
@@ -66,6 +85,16 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn servers_read_as_names() {
+        assert_eq!(server_title("ida"), "IDA");
+        assert_eq!(server_title("ida-pro"), "IDA");
+        assert_eq!(server_title("ghidra-mcp"), "Ghidra");
+        assert_eq!(server_title("github"), "GitHub");
+        assert_eq!(server_title("slack"), "Slack");
+        assert_eq!(server_title("-pro"), "-pro");
+    }
 
     #[test]
     fn names() {

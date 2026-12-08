@@ -25,7 +25,7 @@ use gpui_kit::*;
 use super::AgentsPanel;
 use crate::{
     agents::{AgentSession, AgentStore},
-    kit::{Btn, Role, ring, role_icon},
+    kit::{Btn, Control as _, Role, ring, role_icon},
     tasks::{self, Answer, Column, TaskSummary},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -201,6 +201,7 @@ impl TasksList {
         let hover = t.veil(0x0a);
         div()
             .id(SharedString::from(format!("task-row-{}", task.session.entity_id())))
+            .control(accesskit::Role::Button, format!("Open task: {}", task.title), t)
             .w_full()
             .pt(px(8.))
             .px(px(10.))
@@ -229,7 +230,7 @@ impl TasksList {
         let deleting = parts.verb == "wants to delete";
         let answer = |label: &'static str, answer: Answer| {
             let (session, id) = (task.session.clone(), request.id.clone());
-            let button = Btn::new(SharedString::from(format!("{label}-{}", request.id)), label).compact();
+            let button = Btn::new(SharedString::from(format!("{label}-{}-{}", task.session.entity_id(), request.id)), label).compact();
             let button = if answer == Answer::Allow { button.primary() } else { button };
             button.on_click(move |_, _, cx| {
                 tasks::answer(&session, &id, answer, cx);
@@ -253,7 +254,7 @@ impl TasksList {
                     .py(px(5.))
                     .px(px(8.))
                     .rounded(px(5.))
-                    .bg(gpui_kit::black().opacity(0.3))
+                    .bg(t.shade(0x4d))
                     .font_family(t.mono_font.clone())
                     .text_size(px(11.))
                     .line_height(px(15.))
@@ -269,7 +270,7 @@ impl TasksList {
                     .line_height(px(14.))
                     .when(deleting, |this| {
                         this.child(
-                            Btn::new(SharedString::from(format!("see-files-{}", request.id)), "See files")
+                            Btn::new(SharedString::from(format!("see-files-{}-{}", task.session.entity_id(), request.id)), "See files")
                                 .compact()
                                 .on_click(move |_, window, cx| crate::pages::changes::review_task(files.clone(), None, window, cx)),
                         )
@@ -309,7 +310,8 @@ impl TasksList {
         let hover = t.text;
         let session = task.session.clone();
         v_flex()
-            .id(SharedString::from(format!("task-ask-{}", request.id)))
+            .id(SharedString::from(format!("task-ask-{}-{}", task.session.entity_id(), request.id)))
+            .control(accesskit::Role::Button, format!("Open task: {}", task.title), t)
             .w_full()
             .gap(px(8.))
             .py(px(10.))
@@ -337,7 +339,7 @@ impl TasksList {
                     .py(px(6.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .bg(gpui_kit::black().opacity(0.3))
+                    .bg(t.shade(0x4d))
                     .font_family(t.mono_font.clone())
                     .text_size(px(11.5))
                     .line_height(px(15.))
@@ -350,11 +352,12 @@ impl TasksList {
                 h_flex()
                     .w_full()
                     .gap(px(8.))
-                    .child(Btn::new(SharedString::from(format!("ask-deny-{}", request.id)), "Deny").outline().tall().on_click(answer(Answer::Deny)))
+                    .child(Btn::new(SharedString::from(format!("ask-deny-{}-{}", task.session.entity_id(), request.id)), "Deny").outline().tall().on_click(answer(Answer::Deny)))
                     .child(div().flex_1())
                     .child(
                         div()
-                            .id(SharedString::from(format!("ask-always-{}", request.id)))
+                            .id(SharedString::from(format!("ask-always-{}-{}", task.session.entity_id(), request.id)))
+                            .control(accesskit::Role::Button, "Always allow", t)
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
                             .cursor_pointer()
@@ -362,7 +365,7 @@ impl TasksList {
                             .child("Always allow")
                             .on_click(answer(Answer::AlwaysAllow)),
                     )
-                    .child(Btn::new(SharedString::from(format!("ask-allow-{}", request.id)), "Allow").primary().tall().on_click(answer(Answer::Allow))),
+                    .child(Btn::new(SharedString::from(format!("ask-allow-{}-{}", task.session.entity_id(), request.id)), "Allow").primary().tall().on_click(answer(Answer::Allow))),
             )
             .into_any_element()
     }
@@ -424,6 +427,7 @@ impl TasksList {
         };
         v_flex()
             .id(SharedString::from(format!("task-card-{}", task.session.entity_id())))
+            .control(accesskit::Role::Button, format!("Open task: {}", task.title), t)
             .w_full()
             .pt(px(8.))
             .px(px(4.))
@@ -450,6 +454,7 @@ impl TasksList {
         };
         h_flex()
             .id(SharedString::from(format!("task-ready-{}", task.session.entity_id())))
+            .control(accesskit::Role::Button, format!("Open task: {}, ready to review", task.title), t)
             .w_full()
             .gap(px(8.))
             .py(px(6.))
@@ -572,6 +577,7 @@ impl Render for TasksList {
                 let hover = t.text;
                 div()
                     .id("tasks-clear")
+                    .control(accesskit::Role::Button, "Clear done today", &t)
                     .text_size(px(11.5))
                     .text_color(t.text_muted)
                     .cursor_pointer()
@@ -602,6 +608,7 @@ impl Render for TasksList {
                     rows.push(
                         h_flex()
                             .id("tasks-earlier")
+                            .control(accesskit::Role::Button, format!("Show {} earlier tasks", earlier.len()), &t)
                             .gap(px(6.))
                             .p(px(10.))
                             .cursor_pointer()

@@ -13,7 +13,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{Graph, NodeKind, PortId, PortRef, Swarm, SwarmId, WireKind};
+use crate::model::{Graph, NodeKind, PinType, PortId, PortRef, Swarm, SwarmId, WireKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PortType {
@@ -48,10 +48,13 @@ pub struct Port {
     pub multi: bool,
     /// Drawn only while wired, hovered, selected or during a connect drag.
     pub optional: bool,
+    /// A data port's type (its dot's colour); `None`: it takes or gives any.
+    pub pin: Option<PinType>,
 }
 
 fn port(id: &str, dir: PortDir, ty: PortType, label: &str) -> Port {
-    Port { id: PortId::new(id), dir, ty, label: label.to_owned(), multi: false, optional: false }
+    let pin = (ty == PortType::Data && dir == PortDir::Out).then_some(PinType::Text);
+    Port { id: PortId::new(id), dir, ty, label: label.to_owned(), multi: false, optional: false, pin }
 }
 
 fn input(id: &str, ty: PortType) -> Port {
@@ -60,6 +63,10 @@ fn input(id: &str, ty: PortType) -> Port {
 
 fn output(id: &str, ty: PortType) -> Port {
     port(id, PortDir::Out, ty, id)
+}
+
+fn typed(port: Port, pin: PinType) -> Port {
+    Port { pin: Some(pin), ..port }
 }
 
 fn talk() -> Port {
@@ -88,8 +95,13 @@ pub fn lane(index: u8) -> String {
 pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
     use PortType::*;
     match kind {
-        NodeKind::Agent(_) | NodeKind::TeamLead(_) => {
+        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
             let done = if matches!(kind, NodeKind::TeamLead(_)) { "when done" } else { "then" };
+            let returns = agent.returns.clone().unwrap_or_default();
+            let result = match returns.name.trim() {
+                "" => output("result", Data),
+                name => labelled(output("result", Data), name),
+            };
             vec![
                 optional(input("start", Exec)),
                 input("task", Task),
@@ -97,7 +109,7 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
                 talk(),
                 labelled(output("then", Exec), done),
                 optional(labelled(output("hands", Delegate), "hands work to")),
-                optional(output("result", Data)),
+                optional(typed(result, returns.ty)),
             ]
         },
         NodeKind::Swarm { swarm } => {
@@ -112,8 +124,12 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
             ports.extend(outputs.iter().map(|name| multi(input(name, Data))));
             ports
         },
-        NodeKind::Branch { .. } => {
-            vec![input("check", Exec), optional(input("value", Data)), output("yes", Exec), output("no", Exec)]
+        NodeKind::Branch { condition } => {
+            let mut ports = vec![input("check", Exec), optional(input("value", Data)), output("yes", Exec), output("no", Exec)];
+            if matches!(condition, crate::model::Condition::Judge { .. }) {
+                ports.push(optional(output("reason", Data)));
+            }
+            ports
         },
         NodeKind::Parallel { lanes } => {
             let mut ports = vec![input("start", Exec), input("task", Task)];
@@ -140,8 +156,10 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
         NodeKind::RunTests { .. } | NodeKind::Build { .. } => vec![
             input("check", Exec),
             optional(input("input", Data)),
-            output("yes", Exec),
-            output("no", Exec),
+            optional(output("then", Exec)),
+            optional(typed(output("passed", Data), PinType::YesNo)),
+            optional(output("yes", Exec)),
+            optional(output("no", Exec)),
             optional(output("output", Data)),
         ],
         NodeKind::RunCommand { .. } | NodeKind::Commit { .. } | NodeKind::McpTool { .. } => vec![
@@ -151,7 +169,14 @@ pub fn ports(kind: &NodeKind, swarms: &BTreeMap<SwarmId, Swarm>) -> Vec<Port> {
             optional(output("failed", Exec)),
             optional(output("output", Data)),
         ],
-        NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. } => {
+        NodeKind::OpenPullRequest { .. } => vec![
+            input("open", Exec),
+            optional(typed(input("changes", Data), PinType::Files)),
+            output("then", Exec),
+            optional(output("failed", Exec)),
+            optional(output("url", Data)),
+        ],
+        NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. } | NodeKind::OnMerge { .. } | NodeKind::OnIssue { .. } | NodeKind::OnPullRequest { .. } => {
             vec![output("then", Exec), output("task", Work)]
         },
         NodeKind::ReportToYou(_) => vec![input("report", Exec), multi(input("results", Data))],

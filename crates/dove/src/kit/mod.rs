@@ -8,6 +8,7 @@
 
 mod badge;
 mod button;
+mod focus;
 mod menu;
 mod ring;
 mod role;
@@ -17,6 +18,7 @@ mod surface;
 
 pub use badge::{Tone, count, dot, kbd, keys, tag};
 pub use button::{Btn, IconBtn};
+pub use focus::{Control, focus_ring};
 pub use menu::{Menu, MenuEvent, MenuItem, menu_overlay};
 pub use ring::ring;
 pub use role::{Role, role_icon};

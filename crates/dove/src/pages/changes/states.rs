@@ -6,7 +6,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 
 use super::{ChangesPage, Dialog, Undone, files::empty_note, side::report};
-use crate::{kit::Btn, theme::{Tokens, tokens}};
+use crate::{kit::{Btn, Control as _}, theme::{Tokens, tokens}};
 
 impl ChangesPage {
     pub(super) fn render_no_git(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -97,6 +97,7 @@ impl ChangesPage {
                                 .child(
                                     div()
                                         .id("changes-undo-confirm")
+                                        .control(accesskit::Role::Button, "Undo changes", &t)
                                         .flex()
                                         .items_center()
                                         .h(px(21.))

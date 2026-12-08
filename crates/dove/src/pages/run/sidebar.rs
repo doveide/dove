@@ -18,7 +18,7 @@ use super::{
     program::{self, Phase as ProgramPhase},
 };
 use crate::{
-    kit::{Btn, MenuItem, Role, role_icon, skeleton},
+    kit::{Btn, Control as _, MenuItem, Role, role_icon, skeleton},
     panes::{
         build,
         debug::{
@@ -66,6 +66,7 @@ impl RunPage {
             .child(
                 div()
                     .id("run-menu-title")
+                    .control(accesskit::Role::Button, "Every way to start the project", &t)
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.text)
@@ -200,6 +201,7 @@ impl RunPage {
                 .child(
                     div()
                         .id("adapter-run-without")
+                        .control(accesskit::Role::Button, "Run without the debugger", t)
                         .px(px(2.))
                         .text_size(px(12.))
                         .text_color(t.blue)
@@ -510,6 +512,7 @@ impl RunPage {
             };
             h_flex()
                 .id(("run-task", job as usize))
+                .control(accesskit::Role::Button, if running { format!("{command}, running: show its output") } else { format!("Run {command}") }, t)
                 .w_full()
                 .h(px(26.))
                 .px(px(10.))
@@ -550,6 +553,7 @@ impl RunPage {
             };
             h_flex()
                 .id(("run-more-task", ix))
+                .control(accesskit::Role::Button, if running { format!("{command}, running: show its output") } else { format!("Run {command}") }, t)
                 .w_full()
                 .h(px(26.))
                 .px(px(10.))
@@ -637,6 +641,7 @@ impl RunPage {
             header = header.child(div().text_size(px(11.5)).text_color(t.text_secondary).child(label)).child(
                 div()
                     .id("tests-stop")
+                    .control(accesskit::Role::Button, "Stop the tests", t)
                     .text_size(px(11.5))
                     .text_color(t.red)
                     .cursor_pointer()
@@ -664,6 +669,7 @@ impl RunPage {
             header = header.child(
                 div()
                     .id("tests-counts")
+                    .control(accesskit::Role::Button, "Show only failed tests", t)
                     .text_size(px(11.5))
                     .text_color(t.text_muted)
                     .child(parts.join(" · "))
@@ -735,6 +741,8 @@ impl RunPage {
             let selected = self.test_filter == filter;
             h_flex()
                 .id(id)
+                .control(accesskit::Role::Tab, match count.filter(|count| *count > 0) { Some(count) => format!("{label}, {count}"), None => label.to_owned() }, t)
+                .aria_selected(selected)
                 .gap(px(4.))
                 .py(px(2.))
                 .px(px(8.))
@@ -932,6 +940,8 @@ impl RunPage {
         };
         h_flex()
             .id(("test-group", ix))
+            .control(accesskit::Role::TreeItem, match &trailing { Some((text, _)) => format!("{name}, {text}"), None => name.to_string() }, t)
+            .aria_expanded(expanded)
             .w_full()
             .h(px(24.))
             .pl(px(10. + 14. * depth as f32))
@@ -981,6 +991,7 @@ impl RunPage {
         let hover_button = |id: &'static str, icon: IconName, size: f32, tip: &'static str| {
             div()
                 .id((id, ix))
+                .control(accesskit::Role::Button, tip, t)
                 .flex_none()
                 .size(px(22.))
                 .flex()
@@ -1022,6 +1033,8 @@ impl RunPage {
         h_flex()
             .when(hovered, |this| this.overflow_hidden())
             .id(("test-case", ix))
+            .control(accesskit::Role::TreeItem, format!("{name}, {}", state_word(state)), t)
+            .aria_selected(selected)
             .w_full()
             .on_hover(listen(self.weak.clone(), move |this, hovered: &bool, _, cx| {
                 let row = hovered.then_some(ix);
@@ -1169,6 +1182,7 @@ impl RunPage {
             .child(
                 div()
                     .id(("bg-stop", key as usize))
+                    .control(accesskit::Role::Button, "Stop", t)
                     .flex_none()
                     .text_size(px(11.5))
                     .text_color(t.red)
@@ -1386,11 +1400,24 @@ fn keep_cases(rows: Vec<Row>, keep: impl Fn(usize, usize) -> bool) -> Vec<Row> {
     kept
 }
 
+/// How a screen reader hears where a test stands, after its name.
+fn state_word(state: State) -> &'static str {
+    match state {
+        State::NotRun => "not run yet",
+        State::Queued => "waiting to run",
+        State::Running => "running",
+        State::Passed => "passed",
+        State::Failed => "failed",
+        State::Skipped => "skipped",
+    }
+}
+
 /// A session card's outlined action (Restart, Stop): 23px tall, a 13px icon
 /// and 12px text on a 15px line, 8px in on the left and 9px on the right.
 fn card_action(id: &'static str, icon: IconName, label: &'static str, ink: Hsla, t: &Tokens) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .control(accesskit::Role::Button, label, t)
         .flex_none()
         .gap(px(5.))
         .h(px(23.))
@@ -1475,8 +1502,10 @@ pub(crate) fn empty_icon(icon: IconName, size: f32, t: &Tokens) -> Div {
 /// The design's purple AI button ("Set up from this project", "Fix with AI").
 pub(crate) fn ai_button(id: impl Into<ElementId>, label: impl Into<SharedString>, t: &Tokens) -> Stateful<Div> {
     let purple = t.purple;
+    let label: SharedString = label.into();
     h_flex()
         .id(id)
+        .control(accesskit::Role::Button, label.clone(), t)
         .flex_none()
         .gap(px(5.))
         .py(px(3.))
@@ -1492,7 +1521,7 @@ pub(crate) fn ai_button(id: impl Into<ElementId>, label: impl Into<SharedString>
         .text_color(purple)
         .whitespace_nowrap()
         .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(purple))
-        .child(label.into())
+        .child(label)
 }
 
 /// A thin progress bar: `fraction` of it blue.

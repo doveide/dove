@@ -42,7 +42,7 @@ use crate::{
     agents::AgentSession,
     chrome::hover_card::{CodeLine, highlight_lines},
     diagram::Diagram,
-    kit::{Btn, Role, ring, role_icon, skeleton},
+    kit::{Btn, Control as _, Role, ring, role_icon, skeleton},
     panes::agent::{
         code_context::{self, Quote},
         composer::quote_chip,
@@ -89,6 +89,9 @@ pub(super) enum Row {
     Context,
     /// A rewind that can still be undone.
     Rewound,
+    /// A request you said no to, or a call a Never rule stopped: item
+    /// `item` of `from`'s transcript.
+    Outcome { from: From, item: usize },
 }
 
 /// What the rows are built from, read off the sessions.
@@ -126,6 +129,10 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     let mut plan_shown = false;
     let mut last_time: Option<SystemTime> = None;
     let turn_count = parts.len();
+    // Whether the end of the chat already shows the lead at work: its
+    // reply streaming, the run it is on, a card, a retry or agents it
+    // handed the work to.
+    let mut live = false;
     for (turn_ix, turn) in parts.iter().enumerate() {
         let last_turn = turn_ix + 1 == turn_count;
         let mut turn_changed = false;
@@ -166,6 +173,18 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             Item::Tool(call) => Some(call),
                             _ => None,
                         });
+                        // The run it is on now: its steps over the skeleton
+                        // of its reply (only thinking so far: the skeleton
+                        // alone), unless it handed the work to agents, whose
+                        // plan shows them at it.
+                        if live_run && run.end == range.end && inputs.task {
+                            live = true;
+                            let waits_on_agents = calls.clone().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
+                            if !waits_on_agents {
+                                found.push((run.end, Row::Thinking { range: run.clone() }));
+                            }
+                            continue;
+                        }
                         // A finished run that only edited files is the
                         // changes chip under the reply ("gutter.rs +6 −2"),
                         // not a row of its own.
@@ -173,22 +192,27 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                         if only_edits || !calls.clone().any(is_work) {
                             continue;
                         }
-                        let row = if live_run && run.end == range.end && inputs.task {
-                            Row::Thinking { range: run.clone() }
-                        } else {
-                            Row::Work { from: From::Shown, range: run.clone() }
-                        };
-                        found.push((run.start, row));
+                        found.push((run.start, Row::Work { from: From::Shown, range: run.clone() }));
                     }
                     for ix in range.clone() {
                         if let Item::User { text, .. } = &items[ix] {
                             found.extend(said_in(text, inputs.said).into_iter().map(|said| (ix, Row::Said(said))));
                         }
                     }
+                    for ix in range.clone() {
+                        if let Item::Tool(call) = &items[ix]
+                            && crate::approvals::outcome(call).is_some()
+                        {
+                            found.push((ix, Row::Outcome { from: From::Shown, item: ix }));
+                        }
+                    }
                     found.sort_by_key(|(ix, _)| *ix);
                     rows.extend(found.into_iter().map(|(ix, row)| (time(ix), row)));
                 }
-                Part::Prose(ix) => rows.push((time(*ix), Row::Reply { item: *ix })),
+                Part::Prose(ix) => {
+                    live = last_turn;
+                    rows.push((time(*ix), Row::Reply { item: *ix }));
+                }
                 Part::Image(ix) => rows.push((time(*ix), Row::Image(*ix))),
                 Part::Plan(ix) => {
                     if inputs.task && !plan_shown {
@@ -202,13 +226,18 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     // ends it.
                     if retrying {
                         if inputs.working && *ix + 1 == end {
+                            live = true;
                             rows.push((time(*ix), Row::Retrying(*ix)));
                         }
                     } else {
+                        live = false;
                         rows.push((time(*ix), Row::Notice(*ix)));
                     }
                 }
-                Part::Card(ix) => rows.push((time(*ix), Row::Work { from: From::Shown, range: *ix..*ix + 1 })),
+                Part::Card(ix) => {
+                    live = last_turn;
+                    rows.push((time(*ix), Row::Work { from: From::Shown, range: *ix..*ix + 1 }));
+                }
             }
             if let Some((at, _)) = rows.last() {
                 last_time = Some(*at);
@@ -218,6 +247,12 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
         if turn_changed && inputs.task && !(last_turn && inputs.working) {
             rows.push((time(turn.range.end.saturating_sub(1)), Row::Changes { range: turn.range.clone() }));
         }
+    }
+    // At work with nothing to show for it yet (only your message so far):
+    // the skeleton of its reply, as 76810's "thinking" draws it, so the
+    // chat doesn't sit empty over the Stop button.
+    if inputs.task && inputs.working && !live && inputs.rewound_from.is_none() {
+        rows.push((inputs.now, Row::Thinking { range: end..end }));
     }
     // Rewound: the agents came after what stays (the kept part would have
     // drawn their plan), so their plan and work go with the rest.
@@ -240,6 +275,19 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
             .collect();
         let count = runs.len();
         for (ix, range) in runs.into_iter().enumerate() {
+            // What came of its requests shows where they were, whatever
+            // it does next.
+            for item in range.clone() {
+                if let Item::Tool(call) = &agent_items[item]
+                    && crate::approvals::outcome(call).is_some()
+                {
+                    let at = agent_times.get(item).copied().unwrap_or(inputs.now);
+                    if cut.is_none_or(|cut| at < cut) {
+                        let place = rows.partition_point(|(time, _)| *time <= at);
+                        rows.insert(place, (at, Row::Outcome { from: From::Agent(agent), item }));
+                    }
+                }
+            }
             // The run it is on now is the plan's to show.
             if *agent_working && ix + 1 == count && range.end == agent_items.len() {
                 continue;
@@ -336,12 +384,18 @@ fn said_bubble(text: SharedString, t: &Tokens) -> AnyElement {
 }
 
 /// Whether a call shows as work in the task chat: handing work out and
-/// setting the plan are the plan card's.
+/// setting the plan are the plan card's, and a call you said no to (or a
+/// Never rule stopped) is its outcome row ("You said no to cargo bench"),
+/// not a run that failed.
 fn is_work(call: &ToolCall) -> bool {
     // A message to an agent hands work out, as a task does: the plan card
     // and the agents' own rows show it.
-    let message = call.kind == ToolKind::Other && (call.title == "message" || call.title.starts_with("message:"));
-    !matches!(call.kind, ToolKind::Task | ToolKind::Think) && !message
+    !hands_out(call) && call.kind != ToolKind::Think && crate::approvals::outcome(call).is_none()
+}
+
+/// Whether a call hands work to agents: a task, or a message to one.
+fn hands_out(call: &ToolCall) -> bool {
+    call.kind == ToolKind::Task || (call.kind == ToolKind::Other && (call.title == "message" || call.title.starts_with("message:")))
 }
 
 /// Whether a call changed files.
@@ -770,6 +824,10 @@ impl TaskView {
         let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
         };
+        // A flow task's steps say what each agent does (flow_runs): no plan card.
+        if row == Row::Plan && self.session.read(cx).flow().is_some_and(|flow| !flow.is_builtin()) {
+            return div().into_any_element();
+        }
         let t = crate::theme::tokens(cx);
         let dimmed = self.dims_row(ix, cx);
         let element = match row {
@@ -797,6 +855,7 @@ impl TaskView {
             Row::Image(item) => self.render_image(item, &t, cx),
             Row::Context => self.render_context_card(&t, cx),
             Row::Rewound => self.render_rewound(&t, cx),
+            Row::Outcome { from, item } => self.render_outcome(from, item, cx),
         };
         // Rows are 12px apart, inside the chat's 14px sides.
         div()
@@ -921,6 +980,7 @@ impl TaskView {
             .child(
                 div()
                     .id("chat-unsent-retry")
+                    .control(accesskit::Role::Button, "Retry", t)
                     .text_size(px(12.))
                     .text_color(t.blue)
                     .cursor_pointer()
@@ -930,6 +990,7 @@ impl TaskView {
             .child(
                 div()
                     .id("chat-unsent-edit")
+                    .control(accesskit::Role::Button, "Edit", t)
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
                     .cursor_pointer()
@@ -1045,6 +1106,7 @@ impl TaskView {
             .child(
                 div()
                     .id(SharedString::from(format!("chat-diagram-source-{}-{}", key.0, key.1)))
+                    .control(accesskit::Role::Button, if source { "Show the diagram" } else { "Show the source" }, t)
                     .cursor_pointer()
                     .text_size(px(11.))
                     .text_color(if source { hover } else { muted })
@@ -1055,6 +1117,7 @@ impl TaskView {
             .child(
                 div()
                     .id(SharedString::from(format!("chat-diagram-copy-{}-{}", key.0, key.1)))
+                    .control(accesskit::Role::Button, "Copy the source", t)
                     .cursor_pointer()
                     .text_color(muted)
                     .hover(move |this| this.text_color(hover))
@@ -1076,7 +1139,7 @@ impl TaskView {
             .py(px(8.))
             .px(px(10.))
             .rounded(px(8.))
-            .bg(gpui_kit::black().opacity(0.25))
+            .bg(t.shade(0x40))
             .border_1()
             .border_color(t.veil(0x0f))
             .child(header)
@@ -1113,6 +1176,8 @@ impl TaskView {
             .child(
                 div()
                     .id("reply-more")
+                    .control(accesskit::Role::Button, "More", t)
+                    .aria_expanded(self.reply_menu == Some(item))
                     .relative()
                     .flex_none()
                     .py(px(3.))
@@ -1120,7 +1185,7 @@ impl TaskView {
                     .rounded(px(6.))
                     .cursor_pointer()
                     .when(self.reply_menu == Some(item), |this| this.bg(t.veil(0x17)))
-                    .hover(|this| this.bg(gpui_kit::white().opacity(0.09)))
+                    .hover(|this| this.bg(t.veil(0x17)))
                     .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
                     .child(canvas(move |bounds, _, _| more_bounds.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_reply_menu(item, window, cx))),
@@ -1172,6 +1237,8 @@ impl TaskView {
         let hover = t.veil(0x0d);
         let head = h_flex()
             .id(("chat-work", range.start + 100_000 * matches!(from, From::Agent(_)) as usize))
+            .control(accesskit::Role::Button, label.clone(), t)
+            .aria_expanded(open)
             .w_full()
             .gap(px(7.))
             .py(px(6.))
@@ -1263,6 +1330,7 @@ impl TaskView {
             let hover = t.veil(0x12);
             h_flex()
                 .id(SharedString::from(format!("chat-file-{}", file.path.display())))
+                .control(accesskit::Role::Button, format!("Open {name}, {}", if kept { "kept" } else { "to keep" }), t)
                 .flex_none()
                 .gap(px(7.))
                 .py(px(6.))
@@ -1389,6 +1457,7 @@ impl TaskView {
                     .child(
                         div()
                             .id("chat-status-page")
+                            .control(accesskit::Role::Link, "Status page", t)
                             .text_size(px(12.))
                             .text_color(t.text_muted)
                             .cursor_pointer()
@@ -1476,6 +1545,7 @@ impl TaskView {
             .child(
                 div()
                     .id("chat-rewind-undo")
+                    .control(accesskit::Role::Button, "Undo", t)
                     .flex_none()
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -1486,6 +1556,28 @@ impl TaskView {
             )
             .child(rule())
             .into_any_element()
+    }
+
+    /// What came of item `item`'s request (Row::Outcome).
+    fn render_outcome(&self, from: From, item: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(source) = self.source(from, cx) else { return div().into_any_element() };
+        let task = self.session.clone();
+        // The agent whose transcript it is: none for the lead's.
+        let agent = (source != task)
+            .then(|| {
+                let lead = task.read(cx);
+                lead.subagents().iter().find(|agent| lead.worker_session(&agent.name) == Some(&source)).map(|agent| agent.name.to_string())
+            })
+            .flatten();
+        let found = {
+            let source = source.read(cx);
+            match source.items().get(item) {
+                Some(Item::Tool(call)) => Some((call.clone(), crate::approvals::next_program(source.items(), item), source.times().get(item).copied())),
+                _ => None,
+            }
+        };
+        let Some((call, next, at)) = found else { return div().into_any_element() };
+        crate::approvals::render_outcome(&task, &call, next, agent.as_deref(), at, cx)
     }
 
     /// The session a row's items come from.
@@ -1551,6 +1643,7 @@ fn action(id: &'static str, icon: IconName, label: &'static str, strong: bool, t
     let hover = t.veil(0x17);
     h_flex()
         .id(id)
+        .control(accesskit::Role::Button, label, t)
         .flex_none()
         .gap(px(5.))
         .py(px(3.))
@@ -1586,7 +1679,7 @@ fn code_block(block: Rc<CodeBlock>, key: (usize, usize), t: &Tokens) -> AnyEleme
         .py(px(8.))
         .px(px(10.))
         .rounded(px(8.))
-        .bg(gpui_kit::black().opacity(0.25))
+        .bg(t.shade(0x40))
         .border_1()
         .border_color(t.veil(0x0f))
         .child(
@@ -1600,6 +1693,7 @@ fn code_block(block: Rc<CodeBlock>, key: (usize, usize), t: &Tokens) -> AnyEleme
                 .child(
                     div()
                         .id(id)
+                        .control(accesskit::Role::Button, "Copy", t)
                         .cursor_pointer()
                         .text_color(t.text_muted)
                         .hover(move |this| this.text_color(copied))
@@ -1861,6 +1955,40 @@ mod tests {
     }
 
     #[test]
+    fn a_working_task_shows_it_is_at_work_from_the_start() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let user = Item::User { id: "u".into(), text: "go".into(), attachments: Vec::new() };
+        let say = |text: &str| Item::Assistant { id: "a".into(), text: text.into() };
+        let times = [at(0), at(1), at(2), at(3)];
+        let rows = |items: &[Item]| {
+            build(&Inputs {
+                items,
+                times: &times[..items.len()],
+                working: true,
+                task: true,
+                agents: Vec::new(),
+                context: 0.1,
+                rewound_from: None,
+                brief: None,
+                said: &[],
+                now: at(20),
+            })
+        };
+        // Only your message so far, or an answer with no text yet: the
+        // skeleton of its reply, not an empty chat over Stop.
+        assert_eq!(rows(std::slice::from_ref(&user)), [Row::User { item: 0, user: 0 }, Row::Thinking { range: 1..1 }]);
+        assert_eq!(rows(&[user.clone(), say(" ")]), [Row::User { item: 0, user: 0 }, Row::Thinking { range: 2..2 }]);
+        // Its reply streaming says enough.
+        assert_eq!(rows(&[user.clone(), say("It refreshes")]), [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }]);
+        // An edit it finished, thinking what's next: still at work.
+        let edited = Item::Tool(call(ToolKind::Edit, "edit: a.rs", Some("a.rs"), ToolStatus::Done));
+        assert_eq!(rows(&[user.clone(), edited]), [Row::User { item: 0, user: 0 }, Row::Thinking { range: 1..2 }]);
+        // Waiting on the agents it started: the plan shows them at work.
+        let task = Item::Tool(call(ToolKind::Task, "task", None, ToolStatus::Running));
+        assert_eq!(rows(&[user.clone(), say("Split it"), task]), [Row::User { item: 0, user: 0 }, Row::Reply { item: 1 }, Row::Plan]);
+    }
+
+    #[test]
     fn your_message_to_an_agent_shows_where_its_briefing_handed_it_over() {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
         let user = |text: &str| Item::User { id: "u".into(), text: text.into(), attachments: Vec::new() };
@@ -1903,5 +2031,36 @@ mod tests {
         assert_eq!(said_in(briefing, &said), [gpui_kit::SharedString::from("make it configurable per project")]);
         // Only a briefing carries mail.
         assert!(said_in("- Message #5 from @Flock: make it configurable per project", &said).is_empty());
+    }
+
+    #[test]
+    fn a_call_you_said_no_to_is_its_outcome_not_a_failed_run() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let say = |text: &str| Item::Assistant { id: text.into(), text: text.into() };
+        let mut bench = call(ToolKind::Execute, "$ cargo bench -p dove-git gutter", None, ToolStatus::Failed);
+        bench.output = format!("{}A full bench takes too long.", dove_agent::approval::SAID_NO);
+        let items = [
+            Item::User { id: "u".into(), text: "assignment".into(), attachments: Vec::new() },
+            say("To check the wait"),
+            Item::Tool(bench),
+            say("OK, cargo test instead"),
+            Item::Tool(call(ToolKind::Execute, "$ cargo test -p dove-git typing_big_file", None, ToolStatus::Done)),
+        ];
+        let times = [at(0), at(1), at(2), at(3), at(4)];
+        let rows = build(&Inputs {
+            items: &items,
+            times: &times,
+            working: false,
+            task: false,
+            agents: Vec::new(),
+            context: 0.38,
+            rewound_from: None,
+            brief: Some("From the plan: x".into()),
+            said: &[],
+            now: at(20),
+        });
+        assert!(rows.contains(&Row::Outcome { from: From::Shown, item: 2 }));
+        assert!(!rows.iter().any(|row| matches!(row, Row::Work { range, .. } if range.contains(&2))), "{rows:?}");
+        assert!(rows.iter().any(|row| matches!(row, Row::Work { range, .. } if range.contains(&4))), "{rows:?}");
     }
 }

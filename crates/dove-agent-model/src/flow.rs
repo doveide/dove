@@ -23,8 +23,10 @@ pub enum FlowChoice {
     File(PathBuf),
     /// The editor's Test run of a saved flow: Report to you shows what each
     /// MCP destination would post ("Would post to Slack #eng-builds: …")
-    /// unless `post` (the user opted in).
-    TestRun { flow: Arc<str>, post: bool },
+    /// unless `post` (the user opted in). `file`: the flow as the editor
+    /// shows it (a project's file, or a change not kept yet), read instead
+    /// of the saved one.
+    TestRun { flow: Arc<str>, post: bool, file: Option<PathBuf> },
 }
 
 /// Why a session runs its flow.

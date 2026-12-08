@@ -25,7 +25,7 @@ use crate::{
 /// Key context while the picker is open (Alt+1..9 show an open project).
 pub const KEY_CONTEXT: &str = "DoveProjectPicker";
 /// The picker's width.
-pub const WIDTH: Pixels = px(340.);
+pub const WIDTH: Pixels = px(380.);
 
 /// What picking a row does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,10 +37,12 @@ pub enum Pick {
     /// Clone the URL typed into the field.
     Clone(String),
     OpenFolder,
-    /// Put a repository's URL in the field to clone it.
+    /// Clone from GitHub: its dialog.
     CloneRepository,
-    /// A new window with no project.
-    EmptyWindow,
+    /// New project: its dialog.
+    NewProject,
+    /// All projects: the start screen.
+    StartScreen,
 }
 
 /// What a project row says on its right.
@@ -88,7 +90,7 @@ impl Listing {
                 .chain(&self.recent)
                 .map(|entry| Pick::Project { root: entry.root.clone(), open: entry.open }),
         );
-        picks.extend([Pick::OpenFolder, Pick::CloneRepository, Pick::EmptyWindow]);
+        picks.extend([Pick::OpenFolder, Pick::CloneRepository, Pick::NewProject, Pick::StartScreen]);
         picks
     }
 }
@@ -116,7 +118,7 @@ pub fn status_text(status: &ProjectStatus, shown: bool, opened: Option<i64>, now
         return Status { text, dot: Some(Tone::Needs), needs: true };
     }
     if status.running > 0 {
-        return Status { text: format!("{} running", status.running), dot: Some(Tone::Good), needs: false };
+        return Status { text: format!("{} working", status.running), dot: Some(Tone::Good), needs: false };
     }
     Status { text: "idle".into(), dot: None, needs: false }
 }
@@ -198,11 +200,11 @@ pub fn run(pick: Pick, window: &mut Window, cx: &mut App) {
         Pick::Project { open: Some(ix), .. } => shell.activate(ix, window, cx),
         Pick::Project { root, open: None } => shell.open(root, window, cx),
         Pick::NewWindow(root) => shell.open_in_new_window(root, window, cx),
-        Pick::Clone(url) => shell.clone_repository(url, window, cx),
+        Pick::Clone(url) => shell.show_clone(Some(url), window, cx),
         Pick::OpenFolder => shell.pick_folder(window, cx),
-        Pick::EmptyWindow => shell.new_window(window, cx),
-        // The field takes the URL; nothing runs yet.
-        Pick::CloneRepository => {}
+        Pick::CloneRepository => shell.show_clone(None, window, cx),
+        Pick::NewProject => shell.show_new_project(window, cx),
+        Pick::StartScreen => shell.show_start(window, cx),
     });
 }
 
@@ -231,18 +233,20 @@ pub fn render(
         .bg(t.raised_bg)
         .border_1()
         .border_color(t.veil(0x1f))
-        .rounded(px(11.))
-        .shadow(vec![Tokens::drop_shadow(&t, 18., 44., 0xb0)])
+        .rounded(px(12.))
+        .shadow(vec![Tokens::drop_shadow(&t, 16., 40., 0xb0)])
         .child(
             div()
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(8.))
-                .h(px(30.))
+                .gap(px(7.))
+                .h(px(32.))
                 .px(px(10.))
                 .rounded(px(7.))
-                .bg(t.shade(0x40))
+                .bg(t.input_bg)
+                .border_1()
+                .border_color(t.veil(0x1a))
                 .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
                 .child(div().flex_1().min_w_0().child(field)),
         );
@@ -250,7 +254,7 @@ pub fn render(
         let ix = next();
         body = body.child(item_row(
             ix,
-            IconName::GitBranch,
+            super::ui::mark(super::ui::GITHUB_MARK, 14., t.text_secondary).into_any_element(),
             format!("Clone {}", model::repo_name(url).unwrap_or_else(|| url.clone())),
             None,
             ix == selected,
@@ -261,7 +265,7 @@ pub fn render(
         ));
     }
     if !listing.open.is_empty() || !listing.cloning.is_empty() {
-        body = body.child(label("Open projects", &t));
+        body = body.child(label("Open now", &t));
         for entry in &listing.open {
             let ix = next();
             body = body.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
@@ -277,15 +281,16 @@ pub fn render(
             body = body.child(project_row(ix, entry, ix == selected, &on_pick, &on_hover, &t));
         }
     }
-    body = body.child(div().flex_none().h(px(1.)).mx(px(-6.)).mt(px(1.)).mb(px(1.)).bg(t.veil(0x14)));
+    body = body.child(div().flex_none().py(px(4.)).px(px(6.)).child(div().h(px(1.)).bg(t.veil(0x14))));
     let open_folder = next();
     let clone = next();
-    let window = next();
+    let new_project = next();
+    let start = next();
     body.child(item_row(
         open_folder,
-        IconName::FolderOpen,
-        "Open folder…".into(),
-        Some(concat!(crate::actions::secondary_name!(), " O")),
+        Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_secondary).into_any_element(),
+        "Open a folder…".into(),
+        Some(kit::keys(concat!(crate::actions::secondary_name!(), " O"), None, &t).into_any_element()),
         open_folder == selected,
         Pick::OpenFolder,
         &on_pick,
@@ -294,8 +299,8 @@ pub fn render(
     ))
     .child(item_row(
         clone,
-        IconName::GitBranch,
-        "Clone a repository…".into(),
+        super::ui::mark(super::ui::GITHUB_MARK, 14., t.text_secondary).into_any_element(),
+        "Clone from GitHub…".into(),
         None,
         clone == selected,
         Pick::CloneRepository,
@@ -304,12 +309,23 @@ pub fn render(
         &t,
     ))
     .child(item_row(
-        window,
-        IconName::Plus,
-        "New window".into(),
-        Some(concat!(crate::actions::secondary_name!(), " Shift N")),
-        window == selected,
-        Pick::EmptyWindow,
+        new_project,
+        Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary).into_any_element(),
+        "New project…".into(),
+        None,
+        new_project == selected,
+        Pick::NewProject,
+        &on_pick,
+        &on_hover,
+        &t,
+    ))
+    .child(item_row(
+        start,
+        Icon::new(IconName::LayoutGrid).size(px(19.)).text_color(t.text_secondary).into_any_element(),
+        "All projects".into(),
+        Some(div().text_size(px(11.5)).text_color(t.text_muted).child("the start screen").into_any_element()),
+        start == selected,
+        Pick::StartScreen,
         &on_pick,
         &on_hover,
         &t,
@@ -317,14 +333,7 @@ pub fn render(
 }
 
 fn label(text: &'static str, t: &Tokens) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .pt(px(8.))
-        .pb(px(4.))
-        .px(px(10.))
-        .child(kit::section_label(text, t.text_muted))
+    div().flex().flex_none().items_center().pt(px(8.)).pb(px(3.)).px(px(9.)).child(kit::section_label(text, t.text_muted))
 }
 
 fn project_row(
@@ -345,18 +354,16 @@ fn project_row(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(10.))
-        .pt(px(7.))
-        .pb(px(7.))
-        .pl(px(8.))
-        .pr(px(10.))
+        .gap(px(9.))
+        .py(px(7.))
+        .px(px(9.))
         .rounded(px(7.))
         .cursor_pointer()
-        .when(entry.shown, |this| this.bg(with_alpha(t.blue, 0x1f)))
-        .when(selected && !entry.shown, |this| this.bg(t.veil(0x0d)))
+        .when(entry.shown, |this| this.bg(with_alpha(t.blue, 0x33)))
+        .when(selected && !entry.shown, |this| this.bg(t.veil(0x12)))
         .on_mouse_move(move |_, window, cx| on_move(ix, window, cx))
         .on_click(move |_, window, cx| on_click(pick.clone(), window, cx))
-        .child(kit::avatar(entry.letter.clone(), color, 22.).rounded(px(6.)).text_size(px(10.5)))
+        .child(kit::avatar(entry.letter.clone(), color, 28.).rounded(px(7.)).text_size(px(12.5)))
         .child(
             div()
                 .flex()
@@ -371,16 +378,16 @@ fn project_row(
                         .child(
                             div()
                                 .truncate()
-                                .text_size(px(13.))
+                                .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.text)
                                 .child(entry.name.clone()),
                         )
                         .when(entry.shown, |this| {
-                            this.child(div().flex_none().text_size(px(11.5)).text_color(t.blue).child("this window"))
+                            this.child(div().flex_none().text_size(px(11.)).text_color(t.blue).child("this window"))
                         }),
                 )
-                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(entry.path.clone())),
+                .child(div().truncate().text_size(px(11.)).text_color(t.text_muted).child(entry.path.clone())),
         )
         .child(div().flex_1())
         .when(selected && !entry.shown, |this| {
@@ -415,9 +422,17 @@ fn project_row(
                 .flex_none()
                 .items_center()
                 .gap(px(5.))
-                .text_size(px(12.))
-                .text_color(if entry.status.needs { t.yellow } else { t.text_muted })
-                .when_some(entry.status.dot, |this, tone| this.child(kit::dot(tone.color(t))))
+                .text_size(px(11.5))
+                .text_color(match entry.status.dot {
+                    _ if entry.status.needs => t.yellow,
+                    Some(Tone::Good) => t.green,
+                    _ => t.text_muted,
+                })
+                .map(|this| match entry.status.dot {
+                    Some(tone) => this.child(kit::dot(tone.color(t))),
+                    None if entry.open.is_none() => this.child(kit::dot(t.text_faint)),
+                    None => this,
+                })
                 .child(entry.status.text.clone()),
         )
 }
@@ -449,9 +464,9 @@ fn cloning_row(name: SharedString, phase: SharedString, t: &Tokens) -> Div {
 #[allow(clippy::too_many_arguments)] // One row's look and what it runs; a struct for it would only be read here.
 fn item_row(
     ix: usize,
-    icon: IconName,
+    icon: AnyElement,
     text: String,
-    keys: Option<&'static str>,
+    right: Option<AnyElement>,
     selected: bool,
     pick: Pick,
     on_pick: &Rc<dyn Fn(Pick, &mut Window, &mut App)>,
@@ -464,17 +479,17 @@ fn item_row(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(9.))
+        .gap(px(8.))
         .py(px(6.))
-        .px(px(10.))
+        .px(px(9.))
         .rounded(px(6.))
         .cursor_pointer()
         .when(selected, |this| this.bg(t.veil(0x17)))
         .on_mouse_move(move |_, window, cx| on_move(ix, window, cx))
         .on_click(move |_, window, cx| on_click(pick.clone(), window, cx))
-        .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
+        .child(div().flex().flex_none().w(px(19.)).justify_center().child(icon))
         .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(text))
-        .when_some(keys, |this, keys| this.child(kit::keys(keys, None, t)))
+        .children(right)
 }
 
 #[cfg(test)]
@@ -514,7 +529,7 @@ mod tests {
         assert_eq!((needs.text.as_str(), needs.dot, needs.needs), ("1 needs you", Some(Tone::Needs), true));
         assert_eq!(status_text(&status(Some(1), 3, 0), false, None, 0).text, "3 need you");
         let running = status_text(&status(Some(1), 0, 2), false, None, 0);
-        assert_eq!((running.text.as_str(), running.dot), ("2 running", Some(Tone::Good)));
+        assert_eq!((running.text.as_str(), running.dot), ("2 working", Some(Tone::Good)));
         assert_eq!(status_text(&status(Some(1), 0, 0), false, None, 0).text, "idle");
     }
 
@@ -543,8 +558,8 @@ mod tests {
         let entries = vec![entry("dove", Some(0)), entry("blog", Some(1)), entry("aracari", None)];
         let listing = filter(entries.clone(), "", Vec::new());
         assert_eq!((listing.open.len(), listing.recent.len()), (2, 1));
-        // Clone, the projects, then the three items.
-        assert_eq!(listing.picks().len(), 6);
+        // Clone, the projects, then the four items.
+        assert_eq!(listing.picks().len(), 7);
         let listing = filter(entries.clone(), "ara", Vec::new());
         assert!(listing.open.is_empty());
         assert_eq!(listing.recent[0].name.as_ref(), "aracari");

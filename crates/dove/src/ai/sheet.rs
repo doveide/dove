@@ -1,10 +1,8 @@
 //! The pieces Settings › AI and models, Settings › Agents and the first run
 //! share: signing in to a provider ([`login`], also used by tool servers'
 //! sign-in), the provider roster and its logins ([`providers`]), guards
-//! ([`guards`]) and the team's flows ([`flock_flows`]), and the small
-//! helpers they draw with.
+//! ([`guards`]), and the small helpers they draw with.
 
-pub mod flock_flows;
 pub mod guards;
 pub mod login;
 pub mod providers;

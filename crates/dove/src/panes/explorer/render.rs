@@ -39,7 +39,7 @@ impl FileTree {
         }
     }
 
-    fn render_row(&mut self, ix: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
@@ -69,6 +69,10 @@ impl FileTree {
         }
 
         let selected = self.selection.contains(&row.path);
+        // The row the keys are on, while the keys are in Files: ringed like
+        // every control with keyboard focus ("Keyboard only, and screen
+        // readers").
+        let keyed = selected && self.focus_handle.is_focused(window);
         let hovered = self.hovered == Some(ix);
         let dimmed = self.dragging.iter().any(|path| row.path.starts_with(path));
         let target = row.is_dir && self.drop_target.as_ref() == Some(&row.path);
@@ -110,6 +114,14 @@ impl FileTree {
             .when(!target && selected, |this| this.bg(with_alpha(t.blue, 0x24)))
             .when(!target && !selected && hovered, |this| this.bg(t.veil(0x0a)))
             .when(dimmed, |this| this.opacity(0.4))
+            .when(keyed, |this| this.shadow(crate::kit::focus_ring(&t)))
+            .role(accesskit::Role::TreeItem)
+            .aria_label(row.name.clone())
+            .aria_selected(selected)
+            .when(row.is_dir, |this| this.aria_expanded(row.expanded))
+            // The tree keeps the keys; a screen reader follows the row they
+            // are on (the last one picked).
+            .when(self.selection.last() == Some(&row.path), |this| this.aria_active_descendant())
             .cursor_pointer()
             .child(lead)
             .child(
@@ -478,24 +490,36 @@ impl FileTree {
                     }),
             )
             .child(progress_bar(done.unwrap_or(0.), 3., true, t))
+            .map(|this| {
+                let skipped = self.skipped(cx);
+                if skipped.is_empty() {
+                    return this;
+                }
+                this.child(div().text_size(px(11.)).line_height(px(15.)).text_color(t.text_muted).child(format!("Skipping {} (from .gitignore)", super::and_list(&skipped))))
+            })
     }
 
     /// While a big project is read and nothing is opened yet: its
     /// top-level folders at once, skeleton rows for the rest.
     fn render_reading_rows(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let root = self.root(cx);
-        let folders: Vec<(usize, PathBuf, SharedString)> = self
+        let skipped = self.skipped(cx);
+        let folders: Vec<(usize, PathBuf, SharedString, bool)> = self
             .children
             .get(&root)
             .and_then(|listing| listing.as_ref().ok())
             .map(|entries| {
-                entries.iter().filter(|entry| entry.is_dir).enumerate().map(|(ix, entry)| (ix, entry.path.clone(), entry.name.clone())).collect()
+                let mut folders: Vec<(usize, PathBuf, SharedString, bool)> =
+                    entries.iter().filter(|entry| entry.is_dir).enumerate().map(|(ix, entry)| (ix, entry.path.clone(), entry.name.clone(), skipped.contains(&entry.name))).collect();
+                // The folders reading skips go last, greyed.
+                folders.sort_by_key(|(_, _, _, skipped)| *skipped);
+                folders
             })
             .unwrap_or_default();
         // (chevron, indent, bar width): what the design's unread rows look like.
         let skeleton = [(true, 26., 90.), (true, 26., 120.), (false, 26., 70.), (false, 26., 110.), (false, 12., 80.), (false, 12., 100.), (false, 12., 60.)];
         v_flex()
-            .children(folders.into_iter().map(|(ix, path, name)| {
+            .children(folders.into_iter().map(|(ix, path, name, skipped)| {
                 h_flex()
                     .id(("tree-reading-folder", ix))
                     .h(px(24.))
@@ -505,8 +529,9 @@ impl FileTree {
                     .cursor_pointer()
                     .hover(|this| this.bg(t.veil(0x0a)))
                     .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
-                    .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(t.text_muted))
-                    .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name))
+                    .child(Icon::new(IconName::FolderOpen).size(px(14.)).text_color(if skipped { t.text_faint } else { t.text_muted }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(if skipped { t.text_faint } else { t.text }).child(name))
+                    .when(skipped, |this| this.child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child("skipped")))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(&path, cx)))
             }))
             .children(skeleton.into_iter().enumerate().map(|(ix, (chevron, indent, width))| {
@@ -651,6 +676,8 @@ impl Render for FileTree {
 
         let tree = v_flex()
             .id("dove-file-tree")
+            .role(accesskit::Role::Tree)
+            .aria_label("Files")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()

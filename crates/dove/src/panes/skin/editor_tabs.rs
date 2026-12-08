@@ -33,7 +33,7 @@ use crate::{
         FocusBlock9, SplitDown, SplitRight,
     },
     agents::AgentSession,
-    kit::{self, Btn, MenuItem, Role},
+    kit::{self, Btn, Control as _, MenuItem, Role},
     palette::keys_for,
     panes::{file::FilePanel, file_icon},
     tasks::{self, FileAgent},
@@ -145,6 +145,47 @@ pub(super) struct BarState {
     bounds: Rc<RefCell<HashMap<PanelId, Bounds<Pixels>>>>,
     /// Where the bar itself was drawn, for the menus that hang under it.
     frame: Rc<Cell<Bounds<Pixels>>>,
+    /// Where Split ▾ and ⋯ were drawn: the tabs get the rest of the bar.
+    tools: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the +N button of the tabs that don't fit was drawn.
+    overflow: Rc<Cell<Bounds<Pixels>>>,
+}
+
+/// A tab not drawn last frame is taken to be this wide.
+const TAB_GUESS: Pixels = px(110.);
+/// The room the +N button takes.
+const OVERFLOW_WIDTH: Pixels = px(56.);
+
+/// Which tabs (their widths, in order) the bar shows in `room`: every one
+/// when they fit, else as many as fit from the left with room for the +N
+/// button, the shown tab (`shown`) always among them in place of the last
+/// that would have fitted.
+fn fitting(widths: &[Pixels], shown: Option<usize>, room: Pixels) -> Vec<bool> {
+    let total: Pixels = widths.iter().copied().sum();
+    if total <= room {
+        return vec![true; widths.len()];
+    }
+    let room = room - OVERFLOW_WIDTH;
+    let mut fits = vec![false; widths.len()];
+    let mut used = px(0.);
+    for (ix, width) in widths.iter().enumerate() {
+        if used + *width > room {
+            break;
+        }
+        used += *width;
+        fits[ix] = true;
+    }
+    if let Some(shown) = shown.filter(|shown| !fits[*shown]) {
+        while let Some(last) = fits.iter().rposition(|fit| *fit) {
+            if used + widths[shown] <= room {
+                break;
+            }
+            fits[last] = false;
+            used -= widths[last];
+        }
+        fits[shown] = true;
+    }
+    fits
 }
 
 fn state(group: &TabGroupContext, window: &mut Window, cx: &mut App) -> Entity<BarState> {
@@ -205,11 +246,30 @@ pub(super) fn render(
         .and_then(|area| area.read(cx).layout(DockPlacement::Center).map(|tree| tree.root().clone()))
         .is_some_and(|root| count_groups(&root) > 1);
 
+    // Tabs that don't fit the bar go into the +N list ("Too many file
+    // tabs"), measured as they were drawn last frame.
+    let (bar_width, tools_width) = {
+        let bar = state.read(cx);
+        (bar.frame.get().size.width, bar.tools.get().size.width)
+    };
+    let fits = if bar_width > px(0.) {
+        let drawn = state.read(cx).bounds.borrow().clone();
+        let widths: Vec<Pixels> = tabs.iter().map(|tab| drawn.get(&tab.id).map_or(TAB_GUESS, |bounds| bounds.size.width)).collect();
+        let shown_at = tabs.iter().position(|tab| Some(tab.id) == shown);
+        // The bar's right padding and the drop room past the last tab.
+        fitting(&widths, shown_at, bar_width - tools_width - px(8.) - px(16.))
+    } else {
+        vec![true; count]
+    };
     let mut strip = Vec::with_capacity(count);
     for (position, tab) in tabs.iter().enumerate() {
-        let selected = Some(tab.id) == shown;
-        strip.push(render_tab(group, tab, position, count, selected, &state, &menu, workspace, window, cx));
+        if fits[position] {
+            let selected = Some(tab.id) == shown;
+            strip.push(render_tab(group, tab, position, count, selected, &state, &menu, workspace, window, cx));
+        }
     }
+    // Newest first: tabs open at the end.
+    let hidden: Vec<&TabInfo> = tabs.iter().zip(&fits).filter(|(_, fit)| !**fit).map(|(tab, _)| tab).rev().collect();
 
     let mut bar = div()
         .id(("dove-editor-bar", node.as_u64() as usize))
@@ -234,9 +294,19 @@ pub(super) fn render(
                 .overflow_x_scroll()
                 .children(strip),
         )
+        .when(!hidden.is_empty(), |bar| bar.child(overflow_button(group, &hidden, &state, workspace, &menu, cx)))
         .child(drop_end(group, count, &state, cx))
-        .child(split_button(group, tabs.iter().find(|tab| Some(tab.id) == shown), area, workspace, &menu, frame.clone(), cx))
-        .child(more_button(group, &tabs, workspace, &menu, frame, cx))
+        .child({
+            let tools = state.read(cx).tools.clone();
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .child(split_button(group, tabs.iter().find(|tab| Some(tab.id) == shown), area, workspace, &menu, frame.clone(), cx))
+                .child(more_button(group, &tabs, workspace, &menu, frame, cx))
+                .child(canvas(move |bounds, _, _| tools.set(bounds), |_, _, _, _| {}).absolute().size_full())
+        })
         .on_drag_move::<DragPanel>({
             let state = state.clone();
             move |event, _, cx| {
@@ -362,6 +432,8 @@ fn render_tab(
                 let state = state.clone();
                 let asks = agent.is_some_and(|agent| lines(agent) > 0);
                 close
+                    .role(accesskit::Role::Button)
+                    .aria_label(format!("Close {name}"))
                     .text_color(t.text_muted)
                     .hover(|style| style.bg(t.veil(0x14)).text_color(t.text))
                     .child(Icon::new(IconName::X).size(px(14.)))
@@ -407,6 +479,17 @@ fn render_tab(
         .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .text_color(if selected { t.text } else { t.text_secondary })
         .cursor_pointer()
+        // The shown tab is the bar's one Tab stop; Ctrl Tab moves between them.
+        .map(|this| {
+            let label = match (tab.dirty, pinned) {
+                (true, true) => format!("{name}, unsaved, pinned"),
+                (true, false) => format!("{name}, unsaved"),
+                (false, true) => format!("{name}, pinned"),
+                (false, false) => name.to_string(),
+            };
+            if selected { this.control(accesskit::Role::Tab, label, &t) } else { this.role(accesskit::Role::Tab).aria_label(label) }
+        })
+        .aria_selected(selected)
         .child(icon)
         .child(title)
         .children(mark)
@@ -592,6 +675,9 @@ fn h_row(gap: Pixels) -> Div {
 /// menu is tagged with its panel's id.
 const MENU_SPLIT: u64 = u64::MAX;
 const MENU_MORE: u64 = u64::MAX - 1;
+const MENU_HIDDEN: u64 = u64::MAX - 2;
+/// The +N list's width.
+const HIDDEN_MENU_WIDTH: f32 = 260.;
 /// The menus' widths.
 const TAB_MENU_WIDTH: f32 = 270.;
 /// A tab's menu hangs just below and right of the pointer, clear of its tip.
@@ -723,6 +809,8 @@ fn split_button(
         .px(px(8.))
         .child(Icon::new(IconName::Columns2).size(px(15.)).text_color(t.text_secondary))
         .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Split"))
+        .control(accesskit::Role::Button, "Split", &t)
+        .aria_expanded(menus::is_open(menu, MENU_SPLIT, cx))
         .on_click(move |_, window, cx| {
             let run = |f: fn(&mut Workspace, PanelId, NodeId, &mut Window, &mut Context<Workspace>)| {
                 let workspace = workspace.clone();
@@ -754,6 +842,73 @@ fn split_button(
                     .on_select(run(|w, id, _, window, cx| w.terminal_in_split(id, window, cx))),
             ];
             menus::open(&slot, MENU_SPLIT, items, bar_menu_corner(bar.get()), Anchor::TopRight, BAR_MENU_WIDTH, window, cx);
+        })
+}
+
+/// +N ▾: the tabs that don't fit the bar, newest first, and closing the
+/// ones you haven't touched (neither edited nor changed by an agent).
+fn overflow_button(
+    group: &TabGroupContext,
+    hidden: &[&TabInfo],
+    state: &Entity<BarState>,
+    workspace: &WeakEntity<Workspace>,
+    menu: &Entity<MenuSlot>,
+    cx: &App,
+) -> impl IntoElement {
+    let t = tokens(cx);
+    let node = group.node();
+    let rows: Vec<(usize, SharedString, Option<SharedString>)> =
+        hidden.iter().map(|tab| (tab.ix, tab.name(cx), tab.agent().map(|agent| SharedString::new_static(agent.role.label())))).collect();
+    let untouched: Vec<PanelId> = hidden
+        .iter()
+        .filter(|tab| !tab.dirty && !is_pinned(tab.id, cx) && !tab.agent().is_some_and(|agent| lines(agent) > 0 || agent.editing))
+        .map(|tab| tab.id)
+        .collect();
+    let label: SharedString = format!("+{}", hidden.len()).into();
+    let at = state.read(cx).overflow.clone();
+    let (group, workspace, slot) = (group.clone(), workspace.clone(), menu.clone());
+    let open = menus::is_open(menu, MENU_HIDDEN, cx);
+    div()
+        .id(ElementId::NamedInteger("dove-editor-hidden".into(), node.as_u64()))
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(5.))
+        .h_full()
+        .px(px(10.))
+        .bg(t.veil(if open { 0x1f } else { 0x14 }))
+        .hover(|this| this.bg(t.veil(0x1f)))
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(t.text)
+        .control(accesskit::Role::Button, format!("{} more tabs open but not shown", hidden.len()), &t)
+        .child(label)
+        .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_secondary))
+        .child({
+            let at = at.clone();
+            canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| {}).absolute().size_full()
+        })
+        .on_click(move |_, window, cx| {
+            let mut items = vec![MenuItem::header("Open but not shown", None)];
+            for (ix, name, role) in &rows {
+                let row = MenuItem::new(name.clone()).icon(IconName::FileText);
+                let row = match role {
+                    Some(role) => row.detail(role.clone()),
+                    None => row,
+                };
+                let (group, ix) = (group.clone(), *ix);
+                items.push(row.on_select(move |window, cx| group.select_tab(ix, window, cx)));
+            }
+            items.push(MenuItem::separator());
+            let (close, workspace) = (untouched.clone(), workspace.clone());
+            items.push(MenuItem::new("Close the ones you haven't touched").icon(IconName::X).disabled(close.is_empty()).on_select(move |window, cx| {
+                let ids = close.clone();
+                let _ = workspace.update(cx, |workspace, cx| workspace.close_panels(ids, window, cx));
+            }));
+            let button = at.get();
+            let corner = point(button.left() - px(16.), button.bottom() + px(6.));
+            menus::open(&slot, MENU_HIDDEN, items, corner, Anchor::TopLeft, HIDDEN_MENU_WIDTH, window, cx);
         })
 }
 
@@ -794,6 +949,8 @@ fn more_button(
         .justify_center()
         .size(px(28.))
         .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_secondary))
+        .control(accesskit::Role::Button, "All tabs and more", &t)
+        .aria_expanded(menus::is_open(menu, MENU_MORE, cx))
         .on_click(move |_, window, cx| {
             let mut items = Vec::new();
             if let Some(tools) = &tools {
@@ -1015,6 +1172,8 @@ fn card_action(id: &'static str, icon: Option<IconName>, label: &'static str, co
         .cursor_pointer()
         .text_color(color)
         .hover(|style| style.opacity(0.8))
+        .role(accesskit::Role::Button)
+        .aria_label(label)
         .when_some(icon, |row, icon| row.child(Icon::new(icon).size(px(14.)).text_color(color)))
         .child(label)
 }
@@ -1176,6 +1335,18 @@ fn undo_file(
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn tabs_that_dont_fit_go_into_the_list_but_the_shown_one_stays() {
+        let widths = [px(100.), px(100.), px(100.), px(100.)];
+        assert_eq!(fitting(&widths, Some(3), px(400.)), [true; 4], "all fit: no list");
+        // 300 - 56 for +N: two fit.
+        assert_eq!(fitting(&widths, Some(0), px(300.)), [true, true, false, false]);
+        // The shown tab takes the last fitting one's place.
+        assert_eq!(fitting(&widths, Some(3), px(300.)), [true, false, false, true]);
+        // Too narrow for any but the shown one.
+        assert_eq!(fitting(&widths, Some(2), px(120.)), [false, false, true, false]);
+    }
 
     #[test]
     fn the_folder_label_is_under_the_project() {

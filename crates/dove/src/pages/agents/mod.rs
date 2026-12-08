@@ -40,7 +40,8 @@ use crate::{
     workspace::{Workspace, notify},
 };
 
-pub use notice::{needs_you_notice, open_task};
+pub use history::Past;
+pub use notice::{needs_you_notice, open_past, open_task};
 
 use board::{Ask, Day, Dir};
 
@@ -120,12 +121,20 @@ pub struct AgentsPage {
     /// in search.
     cleared: HashSet<EntityId>,
     show_earlier: bool,
+    /// The column a narrow window shows (`crate::narrow`), once picked.
+    narrow_column: Option<Column>,
+    /// A narrow window's composer, opened by "New task": it shows over the
+    /// board until a task starts or Esc.
+    composing: bool,
     /// Tasks to start from in a project with none ("Add tests for …").
     ideas: Vec<SharedString>,
     denied: HashMap<EntityId, Denied>,
     /// Tasks allowed on their card, and when: their card is outlined green.
     allowed: HashMap<EntityId, Instant>,
     renaming: Option<(EntityId, Entity<InputState>, Subscription)>,
+    /// The Flows page the header's Tasks | Flows switch shows instead of
+    /// the board (made the first time it shows).
+    flows: Option<Entity<crate::pages::flows::FlowsPage>>,
     /// The task the composer carries into the next one it starts, and
     /// whether that one branches off it (else it follows it up).
     carry: Option<(SharedString, bool)>,
@@ -172,6 +181,7 @@ impl AgentsPage {
                     this.selected = Some(session.entity_id());
                     this.keyboard = false;
                     this.carry = None;
+                    this.composing = false;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 }
@@ -212,10 +222,13 @@ impl AgentsPage {
             popup: None,
             cleared: HashSet::new(),
             show_earlier: false,
+            narrow_column: None,
+            composing: false,
             ideas: Vec::new(),
             denied: HashMap::new(),
             allowed: HashMap::new(),
             renaming: None,
+            flows: None,
             carry: None,
             observed: HashMap::new(),
             past: Vec::new(),
@@ -815,6 +828,7 @@ impl AgentsPage {
                 self.selected = None;
                 self.keyboard = false;
                 self.hints = None;
+                self.composing = false;
             }
             self.focus_handle.focus(window, cx);
             cx.stop_propagation();
@@ -837,13 +851,23 @@ impl AgentsPage {
             }
             let cards = self.cards(cx);
             let columns = self.columns(&cards, cx);
-            let lens: Vec<usize> = columns.iter().map(Vec::len).collect();
-            let at = self.selected.and_then(|id| {
-                columns.iter().enumerate().find_map(|(column, ixs)| ixs.iter().position(|ix| cards[*ix].id == id).map(|row| (column, row)))
-            });
-            if let Some((column, row)) = board::step(&lens, at, dir) {
-                self.selected = Some(cards[columns[column][row]].id);
-                self.keyboard = true;
+            if crate::narrow::Fit::of(window).board_tabs {
+                // A narrow window: one column, two cards to a row.
+                let shown = &columns[column_ix(self.narrow_column(&columns))];
+                let at = self.selected.and_then(|id| shown.iter().position(|ix| cards[*ix].id == id));
+                if let Some(next) = board::grid_step(shown.len(), 2, at, dir) {
+                    self.selected = Some(cards[shown[next]].id);
+                    self.keyboard = true;
+                }
+            } else {
+                let lens: Vec<usize> = columns.iter().map(Vec::len).collect();
+                let at = self.selected.and_then(|id| {
+                    columns.iter().enumerate().find_map(|(column, ixs)| ixs.iter().position(|ix| cards[*ix].id == id).map(|row| (column, row)))
+                });
+                if let Some((column, row)) = board::step(&lens, at, dir) {
+                    self.selected = Some(cards[columns[column][row]].id);
+                    self.keyboard = true;
+                }
             }
             self.hints.get_or_insert_with(Instant::now);
             cx.stop_propagation();
@@ -864,8 +888,28 @@ impl AgentsPage {
                     cx.stop_propagation();
                 }
             }
+            // Letters answer what the focused card asks: A allows, D denies.
+            "a" | "d" if !event.keystroke.modifiers.modified() => {
+                let card = self.selected.and_then(|id| self.cards(cx).into_iter().find(|card| card.id == id));
+                if let Some((card, pending)) = card.and_then(|card| card.pending.clone().map(|pending| (card, pending))) {
+                    let session = card.task.session.clone();
+                    if key == "a" && pending.allow.is_some() {
+                        self.allow(&session, &pending.id, cx);
+                    } else if key == "d" && pending.deny.is_some() {
+                        self.deny(&session, &pending.id, pending.who.clone(), window, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The column a narrow window shows: the one picked, else what needs
+    /// you when anything does, else what is at work.
+    fn narrow_column(&self, columns: &[Vec<usize>; 4]) -> Column {
+        self.narrow_column.unwrap_or(if columns[column_ix(Column::NeedsYou)].is_empty() { Column::Working } else { Column::NeedsYou })
     }
 
     /// Enter on the selected card (`actions::OpenSelectedTask`, rebindable
@@ -908,10 +952,18 @@ impl AgentsPage {
         let text = self.query.trim().to_string();
         self.clear_search(window, cx);
         self.new_task.update(cx, |composer, cx| composer.set_text(&text, window, cx));
+        self.composing = true;
     }
 
     fn start_idea(&mut self, idea: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.new_task.update(cx, |composer, cx| composer.set_text(idea, window, cx));
+    }
+
+    /// "New task" in a narrow window: the composer, focused.
+    pub(super) fn compose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composing = true;
+        self.new_task.update(cx, |composer, cx| composer.focus(window, cx));
+        cx.notify();
     }
 }
 
@@ -940,7 +992,8 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
     let id = task.session.entity_id();
     let session = task.session.read(cx);
     let items = session.items();
-    let pending = session.approval().map(|approval| pending(approval, &task, session));
+    // A wait that retries by itself is no request to answer (sheet 151912).
+    let pending = session.approvals().find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id)).map(|approval| pending(approval, &task, session));
     let tests = board::tests_result(items.iter().filter_map(|item| match item {
         Item::Tool(call) if call.kind == ToolKind::Execute => Some(call.output.as_str()),
         _ => None,
@@ -989,8 +1042,14 @@ fn card(task: TaskSummary, today: chrono::NaiveDate, now: SystemTime, times: &Ha
     let day = Day::of(chrono::DateTime::<chrono::Local>::from(finished).date_naive(), today);
     let set = crate::changes::sessions::existing(&task.session, cx);
     // The agent that asked, or that failed, speaks in its section below
-    // (89667's failed card lists only the Tester that waits).
-    let speaker = pending.as_ref().and_then(|pending| pending.agent.as_deref()).or_else(|| task.failure.as_ref().and_then(|failure| failure.agent.as_deref()));
+    // (89667's failed card lists only the Tester that waits). A request
+    // with its own card (149755) names no one: the asker keeps its line.
+    let carded = pending.as_ref().is_some_and(|pending| session.approvals().any(|approval| approval.id == pending.id && crate::approvals::has_card(approval)));
+    let speaker = pending
+        .as_ref()
+        .filter(|_| !carded)
+        .and_then(|pending| pending.agent.as_deref())
+        .or_else(|| task.failure.as_ref().and_then(|failure| failure.agent.as_deref()));
     let agents = agent_lines(&task, session, speaker, set.as_ref().map(|set| set.read(cx)));
     card::Card { id, task, pending, tests, failed, compacting, phase, agents, day, started, finished, stall }
 }
@@ -1188,10 +1247,28 @@ impl Panel for AgentsPage {
 
 impl Render for AgentsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if crate::pages::flows::shown(cx) {
+            let deps = self.deps.clone();
+            let flows = self.flows.get_or_insert_with(|| cx.new(|cx| crate::pages::flows::FlowsPage::new(deps, window, cx))).clone();
+            return div().size_full().child(flows).into_any_element();
+        }
         // Open task, from the notice in another view.
         if let Some(session) = cx.try_global::<notice::OpenRequest>().and_then(|request| request.0.clone()) {
             cx.global_mut::<notice::OpenRequest>().0 = None;
             self.open_task(session, window, cx);
+        }
+        // Reopen a past task, from Ctrl K `#`, once the past tasks are read.
+        if self.past_read
+            && let Some(chat) = cx.try_global::<notice::OpenPastRequest>().and_then(|request| request.0.clone())
+        {
+            cx.global_mut::<notice::OpenPastRequest>().0 = None;
+            if let Some(past) = self.past.iter().find(|past| past.id == chat).cloned() {
+                cx.defer_in(window, move |this, window, cx| {
+                    if let Some(session) = this.reopen(&past, window, cx) {
+                        this.open_task(session, window, cx);
+                    }
+                });
+            }
         }
         let t = tokens(cx);
         // Loading until the agents and the project's earlier tasks are read.
@@ -1228,11 +1305,15 @@ impl Render for AgentsPage {
                         cx.listener(|this, idea: &SharedString, window, cx| this.start_idea(idea, window, cx)),
                         &t,
                     ))
+                } else if crate::narrow::Fit::of(window).board_tabs {
+                    this.child(self.render_narrow_board(&cards, &columns, &past_shown, earlier, window, cx))
                 } else {
                     this.child(self.render_columns(&cards, &columns, &past_shown, earlier, window, cx))
                 }
             })
-            .when(self.open.is_none(), |this| this.child(self.render_dock(cx)))
+            .when(self.open.is_none() && (self.composing || self.carry.is_some() || empty || !crate::narrow::Fit::of(window).board_tabs), |this| {
+                this.child(self.render_dock(cx))
+            })
             .when(no_match, |this| {
                 this.child(states::no_match(
                     &self.query,
@@ -1257,7 +1338,17 @@ impl Render for AgentsPage {
             .child(board)
             .when_some(self.open.as_ref(), |this, open| this.child(self.render_task_column(open, cx)))
             .children(self.render_popup(&cards, cx))
+            .into_any_element()
     }
+}
+
+/// The past tasks of the project at `root`, newest first, as Ctrl K `#`
+/// lists them. Blocking (SQLite): call it off the UI thread.
+pub fn read_past(root: &std::path::Path) -> Vec<Past> {
+    history::load(root, &[]).map(|loaded| loaded.past).unwrap_or_else(|error| {
+        log::warn!("reading the project's earlier tasks failed: {error:#}");
+        Vec::new()
+    })
 }
 
 /// The local day of `ms` (Unix milliseconds).

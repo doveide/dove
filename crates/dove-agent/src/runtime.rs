@@ -106,6 +106,9 @@ pub(crate) struct Hooks {
     pub refreshing: Arc<dyn Fn(&dove_llm::Context, bool) + Send + Sync>,
     /// When a silent program of the session counts as waiting for someone.
     pub wait_limits: crate::tools::waiting::Limits,
+    /// A request that can't go on (a key, an outage) pauses and asks
+    /// (`agent_loop::pausing`); off in unit tests, which expect the failure.
+    pub pause_on_trouble: bool,
 }
 
 impl Default for Hooks {
@@ -117,6 +120,7 @@ impl Default for Hooks {
             keep_warm_after: Duration::from_secs(270),
             refreshing: Arc::new(|_, _| {}),
             wait_limits: crate::tools::waiting::Limits::default(),
+            pause_on_trouble: !cfg!(test),
         }
     }
 }
@@ -664,6 +668,14 @@ impl Default for Settings {
 impl Settings {
     /// The settings, and a warning when the file exists but can't be used.
     pub fn load(agent_dir: &Path) -> (Self, Option<String>) {
+        let (mut settings, warning) = Self::load_file(agent_dir);
+        // Rules added with Always allow, and the record of what ran, live
+        // beside the config.
+        settings.approval.agent_dir = Some(agent_dir.to_path_buf());
+        (settings, warning)
+    }
+
+    fn load_file(agent_dir: &Path) -> (Self, Option<String>) {
         let path = agent_dir.join("config.json");
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -871,14 +883,14 @@ impl FlowInputs<'_> {
         match &options.flow {
             Some(choice @ FlowChoice::Builtin) => (self.builtin(ChosenBy::Chat, choice.clone()), None),
             Some(FlowChoice::Saved(id)) if &**id == dove_flow::BUILTIN_ID => (self.builtin(ChosenBy::Chat, FlowChoice::Builtin), None),
-            Some(choice @ (FlowChoice::Saved(id) | FlowChoice::TestRun { flow: id, .. })) => {
-                self.runnable(saved(id), ChosenBy::Chat, choice.clone())
-            },
-            Some(choice @ FlowChoice::File(path)) => {
+            Some(choice @ (FlowChoice::File(path) | FlowChoice::TestRun { file: Some(path), .. })) => {
                 let flow = fs::read_to_string(path)
                     .map_err(|error| format!("can't read {}: {error}", path.display()))
                     .and_then(|text| dove_flow::parse(&text).map_err(|error| error.to_string()));
                 self.runnable(flow, ChosenBy::Chat, choice.clone())
+            },
+            Some(choice @ (FlowChoice::Saved(id) | FlowChoice::TestRun { flow: id, .. })) => {
+                self.runnable(saved(id), ChosenBy::Chat, choice.clone())
             },
             None => {
                 let (id, mapped) = store.resolve(&options.cwd);
@@ -888,6 +900,17 @@ impl FlowInputs<'_> {
                     dove_flow::MappedBy::Builtin => ChosenBy::Builtin,
                 };
                 match id {
+                    // A project's own flow (`.dove/flows/<slug>.json`): this
+                    // checkout's copy of it.
+                    Some(id) if dove_flow::project::referenced(&id).is_some() => {
+                        let flow = dove_flow::project::mapped_file(&options.cwd, &id)
+                            .ok_or_else(|| format!("{}.json isn't in .dove/flows any more.", dove_flow::project::referenced(&id).unwrap_or_default()))
+                            .and_then(|path| dove_flow::project::read(&path).map(|flow| (path, flow)).map_err(|error| error.to_string()));
+                        match flow {
+                            Ok((path, flow)) => self.runnable(Ok(flow), chosen_by, FlowChoice::File(path)),
+                            Err(error) => self.runnable(Err(error), chosen_by, FlowChoice::Saved(id.as_str().into())),
+                        }
+                    },
                     Some(id) if id.as_str() != dove_flow::BUILTIN_ID => {
                         self.runnable(saved(id.as_str()), chosen_by, FlowChoice::Saved(id.as_str().into()))
                     },

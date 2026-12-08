@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::kit;
 use crate::{
-    first_run::{keymap::{Keymap, PRESET_ID}, theme_choice::ThemeChoice, vscode},
+    first_run::{keymap::{self, Keymap, PRESET_ID}, theme_choice::ThemeChoice, vscode},
     settings::{
         registry::{self, Control},
         store::{self, Scope},
@@ -151,6 +151,8 @@ pub struct Found {
     pub theme: Option<(String, ThemeChoice)>,
     pub vim: bool,
     pub custom_keys: usize,
+    /// The custom ones dove can take: its action and the keys.
+    pub keys: Vec<(String, String)>,
     /// Every installed extension's id, and those dove has built in.
     pub extensions: Vec<String>,
     pub built_in: Vec<(&'static str, Option<&'static str>)>,
@@ -175,7 +177,7 @@ pub fn find(source: Source) -> Found {
     }
     if let Some(text) = user.as_ref().and_then(|dir| std::fs::read_to_string(dir.join("keybindings.json")).ok()) {
         found.present = true;
-        found.custom_keys = vscode::parse_value(&text).and_then(|value| value.as_array().map(Vec::len)).unwrap_or(0);
+        (found.keys, found.custom_keys) = vscode::custom_keys(&text);
     }
     if let Some(dir) = source.extensions_dir() {
         found.extensions = installed_extensions(&dir);
@@ -255,50 +257,76 @@ impl ImportDialog {
     }
 
     fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        backup();
         let found = self.found.clone();
-        let mut parts = Vec::new();
-        if self.settings && !found.settings.is_empty() {
-            for (id, value) in &found.settings {
-                store::set(id, &Scope::User, Some(value.clone()), cx);
-            }
-            parts.push(format!("{} settings", found.settings.len()));
-        }
-        if self.keys && registry::find(PRESET_ID).is_some() {
-            let keymap = if found.vim { Keymap::Vim } else { Keymap::VsCode };
-            if let Ok(value) = serde_json::to_value(keymap) {
-                store::set(PRESET_ID, &Scope::User, Some(value), cx);
-                parts.push(format!("{} keys", keymap.label()));
-            }
-        }
-        if self.theme
-            && let Some((_, theme)) = &found.theme
-        {
-            store::set("appearance.theme", &Scope::User, Some(Value::from(theme.setting())), cx);
-            parts.push("the theme".to_string());
-        }
-        if self.extensions && !found.built_in.is_empty() {
-            let mut stored = crate::settings::Settings::load();
-            for language in found.built_in.iter().filter_map(|(_, server)| *server) {
-                let server = stored.language_servers.entry(language.to_string()).or_default();
-                server.enabled = true;
-                server.dont_ask = false;
-            }
-            stored.language_servers.retain(|_, server| !server.is_default());
-            if let Err(err) = stored.save() {
-                log::warn!("could not save the language servers: {err:#}");
-            }
-            parts.push(format!("{} extensions", found.built_in.len()));
-        }
-        let from = match self.source {
-            Source::VsCode => "VS Code",
-            Source::Cursor => "Cursor",
-        };
-        let said = if parts.is_empty() { format!("Nothing to import from {from}") } else { format!("Imported {} from {from}", parts.join(", ")) };
+        let settings = if self.settings { found.settings.as_slice() } else { &[] };
+        let said = apply(&found, self.source, Picks { settings, keys: self.keys, theme: self.theme, extensions: self.extensions }, cx);
         crate::workspace::notify(window, cx, crate::project::NoticeLevel::Success, said.clone());
         self.done = Some(said);
         cx.emit(ImportDone);
     }
+}
+
+/// What an import brings over of what was found.
+pub struct Picks<'a> {
+    /// The registry settings to set (some or all of [`Found::settings`]).
+    pub settings: &'a [(&'static str, Value)],
+    pub keys: bool,
+    pub theme: bool,
+    pub extensions: bool,
+}
+
+/// Bring `picks` over from `source` (settings.json is backed up first);
+/// what was done, in a line.
+pub fn apply(found: &Found, source: Source, picks: Picks, cx: &mut App) -> String {
+    backup();
+    let mut parts = Vec::new();
+    if !picks.settings.is_empty() {
+        for (id, value) in picks.settings {
+            store::set(id, &Scope::User, Some(value.clone()), cx);
+        }
+        parts.push(format!("{} settings", picks.settings.len()));
+    }
+    if picks.keys && registry::find(PRESET_ID).is_some() {
+        let keymap = if found.vim { Keymap::Vim } else { Keymap::VsCode };
+        if let Ok(value) = serde_json::to_value(keymap) {
+            store::set(PRESET_ID, &Scope::User, Some(value), cx);
+            parts.push(format!("{} keys", keymap.label()));
+        }
+        if !found.keys.is_empty() {
+            let mut own = keymap::overrides();
+            for (action, keys) in &found.keys {
+                own.insert(action.clone(), Some(keys.clone()));
+            }
+            if let Ok(value) = serde_json::to_value(own) {
+                store::set(keymap::BINDINGS_ID, &Scope::User, Some(value), cx);
+                parts.push(format!("{} of your shortcuts", found.keys.len()));
+            }
+        }
+    }
+    if picks.theme
+        && let Some((_, theme)) = &found.theme
+    {
+        store::set("appearance.theme", &Scope::User, Some(Value::from(theme.setting())), cx);
+        parts.push("the theme".to_string());
+    }
+    if picks.extensions && !found.built_in.is_empty() {
+        let mut stored = crate::settings::Settings::load();
+        for language in found.built_in.iter().filter_map(|(_, server)| *server) {
+            let server = stored.language_servers.entry(language.to_string()).or_default();
+            server.enabled = true;
+            server.dont_ask = false;
+        }
+        stored.language_servers.retain(|_, server| !server.is_default());
+        if let Err(err) = stored.save() {
+            log::warn!("could not save the language servers: {err:#}");
+        }
+        parts.push(format!("{} extensions", found.built_in.len()));
+    }
+    let from = match source {
+        Source::VsCode => "VS Code",
+        Source::Cursor => "Cursor",
+    };
+    if parts.is_empty() { format!("Nothing to import from {from}") } else { format!("Imported {} from {from}", parts.join(", ")) }
 }
 
 /// Copy settings.json beside itself before an import changes it.
@@ -339,6 +367,24 @@ fn settings_line(settings: &[(&'static str, Value)]) -> String {
     format!("{n} setting{}{like}.", if n == 1 { "" } else { "s" })
 }
 
+/// What Keyboard shortcuts brings over from `from`: the `layout`'s keys and
+/// the user's own that dove has a match for. `sentence`: Settings' dialog
+/// ("Switches to the VS Code key layout, plus …."); otherwise the first
+/// launch's row ("VS Code keys, plus your 62 custom ones").
+pub fn keys_line(found: &Found, layout: &str, from: &str, sentence: bool) -> String {
+    let base = if sentence { format!("Switches to the {layout} key layout") } else { format!("{layout} keys") };
+    let (taken, total) = (found.keys.len(), found.custom_keys);
+    let ones = |n: usize| if n == 1 { "custom one" } else { "custom ones" };
+    let line = match (taken, total) {
+        (_, 0) => base,
+        (0, 1) => format!("{base}. Your custom one stays in {from}: its command differs"),
+        (0, total) => format!("{base}. Your {total} custom ones stay in {from}: their commands differ"),
+        (taken, total) if taken == total => format!("{base}, plus your {total} {}", ones(total)),
+        (taken, total) => format!("{base}, plus {taken} of your {total} {} (the rest have no match in Dove)", ones(total)),
+    };
+    if sentence { format!("{line}.") } else { line }
+}
+
 impl Render for ImportDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
@@ -347,13 +393,7 @@ impl Render for ImportDialog {
             Source::VsCode => "VS Code",
             Source::Cursor => "Cursor",
         };
-        let keys_line = {
-            let layout = if found.vim { "Vim" } else { "VS Code" };
-            match found.custom_keys {
-                0 => format!("Switches to the {layout} key layout."),
-                n => format!("Switches to the {layout} key layout. Your {n} custom ones stay in {from}: their commands differ."),
-            }
-        };
+        let keys_line = keys_line(found, if found.vim { "Vim" } else { "VS Code" }, from, true);
         let theme_line = match &found.theme {
             Some((name, ThemeChoice::System)) => format!("{name} becomes Dove's System (follows light and dark)."),
             Some((name, ThemeChoice::Light)) => format!("{name} becomes Dove's Light."),

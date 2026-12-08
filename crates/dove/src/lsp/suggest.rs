@@ -30,16 +30,19 @@ few lines that obviously come next. When nothing useful comes next, answer with 
 
 /// What the model is asked at byte `offset` of `text`: the code around
 /// it with the cursor marked. `None` where no suggestion is wanted: in the
-/// middle of a line, or on a line with nothing typed yet.
+/// middle of a line, or on a blank line that doesn't follow code (a fresh
+/// line under code, as Enter leaves it, is asked about).
 pub(super) fn prompt(text: &str, offset: usize, language: &str) -> Option<String> {
     let offset = offset.min(text.len());
     let line_start = text[..offset].rfind('\n').map_or(0, |ix| ix + 1);
     let line_end = text[offset..].find('\n').map_or(text.len(), |ix| offset + ix);
     let typed = &text[line_start..offset];
     let rest = &text[offset..line_end];
+    let above = text[..line_start.saturating_sub(1)].rsplit('\n').next().unwrap_or("");
+    let fresh = line_start > 0 && rest.trim().is_empty() && !above.trim().is_empty();
     // Only at the end of what is typed: closing brackets and spaces may
     // follow, as auto-closing leaves them.
-    if typed.trim().is_empty() || !rest.chars().all(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ';' | '"' | '\'')) {
+    if (typed.trim().is_empty() && !fresh) || !rest.chars().all(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ';' | '"' | '\'')) {
         return None;
     }
     let before_start = nth_line_start_back(text, line_start, LINES_BEFORE);
@@ -98,12 +101,73 @@ pub(super) fn clean(answer: &str, after: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-/// Ask the model for the suggestion at `offset` of `text`. An answer that
-/// fails (no model set up, offline) shows nothing.
-pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, cx: &mut App) -> Task<anyhow::Result<lsp::InlineCompletionResponse>> {
+/// Files suggestions are off in (Settings › Editor › Suggestions › Off in):
+/// language names ("Markdown") or globs (".env files" is `.env*`).
+pub const OFF_IN: &str = "editor.suggestions_off_in";
+
+/// Until when suggestions are paused ("Pause for 1 hour").
+#[derive(Default)]
+struct Paused(Option<std::time::Instant>);
+
+impl Global for Paused {}
+
+/// Pause suggestions for `how_long`, or (`None`) go on now.
+pub fn pause(how_long: Option<Duration>, cx: &mut App) {
+    cx.set_global(Paused(how_long.map(|how_long| std::time::Instant::now() + how_long)));
+}
+
+/// Until when suggestions are paused, while they are.
+pub fn paused_until(cx: &App) -> Option<std::time::Instant> {
+    cx.try_global::<Paused>().and_then(|paused| paused.0).filter(|until| std::time::Instant::now() < *until)
+}
+
+/// Whether suggestions are paused now.
+pub fn paused(cx: &App) -> bool {
+    paused_until(cx).is_some()
+}
+
+/// Whether `path` is one suggestions are off in: an entry names its
+/// language (`language`, any case) or is a glob of its name or path.
+pub fn off_in(path: &std::path::Path, language: &str, entries: &[String]) -> bool {
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let full = path.to_string_lossy().replace('\\', "/");
+    entries.iter().map(|entry| entry.trim()).filter(|entry| !entry.is_empty()).any(|entry| {
+        if entry.eq_ignore_ascii_case(language) {
+            return true;
+        }
+        let entry = entry.strip_suffix(" files").map_or_else(|| entry.to_owned(), |stem| format!("{stem}*"));
+        globset::Glob::new(&entry).ok().map(|glob| glob.compile_matcher()).is_some_and(|glob| glob.is_match(&name) || glob.is_match(&full))
+    })
+}
+
+/// Whether a suggestion is wanted on 0-based `row` of `path`: suggestions
+/// on, not paused, not off in the file, and no agent changing the line.
+fn wanted(path: &std::path::Path, row: usize, cx: &mut App) -> bool {
+    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) || paused(cx) {
+        return false;
+    }
+    let entries = crate::settings::store::get::<Vec<String>>(OFF_IN, None);
+    if off_in(path, crate::panes::language_label(crate::panes::language_for(path)), &entries) {
+        return false;
+    }
+    crate::panes::file::agent_editing_line(path, row, cx).is_none()
+}
+
+/// The model that suggests, as the hint names it: "qwen3-coder on this
+/// computer" for a local one. Blocking.
+pub fn model_label() -> Option<String> {
+    let roles = dove_agents::native::roles().ok()?;
+    let model = ROLE.split(',').find_map(|role| roles.iter().find(|info| info.role == role).and_then(|info| info.model.clone()))?;
+    let local = ["ollama", "lmstudio", "lm-studio", "llama"].iter().any(|local| model.provider.to_ascii_lowercase().contains(local));
+    Some(if local { format!("{} on this computer", model.name) } else { model.name.to_string() })
+}
+
+/// Ask the model for the suggestion at `offset` of `text` (`path`'s). An
+/// answer that fails (no model set up, offline) shows nothing; so does a
+/// file suggestions are off in, a pause, and lines an agent is changing.
+pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, path: &std::path::Path, cx: &mut App) -> Task<anyhow::Result<lsp::InlineCompletionResponse>> {
     let none = || lsp::InlineCompletionResponse::Array(Vec::new());
-    // Settings › Editor › AI suggestions off: none asked for.
-    if !crate::settings::store::get::<bool>("editor.ai_suggestions", None) {
+    if !wanted(path, text.offset_to_point(offset.min(text.len())).row, cx) {
         return Task::ready(Ok(none()));
     }
     let source = text.to_string();
@@ -135,7 +199,18 @@ pub(super) fn suggest(text: &Rope, offset: usize, language: &'static str, cx: &m
 
 #[cfg(test)]
 mod tests {
-    use super::{clean, prompt};
+    use super::{clean, off_in, prompt};
+    use std::path::Path;
+
+    #[test]
+    fn suggestions_are_off_in_named_languages_and_globbed_files() {
+        let entries = ["Markdown".to_owned(), ".env files".to_owned(), "**/secrets/**".to_owned()];
+        assert!(off_in(Path::new("C:/p/README.md"), "markdown", &entries));
+        assert!(off_in(Path::new("C:/p/.env.local"), "plaintext", &entries));
+        assert!(off_in(Path::new("C:/p/secrets/key.rs"), "rust", &entries));
+        assert!(!off_in(Path::new("C:/p/src/main.rs"), "rust", &entries));
+        assert!(!off_in(Path::new("C:/p/src/main.rs"), "rust", &[]));
+    }
 
     #[test]
     fn asks_only_at_the_end_of_what_is_typed() {
@@ -143,9 +218,13 @@ mod tests {
         let at = text.find("cx.sp").unwrap() + 5;
         let asked = prompt(text, at, "rust").unwrap();
         assert!(asked.contains("let task = cx.sp<CURSOR>\n}"), "{asked}");
-        // Mid-word, mid-line, or on a blank line: nothing.
+        // Mid-word, mid-line, or on a blank line under nothing: nothing.
         assert_eq!(prompt(text, at - 2, "rust"), None);
         assert_eq!(prompt("    \n", 4, "rust"), None);
+        assert_eq!(prompt("a\n\n    \n", 6, "rust"), None);
+        // A fresh line under code, as Enter leaves it: asked.
+        let fresh = "fn wait(&self) -> u64 {\n    \n}\n";
+        assert!(prompt(fresh, fresh.find("    \n").unwrap() + 4, "rust").unwrap().contains("{\n    <CURSOR>\n}"));
         // Auto-closed brackets after the cursor don't count.
         let closed = "call(foo)";
         assert!(prompt(closed, closed.len() - 1, "rust").is_some());

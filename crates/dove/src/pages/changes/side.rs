@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     github::{self, GhError, Inbox, PrSummary, ReviewEvent},
-    kit::{Btn, Role, role_icon, section_label},
+    kit::{Btn, Control as _, Role, role_icon, section_label},
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -76,6 +76,11 @@ pub struct SideState {
     /// The size of each pull request pre-reviewed, from the diff it read.
     pub pr_sizes: HashMap<u64, model::DiffSize>,
     pub fetching: bool,
+    /// The Pull requests tab's Mine / To review / All.
+    pub prs_filter: usize,
+    /// Stashes, a comparison, and the question asked before a switch, a
+    /// pull or a new pull request.
+    pub work: super::branchwork::Work,
 }
 
 impl SideState {
@@ -96,6 +101,8 @@ impl SideState {
             prereview: HashMap::new(),
             pr_sizes: HashMap::new(),
             fetching: false,
+            prs_filter: 0,
+            work: super::branchwork::Work::default(),
         }
     }
 }
@@ -139,6 +146,8 @@ impl ChangesPage {
             let on = self.side.tab == tab;
             div()
                 .id(id)
+                .control(accesskit::Role::Tab, label, t)
+                .aria_selected(on)
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -185,6 +194,8 @@ impl ChangesPage {
             .when(!unborn && !signed_out, |this| this.child(
                 div()
                     .id("changes-filter")
+                    .control(accesskit::Role::Button, "Filter commits", t)
+                    .aria_toggled(if filtering { accesskit::Toggled::True } else { accesskit::Toggled::False })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -246,7 +257,7 @@ impl ChangesPage {
                     .px(px(14.))
                     .bg(t.veil(0x08))
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_secondary).child(what))
-                    .child(link("changes-history-all", "Show all", t.blue, cx.listener(|this, _, _, cx| {
+                    .child(link("changes-history-all", "Show all", t.blue, t, cx.listener(|this, _, _, cx| {
                         this.side.file = None;
                         this.read_repo(cx);
                         cx.notify();
@@ -274,6 +285,7 @@ impl ChangesPage {
                     .child(
                         div()
                             .id("changes-pull")
+                            .control(accesskit::Role::Button, "Pull", t)
                             .flex()
                             .items_center()
                             .h(px(21.))
@@ -285,7 +297,7 @@ impl ChangesPage {
                             .text_color(white())
                             .cursor_pointer()
                             .hover(|this| this.opacity(0.9))
-                            .on_click(cx.listener(|this, _, window, cx| this.pull(false, window, cx)))
+                            .on_click(cx.listener(|this, _, window, cx| this.ask_pull(false, window, cx)))
                             .child("Pull"),
                     ),
             );
@@ -322,6 +334,7 @@ impl ChangesPage {
                 div().flex().items_center().gap(px(6.)).text_size(px(11.5)).text_color(t.text_muted).child(model::uncommitted(mine.len(), agents)).child(dot_sep(t)).child("now"),
                 t,
             )
+            .control(accesskit::Role::Button, "Not committed yet: show the changes", t)
             .cursor_pointer()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.mode = Mode::Changes;
@@ -346,7 +359,7 @@ impl ChangesPage {
                     .text_color(t.text_muted)
                     .child(model::ago(Self::seconds_since(when)))
                     .child(dot_sep(t))
-                    .child(link(("changes-bring-back", ix), "Bring back", t.blue, cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)))),
+                    .child(link(("changes-bring-back", ix), "Bring back", t.blue, t, cx.listener(move |this, _, window, cx| this.bring_back(ix, window, cx)))),
                 t,
             ));
         }
@@ -434,6 +447,7 @@ impl ChangesPage {
         let menu_commit = commit.clone();
         let copy = commit.id.clone();
         rail_row(SharedString::from(format!("commit:{}", commit.id)), node, first, last, title, meta, t)
+            .control(accesskit::Role::Button, format!("Commit: {}", commit.summary), t)
             .cursor_pointer()
             .hover(|this| this.bg(t.veil(0x08)))
             .on_hover(cx.listener({
@@ -559,6 +573,7 @@ impl ChangesPage {
             .child(
                 div()
                     .id("changes-fetch")
+                    .control(accesskit::Role::Button, "Fetch", t)
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -673,7 +688,7 @@ impl ChangesPage {
         let query = self.side.branch_query.read(cx).value().to_lowercase();
         let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
         let now = Self::now_unix();
-        let mut list = div().id("changes-branches").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(top);
+        let mut list = div().id("changes-branches").flex().flex_col().flex_1().min_h_0().overflow_y_scroll().child(top).children(self.render_compare(t, cx)).children(self.render_stashes(t, cx));
         let sub = |label: &'static str| div().flex().flex_none().items_center().pt(px(12.)).pb(px(4.)).px(px(14.)).child(section_label(label, t.text_muted));
         if let Some(current) = branches.local.iter().find(|branch| branch.current && matches(&branch.name)) {
             let push = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.push);
@@ -696,7 +711,7 @@ impl ChangesPage {
                 };
                 let id: SharedString = format!("branch:{}", branch.name).into();
                 let hovered = self.side.hovered.as_ref() == Some(&id);
-                let (name, delete) = (branch.name.clone(), branch.name.clone());
+                let (name, delete, compare) = (branch.name.clone(), branch.name.clone(), branch.name.clone());
                 let merged = branch.merged;
                 list = list.child(
                     branch_row(("changes-branch-local", ix), IconName::GitBranch, &branch.name, note, false, t)
@@ -710,7 +725,7 @@ impl ChangesPage {
                             cx.notify();
                         }))
                         .when(hovered, |this| {
-                            this.child(div().flex().gap(px(6.)).when(merged, |this| {
+                            this.child(div().flex().gap(px(6.)).child(Btn::new(("changes-branch-compare", ix), "Compare").on_click(cx.listener(move |this, _, _, cx| this.compare_with(compare.clone(), cx)))).when(merged, |this| {
                                 this.child(Btn::new(("changes-branch-delete", ix), "Delete").on_click(cx.listener(move |this, _, window, cx| {
                                     let name = delete.clone();
                                     this.side.branches = None;
@@ -742,11 +757,19 @@ impl ChangesPage {
         list.into_any_element()
     }
 
+    /// Drop the branches read (and any read under way), so Branches reads
+    /// them again: after a switch the read before it is stale.
+    pub(super) fn forget_branches(&mut self) {
+        self.side.branches_task = None;
+        self.side.branches = None;
+    }
+
     pub(super) fn read_branches(&mut self, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         if self.side.branches_task.is_some() {
             return;
         }
+        self.read_stashes(cx);
         let job = cx.background_executor().spawn(async move { dove_git::sync::branches(&root) });
         self.side.branches_task = Some(cx.spawn(async move |this, cx| {
             let branches = job.await;
@@ -759,8 +782,7 @@ impl ChangesPage {
     }
 
     fn switch_branch(&mut self, name: String, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.side.branches = None;
-        self.run_git("Switching", move |root| dove_git::sync::switch(&root, &name, remote), report, window, cx);
+        self.ask_switch(name, remote, false, window, cx);
     }
 
     /// Make the branch named in the field (from the commit asked for).
@@ -801,21 +823,71 @@ impl ChangesPage {
                 .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No pull requests here", &error.to_string(), 240., t))
                 .into_any_element(),
             Prs::Read(inbox) => {
-                let prs: Vec<(PrSummary, bool)> = inbox.mine.iter().map(|pr| (pr.clone(), true)).chain(inbox.review_requested.iter().map(|pr| (pr.clone(), false))).collect();
-                if prs.is_empty() {
-                    return div()
-                        .flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "No open pull requests", "Yours and those waiting for your review show here.", 240., t))
-                        .into_any_element();
+                // Mine: open and merged; To review: waiting for you; All.
+                let filter = self.side.prs_filter;
+                let mut prs: Vec<(PrSummary, bool)> = Vec::new();
+                let mut push = |pr: &PrSummary, mine: bool| {
+                    if !prs.iter().any(|(seen, _)| seen.number == pr.number) {
+                        prs.push((pr.clone(), mine));
+                    }
+                };
+                if filter != 1 {
+                    inbox.mine.iter().for_each(|pr| push(pr, true));
                 }
-                let mut list = div().id("changes-prs").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
-                for (pr, mine) in prs {
-                    list = list.child(self.pr_row(&pr, mine, true, t, cx));
+                if filter != 0 {
+                    inbox.review_requested.iter().for_each(|pr| push(pr, false));
                 }
-                list.into_any_element()
+                inbox.merged.iter().filter(|pr| match filter {
+                    0 => pr.author.eq_ignore_ascii_case(&inbox.login),
+                    1 => false,
+                    _ => true,
+                }).for_each(|pr| push(pr, pr.author.eq_ignore_ascii_case(&inbox.login)));
+                let labels: [SharedString; 3] = ["Mine".into(), "To review".into(), "All".into()];
+                let bar = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .pt(px(10.))
+                    .pb(px(8.))
+                    .px(px(12.))
+                    .child(super::gitkit::seg("changes-prs-filter", &labels, filter, t, {
+                        let page = cx.entity().downgrade();
+                        move |ix, _, cx| {
+                            let _ = page.update(cx, |this, cx| {
+                                this.side.prs_filter = ix;
+                                cx.notify();
+                            });
+                        }
+                    }))
+                    .child(div().flex_1())
+                    .child(link("changes-pr-new", "New", t.blue, t, cx.listener(|this, _, window, cx| this.ask_open_pr(window, cx))));
+                let body = if prs.is_empty() {
+                    let (title, detail) = match filter {
+                        0 => ("No pull requests of yours", "Open one from a branch with New."),
+                        1 => ("Nothing to review", "Pull requests waiting for your review show here."),
+                        _ => ("No pull requests", "Open ones and those merged lately show here."),
+                    };
+                    div().flex().flex_1().items_center().justify_center().child(empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, title, detail, 240., t)).into_any_element()
+                } else {
+                    let mut list = div().id("changes-prs").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
+                    for (pr, mine) in prs {
+                        list = list.child(self.pr_row(&pr, mine, true, t, cx));
+                    }
+                    list.into_any_element()
+                };
+                let foot = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(10.))
+                    .px(px(12.))
+                    .border_t_1()
+                    .border_color(t.veil(0x12))
+                    .child(Icon::new(IconName::Github).size(px(14.)).text_color(t.text_muted))
+                    .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!("Uses gh on this computer \u{b7} signed in as {}", inbox.login)));
+                div().flex().flex_col().flex_1().min_h_0().child(bar).child(body).child(foot).into_any_element()
             }
         }
     }
@@ -823,13 +895,23 @@ impl ChangesPage {
     /// One pull request. `full`: the Pull requests tab's row, opened by a
     /// click, with its pre-review under it.
     fn pr_row(&self, pr: &PrSummary, mine: bool, full: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let state = model::review_words(pr.review, mine);
+        let merged = pr.merged.is_some();
+        let state = if merged { "Merged" } else { model::review_words(pr.review, mine) };
         let state_color = match pr.review {
+            _ if merged => t.purple,
             github::ReviewState::ChangesRequested => t.yellow,
             github::ReviewState::Approved => t.green,
             _ => t.text_secondary,
         };
-        let icon_color = if pr.review == github::ReviewState::ChangesRequested { t.yellow } else { t.text_secondary };
+        let icon_color = if merged {
+            t.purple
+        } else if full {
+            t.green
+        } else if pr.review == github::ReviewState::ChangesRequested {
+            t.yellow
+        } else {
+            t.text_secondary
+        };
         let number = pr.number;
         let review = self.side.prereview.get(&number).cloned();
         let open = number;
@@ -837,6 +919,7 @@ impl ChangesPage {
         let prereview_link = || {
             div()
                 .id(("changes-prereview", number as usize))
+                .control(accesskit::Role::Button, "Pre-review with AI", t)
                 .flex()
                 .items_center()
                 .gap(px(4.))
@@ -851,47 +934,61 @@ impl ChangesPage {
                 .into_any_element()
         };
         // The tab's rows open with a click; History's say Open.
-        let action: Option<AnyElement> = if !mine && review.is_none() {
+        let action: Option<AnyElement> = if !mine && !merged && review.is_none() {
             Some(prereview_link())
         } else if !full {
-            Some(link(("changes-pr-open", number as usize), "Open", t.blue, cx.listener(move |this, _, window, cx| this.open_pr(open, window, cx))).into_any_element())
+            Some(link(("changes-pr-open", number as usize), "Open", t.blue, t, cx.listener(move |this, _, _, cx| this.open_pull(open, cx))).into_any_element())
         } else {
             None
         };
+        // The one open in the middle is picked.
+        let picked = full && matches!(&self.mode, Mode::Pull(view) if view.number == number);
         let expanded = full && review.is_some();
         let head = div()
             .flex()
             .items_center()
             .gap(px(7.))
             .child(Icon::new(IconName::GitPullRequest).size(px(12.)).text_color(icon_color))
-            .child(div().min_w_0().truncate().text_size(px(12.5)).when(expanded, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(pr.title.clone()))
+            .child(div().min_w_0().truncate().text_size(px(12.5)).when(expanded || picked, |this| this.font_weight(FontWeight::MEDIUM)).text_color(t.text).child(pr.title.clone()))
             .child(div().flex_1())
             .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(format!("#{}", pr.number)));
         // Pre-reviewed, it says who made it and how big it is.
         let size = self.side.pr_sizes.get(&number).filter(|_| expanded);
+        let after = match pr.merged {
+            Some(when) => super::branchwork::merged_when(when, chrono::Utc::now(), &chrono::Local),
+            None if pr.comments == 1 => "1 comment".to_owned(),
+            None => format!("{} comments", pr.comments),
+        };
         let second = match size {
             Some(size) => div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{} · {} · +{} \u{2212}{}", pr.author, model::files(size.files), size.added, size.removed)),
-            None => div().text_size(px(11.5)).text_color(state_color).child(state),
+            None => div()
+                .flex()
+                .gap(px(6.))
+                .text_size(px(11.5))
+                .child(div().text_color(state_color).child(state))
+                .when(full, |this| this.child(div().text_color(t.text_muted).child(format!("\u{b7} {after}")))),
         };
-        let line2 = div().flex().items_center().gap(px(6.)).when(!full, |this| this.pl(px(21.))).child(second).child(div().flex_1()).children(action);
+        let line2 = div().flex().items_center().gap(px(6.)).pl(px(21.)).child(second).child(div().flex_1()).children(action);
         let row = div().flex().flex_col().px(px(14.)).child(head).child(line2);
         if !full {
             return row.gap(px(4.)).py(px(8.)).into_any_element();
         }
         let row = row
             .id(("changes-pr-row", number as usize))
+            .control(accesskit::Role::Button, format!("Pull request #{number}: {}", pr.title), t)
+            .aria_selected(picked)
             .pt(px(10.))
             .border_b_1()
             .border_color(t.veil(0x0f))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.open_pr(open, window, cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.open_pull(open, cx)));
         match review {
             Some(review) => {
                 // Clicks in the pre-review (Post as comments) don't open the pull request.
                 let card = div().id(("changes-prereview-card", number as usize)).on_click(|_, _, cx| cx.stop_propagation()).child(self.render_prereview(number, &review, t, cx));
                 row.gap(px(10.)).pb(px(12.)).bg(t.veil(0x08)).child(card).into_any_element()
             }
-            None => row.gap(px(4.)).pb(px(10.)).hover(|this| this.bg(t.veil(0x05))).into_any_element(),
+            None => row.gap(px(3.)).pb(px(10.)).when(picked, |this| this.bg(with_alpha(t.blue, 0x24))).when(!picked, |this| this.hover(|this| this.bg(t.veil(0x05)))).into_any_element(),
         }
     }
 
@@ -985,8 +1082,8 @@ impl ChangesPage {
         self.side.prs = Prs::NotRead;
     }
 
-    /// A pull request's diff in the middle.
-    fn open_pr(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// A pull request's diff in the middle (its Files' "Open the diff").
+    pub(super) fn open_pr_diff(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         let job = cx.background_executor().spawn(async move {
             let detail = github::pr(&root, number).map_err(|error| error.to_string())?;
@@ -1014,7 +1111,7 @@ impl ChangesPage {
     }
 
     /// Pre-review with AI: what in the pull request is worth a look.
-    fn prereview(&mut self, number: u64, title: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn prereview(&mut self, number: u64, title: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         self.side.prereview.insert(number, PreReview::Running);
         self.side.tab = Tab::PullRequests;
@@ -1152,6 +1249,7 @@ fn dot_sep(t: &Tokens) -> Div {
 fn branch_row(id: impl Into<ElementId>, icon: IconName, name: &str, note: String, current: bool, t: &Tokens) -> Stateful<Div> {
     div()
         .id(id)
+        .control(accesskit::Role::ListItem, if current { format!("{name}, current branch") } else { name.to_string() }, t)
         .flex()
         .flex_none()
         .items_center()
@@ -1174,7 +1272,7 @@ fn small_icon(id: impl Into<ElementId>, icon: IconName, size: f32, tip: Option<&
         .size(px(22.))
         .rounded(px(5.))
         .hover(|this| this.bg(t.veil(0x12)))
-        .when_some(tip, |this, tip| this.managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)))
+        .when_some(tip, |this, tip| this.managed_tooltip(move |window, cx| Tooltip::new(tip).build(window, cx)).control(accesskit::Role::Button, tip, t))
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)

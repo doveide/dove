@@ -114,6 +114,8 @@ const ANNOTATION_TEXT_HEIGHT: Pixels = px(15.);
 const ANNOTATION_RADIUS: Pixels = px(6.);
 /// The pill's fill: its colour at this opacity.
 const ANNOTATION_TINT: f32 = 0.11;
+/// dove patch (line notes): a note's distance from the editor's right edge.
+const NOTE_RIGHT: Pixels = px(16.);
 const ANNOTATION_ERROR_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></svg>"#;
 const ANNOTATION_WARNING_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"#;
 const ANNOTATION_INFO_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#;
@@ -845,6 +847,8 @@ struct LineAnnotationLayout {
     color: Hsla,
     text: ShapedLine,
     text_origin: Point<Pixels>,
+    /// dove patch (line notes): quiet text only, taking no clicks.
+    note: bool,
 }
 
 // dove patch (debug gutter)
@@ -1045,6 +1049,8 @@ fn visible_buffer_spans(last_layout: &LastLayout) -> Vec<Range<usize>> {
 
 /// dove patch (line backgrounds): the fill of each visible buffer line, as
 /// (buffer line, colour) in visible order: the last background covering it.
+/// A clear background only marks lines (it tracks them through edits): it
+/// leaves the fill to the others.
 fn line_background_fills(
     backgrounds: &[&crate::input::LineBackground],
     last_layout: &LastLayout,
@@ -1063,7 +1069,7 @@ fn line_background_fills(
         if let Some(background) = backgrounds
             .iter()
             .rev()
-            .find(|background| background.covers_line(offset, end))
+            .find(|background| background.color().a > 0. && background.covers_line(offset, end))
         {
             fills.push((buffer_line, background.color()));
         }
@@ -2549,7 +2555,52 @@ impl<M: InputModeKind> TextElement<M> {
             top += line.gap; // dove patch (line gaps)
             if shown_ix == ix {
                 shown.next();
-                if let Some(last) = line.wrapped_lines.last() {
+                // dove patch (line notes): quiet text, right-aligned in the
+                // editor, never over the line's text or values.
+                if let (Some(last), Some(note_color)) =
+                    (line.wrapped_lines.last(), annotations[order].note_color())
+                {
+                    let annotation = annotations[order];
+                    let message = annotation.message().clone();
+                    let run = TextRun {
+                        len: message.len(),
+                        font: font.clone(),
+                        color: note_color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let text =
+                        window
+                            .text_system()
+                            .shape_line(message, ANNOTATION_TEXT_SIZE, &[run], None);
+                    let indent = if rows > 1 { line.wrap_indent } else { px(0.) };
+                    let end =
+                        last_layout.alignment_offset(line.longest_width) + indent + last.width;
+                    let after_values = inline_values
+                        .iter()
+                        .find(|values| values.line == ix)
+                        .map_or(px(0.), |values| values.width() + ANNOTATION_GAP);
+                    let after_text = origin.x + end + ANNOTATION_GAP + after_values;
+                    let left = after_text.max(bounds.right() - NOTE_RIGHT - text.width);
+                    let row_top = origin.y + top + (rows - 1) * line_height;
+                    let note = Bounds::new(
+                        point(left, row_top + (line_height - ANNOTATION_TEXT_HEIGHT).half()),
+                        size(text.width, ANNOTATION_TEXT_HEIGHT),
+                    );
+                    layouts.push(LineAnnotationLayout {
+                        offset: annotation.range().start,
+                        bounds: note,
+                        hitbox: None,
+                        background: fill(note, gpui::transparent_black()),
+                        icon: Bounds::default(),
+                        icon_svg: ("", b""),
+                        color: note_color,
+                        text,
+                        text_origin: note.origin,
+                        note: true,
+                    });
+                } else if let Some(last) = line.wrapped_lines.last() {
                     let annotation = annotations[order];
                     let (color, icon_svg) = match annotation.severity() {
                         crate::input::DiagnosticSeverity::Error => {
@@ -2618,6 +2669,7 @@ impl<M: InputModeKind> TextElement<M> {
                             left + ANNOTATION_PADDING_X + ANNOTATION_ICON_SIZE + ANNOTATION_ICON_GAP,
                             pill.origin.y + ANNOTATION_PADDING_Y,
                         ),
+                        note: false,
                     });
                 }
             }
@@ -3681,6 +3733,50 @@ impl<M: InputModeKind> TextElement<M> {
         elements
     }
 
+    /// dove patch (line margin): the application's column, laid out over the
+    /// gutter's left part from the visible lines' places (as the line numbers
+    /// are placed: below each line's gap, the inline completion's ghost lines
+    /// after the cursor's line).
+    fn prepaint_line_margin(
+        &self,
+        last_layout: &LastLayout,
+        bounds: &Bounds<Pixels>,
+        input_bounds: &Bounds<Pixels>,
+        ghost_rows: Option<(usize, Pixels)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let (margin, paddings) = {
+            let state = self.state.read(cx);
+            (state.line_margin.clone()?, state.editor_paddings)
+        };
+        let line_height = last_layout.line_height;
+        let mut top = bounds.origin.y + last_layout.visible_top - input_bounds.origin.y;
+        let mut lines = Vec::with_capacity(last_layout.lines.len());
+        for (line, &buffer_line) in last_layout.lines.iter().zip(last_layout.visible_buffer_lines.iter()) {
+            top += line.gap;
+            let height = line_height * line.wrapped_lines.len() as f32;
+            lines.push(crate::input::MarginLine { line: buffer_line, top, height });
+            top += height;
+            if let Some((row, ghost)) = ghost_rows
+                && row == buffer_line
+            {
+                top += ghost;
+            }
+        }
+        let mut element = margin.render(&lines, window, cx);
+        element.prepaint_as_root(
+            point(input_bounds.origin.x - paddings.left, input_bounds.origin.y),
+            size(
+                gpui::AvailableSpace::Definite(margin.width),
+                gpui::AvailableSpace::Definite(input_bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+        Some(element)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layout_lines(
         state: &InputBaseState<M>,
@@ -4028,6 +4124,8 @@ pub(super) struct PrepaintState {
     ghost_lines_height: Pixels,
     /// dove patch (line gaps): the elements in the gaps between lines.
     line_gaps: Vec<AnyElement>,
+    /// dove patch (line margin): the application's column left of the gutter.
+    line_margin: Option<AnyElement>,
     /// dove patch (line annotations): the pills drawn after annotated lines.
     line_annotations: Vec<LineAnnotationLayout>,
     /// dove patch (debug gutter): the values drawn after lines' text, and
@@ -4967,7 +5065,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                 point(text_left.min(input_bounds.right()), input_bounds.origin.y),
                 input_bounds.bottom_right(),
             );
-            for annotation in &mut line_annotations {
+            for annotation in line_annotations.iter_mut().filter(|annotation| !annotation.note) {
                 let visible = annotation.bounds.intersect(&text_area);
                 if visible.size.width > px(0.) && visible.size.height > px(0.) {
                     annotation.hitbox = Some(
@@ -5007,6 +5105,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
         // dove patch (line gaps): each visible gap's element, across the
         // whole editor and above its hitbox.
         let line_gaps = self.prepaint_line_gaps(&last_layout, &bounds, &input_bounds, window, cx);
+        // dove patch (line margin)
+        let line_margin = self.prepaint_line_margin(&last_layout, &bounds, &input_bounds, current_row.map(|row| (row, ghost_lines_height)), window, cx);
+        // dove patch (line notes): where the note is, for the host's hover.
+        let line_note_bounds = line_annotations.iter().find(|annotation| annotation.note).map(|annotation| annotation.bounds);
 
         // The layout is published here, at the end of prepaint, not in paint.
         // Under GPUI Fast a view drawn again from the last frame around a view
@@ -5058,6 +5160,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     caret_moved || layout.line_height != last_layout.line_height
                 });
             state.last_layout = Some(last_layout.clone());
+            state.line_note_bounds = line_note_bounds; // dove patch (line notes)
             state.last_bounds = Some(bounds);
             state.last_cursor = Some(state.cursor());
             state.set_input_bounds(input_bounds, cx);
@@ -5101,6 +5204,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             ghost_lines,
             ghost_lines_height,
             line_gaps,
+            line_margin,
             caret_glide,
             rising_glyphs,
         }
@@ -5463,16 +5567,18 @@ impl<M: InputModeKind> Element for TextElement<M> {
                                 },
                             );
                         }
-                        window.paint_quad(annotation.background);
-                        let (path, svg) = annotation.icon_svg;
-                        let _ = window.paint_svg(
-                            annotation.icon,
-                            path.into(),
-                            Some(svg),
-                            gpui::TransformationMatrix::default(),
-                            annotation.color,
-                            cx,
-                        );
+                        if !annotation.note {
+                            window.paint_quad(annotation.background);
+                            let (path, svg) = annotation.icon_svg;
+                            let _ = window.paint_svg(
+                                annotation.icon,
+                                path.into(),
+                                Some(svg),
+                                gpui::TransformationMatrix::default(),
+                                annotation.color,
+                                cx,
+                            );
+                        }
                         _ = annotation.text.paint(
                             annotation.text_origin,
                             ANNOTATION_TEXT_HEIGHT,
@@ -5593,6 +5699,10 @@ impl<M: InputModeKind> Element for TextElement<M> {
             self.paint_debug_lane(lane, background, window);
         }
         // dove patch (line gaps): over the gutter and the text.
+        // dove patch (line margin): over the gutter, under the gaps.
+        if let Some(margin) = prepaint.line_margin.as_mut() {
+            window.with_content_mask(Some(gpui::ContentMask { bounds: input_bounds }), |window| margin.paint(window, cx));
+        }
         for element in &mut prepaint.line_gaps {
             element.paint(window, cx);
         }
@@ -5622,8 +5732,9 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     // Paint first line completion text
                     _ = first_line.paint(p, line_height, text_align, None, window, cx);
 
-                    // dove patch (inline hint): "Tab accept" after the
-                    // ghost text, the key in its box.
+                    // dove patch (inline hint): "Tab accept all  Ctrl →
+                    // one word  Esc dismiss · model" after the ghost text,
+                    // each key in its box.
                     if let Some(hint) = self.state.read(cx).extras.inline_completion_hint().cloned() {
                         let run = |len: usize, family: &SharedString, color: Hsla| TextRun {
                             len,
@@ -5633,23 +5744,34 @@ impl<M: InputModeKind> Element for TextElement<M> {
                             underline: None,
                             strikethrough: None,
                         };
-                        let key_run = run(hint.key.len(), &hint.key_font, hint.key_text);
-                        let label_run = run(hint.label.len(), &hint.label_font, hint.label_text);
-                        let key = window.text_system().shape_line(hint.key.clone(), px(10.5), &[key_run], None);
-                        let label = window.text_system().shape_line(hint.label.clone(), px(11.), &[label_run], None);
                         let box_height = px(14.);
                         let top = cursor_row_y + (line_height - box_height) / 2.;
-                        let key_x = p.x + first_line.width + px(10.);
-                        let key_bounds = Bounds::new(point(key_x, top), size(key.width + px(10.), box_height));
-                        let label_x = key_bounds.right() + px(6.);
-                        let cover = Bounds::new(
-                            point(p.x + first_line.width, cursor_row_y),
-                            size(label_x + label.width + px(6.) - (p.x + first_line.width), line_height),
-                        );
-                        window.paint_quad(fill(cover, editor_background));
-                        window.paint_quad(fill(key_bounds, hint.key_background).corner_radii(px(4.)));
-                        _ = key.paint(point(key_x + px(5.), top), box_height, TextAlign::Left, None, window, cx);
-                        _ = label.paint(point(label_x, top), box_height, TextAlign::Left, None, window, cx);
+                        let start = p.x + first_line.width;
+                        let mut x = start + px(10.);
+                        let mut pieces = Vec::new();
+                        let pairs = std::iter::once((hint.key.clone(), hint.label.clone())).chain(hint.more.iter().cloned());
+                        for (key, label) in pairs {
+                            let key_line = window.text_system().shape_line(key.clone(), px(10.5), &[run(key.len(), &hint.key_font, hint.key_text)], None);
+                            let label_line =
+                                window.text_system().shape_line(label.clone(), px(11.), &[run(label.len(), &hint.label_font, hint.label_text)], None);
+                            let key_bounds = Bounds::new(point(x, top), size(key_line.width + px(10.), box_height));
+                            let label_x = key_bounds.right() + px(6.);
+                            x = label_x + label_line.width + px(10.);
+                            pieces.push((key_bounds, key_line, label_x, label_line));
+                        }
+                        let tail = (!hint.tail.is_empty()).then(|| {
+                            window.text_system().shape_line(hint.tail.clone(), px(11.), &[run(hint.tail.len(), &hint.label_font, hint.label_text)], None)
+                        });
+                        let end = x + tail.as_ref().map_or(px(0.), |tail| tail.width + px(6.));
+                        window.paint_quad(fill(Bounds::new(point(start, cursor_row_y), size(end - start, line_height)), editor_background));
+                        for (key_bounds, key_line, label_x, label_line) in pieces {
+                            window.paint_quad(fill(key_bounds, hint.key_background).corner_radii(px(4.)));
+                            _ = key_line.paint(point(key_bounds.left() + px(5.), top), box_height, TextAlign::Left, None, window, cx);
+                            _ = label_line.paint(point(label_x, top), box_height, TextAlign::Left, None, window, cx);
+                        }
+                        if let Some(tail) = tail {
+                            _ = tail.paint(point(x - px(4.), top), box_height, TextAlign::Left, None, window, cx);
+                        }
                     }
                 }
             }

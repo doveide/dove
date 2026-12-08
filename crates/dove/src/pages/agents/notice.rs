@@ -31,6 +31,21 @@ pub(super) struct OpenRequest(pub Option<Entity<AgentSession>>);
 
 impl Global for OpenRequest {}
 
+/// The past task (its chat id) Ctrl K `#` asked the board to reopen; the
+/// board takes it once it has read the project's past tasks.
+#[derive(Default)]
+pub(super) struct OpenPastRequest(pub Option<Arc<str>>);
+
+impl Global for OpenPastRequest {}
+
+/// Show the Agents view with the past task `chat` reopened in its right
+/// column, as clicking its done card does (Ctrl K `#`).
+pub fn open_past(chat: Arc<str>, window: &mut Window, cx: &mut App) {
+    cx.default_global::<OpenPastRequest>().0 = Some(chat);
+    window.dispatch_action(Box::new(ShowAgentsView), cx);
+    cx.refresh_windows();
+}
+
 /// Show the Agents view with `session`'s task open in its right column
 /// (the notice's Open task, the agents panel's "Open in Agents").
 pub fn open_task(session: Entity<AgentSession>, window: &mut Window, cx: &mut App) {
@@ -41,8 +56,10 @@ pub fn open_task(session: Entity<AgentSession>, window: &mut Window, cx: &mut Ap
 
 /// The notice of the newest request waiting on you, drawn over the window
 /// while `away` (any view but the Agents board). `shown`: the task the open
-/// agents panel shows, whose request it answers itself.
-pub fn needs_you_notice(away: bool, shown: Option<EntityId>, cx: &mut App) -> Option<AnyElement> {
+/// agents panel shows, whose request it answers itself. `beside`: how much
+/// of the window's right edge the agents panel (or its rail) takes, which
+/// the notice keeps clear of.
+pub fn needs_you_notice(away: bool, shown: Option<EntityId>, beside: Pixels, cx: &mut App) -> Option<AnyElement> {
     if !away {
         return None;
     }
@@ -52,7 +69,10 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, cx: &mut App) -> Op
         .filter(|task| task.column == Column::NeedsYou && Some(task.session.entity_id()) != shown)
         .find(|task| task.request.as_ref().is_some_and(|request| !dismissed.is_some_and(|dismissed| dismissed.0.contains(&request.id))))?;
     let session = task.session.clone();
-    let approval: Approval = session.read(cx).approval()?.clone();
+    // The request the task summary names (a wait that retries by itself is
+    // none), not merely its first approval.
+    let named = task.request.as_ref()?.id.clone();
+    let approval: Approval = session.read(cx).approvals().find(|approval| approval.id == named)?.clone();
     let t = tokens(cx);
     let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
     let role = match &parts.agent {
@@ -61,16 +81,21 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, cx: &mut App) -> Op
         None => Role::Ai,
     };
     let ask = board::ask(role.label(), &parts);
-    let allow = tasks::option_for(&approval, Answer::Allow).is_some();
-    let deny = tasks::option_for(&approval, Answer::Deny).is_some();
+    // A run's own pause (a server not responding, Ask me, a spend limit)
+    // has its answers in the run, where they say what they do: here only
+    // Open task, never an Allow that silently restarts something.
+    let mine = crate::flow_runs::is_mine(&approval);
+    let allow = !mine && tasks::option_for(&approval, Answer::Allow).is_some();
+    let deny = !mine && tasks::option_for(&approval, Answer::Deny).is_some();
     let request = approval.id.clone();
     let (open, allow_session, deny_session) = (session.clone(), session.clone(), session.clone());
     let (allow_request, deny_request, close_request) = (request.clone(), request.clone(), request.clone());
     Some(
         div()
             .absolute()
-            .right(px(16.))
-            // 43703: 16px in from the right, its bottom 69px above the
+            .right(beside + px(16.))
+            // 43703: 16px in from the right (of the agents panel when it
+            // is beside or over the editor), its bottom 69px above the
             // window's (the status bar and 41px more).
             .bottom(crate::shell::status_bar::HEIGHT + px(41.))
             .child(
@@ -106,6 +131,7 @@ pub fn needs_you_notice(away: bool, shown: Option<EntityId>, cx: &mut App) -> Op
                             )
                             .child(
                                 IconBtn::new("close-notice", IconName::X)
+                                    .name("Dismiss")
                                     .size(18., 16.)
                                     .radius(4.)
                                     .on_click(move |_, _, cx| {

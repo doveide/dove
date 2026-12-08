@@ -32,12 +32,17 @@
 
 pub(crate) mod avatar;
 mod clone;
+pub(crate) mod close_agents;
+mod clone_dialog;
 mod dashboard;
 pub mod instance;
 pub mod model;
+mod new_project;
 mod toasts;
+pub(crate) mod start;
 pub(crate) mod status;
 pub(crate) mod picker;
+pub(crate) mod ui;
 
 use std::{
     collections::HashMap,
@@ -58,13 +63,22 @@ pub(crate) use status::git_dir;
 use crate::{
     actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
     agents::{AgentSession, AgentStore, AgentStoreEvent},
-    chrome::confirm::Confirm,
+    tasks,
     panes::{PaneDeps, build, tests as test_panes},
     project::{NoticeLevel, Project, ProjectEvent},
     settings::Settings,
     theme::{self, ThemeId},
     workspace::{self, Workspace, notify},
 };
+use crate::{
+    actions::ShowFirstRun,
+    first_run::{BringDialog, BringEvent, FirstRun, FirstRunEvent},
+    theme::{tokens, with_alpha},
+};
+use clone_dialog::{CloneDialog, CloneDialogEvent};
+use close_agents::{CloseAgentsDialog, CloseAgentsEvent, Closing, OnClose};
+use new_project::{NewProjectDialog, NewProjectEvent};
+use start::{StartEvent, StartScreen};
 
 actions!(
     dove,
@@ -78,6 +92,13 @@ actions!(
         CloseProject,
         /// A new window with no project open.
         NewWindow,
+        /// Close the dialog the window shows (Clone from GitHub, New
+        /// project, Bring my settings).
+        CloseDialog,
+        /// New project: a name, a place and a starter (Ctrl+Alt+N).
+        NewProject,
+        /// Clone from GitHub: a link, then the clone's progress.
+        CloneFromGitHub,
         /// Show the Nth open project (Alt+N in the project picker).
         ProjectSlot1,
         ProjectSlot2,
@@ -103,6 +124,7 @@ const TOAST_LIFE: Duration = Duration::from_secs(7);
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("shift-space"), ProjectSwitcher, None),
+        KeyBinding::new(secondary!("alt-n"), NewProject, None),
         KeyBinding::new("alt-1", ProjectSlot1, Some(picker::KEY_CONTEXT)),
         KeyBinding::new("alt-2", ProjectSlot2, Some(picker::KEY_CONTEXT)),
         KeyBinding::new("alt-3", ProjectSlot3, Some(picker::KEY_CONTEXT)),
@@ -120,18 +142,6 @@ pub fn init(cx: &mut App) {
 struct Shells(Vec<(AnyWindowHandle, WeakEntity<ProjectShell>)>);
 
 impl Global for Shells {}
-
-/// Set while a background project's workspace is built at launch: it must
-/// not open the first run's welcome over a project nobody looks at.
-struct BuildingInBackground;
-
-impl Global for BuildingInBackground {}
-
-/// Whether the workspace being built belongs to a project restored in the
-/// background (see [`Workspace::new`]).
-pub fn opening_in_background(cx: &App) -> bool {
-    cx.has_global::<BuildingInBackground>()
-}
 
 fn shell_of(window: &Window, cx: &App) -> Option<Entity<ProjectShell>> {
     let handle = window.window_handle();
@@ -203,6 +213,103 @@ pub fn overlays(under_bar: bool, window: &Window, cx: &App) -> Vec<AnyElement> {
     toasts::toasts(&shell, cx).into_iter().collect()
 }
 
+/// The shell showing `workspace` as its current one (its shown project, or
+/// its empty workspace).
+fn shell_showing(workspace: EntityId, cx: &App) -> Option<Entity<ProjectShell>> {
+    cx.try_global::<Shells>()?
+        .0
+        .iter()
+        .filter_map(|(_, shell)| shell.upgrade())
+        .find(|shell| shell.read(cx).current().workspace.entity_id() == workspace)
+}
+
+/// What the window shows in `workspace`'s place, when not its views: the
+/// first launch, or with no project open (or All projects picked) the
+/// start screen.
+pub fn canvas(workspace: EntityId, cx: &App) -> Option<AnyElement> {
+    let shell = shell_showing(workspace, cx)?;
+    let shell = shell.read(cx);
+    if let Some((first_run, _)) = &shell.first_run {
+        return Some(first_run.clone().into_any_element());
+    }
+    (shell.projects.is_empty() || shell.start_shown).then(|| shell.start.clone().into_any_element())
+}
+
+/// What the bars show over `workspace` while the first launch or the start
+/// screen is up.
+pub struct BarState {
+    /// The first launch's project, named on the project chip.
+    pub project: Option<SharedString>,
+    /// The four views can't be used yet.
+    pub views_off: bool,
+    /// The status bar's words ("No project open", "Cloning dove · 62%").
+    pub note: Option<SharedString>,
+}
+
+pub fn bar_state(workspace: EntityId, cx: &App) -> Option<BarState> {
+    let shell = shell_showing(workspace, cx)?;
+    let shell = shell.read(cx);
+    let first_run = shell.first_run.as_ref().map(|(first_run, _)| first_run.read(cx));
+    let blank = shell.projects.is_empty();
+    if first_run.is_none() && !blank {
+        return None;
+    }
+    let project = first_run.and_then(|first_run| first_run.pending()).map(|pending| SharedString::from(start::name_of(&pending.root)));
+    let note = first_run.and_then(|first_run| first_run.status_note(cx)).or_else(|| {
+        shell
+            .clones
+            .first()
+            .map(|job| format!("Cloning {} in the background · {}%", job.name, job.lines().1))
+            .or_else(|| blank.then(|| "No project open".to_string()))
+    });
+    Some(BarState { project, views_off: true, note: note.map(SharedString::from) })
+}
+
+/// The project chip of a project named `name`: its name, letter and tile.
+pub fn chip(name: SharedString, cx: &App) -> (SharedString, SharedString, Hsla) {
+    let t = tokens(cx);
+    let letter: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
+    let color = t.avatars[model::hue(&name, t.avatars.len())];
+    (name, letter, color)
+}
+
+/// What the clone `id` shows: its title, phase, percent, sizes and time
+/// left.
+pub fn clone_lines(id: u64, cx: &App) -> Option<(SharedString, &'static str, u32, Option<String>, Option<String>)> {
+    cx.try_global::<Shells>()?.0.iter().filter_map(|(_, shell)| shell.upgrade()).find_map(|shell| {
+        let job = shell.read(cx).clones.iter().find(|job| job.id == id)?;
+        let (phase, percent, amounts, left) = job.lines();
+        Some((job.title.clone(), phase, percent, amounts, left))
+    })
+}
+
+/// A dialog the window shows over its content. The shell holds it with
+/// the subscription to its events (dropping that unsubscribes).
+enum Modal {
+    Clone(Entity<CloneDialog>),
+    NewProject(Entity<NewProjectDialog>),
+    Bring(Entity<BringDialog>),
+    CloseAgents(Entity<CloseAgentsDialog>),
+}
+
+/// Agents paused by closing their project's window (or the project), by
+/// project: they go on when it opens again.
+#[derive(Default)]
+struct PausedOnClose(Vec<(PathBuf, WeakEntity<AgentSession>)>);
+
+impl Global for PausedOnClose {}
+
+/// A toast at the bottom of the window.
+enum Notice {
+    /// "Removed sp-site from recent. The folder is still there." and Undo.
+    Removed { removed: model::Removed, born: Instant },
+    /// The folder is open in another window: Stay here or Switch to it.
+    OpenElsewhere { root: PathBuf, window: AnyWindowHandle },
+}
+
+/// How long "Removed from recent" offers Undo.
+const UNDO_LIFE: Duration = Duration::from_secs(8);
+
 /// Open `path` as a project of the window (or show it when it is open).
 pub fn open_project(path: PathBuf, window: &mut Window, cx: &mut App) {
     match shell_of(window, cx) {
@@ -218,8 +325,12 @@ pub fn open_project(path: PathBuf, window: &mut Window, cx: &mut App) {
 /// The open projects and the shown one at launch: the stored ones, the
 /// folder given on the command line (`explicit`), and settings from before
 /// projects existed migrated (once, the recent projects are seeded from the
-/// layout files of the folders opened before).
+/// layout files of the folders opened before). The very first launch opens
+/// no project (the first launch picks one) unless one is given.
 pub fn launch_set(settings: &mut Settings, explicit: Option<PathBuf>, fallback: PathBuf) -> OpenSet {
+    if !settings.first_run_done && explicit.is_none() {
+        return OpenSet::empty();
+    }
     let now = status::now_secs();
     let last = settings.last_folder.clone();
     model::migrate(&mut settings.projects, last.as_deref(), now, || {
@@ -334,6 +445,19 @@ pub struct ProjectShell {
     unseen: HashMap<String, usize>,
     toasts: Vec<Toast>,
     clones: Vec<clone::CloneJob>,
+    /// The first launch, while it shows.
+    first_run: Option<(Entity<FirstRun>, Subscription)>,
+    /// The start screen: with no project open, or All projects picked.
+    start: Entity<StartScreen>,
+    start_shown: bool,
+    modal: Option<(Modal, Subscription)>,
+    /// The close asked about the agents and was answered: the window goes.
+    close_answered: bool,
+    notice: Option<Notice>,
+    /// Projects pinned to the top of the start screen.
+    pinned: Vec<PathBuf>,
+    /// The folder being dragged over the window.
+    drop_target: Option<PathBuf>,
     refresh_task: Option<Task<()>>,
     _tick: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -350,18 +474,17 @@ impl ProjectShell {
         if let Some(root) = set.active_root() {
             built[shown_ix] = Some(Self::build(root.to_path_buf(), window, cx));
         }
-        cx.set_global(BuildingInBackground);
         for (ix, root) in set.roots().iter().enumerate() {
             if ix != shown_ix {
                 built[ix] = Some(Self::build(root.clone(), window, cx));
             }
         }
-        cx.remove_global::<BuildingInBackground>();
         let projects: Vec<OpenProject> = built.into_iter().flatten().collect();
         // No project open: the empty window.
         let blank = set.is_empty().then(|| Self::build_blank(window, cx));
 
         let dashboard = cx.new(|cx| dashboard::Dashboard::new(weak.clone(), window, cx));
+        let start = cx.new(|cx| StartScreen::new(window, cx));
         let store = AgentStore::global(cx);
         let builds = build::builds(cx);
         let tests = test_panes::store(cx);
@@ -385,6 +508,7 @@ impl ProjectShell {
                     cx.global_mut::<Shells>().0.retain(|(_, shell)| shell.entity_id() != id);
                 }
             }),
+            cx.subscribe_in(&start, window, |this, _, event: &StartEvent, window, cx| this.start_event(event, window, cx)),
         ];
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -392,6 +516,10 @@ impl ProjectShell {
                 let alive = this.update(cx, |this, cx| {
                     let before = this.toasts.len();
                     this.toasts.retain(|toast| toast.born.elapsed() < TOAST_LIFE);
+                    if matches!(&this.notice, Some(Notice::Removed { born, .. }) if born.elapsed() >= UNDO_LIFE) {
+                        this.notice = None;
+                        cx.notify();
+                    }
                     let watching = this.dashboard_shown || this.picker_shown(cx);
                     let running = this.statuses.iter().any(|status| status.running > 0);
                     // The picker and All projects read "closed 2d ago":
@@ -409,6 +537,8 @@ impl ProjectShell {
         });
 
         let handle = window.window_handle();
+        // The first window dove opens shows the first launch until it is done.
+        let first_window = cx.try_global::<Shells>().is_none_or(|shells| shells.0.iter().all(|(_, shell)| shell.upgrade().is_none()));
         cx.default_global::<Shells>().0.push((handle, weak.clone()));
         let mut this = Self {
             weak,
@@ -425,6 +555,14 @@ impl ProjectShell {
             unseen: HashMap::new(),
             toasts: Vec::new(),
             clones: Vec::new(),
+            first_run: None,
+            start,
+            start_shown: false,
+            modal: None,
+            close_answered: false,
+            notice: None,
+            pinned: stored.pinned,
+            drop_target: None,
             refresh_task: None,
             _tick: tick,
             _subscriptions: subscriptions,
@@ -437,12 +575,21 @@ impl ProjectShell {
         }
         this.set_title(window, cx);
         this.refresh(cx);
+        this.refresh_start(cx);
+        // The very first launch opens on the welcome.
+        if first_window && !Settings::load().first_run_done {
+            this.show_first_run(window, cx);
+        }
         this.save(cx);
+        // The window's ×, Alt+F4, the taskbar: agents at work ask first.
+        let shell = this.weak.clone();
+        window.on_window_should_close(cx, move |window, cx| shell.update(cx, |this, cx| this.may_close(window, cx)).unwrap_or(true));
         this
     }
 
     /// A workspace for `root`, followed for its folder and git state.
     fn build(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> OpenProject {
+        resume_paused(&root, cx);
         let workspace = cx.new(|cx| Workspace::new(root, window, cx));
         let project = workspace.read(cx).project().clone();
         let subscriptions = vec![
@@ -525,6 +672,7 @@ impl ProjectShell {
                 stored.last_folder = Some(root.to_path_buf());
             }
         }
+        stored.projects.pinned = self.pinned.clone();
         stored.projects.recent = merge_recent(&stored.projects.recent, &self.recent);
         stored.projects.view = self.view;
         if let Err(err) = stored.save() {
@@ -659,7 +807,7 @@ impl ProjectShell {
 
     /// Show open project `ix` (leaving All projects).
     pub fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.projects.len() || (ix == self.set.active() && !self.dashboard_shown) {
+        if ix >= self.projects.len() || (ix == self.set.active() && !self.dashboard_shown && !self.start_shown) {
             return;
         }
         self.shown_workspace()
@@ -673,12 +821,14 @@ impl ProjectShell {
     /// up to date and give it focus.
     fn shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dashboard_shown = false;
+        self.start_shown = false;
         let Some(root) = self.set.active_root().map(Path::to_path_buf) else {
             return;
         };
         self.unseen.remove(&key(&root));
         self.toasts.retain(|toast| !model::same_path(&toast.root, &root));
         self.touch(&root);
+        self.refresh_start(cx);
         self.install_deps(cx);
         self.shown_workspace()
             .clone()
@@ -704,8 +854,18 @@ impl ProjectShell {
             }
             workspace::dunce_canonical(&path)
         };
+        // During the first launch, a folder is its project, opened at the end.
+        if let Some((first_run, _)) = &self.first_run {
+            first_run.update(cx, |first_run, cx| first_run.chose(root, None, cx));
+            return;
+        }
         if let Some(ix) = self.set.position(&root) {
             self.activate(ix, window, cx);
+            return;
+        }
+        if let Some(elsewhere) = self.open_elsewhere(&root, window, cx) {
+            self.notice = Some(Notice::OpenElsewhere { root, window: elsewhere });
+            cx.notify();
             return;
         }
         self.shown_workspace()
@@ -721,7 +881,7 @@ impl ProjectShell {
 
     /// Close open project `ix`: its blocks go (its layout is saved); its
     /// agents keep running. Closing the last one leaves the window with no
-    /// project; while agents work in it, it asks first and stops them.
+    /// project; while agents work in it, it asks first what they do.
     pub fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.projects.len() {
             return;
@@ -729,53 +889,100 @@ impl ProjectShell {
         if self.projects.len() == 1 {
             let root = self.set.roots()[ix].clone();
             let running = running_agents(&root, cx);
-            if !running.is_empty() {
-                self.confirm_close_last(root, running, window, cx);
+            if !running.is_empty() && !self.ask_close(Some(root), running, window, cx) {
                 return;
             }
         }
         self.close_now(ix, window, cx);
     }
 
-    /// The last project has agents at work: Stop and Close stops them,
-    /// then closes it.
-    fn confirm_close_last(
-        &mut self,
-        root: PathBuf,
-        running: Vec<Entity<AgentSession>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let name = self.shown_project().read(cx).name();
-        let (title, detail) = match running.as_slice() {
-            [one] => (
-                format!("Stop {} and close {name}?", one.read(cx).info().name),
-                "It is still working. With no project open, nothing in this window shows it.",
-            ),
-            many => (
-                format!("Stop {} agents and close {name}?", many.len()),
-                "They are still working. With no project open, nothing in this window shows them.",
-            ),
-        };
-        let answer = Confirm::new(title)
-            .detail(detail)
-            .danger("Stop and Close")
-            .cancel("Cancel")
-            .ask(window, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            if answer.await != Some(0) {
-                return;
+    /// Whether the window may close now. The last window closing while
+    /// agents work in its projects asks what they do (unless an answer was
+    /// kept), and closes itself once answered.
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.close_answered {
+            return true;
+        }
+        // Another window keeps Dove, and so the agents, running.
+        let here = window.window_handle();
+        if cx.try_global::<Shells>().is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some())) {
+            return true;
+        }
+        let running: Vec<Entity<AgentSession>> = self.set.roots().iter().flat_map(|root| running_agents(root, cx)).collect();
+        running.is_empty() || self.ask_close(None, running, window, cx)
+    }
+
+    /// Agents work in what is closing (the project `root`, or the window):
+    /// the kept answer applies at once (`true`: close now), or the dialog
+    /// asks (`false`), closing once answered.
+    fn ask_close(&mut self, root: Option<PathBuf>, running: Vec<Entity<AgentSession>>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let closing = if root.is_some() { Closing::Project } else { Closing::Window };
+        // Closing a project leaves the window: agents may always go on.
+        let keep_possible = closing == Closing::Project || (cfg!(target_os = "macos") && self.persist) || crate::notify::tray::possible(self.persist);
+        if let Some(answer) = OnClose::remembered().filter(|answer| *answer != OnClose::Keep || keep_possible) {
+            self.agents_on_close(answer, closing, &running, cx);
+            return true;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for session in &running {
+            let cwd = session.read(cx).cwd().to_path_buf();
+            if let Some(root) = self.set.roots().iter().find(|root| model::contains(root, &cwd)) {
+                let name = start::name_of(root);
+                if !names.contains(&name) {
+                    names.push(name);
+                }
             }
-            let _ = this.update_in(cx, |this, window, cx| {
-                for session in &running {
+        }
+        let name = match names.as_slice() {
+            [one] => one.clone(),
+            _ => self.shown_project().read(cx).name().to_string(),
+        };
+        let dialog = cx.new(|_| CloseAgentsDialog::new(name.into(), running.len(), closing, keep_possible));
+        let events = cx.subscribe_in(&dialog, window, move |this, _, event: &CloseAgentsEvent, window, cx| match event {
+            CloseAgentsEvent::Cancel => this.close_modal(window, cx),
+            CloseAgentsEvent::Close(answer) => {
+                this.close_modal(window, cx);
+                this.agents_on_close(*answer, closing, &running, cx);
+                match &root {
+                    Some(root) => {
+                        if let Some(ix) = this.set.position(root) {
+                            this.close_now(ix, window, cx);
+                        }
+                    }
+                    None => {
+                        this.close_answered = true;
+                        window.remove_window();
+                    }
+                }
+            }
+        });
+        self.modal = Some((Modal::CloseAgents(dialog), events));
+        cx.notify();
+        false
+    }
+
+    /// Do with `running` what the close was told.
+    fn agents_on_close(&self, answer: OnClose, closing: Closing, running: &[Entity<AgentSession>], cx: &mut Context<Self>) {
+        if closing == Closing::Window && matches!(answer, OnClose::Keep | OnClose::Pause) {
+            crate::notify::tray::keep_on_close(cx);
+        }
+        match answer {
+            OnClose::Keep => {}
+            OnClose::Pause => {
+                for session in running {
+                    tasks::pause(session, None, cx);
+                    let cwd = session.read(cx).cwd().to_path_buf();
+                    if let Some(root) = self.set.roots().iter().find(|root| model::contains(root, &cwd)) {
+                        cx.default_global::<PausedOnClose>().0.push((root.clone(), session.downgrade()));
+                    }
+                }
+            }
+            OnClose::Stop => {
+                for session in running {
                     session.update(cx, |session, cx| session.cancel(cx));
                 }
-                if let Some(ix) = this.set.position(&root) {
-                    this.close_now(ix, window, cx);
-                }
-            });
-        })
-        .detach();
+            }
+        }
     }
 
     fn close_now(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -797,6 +1004,7 @@ impl ProjectShell {
             self.set_title(window, cx);
             self.save(cx);
             self.refresh(cx);
+            self.refresh_start(cx);
         } else if closing_shown && !self.dashboard_shown {
             self.shown(window, cx);
         } else {
@@ -923,51 +1131,424 @@ impl ProjectShell {
         window.on_next_frame(move |window, cx| window.dispatch_action(action, cx));
     }
 
-    /// Clone `url` into a folder the user picks, then open it.
-    pub fn clone_repository(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = model::repo_name(&url) else {
-            notify(window, cx, NoticeLevel::Error, format!("Can't tell the repository's name from {url}"));
-            return;
-        };
-        let paths = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(format!("Clone {name} into").into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else {
-                return;
-            };
-            let Some(parent) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = this.update_in(cx, |this, window, cx| {
-                let dest = parent.join(&name);
-                if dest.exists() && std::fs::read_dir(&dest).is_ok_and(|mut entries| entries.next().is_some()) {
-                    notify(window, cx, NoticeLevel::Error, format!("{} already exists and isn't empty", dest.display()));
-                    return;
+    /// The window where `root` is open, when it isn't this one.
+    fn open_elsewhere(&self, root: &Path, window: &Window, cx: &App) -> Option<AnyWindowHandle> {
+        let here = window.window_handle();
+        cx.try_global::<Shells>()?
+            .0
+            .iter()
+            .filter(|(handle, _)| *handle != here)
+            .find_map(|(handle, shell)| shell.upgrade()?.read(cx).set.position(root).map(|_| *handle))
+    }
+
+    /// Bring the window where `root` is open to the front, showing it.
+    fn switch_to(&mut self, root: PathBuf, handle: AnyWindowHandle, cx: &mut Context<Self>) {
+        self.notice = None;
+        cx.notify();
+        cx.defer(move |cx| {
+            let shell = cx.try_global::<Shells>().and_then(|shells| shells.0.iter().find(|(known, _)| *known == handle).and_then(|(_, shell)| shell.upgrade()));
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                if let Some(shell) = shell {
+                    shell.update(cx, |shell, cx| {
+                        if let Some(ix) = shell.set.position(&root) {
+                            shell.activate(ix, window, cx);
+                        }
+                    });
                 }
-                let job = clone::CloneJob::start(url, dest, window, cx);
-                this.clones.push(job);
-                cx.notify();
+            });
+        });
+    }
+
+    // The first launch, the start screen and the dialogs.
+
+    /// Show the first launch (the very first one, or Help › Welcome).
+    pub fn show_first_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.first_run.is_some() {
+            return;
+        }
+        let first_run = cx.new(|cx| FirstRun::new(window, cx));
+        let events = cx.subscribe_in(&first_run, window, |this, _, event: &FirstRunEvent, window, cx| match event {
+            FirstRunEvent::PickFolder => this.pick_folder(window, cx),
+            FirstRunEvent::Clone => this.show_clone(None, window, cx),
+            FirstRunEvent::NewProject => this.show_new_project(window, cx),
+            FirstRunEvent::Bring => this.show_bring(window, cx),
+            FirstRunEvent::Finish { open } => this.finish_first_run(*open, window, cx),
+        });
+        let focus = first_run.focus_handle(cx);
+        self.first_run = Some((first_run, events));
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        self.redraw_bars(cx);
+    }
+
+    /// The first launch ended: it doesn't show again; its project opens
+    /// (with its README), or opens when its clone is done.
+    fn finish_first_run(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((first_run, _)) = self.first_run.take() else { return };
+        let mut settings = Settings::load();
+        settings.first_run_done = true;
+        if let Err(err) = settings.save() {
+            log::warn!("could not save settings: {err:#}");
+        }
+        let pending = first_run.read(cx).pending().cloned().filter(|_| open);
+        if let Some(pending) = pending {
+            // Its Agents panel greets with what was set up.
+            crate::panes::agents_panel::first_chat::welcome(workspace::dunce_canonical(&pending.root), cx);
+            match pending.clone.and_then(|id| self.clones.iter_mut().find(|job| job.id == id)) {
+                Some(job) => job.open_when_done = true,
+                None => {
+                    self.open(pending.root.clone(), window, cx);
+                    self.open_readme(&pending.root, window, cx);
+                }
+            }
+        }
+        self.shown_workspace().clone().update(cx, |workspace, cx| workspace.activate(window, cx));
+        self.redraw_bars(cx);
+    }
+
+    /// Open the project's README in its Code view, as the first launch
+    /// lands.
+    fn open_readme(&mut self, root: &Path, window: &mut Window, _: &mut Context<Self>) {
+        let readme = std::fs::read_dir(root).ok().and_then(|entries| {
+            entries.flatten().map(|entry| entry.path()).find(|path| path.is_file() && path.file_name().is_some_and(|name| name.to_string_lossy().to_lowercase().starts_with("readme")))
+        });
+        if let Some(readme) = readme {
+            let workspace = self.shown_workspace().clone();
+            window.on_next_frame(move |window, cx| workspace.update(cx, |workspace, cx| workspace.open_file(readme, window, cx)));
+        }
+    }
+
+    fn redraw_bars(&mut self, cx: &mut Context<Self>) {
+        self.shown_workspace().update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// The start screen's list, from the recent projects and the pins.
+    fn refresh_start(&mut self, cx: &mut Context<Self>) {
+        let rows = model::start_rows(&self.recent, &self.pinned);
+        self.start.update(cx, |start, cx| start.set_rows(rows, cx));
+    }
+
+    /// All projects: the start screen in the shown project's place.
+    pub fn show_start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dashboard_shown {
+            let ix = self.set.active();
+            self.activate(ix, window, cx);
+        }
+        self.start_shown = true;
+        self.refresh_start(cx);
+        let focus = self.start.focus_handle(cx);
+        focus.focus(window, cx);
+        self.redraw_bars(cx);
+    }
+
+    fn start_event(&mut self, event: &StartEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            StartEvent::Open(path) => self.open(path.clone(), window, cx),
+            StartEvent::NewWindow(path) => self.open_in_new_window(path.clone(), window, cx),
+            StartEvent::Locate(path) => self.locate(path.clone(), window, cx),
+            StartEvent::Remove(path) => self.remove_recent(path, cx),
+            StartEvent::TogglePin(path) => {
+                model::toggle_pin(&mut self.pinned, path);
+                self.save(cx);
+                self.refresh_start(cx);
+            }
+            StartEvent::PickFolder => self.pick_folder(window, cx),
+            StartEvent::Clone => self.show_clone(None, window, cx),
+            StartEvent::NewProject => self.show_new_project(window, cx),
+            StartEvent::Bring => self.show_bring(window, cx),
+        }
+    }
+
+    /// Remove from recent (the folder stays); Undo for a few seconds.
+    fn remove_recent(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let mut ours = ProjectsSettings { recent: std::mem::take(&mut self.recent), pinned: std::mem::take(&mut self.pinned), ..ProjectsSettings::default() };
+        let removed = model::remove_recent(&mut ours, path);
+        (self.recent, self.pinned) = (ours.recent, ours.pinned);
+        // Settings keep every window's recent projects: take it out there
+        // too, or the next save brings it back.
+        let mut stored = Settings::load();
+        model::remove_recent(&mut stored.projects, path);
+        if let Err(err) = stored.save() {
+            log::warn!("could not save settings: {err:#}");
+        }
+        self.notice = Some(Notice::Removed { removed, born: Instant::now() });
+        self.refresh_start(cx);
+        self.refresh(cx);
+    }
+
+    fn undo_remove(&mut self, cx: &mut Context<Self>) {
+        let Some(Notice::Removed { removed, .. }) = self.notice.take() else { return };
+        let mut ours = ProjectsSettings { recent: std::mem::take(&mut self.recent), pinned: std::mem::take(&mut self.pinned), ..ProjectsSettings::default() };
+        model::restore_recent(&mut ours, &removed);
+        (self.recent, self.pinned) = (ours.recent, ours.pinned);
+        self.save(cx);
+        self.refresh_start(cx);
+        self.refresh(cx);
+    }
+
+    /// A recent project's folder moved: pick where it is now; it takes the
+    /// old one's place (and pin).
+    fn locate(&mut self, old: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(format!("Where is {} now?", start::name_of(&old)).into()) });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else { return };
+            let Some(new) = paths.into_iter().next() else { return };
+            let _ = this.update(cx, |this, cx| {
+                let new = workspace::dunce_canonical(&new);
+                if let Some(project) = this.recent.iter_mut().find(|project| model::same_path(&project.path, &old)) {
+                    project.path = new.clone();
+                }
+                if let Some(pin) = this.pinned.iter_mut().find(|pin| model::same_path(pin, &old)) {
+                    *pin = new;
+                }
+                let mut stored = Settings::load();
+                model::remove_recent(&mut stored.projects, &old);
+                if let Err(err) = stored.save() {
+                    log::warn!("could not save settings: {err:#}");
+                }
+                this.save(cx);
+                this.refresh_start(cx);
                 this.refresh(cx);
             });
         })
         .detach();
     }
 
-    /// A clone ended: open it, or say why it failed.
-    fn clone_finished(&mut self, id: u64, result: Result<PathBuf, String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.clones.retain(|job| job.id != id);
+    /// Clone from GitHub, its link filled in when given.
+    pub fn show_clone(&mut self, url: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let first_launch = self.first_run.as_ref().is_some_and(|(first_run, _)| first_run.read(cx).pending().is_none());
+        let dialog = cx.new(|cx| CloneDialog::new(url, first_launch, window, cx));
+        let events = cx.subscribe_in(&dialog, window, |this, dialog, event: &CloneDialogEvent, window, cx| match event {
+            CloneDialogEvent::Clone { url, dest, full } => {
+                let mut job = clone::CloneJob::start(url.clone(), dest.clone(), *full, window, cx);
+                let id = job.id;
+                if let Some((first_run, _)) = &this.first_run {
+                    job.open_when_done = false;
+                    let dest = dest.clone();
+                    first_run.update(cx, |first_run, cx| first_run.chose(dest, Some(id), cx));
+                }
+                this.clones.push(job);
+                dialog.update(cx, |dialog, cx| {
+                    dialog.job = Some(id);
+                    cx.notify();
+                });
+                this.refresh(cx);
+            }
+            CloneDialogEvent::Cancel(id) => {
+                if let Some(job) = this.clones.iter().find(|job| job.id == *id) {
+                    job.cancel();
+                }
+            }
+            CloneDialogEvent::Close => this.close_modal(window, cx),
+            CloneDialogEvent::SignIn => this.sign_in_github(window, cx),
+        });
+        self.modal = Some((Modal::Clone(dialog), events));
+        cx.notify();
+    }
+
+    /// "Sign git in with gh auth login": a terminal running it, in the shown
+    /// project's Terminal, or a console window with no project open.
+    fn sign_in_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.projects.is_empty() {
+            window.dispatch_action(Box::new(crate::actions::SignInToGitHub), cx);
+            return;
+        }
+        let Some((program, args)) = crate::github::login_command() else { return };
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/c", "start", "GitHub sign-in", "cmd", "/k"]).arg(&program).args(&args);
+            command
+        } else if cfg!(target_os = "macos") {
+            let mut command = std::process::Command::new("open");
+            command.args(["-a", "Terminal"]).arg(&program).args(["--args"]).args(&args);
+            command
+        } else {
+            let mut command = std::process::Command::new("x-terminal-emulator");
+            command.arg("-e").arg(&program).args(&args);
+            command
+        };
+        if let Err(err) = command.spawn() {
+            notify(window, cx, NoticeLevel::Error, format!("Couldn't open a terminal: {err}"));
+        }
+    }
+
+    pub fn show_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| NewProjectDialog::new(window, cx));
+        let events = cx.subscribe_in(&dialog, window, |this, dialog, event: &NewProjectEvent, window, cx| match event {
+            NewProjectEvent::Close => this.close_modal(window, cx),
+            NewProjectEvent::Create { name, parent, starter, git } => {
+                let (name, parent, starter, git) = (name.clone(), parent.clone(), *starter, *git);
+                let made = cx.background_executor().spawn(async move { new_project::create(&name, &parent, starter, git) });
+                let dialog = dialog.downgrade();
+                cx.spawn_in(window, async move |this, cx| {
+                    let made = made.await;
+                    let _ = this.update_in(cx, |this, window, cx| match made {
+                        Ok(root) => {
+                            this.close_modal(window, cx);
+                            this.open(root, window, cx);
+                        }
+                        Err(problem) => {
+                            let _ = dialog.update(cx, |dialog, cx| {
+                                dialog.busy = false;
+                                dialog.problem = Some(problem);
+                                cx.notify();
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+        });
+        self.modal = Some((Modal::NewProject(dialog), events));
+        cx.notify();
+    }
+
+    pub fn show_bring(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|_| BringDialog::new());
+        let events = cx.subscribe_in(&dialog, window, |this, _, event: &BringEvent, window, cx| match event {
+            BringEvent::Close => this.close_modal(window, cx),
+        });
+        self.modal = Some((Modal::Bring(dialog), events));
+        cx.notify();
+    }
+
+    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal = None;
+        let focus = match &self.first_run {
+            Some((first_run, _)) => first_run.focus_handle(cx),
+            None => self.shown_workspace().focus_handle(cx),
+        };
+        focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// A clone moved on: redraw what shows it.
+    fn redraw_clone(&mut self, cx: &mut Context<Self>) {
+        if let Some((Modal::Clone(dialog), _)) = &self.modal {
+            dialog.update(cx, |_, cx| cx.notify());
+        }
+        if let Some((first_run, _)) = &self.first_run {
+            first_run.update(cx, |_, cx| cx.notify());
+        }
+        self.redraw_bars(cx);
+    }
+
+    /// A clone ended: open it (or hand it to the first launch), or show
+    /// what git said in its dialog.
+    fn clone_finished(&mut self, id: u64, result: Result<PathBuf, clone::CloneError>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.clones.iter().position(|job| job.id == id) else { return };
+        let job = self.clones.remove(ix);
+        if let Some((first_run, _)) = &self.first_run {
+            first_run.update(cx, |first_run, cx| first_run.clone_ended(id, result.is_ok(), cx));
+        }
+        let dialog = match &self.modal {
+            Some((Modal::Clone(dialog), _)) if dialog.read(cx).job == Some(id) => Some(dialog.clone()),
+            _ => None,
+        };
         match result {
             Ok(dest) => {
-                notify(window, cx, NoticeLevel::Success, format!("Cloned into {}", dest.display()));
-                self.open(dest, window, cx);
+                if dialog.is_some() {
+                    self.close_modal(window, cx);
+                }
+                if job.open_when_done {
+                    notify(window, cx, NoticeLevel::Success, format!("Cloned into {}", dest.display()));
+                    self.open(dest.clone(), window, cx);
+                    self.open_readme(&dest, window, cx);
+                }
             }
-            Err(error) => notify(window, cx, NoticeLevel::Error, error),
+            // Cancelled: git said nothing.
+            Err(error) if error.said.is_empty() => {
+                if let Some(dialog) = dialog {
+                    dialog.update(cx, |dialog, cx| {
+                        dialog.job = None;
+                        cx.notify();
+                    });
+                }
+            }
+            Err(error) => match dialog {
+                Some(dialog) => dialog.update(cx, |dialog, cx| dialog.failed(error, cx)),
+                None => {
+                    // The dialog was put away: bring it back with what git said.
+                    self.show_clone(Some(job.url.clone()), window, cx);
+                    if let Some((Modal::Clone(dialog), _)) = &self.modal {
+                        dialog.update(cx, |dialog, cx| dialog.failed(error, cx));
+                    }
+                }
+            },
         }
         self.refresh(cx);
+        self.redraw_bars(cx);
+    }
+
+    /// A folder dropped on the window opens (or becomes the first launch's
+    /// project). Files are left to what they were dropped on.
+    fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_target = None;
+        if let Some(folder) = paths.paths().iter().find(|path| path.is_dir()).cloned() {
+            self.open(folder, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_drop(&self, cx: &App) -> Option<AnyElement> {
+        let folder = self.drop_target.as_ref().filter(|_| cx.has_active_drag())?;
+        let t = tokens(cx);
+        let name = start::name_of(folder);
+        let git = if status::git_dir(folder).is_some() { "has git" } else { "no git yet" };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .p(px(16.))
+                .bg(t.panel_bg.opacity(0.92))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.))
+                        .rounded(px(12.))
+                        .bg(with_alpha(t.blue, 0x0f))
+                        .border(px(1.5))
+                        .border_dashed()
+                        .border_color(t.blue)
+                        .child(ui::tile(44., 8., with_alpha(t.blue, 0x2e), gpui_kit::component::Icon::new(gpui_kit::assets::IconName::FolderOpen).size(px(14.)).text_color(t.blue)))
+                        .child(div().text_size(px(16.)).line_height(px(19.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Drop to open {name}")))
+                        .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("{} · {git}", folder.display()))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = tokens(cx);
+        let toast = match self.notice.as_ref()? {
+            Notice::Removed { removed, .. } => ui::toast("projects-removed", gpui_kit::assets::IconName::Check, t.green, format!("Removed {} from recent. The folder is still there.", start::name_of(&removed.path)), None, &t)
+                .child(ui::outline_btn("projects-undo", "Undo", None, &t).on_click(cx.listener(|this, _, _, cx| this.undo_remove(cx)))),
+            Notice::OpenElsewhere { root, window } => {
+                let (root, handle) = (root.clone(), *window);
+                ui::toast(
+                    "projects-elsewhere",
+                    gpui_kit::assets::IconName::Columns2,
+                    t.text_secondary,
+                    format!("{} is already open in another window", start::name_of(&root)),
+                    Some("Opening it twice would let two windows edit the same files.".into()),
+                    &t,
+                )
+                .pt(px(10.))
+                .pb(px(10.))
+                .child(div().w(px(20.)))
+                .child(ui::outline_btn("projects-stay", "Stay here", None, &t).on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    cx.notify();
+                })))
+                .child(ui::light_btn("projects-switch", "Switch to it", None, &t).on_click(cx.listener(move |this, _, _, cx| this.switch_to(root.clone(), handle, cx))))
+            }
+        };
+        Some(div().absolute().left_0().right_0().bottom(px(48.)).flex().justify_center().child(toast).into_any_element())
     }
 
     fn slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -976,6 +1557,16 @@ impl ProjectShell {
             popups.update(cx, |popups, cx| popups.close(window, cx));
             self.activate(slot, window, cx);
         }
+    }
+}
+
+/// `root` opens again: the agents its close paused go on.
+fn resume_paused(root: &Path, cx: &mut App) {
+    let Some(paused) = cx.try_global::<PausedOnClose>().filter(|paused| !paused.0.is_empty()) else { return };
+    let (now, later): (Vec<_>, Vec<_>) = paused.0.iter().cloned().partition(|(known, _)| model::same_path(known, root));
+    cx.global_mut::<PausedOnClose>().0 = later;
+    for session in now.into_iter().filter_map(|(_, session)| session.upgrade()) {
+        tasks::resume(&session, None, cx);
     }
 }
 
@@ -1019,6 +1610,41 @@ impl Render for ProjectShell {
         } else {
             self.shown_workspace().clone().into_any_element()
         };
+        if self.drop_target.is_some() && !cx.has_active_drag() {
+            self.drop_target = None;
+        }
+        let status_bar = self.shown_workspace().read(cx).status_bar_shown();
+        let content_layer = |child: AnyElement| {
+            div()
+                .absolute()
+                .top(crate::shell::top_bar::HEIGHT + px(1.))
+                .bottom(if status_bar { crate::shell::status_bar::HEIGHT + px(1.) } else { px(0.) })
+                .left_0()
+                .right_0()
+                .child(child)
+        };
+        let modal = self.modal.as_ref().map(|(modal, _)| {
+            let view: AnyElement = match modal {
+                Modal::Clone(dialog) => dialog.clone().into_any_element(),
+                Modal::NewProject(dialog) => dialog.clone().into_any_element(),
+                Modal::Bring(dialog) => dialog.clone().into_any_element(),
+                Modal::CloseAgents(dialog) => dialog.clone().into_any_element(),
+            };
+            let this = cx.entity().downgrade();
+            content_layer(
+                ui::scrim("projects-scrim", view, move |window, cx| {
+                    let _ = this.update(cx, |this, cx| this.close_modal(window, cx));
+                })
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                        cx.stop_propagation();
+                        this.close_modal(window, cx);
+                    }
+                }))
+                .into_any_element(),
+            )
+        });
+        let drop = self.render_drop(cx).map(content_layer);
         div()
             .id("dove-projects")
             .relative()
@@ -1026,7 +1652,23 @@ impl Render for ProjectShell {
             .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_picker(window, cx)))
             .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
-            .on_action(|_: &CloseWindow, window, _| window.remove_window())
+            .on_action(cx.listener(|this, _: &CloseDialog, window, cx| this.close_modal(window, cx)))
+            .on_action(cx.listener(|this, _: &NewProject, window, cx| this.show_new_project(window, cx)))
+            .on_action(cx.listener(|this, _: &CloneFromGitHub, window, cx| this.show_clone(None, window, cx)))
+            .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| this.show_first_run(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                if this.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let folder = event.drag(cx).paths().iter().find(|path| path.is_dir()).cloned();
+                if this.drop_target != folder {
+                    this.drop_target = folder;
+                    cx.notify();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| this.dropped(paths, window, cx)))
             // Close reaches the window only when no pane group took it: no
             // pane has focus. With no pane left, Cmd+W closes the window on
             // macOS, as in other Mac apps.
@@ -1065,5 +1707,8 @@ impl Render for ProjectShell {
                 }))
             })
             .child(shown)
+            .children(drop)
+            .children(modal)
+            .children(self.render_notice(cx))
     }
 }

@@ -358,11 +358,12 @@ impl FilePanel {
             MenuItem::separator(),
             self.refactor_item(found, cx),
             MenuItem::new("Format Selection")
-                .kbd("Ctrl K Ctrl F")
+                .kbd(crate::palette::keys_for(&super::FormatSelection, cx).unwrap_or_default())
                 .disabled(!self.lsp.as_ref().is_some_and(|lsp| lsp.has_range_formatting(cx)) || !capabilities.is_editable())
                 .on_select(|window, cx| window.dispatch_action(Box::new(super::FormatSelection), cx)),
             MenuItem::new("Comment Lines")
-                .kbd("Ctrl /")
+                // Ctrl K Ctrl C: Ctrl / shows the keys.
+                .kbd(crate::palette::keys_for(&super::ToggleLineComment, cx).unwrap_or_default())
                 .disabled(!comment || !capabilities.is_editable())
                 .on_select(self.on_pane(|this, window, cx| this.toggle_line_comments(window, cx), cx)),
             MenuItem::separator(),
@@ -591,12 +592,12 @@ impl FilePanel {
             items.push(MenuItem::header(format!("{} · {}", blame.author, blame.when), Some(blame.summary.clone().into())));
         }
         let path = self.path.clone();
-        let history_path = path.clone();
+        let history_line = line;
         let line = line as u32 + 1;
         items.push(
             MenuItem::new("Show line history")
                 .disabled(!tracked)
-                .on_select(move |window, cx| crate::pages::changes::show_history(&history_path, Some(line), window, cx)),
+                .on_select(self.on_pane(move |this, _, cx| this.open_line_history(history_line, cx), cx)),
         );
         items.push(
             MenuItem::new("Open in Changes")
@@ -746,12 +747,11 @@ impl FilePanel {
         } else if let Some(blame) = &found.blame {
             items.push(MenuItem::header(format!("{} · {}", blame.author, blame.when), Some(blame.summary.clone().into())));
         }
-        let path = self.path.clone();
         let link = found.link.clone();
         items.extend([
             MenuItem::new("Show line history")
                 .disabled(!self.tracked)
-                .on_select(move |window, cx| crate::pages::changes::show_history(&path, Some(number), window, cx)),
+                .on_select(self.on_pane(move |this, _, cx| this.open_line_history(line, cx), cx)),
             MenuItem::new("Copy link to line").kbd("Ctrl Alt C").disabled(link.is_none()).on_select(move |_, cx| {
                 if let Some(link) = &link {
                     cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));

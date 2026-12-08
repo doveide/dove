@@ -26,6 +26,7 @@
 
 pub mod list;
 mod chat;
+pub(crate) mod first_chat;
 pub(crate) mod flow_pick;
 pub(crate) mod model_menu;
 mod new_task;
@@ -43,6 +44,7 @@ use gpui_kit::component::{
     Icon,
     dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState},
     h_flex, v_flex,
+    tooltip::ManagedTooltipExt as _,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -53,9 +55,10 @@ pub use self::{
     task_panel::task_panel,
     task_view::{Host, TaskView, TaskViewEvent},
 };
+pub(crate) use self::task_view::pretty_model;
 use crate::{
     agents::{AgentSession, AgentStore, AgentStoreEvent},
-    kit::{Btn, role_icon},
+    kit::{Btn, Control as _, role_icon},
     panes::{
         PaneDeps,
         agent::{
@@ -297,6 +300,7 @@ impl AgentsPanel {
         let subscriptions = vec![
             cx.subscribe_in(&new_task, window, |this, _, event: &NewTaskEvent, window, cx| match event {
                 NewTaskEvent::Started(session) => {
+                    first_chat::done(cx);
                     this.open(session.clone(), window, cx);
                 }
                 NewTaskEvent::Resume(query) => this.resume(query.clone(), window, cx),
@@ -396,6 +400,7 @@ impl AgentsPanel {
 
     /// "New task": the list with its box focused.
     fn new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        first_chat::done(cx);
         self.show_list(window, cx);
     }
 
@@ -403,8 +408,14 @@ impl AgentsPanel {
     fn start(&mut self, text: String, attachments: Vec<dove_agents::Attachment>, window: &mut Window, cx: &mut Context<Self>) {
         let options = self.new_task.read(cx).options(cx);
         if let Some(session) = tasks::start(text, attachments, options, window, cx) {
+            first_chat::done(cx);
             self.open(session, window, cx);
         }
+    }
+
+    /// The first launch's greeting shows in this panel (no task open).
+    fn greets(&self, cx: &App) -> bool {
+        self.task.is_none() && first_chat::shown_for(self.deps.project.read(cx).root(), cx)
     }
 
     /// Put `code` in the box that shows and focus it.
@@ -550,11 +561,45 @@ impl AgentsPanel {
             .gap(px(8.))
             .border_b_1()
             .border_color(t.veil(0x0f));
-        let new_task = Btn::new("agents-panel-new-task", "New task")
-            .soft()
-            .icon(IconName::Plus)
-            .on_click(cx.listener(|this, _, window, cx| this.new_task(window, cx)));
+        // Sliding over a narrow window's editor: New task is its + alone,
+        // and the pin keeps the panel docked (`crate::narrow`).
+        let pin = crate::narrow::agents_pin(&t, cx);
+        let new_task = if pin.is_some() {
+            div()
+                .id("agents-panel-new-task")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(31.))
+                .h(px(23.))
+                .rounded(px(7.))
+                .bg(t.veil(0x12))
+                .cursor_pointer()
+                .hover(|this| this.bg(t.veil(0x1a)))
+                .control(gpui_kit::accesskit::Role::Button, "New task", &t)
+                .managed_tooltip(|window, cx| gpui_kit::component::tooltip::Tooltip::new("New task").build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| this.new_task(window, cx)))
+                .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text))
+                .into_any_element()
+        } else {
+            Btn::new("agents-panel-new-task", "New task")
+                .soft()
+                .icon(IconName::Plus)
+                .on_click(cx.listener(|this, _, window, cx| this.new_task(window, cx)))
+                .into_any_element()
+        };
         let Some(view) = self.task.clone() else {
+            if self.greets(cx) {
+                return header
+                    .pl(px(14.))
+                    .pr(px(12.))
+                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("New chat"))
+                    .child(div().flex_1())
+                    .child(new_task)
+                    .children(pin)
+                    .into_any_element();
+            }
             let (running, project) = {
                 // Tasks with agents at work, those waiting on you among
                 // them (5001's "2 running" over WORKING · 2; 6110 leaves
@@ -577,6 +622,7 @@ impl AgentsPanel {
                 )
                 .child(div().flex_1())
                 .child(new_task)
+                .children(pin)
                 .into_any_element();
         };
         let (back, title, role) = {
@@ -593,6 +639,7 @@ impl AgentsPanel {
         let hover = t.veil(0x0d);
         let back_button = h_flex()
             .id("agents-panel-back")
+            .control(accesskit::Role::Button, format!("Back to {back}"), &t)
             .flex_none()
             .max_w(px(150.))
             .gap(px(4.))
@@ -643,6 +690,7 @@ impl AgentsPanel {
                     ),
             )
             .child(new_task)
+            .children(pin)
             .into_any_element()
     }
 }
@@ -712,11 +760,20 @@ impl Render for AgentsPanel {
                 // A list longer than the panel scrolls under a hairline
                 // above the box (6110); a short one ends in space (5001).
                 let overflows = self.list.read(cx).overflows();
+                let top = if self.greets(cx) {
+                    let this = cx.weak_entity();
+                    let on_try = move |text: &'static str, window: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |this, cx| this.start(text.to_string(), Vec::new(), window, cx));
+                    };
+                    first_chat::render(self.deps.project.read(cx), on_try, &t, cx)
+                } else {
+                    div().flex_1().min_h_0().w_full().child(self.list.clone()).into_any_element()
+                };
                 v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(div().flex_1().min_h_0().w_full().child(self.list.clone()))
+                    .child(top)
                     .child(
                         div()
                             .flex_none()
@@ -729,7 +786,11 @@ impl Render for AgentsPanel {
                     .into_any_element()
             }
         };
-        panel.child(header).child(body).children(self.history.as_ref().map(|(history, _)| history.clone()))
+        // A flow's question from another task, over whatever task is open
+        // (sheet 150820 "Answering from the Code tab").
+        let open = self.task.as_ref().map(|view| view.read(cx).session().clone());
+        let asks = open.as_ref().and_then(|open| crate::flow_runs::ask::panel_strip(Some(open), cx));
+        panel.child(header).children(asks).child(body).children(self.history.as_ref().map(|(history, _)| history.clone()))
     }
 }
 

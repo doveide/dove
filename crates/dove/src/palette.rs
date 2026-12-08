@@ -11,8 +11,11 @@
 //! - Typing a sentence offers to start a task with it (Enter; in which
 //!   project, on which branch, in which mode, on which model) or to ask in
 //!   the chat you're in (Tab), with what might be related below.
-//! - `>` lists the commands, `@` the active file's symbols, `#` the
-//!   project's symbols.
+//! - A first character narrows it down and shows as a chip in the box
+//!   ([`more`]): `?` lists them, `>` the commands, `@` the symbols of this
+//!   file or the whole project, `:` goes to a line, `#` lists tasks, flows
+//!   and runs. Tab asks AI and the short answer stays in the box; a name
+//!   that matches nothing says what to try instead.
 //!
 //! Choosing a row closes the dropdown, gives focus back to the pane that
 //! had it, and then runs the row, so pane-scoped actions (save, close)
@@ -42,13 +45,17 @@ use crate::{
     actions::{self, CommandSpec, binding_chips},
     agents::AgentSession,
     fuzzy,
-    kit::{self, Role},
+    kit::{self, Control as _, Role},
     lsp::{self, LspDocument, Symbol},
     panes::{agents_panel, file_icon, sidebar::find, tests as test_panes},
     tasks::{self, Column, Permission, StartOptions, TaskSummary},
-    theme::{Tokens, active_theme, tokens},
+    theme::{Tokens, active_theme, tokens, with_alpha},
     workspace::Workspace,
 };
+
+mod more;
+
+use more::{Answer, Badge, Lists};
 
 /// The dropdown's width.
 pub const WIDTH: Pixels = px(580.);
@@ -63,6 +70,8 @@ const RECENT_ROWS: usize = 3;
 const OFTEN_ROWS: usize = 2;
 /// Typing pauses this long before the language servers are asked.
 const SYMBOL_DEBOUNCE: Duration = Duration::from_millis(120);
+/// How often what was found is listed again while the project is read.
+const READING_TICK: Duration = Duration::from_millis(500);
 /// Key context of the field's input while the dropdown is open.
 const KEY_CONTEXT: &str = "DoveFlight";
 
@@ -78,10 +87,12 @@ enum Chord {
 /// is still empty. No GPUI binding starts with Ctrl K, so Ctrl K opens the
 /// dropdown at once and these are the dropdown's own keys; a plain letter
 /// after Ctrl K is typing.
-const CHORDS: [(&str, Chord); 3] = [
+const CHORDS: [(&str, Chord); 4] = [
     ("s", Chord::Shortcuts),
     ("f", Chord::Action(|| Box::new(crate::panes::file::FormatSelection))),
     ("\\", Chord::Action(|| Box::new(actions::SplitDown))),
+    // The line comment (Ctrl / shows the keys).
+    ("c", Chord::Action(|| Box::new(crate::panes::file::ToggleLineComment))),
 ];
 
 /// The chord after Ctrl K that `stroke` finishes, if any.
@@ -129,17 +140,17 @@ pub enum PaletteMode {
     Commands,
     /// Ctrl Shift O: `@`, the active file's symbols.
     Symbols,
-    /// Ctrl T: `#`, the project's symbols.
+    /// Ctrl T: `@`, the whole project's symbols.
     ProjectSymbols,
 }
 
 impl PaletteMode {
-    fn prefix(self) -> &'static str {
+    /// The chip it opens with.
+    fn prefix(self) -> Option<char> {
         match self {
-            PaletteMode::All | PaletteMode::Files => "",
-            PaletteMode::Commands => ">",
-            PaletteMode::Symbols => "@",
-            PaletteMode::ProjectSymbols => "#",
+            PaletteMode::All | PaletteMode::Files => None,
+            PaletteMode::Commands => Some('>'),
+            PaletteMode::Symbols | PaletteMode::ProjectSymbols => Some('@'),
         }
     }
 }
@@ -182,30 +193,39 @@ enum Kind {
     Name,
     /// Several words: a task to start.
     Sentence,
+    /// `?`: the first characters that narrow it down.
+    Help,
     /// `>`.
     Commands,
-    /// `@`.
+    /// `:`: a line to go to.
+    Line,
+    /// `@`, in this file.
     FileSymbols,
-    /// `#`.
+    /// `@`, in the whole project.
     ProjectSymbols,
+    /// `#`: tasks, flows and runs.
+    Tasks,
 }
 
-/// What `query` is asking for.
+/// What `query` is asking for (`@` as this file's symbols).
 fn kind_of(query: &str) -> Kind {
     let query = query.trim_start();
-    if query.starts_with('>') {
-        Kind::Commands
-    } else if query.starts_with('@') {
-        Kind::FileSymbols
-    } else if query.starts_with('#') {
-        Kind::ProjectSymbols
-    } else if query.trim().is_empty() {
-        Kind::Home
-    } else if is_sentence(query) {
-        Kind::Sentence
-    } else {
-        Kind::Name
+    match query.chars().next() {
+        Some('?') => Kind::Help,
+        Some('>') => Kind::Commands,
+        Some(':') => Kind::Line,
+        Some('@') => Kind::FileSymbols,
+        Some('#') => Kind::Tasks,
+        _ if query.trim().is_empty() => Kind::Home,
+        _ if is_sentence(query) => Kind::Sentence,
+        _ => Kind::Name,
     }
+}
+
+/// What follows a prefixed query's first character.
+fn rest(query: &str) -> &str {
+    let query = query.trim_start();
+    query[query.chars().next().map_or(0, char::len_utf8)..].trim()
 }
 
 /// Whether `text` reads as something to do rather than a name to find:
@@ -255,6 +275,25 @@ enum Run {
     Ask,
     /// Start a task with the query.
     Start,
+    /// Narrow it down with this first character (none: everything).
+    Prefix(Option<char>),
+    /// A file's line and column (1-based).
+    Line(PathBuf, u32, u32),
+    /// A flow: its editor (the Default team: its roles in Settings).
+    Flow(crate::pages::flows::data::FlowRef),
+    /// A past task (its chat id), reopened on the board.
+    Past(Arc<str>),
+    /// One of a flow's runs.
+    Record(dove_flow::FlowId, String),
+    /// Search inside the project's files.
+    SearchText(String),
+    /// Ask AI where something like the query lives, the answer in the box.
+    AskHere,
+    /// `?`'s "Tab · Ask AI instead": with the box empty, the box asks AI
+    /// whatever is typed next (Enter); with text, asks it now.
+    AskAi,
+    /// Put this name in the box ("Did you mean").
+    Suggest(String),
 }
 
 /// A row's mark.
@@ -263,12 +302,35 @@ enum Glyph {
     Icon(IconName, f32, Ink),
     Role(Role),
     File(String),
+    /// A key or prefix, as typed (`?`'s rows).
+    Key(SharedString),
+    /// A symbol's kind in two letters.
+    Badge(&'static str, Badge),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ink {
     Secondary,
     Ai,
+    Accent,
+    Done,
+    Flow,
+    Bad,
+    Needs,
+}
+
+impl Ink {
+    fn color(self, t: &Tokens) -> Hsla {
+        match self {
+            Ink::Secondary => t.text_secondary,
+            Ink::Ai => t.purple,
+            Ink::Accent => t.blue,
+            Ink::Done => t.green,
+            Ink::Flow => t.orange,
+            Ink::Bad => t.red,
+            Ink::Needs => t.yellow,
+        }
+    }
 }
 
 /// One row.
@@ -284,6 +346,18 @@ struct Row {
     allow: Option<(Entity<AgentSession>, Arc<str>)>,
     disabled: bool,
     run: Run,
+    /// Where a command belongs ("Agents", "Git"), as a small tag.
+    tag: Option<SharedString>,
+    /// A name in code (a symbol's), in the code font.
+    mono: bool,
+    /// A yellow dot: it needs you.
+    dot: bool,
+}
+
+impl Row {
+    fn new(glyph: Glyph, label: impl Into<SharedString>, run: Run) -> Self {
+        Row { glyph, label: label.into(), ai: false, detail: None, keys: None, allow: None, disabled: false, run, tag: None, mono: false, dot: false }
+    }
 }
 
 enum Entry {
@@ -291,14 +365,27 @@ enum Entry {
     Row(Row),
     /// The "Start a task" block.
     Start,
+    /// `:`'s lines around the one it goes to (each with its number), that
+    /// line, and their language.
+    Preview(Vec<(u32, String)>, u32, &'static str),
+    /// `:`'s tip: another file, a column.
+    LineTip,
+    /// `@`'s This file | Whole project, with how many were found.
+    Scope(usize),
+    /// Nothing is named `.0`; the name likely meant, with how many match it.
+    Nothing(SharedString, Option<(SharedString, usize)>),
+    /// Still reading the project: files read, of how many.
+    Reading(usize, usize),
+    /// "More will appear as Dove reads."
+    MoreComing,
 }
 
 impl Entry {
     fn selectable(&self) -> bool {
         match self {
-            Entry::Section(_) => false,
             Entry::Row(row) => !row.disabled,
             Entry::Start => true,
+            _ => false,
         }
     }
 }
@@ -334,6 +421,9 @@ pub struct Palette {
     /// The symbols listed (`@` the file's, else the project's for
     /// `symbols_query`), and what the servers said when they found none.
     symbols: Vec<Symbol>,
+    /// What Whole project found declared in the text for `symbols_query`
+    /// when no language server finds names.
+    declared: Vec<more::Declared>,
     symbols_query: String,
     symbols_note: Option<SharedString>,
     symbols_task: Task<()>,
@@ -356,6 +446,21 @@ pub struct Palette {
     start: Start,
     chip: Option<Chip>,
     restore_focus: Option<FocusHandle>,
+    /// The first character that narrows the list, shown as a chip before
+    /// the box's text (which leaves it out).
+    prefix: Option<char>,
+    /// `@` lists the whole project's symbols (else this file's).
+    whole_project: bool,
+    /// "Ask AI instead" was picked: Enter asks AI what the box says.
+    asking: bool,
+    /// AI's short answer (Tab), while the box says what it answers.
+    answer: Option<Answer>,
+    /// The flows and their runs, for `#`, and the project's past tasks
+    /// (read off the UI thread).
+    lists: Option<Lists>,
+    past_task: Task<()>,
+    /// Refreshes what was found while the project is still being read.
+    reading_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -375,6 +480,7 @@ impl Palette {
             command_keys: Vec::new(),
             command_chips: Vec::new(),
             symbols: Vec::new(),
+            declared: Vec::new(),
             symbols_query: String::new(),
             symbols_note: None,
             symbols_task: Task::ready(()),
@@ -391,6 +497,13 @@ impl Palette {
             start: Start { project: None, new_branch: true, permission: Permission::Ask, model: None },
             chip: None,
             restore_focus: None,
+            prefix: None,
+            asking: false,
+            whole_project: false,
+            answer: None,
+            lists: None,
+            past_task: Task::ready(()),
+            reading_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -417,12 +530,19 @@ impl Palette {
         };
         self.chip = None;
         self.symbols.clear();
+        self.declared.clear();
         self.symbols_query.clear();
         self.symbols_note = None;
         self.stop_contents();
-        let prefix = mode.prefix();
+        self.prefix = mode.prefix();
+        self.asking = false;
+        self.whole_project = mode == PaletteMode::ProjectSymbols;
+        self.answer = None;
+        self.lists = None;
+        self.past_task = Task::ready(());
+        self.reading_task = None;
         self.input.update(cx, |input, cx| {
-            input.set_value(prefix, window, cx);
+            input.set_value("", window, cx);
             input.set_placeholder("", window, cx);
         });
         if !self.open {
@@ -447,6 +567,7 @@ impl Palette {
         self.open = false;
         self.chip = None;
         self.symbols_task = Task::ready(());
+        self.reading_task = None;
         self.stop_contents();
         match self.restore_focus.take() {
             Some(focus) => focus.focus(window, cx),
@@ -456,17 +577,23 @@ impl Palette {
         cx.notify();
     }
 
-    /// The field's input, for the top bar while open. It carries the
+    /// The field's input, for the top bar while open, after the chip of
+    /// the first character that narrows the list. It carries the
     /// dropdown's keys: ↑/↓ move, Enter runs (Ctrl Enter beside, or starts
-    /// and opens), Tab asks AI, Esc closes, and the chords right after
-    /// Ctrl K ([`CHORDS`]) run theirs.
-    pub fn input_element(&self) -> AnyElement {
+    /// and opens; Shift Enter opens a symbol to the side), Tab asks AI,
+    /// Backspace in an empty box drops the chip, Esc closes, and the chords
+    /// right after Ctrl K ([`CHORDS`]) run theirs.
+    pub fn input_element(&self, cx: &App) -> AnyElement {
+        let t = tokens(cx);
         let (up, down, tab, escape, keys) =
             (self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone(), self.this.clone());
         div()
             .id("dove-ctrl-k-input")
             .key_context(KEY_CONTEXT)
             .relative()
+            .flex()
+            .items_center()
+            .gap(px(8.))
             .flex_1()
             .min_w_0()
             .capture_action(move |_: &MoveUp, _, cx| {
@@ -482,7 +609,28 @@ impl Palette {
                 let _ = tab.update(cx, |palette, cx| palette.tab(window, cx));
             })
             .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                let Some(chord) = chord(&event.keystroke) else { return };
+                let stroke = &event.keystroke;
+                let modifiers = &stroke.modifiers;
+                let plain = !(modifiers.control || modifiers.platform || modifiers.alt);
+                if plain && !modifiers.shift && stroke.key == "backspace" {
+                    let _ = keys.update(cx, |palette, cx| {
+                        if palette.prefix.is_some() && palette.input.read(cx).value().is_empty() {
+                            cx.stop_propagation();
+                            palette.set_prefix(None, window, cx);
+                        }
+                    });
+                    return;
+                }
+                if plain && modifiers.shift && stroke.key == "enter" {
+                    let _ = keys.update(cx, |palette, cx| {
+                        if matches!(palette.kind(&palette.query(cx)), Kind::FileSymbols | Kind::ProjectSymbols) {
+                            cx.stop_propagation();
+                            palette.confirm(true, window, cx);
+                        }
+                    });
+                    return;
+                }
+                let Some(chord) = chord(stroke) else { return };
                 let _ = keys.update(cx, |palette, cx| {
                     if palette.query(cx).is_empty() {
                         cx.stop_propagation();
@@ -499,18 +647,66 @@ impl Palette {
                     }
                 });
             })
+            .when_some(self.prefix, |this, prefix| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(16.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .bg(with_alpha(t.blue, 0x38))
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.blue)
+                        .child(prefix.to_string()),
+                )
+            })
             // The field's padding is the bar's: none of the input's own.
-            .child(Input::new(&self.input).appearance(false).px_0().text_size(px(12.5)))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.input).aria_label("Search files, run a command, or ask AI").appearance(false).px_0().text_size(px(12.5))))
             .into_any_element()
     }
 
+    /// What the box asks: its chip's character, then its text.
     fn query(&self, cx: &App) -> String {
-        self.input.read(cx).value().to_string()
+        let value = self.input.read(cx).value();
+        match self.prefix {
+            Some(prefix) => format!("{prefix}{value}"),
+            None => value.to_string(),
+        }
+    }
+
+    /// Narrow the list with `prefix` (none: everything), the box emptied.
+    fn set_prefix(&mut self, prefix: Option<char>, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefix = prefix;
+        if prefix == Some('@') {
+            self.whole_project = self.context.as_ref().is_none_or(|context| context.symbol_doc.is_none());
+        }
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+        self.query_changed(cx);
+        cx.notify();
     }
 
     fn on_input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             InputEvent::Change => {
+                // A first character that narrows the list becomes the chip.
+                let value = self.input.read(cx).value().to_string();
+                if self.prefix.is_none()
+                    && let Some(prefix) = value.chars().next().filter(|first| more::PREFIXES.contains(first))
+                {
+                    if prefix == '@' {
+                        self.whole_project = self.context.as_ref().is_none_or(|context| context.symbol_doc.is_none());
+                    }
+                    self.prefix = Some(prefix);
+                    self.asking = false;
+                    self.input.update(cx, |input, cx| input.set_placeholder("", window, cx));
+                    let rest = value[prefix.len_utf8()..].trim_start().to_string();
+                    self.input.update(cx, |input, cx| input.set_value(rest, window, cx));
+                }
                 self.chip = None;
                 self.query_changed(cx);
                 cx.notify();
@@ -522,22 +718,63 @@ impl Palette {
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        match kind_of(&query) {
+        if !self.answer_shown(&query) {
+            self.answer = None;
+        }
+        match self.kind(&query) {
             Kind::FileSymbols => self.load_file_symbols(cx),
-            Kind::ProjectSymbols => self.load_project_symbols(query.trim_start()[1..].trim().to_string(), cx),
+            Kind::ProjectSymbols => self.load_project_symbols(rest(&query).to_string(), cx),
             Kind::Name => {
                 self.load_project_symbols(query.trim().to_string(), cx);
                 self.load_contents(query.trim().to_string(), cx);
+                self.watch_reading(cx);
             }
             Kind::Sentence => {
                 let words = keywords(&query);
                 self.load_project_symbols(words.first().cloned().unwrap_or_default(), cx);
             }
-            Kind::Home | Kind::Commands => {
+            Kind::Tasks => {
+                if self.lists.is_none() {
+                    let live: HashSet<String> = crate::flow_runs::live_runs(cx).into_keys().collect();
+                    let root = self.context.as_ref().map(|context| context.root.clone()).filter(|root| !root.as_os_str().is_empty());
+                    self.lists = Some(more::flows_and_runs(root.as_deref(), &live));
+                    self.read_past(root, cx);
+                }
+                self.symbols_task = Task::ready(());
+            }
+            Kind::Home | Kind::Help | Kind::Commands | Kind::Line => {
                 self.symbols_task = Task::ready(());
             }
         }
         self.rebuild(cx);
+    }
+
+    /// While the project is still being read, list what was found so far
+    /// again as more comes, keeping the row chosen.
+    fn watch_reading(&mut self, cx: &mut Context<Self>) {
+        if self.reading_task.is_some() || self.reading(cx).is_none() {
+            return;
+        }
+        self.reading_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(READING_TICK).await;
+                let more = this
+                    .update(cx, |this, cx| {
+                        if !this.open {
+                            return false;
+                        }
+                        let selected = this.selected;
+                        this.rebuild(cx);
+                        this.selected = selected.min(this.selectable.len().saturating_sub(1));
+                        cx.notify();
+                        this.reading(cx).is_some()
+                    })
+                    .unwrap_or(false);
+                if !more {
+                    break;
+                }
+            }
+        }));
     }
 
     fn load_file_symbols(&mut self, cx: &mut Context<Self>) {
@@ -545,13 +782,29 @@ impl Palette {
             return;
         }
         self.symbols.clear();
+        self.declared.clear();
         self.symbols_query = "@".into();
         let Some(doc) = self.context.as_ref().and_then(|context| context.symbol_doc.clone()) else {
             self.symbols_note = Some("Open a file with a language server to list its symbols".into());
             return;
         };
         if !doc.has_symbols(cx) {
-            self.symbols_note = Some(format!("{} doesn't list this file's symbols", doc.server_name(cx).unwrap_or("Its language server")).into());
+            let Some(server) = doc.server_name(cx) else {
+                self.symbols_note = Some("This file has no language server: Whole project finds names".into());
+                return;
+            };
+            self.symbols_note = Some(
+                if doc.missing(cx).is_some() {
+                    format!("{server} isn't installed: Whole project finds names meanwhile")
+                } else if !doc.is_running(cx) {
+                    // Asked again as you type, until it is up.
+                    self.symbols_query.clear();
+                    format!("{server} is still starting: Whole project finds names meanwhile")
+                } else {
+                    format!("{server} doesn't list this file's symbols")
+                }
+                .into(),
+            );
             return;
         }
         self.symbols_note = Some("Asking the language server…".into());
@@ -562,9 +815,26 @@ impl Palette {
         });
     }
 
+    /// Read the project's past tasks for `#`, off the UI thread.
+    fn read_past(&mut self, root: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(root) = root else { return };
+        let read = cx.background_spawn(async move { crate::pages::agents::read_past(&root) });
+        self.past_task = cx.spawn(async move |this, cx| {
+            let past = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(lists) = &mut this.lists {
+                    lists.past = past;
+                    this.rebuild(cx);
+                    cx.notify();
+                }
+            });
+        });
+    }
+
     fn load_project_symbols(&mut self, query: String, cx: &mut Context<Self>) {
         if query.is_empty() {
             self.symbols.clear();
+            self.declared.clear();
             self.symbols_query.clear();
             self.symbols_note = Some("Type a name to find it in the project".into());
             return;
@@ -572,18 +842,33 @@ impl Palette {
         if query == self.symbols_query {
             return;
         }
-        let Some(root) = self.context.as_ref().map(|context| context.root.clone()) else { return };
+        let Some((root, files)) = self.context.as_ref().map(|context| (context.root.clone(), context.files.clone())) else { return };
         self.symbols_task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SYMBOL_DEBOUNCE).await;
             let Ok(request) = this.update(cx, |_, cx| lsp::project_symbols(&root, &query, cx)) else {
                 return;
             };
-            let symbols = match request {
-                Some(request) => request.await,
-                None => Err(anyhow::anyhow!("No running language server finds symbols by name: open one of the project's files first")),
+            if let Some(request) = request {
+                let symbols = request.await;
+                let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, query, cx));
+                return;
+            }
+            // No server finds names: the project's text, where it declares them.
+            let declared = match more::declaration_matcher(&query) {
+                Some(re) => cx.background_executor().spawn(async move { more::declarations(&root, &files, &re, PREFIX_ROWS, &Arc::default()) }).await,
+                None => Vec::new(),
             };
-            let _ = this.update(cx, |this, cx| this.symbols_loaded(symbols, query, cx));
+            let _ = this.update(cx, |this, cx| this.declared_loaded(declared, query, cx));
         });
+    }
+
+    fn declared_loaded(&mut self, declared: Vec<more::Declared>, query: String, cx: &mut Context<Self>) {
+        self.symbols_note = declared.is_empty().then(|| "No symbols match".into());
+        self.symbols.clear();
+        self.declared = declared;
+        self.symbols_query = query;
+        self.rebuild(cx);
+        cx.notify();
     }
 
     fn symbols_loaded(&mut self, symbols: anyhow::Result<Vec<Symbol>>, query: String, cx: &mut Context<Self>) {
@@ -593,6 +878,7 @@ impl Palette {
             Ok(_) => None,
         };
         self.symbols = symbols.unwrap_or_default();
+        self.declared.clear();
         self.symbols_query = query;
         self.rebuild(cx);
         cx.notify();
@@ -662,19 +948,37 @@ impl Palette {
 
     fn rebuild(&mut self, cx: &App) {
         let query = self.query(cx);
-        let entries = match kind_of(&query) {
-            Kind::Home => self.home(cx),
-            Kind::Name => self.found(query.trim(), cx),
-            Kind::Sentence => self.sentence(query.trim(), cx),
-            Kind::Commands => self.commands_list(query.trim_start()[1..].trim(), cx),
-            Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_list(query.trim_start()[1..].trim()),
+        let kind = self.kind(&query);
+        let reading = if kind == Kind::Name { self.reading(cx) } else { None };
+        // The files listed so far, while the project is still being read.
+        if reading.is_some()
+            && let (Some(context), Some(deps)) = (self.context.as_mut(), cx.try_global::<crate::panes::PaneDeps>())
+        {
+            context.files = deps.project.read(cx).files().clone();
+        }
+        let entries = if self.answer_shown(&query) {
+            Vec::new()
+        } else if self.asking && self.prefix.is_none() {
+            more::asking_list(query.trim())
+        } else {
+            match kind {
+                Kind::Home => self.home(cx),
+                Kind::Name => match reading {
+                    Some((read, total)) => self.found_so_far(query.trim(), read, total),
+                    None => self.found(query.trim(), cx),
+                },
+                Kind::Sentence => self.sentence(query.trim(), cx),
+                Kind::Help => self.help_list(),
+                Kind::Commands => self.commands_list(rest(&query)),
+                Kind::Line => self.line_list(rest(&query)),
+                Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_list(rest(&query)),
+                Kind::Tasks => self.tasks_list(rest(&query), cx),
+            }
         };
         self.selectable = entries.iter().enumerate().filter(|(_, entry)| entry.selectable()).map(|(ix, _)| ix).collect();
         // A name starts on the best match, not on Ask AI (Tab asks).
-        self.selected = match kind_of(&query) {
-            Kind::Name if self.selectable.len() > 1 => 1,
-            _ => 0,
-        };
+        let asks_first = matches!(entries.first(), Some(Entry::Row(row)) if matches!(row.run, Run::Ask));
+        self.selected = if kind == Kind::Name && asks_first && self.selectable.len() > 1 { 1 } else { 0 };
         self.entries = entries;
         self.scroll.scroll_to_item(0);
     }
@@ -695,6 +999,9 @@ impl Palette {
             allow: None,
             disabled: false,
             run: Run::File(relative.to_string()),
+            tag: None,
+            mono: false,
+            dot: false,
         }
     }
 
@@ -708,6 +1015,9 @@ impl Palette {
             allow: None,
             disabled: false,
             run: Run::Task(task.session.clone()),
+            tag: None,
+            mono: false,
+            dot: false,
         }
     }
 
@@ -723,6 +1033,9 @@ impl Palette {
             allow: None,
             disabled,
             run: Run::Command(ix),
+            tag: None,
+            mono: false,
+            dot: false,
         }
     }
 
@@ -738,6 +1051,9 @@ impl Palette {
             allow: None,
             disabled: false,
             run: Run::Symbol(ix),
+            tag: None,
+            mono: false,
+            dot: false,
         }
     }
 
@@ -760,6 +1076,9 @@ impl Palette {
                     allow: Some((task.session.clone(), request.id.clone())),
                     disabled: false,
                     run: Run::Task(task.session.clone()),
+                    tag: None,
+                    mono: false,
+                    dot: false,
                 }));
             }
         }
@@ -877,6 +1196,10 @@ impl Palette {
             entries.push(Entry::Section("Commands".into()));
             entries.extend(others.into_iter().take(PER_GROUP).map(|hit| Entry::Row(self.command_row(hit.ix))));
         }
+        // Nothing but Ask AI once the servers answered: what to try instead.
+        if entries.len() == 1 && self.symbols_query == query {
+            return self.nothing_list(query, cx);
+        }
         entries
     }
 
@@ -898,6 +1221,9 @@ impl Palette {
             allow: None,
             disabled: false,
             run: Run::Ask,
+            tag: None,
+            mono: false,
+            dot: false,
         }
     }
 
@@ -915,6 +1241,9 @@ impl Palette {
                 allow: None,
                 disabled: false,
                 run: Run::Ask,
+                tag: None,
+                mono: false,
+                dot: false,
             }));
         }
         let words = keywords(query);
@@ -949,27 +1278,22 @@ impl Palette {
         entries
     }
 
-    /// `>`: every command, grouped.
-    fn commands_list(&self, query: &str, _: &App) -> Vec<Entry> {
-        let ranked = listed_commands(&self.commands, &self.command_keys, query);
-        let mut groups: Vec<actions::CommandGroup> = Vec::new();
-        for hit in &ranked {
-            let group = self.commands[hit.ix].group;
-            if !groups.contains(&group) {
-                groups.push(group);
-            }
-        }
-        let mut entries = Vec::new();
-        for group in groups {
-            entries.push(Entry::Section(group.label().into()));
-            for hit in ranked.iter().filter(|hit| self.commands[hit.ix].group == group).take(PREFIX_ROWS) {
-                entries.push(Entry::Row(self.command_row(hit.ix)));
-            }
-        }
-        entries
+    /// `>`: every command, best match first, each tagged with where it
+    /// belongs.
+    fn commands_list(&self, query: &str) -> Vec<Entry> {
+        listed_commands(&self.commands, &self.command_keys, query)
+            .iter()
+            .take(PREFIX_ROWS)
+            .map(|hit| {
+                let command = &self.commands[hit.ix];
+                let mut row = self.command_row(hit.ix);
+                row.tag = Some(if is_setting(command) { "Settings" } else { command.group.label() }.into());
+                Entry::Row(row)
+            })
+            .collect()
     }
 
-    /// `@` and `#`: symbols, best match first.
+    /// `@`: This file | Whole project, then the symbols, best match first.
     fn symbols_list(&self, query: &str) -> Vec<Entry> {
         let keys: Vec<String> = self
             .symbols
@@ -980,10 +1304,6 @@ impl Palette {
             })
             .collect();
         let hits = fuzzy::rank_labeled(query, self.symbols.iter().zip(&keys).map(|(symbol, key)| (symbol.name.as_str(), key.as_str())), PREFIX_ROWS);
-        let mut entries = Vec::new();
-        if !hits.is_empty() {
-            entries.push(Entry::Section(if self.symbols_query == "@" { "In this file" } else { "In the project" }.into()));
-        }
         let mut listed: Vec<usize> = hits.into_iter().map(|hit| hit.ix).collect();
         // What the servers found for this very query and dove's matching
         // would not have: theirs to judge.
@@ -991,7 +1311,27 @@ impl Palette {
             let found: HashSet<usize> = listed.iter().copied().collect();
             listed.extend((0..self.symbols.len()).filter(|ix| !found.contains(ix)).take(PREFIX_ROWS.saturating_sub(found.len())));
         }
-        entries.extend(listed.into_iter().map(|ix| Entry::Row(self.symbol_row(ix))));
+        // Names the text declares, while no server finds them: best match
+        // first, as the servers' would be.
+        let declared = fuzzy::rank_labeled(query, self.declared.iter().map(|declared| (declared.name.as_str(), declared.name.as_str())), PREFIX_ROWS);
+        let mut entries = vec![Entry::Scope(listed.len() + declared.len())];
+        entries.extend(listed.into_iter().map(|ix| {
+            let symbol = &self.symbols[ix];
+            let (letters, badge) = more::badge(symbol.kind_label());
+            let mut row = Row::new(Glyph::Badge(letters, badge), symbol.name.clone(), Run::Symbol(ix));
+            row.mono = true;
+            row.detail = Some(more::symbol_place(symbol).into());
+            Entry::Row(row)
+        }));
+        entries.extend(declared.into_iter().map(|hit| {
+            let declared = &self.declared[hit.ix];
+            let (letters, badge) = more::badge(declared.kind);
+            let mut row = Row::new(Glyph::Badge(letters, badge), declared.name.clone(), Run::Line(declared.path.clone(), declared.line, declared.column));
+            row.mono = true;
+            let file = declared.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            row.detail = Some(format!("{file}:{}", declared.line).into());
+            Entry::Row(row)
+        }));
         entries
     }
 
@@ -1010,22 +1350,37 @@ impl Palette {
         cx.notify();
     }
 
-    /// Tab: ask AI about the query (in the chat you're in).
+    /// Tab: ask AI about the query, the answer in the box (a sentence asks
+    /// in the chat you're in); in `@`, switch between this file and the
+    /// whole project.
     fn tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        if matches!(kind_of(&query), Kind::Name | Kind::Sentence) {
-            self.run(Run::Ask, false, window, cx);
+        match self.kind(&query) {
+            Kind::Sentence if agents_panel::shown_task(cx).is_some() => self.run(Run::Ask, false, window, cx),
+            Kind::Name | Kind::Sentence => self.ask_here(None, cx),
+            Kind::FileSymbols => self.set_scope(true, cx),
+            Kind::ProjectSymbols => self.set_scope(false, cx),
+            _ => {}
         }
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // An answer in the box: Enter continues in the chat.
+        if self.answer_shown(&self.query(cx)) {
+            self.run(Run::Ask, false, window, cx);
+            return;
+        }
+        if self.asking && self.prefix.is_none() {
+            self.run(Run::AskAi, false, window, cx);
+            return;
+        }
         let Some(entry) = self.selectable.get(self.selected).and_then(|ix| self.entries.get(*ix)) else {
             return;
         };
         let run = match entry {
             Entry::Row(row) => row.run.clone(),
             Entry::Start => Run::Start,
-            Entry::Section(_) => return,
+            _ => return,
         };
         self.run(run, secondary, window, cx);
     }
@@ -1041,15 +1396,48 @@ impl Palette {
         });
     }
 
-    /// Run `run` (`secondary`: Ctrl Enter, beside or start and open).
+    /// Run `run` (`secondary`: Ctrl Enter, beside or start and open; in
+    /// `>`, change the command's key; in `#`, open the task in Code).
     fn run(&mut self, run: Run, secondary: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Rows that change what the box says keep it open.
+        match &run {
+            Run::Prefix(prefix) => return self.set_prefix(*prefix, window, cx),
+            Run::Suggest(name) => {
+                self.prefix = None;
+                self.input.update(cx, |input, cx| input.set_value(name.clone(), window, cx));
+                self.query_changed(cx);
+                cx.notify();
+                return;
+            }
+            Run::AskHere => {
+                let query = self.query(cx);
+                return self.ask_here(Some(format!("Where in this project is something like “{}”?", query.trim())), cx);
+            }
+            Run::AskAi => {
+                if self.query(cx).trim().is_empty() || self.prefix.is_some() {
+                    self.set_prefix(None, window, cx);
+                    self.asking = true;
+                    self.input.update(cx, |input, cx| input.set_placeholder("Ask AI anything", window, cx));
+                    self.rebuild(cx);
+                    cx.notify();
+                } else {
+                    self.ask_here(None, cx);
+                }
+                return;
+            }
+            _ => {}
+        }
         let query = self.query(cx).trim().to_string();
-        if let Run::Command(ix) | Run::PackageTests(ix, ..) = &run {
+        let kind = self.kind(&query);
+        let change_key = secondary && kind == Kind::Commands;
+        if let Run::Command(ix) | Run::PackageTests(ix, ..) = &run
+            && !change_key
+        {
             note_often(&self.commands[*ix], cx);
         }
-        let action = match &run {
-            Run::Command(ix) => Some(self.commands[*ix].action.boxed_clone()),
-            _ => None,
+        let (action, label) = match &run {
+            Run::Command(ix) => (Some(self.commands[*ix].action.boxed_clone()), self.commands[*ix].label.clone()),
+            _ => (None, SharedString::default()),
         };
         let root = self.context.as_ref().map(|context| context.root.clone()).unwrap_or_default();
         let symbol = match &run {
@@ -1063,7 +1451,13 @@ impl Palette {
         let workspace = self.workspace.clone();
         window.defer(cx, move |window, cx| match run {
             Run::Command(_) => {
-                if let Some(action) = action {
+                let Some(action) = action else { return };
+                if change_key {
+                    // Settings › Keyboard shortcuts, recording its keys.
+                    let name = action.name();
+                    window.dispatch_action(Box::new(actions::OpenKeyboardShortcuts), cx);
+                    window.defer(cx, move |window, cx| crate::pages::settings::keys::change_key(name, &label, window, cx));
+                } else {
                     window.dispatch_action(action, cx);
                 }
             }
@@ -1089,10 +1483,28 @@ impl Palette {
             Run::Symbol(_) => {
                 if let Some(symbol) = symbol {
                     let (line, col) = symbol.place();
-                    let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(symbol.path, line, col, window, cx));
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        // Shift Enter: to the side.
+                        if secondary {
+                            workspace.open_file_split(symbol.path.clone(), window, cx);
+                        }
+                        workspace.open_file_at(symbol.path, line, col, window, cx)
+                    });
                 }
             }
+            // `#`: on the board; Ctrl Enter (and elsewhere), in Code.
+            Run::Task(session) if kind == Kind::Tasks && !secondary => crate::flow_runs::open_task(session, window, cx),
             Run::Task(session) => agents_panel::open_task(session, window, cx),
+            Run::Line(path, line, col) => {
+                let _ = workspace.update(cx, |workspace, cx| workspace.open_file_at(path, line, col, window, cx));
+            }
+            Run::Flow(at) => crate::pages::flows::FlowsPage::edit(&at, window, cx),
+            Run::Past(chat) => crate::pages::agents::open_past(chat, window, cx),
+            Run::Record(flow, id) => crate::flow_runs::runs_view::open_run(flow, id, false, window, cx),
+            Run::SearchText(text) => {
+                let _ = workspace.update(cx, |workspace, cx| workspace.search_files_for(&text, window, cx));
+            }
+            Run::Prefix(_) | Run::Suggest(_) | Run::AskHere | Run::AskAi => {}
             Run::Allow(session, approval) => {
                 tasks::answer(&session, &approval, tasks::Answer::Allow, cx);
             }
@@ -1115,6 +1527,12 @@ impl Palette {
         let run = row.run.clone();
         div()
             .id(("ctrl-k-row", ix))
+            .role(accesskit::Role::ListBoxOption)
+            .aria_label(match &row.detail {
+                Some(detail) => SharedString::from(format!("{}, {detail}", row.label)),
+                None => row.label.clone(),
+            })
+            .aria_selected(selected)
             .flex()
             .flex_none()
             .items_center()
@@ -1140,37 +1558,67 @@ impl Palette {
                 })
             })
             .child(match &row.glyph {
-                Glyph::Icon(icon, size, ink) => Icon::new(*icon)
-                    .size(px(*size))
-                    .text_color(if *ink == Ink::Ai { t.purple } else { t.text_secondary })
-                    .into_any_element(),
+                Glyph::Icon(icon, size, ink) => Icon::new(*icon).size(px(*size)).text_color(ink.color(t)).into_any_element(),
                 Glyph::Role(role) => kit::role_icon(*role, 15., t).into_any_element(),
                 Glyph::File(name) => file_icon(Path::new(name), t.text_secondary, t).size(px(14.)).into_any_element(),
+                Glyph::Key(key) => div()
+                    .flex_none()
+                    .min_w(px(8.))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(12.5))
+                    .text_color(t.text)
+                    .child(key.clone())
+                    .into_any_element(),
+                Glyph::Badge(letters, badge) => {
+                    let hue = match badge {
+                        Badge::Function => t.syntax.function,
+                        Badge::Type => t.syntax.type_,
+                        Badge::Other => t.syntax.keyword,
+                    };
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_center()
+                        .w(px(24.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(with_alpha(hue, 0x29))
+                        .font_family(t.mono_font.clone())
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hue)
+                        .child(*letters)
+                        .into_any_element()
+                }
             })
-            .child(
+            .child({
+                let key_row = matches!(row.glyph, Glyph::Key(_));
                 div()
                     .flex_none()
                     .max_w(px(300.))
                     .truncate()
-                    .text_size(px(13.))
-                    .text_color(if row.disabled {
+                    .text_size(px(if key_row { 12. } else if row.mono { 12.5 } else { 13. }))
+                    .when(row.mono, |this| this.font_family(t.mono_font.clone()))
+                    .text_color(if row.disabled || key_row {
                         t.text_muted
                     } else if row.ai {
                         t.purple
                     } else {
                         t.text
                     })
-                    .child(row.label.clone()),
-            )
+                    .child(row.label.clone())
+            })
             .when_some(row.detail.clone(), |this, detail| {
                 this.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(detail))
             })
             .child(div().flex_1())
+            .when(row.dot, |this| this.child(div().flex_none().size(px(7.)).rounded_full().bg(t.yellow)))
             .when_some(row.allow.clone(), |this, (session, approval)| {
                 let allow = self.this.clone();
                 this.child(
                     div()
                         .id(("ctrl-k-allow", ix))
+                        .control(accesskit::Role::Button, "Allow", t)
                         .flex_none()
                         .py(px(2.))
                         .px(px(8.))
@@ -1189,7 +1637,29 @@ impl Palette {
                         .child("Allow"),
                 )
             })
-            .when_some(row.keys.clone(), |this, keys| this.child(kit::keys(keys, None, t)))
+            .when(row.tag.is_some() || row.keys.is_some(), |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .when_some(row.tag.clone(), |this, tag| {
+                            this.child(div().px(px(5.)).rounded(px(4.)).bg(t.veil(0x0f)).text_size(px(10.5)).line_height(px(13.)).text_color(t.text_muted).child(tag))
+                        })
+                        .when_some(row.keys.clone(), |this, keys| match &row.glyph {
+                            // `?`'s rows: an example as typed, not keys.
+                            Glyph::Key(_) => this.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(t.text_faint)
+                                    .when(!keys.starts_with(char::is_alphabetic), |this| this.font_family(t.mono_font.clone()))
+                                    .child(keys),
+                            ),
+                            _ => this.child(kit::keys(keys, None, t)),
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -1217,6 +1687,9 @@ impl Palette {
             .unwrap_or_else(|| "default".into());
         div()
             .id(("ctrl-k-start", ix))
+            .role(accesskit::Role::ListBoxOption)
+            .aria_label("Start a task: plans it and starts agents")
+            .aria_selected(selected)
             .flex()
             .flex_col()
             .flex_none()
@@ -1270,6 +1743,7 @@ impl Palette {
         let this = self.this.clone();
         div()
             .id(("ctrl-k-chip", chip as usize))
+            .control(accesskit::Role::Button, format!("{label} {value}: change"), t)
             .flex()
             .flex_none()
             .items_center()
@@ -1315,6 +1789,8 @@ impl Palette {
                 let apply = Rc::new(apply);
                 div()
                     .id(("ctrl-k-chip-choice", ix))
+                    .control(accesskit::Role::MenuItem, label.clone(), &t)
+                    .aria_selected(chosen)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1383,17 +1859,26 @@ impl Palette {
 
     /// The keys and what they do; Tab asks in the chat you're in, when one
     /// is (`in_chat`).
-    fn render_footer(&self, kind: Kind, in_chat: bool, t: &Tokens) -> impl IntoElement {
+    fn render_footer(&self, kind: Kind, query: &str, in_chat: bool, t: &Tokens) -> impl IntoElement {
+        const SECONDARY_ENTER: &str = concat!(crate::actions::secondary_name!(), " Enter");
+        let first = self.entries.first();
         let hints: Vec<(&str, &str)> = match kind {
+            _ if self.answer_shown(query) => vec![("Tab", "asked AI"), ("Enter", "continue in chat"), ("Esc", "close")],
+            _ if self.asking && self.prefix.is_none() => vec![("Enter", "ask AI"), ("Esc", "close")],
             Kind::Home => vec![("↑↓", "move"), ("Enter", "open"), ("Tab", "ask AI"), (">", "commands"), ("@", "symbols")],
-            Kind::Name => vec![("Enter", "open"), (concat!(crate::actions::secondary_name!(), " Enter"), "open beside"), ("Tab", "ask AI")],
+            Kind::Name if matches!(first, Some(Entry::Nothing(..))) => vec![("Enter", "pick"), ("Esc", "close")],
+            Kind::Name if matches!(first, Some(Entry::Reading(..))) => vec![("↑↓", "move"), ("Enter", "open"), ("Esc", "close")],
+            Kind::Name => vec![("Enter", "open"), (SECONDARY_ENTER, "open beside"), ("Tab", "ask AI")],
             Kind::Sentence => vec![
                 ("Enter", "start the task"),
                 ("Tab", if in_chat { "ask in this chat" } else { "ask AI" }),
-                (concat!(crate::actions::secondary_name!(), " Enter"), "start and open it"),
+                (SECONDARY_ENTER, "start and open it"),
             ],
-            Kind::Commands => vec![("↑↓", "move"), ("Enter", "run"), ("Esc", "close")],
-            Kind::FileSymbols | Kind::ProjectSymbols => vec![("↑↓", "move"), ("Enter", "go to"), ("#", "in the project")],
+            Kind::Help => vec![("↑↓", "move"), ("Enter", "pick"), ("Esc", "close")],
+            Kind::Commands => vec![("Enter", "run"), (SECONDARY_ENTER, "change its key"), ("Esc", "close")],
+            Kind::Line => vec![("Enter", "go"), ("Esc", "close")],
+            Kind::FileSymbols | Kind::ProjectSymbols => vec![("Enter", "go"), ("Shift Enter", "open to the side"), ("Esc", "close")],
+            Kind::Tasks => vec![("Enter", "open"), (SECONDARY_ENTER, "open in Code"), ("Esc", "close")],
         };
         div()
             .flex()
@@ -1432,7 +1917,7 @@ impl Render for Palette {
         }
         let t = tokens(cx);
         let query = self.query(cx);
-        let kind = kind_of(&query);
+        let kind = self.kind(&query);
         let selected_entry = self.selectable.get(self.selected).copied();
         let mut start_ix = None;
         let rows: Vec<AnyElement> = self
@@ -1454,11 +1939,23 @@ impl Render for Palette {
                     start_ix = Some(ix);
                     self.render_start(ix, selected_entry == Some(ix), &t, cx)
                 }
+                Entry::Preview(lines, at, language) => Self::render_preview(lines, *at, language, &t, cx),
+                Entry::LineTip => Self::render_line_tip(&t),
+                Entry::Scope(found) => self.render_scope(*found, &t),
+                Entry::Nothing(name, meant) => self.render_nothing(name, meant.as_ref(), &t),
+                Entry::Reading(read, total) => Self::render_reading(*read, *total, &t),
+                Entry::MoreComing => Self::render_more_coming(&t),
             })
             .collect();
-        let empty = rows.is_empty().then(|| {
+        let answer = self.answer.as_ref().filter(|answer| answer.query == query.trim()).map(|answer| self.render_answer(answer, &t));
+        // Nothing to pick: why, under what the list says.
+        let listed = self.entries.iter().any(|entry| matches!(entry, Entry::Row(_) | Entry::Start | Entry::Nothing(..) | Entry::Preview(..)));
+        let empty = (answer.is_none() && !listed && kind != Kind::Line).then(|| {
             let text: SharedString = match kind {
+                _ if self.asking && self.prefix.is_none() => "Type a question: Enter asks AI, the answer shows here".into(),
                 Kind::FileSymbols | Kind::ProjectSymbols => self.symbols_note.clone().unwrap_or_else(|| "No symbols match".into()),
+                Kind::Tasks => "No tasks, flows or runs match".into(),
+                Kind::Commands => "No commands match".into(),
                 _ => "No matches".into(),
             };
             div().py(px(14.)).px(px(10.)).text_size(px(12.5)).text_color(t.text_muted).child(text)
@@ -1507,9 +2004,10 @@ impl Render for Palette {
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .children(rows)
+                    .children(answer)
                     .children(empty),
             )
-            .child(self.render_footer(kind, agents_panel::shown_task(cx).is_some(), &t))
+            .child(self.render_footer(kind, &query, agents_panel::shown_task(cx).is_some(), &t))
             .children(chip_menu)
             .into_any_element()
     }
@@ -1806,6 +2304,7 @@ mod tests {
         assert_eq!(run("ctrl-s"), "shortcuts");
         assert_eq!(run("ctrl-f"), "dove::FormatSelection");
         assert_eq!(run("ctrl-\\"), "dove::SplitDown");
+        assert_eq!(run("ctrl-c"), "dove::ToggleLineComment", "Ctrl / shows the keys, so the line comment is Ctrl K Ctrl C");
         // Plain letters are typing; other modifiers aren't the chord.
         assert_eq!(run("f"), "typing");
         assert_eq!(run("ctrl-shift-f"), "typing");
@@ -1823,7 +2322,11 @@ mod tests {
         assert_eq!(kind_of("src/a.rs src/b.rs src/c.rs"), Kind::Name);
         assert_eq!(kind_of(">theme"), Kind::Commands);
         assert_eq!(kind_of("@spawn"), Kind::FileSymbols);
-        assert_eq!(kind_of("#GutterWatcher"), Kind::ProjectSymbols);
+        assert_eq!(kind_of("#gutter"), Kind::Tasks);
+        assert_eq!(kind_of("?"), Kind::Help);
+        assert_eq!(kind_of(":88"), Kind::Line);
+        assert_eq!(rest(" :88:12 "), "88:12");
+        assert_eq!(rest(">"), "");
     }
 
     #[test]

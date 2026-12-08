@@ -90,8 +90,11 @@ const ROW: f32 = 160.0;
 pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flow {
     let middle = definitions.len().saturating_sub(1) as f32 * ROW / 2.0;
     let mut nodes = vec![
-        Node { id: NodeId::new("prompt"), at: [0.0, middle - 40.0], kind: NodeKind::OnPrompt },
+        Node { name: String::new(), color: None, off: false, id: NodeId::new("prompt"), at: [0.0, middle - 40.0], kind: NodeKind::OnPrompt },
         Node {
+            name: String::new(),
+            color: None,
+            off: false,
             id: NodeId::new("lead"),
             at: [240.0, middle - 64.0],
             kind: NodeKind::TeamLead(AgentNode {
@@ -110,6 +113,9 @@ pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flo
         let id = free_id(&definition.name, &nodes);
         ids.push(id.clone());
         nodes.push(Node {
+            name: String::new(),
+            color: None,
+            off: false,
             id,
             at: [560.0, index as f32 * ROW],
             kind: NodeKind::Agent(AgentNode {
@@ -126,6 +132,9 @@ pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flo
     }
     let report = NodeId::new("report");
     nodes.push(Node {
+        name: String::new(),
+        color: None,
+        off: false,
         id: report.clone(),
         at: [880.0, middle - 40.0],
         kind: NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: ReportWhen::Always }),
@@ -134,6 +143,9 @@ pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flo
     let mut wires = Vec::new();
     let mut wire = |kind: WireKind, from: (&NodeId, &str), to: (&NodeId, &str)| {
         wires.push(Wire {
+            after_limit: Default::default(),
+            ask: None,
+            via: Vec::new(),
             id: WireId::new(format!("w{}", wires.len() + 1)),
             kind,
             from: PortRef { node: from.0.clone(), port: PortId::new(from.1) },
@@ -163,10 +175,11 @@ pub fn default_flow(definitions: &[Definition], parent_picks_model: bool) -> Flo
         rev: 0,
         limits: FlowLimits::default(),
         talk: TalkMode::Open,
-        graph: Graph { nodes, wires },
+        graph: Graph { comments: Vec::new(), nodes, wires },
         swarms: BTreeMap::new(),
         template: None,
         guards: Vec::new(),
+        origin: None,
     }
 }
 

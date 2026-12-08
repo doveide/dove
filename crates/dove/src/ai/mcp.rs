@@ -115,11 +115,18 @@ pub fn servers(cx: &mut App) -> Vec<Server> {
     cx.global::<Servers>().list.clone()
 }
 
+/// The names of the servers as last read; `None` while they are being read.
+pub fn names(cx: &App) -> Option<Vec<String>> {
+    let servers = cx.try_global::<Servers>().filter(|servers| servers.read && servers._loading.is_none())?;
+    Some(servers.list.iter().map(|server| server.name.clone()).collect())
+}
+
 /// Read the servers again, then their tools.
 pub fn reload(cx: &mut App) {
     let (Some(cwd), Some(dir)) = (cwd(cx), native::agent_dir()) else { return };
     let root = project_root(cx).map(|root| Arc::from(root.as_path()));
     super::count_tool_servers(root, cx);
+    super::mcp_share::rescan(cx);
     let read = cx.background_executor().spawn({
         let (cwd, dir) = (cwd.clone(), dir.clone());
         async move { load(&cwd, &dir) }
@@ -152,7 +159,7 @@ fn list_tools(cwd: PathBuf, cx: &mut App) {
     cx.default_global::<Servers>()._tools = Some(task);
 }
 
-fn tools_of(name: &str, cx: &App) -> Option<(Vec<String>, Option<String>)> {
+pub(crate) fn tools_of(name: &str, cx: &App) -> Option<(Vec<String>, Option<String>)> {
     cx.try_global::<Servers>()?.tools.iter().find(|(server, ..)| server == name).map(|(_, tools, error)| (tools.clone(), error.clone()))
 }
 

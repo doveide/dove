@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, BudgetState, Command, Event, FlowEvent};
+use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, BudgetState, Command, Event, FlowEvent, parse_ask_reply};
 use dove_llm::AbortSignal;
 
 use super::{Compiled, NodePath, RunId};
@@ -32,9 +32,12 @@ use crate::{
 const POLL: Duration = Duration::from_millis(50);
 /// The share of the budget that warns.
 const WARN_AT: f64 = 0.8;
-const CONTINUE_LITTLE: &str = "flow-budget-continue-1.5";
-const CONTINUE_MORE: &str = "flow-budget-continue-2";
-const STOP_RUN: &str = "flow-budget-stop";
+/// "Allow $0.20 more, this run only".
+pub(crate) const ALLOW_MORE: &str = "flow-budget-allow";
+/// "Raise the flow's limit": the reply's text is the new limit (USD), which
+/// the UI saved to the flow.
+pub(crate) const RAISE_LIMIT: &str = "flow-budget-raise";
+pub(crate) const STOP_RUN: &str = "flow-budget-stop";
 const TASK_CONTINUE: &str = "flow-task-budget-continue";
 const TASK_RAISE: &str = "flow-task-budget-raise";
 const TASK_STOP: &str = "flow-task-budget-stop";
@@ -66,8 +69,14 @@ struct MeterState {
     paused: bool,
     /// The user chose "Stop the run".
     stopped: bool,
+    /// The flow says "When it's reached: stop": no question, the run stops.
+    stop_at_limit: bool,
     /// The question on the desk while paused.
     asking: Option<Arc<str>>,
+    /// The node that charged last: the one at work when the limit was reached.
+    node: Option<NodePath>,
+    /// What the request held back by the limit was expected to cost (USD micros).
+    wanted: u64,
     /// "Raise it for every copy": a node's raised budget per task.
     task_limits: HashMap<NodePath, f64>,
     /// What the requests going out now are expected to cost (USD micros):
@@ -140,8 +149,10 @@ impl Budget {
     /// Branch judge, a report summary); the state after it. Crossing 80 %
     /// warns once; reaching the limit pauses the run and raises the question.
     pub fn charge(&self, node: Option<&NodePath>, delta_usd: f64) -> BudgetState {
-        let _ = node;
         let meter = &self.0;
+        if let Some(node) = node {
+            meter.lock().node = Some(node.clone());
+        }
         if delta_usd > 0.0 {
             meter.spent_micros.fetch_add(micros(delta_usd), Ordering::SeqCst);
         }
@@ -152,6 +163,12 @@ impl Budget {
             return if state.paused { BudgetState::Paused } else { BudgetState::Ok };
         }
         if spent >= limit {
+            if state.stop_at_limit {
+                state.stopped = true;
+                drop(state);
+                meter.changed.notify_all();
+                return BudgetState::Paused;
+            }
             state.paused = true;
             meter.event(spent, limit, BudgetState::Paused);
             let ask = meter.desk.is_some() && state.asking.is_none();
@@ -202,6 +219,8 @@ impl Budget {
             return Admit::Go(self.hold(state, estimate));
         };
         if spent >= limit {
+            let mut state = state;
+            state.wanted = estimate;
             drop(state);
             self.charge(None, 0.0);
             return Admit::Wait;
@@ -210,6 +229,8 @@ impl Budget {
         if committed > limit && state.reserved > 0 {
             return Admit::Wait;
         }
+        let mut state = state;
+        state.wanted = estimate;
         let reservation = self.hold(state, estimate);
         self.charge(None, 0.0);
         Admit::Go(reservation)
@@ -244,6 +265,11 @@ impl Budget {
             }
             state = meter.changed.wait_timeout(state, POLL).unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// Reaching the limit stops the run instead of pausing it to ask.
+    pub fn stop_at_limit(&self) {
+        self.0.lock().stop_at_limit = true;
     }
 
     /// `Command::SetRunBudget`: the new limit (`None`: none); paused agents go on.
@@ -333,6 +359,7 @@ impl Budget {
         let id: Arc<str> = format!("flow-task-budget-{}-{}", meter.run, uuid::Uuid::now_v7()).into();
         let approval = Approval {
             id: id.clone(),
+            request: None,
             title: format!("{copy} reached its {} task budget. Continue?", usd_exact(limit)),
             detail: Some(format!("Flock flow ‘{}’: the other agents of the run go on meanwhile.", meter.flow)),
             tool: None,
@@ -382,25 +409,41 @@ impl Meter {
         (self.emit)(Event::Flow(FlowEvent::Budget { run: self.run.clone(), total_usd: spent, limit_usd: limit, state }));
     }
 
-    /// Raise "‘<flow>’ has spent its $10.00 budget. Continue?" on the desk
-    /// and act on the answer on a thread of its own (charging never blocks).
+    /// Raise "Reached this run's limit" on the desk (sheet 151912) and act
+    /// on the answer on a thread of its own (charging never blocks): allow
+    /// a little more for this run only, a new limit (the UI saved it to the
+    /// flow), or stop and keep what's done.
     fn ask_run(meter: &Arc<Self>, id: Arc<str>, spent: f64, limit: f64) {
         let Some(desk) = &meter.desk else { return };
         let option = |id: &str, label: String, kind| ApprovalOption { id: id.into(), label, kind };
-        let (little, more) = (limit * 1.5, limit * 2.0);
+        let (node, wanted) = {
+            let state = meter.lock();
+            (state.node.clone(), state.wanted as f64 / 1e6)
+        };
+        let allow = allowance(spent, limit, wanted);
+        let card = crate::agent_loop::pausing::facts(&[
+            ("kind", "budget".into()),
+            ("node", node.map(|node| node.to_string()).unwrap_or_default()),
+            ("flow", meter.flow.clone()),
+            ("spent", format!("{spent:.2}")),
+            ("limit", format!("{limit:.2}")),
+            ("need", if wanted > 0.0 { format!("{wanted:.2}") } else { String::new() }),
+            ("allow", format!("{allow:.2}")),
+        ]);
         let approval = Approval {
             id,
-            title: format!("‘{}’ has spent its {} budget. Continue?", meter.flow, usd_exact(limit)),
+            request: None,
+            title: format!("‘{}’ reached its {} limit for a run.", meter.flow, usd_exact(limit)),
             detail: Some(format!(
-                "The run has spent {} of {}. Its agents wait before their next request until you answer.",
+                "The run has spent {} of {}. Its agents wait before their next request until you answer.\n\n{card}",
                 usd_exact(spent),
                 usd_exact(limit)
             )),
             tool: None,
             options: vec![
-                option(CONTINUE_LITTLE, format!("Continue up to {}", usd(little)), ApprovalKind::Choice),
-                option(CONTINUE_MORE, format!("Continue up to {}", usd(more)), ApprovalKind::Choice),
-                option(STOP_RUN, "Stop the run".to_owned(), ApprovalKind::RejectOnce),
+                option(ALLOW_MORE, format!("Allow {} more, this run only", usd_exact(allow)), ApprovalKind::Choice),
+                option(RAISE_LIMIT, "Raise the flow's limit".to_owned(), ApprovalKind::Typed),
+                option(STOP_RUN, "Stop and keep what's done".to_owned(), ApprovalKind::RejectOnce),
             ],
         };
         let (reply, answers) = mpsc::channel();
@@ -414,9 +457,11 @@ impl Meter {
                     let mut state = budget.0.lock();
                     state.asking = None;
                 }
-                match &*option {
-                    CONTINUE_LITTLE => budget.set_limit(Some(little)),
-                    CONTINUE_MORE => budget.set_limit(Some(more)),
+                let (picked, typed) = parse_ask_reply(&option);
+                let raised = typed.and_then(|typed| typed.trim().trim_start_matches('$').parse::<f64>().ok()).filter(|raised| *raised > 0.0);
+                match (picked.first().copied(), raised) {
+                    (Some(ALLOW_MORE), _) => budget.set_limit(Some(limit + allow)),
+                    (Some(RAISE_LIMIT), Some(raised)) => budget.set_limit(Some(raised)),
                     _ => budget.stop(),
                 }
                 return;
@@ -426,6 +471,21 @@ impl Meter {
             log::error!("can't wait for the budget answer: {error}");
         }
     }
+}
+
+/// "Allow $0.20 more": enough for what was spent past the limit and what
+/// the next request needs (a quarter of the limit when that isn't known),
+/// rounded up to a round step.
+pub(crate) fn allowance(spent: f64, limit: f64, wanted: f64) -> f64 {
+    let need = (spent - limit).max(0.0) + if wanted > 0.0 { wanted } else { limit * 0.25 };
+    let step = if need < 1.0 {
+        0.1
+    } else if need < 10.0 {
+        1.0
+    } else {
+        5.0
+    };
+    ((need / step - 1e-9).ceil().max(1.0) * step * 100.0).round() / 100.0
 }
 
 /// Seats: copies at once per node, agents at once per run.

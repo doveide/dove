@@ -22,6 +22,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
+use crate::kit::Control as _;
+
 use crate::{
     settings::{
         registry::{Choice, Control, Hue, Setting, grouped},
@@ -165,7 +167,7 @@ pub fn card(rows: Vec<AnyElement>, t: &Tokens) -> Div {
         .rounded(px(10.))
         .border_1()
         .border_color(t.veil(0x0f))
-        .bg(t.veil(0x07))
+        .bg(t.card_bg)
         .children(rows.into_iter().enumerate().map(|(ix, row)| {
             div()
                 .w_full()
@@ -223,14 +225,24 @@ pub fn toggle(id: impl Into<ElementId>, on: bool, t: &Tokens, on_toggle: impl Fn
         .h(px(18.))
         .p(px(2.))
         .rounded(px(9.))
-        .bg(if on { t.blue } else { t.veil(0x29) })
+        // The vivid blue in both themes, as the light frames draw it.
+        .bg(if on { crate::theme::vivid(t.blue) } else { t.veil(0x29) })
         .cursor_pointer()
+        // A Tab stop, ringed while the keys are on it; Space flips it.
+        .tab_index(0)
+        .role(gpui_kit::accesskit::Role::Switch)
+        .aria_toggled(if on { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False })
+        .focus_visible({
+            let ring = crate::kit::focus_ring(t);
+            move |style| style.shadow(ring)
+        })
         .on_click(move |_, window, cx| on_toggle(!on, window, cx))
         .child(div().size(px(14.)).rounded_full().bg(gpui_kit::white()))
 }
 
 /// An outline button ("Change for dove", "Cancel", "Edit .editorconfig").
 pub fn outline_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t: &Tokens, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let text: SharedString = text.into();
     div()
         .id(id)
         .flex()
@@ -247,12 +259,14 @@ pub fn outline_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t
         .text_size(px(12.))
         .line_height(px(15.))
         .text_color(t.text)
+        .control(gpui_kit::accesskit::Role::Button, text.clone(), t)
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(text.into())
+        .child(text)
 }
 
 /// The light filled button ("Allow", "Restart now", "Import").
 pub fn primary_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t: &Tokens, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let text: SharedString = text.into();
     div()
         .id(id)
         .flex()
@@ -268,14 +282,17 @@ pub fn primary_button(id: impl Into<ElementId>, text: impl Into<SharedString>, t
         .line_height(px(15.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.chrome_bg)
+        .control(gpui_kit::accesskit::Role::Button, text.clone(), t)
         .on_click(move |_, window, cx| on_click(window, cx))
-        .child(text.into())
+        .child(text)
 }
 
 /// A blue text link ("Use that", "Reset").
 pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f32, t: &Tokens, on_click: impl Fn(&mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let text: SharedString = text.into();
     div()
         .id(id)
+        .control(gpui_kit::accesskit::Role::Link, text.clone(), t)
         .flex_none()
         .text_size(px(size))
         .line_height(px(15.))
@@ -287,13 +304,15 @@ pub fn link(id: impl Into<ElementId>, text: impl Into<SharedString>, size: f32, 
             cx.stop_propagation();
             on_click(window, cx)
         })
-        .child(text.into())
+        .child(text)
 }
 
 /// The select's face: the choice's icon, its label and a chevron.
 fn select_face(id: SharedString, choice: Option<&Choice>, fallback: &str, open: bool, t: &Tokens) -> Stateful<Div> {
     div()
         .id(ElementId::Name(id))
+        .control(gpui_kit::accesskit::Role::ComboBox, format!("{}: pick another", choice.map_or(fallback, |choice| choice.label)), t)
+        .aria_expanded(open)
         .flex()
         .flex_none()
         .items_center()
@@ -347,7 +366,12 @@ pub fn select(
     let shown = pending.or(chosen).map(|ix| &choices[ix]);
     let fallback = current.as_str().unwrap_or("").to_string();
     let face_key = key.clone();
+    // Named after its setting when it is one ("When Dove opens: Reopen the
+    // last projects").
+    let setting = key.split('@').next().and_then(|id| crate::settings::registry::find(id.trim_end_matches("-list")));
+    let shown_label = shown.map_or(fallback.as_str(), |choice| choice.label).to_string();
     let face = select_face(SharedString::from(format!("select-{key}")), shown, &fallback, is_open || pending.is_some(), t)
+        .when_some(setting, |this, setting| this.aria_label(format!("{}: {shown_label}", setting.label)))
         .when(pending.is_some(), |this| this.bg(t.veil(0x1a)))
         .on_click(move |_, _, cx| {
             let reopen = !matches!(Popup::get(cx).0, Some(open) if open == face_key);
@@ -360,6 +384,8 @@ pub fn select(
             let picked = Some(ix) == chosen;
             div()
                 .id(ix)
+                .control(gpui_kit::accesskit::Role::ListBoxOption, choice.label, t)
+                .aria_selected(picked)
                 .flex()
                 .items_start()
                 .gap(px(9.))
@@ -431,6 +457,8 @@ pub fn select(
                             this.child(
                                 div()
                                     .id("only")
+                                    .control(gpui_kit::accesskit::Role::CheckBox, format!("Only in {project}"), t)
+                                    .aria_toggled(if only_project { gpui_kit::accesskit::Toggled::True } else { gpui_kit::accesskit::Toggled::False })
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -559,6 +587,8 @@ pub fn segmented(key: impl Into<SharedString>, choices: &'static [Choice], curre
             let on_pick = on_pick.clone();
             div()
                 .id(ix)
+                .control(gpui_kit::accesskit::Role::RadioButton, choice.label, t)
+                .aria_toggled(gpui_kit::accesskit::Toggled::from(on))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -695,6 +725,7 @@ pub fn stepper(key: SharedString, field: &Entity<StepperField>, value: &Value, s
         .child(
             div()
                 .id("minus")
+                .control(gpui_kit::accesskit::Role::Button, "Less", &t)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -727,6 +758,7 @@ pub fn stepper(key: SharedString, field: &Entity<StepperField>, value: &Value, s
         .child(
             div()
                 .id("plus")
+                .control(gpui_kit::accesskit::Role::Button, "More", &t)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -816,6 +848,7 @@ pub fn chips(
             .child(
                 div()
                     .id("remove")
+                    .control(gpui_kit::accesskit::Role::Button, format!("Remove {item}"), &t)
                     .cursor_pointer()
                     .child(Icon::new(IconName::X).size(px(16.)).text_color(t.text_muted))
                     .on_click(move |_, window, cx| {
@@ -841,6 +874,7 @@ pub fn chips(
         let field = field.clone();
         div()
             .id("add")
+            .control(gpui_kit::accesskit::Role::Button, "Add", &t)
             .flex()
             .flex_none()
             .items_center()
@@ -963,6 +997,7 @@ pub fn control(row: &RowCx, window: &mut Window, cx: &mut App) -> (Option<AnyEle
                     toggle(ElementId::Name(format!("toggle-{key}").into()), on, &t, move |on, _, cx| {
                         store::set(setting.id, &scope, Some(Value::Bool(on)), cx)
                     })
+                    .aria_label(setting.label)
                     .into_any_element(),
                 ),
                 None,

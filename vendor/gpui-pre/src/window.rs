@@ -1036,6 +1036,10 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+    /// dove patch (a11y of cached views): what its prepaint added to the a11y
+    /// tree, replayed when it's reused with a cached view (a dropdown a dock
+    /// panel draws).
+    a11y: Option<Rc<crate::window::a11y::A11yRecord>>,
 }
 
 pub(crate) struct Frame {
@@ -4286,6 +4290,7 @@ impl Window {
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
+                    let a11y_mark = self.a11y.is_active().then(|| self.a11y.mark());
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -4295,9 +4300,11 @@ impl Window {
                             });
                         });
                     });
-                    self.next_frame.deferred_draws[deferred_draw_ix].accessed_entities =
-                        accessed_entities;
-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
+                    let a11y = a11y_mark.map(|mark| Rc::new(self.a11y.record_since(mark)));
+                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                    deferred_draw.accessed_entities = accessed_entities;
+                    deferred_draw.element = Some(element);
+                    deferred_draw.a11y = a11y;
                 } else {
                     cx.entities.extend_accessed(
                         self.next_frame.deferred_draws[deferred_draw_ix]
@@ -4306,6 +4313,14 @@ impl Window {
                             .copied(),
                     );
                     self.reuse_prepaint(prepaint_range);
+                    // dove patch (a11y of cached views): a reused prepaint
+                    // pushes no a11y nodes.
+                    if self.a11y.is_active()
+                        && let Some(record) = self.next_frame.deferred_draws[deferred_draw_ix].a11y.clone()
+                    {
+                        let focused = self.focus;
+                        self.a11y.replay(&record, focused);
+                    }
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -4426,6 +4441,7 @@ impl Window {
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
                     accessed_entities: deferred_draw.accessed_entities.clone(),
+                    a11y: deferred_draw.a11y.clone(),
                 }),
         );
     }
@@ -4909,6 +4925,7 @@ impl Window {
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
             accessed_entities: FxHashSet::default(),
+            a11y: None,
         });
     }
 
@@ -7516,7 +7533,11 @@ impl Window {
 
         // Fall back to built-in action handling.
         match request.action {
-            accesskit::Action::Click => {
+            // dove patch (a11y press): Expand and Collapse are how UI
+            // Automation presses anything reporting an expanded state (a
+            // menu button, a tree row): it offers no Invoke for those, and
+            // asks only for the state they aren't in, which a click toggles.
+            accesskit::Action::Click | accesskit::Action::Expand | accesskit::Action::Collapse => {
                 if let Some(bounds) = self.a11y.node_bounds.get(&request.target_node).copied() {
                     let center = bounds.center();
                     let mouse_down = PlatformInput::MouseDown(crate::MouseDownEvent {
@@ -10659,6 +10680,136 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    /// dove patch (a11y press): UI Automation presses a control that reports
+    /// an expanded state (a menu button, a tree row) with Expand or Collapse,
+    /// as it offers no Invoke for it. Both click the control, also in a
+    /// cached view whose prepaint was reused.
+    #[gpui::test]
+    fn a11y_expand_and_collapse_press_a_menu_button(cx: &mut TestAppContext) {
+        struct Menu {
+            open: bool,
+        }
+
+        impl Render for Menu {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    div()
+                        .id("menu")
+                        .role(accesskit::Role::Button)
+                        .aria_expanded(self.open)
+                        .size(px(20.))
+                        .on_click(cx.listener(|menu, _, _, cx| {
+                            menu.open = !menu.open;
+                            cx.notify();
+                        })),
+                )
+            }
+        }
+
+        struct Root {
+            menu: crate::Entity<Menu>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.menu
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let menu = cx.new(|_| Menu { open: false });
+        let window = cx.add_window({
+            let menu = menu.clone();
+            move |_, _| Root { menu }
+        });
+        // Two frames, the second reusing the menu's prepaint, then `action`
+        // on the menu button, which must advertise it.
+        let press = |action: accesskit::Action, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.a11y.activate_for_test();
+                window.draw(cx).clear(cx);
+                window.draw(cx).clear(cx);
+                let update = window.a11y.last_tree_update().expect("a11y is active");
+                let (target_node, node) = update
+                    .nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == accesskit::Role::Button)
+                    .expect("the menu button has a node");
+                assert!(node.supports_action(action), "{action:?} isn't advertised");
+                let target_node = *target_node;
+                window.handle_a11y_action(
+                    accesskit::ActionRequest {
+                        action,
+                        target_tree: accesskit::TreeId::ROOT,
+                        target_node,
+                        data: None,
+                    },
+                    cx,
+                );
+            })
+            .expect("window exists");
+        };
+
+        press(accesskit::Action::Expand, cx);
+        assert!(cx.read(|cx| menu.read(cx).open), "Expand opens the menu");
+        press(accesskit::Action::Collapse, cx);
+        assert!(!cx.read(|cx| menu.read(cx).open), "Collapse closes it");
+    }
+
+    /// dove patch (a11y of cached views): what a cached view draws deferred (a
+    /// dropdown a dock panel opens) stays in the a11y tree while the view's
+    /// prepaint is reused.
+    #[gpui::test]
+    fn a11y_keeps_a_cached_views_deferred_draws(cx: &mut TestAppContext) {
+        struct Panel;
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(crate::deferred(
+                    div()
+                        .id("option")
+                        .role(accesskit::Role::ListBoxOption)
+                        .size(px(10.)),
+                ))
+            }
+        }
+
+        struct Root {
+            panel: crate::Entity<Panel>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.panel
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let panel = cx.new(|_| Panel);
+        let window = cx.add_window(move |_, _| Root { panel });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.a11y.activate_for_test();
+            for frame in 0..3 {
+                window.draw(cx).clear(cx);
+                let update = window.a11y.last_tree_update().expect("a11y is active");
+                assert!(
+                    update
+                        .nodes
+                        .iter()
+                        .any(|(_, node)| node.role() == accesskit::Role::ListBoxOption),
+                    "frame {frame} lost the deferred option"
+                );
+            }
+        })
+        .expect("window exists");
     }
 
     #[gpui::test]
