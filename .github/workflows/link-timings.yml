@@ -1,0 +1,109 @@
+# Throwaway measurement for #197, #198 and #199; this branch is never merged.
+# Each job builds the workspace's tests with no cache (the cold build), then touches every file
+# under crates/ and vendor/ and builds again. The second build is what a CI job with a full
+# cache rebuilds: dove's crates, the vendored GPUI crates and the links. Variants change only
+# the debug info level and the linker.
+name: Link timings
+
+on:
+  push:
+    branches: [ci/link-timings]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  GGML_NATIVE: "OFF"
+
+jobs:
+  time:
+    name: ${{ matrix.os }} / ${{ matrix.variant }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, variant: limited }
+          - { os: ubuntu-24.04, variant: line-tables }
+          - { os: ubuntu-24.04-arm, variant: limited }
+          - { os: ubuntu-24.04-arm, variant: line-tables }
+          - { os: ubuntu-24.04-arm, variant: line-tables+lld }
+          - { os: ubuntu-24.04-arm, variant: line-tables+mold }
+          - { os: windows-2022, variant: limited }
+          - { os: windows-2022, variant: line-tables }
+          - { os: windows-2022, variant: line-tables+rust-lld }
+          - { os: windows-11-arm, variant: limited }
+          - { os: windows-11-arm, variant: line-tables }
+          - { os: windows-11-arm, variant: line-tables+rust-lld }
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: clang-cl for whisper.cpp
+        if: matrix.os == 'windows-11-arm'
+        shell: bash
+        run: |
+          echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+          echo "CC=clang-cl" >> "$GITHUB_ENV"
+          echo "CXX=clang-cl" >> "$GITHUB_ENV"
+          echo "CXXFLAGS_aarch64_pc_windows_msvc=-EHsc" >> "$GITHUB_ENV"
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libclang-dev \
+            libasound2-dev libfontconfig-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
+            keyutils lld mold
+
+      - name: Variant
+        shell: bash
+        run: |
+          case "${{ matrix.variant }}" in
+            line-tables*) echo "CARGO_PROFILE_DEV_DEBUG=line-tables-only" >> "$GITHUB_ENV" ;;
+          esac
+          case "${{ matrix.variant }}" in
+            *+lld)  echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=lld" >> "$GITHUB_ENV" ;;
+            *+mold) echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-Clink-arg=-fuse-ld=mold" >> "$GITHUB_ENV" ;;
+            *+rust-lld)
+              echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV"
+              echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=rust-lld" >> "$GITHUB_ENV" ;;
+          esac
+          env | grep -E '^CARGO_(PROFILE|TARGET)_' || true
+
+      # lld-link needs the MSVC and Windows SDK library paths that link.exe finds by itself.
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: endsWith(matrix.variant, '+rust-lld')
+        with:
+          arch: ${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}
+
+      - name: Fetch
+        run: cargo fetch --locked
+
+      - name: Cold build
+        shell: bash
+        run: |
+          start=$SECONDS
+          cargo test --workspace --locked --no-run
+          echo "COLD=$((SECONDS - start))" >> "$GITHUB_ENV"
+
+      - name: Rebuild after touching crates/ and vendor/
+        shell: bash
+        run: |
+          find crates vendor -type f -print0 | xargs -0 touch
+          start=$SECONDS
+          cargo test --workspace --locked --no-run --timings
+          warm=$((SECONDS - start))
+          size=$(du -sm target | cut -f1)
+          echo "| ${{ matrix.os }} | ${{ matrix.variant }} | ${COLD}s | ${warm}s | ${size} MB |" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "RESULT ${{ matrix.os }} ${{ matrix.variant }} cold=${COLD} warm=${warm} target_mb=${size}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: timings-${{ matrix.os }}-${{ matrix.variant }}
+          path: target/cargo-timings/cargo-timing.html
+          if-no-files-found: ignore
