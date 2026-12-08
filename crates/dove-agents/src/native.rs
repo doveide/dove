@@ -90,10 +90,11 @@ pub fn sessions() -> anyhow::Result<Arc<SessionStore>> {
 }
 
 /// The saved transcript of the Flock worker `agent` of the session
-/// `session_id` (from `Event::SessionId`), as items: for watching a worker
-/// that finished, was interrupted, or ran in a resumed session. Empty when
-/// no such worker ran. Blocking (SQLite): call it off the UI thread.
-pub fn worker_transcript(session_id: &str, agent: &str) -> anyhow::Result<Vec<crate::model::Item>> {
+/// `session_id` (from `Event::SessionId`), as items, each with when it was
+/// saved (ms since the epoch): for watching a worker that finished, was
+/// interrupted, or ran in a resumed session. Empty when no such worker ran.
+/// Blocking (SQLite): call it off the UI thread.
+pub fn worker_transcript(session_id: &str, agent: &str) -> anyhow::Result<Vec<(crate::model::Item, i64)>> {
     dove_agent::worker_transcript(&runtime()?.sessions, session_id, agent)
 }
 

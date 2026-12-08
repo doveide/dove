@@ -368,6 +368,10 @@ pub(super) struct AgentOrigin {
     span: Span,
     settled: Settled,
     overrides: HashMap<PathBuf, Override>,
+    /// What the user left of a file they wrote over and then kept (an
+    /// undone line, then Keep): the number of the edit it stood for, and
+    /// its text. What that edit's turn amounts to.
+    kept_heads: HashMap<PathBuf, (usize, Arc<str>)>,
     /// [`edits::session_fingerprint`] of the edits last derived from.
     fingerprint: Option<u64>,
     /// The pending change per path, as last derived.
@@ -418,6 +422,7 @@ impl ChangeSet {
             span,
             settled: Settled::default(),
             overrides: HashMap::new(),
+            kept_heads: HashMap::new(),
             fingerprint: None,
             changes: Vec::new(),
             last_edit: HashMap::new(),
@@ -512,6 +517,15 @@ impl ChangeSet {
 
     pub(super) fn keep_agent(&mut self, file: Option<super::FileId>, cx: &mut Context<Self>) -> Result<(), SharedString> {
         let paths = self.agent_paths(file)?;
+        if let Origin::Agent(AgentOrigin { overrides, kept_heads, .. }) = &mut self.origin {
+            for (path, chosen) in overrides.iter() {
+                if let Some(head) = &chosen.head
+                    && paths.as_ref().is_none_or(|paths| paths.contains(path))
+                {
+                    kept_heads.insert(path.clone(), head.clone());
+                }
+            }
+        }
         self.settle_agent(paths, cx);
         Ok(())
     }
@@ -648,6 +662,25 @@ impl ChangeSet {
         };
         let session = origin.session.read(cx);
         pending_in(edits::session_edits(session.items(), session.worker_edits()), &origin.who, &origin.settled, turn, session.cwd())
+    }
+
+    /// `files` (changed in items `turn`, as [`edits::turn_changes`] counts
+    /// them) with the lines they gained and lost as the user left them: a
+    /// file they wrote over (an undone line), kept or not, counts what is
+    /// in it now, when the edit they wrote over is of `turn`.
+    pub(crate) fn recount(&self, files: &mut [FileChanges], turn: Range<usize>, cx: &gpui_kit::App) {
+        let Origin::Agent(origin) = &self.origin else {
+            return;
+        };
+        let session = origin.session.read(cx);
+        let mine = edits_of(edits::session_edits(session.items(), session.worker_edits()), &origin.who);
+        for file in files {
+            let left = origin.overrides.get(&file.path).and_then(|chosen| chosen.head.as_ref()).or_else(|| origin.kept_heads.get(&file.path));
+            let Some((number, text)) = left else { continue };
+            if number.checked_sub(1).and_then(|ix| mine.get(ix)).is_some_and(|edit| turn.contains(&edit.at)) {
+                (file.added, file.removed) = edits::line_counts(file.before.as_deref(), text);
+            }
+        }
     }
 }
 

@@ -33,6 +33,7 @@ mod new_task;
 mod no_model;
 mod plan;
 mod queued;
+mod steps;
 mod task_panel;
 mod symbol_picker;
 mod task_view;
@@ -630,8 +631,10 @@ impl AgentsPanel {
             let session = view.session().read(cx);
             match view.agent() {
                 Some(agent) => {
-                    let role = tasks::find_agent(session.subagents(), agent).map(tasks::agent_role).unwrap_or(crate::kit::Role::Worker);
-                    (tasks::title(session), SharedString::from(role.label()), Some(role))
+                    let found = tasks::find_agent(session.subagents(), agent);
+                    let role = found.map(tasks::agent_role).unwrap_or(crate::kit::Role::Worker);
+                    let name = found.map_or_else(|| SharedString::from(agent.to_string()), |found| SharedString::from(found.name.clone()));
+                    (tasks::title(session), name, Some(role))
                 }
                 None => (SharedString::new_static("All tasks"), tasks::title(session), None),
             }
@@ -640,7 +643,7 @@ impl AgentsPanel {
         let back_button = h_flex()
             .id("agents-panel-back")
             .control(accesskit::Role::Button, format!("Back to {back}"), &t)
-            .flex_none()
+            .min_w_0()
             .max_w(px(150.))
             .gap(px(4.))
             .py(px(4.))
@@ -675,7 +678,10 @@ impl AgentsPanel {
             .child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f)))
             .child(
                 h_flex()
-                    .flex_1()
+                    // An agent's name shows whole; the task's title gives
+                    // way to the back button's.
+                    .when(role.is_some(), |this| this.flex_none().max_w(px(160.)))
+                    .when(role.is_none(), |this| this.flex_1())
                     .min_w_0()
                     .gap(px(6.))
                     .children(role.map(|role| role_icon(role, 13., &t)))
@@ -689,6 +695,7 @@ impl AgentsPanel {
                             .child(title),
                     ),
             )
+            .when(role.is_some(), |this| this.child(div().flex_1()))
             .child(new_task)
             .children(pin)
             .into_any_element()

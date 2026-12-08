@@ -15,7 +15,7 @@ use std::{
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, MoveDown, MoveUp},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -73,6 +73,9 @@ pub struct StartScreen {
     rows: Vec<model::StartRow>,
     folders: HashMap<PathBuf, Folder>,
     hovered: Option<PathBuf>,
+    /// The row of the shown ones the arrow keys are on: Enter opens it.
+    selected: Option<usize>,
+    list_scroll: ScrollHandle,
     menu: Option<(Entity<Menu>, Subscription)>,
     focus: FocusHandle,
     _events: Subscription,
@@ -90,21 +93,33 @@ impl StartScreen {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Find a project"));
         let events = cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
-            InputEvent::Change => cx.notify(),
-            InputEvent::PressEnter { .. } => {
-                if let Some(row) = this.shown_rows(cx).into_iter().next() {
-                    cx.emit(StartEvent::Open(row.path.clone()));
-                }
+            InputEvent::Change => {
+                // A search starts on its first match.
+                this.selected = (!this.query(cx).is_empty()).then_some(0);
+                this.list_scroll.scroll_to_item(0);
+                cx.notify();
             }
+            InputEvent::PressEnter { secondary, .. } => this.open_selected(*secondary, cx),
             _ => {}
         });
-        Self { search, rows: Vec::new(), folders: HashMap::new(), hovered: None, menu: None, focus: cx.focus_handle(), _events: events }
+        Self {
+            search,
+            rows: Vec::new(),
+            folders: HashMap::new(),
+            hovered: None,
+            selected: None,
+            list_scroll: ScrollHandle::new(),
+            menu: None,
+            focus: cx.focus_handle(),
+            _events: events,
+        }
     }
 
     /// The recent projects changed: list them again and read their folders.
     pub fn set_rows(&mut self, rows: Vec<model::StartRow>, cx: &mut Context<Self>) {
         self.folders = rows.iter().map(|row| (row.path.clone(), folder(&row.path))).collect();
         self.rows = rows;
+        self.selected = self.selected.filter(|ix| *ix < self.shown_rows(cx).len());
         cx.notify();
     }
 
@@ -115,6 +130,34 @@ impl StartScreen {
     fn shown_rows(&self, cx: &App) -> Vec<&model::StartRow> {
         let query = self.query(cx);
         self.rows.iter().filter(|row| query.is_empty() || model::matches_project(&name_of(&row.path), &row.path, &query)).collect()
+    }
+
+    /// Move the selection one row down or up the shown ones (from none, Down
+    /// takes the first and Up the last).
+    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.shown_rows(cx).len();
+        let Some(last) = count.checked_sub(1) else { return };
+        let ix = match (self.selected, down) {
+            (Some(ix), true) => (ix + 1).min(last),
+            (Some(ix), false) => ix.saturating_sub(1),
+            (None, true) => 0,
+            (None, false) => last,
+        };
+        self.selected = Some(ix);
+        self.list_scroll.scroll_to_item(ix);
+        cx.notify();
+    }
+
+    /// Enter: open the selected row (the first when none is), in a new
+    /// window with Ctrl; a folder that moved asks where it is now.
+    fn open_selected(&mut self, new_window: bool, cx: &mut Context<Self>) {
+        let Some(row) = self.shown_rows(cx).get(self.selected.unwrap_or(0)).map(|row| row.path.clone()) else { return };
+        let missing = self.folders.get(&row).is_some_and(|folder| !folder.exists);
+        cx.emit(match (missing, new_window) {
+            (true, _) => StartEvent::Locate(row),
+            (false, true) => StartEvent::NewWindow(row),
+            (false, false) => StartEvent::Open(row),
+        });
     }
 
     fn open_menu(&mut self, path: PathBuf, position: Point<Pixels>, pinned: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -302,7 +345,7 @@ impl StartScreen {
             )
     }
 
-    fn render_row(&self, row: &model::StartRow, ix: usize, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_row(&self, row: &model::StartRow, ix: usize, selected: bool, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let name = name_of(&row.path);
         let folder = self.folders.get(&row.path).cloned().unwrap_or(Folder { exists: true, git: false, branch: None });
         let hovered = self.hovered.as_ref().is_some_and(|hovered| dove_os::paths::same_path(hovered, &row.path));
@@ -369,14 +412,21 @@ impl StartScreen {
         };
         div()
             .id(("start-row", ix))
+            .role(gpui_kit::accesskit::Role::ListItem)
+            .aria_label(name.clone())
+            .aria_selected(selected)
             .flex()
             .flex_none()
             .items_center()
             .gap(px(12.))
             .h(px(56.))
-            .px(px(12.))
+            .px(px(10.))
             .rounded(px(9.))
-            .when(hovered, |this| this.bg(t.veil(0x0f)))
+            .when(hovered || selected, |this| this.bg(t.veil(0x0f)))
+            // The row the keys are on is ringed in the accent, as keyboard
+            // focus is (a border: the list clips a ring's shadow).
+            .border_2()
+            .border_color(if selected { t.accent } else { gpui_kit::transparent_black() })
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 if *hovered {
                     this.hovered = Some(hover_path.clone());
@@ -385,7 +435,9 @@ impl StartScreen {
                 }
                 cx.notify();
             }))
-            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                this.selected = Some(ix);
+                cx.notify();
                 if event.click_count() >= 2 && !missing {
                     cx.emit(StartEvent::Open(open_path.clone()));
                 }
@@ -488,7 +540,7 @@ impl StartScreen {
         let focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         let shown = self.shown_rows(cx);
         let count = shown.len();
-        let rows: Vec<Stateful<Div>> = shown.into_iter().enumerate().map(|(ix, row)| self.render_row(row, ix, &t, cx)).collect();
+        let rows: Vec<Stateful<Div>> = shown.into_iter().enumerate().map(|(ix, row)| self.render_row(row, ix, self.selected == Some(ix), &t, cx)).collect();
         let searching = !query.is_empty();
         base.child(
             div()
@@ -516,10 +568,10 @@ impl StartScreen {
                 .text_size(px(12.5))
                 .line_height(px(15.))
                 .text_color(t.text_muted)
-                .child("Pinned first, then the latest. Double-click opens; drag a folder anywhere to add it."),
+                .child("Pinned first, then the latest. Double-click or Enter opens; drag a folder anywhere to add it."),
         )
         .child(div().h(px(20.)))
-        .child(div().id("start-list").flex().flex_col().gap(px(2.)).flex_shrink(1.).min_h_0().overflow_y_scroll().children(rows))
+        .child(div().id("start-list").flex().flex_col().gap(px(2.)).flex_shrink(1.).min_h_0().overflow_y_scroll().track_scroll(&self.list_scroll).children(rows))
         .when(searching, |this| {
             this.child(div().h(px(12.))).child(
                 div()
@@ -569,6 +621,7 @@ impl Render for StartScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let search = self.search.clone();
+        let focus = self.focus.clone();
         div()
             .id("start-screen")
             .track_focus(&self.focus)
@@ -576,13 +629,37 @@ impl Render for StartScreen {
             .flex()
             .size_full()
             .bg(t.panel_bg)
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            // ↑↓ move through Recent from Find too (its field's own moves
+            // are only to the line's ends).
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                cx.stop_propagation();
+                this.step(false, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                cx.stop_propagation();
+                this.step(true, cx);
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 let keys = &event.keystroke;
-                if keys.key == "f" && (keys.modifiers.control || keys.modifiers.platform) && !keys.modifiers.shift && !keys.modifiers.alt {
+                let secondary = keys.modifiers.control || keys.modifiers.platform;
+                let plain = !keys.modifiers.shift && !keys.modifiers.alt;
+                if keys.key == "f" && secondary && plain {
                     search.update(cx, |field, cx| field.focus(window, cx));
                     cx.stop_propagation();
+                    return;
                 }
-            })
+                // The rest only with the screen itself focused: Find's field
+                // sends its Enter as PressEnter.
+                if !focus.is_focused(window) || !plain {
+                    return;
+                }
+                match keys.key.as_str() {
+                    "down" | "up" if !secondary => this.step(keys.key == "down", cx),
+                    "enter" => this.open_selected(secondary, cx),
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .child(self.render_left(cx))
             .child(self.render_right(window, cx))
             .children(self.menu.as_ref().map(|(menu, _)| kit::menu_overlay(menu, cx)))

@@ -148,6 +148,9 @@ pub struct MergeState {
     /// A rebase stopped (pulling with Rebase), not a merge: finishing goes
     /// on with the next commit, cancelling puts the branch back.
     pub rebase: bool,
+    /// It brings the remote's commits in (a pull, or a merge of a remote
+    /// branch), not one local branch into another.
+    pub pull: bool,
     /// Who made the last commit merged in, and when (Unix seconds).
     pub author: String,
     pub time: i64,
@@ -169,7 +172,15 @@ pub fn merge_state(root: &Path) -> Result<Option<MergeState>> {
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
     let remotes = remote_urls(root);
     let conflicted = conflicted_in(&message);
-    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, author, time }))
+    Ok(Some(MergeState { conflicts, conflicted, merged, theirs: merged_name(&message, &remotes), rebase: false, pull: pulls(&message), author, time }))
+}
+
+/// Whether git's merge `message` is a pull's ("Merge branch 'main' of
+/// <url>") or a remote branch's ("Merge remote-tracking branch
+/// 'origin/main'"), not a local branch's ("Merge branch 'feature'").
+fn pulls(message: &str) -> bool {
+    let first = message.lines().next().unwrap_or_default();
+    first.starts_with("Merge remote-tracking branch") || first.contains("' of ")
 }
 
 /// Files with conflicts left.
@@ -200,17 +211,24 @@ fn rebase_state(root: &Path, git_dir: &Path) -> Result<Option<MergeState>> {
     let merged = merged_cleanly(root, &conflicts);
     let branch = read("head-name");
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
-    let theirs = cli::git(root, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")])
-        .map(|name| name.trim().to_owned())
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "the other branch".to_owned());
+    let upstream = cli::git(root, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{u}}")]).map(|name| name.trim().to_owned()).ok().filter(|name| !name.is_empty());
     let onto = read("onto");
+    // Pulling with Rebase puts your commits on the upstream's tip; any other
+    // rebase is onto a branch of yours, named as git names that commit.
+    let pull = upstream.as_ref().is_some_and(|upstream| cli::git(root, &["rev-parse", upstream]).is_ok_and(|id| id.trim() == onto));
+    let theirs = match upstream.filter(|_| pull) {
+        Some(upstream) => upstream,
+        None => cli::git(root, &["name-rev", "--name-only", "--no-undefined", "--refs=refs/heads/*", &onto])
+            .map(|name| name.trim().to_owned())
+            .ok()
+            .filter(|name| !name.is_empty() && !name.contains(['~', '^']))
+            .unwrap_or_else(|| "the other branch".to_owned()),
+    };
     let about = cli::git(root, &["log", "-1", "--format=%an%x00%at", &onto]).unwrap_or_default();
     let mut fields = about.trim_end().split('\0');
     let author = fields.next().unwrap_or_default().to_owned();
     let time = fields.next().and_then(|time| time.parse().ok()).unwrap_or(0);
-    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, author, time }))
+    Ok(Some(MergeState { conflicted: conflicts.clone(), conflicts, merged, theirs, rebase: true, pull, author, time }))
 }
 
 /// The files under "# Conflicts:" in git's merge message.
@@ -291,7 +309,8 @@ pub fn finish_merge(root: &Path) -> Result<String> {
             return Err(error);
         }
     } else {
-        cli::git(root, &["commit", "--no-edit", "--quiet"])?;
+        // Git's message without its "# Conflicts:" comment lines.
+        cli::git(root, &["commit", "--no-edit", "--cleanup=strip", "--quiet"])?;
     }
     Ok(cli::git(root, &["rev-parse", "--short", "HEAD"])?.trim().to_owned())
 }
@@ -524,14 +543,42 @@ pub fn switch(root: &Path, branch: &str, remote: bool) -> Result<()> {
     cli::git(root, &["switch", "--quiet", branch]).map(drop)
 }
 
+/// Why `name` can't be a branch's name, as `git check-ref-format --branch`
+/// would refuse it, in words; `None` when it can.
+pub fn branch_name_problem(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return Some("Give the branch a name.".into());
+    }
+    if name.chars().any(char::is_whitespace) {
+        return Some("A branch name can't have spaces.".into());
+    }
+    if let Some(bad) = name.chars().find(|c| c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')) {
+        return Some(format!("A branch name can't have “{}” in it.", bad.escape_default()));
+    }
+    if let Some(bad) = ["..", "@{", "//"].into_iter().find(|bad| name.contains(bad)) {
+        return Some(format!("A branch name can't have “{bad}” in it."));
+    }
+    if name.starts_with('-') {
+        return Some("A branch name can't start with “-”.".into());
+    }
+    let parts_bad = name.split('/').any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"));
+    if parts_bad || name.ends_with('.') || name == "@" || name == "HEAD" {
+        return Some(format!("“{name}” can't be a branch name."));
+    }
+    None
+}
+
 /// Make branch `name` from `start` (the checked-out commit when `None`)
 /// and switch to it.
 pub fn create_branch(root: &Path, name: &str, start: Option<&str>) -> Result<()> {
     let name = name.trim();
-    if name.is_empty() {
-        bail!("Give the branch a name.");
+    if let Some(problem) = branch_name_problem(name) {
+        bail!("{problem}");
     }
     cli::git(root, &["check-ref-format", "--branch", name]).map_err(|_| anyhow!("“{name}” can't be a branch name."))?;
+    if cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).is_ok() {
+        bail!("There's already a branch named {name}.");
+    }
     let mut args = vec!["switch", "--quiet", "-c", name];
     args.extend(start);
     cli::git(root, &args).map(drop)
@@ -540,6 +587,14 @@ pub fn create_branch(root: &Path, name: &str, start: Option<&str>) -> Result<()>
 /// Delete local branch `name` (only when its work is merged somewhere).
 pub fn delete_branch(root: &Path, name: &str) -> Result<()> {
     cli::git(root, &["branch", "--delete", "--quiet", name]).map(drop)
+}
+
+/// Delete local branch `name` even when its commits are merged nowhere.
+/// Returns the id it pointed to, so it can be made again from there.
+pub fn force_delete_branch(root: &Path, name: &str) -> Result<String> {
+    let tip = cli::git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")]).map_err(|_| anyhow!("There's no branch named {name}."))?;
+    cli::git(root, &["branch", "-D", "--quiet", name])?;
+    Ok(tip.trim().to_owned())
 }
 
 /// Check out commit `id` (detached).
@@ -554,11 +609,76 @@ pub fn revert(root: &Path, id: &str) -> Result<String> {
 }
 
 /// Undo the last commit and keep what it changed, staged: `reset --soft`.
+/// A merge commit is refused: going back to its first parent would drop
+/// what it merged without a word.
 pub fn undo_last_commit(root: &Path) -> Result<()> {
     if cli::git(root, &["rev-parse", "--verify", "--quiet", "HEAD~1"]).is_err() {
         bail!("The first commit of a repository can't be undone this way.");
     }
+    if cli::git(root, &["rev-parse", "--verify", "--quiet", "HEAD^2"]).is_ok() {
+        bail!("The last commit is a merge: undoing it here would lose what it merged.");
+    }
     cli::git(root, &["reset", "--soft", "--quiet", "HEAD~1"]).map(drop)
+}
+
+/// Where HEAD is: its full id (`None` before the first commit) and the
+/// branch checked out (`None` when detached).
+pub fn head_now(root: &Path) -> (Option<String>, Option<String>) {
+    let id = cli::git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok().map(|id| id.trim().to_owned());
+    let branch = cli::git(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok().map(|name| name.trim().to_owned());
+    (id, branch)
+}
+
+/// A commit just made, so that Undo takes back exactly it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// Its full id.
+    pub id: String,
+    /// The branch it was made on (`None`: HEAD was detached).
+    pub branch: Option<String>,
+    /// Where HEAD was before it: its parent, or for an amend the commit it
+    /// replaced. `None`: it is the repository's first commit.
+    pub before: Option<String>,
+    pub amend: bool,
+}
+
+impl Made {
+    /// The commit HEAD is now, made from `before` (HEAD's id just before
+    /// committing, [`head_now`]).
+    pub fn now(root: &Path, before: Option<String>, amend: bool) -> Result<Made> {
+        let (id, branch) = head_now(root);
+        Ok(Made { id: id.ok_or_else(|| anyhow!("no commit was made"))?, branch, before, amend })
+    }
+
+    pub fn short(&self) -> &str {
+        &self.id[..self.id.len().min(7)]
+    }
+}
+
+/// Take back `made` and keep what it changed, staged: HEAD goes back to
+/// where it was before it (for an amend, the commit it replaced). Refused
+/// once HEAD moved on: another commit, a merge, another branch. Returns the
+/// message it had, to commit again.
+pub fn undo_commit(root: &Path, made: &Made) -> Result<String> {
+    let (id, branch) = head_now(root);
+    if branch != made.branch {
+        bail!("{} was made on {}, and {} is checked out now: it can't be undone from here.", made.short(), on(made.branch.as_deref()), on(branch.as_deref()));
+    }
+    if id.as_deref() != Some(made.id.as_str()) {
+        bail!("{} is no longer the last commit on {}: it can't be undone from here.", made.short(), on(branch.as_deref()));
+    }
+    let message = cli::git(root, &["log", "-1", "--format=%B", &made.id])?;
+    match (&made.before, &made.branch) {
+        (Some(before), _) => cli::git(root, &["reset", "--soft", "--quiet", before])?,
+        // The first commit: the branch goes back to having none.
+        (None, Some(branch)) => cli::git(root, &["update-ref", "-d", &format!("refs/heads/{branch}"), &made.id])?,
+        (None, None) => bail!("The first commit of a repository can't be undone this way."),
+    };
+    Ok(message.trim_end().to_owned())
+}
+
+fn on(branch: Option<&str>) -> String {
+    branch.map_or_else(|| "a detached HEAD".to_owned(), str::to_owned)
 }
 
 /// The last commit's short id, if there is one.
@@ -603,9 +723,19 @@ pub fn git_dir(root: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(text.trim()))
 }
 
-/// When the repository last fetched, if it ever did.
-pub fn last_fetch(root: &Path) -> Option<SystemTime> {
-    fs::metadata(git_dir(root).ok()?.join("FETCH_HEAD")).ok()?.modified().ok()
+/// The repository's last fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastFetch {
+    pub at: SystemTime,
+    /// It got through: git empties FETCH_HEAD when a fetch starts and
+    /// fills it once the remote answered.
+    pub ok: bool,
+}
+
+/// When the repository last fetched (or tried to), if it ever did.
+pub fn last_fetch(root: &Path) -> Option<LastFetch> {
+    let meta = fs::metadata(git_dir(root).ok()?.join("FETCH_HEAD")).ok()?;
+    Some(LastFetch { at: meta.modified().ok()?, ok: meta.len() > 0 })
 }
 
 /// The index lock another git program left, with when it was made: while it
@@ -752,6 +882,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_that_failed_is_told_from_one_that_got_through() {
+        let root = scratch("fetched");
+        commit(&root, "a.txt", "1");
+        assert_eq!(last_fetch(&root), None, "never fetched");
+        let remote = scratch("fetched-remote");
+        commit(&remote, "b.txt", "1");
+        cli::git(&root, &["remote", "add", "origin", remote.to_str().unwrap()]).unwrap();
+        crate::stack::fetch(&root).unwrap();
+        assert!(last_fetch(&root).unwrap().ok);
+
+        cli::git(&root, &["remote", "set-url", "origin", root.join("nowhere").to_str().unwrap()]).unwrap();
+        assert!(crate::stack::fetch(&root).is_err());
+        assert!(!last_fetch(&root).unwrap().ok, "the failed fetch left nothing fetched");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&remote);
+    }
+
+    #[test]
     fn a_pull_that_conflicts_stops_and_can_be_finished() {
         let origin = scratch("pull-origin");
         commit(&origin, "g.rs", "a\nshared\nz\n");
@@ -772,6 +920,7 @@ mod tests {
         assert_eq!(state.conflicted, ["g.rs"]);
         assert_eq!(state.merged, [("other.txt".to_owned(), 'A')]);
         assert_eq!(state.theirs, "origin/main", "a pull names the remote it came from");
+        assert!(state.pull);
         assert_eq!(state.author, "Dove Test");
 
         let text = fs::read_to_string(clone.join("g.rs")).unwrap();
@@ -784,6 +933,9 @@ mod tests {
         assert_eq!(state.conflicted, ["g.rs"], "a resolved file still counts as one the merge stopped on");
         finish_merge(&clone).unwrap();
         assert_eq!(merge_state(&clone).unwrap(), None);
+        let message = cli::git(&clone, &["log", "-1", "--format=%B"]).unwrap();
+        assert!(message.starts_with("Merge branch 'main' of "), "{message}");
+        assert!(!message.contains('#'), "git's comment lines are left out: {message}");
         assert_eq!(push_count(&clone).unwrap(), 2, "the commit and the merge");
         let _ = fs::remove_dir_all(&origin);
         let _ = fs::remove_dir_all(&clone);
@@ -813,6 +965,7 @@ mod tests {
         assert_eq!(pull(&clone, PullMode::Rebase).unwrap(), Pulled::Conflicts(vec!["g.rs".into()]));
         let state = merge_state(&clone).unwrap().unwrap();
         assert!(state.rebase);
+        assert!(state.pull, "a rebase onto the upstream is a pull");
         assert_eq!(state.conflicts, ["g.rs"]);
         assert_eq!(state.theirs, "origin/main");
         fs::write(clone.join("g.rs"), "a\nmine\ntheirs\nz\n").unwrap();
@@ -831,6 +984,34 @@ mod tests {
         assert_eq!(cli::git(&clone, &["rev-parse", "HEAD"]).unwrap(), before);
         let _ = fs::remove_dir_all(&origin);
         let _ = fs::remove_dir_all(&clone);
+    }
+
+    #[test]
+    fn a_local_merge_or_rebase_is_not_a_pull() {
+        let root = scratch("local-merge");
+        commit(&root, "g.rs", "a\nshared\nz\n");
+        cli::git(&root, &["switch", "-q", "-c", "feature"]).unwrap();
+        commit(&root, "g.rs", "a\ntheirs\nz\n");
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        commit(&root, "g.rs", "a\nmine\nz\n");
+
+        assert!(cli::git(&root, &["merge", "feature"]).is_err());
+        let state = merge_state(&root).unwrap().unwrap();
+        assert!(!state.pull && !state.rebase);
+        assert_eq!(state.theirs, "feature");
+        fs::write(root.join("g.rs"), "a\nmine\ntheirs\nz\n").unwrap();
+        mark_resolved(&root, "g.rs").unwrap();
+        finish_merge(&root).unwrap();
+        assert_eq!(cli::git(&root, &["log", "-1", "--format=%B"]).unwrap().trim_end(), "Merge branch 'feature'");
+
+        cli::git(&root, &["switch", "-q", "-c", "topic", "HEAD~1"]).unwrap();
+        commit(&root, "g.rs", "a\ntopic\nz\n");
+        assert!(cli::git(&root, &["rebase", "main"]).is_err());
+        let state = merge_state(&root).unwrap().unwrap();
+        assert!(state.rebase && !state.pull);
+        assert_eq!(state.theirs, "main");
+        abort_merge(&root).unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -864,6 +1045,121 @@ mod tests {
         undo_last_commit(&root).unwrap();
         assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "a.txt");
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Commit `file` with `text` through dove's own commit, as the commit
+    /// box does, noting what Undo takes back.
+    fn made(root: &Path, file: &str, text: &str, amend: bool) -> Made {
+        fs::write(root.join(file), text).unwrap();
+        cli::git(root, &["add", file]).unwrap();
+        let (before, _) = head_now(root);
+        crate::commit(root, &format!("{file}: {text}"), amend).unwrap();
+        Made::now(root, before, amend).unwrap()
+    }
+
+    fn head(root: &Path) -> String {
+        head_now(root).0.unwrap()
+    }
+
+    #[test]
+    fn undo_takes_back_only_the_commit_it_names_on_its_branch() {
+        let root = scratch("undo-made");
+        commit(&root, "a.txt", "1");
+        let base = head(&root);
+        let first = made(&root, "a.txt", "2", false);
+        assert_eq!(first.before.as_deref(), Some(base.as_str()));
+        assert_eq!(first.branch.as_deref(), Some("main"));
+
+        // Another branch at the same commit: not the one it was made on.
+        cli::git(&root, &["switch", "-q", "-c", "topic"]).unwrap();
+        let error = undo_commit(&root, &first).unwrap_err().to_string();
+        assert!(error.contains("made on main, and topic is checked out"), "{error}");
+        assert_eq!(head(&root), first.id);
+
+        // A merge on top of it: HEAD is no longer that commit.
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        cli::git(&root, &["switch", "-q", "-c", "feature", &base]).unwrap();
+        commit(&root, "b.txt", "1");
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        cli::git(&root, &["merge", "-q", "--no-edit", "feature"]).unwrap();
+        let merge = head(&root);
+        let error = undo_commit(&root, &first).unwrap_err().to_string();
+        assert!(error.contains("no longer the last commit on main"), "{error}");
+        assert_eq!(head(&root), merge, "the merge stays");
+        assert!(undo_last_commit(&root).is_err(), "a merge isn't undone by going back to its first parent");
+        assert_eq!(head(&root), merge);
+
+        // Right after it is made, it goes and its change stays staged; its
+        // message comes back to commit again.
+        let second = made(&root, "a.txt", "3", false);
+        assert_eq!(undo_commit(&root, &second).unwrap(), "a.txt: 3");
+        assert_eq!(head(&root), merge);
+        assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "a.txt");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "3");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undoing_an_amend_brings_back_the_commit_it_replaced() {
+        let root = scratch("undo-amend");
+        commit(&root, "a.txt", "1");
+        let original = made(&root, "a.txt", "2", false);
+        let amended = made(&root, "b.txt", "extra", true);
+        assert_eq!(amended.before.as_deref(), Some(original.id.as_str()));
+        assert_ne!(amended.id, original.id);
+
+        assert_eq!(undo_commit(&root, &amended).unwrap(), "b.txt: extra");
+        assert_eq!(head(&root), original.id, "the commit before the amend is back");
+        // What the amend added is staged again, and nothing else.
+        assert_eq!(cli::git(&root, &["diff", "--cached", "--name-only"]).unwrap().trim(), "b.txt");
+        assert_eq!(cli::git(&root, &["log", "-1", "--format=%s"]).unwrap().trim(), "a.txt: 2");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn undoing_the_first_commit_leaves_its_files_staged() {
+        let root = scratch("undo-first");
+        let first = made(&root, "a.txt", "1", false);
+        assert_eq!(first.before, None);
+        undo_commit(&root, &first).unwrap();
+        assert_eq!(head_now(&root), (None, Some("main".into())));
+        assert_eq!(cli::git(&root, &["status", "--porcelain"]).unwrap().trim(), "A  a.txt");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn branch_names_are_judged_as_git_judges_them() {
+        let root = scratch("names");
+        let names = [
+            "topic", "fix/ci", "feature-2", "ünïcode", "bad name..x", "a b", "a..b", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "a@{1}",
+            "-x", "x/", "/x", "a//b", "a.", ".a", "a/.b", "a.lock", "a/b.lock/c", "HEAD", "a@b", "a/b/c",
+        ];
+        for name in names {
+            let git_says = cli::git(&root, &["check-ref-format", "--branch", name]).is_ok();
+            assert_eq!(branch_name_problem(name).is_none(), git_says, "{name}: {:?}", branch_name_problem(name));
+        }
+        // Git would make it, but everywhere else "@" means HEAD.
+        assert!(branch_name_problem("@").is_some());
+        assert_eq!(branch_name_problem("bad name..x").as_deref(), Some("A branch name can't have spaces."));
+        assert_eq!(branch_name_problem("").as_deref(), Some("Give the branch a name."));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_branch_that_exists_is_said_so_and_an_unmerged_one_can_still_go() {
+        let root = scratch("branch-ops");
+        commit(&root, "a.txt", "1");
+        create_branch(&root, "feature", None).unwrap();
+        commit(&root, "b.txt", "only here");
+        let tip = head(&root);
+        cli::git(&root, &["switch", "-q", "main"]).unwrap();
+        assert_eq!(create_branch(&root, "feature", None).unwrap_err().to_string(), "There's already a branch named feature.");
+        assert_eq!(head_now(&root).1.as_deref(), Some("main"), "still where it was");
+
+        assert!(delete_branch(&root, "feature").is_err(), "its commit is merged nowhere");
+        assert_eq!(force_delete_branch(&root, "feature").unwrap(), tip);
+        assert!(cli::git(&root, &["rev-parse", "--verify", "--quiet", "refs/heads/feature"]).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

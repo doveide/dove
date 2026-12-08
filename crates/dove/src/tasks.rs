@@ -322,7 +322,7 @@ fn agent_line(agent: &Subagent, all: &[Subagent], to_keep: usize) -> AgentLine {
         Status::Interrupted => "stopped".into(),
         // Idle beside a working agent: it waits for that one.
         Status::Idle => match all.iter().find(|other| other.id != agent.id && matches!(other.status, Status::Working)) {
-            Some(other) => format!("waits for {}", Role::of_agent(other.agent.as_deref().unwrap_or("worker")).label()),
+            Some(other) => format!("waits for {}", other.name),
             None => first_line(&agent.task),
         },
     };
@@ -1360,6 +1360,17 @@ pub fn role_of(session: &AgentSession, name: &str) -> Role {
         .map_or(Role::Worker, |agent| Role::of_agent(agent.agent.as_deref().unwrap_or("worker")))
 }
 
+/// What the task's own agent is called where its work shows (its edits in
+/// the file tree, in Review).
+pub const LEAD_NAME: &str = "AI";
+
+/// What the UI calls the agent `name` names in `session` (a change set's
+/// or a plan's name for it): a subagent by the name its lead gave it
+/// ("Parser"), the task's own agent [`LEAD_NAME`].
+pub fn agent_name(session: &AgentSession, name: &str) -> SharedString {
+    find_agent(session.subagents(), name).map_or(SharedString::new_static(LEAD_NAME), |agent| SharedString::from(agent.name.clone()))
+}
+
 /// Lines `agent` changed in `set` that nobody kept or undone yet (added and
 /// removed), over the files measured so far: the plan's "4 lines to keep".
 pub fn lines_to_keep(set: &ChangeSet, agent: &str) -> usize {
@@ -1423,6 +1434,8 @@ pub struct FileMark {
     pub session: Entity<AgentSession>,
     /// The lead's name or a subagent's id.
     pub agent: Arc<str>,
+    /// What the UI calls it ([`agent_name`]).
+    pub name: SharedString,
     pub role: Role,
     /// Its pending changes to the file; `None` for a reader, and until the
     /// change set measured the file.
@@ -1455,6 +1468,7 @@ pub fn file_marks(cx: &mut App) -> Vec<FileMark> {
                     path: path.clone(),
                     session: session.clone(),
                     agent: agent.clone(),
+                    name: agent_name(s, agent),
                     role: role_of(s, agent),
                     counts: file.counts,
                     changed: true,
@@ -1469,7 +1483,7 @@ pub fn file_marks(cx: &mut App) -> Vec<FileMark> {
                 continue;
             }
             if let Some(activity) = &sub.activity {
-                readers.push((session.clone(), sub.id.clone(), role, activity.clone()));
+                readers.push((session.clone(), sub.id.clone(), SharedString::from(sub.name.clone()), role, activity.clone()));
             }
         }
     }
@@ -1478,7 +1492,7 @@ pub fn file_marks(cx: &mut App) -> Vec<FileMark> {
         if let Some(deps) = cx.try_global::<crate::panes::PaneDeps>() {
             let project = deps.project.read(cx);
             let root = project.root().to_path_buf();
-            for (session, agent, role, activity) in readers {
+            for (session, agent, name, role, activity) in readers {
                 paths.clear();
                 paths.extend(
                     project
@@ -1495,6 +1509,7 @@ pub fn file_marks(cx: &mut App) -> Vec<FileMark> {
                         path,
                         session: session.clone(),
                         agent: agent.clone(),
+                        name: name.clone(),
                         role,
                         counts: None,
                         changed: false,

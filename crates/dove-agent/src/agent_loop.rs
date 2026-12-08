@@ -20,7 +20,7 @@ use std::{
 };
 
 use dove_agent_model::{
-    Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource,
+    Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, Diff, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource,
     Item, ItemId, ModelInfo, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
     ToolStatus, TriggerPayload, Usage as UiUsage, gateway_call, is_internal_url, str_arg, tool_kind, tool_title,
 };
@@ -82,7 +82,7 @@ use crate::{
         task::{TaskStream, early_item, format_duration},
         plan::{self, PlanTool},
         gateway::{self, Gateway},
-        edit,
+        edit, yield_,
         web::{self, WebTool},
     },
     warm_gate::head_key,
@@ -423,6 +423,9 @@ struct Batch {
     spawner: Option<Arc<Spawner>>,
     /// Each tool's latest started call, which its next call can wait for.
     turns: HashMap<String, Arc<Turn>>,
+    /// Why its calls run, in the agent's words ([`Agent::words_of`]):
+    /// what their permission cards quote.
+    why: Option<String>,
 }
 
 impl Batch {
@@ -453,7 +456,19 @@ struct PendingAsk {
     reply: mpsc::Sender<Option<Vec<AskAnswer>>>,
     questions: Vec<AskQuestion>,
     ids: Vec<Arc<str>>,
+    /// Each question's answer: `None` until answered, and when dismissed.
     answers: Vec<Option<AskAnswer>>,
+    /// Which questions are answered or dismissed.
+    resolved: Vec<bool>,
+}
+
+impl PendingAsk {
+    /// Hand the tool the answers given; `None` when every question was
+    /// dismissed.
+    fn send(self) {
+        let given: Vec<AskAnswer> = self.answers.into_iter().flatten().collect();
+        let _ = self.reply.send((!given.is_empty()).then_some(given));
+    }
 }
 
 /// A subagent's `yield` state.
@@ -1822,7 +1837,7 @@ impl Agent {
             Command::Compact => self.compact_now(true),
             Command::SetModel { model } => self.set_model(&model),
             Command::SetThinking { level } => self.set_thinking(level.as_deref()),
-            Command::Rewind { user_index } => self.rewind(user_index),
+            Command::Rewind { user_index, files_undone } => self.rewind(user_index, files_undone),
             Command::SetWake { wake } => {
                 self.set_wake(wake);
                 self.flock_wake();
@@ -2183,9 +2198,10 @@ impl Agent {
     }
 
     /// Back to just before the `user_index`th user message of the branch.
-    /// Files the left-behind part changed stay changed: a branch summary
-    /// at the new position says which.
-    fn rewind(&mut self, user_index: usize) {
+    /// Files the left-behind part changed stay changed, unless the user
+    /// put them back (`files_undone`): a branch summary at the new position
+    /// says which.
+    fn rewind(&mut self, user_index: usize, files_undone: bool) {
         let Log::Store { store, session: Some(id), .. } = &self.log else {
             self.notice(NoticeLevel::Warning, "Nothing to rewind yet.".into());
             return;
@@ -2202,10 +2218,14 @@ impl Agent {
                 EntryBody::Message { message: Message::User(user) } => split_user_content(&user.content).0,
                 _ => String::new(),
             };
-            let left = abandoned_edits(branch[at..].iter().filter_map(|e| match &e.body {
-                EntryBody::Message { message } => Some(message),
-                _ => None,
-            }));
+            let left = if files_undone {
+                None
+            } else {
+                abandoned_edits(branch[at..].iter().filter_map(|e| match &e.body {
+                    EntryBody::Message { message } => Some(message),
+                    _ => None,
+                }))
+            };
             store.set_leaf(&id, found.parent_id.as_deref())?;
             if let (Some(summary), Some(old_leaf)) = (left, branch.last()) {
                 store.append(&id, EntryBody::BranchSummary { from_id: old_leaf.id.clone(), summary })?;
@@ -2368,14 +2388,11 @@ impl Agent {
         self.tx.clone()
     }
 
-    /// Why the agent makes its next call, in its own words: what its
-    /// latest message says before the calls (`None` when it says nothing).
-    fn latest_words(&self) -> Option<String> {
-        let context = self.log.context().ok()?;
-        match context.messages.iter().rev().find(|message| matches!(message, Message::Assistant(_)))? {
-            Message::Assistant(assistant) => crate::permissions::request::why_from(&text_of(&assistant.content)),
-            _ => None,
-        }
+    /// Why the calls of `message` run, in its own words: the last paragraph
+    /// of the text it carries with them (none when it is only calls; an
+    /// earlier reply answered something else).
+    fn words_of(message: &AssistantMessage) -> Option<String> {
+        crate::permissions::request::why_from(&text_of(&message.content))
     }
 
     fn last_assistant_text(&self) -> String {
@@ -2483,7 +2500,7 @@ impl Agent {
                 let ran_calls = self.resolved_calls(&calls);
                 let closing = calls.iter().all(|(_, name, _)| name == plan::NAME) && !text_of(&message.content).trim().is_empty();
                 let written = batching::written_files(&calls);
-                let mut results = self.run_batch(calls);
+                let mut results = self.run_batch(calls, Self::words_of(&message));
                 closed_with_reply =
                     closing && results.iter().all(|result| !result.is_error) && plan::stop_reminder(&self.plan).is_none();
                 let ran_at = Instant::now();
@@ -3887,8 +3904,9 @@ impl Agent {
     }
 
     /// Run one batch: shared calls together, an exclusive call alone, each
-    /// approved first. Returns a result for every call, in call order.
-    fn run_batch(&mut self, calls: Vec<(String, String, Json)>) -> Vec<ToolResultMessage> {
+    /// approved first; `why` is what the message making them said.
+    /// Returns a result for every call, in call order.
+    fn run_batch(&mut self, calls: Vec<(String, String, Json)>, why: Option<String>) -> Vec<ToolResultMessage> {
         self.batches += 1;
         self.run_ctx.checks.set_step(self.batches);
         let calls = calls
@@ -3917,6 +3935,7 @@ impl Agent {
             writing: Vec::new(),
             spawner,
             turns: HashMap::new(),
+            why,
         };
         loop {
             self.recheck_pending(&batch);
@@ -4049,7 +4068,7 @@ impl Agent {
                 },
                 Decision::Prompt { reason } => {
                     self.approvals_requested += 1;
-                    let request = Box::new(crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), self.latest_words()));
+                    let request = Box::new(crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), batch.why.clone()));
                     let call = &batch.calls[at];
                     let detail = approval_detail(&target, &target_args);
                     match (&self.desk, &self.agent_name) {
@@ -4209,6 +4228,10 @@ impl Agent {
         let item = &mut call.item;
         item.status = if output.is_error { ToolStatus::Failed } else { ToolStatus::Done };
         item.output = tail(text_of(&output.content));
+        // What an agent handed in shows as its result, not the receipt.
+        if call.name == yield_::NAME && !output.is_error {
+            item.output = yield_::handed_in(&call.args);
+        }
         if let Some(diff) = &output.details.diff {
             item.diff = Some(diff.clone());
         }
@@ -4405,23 +4428,17 @@ impl Agent {
             }
             let Some(ask) = &mut self.ask else { continue };
             let Some(question) = ask.ids.iter().position(|known| *known == id) else { continue };
-            // Anything that answers nothing (Dismiss, a CLI with no input)
-            // dismisses the whole `ask`: the tool learns nobody answered.
-            let Some(answer) = ask.questions[question].answer(&option) else {
-                if let Some(ask) = self.ask.take() {
-                    let _ = ask.reply.send(None);
-                    for id in ask.ids {
-                        (self.emit)(Event::ApprovalResolved { id });
-                    }
-                    self.set_status(Status::Working);
-                }
+            if ask.resolved[question] {
                 continue;
-            };
-            ask.answers[question] = Some(answer);
+            }
+            // Anything that answers nothing (Dismiss, a CLI with no input)
+            // dismisses this question; the answers to the others stand.
+            ask.answers[question] = ask.questions[question].answer(&option);
+            ask.resolved[question] = true;
             (self.emit)(Event::ApprovalResolved { id });
-            if ask.answers.iter().all(Option::is_some) {
+            if ask.resolved.iter().all(|resolved| *resolved) {
                 let Some(ask) = self.ask.take() else { continue };
-                let _ = ask.reply.send(Some(ask.answers.into_iter().flatten().collect()));
+                ask.send();
                 self.set_status(Status::Working);
             }
         }
@@ -4444,21 +4461,24 @@ impl Agent {
             (self.emit)(Event::ApprovalRequested(question.approval(id.clone())));
         }
         let answers = vec![None; questions.len()];
-        self.ask = Some(PendingAsk { reply, questions, ids, answers });
+        let resolved = vec![false; questions.len()];
+        self.ask = Some(PendingAsk { reply, questions, ids, answers, resolved });
         self.set_status(Status::NeedsYou);
     }
 
     /// A message arrived while the user was being asked: deny the pending
-    /// approval, dismiss `ask`.
+    /// approval; `ask` gets the answers given so far, the rest dismissed.
     fn deny_pending(&mut self) {
         if let Some(pending) = &self.approval {
             self.answers.push_back((pending.id.clone(), REJECT_ONCE.into()));
         }
         if let Some(ask) = self.ask.take() {
-            let _ = ask.reply.send(None);
-            for id in ask.ids {
-                (self.emit)(Event::ApprovalResolved { id });
+            for (id, resolved) in ask.ids.iter().zip(&ask.resolved) {
+                if !resolved {
+                    (self.emit)(Event::ApprovalResolved { id: id.clone() });
+                }
             }
+            ask.send();
         }
     }
 
@@ -4523,14 +4543,31 @@ impl Agent {
                 Some(id) => flock.answer(id, &bus_body(&text, &attachments)).map(drop),
                 None => Err(format!("`{question}` isn't a message id.")),
             },
-            Command::Message { to, text, attachments } => {
-                flock.send_as_user(&to, &bus_body(&text, &attachments)).map(drop)
+            Command::Message { to, text, attachments } => match self.ended_child(&to) {
+                // Its turn is over, so nothing would read the message: it
+                // goes on with it instead.
+                Some(node) => match self.spawner() {
+                    Some(spawner) => match spawner.send_on(&to, node.as_ref(), bus_body(&text, &attachments)).error {
+                        Some(error) => Err(format!("@{to} could not be started again: {error}")),
+                        None => Ok(()),
+                    },
+                    None => Err(format!("@{to} has finished and can't be started again here.")),
+                },
+                None => flock.send_as_user(&to, &bus_body(&text, &attachments)).map(drop),
             },
             _ => return,
         };
         if let Err(error) = result {
             self.notice(NoticeLevel::Warning, error);
         }
+    }
+
+    /// `name`'s flow node when it is an agent this one started whose turn
+    /// is over (it finished, failed or was stopped).
+    fn ended_child(&self, name: &str) -> Option<Option<NodePath>> {
+        let agent = self.registry.get(name.trim_start_matches('@'))?;
+        let ended = matches!(agent.status, Status::Done | Status::Failed(_) | Status::Idle);
+        (ended && agent.parent.as_deref() == self.agent_name.as_deref()).then_some(agent.node)
     }
 
     /// Paused by the user ([`Command::Hold`]): wait here, before the next
@@ -5435,10 +5472,13 @@ fn shown_image_from_json(data: &Json) -> Option<ShownImage> {
     })
 }
 
-/// A saved transcript as the items a watcher shows (a finished worker's):
-/// user, thinking and assistant items, tool calls with their results, shown
-/// images, and a notice where it compacted. Ids are `dove-<kind>-N`.
-pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<Item> {
+/// A saved transcript as the items a watcher shows (a finished worker's),
+/// each with when its entry was saved (ms since the epoch): user, thinking
+/// and assistant items, tool calls with their results, shown images, and a
+/// notice where it compacted. Ids are `dove-<kind>-N`. As live: a `write`
+/// of several files is an item per file (`<id>-2`…), a file it created
+/// carries its diff, and a `yield` shows what it handed in.
+pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<(Item, i64)> {
     let results: HashMap<&str, &ToolResultMessage> = entries
         .iter()
         .filter_map(|entry| match &entry.body {
@@ -5454,19 +5494,20 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<Item> {
         format!("dove-{kind}-{n}").into()
     };
     for entry in entries {
+        let at = entry.created_at;
         match &entry.body {
             EntryBody::Message { message: Message::User(user) } => {
                 let (text, attachments) = split_user_content(&user.content);
-                items.push(Item::User { id: id("u"), text, attachments });
+                items.push((Item::User { id: id("u"), text, attachments }, at));
             },
             EntryBody::Message { message: Message::Assistant(message) } => {
                 for content in &message.content {
                     match content {
                         Content::Thinking { thinking, .. } if !thinking.is_empty() => {
-                            items.push(Item::Thinking { id: id("t"), text: thinking.clone() });
+                            items.push((Item::Thinking { id: id("t"), text: thinking.clone() }, at));
                         },
                         Content::Text { text, .. } if !text.is_empty() => {
-                            items.push(Item::Assistant { id: id("a"), text: text.clone() });
+                            items.push((Item::Assistant { id: id("a"), text: text.clone() }, at));
                         },
                         Content::ToolCall { id: call_id, name, arguments, .. } => {
                             let (status, output) = match results.get(call_id.as_str()) {
@@ -5474,20 +5515,54 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<Item> {
                                 Some(result) => (ToolStatus::Done, tail(text_of(&result.content))),
                                 None => (ToolStatus::Failed, String::new()),
                             };
-                            items.push(Item::Tool(ToolCall {
+                            let written = if name == crate::tools::write::NAME && status == ToolStatus::Done {
+                                written_files(arguments, &output, cwd)
+                            } else {
+                                Vec::new()
+                            };
+                            let output = if name == yield_::NAME && status == ToolStatus::Done { yield_::handed_in(arguments) } else { output };
+                            let mut written = written.into_iter();
+                            // How long it ran: from the message that made it
+                            // to its result.
+                            let duration = results
+                                .get(call_id.as_str())
+                                .and_then(|result| u64::try_from(result.timestamp - at).ok())
+                                .map(Duration::from_millis);
+                            let call = ToolCall {
                                 id: id("tool"),
                                 kind: tool_kind(name, arguments),
                                 title: tool_title(name, arguments, None),
                                 status,
                                 output,
                                 locations: arg_locations(cwd, name, arguments),
-                                diff: None,
-                                duration: None,
+                                diff: written.next().and_then(|(_, diff)| diff),
+                                duration,
                                 card: card_of(&cards, call_id, name, arguments),
                                 input: Some(gateway_call(name, arguments).map_or_else(|| arguments.clone(), |(_, args)| args))
                                     .filter(|args| !args.is_null()),
                                 exit: None,
-                            }));
+                            };
+                            let more: Vec<ToolCall> = written
+                                .enumerate()
+                                .map(|(ix, (path, diff))| {
+                                    let file = path.file_name().map_or_else(|| path.display().to_string(), |file| file.to_string_lossy().into_owned());
+                                    ToolCall {
+                                        id: format!("{}-{}", call.id, ix + 2).into(),
+                                        kind: ToolKind::Edit,
+                                        title: format!("{} ({file})", call.title),
+                                        status,
+                                        output: String::new(),
+                                        locations: vec![path],
+                                        diff,
+                                        duration,
+                                        card: None,
+                                        input: None,
+                                        exit: None,
+                                    }
+                                })
+                                .collect();
+                            items.push((Item::Tool(call), at));
+                            items.extend(more.into_iter().map(|call| (Item::Tool(call), at)));
                         },
                         _ => {},
                     }
@@ -5495,25 +5570,58 @@ pub(crate) fn transcript_items(entries: &[Entry], cwd: &Path) -> Vec<Item> {
             },
             EntryBody::Custom { custom_type, data } if custom_type == SHOWN_IMAGE_ENTRY => {
                 if let Some(image) = shown_image_from_json(data) {
-                    items.push(Item::Image {
+                    let image = Item::Image {
                         id: id("img"),
                         path: image.path,
                         caption: image.caption,
                         width: image.width,
                         height: image.height,
                         source: image.source,
-                    });
+                    };
+                    items.push((image, at));
                 }
             },
-            EntryBody::Compaction { tokens_before, .. } => items.push(Item::Notice {
-                id: id("notice"),
-                level: NoticeLevel::Info,
-                text: format!("Compacted the conversation ({tokens_before} tokens)."),
-            }),
+            EntryBody::Compaction { tokens_before, .. } => items.push((
+                Item::Notice {
+                    id: id("notice"),
+                    level: NoticeLevel::Info,
+                    text: format!("Compacted the conversation ({tokens_before} tokens)."),
+                },
+                at,
+            )),
             _ => {},
         }
     }
     items
+}
+
+/// The files a saved `write` call wrote, in its order, each with its diff
+/// when its result says it created it ("Created src/a.rs: 12 lines"): the
+/// file was empty before. A file it replaced has no diff (its text before
+/// isn't saved); one it didn't write is left out.
+fn written_files(arguments: &Json, output: &str, cwd: &Path) -> Vec<(PathBuf, Option<Diff>)> {
+    let resolve = |raw: &str| {
+        let path = Path::new(raw.trim());
+        if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
+    };
+    // "Created <path>: …" / "Replaced <path>: …", by the file's path.
+    let said = |verb: &str, path: &Path| {
+        output.lines().any(|line| {
+            line.strip_prefix(verb).and_then(|rest| rest.split_once(": ")).is_some_and(|(shown, _)| resolve(shown) == path)
+        })
+    };
+    crate::tools::write::entries(arguments)
+        .into_iter()
+        .filter_map(|entry| {
+            let path = resolve(str_arg(entry, "path")?);
+            if said("Created ", &path) {
+                let content = str_arg(entry, "content").unwrap_or_default();
+                let new_text = crate::tools::util::normalize_to_lf(content).into_owned();
+                return Some((path.clone(), Some(Diff { path, old_text: None, new_text })));
+            }
+            said("Replaced ", &path).then_some((path, None))
+        })
+        .collect()
 }
 
 pub(crate) fn text_of(content: &[Content]) -> String {
@@ -5571,8 +5679,12 @@ fn arg_locations(cwd: &Path, name: &str, args: &Json) -> Vec<PathBuf> {
         let path = Path::new(raw);
         if path.is_absolute() { path.to_path_buf() } else { cwd.join(path) }
     };
+    // A read of several files names them in `paths`.
+    let read = if name == "read" { crate::tools::read::paths_of(args) } else { Vec::new() };
     let raws: Vec<&str> = if name == crate::tools::write::NAME {
         crate::tools::write::paths(args)
+    } else if name == "read" {
+        read.iter().map(String::as_str).collect()
     } else {
         ["path", "oldPath", "newPath"].iter().filter_map(|key| str_arg(args, key)).collect()
     };
@@ -5626,7 +5738,7 @@ mod tests {
     fn changes_to_different_files_run_together_and_nothing_else_with_them() {
         let files = |paths: &[&str]| Concurrency::Files(paths.iter().map(|path| (*path).to_owned()).collect());
         let mut batch =
-            Batch { id: 1, calls: Vec::new(), next: 0, running: 0, exclusive: false, writing: Vec::new(), spawner: None, turns: HashMap::new() };
+            Batch { id: 1, calls: Vec::new(), next: 0, running: 0, exclusive: false, writing: Vec::new(), spawner: None, turns: HashMap::new(), why: None };
         assert!(!batch.waits(&files(&["src/a.py"])), "nothing runs");
         batch.running = 1;
         batch.writing.push((0, vec!["src/a.py".into()]));
@@ -5638,5 +5750,73 @@ mod tests {
         batch.writing.clear();
         assert!(batch.waits(&files(&["src/a.py"])));
         assert!(!batch.waits(&Concurrency::Shared));
+    }
+
+    /// A worker's saved transcript reads as it showed live: a write of
+    /// several files is an item per file, a file it created with its diff,
+    /// a read of several files names them, and a yield shows what it handed
+    /// in. Each item has its entry's time.
+    #[test]
+    fn a_saved_worker_transcript_reads_as_it_showed_live() {
+        let dir = std::env::temp_dir().join(format!("dove-transcript-items-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.h"), "a\n").unwrap();
+        let assistant = |calls: Json| {
+            serde_json::json!({ "type": "message", "message": {
+                "role": "assistant", "content": calls, "api": "anthropic-messages", "provider": "anthropic", "model": "m",
+                "usage": { "input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0 }, "stopReason": "toolUse", "timestamp": 0,
+            } })
+        };
+        let result = |id: &str, name: &str, text: &str| {
+            serde_json::json!({ "type": "message", "message": {
+                "role": "toolResult", "toolCallId": id, "toolName": name, "content": [{ "type": "text", "text": text }], "isError": false, "timestamp": 0,
+            } })
+        };
+        let bodies = [
+            assistant(serde_json::json!([{ "type": "toolCall", "id": "r", "name": "read", "arguments": { "paths": [{ "path": "src/a.h" }, { "path": "src/b.h" }] } }])),
+            result("r", "read", "== src/a.h =="),
+            assistant(serde_json::json!([{ "type": "toolCall", "id": "w", "name": "write", "arguments": { "files": [
+                { "path": "src/one.cpp", "content": "1\n2\n" },
+                { "path": "src/two.cpp", "content": "3\n" },
+                { "path": "src/a.h", "content": "b\n" },
+            ] } }])),
+            result("w", "write", "Created src/one.cpp: 2 lines · v1\nCreated src/two.cpp: 1 line · v2\nReplaced src/a.h: 1 line (was 1) · v3"),
+            assistant(serde_json::json!([{ "type": "toolCall", "id": "y", "name": "yield", "arguments": { "result": "Wrote one and two." } }])),
+            result("y", "yield", "Result handed in."),
+        ];
+        let entries: Vec<Entry> = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(seq, body)| Entry {
+                id: format!("e{seq}").into(),
+                parent_id: None,
+                seq: seq as i64,
+                created_at: 1_000 * seq as i64,
+                body: serde_json::from_value(body).unwrap(),
+            })
+            .collect();
+        let items = transcript_items(&entries, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let calls: Vec<(&ToolCall, i64)> = items
+            .iter()
+            .filter_map(|(item, at)| match item {
+                Item::Tool(call) => Some((call, *at)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 5, "{calls:#?}");
+        let (read, _) = calls[0];
+        assert_eq!(read.locations, vec![dir.join("src/a.h")], "the files it read that are there");
+        let (one, at) = calls[1];
+        assert_eq!(at, 2_000);
+        assert_eq!(one.diff.as_ref().map(|diff| (diff.path.clone(), diff.old_text.clone(), diff.new_text.as_str())), Some((dir.join("src/one.cpp"), None, "1\n2\n")));
+        let (two, _) = calls[2];
+        assert_eq!(two.id, ItemId::from(format!("{}-2", one.id)));
+        assert_eq!(two.diff.as_ref().map(|diff| diff.new_text.as_str()), Some("3\n"));
+        // A file it replaced: its text before isn't saved, so no diff.
+        let (replaced, _) = calls[3];
+        assert_eq!((replaced.locations.clone(), replaced.diff.is_none()), (vec![dir.join("src/a.h")], true));
+        let (yielded, at) = calls[4];
+        assert_eq!((yielded.title.as_str(), yielded.output.as_str(), at), ("yield", "Wrote one and two.", 4_000));
     }
 }

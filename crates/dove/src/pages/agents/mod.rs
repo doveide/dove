@@ -609,6 +609,7 @@ impl AgentsPage {
             } else {
                 notify(window, cx, NoticeLevel::Error, format!("Couldn't restore {}", errors.join("; ")));
             }
+            crate::workspace::close_removed(plan.removed(), window, cx);
             tasks::mark_undone(&session, cx);
             tasks::mark_reviewed(&session, cx);
         };

@@ -31,7 +31,8 @@ pub struct Hunk {
     pub part: Part,
     /// The code it is in ("impl GutterWatcher", "fn on_save").
     pub scope: Option<String>,
-    /// The lines of that code, 1-based and inclusive, else the hunk's own.
+    /// The lines it shows, 1-based and inclusive: of the new text, of the
+    /// old one for a deleted file.
     pub lines: (usize, usize),
     /// It only adds lines.
     pub new: bool,
@@ -206,18 +207,12 @@ pub fn hunks(diff: &Diff, old: &str, new: &str) -> Vec<Hunk> {
             let first = &blocks[0];
             let last = &blocks[blocks.len() - 1];
             let part = Part { old: first.old.start..last.old.end, new: first.new.start..last.new.end };
-            let shown = match side {
-                Side::Old => hunk.old.clone(),
-                Side::New => hunk.new.clone(),
+            let (shown, changed) = match side {
+                Side::Old => (hunk.old.clone(), part.old.clone()),
+                Side::New => (hunk.new.clone(), part.new.clone()),
             };
-            let changed = match side {
-                Side::Old => part.old.start,
-                Side::New => part.new.start,
-            };
-            let (scope, lines) = match scope_of(&lines, shown.clone(), changed) {
-                Some((name, extent)) => (Some(name), (extent.start + 1, extent.end)),
-                None => (None, (shown.start + 1, shown.end.max(shown.start + 1))),
-            };
+            let scope = scope_of(&lines, changed);
+            let lines = (shown.start + 1, shown.end.max(shown.start + 1));
             Hunk {
                 rows: hunk.rows,
                 side_rows: hunk.side_rows,
@@ -231,25 +226,21 @@ pub fn hunks(diff: &Diff, old: &str, new: &str) -> Vec<Hunk> {
         .collect()
 }
 
-/// The code a hunk showing `shown` (lines of `lines`) whose first change is
-/// at `changed` is in: the declaration the change starts with, else the
-/// first declaration it shows, else the nearest one above that encloses
-/// the change. With the lines that declaration spans.
-pub fn scope_of(lines: &[&str], shown: Range<usize>, changed: usize) -> Option<(String, Range<usize>)> {
+/// The code the change `changed` (lines of `lines`; empty where lines were
+/// only removed) is in, as git's funcname names a hunk but read from the
+/// change rather than from the context above it: the declaration the change
+/// starts with, else the nearest declaration above it that still spans it.
+pub fn scope_of(lines: &[&str], changed: Range<usize>) -> Option<String> {
     // Blank lines the change starts with don't count.
-    let first = (changed..lines.len()).find(|&at| !lines[at].trim().is_empty()).unwrap_or(changed);
-    if let Some(name) = lines.get(first).and_then(|line| declaration(line)) {
-        return Some((name, first..extent(lines, first)));
+    let first = changed.clone().find(|&at| lines.get(at).is_some_and(|line| !line.trim().is_empty())).unwrap_or(changed.start);
+    if first < changed.end
+        && let Some(name) = lines.get(first).and_then(|line| declaration(line))
+    {
+        return Some(name);
     }
-    let shown = shown.start.min(lines.len())..shown.end.min(lines.len());
-    if let Some(at) = shown.clone().find(|&at| declaration(lines[at]).is_some()) {
-        return Some((declaration(lines[at])?, at..extent(lines, at)));
-    }
-    let depth = lines.get(changed.min(lines.len().saturating_sub(1))).map_or(0, |line| indent(line));
-    (0..shown.start).rev().find_map(|at| {
+    (0..changed.start.min(lines.len())).rev().find_map(|at| {
         let name = declaration(lines[at])?;
-        let end = extent(lines, at);
-        (indent(lines[at]) < depth.max(1) && end > changed).then_some((name, at..end))
+        (extent(lines, at) > first).then_some(name)
     })
 }
 
@@ -258,21 +249,48 @@ fn indent(line: &str) -> usize {
     line.chars().take_while(|c| c.is_whitespace()).map(|c| if c == '\t' { 4 } else { 1 }).sum()
 }
 
-/// Where the declaration on line `at` ends (exclusive): its closing brace
-/// at the same depth, the next heading as deep or deeper for a Markdown
-/// heading, else just its own line.
+/// Where the declaration on line `at` ends (exclusive): the line its braces
+/// close on, the next line indented no deeper for a block opened by `:`
+/// (Python), the `end` at its depth (Ruby, Lua), the next heading as deep or
+/// deeper for a Markdown heading, else just its own line (`mod name;`).
 fn extent(lines: &[&str], at: usize) -> usize {
+    /// Lines a signature may run over before its body opens.
+    const SIGNATURE: usize = 16;
     let line = lines[at];
     if let Some(level) = heading_level(line) {
         return (at + 1..lines.len()).find(|&next| heading_level(lines[next]).is_some_and(|other| other <= level)).unwrap_or(lines.len());
     }
     let depth = indent(line);
-    (at + 1..lines.len())
-        .find(|&next| {
-            let trimmed = lines[next].trim_start();
-            indent(lines[next]) == depth && (trimmed.starts_with('}') || trimmed.starts_with(')') || trimmed.starts_with("end"))
-        })
-        .map_or(at + 1, |close| close + 1)
+    if line.trim_end().ends_with(':') && !line.contains('{') {
+        return (at + 1..lines.len()).find(|&next| !lines[next].trim().is_empty() && indent(lines[next]) <= depth).unwrap_or(lines.len());
+    }
+    let mut open = 0usize;
+    let mut opened = false;
+    for (next, text) in lines.iter().enumerate().skip(at) {
+        for c in text.chars() {
+            match c {
+                '{' => {
+                    open += 1;
+                    opened = true;
+                }
+                '}' => open = open.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if opened && open == 0 {
+            return next + 1;
+        }
+        if !opened {
+            let trimmed = text.trim();
+            if trimmed.ends_with(';') || (next > at && indent(text) == depth && trimmed.starts_with("end")) {
+                return next + 1;
+            }
+            if next - at >= SIGNATURE {
+                break;
+            }
+        }
+    }
+    if opened { lines.len() } else { at + 1 }
 }
 
 fn heading_level(line: &str) -> Option<usize> {
@@ -375,8 +393,8 @@ impl GutterWatcher {
         let headers: Vec<String> = file.hunks.iter().map(Hunk::header).collect();
         assert_eq!(
             headers,
-            ["@@ impl GutterWatcher · lines 5–30", "@@ fn on_save · lines 19–21 · new", "@@ fn refresh · lines 23–29"],
-            "a hunk takes the first declaration it shows, with the lines that declaration spans"
+            ["@@ fn spawn · lines 5–12", "@@ fn on_save · lines 17–24 · new", "@@ fn refresh · lines 26–30"],
+            "a hunk takes the code its first change is in, with the lines the hunk shows"
         );
         assert_eq!((file.added, file.removed), (9, 2));
     }
@@ -387,7 +405,29 @@ impl GutterWatcher {
         let old = "impl W {\n    fn a(&self) -> u8 { 1 }\n\n    fn b(&self) {\n        go();\n    }\n}\n";
         let new = "impl W {\n    fn a(&self) -> u8 { 1 }\n\n    fn on_save() {\n        save();\n    }\n\n    fn b(&self) {\n        go();\n    }\n}\n";
         let file = FileDiff::new(old.into(), new.into());
-        assert_eq!(file.hunks[0].header(), "@@ fn on_save · lines 4–6 · new");
+        assert_eq!(file.hunks[0].header(), "@@ fn on_save · lines 2–9 · new");
+    }
+
+    #[test]
+    fn a_hunk_is_named_by_where_its_change_starts_not_by_its_context() {
+        // A change above every declaration: the `fn main` its context shows
+        // below doesn't contain it.
+        let old = "use std::io;\n\nfn main() {\n    let a = 1;\n    run(a);\n}\n";
+        let file = FileDiff::new(old.into(), old.replace("std::io", "std::fs").into());
+        assert_eq!(file.hunks[0].header(), "@@ lines 1–3");
+        // A change at the end of `a` whose context runs into `b`: `a`.
+        let old = "fn a() {\n    one();\n    two();\n}\nfn b() {\n    three();\n}\n";
+        let file = FileDiff::new(old.into(), old.replace("two", "TWO").into());
+        assert_eq!(file.hunks[0].header(), "@@ fn a · lines 1–5");
+        // A signature over several lines, a Python def, a deleted line.
+        let old = "impl W {\n    pub fn spawn(\n        a: u8,\n    ) -> Self {\n        go(a);\n        stop();\n    }\n}\n";
+        let file = FileDiff::new(old.into(), old.replace("go(a)", "go(a + 1)").into());
+        assert_eq!(file.hunks[0].header(), "@@ fn spawn · lines 3–7");
+        let file = FileDiff::new(old.into(), old.replace("        stop();\n", "").into());
+        assert_eq!(file.hunks[0].header(), "@@ fn spawn · lines 4–7");
+        let old = "class Pane:\n    def draw(self):\n        a = 1\n        b = 2\n\n    def hide(self):\n        pass\n";
+        let file = FileDiff::new(old.into(), old.replace("b = 2", "b = 3").into());
+        assert_eq!(file.hunks[0].header(), "@@ def draw · lines 2–6");
     }
 
     #[test]

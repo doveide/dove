@@ -95,6 +95,12 @@ actions!(
         /// Text size back to 13.
         ResetTextSize,
         SaveFile,
+        /// Save every open file with unsaved changes.
+        SaveAll,
+        /// The file's unsaved edits go: it is its last saved text again.
+        RevertFile,
+        /// The file as it is on disk now, over the unsaved edits.
+        ReloadFromDisk,
         CloseFile,
         /// Close the window, as its title bar's close button does.
         CloseWindow,
@@ -771,6 +777,9 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             crate::remote::SwitchHost,
         ),
         spec(File, "Save file", None, IconName::Save, SaveFile),
+        spec(File, "Save all", Some("every open file with unsaved changes"), IconName::Save, SaveAll),
+        spec(File, "Revert file", Some("drop the unsaved changes; Undo brings them back"), IconName::Undo2, RevertFile),
+        spec(File, "Reload from disk", Some("the file as it is on disk now"), IconName::RefreshCw, ReloadFromDisk),
         spec(File, "Close file", None, IconName::X, CloseFile),
         spec(
             File,

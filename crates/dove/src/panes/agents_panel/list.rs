@@ -161,7 +161,7 @@ impl TasksList {
                         h_flex()
                             .gap(px(6.))
                             .child(role_icon(agent.role, if agent.role == Role::Worker { 13. } else { 15. }, t))
-                            .child(div().flex_none().text_size(px(12.)).text_color(t.text).child(agent.role.label()))
+                            .child(div().flex_none().text_size(px(12.)).text_color(t.text).child(SharedString::from(agent.name.clone())))
                             .child(
                                 div()
                                     .min_w_0()
@@ -219,11 +219,11 @@ impl TasksList {
     /// says what it stopped, with its own answers ([`tasks::offers`]).
     fn render_request(&self, task: &TaskSummary, request: &tasks::Request, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let parts = tasks::request_parts(&request.title, request.detail.as_deref());
-        let who = parts
+        let who: String = parts
             .agent
             .as_deref()
-            .and_then(|name| tasks::find_agent(task.session.read(cx).subagents(), name).map(tasks::agent_role))
-            .map_or("AI", Role::label);
+            .and_then(|name| tasks::find_agent(task.session.read(cx).subagents(), name).map(|agent| agent.name.clone()))
+            .unwrap_or_else(|| tasks::LEAD_NAME.to_owned());
         let paused = request.paused();
         let what = match (&paused, &parts.command, &parts.subject) {
             (Some(paused), _, _) => paused.clone(),
@@ -452,7 +452,7 @@ impl TasksList {
                 .px(px(8.))
                 .rounded(px(6.))
                 .child(role_icon(agent.role, if agent.role == Role::Worker { 13. } else { 15. }, t))
-                .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(agent.role.label()))
+                .child(div().flex_none().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(agent.name.clone())))
                 .child(div().min_w_0().truncate().text_size(px(12.)).text_color(ink).child(activity))
                 .child(div().flex_1())
                 .child(div().flex_none().size(px(6.)).rounded_full().bg(dot))

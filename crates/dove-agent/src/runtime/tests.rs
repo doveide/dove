@@ -901,6 +901,35 @@ fn abort_mid_stream_saves_an_aborted_message_and_placeholders() {
     assert_eq!(placeholder.tool_call_id, "c1");
 }
 
+/// Stopped while it thinks, the next message goes to the model once.
+#[test]
+fn the_message_after_a_stop_is_sent_once() {
+    let mut h = Harness::start(Setup::new(move |ctx, opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if user_texts(ctx).last().is_some_and(|text| text == "think slowly") {
+            let _ = sink(StreamEvent::ThinkingDelta { index: 0, delta: "Hmm".into() });
+            while !opts.abort.is_aborted() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = sink(StreamEvent::Done(message(Vec::new(), StopReason::Aborted, Some("Request was aborted"))));
+            return;
+        }
+        reply(sink, vec![text("hi")], StopReason::Stop);
+    }));
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "think slowly".into(), attachments: Vec::new() });
+    h.until("the thinking", |event| matches!(event, Event::ItemAdded(Item::Thinking { .. })));
+    h.send(Command::Cancel);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "hello again".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    std::thread::sleep(Duration::from_millis(1200));
+    let sent = h.requests().iter().filter(|ctx| user_texts(ctx).last().is_some_and(|text| text == "hello again")).count();
+    assert_eq!(sent, 1, "{:#?}", h.seen);
+}
+
 #[test]
 fn a_steer_is_injected_after_the_batch_and_skips_unstarted_calls() {
     let gate = Arc::new(Gate::default());
@@ -1921,10 +1950,10 @@ fn rewind_drops_the_message_and_what_followed() {
         h.send(Command::Prompt { text: prompt.into(), attachments: Vec::new() });
         h.until_status(Status::Done);
     }
-    h.send(Command::Rewind { user_index: 1 });
+    h.send(Command::Rewind { user_index: 1, files_undone: false });
     let rewound = h.until("rewound", |event| matches!(event, Event::Rewound { .. }));
     assert!(matches!(rewound, Event::Rewound { user_index: 1, text } if text == "second"));
-    h.send(Command::Rewind { user_index: 5 });
+    h.send(Command::Rewind { user_index: 5, files_undone: false });
     h.until("a warning", |event| matches!(event, Event::ItemAdded(Item::Notice { level: NoticeLevel::Warning, .. })));
 
     h.send(Command::Prompt { text: "third".into(), attachments: Vec::new() });
@@ -2074,8 +2103,8 @@ fn broken_call_json_is_repaired_or_salvaged_or_located() {
     assert_eq!(records, [json!({ "call": "w0", "tool": "write", "fixes": ["escaped a quote inside a string"] })]);
 }
 
-#[test]
-fn rewinding_past_an_edit_tells_the_model_the_file_stays_changed() {
+/// The model's turns for the rewind tests: "second" writes notes.txt.
+fn rewinding_writer() -> Harness {
     let mut h = Harness::start(Setup::new(|ctx, _opts, sink| {
         if title_reply(ctx, sink) {
             return;
@@ -2092,7 +2121,13 @@ fn rewinding_past_an_edit_tells_the_model_the_file_stays_changed() {
         h.send(Command::Prompt { text: prompt.into(), attachments: Vec::new() });
         h.until_status(Status::Done);
     }
-    h.send(Command::Rewind { user_index: 1 });
+    h
+}
+
+#[test]
+fn rewinding_past_an_edit_tells_the_model_the_file_stays_changed() {
+    let mut h = rewinding_writer();
+    h.send(Command::Rewind { user_index: 1, files_undone: false });
     h.until("rewound", |event| matches!(event, Event::Rewound { .. }));
     h.send(Command::Prompt { text: "third".into(), attachments: Vec::new() });
     h.until_status(Status::Done);
@@ -2102,6 +2137,21 @@ fn rewinding_past_an_edit_tells_the_model_the_file_stays_changed() {
     assert_eq!((users[0].as_str(), users[2].as_str()), ("first", "third"));
     assert!(users[1].contains("notes.txt (modified)"), "{}", users[1]);
     assert!(h.branch().iter().any(|body| matches!(body, EntryBody::BranchSummary { .. })));
+}
+
+/// Retry, or Rewind with "Undo them too": the files are back as they were,
+/// so nothing tells the model the dropped edits stay.
+#[test]
+fn rewinding_with_the_files_undone_says_nothing_of_them() {
+    let mut h = rewinding_writer();
+    h.send(Command::Rewind { user_index: 1, files_undone: true });
+    h.until("rewound", |event| matches!(event, Event::Rewound { .. }));
+    h.send(Command::Prompt { text: "third".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+
+    let users = user_texts(&h.requests().pop().unwrap());
+    assert_eq!(users, ["first", "third"]);
+    assert!(!h.branch().iter().any(|body| matches!(body, EntryBody::BranchSummary { .. })));
 }
 
 #[test]
@@ -2212,6 +2262,45 @@ fn every_answer_of_a_request_reaches_the_agent() {
     assert_eq!(results[5].1, "ran wget https://crates.io/y", "the task's internet grant covers another command's site");
     assert_eq!(results[6].1, crate::approval::DENIED, "a website for the task isn't every command");
     assert_eq!(runs.load(Ordering::SeqCst), 5);
+}
+
+/// A request quotes the words of the message making the call, never an
+/// earlier reply.
+#[test]
+fn a_request_quotes_its_own_message_not_the_last_reply() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let users = user_texts(ctx);
+        match (users.last().map(String::as_str), results(ctx).len()) {
+            (Some("ship"), 0) => reply(sink, vec![call("c0", "bash", json!({ "command": "make deploy" }))], StopReason::ToolUse),
+            (Some("ship"), 1) => reply(sink, vec![text("Denied, so once more. To ship it."), call("c1", "bash", json!({ "command": "make deploy" }))], StopReason::ToolUse),
+            (Some("ship"), _) => reply(sink, vec![text("done")], StopReason::Stop),
+            _ => reply(sink, vec![text("Untested: there is no toolchain.")], StopReason::Stop),
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "write" } }));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "hello".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    h.send(Command::Prompt { text: "ship".into(), attachments: Vec::new() });
+    let asked = |h: &mut Harness| {
+        let Event::ApprovalRequested(approval) = h.until("a request", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
+        approval
+    };
+    let why = |approval: &dove_agent_model::Approval| approval.request.as_deref().and_then(|request| request.why.clone());
+    let bare = asked(&mut h);
+    assert_eq!(why(&bare), None, "a call with no words of its own quotes nothing");
+    h.send(Command::Respond { approval: bare.id.clone(), option: crate::approval::REJECT_ONCE.into() });
+    let said = asked(&mut h);
+    assert_eq!(why(&said).as_deref(), Some("Denied, so once more. To ship it."));
+    h.send(Command::Respond { approval: said.id.clone(), option: crate::approval::REJECT_ONCE.into() });
+    h.until_status(Status::Done);
 }
 
 /// An exec-tier tool that is not core (`deploy`): on demand.
@@ -2373,20 +2462,52 @@ fn ask_goes_through_approvals_and_a_busy_prompt_follows_up() {
 }
 
 #[test]
-fn dismissing_one_question_dismisses_them_all() {
+fn a_dismissed_question_keeps_the_answers_to_the_others() {
     let mut h = asking();
     h.send(Command::Prompt { text: "pick".into(), attachments: Vec::new() });
     let questions = three_questions(&mut h);
     h.until_status(Status::NeedsYou);
+    let dismiss = |at: usize| questions[at].options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
     h.send(Command::Respond { approval: questions[0].id.clone(), option: questions[0].options[0].id.clone() });
-    let dismiss = questions[1].options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
-    h.send(Command::Respond { approval: questions[1].id.clone(), option: dismiss });
+    h.send(Command::Respond { approval: questions[1].id.clone(), option: dismiss(1) });
+    h.send(Command::Respond { approval: questions[2].id.clone(), option: dove_agent_model::ask_reply(&[], Some("Swallow")) });
     for _ in 0..3 {
         h.until("resolved", |e| matches!(e, Event::ApprovalResolved { .. }));
     }
     h.until_status(Status::Done);
+    let unanswered = crate::tools::ask::UNANSWERED;
+    let answered = ("ask".to_owned(), format!("color: red\nextras: {unanswered}\nname: \"Swallow\""), false);
+    assert!(h.requests().iter().any(|ctx| results(ctx).first() == Some(&answered)), "{:?}", h.requests().iter().map(results).collect::<Vec<_>>());
+}
+
+#[test]
+fn dismissing_every_question_says_nobody_answered() {
+    let mut h = asking();
+    h.send(Command::Prompt { text: "pick".into(), attachments: Vec::new() });
+    let questions = three_questions(&mut h);
+    h.until_status(Status::NeedsYou);
+    for question in &questions {
+        let dismiss = question.options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
+        h.send(Command::Respond { approval: question.id.clone(), option: dismiss });
+    }
+    h.until_status(Status::Done);
     let dismissed = ("ask".to_owned(), crate::tools::ask::DISMISSED.to_owned(), false);
     assert!(h.requests().iter().any(|ctx| results(ctx).first() == Some(&dismissed)));
+}
+
+#[test]
+fn a_steer_while_asked_keeps_the_answers_given() {
+    let mut h = asking();
+    h.send(Command::Prompt { text: "pick".into(), attachments: Vec::new() });
+    let questions = three_questions(&mut h);
+    h.until_status(Status::NeedsYou);
+    h.send(Command::Respond { approval: questions[0].id.clone(), option: questions[0].options[1].id.clone() });
+    h.until("resolved", |e| matches!(e, Event::ApprovalResolved { .. }));
+    h.send(Command::Steer { text: "go on".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let unanswered = crate::tools::ask::UNANSWERED;
+    let kept = ("ask".to_owned(), format!("color: blue\nextras: {unanswered}\nname: {unanswered}"), false);
+    assert!(h.requests().iter().any(|ctx| results(ctx).first() == Some(&kept)), "{:?}", h.requests().iter().map(results).collect::<Vec<_>>());
 }
 
 fn claude(id: &str) -> Model {
@@ -3190,7 +3311,7 @@ fn a_card_streams_ends_and_comes_back_with_the_chat_but_never_reaches_the_model(
     let entries = store.branch(&id).unwrap();
     let tool = crate::agent_loop::transcript_items(&entries, &cwd)
         .into_iter()
-        .find_map(|item| match item {
+        .find_map(|(item, _)| match item {
             Item::Tool(call) => Some(call),
             _ => None,
         })
@@ -3416,7 +3537,7 @@ fn workers_can_be_watched_live_and_replayed() {
         assert!(!own.iter().any(|e| matches!(e, Event::ItemAdded(Item::User { text, .. }) if text.ends_with(other))));
 
         // Replay from dove.db.
-        let items = crate::worker_transcript(&h.store, &session, agent).unwrap();
+        let items: Vec<Item> = crate::worker_transcript(&h.store, &session, agent).unwrap().into_iter().map(|(item, _)| item).collect();
         assert!(matches!(&items[0], Item::User { text, .. } if text.ends_with(task)), "{items:#?}");
         assert!(items.iter().any(|item| matches!(item, Item::Assistant { text, .. } if text == &format!("Working on {task}, step by step."))));
         assert!(items.iter().any(|item| matches!(item, Item::Tool(call) if call.status == ToolStatus::Done && call.title == "yield")));
@@ -4255,7 +4376,7 @@ fn ask_mid_turn_asks_for_the_next_call() {
     // Commands reach the turn through a thread of their own: the model
     // answers only once the switch is taken in. A command after it that the
     // turn answers at once (a rewind is refused while it works) says so.
-    h.send(Command::Rewind { user_index: 0 });
+    h.send(Command::Rewind { user_index: 0, files_undone: false });
     h.until("the switch taken in", |e| matches!(e, Event::ItemAdded(Item::Notice { text, .. }) if text.starts_with("Can't rewind")));
     switched.store(true, Ordering::SeqCst);
     let Event::ApprovalRequested(asked) = h.until("the second call's request", |e| matches!(e, Event::ApprovalRequested(_))) else {

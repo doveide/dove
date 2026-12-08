@@ -357,7 +357,7 @@ impl ChangesPage {
             "Committing",
             move |root| {
                 dove_git::sync::create_branch(&root, &name, None)?;
-                dove_git::commit(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), false)
+                commit_made(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), false)
             },
             |this, result, window, cx| this.committed(result, Then::Nothing, window, cx),
             window,
@@ -398,18 +398,17 @@ impl ChangesPage {
         let amend = self.commit.amend;
         self.run_git(
             if amend { "Amending" } else { "Committing" },
-            move |root| dove_git::commit(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), amend),
+            move |root| commit_made(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), amend),
             move |this, result, window, cx| this.committed(result, then, window, cx),
             window,
             cx,
         );
     }
 
-    fn committed(&mut self, result: anyhow::Result<String>, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+    fn committed(&mut self, result: anyhow::Result<dove_git::sync::Made>, then: Then, window: &mut Window, cx: &mut Context<Self>) {
         match result {
-            Ok(id) => {
-                let short = id.chars().take(7).collect::<String>();
-                self.banner = Some(Banner::Committed { id: short });
+            Ok(made) => {
+                self.banner = Some(Banner::Committed { made });
                 self.commit.amend = false;
                 self.commit.written_from = None;
                 self.commit.message.update(cx, |message, cx| message.set_value("", window, cx));
@@ -432,6 +431,14 @@ impl ChangesPage {
             Err(error) => Self::fail(window, cx, format!("Commit failed: {error:#}")),
         }
     }
+}
+
+/// Commit `message` (amending when asked), noting where HEAD was so the
+/// banner's Undo takes back exactly this commit.
+fn commit_made(root: &std::path::Path, message: &str, amend: bool) -> anyhow::Result<dove_git::sync::Made> {
+    let (before, _) = dove_git::sync::head_now(root);
+    dove_git::commit(root, message, amend)?;
+    dove_git::sync::Made::now(root, before, amend)
 }
 
 /// The message's text area, its text where the box's padding puts it: the

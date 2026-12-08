@@ -187,30 +187,20 @@ impl Background {
     /// shell), with `env` set on top of dove's.
     pub fn start(&mut self, command: String, cwd: PathBuf, env: Vec<(String, String)>, cx: &mut Context<Self>) -> Result<u64, String> {
         let mut shell = dove_os::spawn::shell_line(&command);
-        shell
-            .current_dir(&cwd)
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        shell.current_dir(&cwd).envs(env).stdin(Stdio::null());
         // Its own process group, so Stop reaches what it starts.
         dove_os::spawn::own_group(dove_os::spawn::quiet(&mut shell));
-        let mut child = shell.spawn().map_err(|err| format!("Could not start {command}: {err}"))?;
+        // stdout and stderr down one pipe, in the order they were written.
+        let spawned = super::program::output_pipe(&mut shell).and_then(|output| Ok((shell.spawn()?, output)));
+        drop(shell);
+        let (mut child, output) = spawned.map_err(|err| format!("Could not start {command}: {err}"))?;
         let key = self.next_key();
         let pid = child.id();
         let (sender, received) = smol::channel::unbounded::<Event>();
-        let readers: Vec<_> = [
-            child.stdout.take().map(|out| read_pipe(out, sender.clone())),
-            child.stderr.take().map(|err| read_pipe(err, sender.clone())),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let reader = read_pipe(output, sender.clone());
         let _ = std::thread::Builder::new().name("dove-run-bg-wait".into()).spawn(move || {
             let code = child.wait().ok().and_then(|status| status.code());
-            for reader in readers {
-                let _ = reader.join();
-            }
+            let _ = reader.join();
             let _ = sender.send_blocking(Event::Exited(code));
         });
         let stopped = Arc::new(AtomicBool::new(false));

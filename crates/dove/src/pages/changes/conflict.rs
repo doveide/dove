@@ -1,8 +1,8 @@
-//! A pull that stopped on a conflict (frame "Changes tab · a pull with a
-//! conflict"): the files left to resolve and those merged cleanly, the
-//! conflict with Keep yours, Keep theirs, Keep both and Combine with AI, and
-//! the steps that finish the pull (resolve, check it builds, commit the
-//! merge), or Cancel the pull.
+//! A pull, merge or rebase that stopped on a conflict (frame "Changes tab ·
+//! a pull with a conflict"): the files left to resolve and those merged
+//! cleanly, the conflict with Keep yours, Keep theirs, Keep both and Combine
+//! with AI, and the steps that finish it (resolve, check it builds, commit
+//! the merge), or Cancel it.
 
 use std::{ops::Range, path::Path, rc::Rc, sync::Arc};
 
@@ -38,6 +38,9 @@ pub struct ConflictState {
     pub combined: Option<Combined>,
     /// The picked file as last shown, kept so it is coloured once per change.
     shown: Option<Rc<Shown>>,
+    /// "Check it builds" started this build run; following it redraws the
+    /// step with how it went, without leaving Changes.
+    checking: Option<(u64, Subscription)>,
 }
 
 /// A conflicted file as the view shows it.
@@ -78,6 +81,15 @@ impl ChangesPage {
         } else {
             ("Commit the merge", "Commit merge", "Committing the merge", "Message is written for you.")
         };
+        // What stopped, in words: a pull, or a merge or rebase of your own.
+        let (what, title) = if merge.pull {
+            ("pull", "Pull")
+        } else if merge.rebase {
+            ("rebase", "Rebase")
+        } else {
+            ("merge", "Merge")
+        };
+        let resolved_note = if merge.pull || merge.rebase { format!("{finish} to finish the {what}.") } else { format!("{finish} to finish.") };
 
         // Left.
         let mut left = div().flex().flex_col().size_full().bg(t.chrome_bg).child(self.render_branch_header(false, &t, cx)).child(
@@ -98,17 +110,17 @@ impl ChangesPage {
                         .child(Icon::new(if resolved { IconName::CircleCheck } else { IconName::TriangleAlert }).size(px(12.)).text_color(if resolved { t.green } else { t.red }))
                         .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(match left_count {
                             0 => "Conflicts resolved".to_string(),
-                            1 => "Pull paused: 1 conflict".to_string(),
-                            n => format!("Pull paused: {n} conflicts"),
+                            1 => format!("{title} paused: 1 conflict"),
+                            n => format!("{title} paused: {n} conflicts"),
                         })),
                 )
                 .child(div().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(if resolved {
-                    format!("Every conflict is resolved. {finish} to finish the pull.")
+                    format!("Every conflict is resolved. {resolved_note}")
                 } else {
-                    format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the pull.", theirs.trim_end_matches("'s"))
+                    format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the {what}.", theirs.trim_end_matches("'s"))
                 }))
-                .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", "Cancel the pull", t.text_secondary, &t, cx.listener(|this, _, window, cx| {
-                    this.run_git("Cancelling the pull", |root| dove_git::sync::abort_merge(&root), report, window, cx)
+                .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", format!("Cancel the {what}"), t.text_secondary, &t, cx.listener(move |this, _, window, cx| {
+                    this.cancel_merge(what, window, cx)
                 })).text_size(px(12.)))),
         );
         left = left.child(section(if resolved { section_label(format!("Resolved · {}", stopped_on.len()), t.green) } else { section_label(format!("Conflicts · {left_count}"), t.red) }, None));
@@ -186,11 +198,11 @@ impl ChangesPage {
                 .items_center()
                 .justify_center()
                 .bg(t.panel_bg)
-                .child(super::files::empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Every conflict is resolved", &format!("{finish} to finish the pull."), 240., &t))
+                .child(super::files::empty_note(IconName::CircleCheck, with_alpha(t.green, 0x1f), t.green, "Every conflict is resolved", &resolved_note, 240., &t))
                 .into_any_element(),
         };
 
-        // Right: finishing the pull.
+        // Right: finishing the pull (or merge, or rebase).
         let step = |n: usize, title: String, note: &str, active: bool, t: &Tokens| {
             div()
                 .flex()
@@ -221,20 +233,21 @@ impl ChangesPage {
                 )
         };
         let total = stopped_on.len().max(left_count).max(1);
-        let worker_prompt = format!("A pull stopped on conflicts in {}. Resolve them keeping what both sides meant, mark them resolved with `git add`, and don't commit.", merge.conflicts.join(", "));
+        let worker_prompt = format!("A {what} stopped on conflicts in {}. Resolve them keeping what both sides meant, mark them resolved with `git add`, and don't commit.", merge.conflicts.join(", "));
+        let check_note = self.check_note(cx);
         let right = div()
             .flex()
             .flex_col()
             .size_full()
             .bg(t.chrome_bg)
-            .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Finish the pull")))
+            .child(div().flex().flex_none().items_center().h(px(44.)).px(px(14.)).border_b_1().border_color(t.veil(0x0f)).child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Finish the {what}"))))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .py(px(6.))
                     .child(step(1, if total == 1 { format!("Resolve the conflict in {first}") } else { format!("Resolve the conflicts in {total} files") }, &format!("{} of {total} done", total - left_count), !resolved, &t))
-                    .child(div().id("changes-check-builds").control(accesskit::Role::Button, "Check it builds", &t).cursor_pointer().on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::actions::CheckProject), cx))).child(step(2, "Check it builds".into(), "Runs cargo check. Optional.", false, &t)))
+                    .child(div().id("changes-check-builds").control(accesskit::Role::Button, "Check it builds", &t).cursor_pointer().on_click(cx.listener(|this, _, _, cx| this.check_builds(cx))).child(step(2, "Check it builds".into(), &check_note, false, &t)))
                     .child(step(3, finish.into(), finish_note, resolved, &t)),
             )
             .child(
@@ -443,6 +456,50 @@ impl ChangesPage {
         }
     }
 
+    /// Check it builds: the project's check runs here, the step saying how
+    /// it goes, so the merge steps stay in view.
+    fn check_builds(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        crate::panes::build::start(dove_build::Job::Check, root, cx);
+        let Some(id) = crate::panes::build::running_id(cx) else { return };
+        let builds = crate::panes::build::builds(cx);
+        let follow = cx.observe(&builds, |_, _, cx| cx.notify());
+        self.conflict.checking = Some((id, follow));
+        cx.notify();
+    }
+
+    /// What "Check it builds" says under it: what it does, or how the check
+    /// it started is going.
+    fn check_note(&self, cx: &mut Context<Self>) -> String {
+        const IDLE: &str = "Runs cargo check. Optional.";
+        let Some((id, _)) = &self.conflict.checking else { return IDLE.into() };
+        let builds = crate::panes::build::builds(cx);
+        let builds = builds.read(cx);
+        let Some(run) = builds.run().filter(|run| run.id == *id) else { return IDLE.into() };
+        let errors = run.reported().iter().filter(|problem| problem.severity == dove_build::Severity::Error).count();
+        check_text(run.outcome(), run.steps(), run.was_stopped(), errors)
+    }
+
+    /// Cancel the stopped pull, merge or rebase: everything goes back to
+    /// before it, and servers check the files it had stopped on again.
+    fn cancel_merge(&mut self, what: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let stopped_on: Vec<String> = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.as_ref()).map(|merge| merge.conflicted.iter().chain(&merge.conflicts).cloned().collect()).unwrap_or_default();
+        self.run_git(
+            &format!("Cancelling the {what}"),
+            |root| dove_git::sync::abort_merge(&root).map(|()| root),
+            move |this, result, window, cx| match result {
+                Ok(root) => {
+                    for path in &stopped_on {
+                        crate::lsp::written(&root.join(path), cx);
+                    }
+                }
+                Err(error) => report(this, Err::<(), _>(error), window, cx),
+            },
+            window,
+            cx,
+        );
+    }
+
     /// Replace the file's first conflict with `lines`; with none left, the
     /// file is marked resolved.
     fn resolve_with(&mut self, path: String, lines: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -458,9 +515,13 @@ impl ChangesPage {
                 if !conflict_regions(&resolved).iter().any(|region| matches!(region, Region::Conflict { .. })) {
                     dove_git::sync::mark_resolved(&root, &path)?;
                 }
-                Ok(())
+                Ok(file)
             },
-            report,
+            // What a server said about the markers goes once it checks again.
+            |this, result: anyhow::Result<std::path::PathBuf>, window, cx| match result {
+                Ok(file) => crate::lsp::written(&file, cx),
+                Err(error) => report(this, Err::<(), _>(error), window, cx),
+            },
             window,
             cx,
         );
@@ -576,6 +637,25 @@ fn code_row(number: usize, text: &str, colors: &Highlights, at: usize, bg: Optio
         .child(body)
 }
 
+/// How a check is going, for the step that started it: running (no
+/// `outcome` yet, `steps` done of all when known), built, stopped, or
+/// failed with `errors` errors.
+fn check_text(outcome: Option<bool>, steps: Option<(u32, Option<u32>)>, stopped: bool, errors: usize) -> String {
+    match outcome {
+        None => match steps {
+            Some((done, Some(all))) => format!("Checking\u{2026} {done} of {all}"),
+            _ => "Checking\u{2026}".into(),
+        },
+        Some(true) => "It builds.".into(),
+        Some(false) if stopped => "The check was stopped.".into(),
+        Some(false) => match errors {
+            0 => "It doesn't build. See Problems.".into(),
+            1 => "It doesn't build: 1 error. See Problems.".into(),
+            n => format!("It doesn't build: {n} errors. See Problems."),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -593,5 +673,16 @@ mod tests {
         // A line's bytes are its own in the coloured text.
         let z = shown[7].clone().unwrap().bytes;
         assert_eq!(&text[z], "z");
+    }
+
+    #[test]
+    fn the_check_step_says_how_its_check_goes() {
+        assert_eq!(check_text(None, Some((3, Some(10))), false, 0), "Checking\u{2026} 3 of 10");
+        assert_eq!(check_text(None, Some((3, None)), false, 0), "Checking\u{2026}");
+        assert_eq!(check_text(Some(true), None, false, 0), "It builds.");
+        assert_eq!(check_text(Some(false), None, true, 2), "The check was stopped.");
+        assert_eq!(check_text(Some(false), None, false, 1), "It doesn't build: 1 error. See Problems.");
+        assert_eq!(check_text(Some(false), None, false, 4), "It doesn't build: 4 errors. See Problems.");
+        assert_eq!(check_text(Some(false), None, false, 0), "It doesn't build. See Problems.");
     }
 }

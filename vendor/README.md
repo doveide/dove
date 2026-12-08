@@ -527,3 +527,25 @@ Marked `// dove patch (a11y press)`.
 ## gpui-pre: a11y duplicates logged
 
 - `gpui-pre/src/window/a11y.rs`, `gpui-pre/src/element.rs`: upstream panics in debug builds when two elements push the same a11y node id in one frame (`debug_assert!` in `A11yNodeBuilder::can_push`), which closed dove (run from debug builds) over an a11y bookkeeping mistake. The second node is now dropped, as a release build does, and `A11yNodeBuilder::report_duplicate` logs one error per id naming both elements (element id, view, source place). Marked `// dove patch (a11y duplicates logged)`.
+
+## gpui-component: completion keys stop at the menu
+
+- `gpui-component/src/input/popovers/completion_menu.rs`, `code_action_menu.rs`: `handle_action` called `cx.propagate()` before handling Enter, Tab, Escape and the arrows, so `Window::dispatch_keystroke` also typed the key's character: accepting a completion with Enter added a newline (two undo steps). A key the open menu takes now stops there. Test: `input/editor.rs` `enter_on_a_completion_inserts_no_newline`. Marked `// dove patch (completion)`.
+
+## gpui-base: add next occurrence
+
+- `gpui-base/src/input/base/state.rs`: `InputBaseState::selection_ranges()`, every cursor's selection (the active one first), for dove's Ctrl D. Marked `// dove patch (add next occurrence)`.
+
+## gpui-base: fold chevrons under a host gutter
+
+- `gpui-base/src/input/base/element.rs` (`layout_fold_icons`), `editor/gutter_geometry.rs`: under a `GutterGeometry` the fold chevrons are drawn (they were skipped): in the room right of the numbers (`number_right`), in the line-number colour, shown while the pointer is on the gutter and always on a folded line; clicking one folds or unfolds. Marked `// dove patch (editor gutter)`.
+
+## gpui-base: typing over a selection
+
+- `gpui-base/src/input/base/state.rs` (`types_over_selection`, `typing_intent`), `base/undo_manager.rs` (`is_adjacent`): a keystroke that replaces the selection (one cursor or several) is typing, and a typing run may start with such a replacement, so the keys typed after it join its undo step and one undo brings the selection back (it took two, the first leaving the first letter). Tests: `test_undo_manager_typing_over_a_selection_is_one_step` (replaces `..._selected_replacement_is_atomic`), `typing_after_typing_over_a_selection_coalesces`. Marked `// dove patch (typing over a selection)`.
+
+## gpui-base: edits from another view of the text
+
+- `gpui-base/src/input/base/state.rs`: `InputBaseState::apply_edits_in_place(edits, window, cx)` applies disjoint byte-range edits as one undo step and keeps every selection where it was in the text around them (`offset_through_edits`: after an edit it moves with the text, inside a replaced range it keeps its distance from the start); it neither focuses nor scrolls the input. `set_cursor_position` and `set_selected_range` focus or scroll it.
+
+dove uses it for a file shown twice (a split): what you type in one view goes into the other without taking the focus there, so the keys keep going where you type (`crates/dove/src/panes/file/disk.rs`, `take_text`). Tests: `edits_in_place_keep_the_caret_and_the_focus`, `offsets_follow_the_edits_around_them`. Marked `// dove patch (synced views)`.

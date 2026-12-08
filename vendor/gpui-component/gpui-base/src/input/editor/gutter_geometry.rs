@@ -2,7 +2,9 @@
 //! The gutter as the host lays it out: a column of right-aligned line
 //! numbers of at least a given width, the decoration strip right after it,
 //! then a gap to the text. The debug lane sits at a fixed place left of the
-//! numbers and fold icons are not drawn (folding stays on its keys).
+//! numbers; the fold chevrons fill the room right of the numbers
+//! (`number_right`), shown while the pointer is on the gutter and always on
+//! a folded line.
 //!
 //! Every distance is from the editor's left edge (the gutter's, padding
 //! included).

@@ -326,7 +326,7 @@ impl AgentsPage {
                 }
             }))
             .child(role_icon(agent.role, size, t))
-            .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(agent.role.label()))
+            .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(agent.name.clone())))
             .map(|this| {
                 // An agent idle while the task compacts waits for it; a
                 // working task's agents wait on a provider it retries.

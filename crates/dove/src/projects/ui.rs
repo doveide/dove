@@ -21,8 +21,9 @@ pub fn mark(path: &'static str, size: f32, color: Hsla) -> Svg {
     svg().path(path).flex_none().size(px(size)).text_color(color)
 }
 
-/// Dove's mark on its tile: ink on light in the dark theme, the other way
-/// round in the light one.
+/// Dove's mark on its tile: the tile takes the theme's text colour, so the
+/// bird is the other theme's mark (ink on light in the dark theme, cream on
+/// dark in the light one), as the tray card's tile draws it.
 pub fn dove_logo(size: f32, radius: f32, mark_w: f32, mark_h: f32, t: &Tokens) -> Div {
     let path = if t.dark { "brand/dove-mark-ink.png" } else { "brand/dove-mark-cream.png" };
     div()
@@ -32,7 +33,7 @@ pub fn dove_logo(size: f32, radius: f32, mark_w: f32, mark_h: f32, t: &Tokens) -
         .justify_center()
         .size(px(size))
         .rounded(px(radius))
-        .bg(t.mark_bg)
+        .bg(t.text)
         .child(img(path).w(px(mark_w)).h(px(mark_h)))
 }
 

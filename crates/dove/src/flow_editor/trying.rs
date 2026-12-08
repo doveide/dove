@@ -1,5 +1,5 @@
 //! Try it (138643): the flow runs for real on a sample request, in a copy
-//! of the project's files (a git worktree beside your settings), with the
+//! of the project's files (a git worktree beside its tasks' worktrees), with the
 //! canvas showing each node's state as it goes. The left panel follows the
 //! run ("Trying the flow · node 2 of 7", what it was tried with, each node
 //! with its time and cost, what it has cost so far, earlier tries); the
@@ -157,6 +157,20 @@ fn is_lead_name(name: &str) -> bool {
     name.strip_prefix("Flock").is_some_and(|rest| rest.is_empty() || rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
 }
 
+/// `path`'s state as the try shows it. A node with no agent of its own is
+/// the task's own agent's: when that agent asks you something (none of
+/// the agents does), the node needs you, though the run still has it at
+/// work.
+fn shown_state(session: &AgentSession, path: &str, state: NodeState) -> NodeState {
+    let subagents = session.subagents();
+    let own_agent = subagents.iter().any(|sub| sub.node.as_deref() == Some(path));
+    let agent_asks = subagents.iter().any(|sub| sub.status == dove_agents::Status::NeedsYou);
+    match state {
+        NodeState::Running if !own_agent && !agent_asks && session.needs_you() => NodeState::NeedsYou,
+        state => state,
+    }
+}
+
 /// Apply the copy's changes to the project.
 fn keep_copy(root: &Path, copy: &Path) -> Result<(), String> {
     let Some(patch) = copy_patch(copy)? else { return Ok(()) };
@@ -185,8 +199,12 @@ impl Trying {
     pub fn new(doc: Entity<FlowDoc>, canvas: Entity<FlowCanvas>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let flow = doc.read(cx).flow();
         let id = flow.id.clone();
-        let sample = flow.summary.clone();
-        let request = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 4).submit_on_enter(true).placeholder("What to try it with").default_value(sample));
+        // Not the flow's own description (what Build with AI was asked): the
+        // flow's first agent would take that as its job.
+        let summary = flow.summary.clone();
+        let request = cx.new(|cx| {
+            TextareaState::new(window, cx).auto_grow(2, 4).submit_on_enter(true).placeholder("What to try it with").default_value(crate::flow_runs::runs_view::SAMPLE_REQUEST)
+        });
         let subscriptions = vec![cx.subscribe_in(&request, window, |this, _, event: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { .. } = event {
                 this.start(window, cx);
@@ -212,7 +230,7 @@ impl Trying {
             _subscriptions: subscriptions,
         };
         // The last try's request, and how many there were.
-        this.work = Some(cx.spawn(async move |this, cx| {
+        this.work = Some(cx.spawn_in(window, async move |this, cx| {
             let runs = cx
                 .background_executor()
                 .spawn(async move {
@@ -221,9 +239,16 @@ impl Trying {
                 })
                 .await;
             let tries: Vec<_> = runs.into_iter().filter(|run| run.head.try_run).collect();
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.earlier = tries.len();
                 this.work = None;
+                // Newest first. A try asked the flow's description was asked wrong.
+                let last = tries.first().map(|run| run.head.asked.trim()).filter(|asked| !asked.is_empty() && *asked != summary.trim());
+                if let Some(last) = last
+                    && &*this.request.read(cx).value() == crate::flow_runs::runs_view::SAMPLE_REQUEST
+                {
+                    this.request.update(cx, |request, cx| request.set_value(last.to_owned(), window, cx));
+                }
                 cx.notify();
             });
         }));
@@ -251,7 +276,7 @@ impl Trying {
         let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
         let mut text = self.request.read(cx).value().trim().to_string();
         if text.is_empty() {
-            text = "A sample request.".to_owned();
+            text = crate::flow_runs::runs_view::SAMPLE_REQUEST.to_owned();
         }
         // The flow as it is now, where the run reads it: a change not kept
         // yet (Build with AI's) isn't saved, so the run reads the shown flow
@@ -284,7 +309,9 @@ impl Trying {
         self.fed = None;
         let trigger = flow.graph.nodes.iter().find(|node| node.kind.is_trigger()).map(|node| (node.id.clone(), matches!(node.kind, NodeKind::OnPrompt)));
         let git = root.join(".git").exists();
-        let copies = agent_dir.join("tries");
+        // Beside the project's task worktrees: the try is one of its tasks
+        // ([`crate::tasks`] lists those), on the board and in All tasks.
+        let copies = crate::shell::branches::task_trees(&root);
         self.work = Some(cx.spawn(async move |this, cx| {
             let copy = if git { Some(cx.background_executor().spawn({ let root = root.clone(); async move { make_copy(&root, &copies) } }).await) } else { None };
             let _ = this.update(cx, |this, cx| {
@@ -503,10 +530,10 @@ impl Trying {
     pub fn node_panel(&self, node: &Node, flow: &Flow, t: &Tokens, cx: &App) -> Option<AnyElement> {
         let session = self.session.as_ref()?.read(cx);
         let path = node.id.as_str();
-        let state = session.flow().and_then(|view| view.run.as_ref()).and_then(|run| run.nodes.get(path)).map(|node| node.state.clone()).unwrap_or(NodeState::Queued);
+        let sub = session.subagents().iter().rev().find(|sub| sub.node.as_deref() == Some(path));
+        let state = shown_state(session, path, session.flow().and_then(|view| view.run.as_ref()).and_then(|run| run.nodes.get(path)).map(|node| node.state.clone()).unwrap_or(NodeState::Queued));
         let name = geometry::node_title(&flow.swarms, node);
         let color = hue(geometry::node_color(node), t);
-        let sub = session.subagents().iter().rev().find(|sub| sub.node.as_deref() == Some(path));
         let selector = sub.and_then(|sub| sub.model.as_deref().map(str::to_owned)).or_else(|| models::node_model(&node.kind));
         let (model, logo) = selector.as_deref().map(models::label).unwrap_or_default();
         let word = match &state {
@@ -642,11 +669,17 @@ impl Trying {
                     .child(div().text_size(px(12.)).line_height(px(18.)).text_color(t.text).child(doing)),
             );
         } else {
-            panel = panel.child(ui::section("This run", None, t).border_b_0().child(div().text_size(px(12.)).text_color(t.text_muted).child(match &state {
+            // No agent of its own: the task's own agent (the lead) does it, in the task's chat.
+            let text = match &state {
                 NodeState::Failed(why) => format!("It failed: {why}"),
                 NodeState::Done => "Done.".to_owned(),
-                _ => "It hasn't started yet.".to_owned(),
-            })));
+                NodeState::Skipped => "Skipped.".to_owned(),
+                NodeState::NeedsYou => "It's waiting for you: answer it in the task's chat.".to_owned(),
+                NodeState::Waiting => "It waits for its inputs.".to_owned(),
+                NodeState::Running => "The task's own agent does this step, in the task's chat.".to_owned(),
+                NodeState::Idle | NodeState::Queued => "It hasn't started yet.".to_owned(),
+            };
+            panel = panel.child(ui::section("This run", None, t).border_b_0().child(div().text_size(px(12.)).text_color(t.text_muted).child(text)));
         }
         Some(panel.into_any_element())
     }
@@ -670,8 +703,15 @@ impl Render for Trying {
         let flow = doc.flow();
         let selected = doc.selection().single_node().cloned();
         let order = run_order(&flow.graph);
-        let run = self.session.as_ref().and_then(|session| session.read(cx).flow()).and_then(|view| view.run.clone());
-        let state_of = |id: &NodeId| run.as_ref().and_then(|run| run.nodes.get(id.as_str())).map(|node| node.state.clone());
+        let session = self.session.as_ref().map(|session| session.read(cx));
+        let run = session.and_then(|session| session.flow()).and_then(|view| view.run.clone());
+        let state_of = |id: &NodeId| {
+            let state = run.as_ref().and_then(|run| run.nodes.get(id.as_str())).map(|node| node.state.clone())?;
+            Some(match session {
+                Some(session) => shown_state(session, id.as_str(), state),
+                None => state,
+            })
+        };
         let rows: Vec<&Node> = order.iter().filter_map(|id| flow.graph.node(id)).filter(|node| !node.kind.is_trigger()).collect();
         let at = rows.iter().position(|node| matches!(state_of(&node.id), Some(NodeState::Running | NodeState::NeedsYou | NodeState::Waiting))).map(|ix| ix + 1);
         let count = flow.graph.nodes.len();

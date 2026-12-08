@@ -35,7 +35,7 @@ use alacritty_terminal::{
     vte::ansi::{CursorShape, CursorStyle, Processor},
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render,
     ScrollEvent, SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
@@ -55,8 +55,10 @@ pub const KEY_CONTEXT: &str = "Terminal";
 /// Copy and Paste are the UI kit's actions, so the Edit menu reaches a
 /// focused terminal too. Every platform gets Ctrl+Shift+C / Ctrl+Shift+V and
 /// Shift+Insert; macOS adds Cmd+C / Cmd+V, bound last so its menu shows them.
-/// Elsewhere plain Ctrl+C belongs to the shell (SIGINT), so the kit's
-/// app-wide Ctrl+C copy is switched off here.
+/// Elsewhere Ctrl+V pastes and Ctrl+C copies when something is selected
+/// (as Windows Terminal and VS Code do; [`TerminalView`]'s key handler does
+/// that), else it is the shell's interrupt: the kit's app-wide Ctrl+C copy
+/// is switched off here.
 pub fn init(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
     cx.bind_keys([
@@ -70,9 +72,18 @@ pub fn init(cx: &mut App) {
             KeyBinding::new("cmd-v", input::Paste, context),
         ]);
     } else {
-        cx.bind_keys([KeyBinding::new("ctrl-c", NoAction, context)]);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-c", NoAction, context),
+            KeyBinding::new("ctrl-v", input::Paste, context),
+        ]);
     }
 }
+
+/// How long a new size must hold before the grid and the shell take it.
+/// Dragging a divider, collapsing a pane or a layout change passes through
+/// sizes (some a few columns wide) that make the shell rewrap its prompt for
+/// nothing, and Windows PowerShell loses a prompt it rewraps.
+const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Horizontal space between the grid and the edges of the view (design: 16).
 const PADDING_X: Pixels = px(16.);
@@ -339,6 +350,12 @@ pub struct TerminalView {
     /// The process id of the program a PTY of the view's own runs; `None`
     /// for a stream, or when the system didn't say.
     pid: Option<u32>,
+    /// Whether the grid took the size of its first layout (at once; later
+    /// sizes wait for [`RESIZE_SETTLE`]).
+    laid_out: bool,
+    /// The size the grid takes once it has held for [`RESIZE_SETTLE`].
+    pending_size: Option<GridSize>,
+    resize_task: Option<Task<()>>,
     _events: Task<()>,
 }
 
@@ -530,6 +547,9 @@ impl TerminalView {
                 scroll_remainder: 0.,
                 options: TerminalOptions::default(),
                 pid: None,
+                laid_out: false,
+                pending_size: None,
+                resize_task: None,
                 _events: events,
             }
         })
@@ -767,6 +787,17 @@ impl TerminalView {
         }
     }
 
+    /// Copy the selection and clear it, as a copy by key or menu does.
+    /// Returns whether there was one.
+    fn copy_and_clear(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.copy(cx) {
+            return false;
+        }
+        self.term.lock().selection = None;
+        cx.notify();
+        true
+    }
+
     /// Whether any cell on screen holds a character.
     fn shows_text(&self) -> bool {
         self.term.lock().grid().display_iter().any(|cell| !matches!(cell.c, ' ' | '\0'))
@@ -775,7 +806,7 @@ impl TerminalView {
     /// Copy, by shortcut or the Edit menu. With nothing selected it does
     /// nothing: the chord is not sent to the shell.
     fn on_copy(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
-        self.copy(cx);
+        self.copy_and_clear(cx);
     }
 
     fn on_paste(&mut self, _: &input::Paste, _: &mut Window, cx: &mut Context<Self>) {
@@ -850,18 +881,48 @@ impl TerminalView {
         }
     }
 
-    /// Apply a layout: resize the grid and the PTY when the cell count changed.
-    fn set_geometry(&mut self, geometry: Geometry, grid_size: GridSize) {
+    /// Apply a layout. The grid and the PTY take a new cell count once it
+    /// has held for [`RESIZE_SETTLE`] (the first layout's at once); `None`
+    /// (no room for a line: the pane is collapsed or being laid out) keeps
+    /// the size they have.
+    fn set_geometry(&mut self, geometry: Geometry, grid_size: Option<GridSize>, cx: &mut Context<Self>) {
         self.geometry = geometry;
-        if grid_size != self.grid_size {
-            self.grid_size = grid_size;
-            self.term.lock().resize(grid_size);
-            match &self.pty {
-                PtyLink::Local(notifier) => {
-                    let _ = notifier.0.send(Msg::Resize(self.window_size()));
+        let Some(grid_size) = grid_size.filter(|size| *size != self.grid_size) else {
+            self.pending_size = None;
+            self.resize_task = None;
+            return;
+        };
+        if !self.laid_out {
+            self.laid_out = true;
+            self.resize(grid_size);
+            return;
+        }
+        if self.pending_size == Some(grid_size) {
+            return;
+        }
+        self.pending_size = Some(grid_size);
+        // A newer size restarts the wait (the older task is dropped).
+        self.resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESIZE_SETTLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.resize_task = None;
+                if let Some(size) = this.pending_size.take() {
+                    this.resize(size);
+                    cx.notify();
                 }
-                PtyLink::Stream(link) => link.resize(grid_size.columns as u16, grid_size.lines as u16),
+            });
+        }));
+    }
+
+    /// Resize the grid and the PTY.
+    fn resize(&mut self, grid_size: GridSize) {
+        self.grid_size = grid_size;
+        self.term.lock().resize(grid_size);
+        match &self.pty {
+            PtyLink::Local(notifier) => {
+                let _ = notifier.0.send(Msg::Resize(self.window_size()));
             }
+            PtyLink::Stream(link) => link.resize(grid_size.columns as u16, grid_size.lines as u16),
         }
     }
 
@@ -893,6 +954,14 @@ impl TerminalView {
                 }
                 _ => {}
             }
+        }
+
+        // Plain Ctrl+C copies what is selected (and clears it); with nothing
+        // selected it goes on to the shell as ^C. macOS copies with Cmd+C.
+        if cfg!(not(target_os = "macos")) && is_plain_ctrl(keystroke, "c") && self.copy_and_clear(cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
         }
 
         let mode = *self.term.lock().mode();
@@ -1388,24 +1457,28 @@ impl Render for TerminalView {
                             .min(line_height);
                             let inner_width = (bounds.size.width - PADDING_X * 2.).max(px(0.));
                             let inner_height = (bounds.size.height - PADDING_Y * 2. - line_height * reserved as f32).max(px(0.));
-                            let grid_size = GridSize {
-                                columns: ((inner_width / cell_width).floor() as usize).max(2),
-                                lines: ((inner_height / line_height).floor() as usize).max(1),
-                            };
+                            // No room for a line of two cells: keep the size.
+                            let (columns, lines) =
+                                ((inner_width / cell_width).floor() as usize, (inner_height / line_height).floor() as usize);
+                            let grid_size = (columns >= 2 && lines >= 1).then_some(GridSize { columns, lines });
                             let geometry = Geometry {
                                 origin: point(bounds.origin.x + PADDING_X, bounds.origin.y + PADDING_Y),
                                 cell_width,
                                 line_height,
                                 cursor_height,
                             };
-                            view.update(cx, |view, _| {
-                                view.set_geometry(geometry, grid_size);
+                            view.update(cx, |view, cx| {
+                                view.set_geometry(geometry, grid_size, cx);
                                 view.build_frame(geometry, focused)
                             })
                         }
                     },
                     move |bounds, frame, window, cx| {
-                        paint_frame(frame, bounds, style.font_size, window, cx)
+                        // A grid still at its old size while a new one settles
+                        // stays inside the view.
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            paint_frame(frame, bounds, style.font_size, window, cx)
+                        })
                     },
                 )
                 .size_full(),
@@ -1429,6 +1502,12 @@ impl Render for TerminalView {
                 )
             })
     }
+}
+
+/// Whether `keystroke` is Ctrl with `key` and no other modifier.
+fn is_plain_ctrl(keystroke: &gpui::Keystroke, key: &str) -> bool {
+    let mods = keystroke.modifiers;
+    mods.control && !mods.shift && !mods.alt && !mods.platform && !mods.function && keystroke.key == key
 }
 
 #[cfg(test)]

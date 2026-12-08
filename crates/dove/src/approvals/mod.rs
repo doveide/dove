@@ -11,12 +11,13 @@
 //! rules go to `dove_agent::permissions::rules`' files, which every agent
 //! reads before its next call.
 
+mod ask;
 mod card;
 mod chat;
 mod needs;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +29,7 @@ use gpui_kit::component::input::TextareaState;
 use gpui_kit::*;
 use serde_json::json;
 
+pub use ask::card as ask_card;
 pub use card::card;
 pub use chat::{next_program, outcome, program, render_outcome};
 pub use needs::{cards_or_one, guard_pause, needs, render_needs};
@@ -70,6 +72,9 @@ struct Ui {
     menu: Option<(Key, bool)>,
     /// The menu a press outside it just closed, and when.
     closed: Option<((Key, bool), Instant)>,
+    /// The requests whose cards showed their keys: they keep them until
+    /// answered, so a click never re-lays a card out.
+    keyed: HashSet<Key>,
 }
 
 impl Global for Ui {}
@@ -101,10 +106,7 @@ fn ago(waited: Duration) -> String {
 fn asker(session: &Entity<AgentSession>, approval: &Approval, cx: &App) -> (Role, String) {
     let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
     match parts.agent.as_deref().and_then(|name| tasks::find_agent(session.read(cx).subagents(), name)) {
-        Some(agent) => {
-            let role = tasks::agent_role(agent);
-            (role, role.label().to_owned())
-        },
+        Some(agent) => (tasks::agent_role(agent), agent.name.clone()),
         None => (Role::Ai, "AI".to_owned()),
     }
 }
@@ -164,6 +166,7 @@ pub fn short(request: &PermissionRequest) -> (String, Option<String>) {
 fn respond(session: &Entity<AgentSession>, approval: &Approval, option: String, cx: &mut App) {
     let id = approval.id.clone();
     clear(session, approval, cx);
+    cx.default_global::<Ui>().keyed.remove(&key(session, approval));
     session.update(cx, |session, cx| session.respond(id, option.into(), cx));
 }
 

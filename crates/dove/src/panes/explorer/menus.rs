@@ -78,6 +78,9 @@ impl FileTree {
                 item(this, "Duplicate", move |this, window, cx| this.duplicate(duplicate.clone(), false, window, cx)),
                 item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), false)], window, cx)).kbd("Del"),
             ]);
+            items.push(MenuItem::separator());
+            items.extend(self.clip_items(this, vec![path.clone()]));
+            items.push(self.paste_item(this, folder.clone(), cx));
         }
         items.push(MenuItem::separator());
         items.extend(self.path_items(this, &path, false, cx));
@@ -129,6 +132,8 @@ impl FileTree {
         items.push(MenuItem::separator());
         if !read_only {
             let (rename, delete) = (path.clone(), path.clone());
+            items.extend(self.clip_items(this, vec![path.clone()]));
+            items.push(self.paste_item(this, path.clone(), cx));
             items.extend([
                 item(this, "Rename", move |this, window, cx| this.start_rename(rename.clone(), true, window, cx)).kbd("F2"),
                 item(this, "Delete", move |this, window, cx| this.delete(vec![(delete.clone(), true)], window, cx)).kbd("Del"),
@@ -162,6 +167,7 @@ impl FileTree {
             items.extend([
                 item(this, "New file…", move |this, window, cx| this.start_new(file.clone(), false, window, cx)).kbd("Ctrl Alt N"),
                 item(this, "New folder…", move |this, window, cx| this.start_new(folder.clone(), true, window, cx)),
+                self.paste_item(this, root.clone(), cx),
                 MenuItem::separator(),
             ]);
         }
@@ -184,6 +190,7 @@ impl FileTree {
         let paths: Vec<PathBuf> = picked.iter().map(|(path, _)| path.clone()).collect();
         let mut items = vec![MenuItem::header(format!("{} items", picked.len()), None)];
         if !self.read_only(cx) {
+            items.extend(self.clip_items(this, paths.clone()));
             items.push(item(this, "Delete", move |this, window, cx| this.delete(picked.clone(), window, cx)).kbd("Del"));
             items.push(MenuItem::separator());
         }
@@ -199,6 +206,22 @@ impl FileTree {
             }),
         ]);
         items
+    }
+
+    /// Cut and Copy of `paths`, for Paste.
+    fn clip_items(&self, this: &WeakEntity<FileTree>, paths: Vec<PathBuf>) -> [MenuItem; 2] {
+        let cut = paths.clone();
+        [
+            item(this, "Cut", move |this, _, cx| this.clip(cut.clone(), true, cx)).kbd("Ctrl X"),
+            item(this, "Copy", move |this, _, cx| this.clip(paths.clone(), false, cx)).kbd("Ctrl C"),
+        ]
+    }
+
+    /// Paste into `folder` what was cut or copied (off until something was).
+    fn paste_item(&self, this: &WeakEntity<FileTree>, folder: PathBuf, cx: &App) -> MenuItem {
+        item(this, "Paste", move |this, window, cx| this.paste_into(folder.clone(), window, cx))
+            .kbd("Ctrl V")
+            .disabled(!self.can_paste(cx))
     }
 
     /// Copy path, and Copy relative path for an item inside the folder.

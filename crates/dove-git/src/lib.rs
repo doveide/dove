@@ -94,6 +94,12 @@ pub struct RepoState {
     pub root: PathBuf,
     pub branch: BranchInfo,
     pub files: Vec<FileStatus>,
+    /// Every local branch and the commit it points at, by name: a commit,
+    /// merge or reset, or a branch made or deleted (from a terminal too),
+    /// changes the state even when no file's status does.
+    pub branches: Vec<(String, String)>,
+    /// The remotes' names: one added or removed changes the state too.
+    pub remotes: Vec<String>,
 }
 
 impl RepoState {
@@ -164,11 +170,28 @@ pub fn read_state(root: &Path) -> Result<RepoState> {
     let repo = open(root)?;
     let branch = branch_info(&repo)?;
     let files = file_statuses(&repo)?;
+    let branches = branch_tips(&repo)?;
+    let remotes = repo.remotes()?.iter().filter_map(|name| name.ok().flatten().map(str::to_owned)).collect();
     Ok(RepoState {
         root: root.to_path_buf(),
         branch,
         files,
+        branches,
+        remotes,
     })
+}
+
+/// The local branches with the commits they point at, by name.
+fn branch_tips(repo: &Repository) -> Result<Vec<(String, String)>> {
+    let mut tips = Vec::new();
+    for branch in repo.branches(Some(BranchType::Local))? {
+        let (branch, _) = branch?;
+        if let (Ok(Some(name)), Some(tip)) = (branch.name(), branch.get().target()) {
+            tips.push((name.to_owned(), tip.to_string()));
+        }
+    }
+    tips.sort_unstable();
+    Ok(tips)
 }
 
 fn branch_info(repo: &Repository) -> Result<BranchInfo> {
@@ -278,7 +301,16 @@ fn file_statuses(repo: &Repository) -> Result<Vec<FileStatus>> {
         .iter()
         .filter_map(|entry| {
             let status = entry.status();
-            let path = entry.path().ok()?.to_owned();
+            // A staged rename is one entry under its OLD path; the file is
+            // known by the new one (on disk, in the index, in every diff).
+            let renamed = status
+                .contains(Status::INDEX_RENAMED)
+                .then(|| entry.head_to_index()?.new_file().path().map(|path| path.to_string_lossy().replace('\\', "/")))
+                .flatten();
+            let path = match renamed {
+                Some(path) => path,
+                None => entry.path().ok()?.to_owned(),
+            };
             let staged = staged_kind(status);
             let unstaged = unstaged_kind(status);
             (staged.is_some() || unstaged.is_some()).then(|| FileStatus {
@@ -343,7 +375,11 @@ fn line_stats(repo: &Repository, staged: bool) -> Result<HashMap<String, LineSta
             Ok(head) => Some(head.peel_to_tree()?),
             Err(_) => None,
         };
-        repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut options))?
+        let mut diff = repo.diff_tree_to_index(head_tree.as_ref(), None, Some(&mut options))?;
+        // As status pairs them: a renamed file counts what its content did,
+        // not every line as new.
+        diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))?;
+        diff
     } else {
         repo.diff_index_to_workdir(None, Some(&mut options))?
     };
@@ -436,13 +472,16 @@ pub fn restore(root: &Path, revision: &str, paths: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Unstage `paths` (relative), restoring their index entries from HEAD.
+/// Unstage `paths` (relative), restoring their index entries from HEAD. A
+/// staged rename named by its new path brings its old path back too.
 pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
     let repo = open(root)?;
     match repo.head() {
         Ok(head) => {
             let commit = head.peel_to_commit()?;
-            repo.reset_default(Some(commit.as_object()), paths.iter().map(String::as_str))?;
+            let mut all = paths.to_vec();
+            all.extend(renamed_from(&repo, &commit.tree()?, paths)?);
+            repo.reset_default(Some(commit.as_object()), all.iter().map(String::as_str))?;
         }
         Err(_) => {
             // Nothing committed yet: unstaging means dropping the entry.
@@ -454,6 +493,21 @@ pub fn unstage(root: &Path, paths: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The old paths of those of `paths` that are staged renames.
+fn renamed_from(repo: &Repository, head: &git2::Tree<'_>, paths: &[String]) -> Result<Vec<String>> {
+    let mut diff = repo.diff_tree_to_index(Some(head), None, None)?;
+    if diff.deltas().all(|delta| delta.status() != git2::Delta::Added) {
+        return Ok(Vec::new());
+    }
+    diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))?;
+    Ok(diff
+        .deltas()
+        .filter(|delta| delta.status() == git2::Delta::Renamed)
+        .filter(|delta| delta.new_file().path().is_some_and(|new| paths.iter().any(|path| Path::new(path) == new)))
+        .filter_map(|delta| Some(delta.old_file().path()?.to_string_lossy().replace('\\', "/")))
+        .collect())
 }
 
 /// Unstage everything.
@@ -642,6 +696,29 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_a_branch_or_a_remote_changes_the_state_when_no_file_does() {
+        let root = scratch_repo("tips");
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        stage(&root, &["a.txt".into()]).unwrap();
+        commit(&root, "first", false).unwrap();
+        let before = read_state(&root).unwrap();
+        // As a merge from a terminal that changes no file's status.
+        cli::git(&root, &["commit", "--quiet", "--allow-empty", "-m", "second"]).unwrap();
+        let after = read_state(&root).unwrap();
+        assert_eq!((&after.files, &after.branch), (&before.files, &before.branch));
+        assert_ne!(after, before, "HEAD moved on");
+        cli::git(&root, &["branch", "topic"]).unwrap();
+        let branched = read_state(&root).unwrap();
+        assert_ne!(branched, after, "a branch was made");
+        assert!(branched.branches.iter().any(|(name, tip)| name == "topic" && after.branches.iter().any(|(_, head)| head == tip)));
+        cli::git(&root, &["remote", "add", "origin", "https://example.com/x.git"]).unwrap();
+        let remote = read_state(&root).unwrap();
+        assert_eq!(remote.remotes, ["origin"], "a remote was added");
+        assert_ne!(remote, branched);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn status_writes_back_the_stat_data_of_an_unchanged_file() {
         let root = scratch_repo("stat");
         fs::write(root.join("a.txt"), "one\n").unwrap();
@@ -666,6 +743,46 @@ mod tests {
 
         assert!(read_state(&root).unwrap().files.is_empty());
         assert_eq!(indexed_mtime(), file_mtime);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_staged_rename_is_listed_staged_and_unstaged_under_its_new_path() {
+        let root = scratch_repo("rename");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let body: String = (0..20).map(|n| format!("line {n}\n")).collect();
+        fs::write(root.join("src/old_name.rs"), &body).unwrap();
+        stage(&root, &["src/old_name.rs".into()]).unwrap();
+        commit(&root, "first", false).unwrap();
+        // `git mv`, then an edit not staged.
+        fs::rename(root.join("src/old_name.rs"), root.join("src/new_name.rs")).unwrap();
+        stage(&root, &["src/old_name.rs".into(), "src/new_name.rs".into()]).unwrap();
+        fs::write(root.join("src/new_name.rs"), format!("{body}one more\n")).unwrap();
+
+        let state = read_state(&root).unwrap();
+        assert_eq!(state.files.len(), 1, "{:?}", state.files);
+        let file = &state.files[0];
+        assert_eq!(file.path, "src/new_name.rs");
+        assert_eq!(file.staged, Some(ChangeKind::Renamed));
+        assert_eq!(file.unstaged, Some(ChangeKind::Modified));
+        // The rename moved no line; the edit added one.
+        assert_eq!(file.staged_stat, LineStat::default());
+        assert_eq!(file.unstaged_stat, LineStat { added: 1, deleted: 0 });
+        assert_eq!(state.status_of("src/new_name.rs"), Some(ChangeKind::Modified));
+
+        stage(&root, std::slice::from_ref(&file.path)).unwrap();
+        let state = read_state(&root).unwrap();
+        assert_eq!(state.files[0].path, "src/new_name.rs");
+        assert_eq!(state.files[0].unstaged, None);
+
+        // Unstaging the new path puts the old one back in the index too.
+        unstage(&root, &["src/new_name.rs".into()]).unwrap();
+        let state = read_state(&root).unwrap();
+        let kinds: Vec<_> = state.files.iter().map(|file| (file.path.as_str(), file.staged, file.unstaged)).collect();
+        assert_eq!(kinds, [
+            ("src/new_name.rs", None, Some(ChangeKind::Untracked)),
+            ("src/old_name.rs", None, Some(ChangeKind::Deleted)),
+        ]);
         let _ = fs::remove_dir_all(&root);
     }
 }

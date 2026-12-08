@@ -429,11 +429,7 @@ impl SessionStore {
         tx.execute("DELETE FROM entries WHERE session_id = ?1", [session])?;
         tx.execute("DELETE FROM sessions WHERE id = ?1", [session])?;
         for table in RUN_TABLES {
-            let exists = tx
-                .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if exists {
+            if table_exists(&tx, table)? {
                 tx.execute(&format!("DELETE FROM {table} WHERE session_id = ?1"), [session])?;
             }
         }
@@ -442,29 +438,31 @@ impl SessionStore {
     }
 
     /// What assistant messages since `since_ms` (Unix ms) cost, in USD, by
-    /// provider. A forked session's copied messages count once (a copy's
-    /// body is the original's).
+    /// provider, the Flock agents' included. A forked session's copied
+    /// messages count once (a copy's body is the original's).
     pub fn spend_since(&self, since_ms: i64) -> anyhow::Result<Vec<(String, f64)>> {
         let db = self.db();
-        let mut statement = db.prepare(
+        let mut statement = db.prepare(&format!(
             "SELECT json_extract(body, '$.message.provider') AS provider,
                     TOTAL(json_extract(body, '$.message.usage.cost.total'))
-             FROM (SELECT DISTINCT body FROM entries WHERE kind = 'message' AND created_at >= ?1)
+             FROM ({})
              WHERE json_extract(body, '$.message.role') = 'assistant' AND provider IS NOT NULL
              GROUP BY provider ORDER BY provider",
-        )?;
+            answers(&db)?
+        ))?;
         let rows = statement.query_map([since_ms], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Every assistant message since `since_ms` (Unix ms) with what it
     /// used and cost, the task it belongs to (a subagent's session counts
-    /// as its parent's), that task's folder and the flow it ran: what
-    /// Settings › Spending sums by day, model, flow and project. A forked
-    /// session's copied messages count once.
+    /// as its parent's, a Flock agent's transcript as its lead's), that
+    /// task's folder and the flow it ran: what Settings › Spending sums by
+    /// day, model, flow and project. A forked session's copied messages
+    /// count once.
     pub fn usage_since(&self, since_ms: i64) -> anyhow::Result<Vec<UsageRecord>> {
         let db = self.db();
-        let mut statement = db.prepare(
+        let mut statement = db.prepare(&format!(
             "SELECT e.created_at, COALESCE(s.parent_session_id, s.id), COALESCE(p.title, s.title), COALESCE(p.cwd, s.cwd),
                     f.flow_id, json_extract(f.flow, '$.name'),
                     json_extract(e.body, '$.message.provider'), json_extract(e.body, '$.message.model'),
@@ -473,15 +471,15 @@ impl SessionStore {
                     COALESCE(json_extract(e.body, '$.message.usage.cache_read'), 0),
                     COALESCE(json_extract(e.body, '$.message.usage.cache_write'), 0),
                     COALESCE(json_extract(e.body, '$.message.usage.cost.total'), 0.0)
-             FROM entries e
+             FROM ({}) e
              JOIN sessions s ON s.id = e.session_id
              LEFT JOIN sessions p ON p.id = s.parent_session_id
              LEFT JOIN session_flows f ON f.session_id = COALESCE(s.parent_session_id, s.id)
-             WHERE e.rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 GROUP BY body)
-               AND json_extract(e.body, '$.message.role') = 'assistant'
+             WHERE json_extract(e.body, '$.message.role') = 'assistant'
                AND json_extract(e.body, '$.message.provider') IS NOT NULL
              ORDER BY e.created_at",
-        )?;
+            answers(&db)?
+        ))?;
         let rows = statement.query_map([since_ms], |row| {
             Ok(UsageRecord {
                 at_ms: row.get(0)?,
@@ -743,6 +741,33 @@ fn session_info(db: &Connection, id: &str) -> anyhow::Result<SessionInfo> {
     find_session(db, id)?.ok_or_else(|| anyhow!("no session {id}"))
 }
 
+fn table_exists(db: &Connection, table: &str) -> rusqlite::Result<bool> {
+    Ok(db.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(())).optional()?.is_some())
+}
+
+/// The messages since `?1` (Unix ms), each once (`session_id`,
+/// `created_at`, `body`): the sessions' own, and the transcripts the
+/// Flock bus keeps of a task's agents (`flock_entries`, when the bus ran
+/// here), which are no session of their own and belong to their lead's.
+/// A copy (a fork's, a resumed agent's) counts where it first was.
+fn answers(db: &Connection) -> rusqlite::Result<String> {
+    let own = "SELECT session_id, created_at, body FROM entries
+               WHERE rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 GROUP BY body)";
+    if !table_exists(db, "flock_entries")? {
+        return Ok(own.to_owned());
+    }
+    Ok(format!(
+        "{own}
+         UNION ALL
+         SELECT session_id, created_at, body FROM (
+             SELECT session_id, json_extract(entry, '$.createdAt') AS created_at, json_extract(entry, '$.body') AS body, MIN(rowid)
+             FROM flock_entries
+             WHERE json_extract(entry, '$.body.type') = 'message' AND json_extract(entry, '$.createdAt') >= ?1
+             GROUP BY body
+         )"
+    ))
+}
+
 /// Insert one entry row and, for user and assistant text, its full-text row.
 fn insert_entry(
     db: &Connection,
@@ -961,6 +986,51 @@ mod tests {
         assert_eq!((answer.task.as_str(), answer.cwd.as_str(), answer.provider.as_str()), (&*s, "/work/dove", "anthropic"));
         assert_eq!((answer.input, answer.output, answer.cost), (1000, 200, 0.5));
         assert!(store.usage_since(i64::MAX).unwrap().is_empty());
+    }
+
+    /// A Flock agent keeps its transcript on the bus, not in a session of
+    /// its own: what it spent is its lead's task's, or "$ today" drops
+    /// when the lead's turn ends and only the sessions are read again.
+    #[test]
+    fn a_flock_agents_answers_count_for_its_lead() {
+        use dove_llm::{Content, Cost, StopReason, Usage};
+        let costly = |text: &str, total: f64| {
+            let usage = Usage { input: 3000, output: 300, cost: Cost { total, ..Cost::default() }, ..Usage::default() };
+            assistant_with(vec![Content::Text { text: text.into(), text_signature: None }], StopReason::Stop, usage)
+        };
+        let store = memory();
+        let lead = store.create(Path::new("/work/todo")).unwrap().id;
+        store.append(&lead, message(user("TEAM"))).unwrap();
+        store.append(&lead, message(costly("plan", 0.02))).unwrap();
+        let entry = |seq: i64, at: i64, body: EntryBody| {
+            json!({ "id": format!("w{seq}"), "parentId": null, "seq": seq, "createdAt": at, "body": body }).to_string()
+        };
+        let db = store.connection();
+        db.execute_batch(
+            "CREATE TABLE flock_entries (session_id TEXT NOT NULL, agent TEXT NOT NULL, seq INTEGER NOT NULL, entry TEXT NOT NULL,
+                                         PRIMARY KEY (session_id, agent, seq))",
+        )
+        .unwrap();
+        let rows = [
+            ("Parser", 0, entry(0, 10, message(user("Write src/parse.rs")))),
+            ("Parser", 1, entry(1, 20, message(costly("wrote it", 0.01)))),
+            ("Docs", 0, entry(0, 30, message(costly("wrote the docs", 0.03)))),
+            // Resumed from its own transcript: the same answer again.
+            ("Docs", 1, entry(0, 30, message(costly("wrote the docs", 0.03)))),
+        ];
+        for (agent, seq, entry) in rows {
+            db.execute("INSERT INTO flock_entries VALUES (?1, ?2, ?3, ?4)", rusqlite::params![&*lead, agent, seq, entry]).unwrap();
+        }
+        drop(db);
+
+        let usage = store.usage_since(0).unwrap();
+        let costs: Vec<f64> = usage.iter().map(|answer| answer.cost).collect();
+        assert_eq!(costs, [0.01, 0.03, 0.02], "the agents' answers, each once, oldest first; then the lead's");
+        assert!(usage.iter().all(|answer| answer.task.as_str() == &*lead && answer.cwd == "/work/todo"));
+        assert_eq!((usage[0].input, usage[0].output, usage[0].model.as_str()), (3000, 300, "claude-test"));
+        assert_eq!(store.usage_since(25).unwrap().len(), 2, "since counts the agents' own times");
+        let spent: f64 = store.spend_since(0).unwrap().iter().map(|(_, usd)| usd).sum();
+        assert!((spent - 0.06).abs() < 1e-9, "{spent}");
     }
 
     #[test]

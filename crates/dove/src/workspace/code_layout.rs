@@ -254,9 +254,12 @@ impl Workspace {
         self.save_code_layout(CodeLayout::default(), cx);
     }
 
-    /// Settings › Layout's Reset layout: every part shown, where it sits by
-    /// default and at its default size. The open tabs, splits and terminals
-    /// stay as they are.
+    /// Reset layout in the Code view: the default panes (the sidebar alone
+    /// on the left, the agents panel alone on the right, one bottom panel
+    /// of terminals, Problems and Output), every part shown where it sits
+    /// by default and at its default size. The editor's files and splits
+    /// stay; the terminals moved out of the side docks and the editor area
+    /// keep running, as tabs of the bottom panel.
     pub(super) fn reset_code_arrangement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
         self.set_agents_left(false, window, cx);
@@ -266,7 +269,6 @@ impl Workspace {
         self.unstash(Part::Sidebar, window, cx);
         self.unstash(Part::Agents, window, cx);
         let bottom = (!self.dock_area.read(cx).has_dock(DockPlacement::Bottom)).then(|| self.new_bottom_panel(window, cx));
-        let has_sidebar = self.part_panel(Part::Sidebar, cx).is_some();
         self.dock_area.update(cx, |dock, cx| {
             dock.set_arrangement(DockArrangement { closed_bottom_strip: false, ..DockArrangement::default() }, cx);
             if let Some(bottom) = bottom {
@@ -276,6 +278,10 @@ impl Workspace {
             if !dock.is_dock_open(DockPlacement::Bottom) {
                 dock.toggle_dock(DockPlacement::Bottom, window, cx);
             }
+        });
+        self.default_panes(window, cx);
+        let has_sidebar = self.part_panel(Part::Sidebar, cx).is_some();
+        self.dock_area.update(cx, |dock, cx| {
             let arrangement = dock.arrangement();
             if has_sidebar {
                 let left = default_size(DockPlacement::Left, arrangement, SIDEBAR_ALONE, window, cx);
@@ -291,9 +297,123 @@ impl Workspace {
         self.layout_changed(window, cx);
     }
 
+    /// [`Self::reset_code_arrangement`]'s panes. Terminals, Problems and
+    /// Output outside the bottom panel's first group go there (terminals
+    /// from the editor area too); a file in a side dock goes to the editor;
+    /// any other pane in a side dock closes.
+    fn default_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.views.code().dock.clone();
+        let mut moves: Vec<(PanelId, InsertTarget)> = Vec::new();
+        let mut closes: Vec<PanelId> = Vec::new();
+        {
+            let area = dock.read(cx);
+            let first_group = |placement: DockPlacement| {
+                area.layout(placement).and_then(|tree| tree.panels().next().and_then(|panel| tree.find_panel_node(panel)))
+            };
+            let Some(bottom) = first_group(DockPlacement::Bottom) else {
+                return;
+            };
+            let centre = first_group(DockPlacement::Center);
+            let tabs = |node| InsertTarget::Tabs { node, ix: None, activate: false };
+            for placement in [DockPlacement::Left, DockPlacement::Right, DockPlacement::Center, DockPlacement::Bottom] {
+                let Some(tree) = area.layout(placement) else {
+                    continue;
+                };
+                for id in tree.panels() {
+                    let Some(panel) = area.panel(id) else {
+                        continue;
+                    };
+                    if part_of(panel, cx).is_some() {
+                        continue;
+                    }
+                    let view = panel.view();
+                    let terminal = view.clone().downcast::<TerminalPanel>().is_ok();
+                    let bottom_pane = terminal || view.clone().downcast::<ProblemsPanel>().is_ok() || view.clone().downcast::<OutputPanel>().is_ok();
+                    match placement {
+                        DockPlacement::Bottom if tree.find_panel_node(id) != Some(bottom) => moves.push((id, tabs(bottom))),
+                        DockPlacement::Bottom => {}
+                        DockPlacement::Center if terminal => moves.push((id, tabs(bottom))),
+                        DockPlacement::Center => {}
+                        _ if bottom_pane => moves.push((id, tabs(bottom))),
+                        _ => match centre.filter(|_| view.downcast::<FilePanel>().is_ok()) {
+                            Some(centre) => moves.push((id, tabs(centre))),
+                            None => closes.push(id),
+                        },
+                    }
+                }
+            }
+        }
+        dock.update(cx, |dock, cx| {
+            for (id, target) in moves {
+                dock.move_panel(id, target, window, cx);
+            }
+        });
+        for id in closes {
+            self.close_panel(id, window, cx);
+        }
+        self.separate_parts(window, cx);
+    }
+
+    /// Where a pane added to side dock `placement` without a target goes:
+    /// a group there that holds neither the sidebar nor the agents panel,
+    /// else a group of its own below the one that does. In their group it
+    /// would cover them, and they have no tab to come back with.
+    pub(super) fn side_target(&self, placement: DockPlacement, cx: &App) -> Option<InsertTarget> {
+        if !matches!(placement, DockPlacement::Left | DockPlacement::Right) {
+            return None;
+        }
+        let area = self.dock_area.read(cx);
+        let tree = area.layout(placement)?;
+        let holds_part = |id: PanelId| area.panel(id).is_some_and(|panel| part_of(panel, cx).is_some());
+        let part_groups: Vec<NodeId> = tree.panels().filter(|id| holds_part(*id)).filter_map(|id| tree.find_panel_node(id)).collect();
+        match tree.panels().filter_map(|id| tree.find_panel_node(id)).find(|node| !part_groups.contains(node)) {
+            Some(node) => Some(InsertTarget::Tabs { node, ix: None, activate: true }),
+            None => part_groups.last().map(|&node| InsertTarget::Split { node, placement: Placement::Bottom, size: None }),
+        }
+    }
+
+    /// Give the sidebar and the agents panel a group of their own: the
+    /// panes sharing it (a layout saved before panes stopped joining them)
+    /// go to a group below, and the part shows again.
+    fn separate_parts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.views.code().dock.clone();
+        for placement in [DockPlacement::Left, DockPlacement::Right] {
+            let shared: Vec<(PanelId, NodeId, Vec<PanelId>)> = {
+                let area = dock.read(cx);
+                let Some(tree) = area.layout(placement) else {
+                    continue;
+                };
+                tree.panels()
+                    .filter(|id| area.panel(*id).is_some_and(|panel| part_of(panel, cx).is_some()))
+                    .filter_map(|part| {
+                        let node = tree.find_panel_node(part)?;
+                        let others: Vec<PanelId> = tree.panels().filter(|id| *id != part && tree.find_panel_node(*id) == Some(node)).collect();
+                        (!others.is_empty()).then_some((part, node, others))
+                    })
+                    .collect()
+            };
+            for (part, node, others) in shared {
+                dock.update(cx, |dock, cx| {
+                    let mut into: Option<NodeId> = None;
+                    for id in others {
+                        let target = match into {
+                            Some(group) => InsertTarget::Tabs { node: group, ix: None, activate: false },
+                            None => InsertTarget::Split { node, placement: Placement::Bottom, size: None },
+                        };
+                        dock.move_panel(id, target, window, cx);
+                        into = dock.layout(placement).and_then(|tree| tree.find_panel_node(id));
+                    }
+                    dock.select_panel(part, window, cx);
+                });
+            }
+        }
+    }
+
     /// Bring a restored Code layout in line with Settings › Layout: where
-    /// the bottom panel sits, and what is hidden.
+    /// the bottom panel sits, and what is hidden. The sidebar and the agents
+    /// panel get their group to themselves.
     pub(super) fn apply_code_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.separate_parts(window, cx);
         let layout = self.settings.code_layout;
         self.dock_area.update(cx, |dock, cx| {
             let arrangement = DockArrangement {
@@ -651,8 +771,11 @@ impl Workspace {
     /// panel docked on the right. What floats over the editor (the "needs
     /// you" notice) keeps clear of it.
     pub(crate) fn agents_right_extent(&self, cx: &App) -> Pixels {
-        if self.views.current() != ViewKind::Code || !self.settings.code_layout.agents_panel {
+        if self.views.current() != ViewKind::Code {
             return px(0.);
+        }
+        if !self.settings.code_layout.agents_panel {
+            return if self.blank || self.settings.code_layout.agents_left { px(0.) } else { narrow::RAIL_WIDTH + px(1.) };
         }
         if self.code.rail_agents.is_some() {
             let sliding = self.code.over.is_some_and(|(over, opened_in)| over == Over::Agents && opened_in == ViewKind::Code);
@@ -695,6 +818,13 @@ impl Workspace {
             .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
         let right = (!self.blank && matches!(view, ViewKind::Code | ViewKind::Agents) && fit.agents_rail && self.settings.code_layout.agents_panel && !self.code.pinned_agents)
             .then(|| narrow::agents_rail(over == Some(Over::Agents), cx).into_any_element());
+        // The agents panel hidden (its edge dragged shut, Settings › Layout,
+        // the shortcut) keeps its rail on its side, as the hidden sidebar
+        // keeps its strip: the bot brings it back. Never with the narrow
+        // rail: that one shows only while the panel is shown.
+        let hidden = (!self.blank && view == ViewKind::Code && !self.settings.code_layout.agents_panel)
+            .then(|| narrow::agents_rail(false, cx).into_any_element());
+        let (left, right) = if self.settings.code_layout.agents_left { (left.or(hidden), right) } else { (left, right.or(hidden)) };
         let pane = match over {
             Some(Over::Sidebar) => self.code.rail_sidebar.as_ref().map(|panel| narrow::sidebar_over(panel.view(), &t)),
             Some(Over::Agents) => self.code.rail_agents.as_ref().map(|panel| narrow::agents_over(panel.view(), &t)),
@@ -976,8 +1106,9 @@ impl Workspace {
     pub(crate) fn new_terminal_with(&mut self, shell: Shell, window: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.terminal_cwd(cx);
         let terminal = cx.new(|cx| TerminalPanel::with_shell(self.deps(), cwd, shell, window, cx));
+        let target = self.new_terminal_target(cx);
         self.active_terminal = Some(terminal.downgrade());
-        self.add_panel(panel_handle(terminal), DockPlacement::Bottom, None, window, cx);
+        self.add_panel(panel_handle(terminal), DockPlacement::Bottom, target, window, cx);
     }
 
     /// A new terminal that runs `command` (the bottom panel's "Run again").

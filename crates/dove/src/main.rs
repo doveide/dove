@@ -224,6 +224,8 @@ fn main() {
             chrome::confirm::init(cx);
             // Every window's Open pull request sheet, likewise.
             pr_flock::init(cx);
+            // Every window's image viewer (the chat's pictures, opened big).
+            chrome::image_viewer::init(cx);
             assets::load_fonts(cx);
             lean::init(settings::store::get("appearance.lean_look", None), cx);
             motion::apply_pace(cx);

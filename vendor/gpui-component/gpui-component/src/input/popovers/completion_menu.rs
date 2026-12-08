@@ -360,7 +360,9 @@ impl CompletionMenu {
             return false;
         }
 
-        cx.propagate();
+        // dove patch (completion): a key the open menu takes stops here. It
+        // used to propagate, so `Window::dispatch_keystroke` also typed the
+        // key's character: accepting with Enter added a newline.
         // dove patch (completion): Tab (`IndentInline`) accepts like Enter.
         if input::Enter::is_primary(&*action) || action.partial_eq(&input::IndentInline) {
             self.on_action_enter(window, cx);

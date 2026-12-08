@@ -10,6 +10,20 @@ use serde_json::json;
 
 use super::{Concurrency, Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, util};
 
+pub const NAME: &str = "yield";
+
+/// What a call hands in, as the chat shows it: its `result` (JSON
+/// pretty-printed), or why it can't be done (`failed`); empty when its last
+/// message is the answer (`{}`, or a `part` without `result`).
+pub fn handed_in(args: &Json) -> String {
+    let field = |key: &str| args.get(key).filter(|value| !value.is_null());
+    match field("failed").or_else(|| field("result")) {
+        Some(Json::String(text)) => text.trim().to_owned(),
+        Some(other) => serde_json::to_string_pretty(other).unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
 /// What a call handed in.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Yielded {
@@ -156,7 +170,7 @@ impl YieldTool {
 
 impl Tool for YieldTool {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "yield".into(), description: DESCRIPTION.into(), parameters: self.parameters(), strict: false }
+        ToolSpec { name: NAME.into(), description: DESCRIPTION.into(), parameters: self.parameters(), strict: false }
     }
 
     fn tier(&self, _args: &Json) -> ToolTier {
