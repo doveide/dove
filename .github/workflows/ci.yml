@@ -67,8 +67,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # nextest runs every test in a process of its own, tests from all binaries at once, and
+      # prints the failures together at the end (#179). It skips doc tests: the next step runs them.
+      - uses: taiki-e/install-action@nextest
+
       - name: Tests
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --locked --no-fail-fast
+
+      - name: Doc tests
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked --doc
 
       - name: Linux legacy credential migration
         if: ${{ !cancelled() && runner.os == 'Linux' }}
