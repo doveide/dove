@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
 dove-agent-model.workspace = true
 # Flock flows: the graph a session runs (dove_agent::flow compiles and runs it).
 dove-flow.workspace = true
@@ -42,6 +44,8 @@ regex-syntax = "0.8"
 # Image blocks in read results; pixel sizes of shown images.
 base64.workspace = true
 imagesize = "0.14"
+# computer: screenshots, window icons and dialog pictures saved as PNG.
+png = "0.18"
 # Guards: streaming condition matching (a lazy DFA stepped byte by byte, so a
 # stream is scanned once), guard file frontmatter, ast-grep conditions over
 # what an edit introduces (0.44: the tree-sitter 0.26 the editor builds).
@@ -60,9 +64,9 @@ tree-sitter-bash = "0.23"
 # MCP: the only place Tokio runs, on one runtime thread owned by the hub.
 rmcp.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "io-util"] }
-# Stdio servers start inside a kill-on-close Job Object (Windows) or their
-# own process group (Unix), so a server's children end with it.
-process-wrap = { version = "10", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags", "process-group"] }
+# Stdio servers start in a dove-os process tree (a kill-on-close Job Object
+# on Windows, a process group on Unix), so a server's children end with it.
+process-wrap = { version = "10", default-features = false, features = ["tokio1", "kill-on-drop"] }
 # Streamable-HTTP MCP over reqwest without a built-in provider: the hub
 # installs rustls's ring provider before its first client. reqwest is also
 # the legacy HTTP+SSE transport's client.
@@ -76,49 +80,20 @@ url = "2"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
 
-# bash: kill the whole process tree (a Job Object on Windows, the process
-# group on Unix); decode legacy code-page output (Globalization, Console).
-# hard_errors: the process's error mode (Diagnostics_Debug).
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Globalization",
-    "Win32_System_Console",
-    "Win32_Security",
-    "Win32_System_JobObjects",
-    "Win32_System_Diagnostics_Debug",
-    "Win32_System_Threading",
-] }
-# computer: windows, capture, input and the clipboard (Win32), elements (UI
-# Automation, COM); screenshots saved as PNG.
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_Storage_Xps",
-    "Win32_System_Com",
-    "Win32_System_DataExchange",
-    "Win32_System_Memory",
-    "Win32_System_Ole",
-    "Win32_System_Threading",
-    "Win32_System_Variant",
-    "Win32_UI_Accessibility",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-png = "0.18"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 # MCP tests: a stdio server (this test binary re-run as a child) and a
 # streamable-HTTP server on localhost, both on rmcp's server side.
 rmcp = { workspace = true, features = ["server", "transport-io", "transport-streamable-http-server"] }
 axum.workspace = true
 tokio = { workspace = true, features = ["net", "macros", "rt-multi-thread", "io-std"] }
+
+# The waits' tests show real windows and dialogs.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+
+# Signal numbers in the bash tool's tests.
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

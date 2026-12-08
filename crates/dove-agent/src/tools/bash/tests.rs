@@ -6,6 +6,7 @@ use std::{
 };
 
 use dove_agent_model::Exit;
+use dove_os::process::Spawned;
 use serde_json::json;
 
 use super::{
@@ -19,7 +20,6 @@ use super::{
     sink::{LineCounter, Sink, count_lines},
     status::describe_code,
     spawn_notice, timeout_notice,
-    tree::Spawned,
 };
 use crate::tools::{
     Scratch, Tool, ToolCx,
@@ -769,17 +769,12 @@ fn utf8_split_across_chunks_is_reassembled() {
 }
 
 fn decoder_legacy_or_replacement(bytes: &[u8]) -> String {
-    super::decode::legacy::decode(bytes).unwrap_or_else(|| "\u{FFFD}".into())
+    dove_os::process::console_decode(bytes).unwrap_or_else(|| "\u{FFFD}".into())
 }
 
 #[cfg(windows)]
 #[test]
 fn legacy_code_pages_decode_through_windows() {
-    use super::decode::legacy::decode_code_page;
-    assert_eq!(decode_code_page(1252, b"caf\xE9").as_deref(), Some("café"));
-    assert_eq!(decode_code_page(850, b"\x82t\x82").as_deref(), Some("été"));
-    // Not valid in a double-byte code page: refused, not guessed.
-    assert_eq!(decode_code_page(932, b"\x81"), None);
     // A chunk that is not UTF-8 comes out without replacement characters.
     let mut decoder = Decoder::default();
     let text = decoder.push(b"caf\xE9 cr\xE8me\n");
@@ -840,7 +835,7 @@ fn the_spawn_note_is_for_many_short_processes() {
 /// doesn't. (Only Windows counts what a command started.)
 #[test]
 fn a_loop_starting_a_program_per_item_gets_the_spawn_note() {
-    if !cfg!(windows) || !shell().is_git_bash() {
+    if !dove_os::shells::MSYS || !shell().is_git_bash() {
         return;
     }
     let harness = Harness::new();
@@ -854,7 +849,7 @@ fn a_loop_starting_a_program_per_item_gets_the_spawn_note() {
 
 #[test]
 fn a_timeout_while_spawning_heavily_says_so() {
-    if !cfg!(windows) || !shell().is_git_bash() {
+    if !dove_os::shells::MSYS || !shell().is_git_bash() {
         return;
     }
     let harness = Harness::new();
@@ -909,7 +904,7 @@ fn descriptions_follow_the_shell() {
     assert!(!git_bash.contains(kept) && description(&bash_exe, true).contains(kept));
     assert!(powershell.contains("$env:NAME") && powershell.contains("`&&` and `||` do not exist"));
     assert!(!powershell.contains("MSYS_NO_PATHCONV"));
-    if cfg!(windows) {
+    if dove_os::shells::MSYS {
         assert!(git_bash.contains("MSYS_NO_PATHCONV=1") && git_bash.contains("%TEMP%"));
         assert!(git_bash.contains("`/tmp` is `$TMPDIR`") && git_bash.contains("cygpath -w") && git_bash.contains("`sed -i`"));
         assert!(git_bash.contains("Starting a program costs ~20–30 ms here"), "{git_bash}");
@@ -1148,7 +1143,7 @@ fn removing_temp_dirs_build_outputs_and_worktrees_follows_the_approval_mode() {
 #[test]
 fn removing_the_project_folder_or_a_parent_by_absolute_path_is_critical() {
     use crate::tools::Tool;
-    let project = if cfg!(windows) { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
+    let project = if dove_os::paths::DRIVES { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
     let root = crate::tools::util::slash(&project);
     let parent = crate::tools::util::slash(project.parent().unwrap());
     let asks = |command: String, cwd: Option<&str>| {
@@ -1165,7 +1160,7 @@ fn removing_the_project_folder_or_a_parent_by_absolute_path_is_critical() {
     assert!(asks(format!("rm -rf {root}/src/../.."), None), "a parent through ..");
     assert!(asks(format!("rm -rf {root}"), Some("sub")), "from a subfolder");
     assert!(asks(format!("Remove-Item -Recurse -Force '{}'", root.replace('/', std::path::MAIN_SEPARATOR_STR)), None));
-    if cfg!(windows) {
+    if dove_os::paths::DRIVES {
         assert!(asks(format!("rm -rf {}", root.to_uppercase()), None), "any case on Windows");
         assert!(asks("rd /s /q C:\\Users\\me\\code\\work".to_owned(), None));
     }
@@ -1177,7 +1172,7 @@ fn removing_the_project_folder_or_a_parent_by_absolute_path_is_critical() {
 
 #[test]
 fn project_reasons_name_the_folder_and_resolve_relative_paths() {
-    let project = if cfg!(windows) { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
+    let project = if dove_os::paths::DRIVES { PathBuf::from("C:/Users/me/code/work/proj") } else { PathBuf::from("/home/me/code/work/proj") };
     let root = util::slash(&project);
     let parent = util::slash(project.parent().unwrap());
     let reason = |command: String, cwd: Option<&str>| {

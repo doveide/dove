@@ -53,7 +53,7 @@ impl TestRunner for CargoRunner {
                 continue;
             };
             let tool = tools.get_or_insert_with(|| {
-                dove_build::which("cargo").map(|cargo| (cargo, dove_build::which("cargo-nextest").is_some()))
+                dove_os::paths::find_program("cargo").map(|cargo| (cargo, dove_os::paths::find_program("cargo-nextest").is_some()))
             });
             let Some((cargo, nextest)) = tool.clone() else {
                 return Vec::new();
@@ -333,10 +333,10 @@ fn native_target(binary: &Binary, path: &str, cargo: &Path) -> DebugTarget {
 /// before the program starts.
 pub(crate) fn native_debugger(exe: &Path, args: &[&str], cwd: &Path) -> Result<Command, String> {
     let exe = exe.to_string_lossy();
-    if let Some(lldb) = dove_build::which("lldb") {
+    if let Some(lldb) = dove_os::paths::find_program("lldb") {
         return Ok(Command::new(lldb, cwd).arg("--").arg(exe).args(args.iter().copied()));
     }
-    if let Some(gdb) = dove_build::which("gdb") {
+    if let Some(gdb) = dove_os::paths::find_program("gdb") {
         return Ok(Command::new(gdb, cwd).arg("--args").arg(exe).args(args.iter().copied()));
     }
     Err("no debugger found: install lldb (LLVM) or gdb".into())
@@ -1442,7 +1442,8 @@ mod tests {
     #[test]
     fn status_lines_drop_the_folder_of_the_workspaces_own_packages() {
         let root = workspace();
-        let own = format!(r"   Compiling falcon v0.1.0 ({WORKSPACE}\crates\falcon)");
+        // Cargo names the package's folder with this OS's separators.
+        let own = format!("   Compiling falcon v0.1.0 ({})", root.join("crates").join("falcon").display());
         assert_eq!(status_line(&own, &root), "   Compiling falcon v0.1.0");
         // A dependency from elsewhere keeps where it came from.
         let other = r"   Compiling shared v0.2.0 (C:\Users\dev\shared)";

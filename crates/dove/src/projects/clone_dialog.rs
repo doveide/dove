@@ -95,11 +95,7 @@ fn quiet_output(program: &Path, args: &[&str]) -> Option<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     let output = command.output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -114,7 +110,7 @@ fn look_up(url: &str) -> Option<RepoInfo> {
     {
         return Some(info);
     }
-    let git = crate::toolchains::find_program("git")?;
+    let git = dove_os::paths::find_program("git")?;
     let branch = parse_symref(&quiet_output(&git, &["ls-remote", "--symref", url, "HEAD"])?);
     let name = model::github_slug(url).or_else(|| model::repo_name(url)).unwrap_or_else(|| url.to_string());
     Some(RepoInfo { name, branch, ..RepoInfo::default() })

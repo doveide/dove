@@ -140,7 +140,7 @@ fn in_project(cwd: &Path, scratch: &Scratch, path: &str) -> bool {
     let resolved = util::resolve_path_in(cwd, path, Some(scratch));
     let key = |path: &Path| {
         let text = util::slash(path).trim_end_matches('/').to_owned();
-        if cfg!(windows) { text.to_ascii_lowercase() } else { text }
+        dove_os::paths::fold_ascii_case(text)
     };
     let (path, root) = (key(&resolved), key(cwd));
     !scratch.holds(&resolved) && path.strip_prefix(&root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))

@@ -73,7 +73,7 @@ impl TestRunner for NodeRunner {
     }
 
     fn detect(&self, dirs: &[PathBuf]) -> Vec<Project> {
-        let Some(node) = dove_build::which("node") else { return Vec::new() };
+        let Some(node) = dove_os::paths::find_program("node") else { return Vec::new() };
         let mut projects = Vec::new();
         for dir in dirs {
             let Some(manifest) = Manifest::read(dir) else { continue };

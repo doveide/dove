@@ -191,12 +191,7 @@ fn start_host(command: &dove_tests::Command) -> Result<u32, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        process.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut process);
     let mut child = process
         .spawn()
         .map_err(|err| format!("could not start {}: {err}", command.display()))?;

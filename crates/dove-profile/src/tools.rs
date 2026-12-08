@@ -53,10 +53,10 @@ impl Tool {
         if self == Tool::Xperf {
             return crate::etw::find_xperf().filter(|xperf| xperf.is_current()).map(|xperf| xperf.path);
         }
-        if let Some(path) = dove_build::which(self.name()) {
+        if let Some(path) = dove_os::paths::find_program(self.name()) {
             return Some(path);
         }
-        let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+        let exe = dove_os::paths::exe;
         let home = dove_home::home_dir();
         let mut candidates = vec![tools_dir().join(self.name()).join(exe(self.name()))];
         match self {
@@ -84,14 +84,8 @@ impl Tool {
                     candidates.push(home.join(".dotnet").join("tools").join(exe("dotnet-trace")));
                 }
             }
-            Tool::Go => {
-                if cfg!(windows) {
-                    candidates.push(PathBuf::from(r"C:\Program Files\Go\bin\go.exe"));
-                } else {
-                    candidates.push(PathBuf::from("/usr/local/go/bin/go"));
-                }
-            }
-            Tool::Xperf => {}
+            // Go's install folders are among `find_program`'s.
+            Tool::Go | Tool::Xperf => {}
         }
         candidates.into_iter().find(|path| path.is_file())
     }
@@ -106,7 +100,7 @@ impl Tool {
             Tool::PySpy => python()
                 .map(|_| "Install py-spy with pip".into())
                 .ok_or_else(|| "py-spy needs Python with pip to install".into()),
-            Tool::DotnetTrace => dove_build::which("dotnet")
+            Tool::DotnetTrace => dove_os::paths::find_program("dotnet")
                 .map(|_| "Install dotnet-trace as a .NET tool".into())
                 .ok_or_else(|| "dotnet-trace needs the .NET SDK to install".into()),
             Tool::Go => Err("Install Go from https://go.dev/dl/".into()),
@@ -146,7 +140,7 @@ fn prebuilt_target() -> Option<(&'static str, &'static str)> {
 
 fn python() -> Option<PathBuf> {
     ["python3", "python", "py"].into_iter().find_map(|name| {
-        let path = dove_build::which(name)?;
+        let path = dove_os::paths::find_program(name)?;
         // The Microsoft Store stub is not Python.
         let stub = path.to_string_lossy().to_ascii_lowercase().contains("windowsapps");
         (!stub).then_some(path)
@@ -160,7 +154,7 @@ pub fn install(tool: Tool, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> 
         Tool::Samply => match prebuilt_target() {
             Some((target, ext)) => install_samply_release(target, ext, progress, cancel)?,
             None => {
-                let cargo = dove_build::which("cargo").ok_or("samply has no prebuilt for this machine and cargo is not installed")?;
+                let cargo = dove_os::paths::find_program("cargo").ok_or("samply has no prebuilt for this machine and cargo is not installed")?;
                 run_installer(&cargo, &["install", "--locked", "samply"], progress, cancel)?;
             }
         },
@@ -173,7 +167,7 @@ pub fn install(tool: Tool, progress: &dyn Fn(Progress), cancel: &AtomicBool) -> 
             run_installer(&python, &args, progress, cancel)?;
         }
         Tool::DotnetTrace => {
-            let dotnet = dove_build::which("dotnet").ok_or("dotnet-trace needs the .NET SDK to install")?;
+            let dotnet = dove_os::paths::find_program("dotnet").ok_or("dotnet-trace needs the .NET SDK to install")?;
             run_installer(&dotnet, &["tool", "install", "--global", "dotnet-trace"], progress, cancel)?;
         }
         Tool::Go => return Err("Install Go from https://go.dev/dl/".into()),
@@ -215,33 +209,25 @@ fn install_samply_release(
     ];
     let mut command = Command::new("tar");
     command.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let output = command.output().map_err(|err| format!("Running tar: {err}"))?;
     let _ = std::fs::remove_file(&archive);
     if !output.status.success() {
         return Err(format!("Unpacking samply failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
     }
     // The tar.xz archives hold a folder; put the binary where `find` looks.
-    let exe = if cfg!(windows) { "samply.exe" } else { "samply" };
-    let wanted = dir.join(exe);
+    let exe = dove_os::paths::exe("samply");
+    let wanted = dir.join(&exe);
     if !wanted.is_file() {
         let nested = std::fs::read_dir(&dir)
             .map_err(|err| err.to_string())?
             .flatten()
-            .map(|entry| entry.path().join(exe))
+            .map(|entry| entry.path().join(&exe))
             .find(|path| path.is_file())
             .ok_or("The samply archive has no samply binary")?;
         std::fs::rename(&nested, &wanted).map_err(|err| format!("Moving samply: {err}"))?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&wanted, std::fs::Permissions::from_mode(0o755));
-    }
+    dove_os::paths::make_executable(&wanted, None).map_err(|err| format!("Making samply executable: {err}"))?;
     Ok(())
 }
 
@@ -313,13 +299,9 @@ fn install_xperf(progress: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(),
     progress(Progress::Line("Unpacking the Windows Performance Toolkit".into()));
     let mut command = Command::new("msiexec");
     command.arg("/a").arg(&msi).arg("/qn");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        // msiexec reads `PROPERTY="value"`, quoted only around the value.
-        command.raw_arg(format!("TARGETDIR=\"{}\"", dir.display()));
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
+    // msiexec reads `PROPERTY="value"`, quoted only around the value.
+    dove_os::spawn::raw_arg(&mut command, format!("TARGETDIR=\"{}\"", dir.display()));
+    dove_os::spawn::quiet(&mut command);
     let status = command.stdin(Stdio::null()).status().map_err(|err| format!("Running msiexec: {err}"));
     let _ = std::fs::remove_file(&msi);
     let status = status?;
@@ -356,11 +338,7 @@ fn run_installer(program: &Path, args: &[&str], progress: &dyn Fn(Progress), can
     )));
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().map_err(|err| format!("Running {}: {err}", program.display()))?;
     let (sender, lines) = std::sync::mpsc::channel();
     let readers = [
@@ -382,7 +360,7 @@ fn run_installer(program: &Path, args: &[&str], progress: &dyn Fn(Progress), can
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if cancel.load(Ordering::SeqCst) {
-            dove_build::kill_tree(child.id());
+            dove_os::process::kill_tree(child.id());
             let _ = child.wait();
             return Err("Cancelled".into());
         }

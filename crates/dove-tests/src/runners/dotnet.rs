@@ -41,7 +41,7 @@ impl TestRunner for DotnetRunner {
     }
 
     fn detect(&self, dirs: &[PathBuf]) -> Vec<Project> {
-        let Some(dotnet) = dove_build::which("dotnet") else {
+        let Some(dotnet) = dove_os::paths::find_program("dotnet") else {
             return Vec::new();
         };
         let mut files = Vec::new();
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn finds_projects_through_folders_and_solutions() {
-        if dove_build::which("dotnet").is_none() {
+        if dove_os::paths::find_program("dotnet").is_none() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("dove-dotnet-detect-{}", std::process::id()));

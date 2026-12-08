@@ -9,11 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{
-    decode::Decoder,
-    sink::Sink,
-    tree::{ProcessTree, Spawned},
-};
+use dove_os::process::{ProcessTree, Spawned};
+
+use super::{decode::Decoder, sink::Sink};
 use crate::tools::{
     ToolCx,
     service::Running,
@@ -73,7 +71,7 @@ pub(crate) struct Ran {
     pub live: Option<Running>,
 }
 
-/// Spawns `command` (already prepared with [`super::tree::prepare`]) and
+/// Spawns `command` (already prepared with [`ProcessTree::prepare`]) and
 /// feeds its merged output to `sink` and `cx.progress` until it ends.
 ///
 /// Without `watch` that is its exit, `limit`, an abort or a dialog it puts

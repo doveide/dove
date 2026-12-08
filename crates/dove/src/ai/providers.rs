@@ -774,17 +774,6 @@ fn save_key_edit(_: &mut Window, cx: &mut App) {
     run(move || auth.set_api_key(&credential, &key), |_, _| {}, cx);
 }
 
-/// Store keys in the system's keychain: its name on this platform.
-pub fn keychain() -> &'static str {
-    if cfg!(windows) {
-        "Windows Credential Manager"
-    } else if cfg!(target_os = "macos") {
-        "the macOS Keychain"
-    } else {
-        "your system keyring"
-    }
-}
-
 /// The row of the provider getting a new key: its field (red while the
 /// provider refuses it), Check again or Save, Cancel, why it was refused,
 /// where to find a key, where keys are stored.
@@ -905,7 +894,7 @@ fn key_editor(provider: Option<&Provider>, id: &Arc<str>, _: &mut Window, cx: &m
                                 .text_size(px(11.5))
                                 .line_height(px(14.))
                                 .text_color(t.text_muted)
-                                .child(format!("Stored in {}, never in settings.json.", keychain())),
+                                .child(format!("Stored in {}, never in settings.json.", dove_os::secrets::keychain_label())),
                         ),
                 ),
         )

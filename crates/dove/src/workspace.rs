@@ -17,6 +17,7 @@ use std::{
 
 use dove_agents::AgentInfo;
 use dove_build::{Job, RunCommand};
+use dove_os::paths::same_path;
 use gpui_kit::component::{
     Placement, TitleBar, WindowExt as _,
     dock::{
@@ -3365,8 +3366,7 @@ fn shell_line(shell: &str, command: &RunCommand, cwd: &Path) -> String {
     let posix = !powershell && !cmd;
     let program = match command.program.strip_prefix(cwd) {
         Ok(relative) if command.program.is_absolute() => {
-            let separator = if cfg!(windows) { '\\' } else { '/' };
-            format!(".{separator}{}", relative.to_string_lossy())
+            format!(".{}{}", std::path::MAIN_SEPARATOR, relative.to_string_lossy())
         }
         _ => command.program.to_string_lossy().into_owned(),
     };
@@ -3424,14 +3424,6 @@ pub fn dunce_canonical(path: &Path) -> PathBuf {
     match text.strip_prefix(r"\\?\") {
         Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
         _ => canonical,
-    }
-}
-
-fn same_path(a: &Path, b: &Path) -> bool {
-    if cfg!(windows) {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
-    } else {
-        a == b
     }
 }
 

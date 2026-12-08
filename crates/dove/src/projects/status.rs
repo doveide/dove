@@ -149,7 +149,7 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
         let Some(ix) = owner(&roots, session.cwd()).or_else(|| {
             // A task on a branch of its own works in one of the project's
             // task worktrees.
-            roots.iter().position(|root| model::contains(&crate::shell::branches::task_trees(root), session.cwd()))
+            roots.iter().position(|root| dove_os::paths::within(&crate::shell::branches::task_trees(root), session.cwd()))
         }) else {
             continue;
         };
@@ -210,10 +210,10 @@ pub fn collect(sources: &[Source], cx: &App) -> Vec<ProjectStatus> {
                 cost: rows.iter().filter_map(|row| row.cost).sum(),
                 cost_today: today[ix],
                 progress,
-                build: run.as_ref().filter(|run| model::same_path(&run.root, source.root)).cloned(),
+                build: run.as_ref().filter(|run| dove_os::paths::same_path(&run.root, source.root)).cloned(),
                 tests: tests
                     .as_ref()
-                    .filter(|(root, _)| model::same_path(root, source.root))
+                    .filter(|(root, _)| dove_os::paths::same_path(root, source.root))
                     .map(|(_, signals)| *signals),
                 events: project_events,
                 has_layout: settings::layout_path(source.root).is_file(),
@@ -231,7 +231,7 @@ fn owner(roots: &[&Path], cwd: &Path) -> Option<usize> {
     roots
         .iter()
         .enumerate()
-        .filter(|(_, root)| model::contains(root, cwd))
+        .filter(|(_, root)| dove_os::paths::within(root, cwd))
         .max_by_key(|(_, root)| root.as_os_str().len())
         .map(|(ix, _)| ix)
 }

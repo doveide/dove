@@ -31,7 +31,8 @@ use serde_json::json;
 
 use super::{Concurrency, Tier, Tool, ToolCx, ToolDetails, ToolOutput, ToolTier, util};
 pub(crate) use backend::backend;
-use backend::{no_server_for, same_path};
+use backend::no_server_for;
+use dove_os::paths::same_path;
 pub(crate) use text::shorten;
 use text::{Located, line_of};
 
@@ -1105,7 +1106,7 @@ fn uri_to_path(uri: &lsp::Uri) -> Option<PathBuf> {
     let text = path.to_string_lossy();
     let mut chars = text.chars();
     Some(match (chars.next(), chars.next()) {
-        (Some(drive), Some(':')) if cfg!(windows) && drive.is_ascii_lowercase() => {
+        (Some(drive), Some(':')) if dove_os::paths::DRIVES && drive.is_ascii_lowercase() => {
             PathBuf::from(format!("{}{}", drive.to_ascii_uppercase(), &text[1..]))
         }
         _ => path,

@@ -1,5 +1,5 @@
-//! What the tasks tell: a request that needs you (with Deny and Allow, or
-//! Open for a question), a task that is ready to review, a task that
+//! What the tasks tell: what needs you (with the answers every place
+//! offers for it, [`tasks::offers`]), a task that is ready to review, a task that
 //! failed. Every task of every project is watched (a task elsewhere still
 //! needs you). What they stood at when dove started is listed but said
 //! nowhere else; an answered request leaves the list.
@@ -143,12 +143,16 @@ fn project(task: &TaskSummary, cx: &App) -> Option<SharedString> {
 }
 
 /// "Reviewer wants to run cargo test -p dove-git gutter::", under it the
-/// task; Deny and Allow, or Open for a question.
+/// task; Deny and Allow, a pause's own answers, or Open.
 fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App) -> Notice {
     let parts = tasks::request_parts(&request.title, request.detail.as_deref());
     let who = parts.agent.clone().unwrap_or_else(|| task.agents.first().map_or_else(|| "An agent".to_string(), |agent| agent.name.to_string()));
     let what = parts.command.clone().or(parts.subject.clone()).unwrap_or_default();
-    let title = if parts.verb == "asks" { format!("{who} asks: {what}") } else { format!("{who} {} {what}", parts.verb) };
+    let title = match request.paused() {
+        Some(paused) => parts.agent.as_ref().map_or_else(|| paused.clone(), |agent| format!("{agent}: {paused}")),
+        None if parts.verb == "asks" => format!("{who} asks: {what}"),
+        None => format!("{who} {} {what}", parts.verb),
+    };
     let session = task.session.clone();
     let open = {
         let session = session.clone();
@@ -170,19 +174,21 @@ fn needs_you(task: &TaskSummary, request: &tasks::Request, key: String, cx: &App
         let place = project.as_ref().map(|project| format!(" · in {project}")).unwrap_or_default();
         notice = notice.windows(format!("{who} {kind}"), format!("{}{place}", permission.subject));
     }
-    // A question is answered in the task; a permission here.
-    if parts.verb == "asks" {
-        return notice.action("Open", open);
+    // Each answer as every place offers it: a permission's Deny and Allow,
+    // a pause's own (Stop · Change approach · Continue), else Open.
+    for offer in request.offers.iter().filter(|offer| offer.answer != Some(tasks::Answer::AlwaysAllow)) {
+        let run: Box<dyn Fn(&mut Window, &mut App)> = match &offer.does {
+            tasks::Does::Open => Box::new(open.clone()),
+            tasks::Does::Send(_) => {
+                let (session, approval, offer) = (session.clone(), request.id.clone(), offer.clone());
+                Box::new(move |_: &mut Window, cx: &mut App| {
+                    tasks::offers::send(&session, &approval, &offer, cx);
+                })
+            },
+        };
+        notice = if offer.primary { notice.primary(offer.label.clone(), run) } else { notice.action(offer.label.clone(), run) };
     }
-    let (deny, allow) = (session.clone(), session);
-    let (deny_id, allow_id) = (request.id.clone(), request.id.clone());
     notice
-        .action("Deny", move |_, cx| {
-            tasks::answer(&deny, &deny_id, tasks::Answer::Deny, cx);
-        })
-        .primary("Allow", move |_, cx| {
-            tasks::answer(&allow, &allow_id, tasks::Answer::Allow, cx);
-        })
 }
 
 /// What a finished task changed: "3 files".

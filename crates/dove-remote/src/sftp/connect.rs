@@ -481,8 +481,7 @@ pub(crate) async fn connect_openssh(alias: &str) -> Result<Connection, OpenSshEr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+    dove_os::spawn::quiet(command.as_std_mut());
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             OpenSshError { message: "OpenSSH's ssh isn't on PATH".to_string(), missing: true }

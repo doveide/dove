@@ -29,20 +29,16 @@ const EXCHANGE_PATH: &str = "/exa.seat_management_pb.SeatManagementService/Excha
 /// The loopback port the official Devin CLI uses for this flow.
 const WINDSURF_CALLBACK_PORT: u16 = 59654;
 
-/// Candidate `credentials.toml` files in probe order: Windows `APPDATA`,
-/// `XDG_DATA_HOME`, `~/.local/share`, then the macOS Library.
-pub fn cli_credential_paths(home: &Path, env: &dyn Fn(&str) -> Option<String>, windows: bool) -> Vec<PathBuf> {
+/// Candidate `credentials.toml` files in probe order: `XDG_DATA_HOME`,
+/// `~/.local/share`, then `data_dir`, the system's data folder (`%APPDATA%`,
+/// the macOS Library's Application Support).
+pub fn cli_credential_paths(home: &Path, env: &dyn Fn(&str) -> Option<String>, data_dir: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    if windows && let Some(appdata) = env("APPDATA") {
-        dirs.push(appdata.into());
-    }
     if let Some(xdg) = env("XDG_DATA_HOME") {
         dirs.push(xdg.into());
     }
     dirs.push(home.join(".local").join("share"));
-    if !windows {
-        dirs.push(home.join("Library").join("Application Support"));
-    }
+    dirs.extend(data_dir);
     let mut files: Vec<PathBuf> = Vec::new();
     for file in dirs.into_iter().filter(|dir| !dir.as_os_str().is_empty()).map(|dir| dir.join("devin").join("credentials.toml")) {
         if !files.contains(&file) {
@@ -91,7 +87,7 @@ fn parse_cli_credentials(text: &str, file: &Path) -> anyhow::Result<String> {
 pub(crate) fn login_cli(cx: &LoginContext<'_>) -> anyhow::Result<LoginOutcome> {
     let home = dove_home::home_dir().context("no home folder")?;
     let env = |name: &str| (cx.env)(name).filter(|value| !value.is_empty());
-    read_cli_credentials(&cli_credential_paths(&home, &env, cfg!(windows))).map(LoginOutcome::ApiKey)
+    read_cli_credentials(&cli_credential_paths(&home, &env, dove_os::paths::data_dir())).map(LoginOutcome::ApiKey)
 }
 
 /// `login "custom" hook="devin-windsurf"`: Windsurf Enterprise seats can't
@@ -219,15 +215,16 @@ mod tests {
     fn credential_paths_follow_the_cli() {
         let home = Path::new("/home/u");
         let env = |name: &str| match name {
-            "APPDATA" => Some("C:/Users/u/AppData/Roaming".to_owned()),
             "XDG_DATA_HOME" => Some("/home/u/.local/share".to_owned()),
             _ => None,
         };
-        let windows = cli_credential_paths(home, &env, true);
-        assert_eq!(windows[0], Path::new("C:/Users/u/AppData/Roaming/devin/credentials.toml"));
+        let windows = cli_credential_paths(home, &env, Some(PathBuf::from("C:/Users/u/AppData/Roaming")));
+        assert_eq!(windows.last().unwrap(), Path::new("C:/Users/u/AppData/Roaming/devin/credentials.toml"));
         assert_eq!(windows.len(), 2, "XDG equals ~/.local/share: listed once");
-        let unix = cli_credential_paths(home, &env, false);
-        assert_eq!(unix.last().unwrap(), &home.join("Library").join("Application Support").join("devin").join("credentials.toml"));
+        let macos = cli_credential_paths(home, &env, Some(home.join("Library").join("Application Support")));
+        assert_eq!(macos.last().unwrap(), &home.join("Library").join("Application Support").join("devin").join("credentials.toml"));
+        let linux = cli_credential_paths(home, &env, Some(home.join(".local").join("share")));
+        assert_eq!(linux.len(), 1);
     }
 
     #[test]

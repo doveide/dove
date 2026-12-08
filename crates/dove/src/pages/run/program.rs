@@ -201,7 +201,7 @@ impl Program {
             stop.store(true, Ordering::SeqCst);
             let _ = std::thread::Builder::new()
                 .name("dove-run-stop".into())
-                .spawn(move || dove_build::kill_tree(pid));
+                .spawn(move || dove_os::process::kill_tree(pid));
         }
     }
 
@@ -248,18 +248,8 @@ impl Program {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt as _;
-            // Its own process group, so Stop reaches what it starts.
-            command.process_group(0);
-        }
+        // Its own process group, so Stop reaches what it starts.
+        dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(err) => {

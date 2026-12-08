@@ -5,8 +5,8 @@ use serde_json::json;
 use super::*;
 
 /// The project and the system's temp folder, absolute on this platform.
-const CWD: &str = if cfg!(windows) { "C:/work/p" } else { "/work/p" };
-const TEMP: &str = if cfg!(windows) { "C:/temp" } else { "/temp" };
+const CWD: &str = if dove_os::paths::DRIVES { "C:/work/p" } else { "/work/p" };
+const TEMP: &str = if dove_os::paths::DRIVES { "C:/temp" } else { "/temp" };
 
 fn scratch() -> Scratch {
     Scratch::new(Path::new(TEMP), "s1")
@@ -199,14 +199,14 @@ fn project_paths_are_under_cwd_and_outside_scratch() {
         ("src/a.py".to_owned(), true),
         ("./README.md".to_owned(), true),
         (format!("{CWD}/src/a.py"), true),
-        ("/c/work/p/b.py".to_owned(), cfg!(windows)),
+        ("/c/work/p/b.py".to_owned(), dove_os::paths::DRIVES),
         (format!("{CWD}2/a.py"), false),
         ("../other/a.py".to_owned(), false),
         ("$TMPDIR/bench.py".to_owned(), false),
         (format!("{TEMP}/dove/s1/bench.py"), false),
     ];
     // Windows folds case and reads `\` as a separator.
-    if cfg!(windows) {
+    if dove_os::paths::DRIVES {
         paths.push(("c:\\WORK\\p\\b.py".to_owned(), true));
     }
     for (path, inside) in paths {

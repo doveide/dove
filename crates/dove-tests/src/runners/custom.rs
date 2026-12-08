@@ -30,12 +30,6 @@ use crate::{
 
 pub struct CustomRunner;
 
-/// The variable the command reaches `cmd` in on Windows: `cmd /S /C
-/// %DOVE_TEST_COMMAND%` expands it before parsing, so its quotes, `&&` and
-/// pipes work as typed (an argument would come through with its quotes
-/// backslash-escaped, which `cmd` doesn't understand).
-const COMMAND_VARIABLE: &str = "DOVE_TEST_COMMAND";
-
 /// How much older than the run's start a JUnit report may look and still
 /// count as written by it (for file systems with a coarse clock).
 const REPORT_CLOCK_SLACK: Duration = Duration::from_secs(2);
@@ -62,12 +56,9 @@ impl TestRunner for CustomRunner {
             .as_ref()
             .ok_or_else(|| format!("{} has no custom test command", project.name))?;
         validate(config)?;
-        let command = Command::new(&project.program, &project.root).args(&project.base_args);
-        let command = if cfg!(windows) {
-            command.env(COMMAND_VARIABLE, &config.command)
-        } else {
-            command.arg(&config.command)
-        };
+        let shell = dove_os::spawn::shell_line_parts(&config.command);
+        let command = Command::new(shell.program, &project.root).args(shell.args);
+        let command = shell.env.into_iter().fold(command, |command, (name, value)| command.env(name, value));
         let format = match &config.format {
             CustomFormat::Regex { pattern } => Format::Regex(Regex::new(pattern).map_err(|err| err.to_string())?),
             CustomFormat::Tap => Format::Tap(Box::new(TapParser::new(&project.root))),
@@ -95,9 +86,8 @@ impl TestRunner for CustomRunner {
 }
 
 /// The custom project for folder `root`, running `config` through the
-/// platform shell.
+/// platform shell ([`dove_os::spawn::shell_line_parts`]).
 pub fn project(root: &Path, config: &CustomConfig) -> Project {
-    let (program, base_args) = shell();
     Project {
         kind: Kind::Custom,
         root: root.to_path_buf(),
@@ -105,30 +95,9 @@ pub fn project(root: &Path, config: &CustomConfig) -> Project {
             .file_name()
             .map_or_else(|| root.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned()),
         label: Kind::Custom.label(),
-        program,
-        base_args,
+        program: dove_os::spawn::shell_program(),
+        base_args: Vec::new(),
         custom: Some(config.clone()),
-    }
-}
-
-/// The shell and the arguments before the command: `cmd /D /S /C
-/// %DOVE_TEST_COMMAND%` on Windows (the command comes in the variable),
-/// `sh -c` elsewhere (the command follows).
-fn shell() -> (PathBuf, Vec<String>) {
-    if cfg!(windows) {
-        let program = std::env::var_os("ComSpec")
-            .map(PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| dove_build::which("cmd"))
-            .unwrap_or_else(|| PathBuf::from("cmd.exe"));
-        let args = vec!["/D".into(), "/S".into(), "/C".into(), format!("%{COMMAND_VARIABLE}%")];
-        (program, args)
-    } else {
-        let program = Some(PathBuf::from("/bin/sh"))
-            .filter(|path| path.is_file())
-            .or_else(|| dove_build::which("sh"))
-            .unwrap_or_else(|| PathBuf::from("sh"));
-        (program, vec!["-c".to_owned()])
     }
 }
 
@@ -466,12 +435,8 @@ mod tests {
             let plan = CustomRunner.plan(&project, selection).expect("a plan");
             assert_eq!(plan.steps.len(), 1);
             let step = &plan.steps[0];
-            if cfg!(windows) {
-                assert_eq!(step.args, ["/D", "/S", "/C", "%DOVE_TEST_COMMAND%"]);
-                assert_eq!(step.env, [("DOVE_TEST_COMMAND".to_owned(), "make check".to_owned())]);
-            } else {
-                assert_eq!(step.args, ["-c", "make check"]);
-            }
+            let shell = dove_os::spawn::shell_line_parts("make check");
+            assert_eq!((&step.program, &step.args, &step.env), (&shell.program, &shell.args, &shell.env));
         }
         let broken = super::project(root, &config(CustomFormat::Regex { pattern: "(".into() }));
         assert!(CustomRunner.plan(&broken, Selection::All).is_err());

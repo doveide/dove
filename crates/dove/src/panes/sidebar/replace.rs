@@ -10,7 +10,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 use gpui_kit::assets::IconName;
@@ -507,11 +507,6 @@ pub fn card_in(workspace: &WeakEntity<crate::workspace::Workspace>, file: Entity
 
 fn front(workspace: &WeakEntity<crate::workspace::Workspace>, file: EntityId, cx: &App) -> bool {
     workspace.upgrade().and_then(|workspace| workspace.read(cx).active_file()).is_some_and(|front| front.entity_id() == file)
-}
-
-/// Whether `path` is `other` (Windows paths ignore case).
-pub fn same(path: &Path, other: &Path) -> bool {
-    if cfg!(windows) { path.to_string_lossy().eq_ignore_ascii_case(&other.to_string_lossy()) } else { path == other }
 }
 
 #[cfg(test)]

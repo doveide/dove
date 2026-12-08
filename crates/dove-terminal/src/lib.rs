@@ -8,7 +8,6 @@
 
 mod colors;
 mod keys;
-mod shell;
 
 use std::{
     borrow::Cow,
@@ -46,7 +45,6 @@ use gpui::{
 use gpui_kit::component::input;
 
 pub use colors::TerminalPalette;
-pub use shell::{default_shell, find_in_path};
 
 /// Key context of a [`TerminalView`].
 pub const KEY_CONTEXT: &str = "Terminal";
@@ -353,8 +351,8 @@ impl TerminalView {
         style: TerminalStyle,
         cx: &mut App,
     ) -> anyhow::Result<Entity<Self>> {
-        let (program, args) = default_shell();
-        Self::spawn_program(program, args, working_directory, style, cx)
+        let shell = dove_os::shells::default();
+        Self::spawn_program(shell.program.to_string_lossy().into_owned(), shell.args, working_directory, style, cx)
     }
 
     /// Spawn `program` with `args` and attach a view to it.
@@ -470,12 +468,12 @@ impl TerminalView {
                             listener.send_event(AlacEvent::Wakeup);
                         }
                         StreamEvent::Exited(code) => {
-                            listener.send_event(AlacEvent::ChildExit(exit_status(code)));
+                            listener.send_event(AlacEvent::ChildExit(dove_os::process::exit_status(code)));
                             return;
                         }
                     }
                 }
-                listener.send_event(AlacEvent::ChildExit(exit_status(-1)));
+                listener.send_event(AlacEvent::ChildExit(dove_os::process::exit_status(-1)));
             })?;
         Ok(Self::build(term, PtyLink::Stream(link), events_rx, name, working_directory, grid_size, style, cx))
     }
@@ -1201,20 +1199,6 @@ impl TerminalView {
             rows,
             cursor,
         }
-    }
-}
-
-/// An exit status carrying `code`, for programs whose PTY is elsewhere.
-fn exit_status(code: i32) -> std::process::ExitStatus {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::ExitStatusExt as _;
-        std::process::ExitStatus::from_raw(code as u32)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt as _;
-        std::process::ExitStatus::from_raw((code & 0xff) << 8)
     }
 }
 

@@ -1150,17 +1150,36 @@ fn pending(approval: &Approval, task: &TaskSummary, session: &AgentSession) -> P
         .as_deref()
         .filter(|detail| ask.command.is_none() && !detail.trim_start().starts_with('{'))
         .map(|detail| SharedString::from(detail.trim().to_string()));
+    // A pause offers its card's answers (Stop · Change approach ·
+    // Continue), never an Allow ([`tasks::offers`]).
+    let waits = tasks::Waits::of(approval);
+    if let Some(paused) = tasks::offers::paused(waits, &approval.title, approval.detail.as_deref()) {
+        ask = board::Ask { line: paused, command: None };
+    }
+    let choices = if question {
+        approval
+            .options
+            .iter()
+            .filter(|option| matches!(option.kind, dove_agents::ApprovalKind::Choice | dove_agents::ApprovalKind::Pick))
+            .map(|option| (option.id.clone(), option.label.clone().into()))
+            .collect()
+    } else if waits == tasks::Waits::Permission {
+        Vec::new()
+    } else {
+        tasks::offers::offers(approval)
+            .into_iter()
+            .filter_map(|offer| match offer.does {
+                tasks::Does::Send(option) => Some((option, offer.label)),
+                tasks::Does::Open => None,
+            })
+            .collect()
+    };
     Pending {
         id: approval.id.clone(),
         who,
         allow: tasks::option_for(approval, Answer::Allow),
         deny: tasks::option_for(approval, Answer::Deny),
-        choices: approval
-            .options
-            .iter()
-            .filter(|option| question && matches!(option.kind, dove_agents::ApprovalKind::Choice | dove_agents::ApprovalKind::Pick))
-            .map(|option| (option.id.clone(), option.label.clone().into()))
-            .collect(),
+        choices,
         files,
         note,
         ask,

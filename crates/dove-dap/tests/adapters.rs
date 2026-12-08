@@ -149,7 +149,7 @@ async fn finish(session: &Session, events: &Receiver<dove_dap::ClientEvent>, out
 fn kestrel_dir() -> PathBuf {
     std::env::var_os("DOVE_KESTREL_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::home_dir().unwrap().join("code").join("kestrel-demo"))
+        .unwrap_or_else(|| dove_os::paths::home_dir().unwrap().join("code").join("kestrel-demo"))
 }
 
 fn copy_tree(from: &Path, to: &Path) {

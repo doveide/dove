@@ -332,13 +332,8 @@ fn download_progress(name: &str, done: u64, total: Option<u64>) -> Progress {
 /// it (and what it started) when cancelled.
 fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &AtomicBool) -> Result<()> {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    adapter::no_window(&mut command);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        // Its own process group, so cancelling reaches what it started.
-        command.process_group(0);
-    }
+    // Its own process group, so cancelling reaches what it started.
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     let display = format!(
         "{} {}",
         Path::new(command.get_program()).file_stem().unwrap_or_default().to_string_lossy(),
@@ -354,7 +349,7 @@ fn run(mut command: Command, on_progress: &mut dyn FnMut(Progress), cancel: &Ato
     let mut last = Vec::new();
     loop {
         if cancel.load(Ordering::SeqCst) {
-            dove_build::kill_tree(child.id());
+            dove_os::process::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             bail!("cancelled");
@@ -435,7 +430,7 @@ fn unzip(file: File, dest: &Path, cancel: &AtomicBool) -> Result<()> {
         let mut file = File::create(&out).with_context(|| format!("creating {}", out.display()))?;
         io::copy(&mut member, &mut file)?;
         drop(file);
-        set_executable(&out, mode)?;
+        dove_os::paths::make_executable(&out, mode)?;
     }
     Ok(())
 }
@@ -463,19 +458,6 @@ fn untar(reader: impl Read, dest: &Path, cancel: &AtomicBool) -> Result<()> {
             log::debug!("skipping {kind:?} entry {name:?} in archive");
         }
     }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_executable(path: &Path, mode: Option<u32>) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = mode.map(|mode| mode & 0o777).filter(|mode| *mode != 0).unwrap_or(0o755);
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_executable(_: &Path, _: Option<u32>) -> Result<()> {
     Ok(())
 }
 
@@ -677,15 +659,11 @@ mod tests {
     #[test]
     fn cancelling_kills_the_tool() {
         let cancel = AtomicBool::new(false);
-        let mut command = if cfg!(windows) {
-            let mut command = Command::new("cmd");
-            command.args(["/C", "echo started && ping -n 30 127.0.0.1"]);
-            command
+        let mut command = dove_os::spawn::shell_line(if cfg!(windows) {
+            "echo started && ping -n 30 127.0.0.1"
         } else {
-            let mut command = Command::new("sh");
-            command.args(["-c", "echo started; sleep 30"]);
-            command
-        };
+            "echo started; sleep 30"
+        });
         command.current_dir(std::env::temp_dir());
         let started = Instant::now();
         let mut lines = Vec::new();

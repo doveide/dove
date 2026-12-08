@@ -140,7 +140,7 @@ pub fn builds(root: &Path) -> Vec<PathBuf> {
 /// Whether the daemon of `state_dir` looks alive (its state file names a
 /// running process).
 pub fn daemon_alive(state_dir: &Path) -> bool {
-    read_state(state_dir).is_ok_and(|state| client::process_alive(state.pid))
+    read_state(state_dir).is_ok_and(|state| dove_os::process::alive(state.pid))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -168,13 +168,9 @@ fn write_state(state_dir: &Path, state: &StateFile) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The token is the only thing between other local users and the
-        // user's shells.
-        options.mode(0o600);
-    }
+    // The token is the only thing between other local users and the user's
+    // shells.
+    dove_os::paths::owner_only(&mut options);
     let written = (|| {
         use std::io::Write;
         // A leftover from a crash would keep its old permissions.

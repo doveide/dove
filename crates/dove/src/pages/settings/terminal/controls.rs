@@ -258,6 +258,12 @@ mod tests {
     #[test]
     fn a_long_program_path_shows_its_file_name() {
         assert_eq!(shown_program("/bin/zsh"), "/bin/zsh");
-        assert_eq!(shown_program(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"), "powershell.exe");
+        // A path of this OS: Windows' `\` is part of a file name elsewhere.
+        let (long, name) = if cfg!(windows) {
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", "powershell.exe")
+        } else {
+            ("/usr/local/microsoft/powershell/7/bin/pwsh", "pwsh")
+        };
+        assert_eq!(shown_program(long), name);
     }
 }

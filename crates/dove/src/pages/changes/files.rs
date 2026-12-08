@@ -882,23 +882,11 @@ pub(super) fn thousands(n: usize) -> String {
 
 /// The git programs running now, by name and process id.
 fn git_processes() -> Result<Vec<String>, String> {
-    #[cfg(windows)]
-    let output = {
-        use std::os::windows::process::CommandExt as _;
-        std::process::Command::new("tasklist").args(["/FO", "CSV", "/NH"]).creation_flags(0x0800_0000).output()
-    };
-    #[cfg(not(windows))]
-    let output = std::process::Command::new("ps").args(["-A", "-o", "pid=,comm="]).output();
-    let output = output.map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    Ok(text
-        .lines()
-        .filter_map(|line| {
-            let fields: Vec<&str> = if cfg!(windows) { line.split(',').map(|field| field.trim_matches('"')).collect() } else { line.split_whitespace().rev().collect() };
-            let (name, pid) = (*fields.first()?, *fields.get(1)?);
-            let base = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
-            (base == "git.exe" || base == "git").then(|| format!("{name} (process {pid})"))
-        })
+    let processes = dove_os::process::list().map_err(|error| error.to_string())?;
+    Ok(processes
+        .into_iter()
+        .filter(|process| matches!(process.name.to_ascii_lowercase().as_str(), "git.exe" | "git"))
+        .map(|process| format!("{} (process {})", process.name, process.pid))
         .collect())
 }
 

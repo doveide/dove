@@ -801,7 +801,7 @@ fn spelled_place(path: &str) -> Option<Place> {
 /// drive.
 fn absolute_rest(text: &str) -> Option<(&str, bool)> {
     let bytes = text.as_bytes();
-    let msys_drive = bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes.get(2).is_none_or(|&b| b == b'/') && cfg!(windows);
+    let msys_drive = bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes.get(2).is_none_or(|&b| b == b'/') && dove_os::shells::MSYS;
     if is_drive_path(text) || msys_drive {
         Some((&text[2..], true))
     } else if text.starts_with('/') {
@@ -851,7 +851,7 @@ fn folder_place(path: &str, dirs: Dirs) -> Option<(Place, Option<String>)> {
     let key = |path: &Path| {
         let text = util::slash(path);
         let text = text.trim_end_matches('/').to_owned();
-        if cfg!(windows) { text.to_ascii_lowercase() } else { text }
+        dove_os::paths::fold_ascii_case(text)
     };
     let target_key = key(&target);
     // `Some(true)`: `dir` itself; `Some(false)`: a folder containing it.
@@ -876,6 +876,6 @@ fn folder_place(path: &str, dirs: Dirs) -> Option<(Place, Option<String>)> {
     };
     let written = base.replace('\\', "/");
     let written = written.trim_end_matches('/');
-    let spelled_out = if cfg!(windows) { written.eq_ignore_ascii_case(&target_key) } else { written == target_key };
+    let spelled_out = dove_os::paths::same_text(written, &target_key);
     Some((place, (!spelled_out).then(|| util::slash(&target))))
 }

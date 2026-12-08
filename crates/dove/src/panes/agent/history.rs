@@ -106,23 +106,11 @@ impl Chat {
     }
 }
 
-/// `path` as compared: `/` separators, no trailing one, and (on Windows,
-/// where folders don't care) lower case.
-fn path_key(path: &Path) -> String {
-    let text = path.to_string_lossy().replace('\\', "/");
-    let text = text.trim_end_matches('/');
-    if cfg!(windows) { text.to_lowercase() } else { text.to_owned() }
-}
-
 /// Whether a chat that ran in `cwd` belongs to the project whose folders
 /// (its root and its repository's other worktrees) are `roots`: it ran in
 /// one of them or inside one.
 pub(crate) fn in_project(cwd: &Path, roots: &[PathBuf]) -> bool {
-    let cwd = path_key(cwd);
-    roots.iter().any(|root| {
-        let root = path_key(root);
-        cwd == root || cwd.strip_prefix(&root).is_some_and(|rest| rest.starts_with('/'))
-    })
+    roots.iter().any(|root| dove_os::paths::within(root, cwd))
 }
 
 /// The chats to list, by index: the project's (every one with `all`) whose
@@ -184,7 +172,7 @@ fn project_roots(root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![root.to_path_buf()];
     if let Ok(out) = git(root, &["worktree", "list", "--porcelain"]) {
         for (tree, _) in parse_worktrees(&out) {
-            if !roots.iter().any(|known| path_key(known) == path_key(&tree)) {
+            if !roots.iter().any(|known| dove_os::paths::same_path(known, &tree)) {
                 roots.push(tree);
             }
         }
@@ -850,7 +838,7 @@ mod tests {
         assert!(in_project(Path::new("C:/code/dove/"), &roots), "a trailing separator");
         assert!(!in_project(Path::new("C:/code/dove-other"), &roots), "a sibling that only starts the same");
         assert!(!in_project(Path::new("C:/code"), &roots));
-        if cfg!(windows) {
+        if dove_os::paths::DRIVES {
             assert!(in_project(Path::new(r"c:\Code\Dove\src"), &roots), "Windows folders ignore case and slashes");
         }
     }

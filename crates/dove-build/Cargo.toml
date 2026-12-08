@@ -7,8 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-dirs.workspace = true
-dove-home.workspace = true
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smol.workspace = true

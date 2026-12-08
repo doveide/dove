@@ -182,7 +182,7 @@ fn python(dir: &Path) -> Option<PathBuf> {
         .or_else(|| {
             ["python", "python3", "py"]
                 .into_iter()
-                .filter_map(dove_build::which)
+                .filter_map(dove_os::paths::find_program)
                 .find(|path| !is_store_alias(path))
         })
 }

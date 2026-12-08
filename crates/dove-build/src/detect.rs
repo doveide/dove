@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::{Scope, Target, Tool, which};
+use crate::{Scope, Target, Tool};
 
 /// A build system dove knows how to drive.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,7 +218,7 @@ fn jobs() -> String {
 fn find_program(names: &[&str]) -> Result<PathBuf, String> {
     names
         .iter()
-        .find_map(|name| which(name))
+        .find_map(|name| dove_os::paths::find_program(name))
         .ok_or_else(|| format!("{} was not found on PATH", names[0]))
 }
 
@@ -310,7 +310,7 @@ impl Project {
                     None => {
                         let dir = root.join("build");
                         let mut args = vec!["-S", ".", "-B", "build", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"];
-                        if which("ninja").is_some() {
+                        if dove_os::paths::find_program("ninja").is_some() {
                             args.extend(["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Debug"]);
                         }
                         steps.push(step(cmake.clone(), "cmake", &args, root, Tool::CFamily));
@@ -417,7 +417,7 @@ impl Project {
                     cargo_progress(&mut step);
                     Plan { job, steps: vec![step], command }
                 };
-                if which("cargo-clippy").is_some() {
+                if dove_os::paths::find_program("cargo-clippy").is_some() {
                     plans.push(cargo_plan(Job::Check, &["clippy"]));
                 }
                 for bench in benchmarks(root) {
@@ -460,8 +460,8 @@ fn multi_config(build_dir: &Path) -> bool {
 
 /// `name` next to the cmake that was found (ctest ships with it).
 fn cmake_sibling(name: &str) -> Option<PathBuf> {
-    let cmake = which("cmake")?;
-    let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_owned() };
+    let cmake = dove_os::paths::find_program("cmake")?;
+    let file = dove_os::paths::exe(name);
     let sibling = cmake.parent()?.join(file);
     sibling.is_file().then_some(sibling)
 }

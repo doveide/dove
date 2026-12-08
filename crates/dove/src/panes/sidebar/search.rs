@@ -667,7 +667,7 @@ impl SearchView {
 
     fn open_editor(&self, path: &Path, cx: &App) -> Option<Entity<gpui_kit::component::input::EditorState>> {
         let workspace = self.deps.workspace.upgrade()?;
-        let panel = workspace.read(cx).file_panels_under(path, cx).into_iter().find(|panel| replace::same(panel.read(cx).path(), path))?;
+        let panel = workspace.read(cx).file_panels_under(path, cx).into_iter().find(|panel| dove_os::paths::same_path(panel.read(cx).path(), path))?;
         Some(panel.read(cx).editor().clone())
     }
 

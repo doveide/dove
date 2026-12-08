@@ -65,9 +65,9 @@ impl Endpoint {
             ));
         }
         // A crashed daemon leaves its file behind. Checking the pid first
-        // matters on Windows, where connecting to a closed loopback port
-        // takes seconds of SYN retries instead of failing at once.
-        if !process_alive(state.pid) {
+        // fails at once where connecting to a closed loopback port doesn't
+        // (Windows takes seconds of SYN retries).
+        if !dove_os::process::alive(state.pid) {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!("stale {} (pid {} is gone)", state_path(state_dir).display(), state.pid),
@@ -137,7 +137,7 @@ impl Client {
         if let Ok(client) = Self::connect(state_dir) {
             return Ok(client);
         }
-        let mut child = spawn_daemon(exe, state_dir)?;
+        let mut child = dove_os::spawn::detached(&mut daemon_command(exe, state_dir))?;
         let deadline = Instant::now() + SPAWN_WAIT;
         loop {
             // Until the new daemon writes its state file this still sees
@@ -298,33 +298,6 @@ impl AttachLink {
     }
 }
 
-/// Whether a state file's daemon pid is still running. A reused pid reads as
-/// alive; the connect that follows sorts that out.
-#[cfg(windows)]
-pub(super) fn process_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
-    // SAFETY: the handle is checked by `Result` and closed before returning.
-    unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-            Ok(handle) => handle,
-            // Anything but "no such process" (say, access denied) means it exists.
-            Err(err) => return err.code() != ERROR_INVALID_PARAMETER.to_hresult(),
-        };
-        let mut code = 0u32;
-        let alive = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
-        let _ = CloseHandle(handle);
-        alive
-    }
-}
-
-/// Elsewhere a refused loopback connect fails at once, so the connect is
-/// the liveness check.
-#[cfg(not(windows))]
-pub(super) fn process_alive(_pid: u32) -> bool {
-    true
-}
-
 /// `exe --daemon --daemon-dir <state_dir>`: the daemon serves the build
 /// that dir is for.
 fn daemon_command(exe: &Path, state_dir: &Path) -> Command {
@@ -341,32 +314,4 @@ fn daemon_command(exe: &Path, state_dir: &Path) -> Command {
         cmd.current_dir(home);
     }
     cmd
-}
-
-#[cfg(windows)]
-fn spawn_daemon(exe: &Path, state_dir: &Path) -> io::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    use windows::Win32::System::Threading::{
-        CREATE_BREAKAWAY_FROM_JOB, CREATE_DEFAULT_ERROR_MODE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-        DETACHED_PROCESS,
-    };
-    // The default error mode, not dove's quiet one (dove-agent's
-    // `hard_errors`): a program the user runs in a terminal that can't start
-    // says so in Windows' own dialog, as in any other terminal.
-    let flags =
-        DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0 | CREATE_NO_WINDOW.0 | CREATE_DEFAULT_ERROR_MODE.0;
-    // Leaving dove's job (a terminal's or an IDE's) lets the daemon outlive
-    // it; jobs that forbid breakaway fail the spawn, so retry inside.
-    daemon_command(exe, state_dir)
-        .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB.0)
-        .spawn()
-        .or_else(|_| daemon_command(exe, state_dir).creation_flags(flags).spawn())
-}
-
-#[cfg(unix)]
-fn spawn_daemon(exe: &Path, state_dir: &Path) -> io::Result<std::process::Child> {
-    use std::os::unix::process::CommandExt;
-    // Out of dove's process group, so a Ctrl-C or hangup aimed at dove
-    // doesn't reach it.
-    daemon_command(exe, state_dir).process_group(0).spawn()
 }

@@ -121,7 +121,7 @@ pub struct DockSettings {
     pub approvals: bool,
     #[serde(deserialize_with = "lenient")]
     pub notify: NotifyOn,
-    /// Also post to the Windows notification centre while a full-screen app
+    /// Also post a system notification while a full-screen app
     /// hides the dock.
     #[serde(deserialize_with = "lenient")]
     pub windows_notifications: bool,

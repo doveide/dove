@@ -1,13 +1,9 @@
 //! `keys` of the `key` op: space-separated chords such as `ctrl+s`,
-//! `alt+f4`, `shift+tab*3`, `enter`, parsed to virtual-key codes.
+//! `alt+f4`, `shift+tab*3`, `enter`, parsed to virtual-key codes
+//! ([`dove_os::desktop::Key`]).
 
-/// The key of a chord: a virtual-key code, or a character resolved through
-/// the keyboard layout when it is sent (`/`, `[`, `é`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Key {
-    Vk(u16),
-    Char(char),
-}
+pub use dove_os::desktop::Key;
+use dove_os::desktop::{COMMAND_KEY, VK_CONTROL, VK_META, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB};
 
 /// Modifiers held, then the key pressed `repeat` times.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,20 +13,19 @@ pub struct Chord {
     pub repeat: u32,
 }
 
-pub const VK_SHIFT: u16 = 0x10;
-pub const VK_CONTROL: u16 = 0x11;
-pub const VK_MENU: u16 = 0x12;
-pub const VK_RETURN: u16 = 0x0D;
-pub const VK_TAB: u16 = 0x09;
-
 const MAX_REPEAT: u32 = 50;
 const MAX_CHORDS: usize = 40;
+
+/// The names of the key next to Alt: ⌘ on macOS, the Windows or Super key
+/// elsewhere.
+const META: [&str; 5] = ["win", "windows", "meta", "super", "cmd"];
 
 fn modifier(name: &str) -> Option<u16> {
     match name {
         "ctrl" | "control" => Some(VK_CONTROL),
         "shift" => Some(VK_SHIFT),
         "alt" | "option" => Some(VK_MENU),
+        _ if COMMAND_KEY && META.contains(&name) => Some(VK_META),
         _ => None,
     }
 }
@@ -69,11 +64,6 @@ fn named(name: &str) -> Option<u16> {
             return None;
         },
     })
-}
-
-/// Keys that need `KEYEVENTF_EXTENDEDKEY`.
-pub fn is_extended(vk: u16) -> bool {
-    matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x5D | 0x90 | 0x2C)
 }
 
 fn key(name: &str) -> Result<Key, String> {
@@ -115,14 +105,15 @@ pub fn parse(spec: &str) -> Result<Vec<Chord>, String> {
                 None => ("", lower.as_str()),
             },
         };
-        if ["win", "windows", "meta", "super", "cmd"].contains(&last)
-            || mods.split('+').any(|m| ["win", "windows", "meta", "super", "cmd"].contains(&m))
-        {
-            return Err("The Windows key acts on the whole system, not one window; it isn't allowed.".into());
+        let meta = |name: &str| META.contains(&name);
+        if !COMMAND_KEY && (meta(last) || mods.split('+').any(meta)) {
+            let key = if cfg!(windows) { "The Windows key" } else { "The Super key" };
+            return Err(format!("{key} acts on the whole system, not one window; it isn't allowed."));
         }
         let mut held = Vec::new();
         for name in mods.split('+').filter(|name| !name.is_empty()) {
-            let vk = modifier(name).ok_or_else(|| format!("Unknown modifier `{name}` in `{word}`: use ctrl, shift, alt."))?;
+            let known = if COMMAND_KEY { "cmd, ctrl, shift, alt" } else { "ctrl, shift, alt" };
+            let vk = modifier(name).ok_or_else(|| format!("Unknown modifier `{name}` in `{word}`: use {known}."))?;
             if !held.contains(&vk) {
                 held.push(vk);
             }
@@ -170,14 +161,20 @@ mod tests {
 
     #[test]
     fn bad_and_system_wide_chords_are_refused() {
-        assert!(parse("win+l").unwrap_err().contains("Windows key"));
-        assert!(parse("ctrl+win+d").unwrap_err().contains("Windows key"));
+        if COMMAND_KEY {
+            // ⌘ is what a Mac app's shortcuts use.
+            assert_eq!(parse("cmd+s").unwrap(), [chord(&[VK_META], Key::Vk(b'S' as u16), 1)]);
+            assert_eq!(parse("ctrl+cmd+f").unwrap(), [chord(&[VK_CONTROL, VK_META], Key::Vk(b'F' as u16), 1)]);
+        } else {
+            assert!(parse("win+l").unwrap_err().contains("key acts on the whole system"));
+            assert!(parse("ctrl+win+d").unwrap_err().contains("key acts on the whole system"));
+            assert!(parse("super").unwrap_err().contains("key acts on the whole system"));
+        }
         assert!(parse("hyper+a").unwrap_err().contains("Unknown modifier"));
         assert!(parse("ctrl+shift").unwrap_err().contains("ends in a modifier"));
         assert!(parse("banana").unwrap_err().contains("Unknown key"));
         assert!(parse("tab*0").is_err());
         assert!(parse("tab*99").is_err());
         assert!(parse("   ").is_err());
-        assert!(is_extended(0x25) && !is_extended(VK_RETURN));
     }
 }

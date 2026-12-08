@@ -1432,7 +1432,7 @@ fn build_outputs(root: &Path, source: Option<&Path>, selected: Option<PathBuf>, 
 /// `go build` the package of `source` into dove's scratch folder (Go keeps
 /// no binary after `go run`).
 fn go_build(root: &Path, source: &Path, cancel: &Cancel) -> Option<PathBuf> {
-    let go = dove_build::which("go")?;
+    let go = dove_os::paths::find_program("go")?;
     let dir = source.parent()?;
     let relative = dir.strip_prefix(root).ok()?;
     let package = if relative.as_os_str().is_empty() {

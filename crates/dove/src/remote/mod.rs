@@ -33,8 +33,9 @@ use dove_remote::{
     daemon::SessionInfo,
     host::{self, HostKey, Probe},
     ssh_config::{SshConfig, SshHost},
-    wsl::{self, WslDistro, WslState},
+    wsl,
 };
+use dove_os::shells::{WslDistro, WslState};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, WindowExt as _, h_flex,
@@ -288,7 +289,7 @@ fn refresh_hosts(hosts: &Entity<Hosts>, cx: &mut App) {
                         SshEntry { host, probe }
                     })
                     .collect();
-                (ssh, wsl::list_distros())
+                (ssh, dove_os::shells::wsl_distros())
             })
             .await;
         let _ = weak.update(cx, |this, cx| {

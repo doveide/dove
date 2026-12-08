@@ -154,7 +154,7 @@ pub fn listing(query: &str, window: &Window, cx: &App) -> Listing {
         .iter()
         .map(|status| {
             let is_shown = status.open.is_some() && status.open == shown;
-            let opened = shell.recent.iter().find(|recent| model::same_path(&recent.path, &status.root)).map(|recent| recent.opened);
+            let opened = shell.recent.iter().find(|recent| dove_os::paths::same_path(&recent.path, &status.root)).map(|recent| recent.opened);
             Entry {
                 root: status.root.clone(),
                 name: status.name.clone(),

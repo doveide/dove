@@ -257,14 +257,10 @@ impl FirstRun {
             let made = cx
                 .background_executor()
                 .spawn(async move {
-                    let git = crate::toolchains::find_program("git").ok_or_else(|| "git isn't installed.".to_string())?;
+                    let git = dove_os::paths::find_program("git").ok_or_else(|| "git isn't installed.".to_string())?;
                     let mut command = std::process::Command::new(git);
                     command.args(["init", "--quiet"]).current_dir(&root).stdin(std::process::Stdio::null());
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt as _;
-                        command.creation_flags(0x0800_0000);
-                    }
+                    dove_os::spawn::quiet(&mut command);
                     let output = command.output().map_err(|err| format!("Couldn't run git: {err}"))?;
                     if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).trim().to_string()) }
                 })

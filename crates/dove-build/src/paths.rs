@@ -1,60 +1,11 @@
-//! Finding programs, turning the paths tools print into absolute ones, and
-//! taking the project folder back out of the paths in build output.
+//! Turning the paths tools print into absolute ones, and taking the project
+//! folder back out of the paths in build output.
 
 use std::{
     borrow::Cow,
     collections::HashMap,
     path::{Path, PathBuf},
 };
-
-/// Folders to look for programs in: `PATH` first, then the usual install
-/// locations (a GUI launched before an installer ran has a stale `PATH`).
-fn search_dirs() -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect())
-        .unwrap_or_default();
-    if let Some(cargo_home) = std::env::var_os("CARGO_HOME") {
-        folders.push(PathBuf::from(cargo_home).join("bin"));
-    }
-    if let Some(gobin) = std::env::var_os("GOBIN") {
-        folders.push(PathBuf::from(gobin));
-    }
-    if let Some(home) = dove_home::home_dir() {
-        folders.push(home.join(".cargo").join("bin"));
-        folders.push(home.join("go").join("bin"));
-    }
-    if cfg!(windows) {
-        let program_files = std::env::var_os("ProgramFiles")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
-        for folder in [r"LLVM\bin", r"CMake\bin", r"Go\bin", r"nodejs"] {
-            folders.push(program_files.join(folder));
-        }
-    } else {
-        for folder in ["/usr/local/go/bin", "/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"] {
-            folders.push(PathBuf::from(folder));
-        }
-    }
-    folders.retain(|dir| !dir.as_os_str().is_empty());
-    folders
-}
-
-/// The first program named `name` on `PATH` or in the usual install folders.
-/// On Windows `name` may be an `.exe`, `.cmd`, `.bat` or `.com` (npm and
-/// yarn are `.cmd` scripts).
-pub fn which(name: &str) -> Option<PathBuf> {
-    let extensions: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat", ".com"]
-    } else {
-        &[""]
-    };
-    search_dirs().into_iter().find_map(|dir| {
-        extensions.iter().find_map(|extension| {
-            let candidate = dir.join(format!("{name}{extension}"));
-            candidate.is_file().then_some(candidate)
-        })
-    })
-}
 
 /// `path` made absolute and canonical where it exists, without Windows'
 /// `\\?\` prefix (which nothing else in dove uses).
@@ -184,7 +135,7 @@ impl RootTrimmer {
         self.forms.iter().find_map(|form| {
             let form = form.as_bytes();
             let head = rest.get(..form.len())?;
-            let same = if cfg!(windows) { head.eq_ignore_ascii_case(form) } else { head == form };
+            let same = dove_os::paths::same_text(head, form);
             (same && matches!(rest.get(form.len()), Some(b'/' | b'\\'))).then_some(form.len() + 1)
         })
     }
@@ -208,9 +159,9 @@ mod tests {
 
     #[test]
     fn trims_the_root() {
-        let root = if cfg!(windows) { Path::new(r"C:\Users\me\kestrel") } else { Path::new("/home/me/kestrel") };
+        let root = if dove_os::paths::DRIVES { Path::new(r"C:\Users\me\kestrel") } else { Path::new("/home/me/kestrel") };
         let trimmer = RootTrimmer::new(root);
-        let prefix = if cfg!(windows) { "c:/users/me/kestrel" } else { "/home/me/kestrel" };
+        let prefix = if dove_os::paths::DRIVES { "c:/users/me/kestrel" } else { "/home/me/kestrel" };
         assert_eq!(
             trimmer.trim(&format!("{prefix}/src/render/queue.cpp:13:9: error: no member")),
             "src/render/queue.cpp:13:9: error: no member"

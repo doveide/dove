@@ -20,7 +20,6 @@ use std::{
 
 use crate::{
     record::{Control, Event, Failure, Target},
-    sys,
     tools::tools_dir,
 };
 
@@ -61,7 +60,7 @@ impl Xperf {
     fn probe(path: PathBuf) -> Self {
         let mut command = Command::new(&path);
         command.stdin(Stdio::null());
-        hide(&mut command);
+        dove_os::spawn::quiet(&mut command);
         let version = command.output().ok().and_then(|output| {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
             text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -112,7 +111,7 @@ pub fn find_xperf() -> Option<Xperf> {
         candidates.push(kit(ten));
     }
     candidates.push(own_xperf());
-    candidates.extend(dove_build::which("xperf"));
+    candidates.extend(dove_os::paths::find_program("xperf"));
     if let Some((_, eight)) = &kits {
         candidates.push(kit(eight));
     }
@@ -136,7 +135,7 @@ pub fn find_xperf() -> Option<Xperf> {
 /// The xperf samply's own helper would run (the first on `PATH`), when it
 /// is an old one.
 pub fn old_xperf_on_path() -> Option<Xperf> {
-    let path = dove_build::which("xperf")?;
+    let path = dove_os::paths::find_program("xperf")?;
     let xperf = Xperf::probe(path);
     (!xperf.is_current()).then_some(xperf)
 }
@@ -240,16 +239,6 @@ pub fn import_args(kernel: &Path, user: Option<&Path>, output: &Path, pid: u32, 
     args
 }
 
-fn hide(command: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(crate::CREATE_NO_WINDOW);
-    }
-    #[cfg(not(windows))]
-    let _ = command;
-}
-
 fn quoted(program: &Path, args: &[String]) -> String {
     let program = program.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     std::iter::once(program)
@@ -264,7 +253,7 @@ fn run_xperf(xperf: &Path, args: &[String], sender: &mpsc::Sender<Event>) -> (bo
     let _ = sender.send(Event::Line(quoted(xperf, args)));
     let mut command = Command::new(xperf);
     command.args(args).stdin(Stdio::null());
-    hide(&mut command);
+    dove_os::spawn::quiet(&mut command);
     match command.output() {
         Ok(output) => {
             let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -303,7 +292,7 @@ impl Drop for Session<'_> {
         if self.running {
             let mut command = Command::new(self.xperf);
             command.args(stop_args(self.user)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            hide(&mut command);
+            dove_os::spawn::quiet(&mut command);
             let _ = command.status();
         }
     }
@@ -382,7 +371,7 @@ pub(crate) fn record(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            hide(&mut command);
+            dove_os::spawn::quiet(&mut command);
             let _ = sender.send(Event::Line(quoted(program, args)));
             let mut child = match command.spawn() {
                 Ok(child) => child,
@@ -403,7 +392,7 @@ pub(crate) fn record(
                     let _ = sender.send(Event::Line(line));
                 }
                 if control.cancelled.load(Ordering::SeqCst) {
-                    dove_build::kill_tree(pid);
+                    dove_os::process::kill_tree(pid);
                     let _ = child.wait();
                     break;
                 }
@@ -414,7 +403,7 @@ pub(crate) fn record(
                 if control.stopping.load(Ordering::SeqCst)
                     && stopped_at.get_or_insert_with(Instant::now).elapsed() > STOP_GRACE
                 {
-                    dove_build::kill_tree(pid);
+                    dove_os::process::kill_tree(pid);
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -431,7 +420,7 @@ pub(crate) fn record(
                 }
                 if checked.elapsed() > Duration::from_millis(500) {
                     checked = Instant::now();
-                    if !sys::is_running(*pid) {
+                    if !dove_os::process::alive(*pid) {
                         let _ = sender.send(Event::Line(format!("{name} (pid {pid}) exited")));
                         break;
                     }
@@ -463,7 +452,7 @@ pub(crate) fn record(
     let _ = sender.send(Event::Line(quoted(samply, &args)));
     let mut command = Command::new(samply);
     command.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    hide(&mut command);
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn().map_err(|err| {
         remove_traces();
         Failure::Spawn(format!("{}: {err}", samply.display()))
@@ -605,7 +594,7 @@ mod end_to_end {
         std::fs::create_dir_all(&dir).unwrap();
         let output = dir.join("busy-1.json.gz");
         let target = Target::Launch {
-            program: PathBuf::from(std::env::var_os("ComSpec").unwrap_or("cmd.exe".into())),
+            program: dove_os::spawn::shell_program(),
             args: vec!["/c".into(), "for /L %i in (1,1,400000) do @rem".into()],
             cwd: dir.clone(),
         };
@@ -621,7 +610,7 @@ mod end_to_end {
             .collect();
         let leftovers = ["kernel", "user"].map(|kind| trace_path(&output, kind).exists());
         assert_eq!(leftovers, [false, false], "traces are removed");
-        if sys::is_elevated() {
+        if dove_os::process::is_elevated() {
             let path = result.unwrap_or_else(|failure| panic!("{failure:?}\n{}", lines.join("\n")));
             let profile = crate::load(&path).expect("reads the profile");
             assert!(!profile.samples.is_empty(), "samples of cmd.exe");

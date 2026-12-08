@@ -211,39 +211,26 @@ impl Other {
     }
 }
 
-/// The window's title, read without a message to its thread (which may be
-/// the UI thread, waiting in a present for this recorder).
+/// What dove-os knows of the window, read without a message to its thread
+/// (which may be the UI thread, waiting in a present for this recorder).
+fn window_info(hwnd: isize) -> Option<dove_os::window::Info> {
+    dove_os::window::info(dove_os::window::WindowId(hwnd))
+}
+
 fn window_title(hwnd: isize) -> String {
-    use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::InternalGetWindowText};
-    let mut text = [0u16; 256];
-    let length = unsafe { InternalGetWindowText(HWND(hwnd as *mut _), &mut text) };
-    String::from_utf16_lossy(&text[..length.max(0) as usize])
+    window_info(hwnd).map(|info| info.title).unwrap_or_default()
 }
 
 /// Where the window's client area (what it draws; the window rectangle
 /// adds invisible borders) is on screen, physical px: `[x, y, width, height]`.
 fn client_rect(hwnd: isize) -> Option<[i32; 4]> {
-    use windows::Win32::{
-        Foundation::{HWND, POINT, RECT},
-        Graphics::Gdi::ClientToScreen,
-        UI::WindowsAndMessaging::GetClientRect,
-    };
-    let hwnd = HWND(hwnd as *mut _);
-    let mut client = RECT::default();
-    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
-    let mut origin = POINT::default();
-    unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool().then_some(())?;
-    Some([origin.x, origin.y, client.right - client.left, client.bottom - client.top])
+    let client = window_info(hwnd)?.client;
+    Some([client.x as i32, client.y as i32, client.w as i32, client.h as i32])
 }
 
 /// Whether the window still exists and shows.
 fn window_shown(hwnd: isize) -> bool {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::WindowsAndMessaging::{IsWindow, IsWindowVisible},
-    };
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+    window_info(hwnd).is_some_and(|info| info.visible)
 }
 
 fn run(

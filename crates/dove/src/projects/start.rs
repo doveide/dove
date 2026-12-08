@@ -292,7 +292,7 @@ impl StartScreen {
     fn render_row(&self, row: &model::StartRow, ix: usize, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let name = name_of(&row.path);
         let folder = self.folders.get(&row.path).cloned().unwrap_or(Folder { exists: true, git: false, branch: None });
-        let hovered = self.hovered.as_ref().is_some_and(|hovered| model::same_path(hovered, &row.path));
+        let hovered = self.hovered.as_ref().is_some_and(|hovered| dove_os::paths::same_path(hovered, &row.path));
         let letter: SharedString = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default().into();
         let hue = t.avatars[model::hue(&name, t.avatars.len())];
         let now = super::status::now_secs();

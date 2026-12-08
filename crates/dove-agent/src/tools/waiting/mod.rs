@@ -31,7 +31,6 @@ mod command_line;
 mod desktop;
 #[cfg(all(test, windows))]
 mod desktop_tests;
-mod input;
 mod served;
 
 use std::{
@@ -40,16 +39,15 @@ use std::{
 };
 
 use dove_agent_model::ServiceState;
+use dove_os::process::{Census, ProcessTree, Stdin};
 
 pub(crate) use self::{
     command_line::{CommandLine, unanswered},
-    desktop::WATCHES_WINDOWS,
-    input::Stdin,
+    desktop::watches_windows,
     served::{FirstPage, first_page},
 };
 use self::desktop::{Desk, Desktop, MEMORY, Memory, Screen};
 use super::{
-    bash::tree::{Census, ProcessTree},
     computer::{Button, Picture},
     service::duration,
 };
@@ -369,7 +367,7 @@ impl Lookout {
     /// ([`WaitReason::said`]): until then the dialog stays news.
     pub fn dialog(&mut self, tree: &ProcessTree, quiet: Duration, until: Option<Instant>) -> Option<WaitReason> {
         let now = Instant::now();
-        if !WATCHES_WINDOWS || now < self.windows {
+        if !watches_windows() || now < self.windows {
             return None;
         }
         self.windows = now + self.limits.look;

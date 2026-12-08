@@ -19,7 +19,6 @@ use serde_json::Value;
 use crate::{
     Project, System,
     detect::{cmake_build_dirs, cmake_cache_value, cmake_multi_config, relative},
-    which,
 };
 
 /// What a project can run, and how it is built.
@@ -224,12 +223,7 @@ fn output(program: &Path, args: &[&str], cwd: &Path) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let output = command.output().ok()?;
     output
         .status
@@ -344,10 +338,9 @@ fn latest_index(reply: &Path) -> Option<PathBuf> {
 /// Whether `path` is the runnable file among an executable's artifacts
 /// (not its `.pdb`, `.ilk` or import library).
 fn is_executable_artifact(path: &str) -> bool {
-    if cfg!(windows) {
-        path.to_ascii_lowercase().ends_with(".exe")
-    } else {
-        !path.ends_with(".pdb") && !path.ends_with(".dSYM")
+    match std::env::consts::EXE_SUFFIX {
+        "" => !path.ends_with(".pdb") && !path.ends_with(".dSYM"),
+        suffix => path.to_ascii_lowercase().ends_with(suffix),
     }
 }
 
@@ -364,7 +357,7 @@ fn cmake_codemodel(dir: &Path) -> Vec<(String, Vec<(String, PathBuf)>)> {
     let reply = api.join("reply");
     let index = latest_index(&reply).or_else(|| {
         // The reply is written at configure time.
-        let cmake = which("cmake")?;
+        let cmake = dove_os::paths::find_program("cmake")?;
         let dir_arg = dir.to_string_lossy().into_owned();
         output(&cmake, &[dir_arg.as_str()], dir)?;
         latest_index(&reply)
@@ -495,7 +488,7 @@ fn cmake_options(root: &Path) -> RunOptions {
 
 /// "rustc 1.91" and the host's architecture, from `rustc -vV`.
 fn rustc_toolchain(root: &Path) -> (Option<String>, Option<String>) {
-    let Some(text) = which("rustc").and_then(|rustc| output(&rustc, &["-vV"], root)) else {
+    let Some(text) = dove_os::paths::find_program("rustc").and_then(|rustc| output(&rustc, &["-vV"], root)) else {
         return (None, None);
     };
     let field = |name: &str| text.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
@@ -512,7 +505,7 @@ fn rustc_toolchain(root: &Path) -> (Option<String>, Option<String>) {
 
 fn cargo_options(root: &Path) -> RunOptions {
     let mut options = RunOptions::default();
-    let metadata = which("cargo")
+    let metadata = dove_os::paths::find_program("cargo")
         .and_then(|cargo| output(&cargo, &["metadata", "--no-deps", "--format-version", "1"], root))
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     if let Some(metadata) = metadata {
@@ -584,7 +577,7 @@ fn go_options(root: &Path) -> RunOptions {
         let path = path.trim().trim_matches('"');
         options.name = path.rsplit('/').next().unwrap_or(path).to_owned();
     }
-    let Some(go) = which("go") else {
+    let Some(go) = dove_os::paths::find_program("go") else {
         return options;
     };
     if let Some(dirs) = output(&go, &["list", "-f", r#"{{if eq .Name "main"}}{{.Dir}}{{end}}"#, "./..."], root) {
@@ -667,7 +660,7 @@ mod tests {
             ),
         )
         .expect("temp file");
-        let exe = if cfg!(windows) { "bin/kestrel.exe" } else { "bin/kestrel" };
+        let exe = format!("bin/{}", dove_os::paths::exe("kestrel"));
         std::fs::write(
             reply.join("t1.json"),
             format!(r#"{{"name":"kestrel","type":"EXECUTABLE","artifacts":[{{"path":"{exe}"}}]}}"#),

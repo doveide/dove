@@ -11,6 +11,8 @@ name = "dove"
 path = "src/main.rs"
 
 [dependencies]
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
 dove-terminal.workspace = true
 dove-git.workspace = true
 # Change sets (src/changes): file facts, rename pairing and per-file line counts.
@@ -63,6 +65,8 @@ smol.workspace = true
 # The Run view's CPU and memory of a running program; the version and
 # features dove-dap already builds.
 sysinfo = { version = "0.31", default-features = false, features = ["system"] }
+# The native window handle GPUI gives out, for dove-os's window calls.
+raw-window-handle.workspace = true
 
 [features]
 # Test builds only (the automation harness): under DOVE_AUTOMATION=1,
@@ -70,40 +74,10 @@ sysinfo = { version = "0.31", default-features = false, features = ["system"] }
 # (src/settings_sheet/providers/flows.rs). Never in a release build.
 dev-logins = []
 
-# Window and taskbar icon that follows dove's theme (src/win_icon.rs). Same versions
-# and only features gpui-pre-windows already enables, so nothing extra builds.
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
 # The frame tap (a dove patch) the automation `record` reads frames from
 # (src/automation/record.rs); already built for gpui.
 gpui-pre-windows = "=0.3.12"
-# Windows notifications (src/notify/toast.rs: WinRT toasts, their app id in
-# the registry) and the tray and taskbar count (src/notify/tray.rs) add
-# Data_Xml_Dom, Foundation, UI_Notifications, Win32_System_Com and
-# Win32_System_Registry.
-windows = { version = "0.62", features = [
-    "Data_Xml_Dom",
-    "Foundation",
-    "UI_Notifications",
-    "Wdk_System_SystemServices",
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_Storage_Xps",
-    "Win32_System_Com",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-raw-window-handle = "0.6"
-core-graphics = "0.24"
-objc2 = "0.6"
-# The Trash the files block deletes to (src/panes/explorer/ops.rs); already
-# built for gpui.
-objc2-foundation = { version = "0.3", features = ["NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [build-dependencies]
 winresource = "0.1"

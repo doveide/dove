@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# `which`, `read_lines` and `kill_tree` for the recorders and installers.
+# Every OS primitive (spawning, process trees, ...).
+dove-os.workspace = true
+# `which` and `read_lines` for the recorders and installers.
 dove-build.workspace = true
 dove-home.workspace = true
 log.workspace = true
@@ -20,15 +22,6 @@ flate2 = "1"
 # A binary's image base, so llvm-symbolizer is asked for the address samply
 # recorded relative to it (PE, ELF and Mach-O alike).
 object = { version = "0.37", default-features = false, features = ["read", "std"] }
-
-[target.'cfg(windows)'.dependencies]
-# Whether dove runs elevated, and Ctrl+C to an attached samply.
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Console",
-    "Win32_System_Threading",
-] }
 
 [lints]
 workspace = true

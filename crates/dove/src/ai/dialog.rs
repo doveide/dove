@@ -19,7 +19,7 @@ use gpui_kit::*;
 
 use super::{
     budget, models,
-    providers::{self, Check, KeyField, Provider, Providers, keychain, tile},
+    providers::{self, Check, KeyField, Provider, Providers, tile},
     sheet::{
         login::{self, Bridge, LoginEvent, LoginView, PanelButtons, Step},
         providers::{flows, roster::Method},
@@ -1268,7 +1268,7 @@ impl ProviderDialog {
                     .child(Self::provider_head(&info, t))
                     .children(options)
                     .when(info.key_help().is_some(), |this| {
-                        this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("Keys are stored in {}, never in settings.json.", keychain())))
+                        this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("Keys are stored in {}, never in settings.json.", dove_os::secrets::keychain_label())))
                     })
                     .children(status)
                     .child(

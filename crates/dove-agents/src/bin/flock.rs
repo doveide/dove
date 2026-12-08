@@ -477,7 +477,7 @@ fn backtest(cli: &GuardsCli, guard: &dove_agent::guards::Guard, cwd: &Path, agen
 }
 
 fn main() -> ExitCode {
-    dove_agent::hard_errors::silence();
+    dove_os::process::silence_error_boxes();
     init_log();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|first| first == "guards") {

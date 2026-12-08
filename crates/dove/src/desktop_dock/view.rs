@@ -45,6 +45,10 @@ use crate::{
 };
 use crate::panes::agent::composer::{Composer, ComposerDeps, ComposerEvent, SteerBox};
 
+/// The id of the dock's system notification (one at a time: a newer one
+/// replaces it).
+const NOTIFICATION_ID: &str = "desktop-dock";
+
 // The frames' sizes, in logical pixels before the size setting's factor.
 const PANEL_W: f32 = 400.;
 const TOAST_W: f32 = 340.;
@@ -289,7 +293,7 @@ impl DockView {
                 }
                 ComposerEvent::Focused(false) => {
                     this.steer_has_focus = false;
-                    platform::set_click_activates(false);
+                    platform::set_click_activates(this.native, false);
                     this.update_expand(cx);
                 }
                 _ => {}
@@ -412,11 +416,9 @@ impl DockView {
             self.settle = None;
             self.toasts.clear();
             self.hide_overlay(cx);
-            cx.spawn(async move |_, _| {
-                platform::show(native, false);
-                platform::clear_notification(native);
-            })
-            .detach();
+            cx.spawn(async move |_, _| platform::show(native, false)).detach();
+            // Its notification goes with it, as the old balloon did.
+            crate::notify::toast::remove_id(NOTIFICATION_ID);
         }
         cx.notify();
     }
@@ -455,7 +457,7 @@ impl DockView {
         // Sessions and workers restored at launch report their old endings.
         if self.created.elapsed() >= QUIET_START {
             for event in events {
-                self.announce(event, cx);
+                self.announce(event);
             }
         }
         let target = self.model.steer_target(self.selected);
@@ -502,9 +504,9 @@ impl DockView {
         }
     }
 
-    /// Turn an event into a toast (and a Windows notification when a
-    /// full-screen app hides the dock).
-    fn announce(&mut self, event: DockEvent, cx: &mut Context<Self>) {
+    /// Turn an event into a toast (and a system notification when a
+    /// full-screen app hides the dock; a click on it opens the agent).
+    fn announce(&mut self, event: DockEvent) {
         // Dove's window is up and says it itself.
         if !self.visible || !self.settings.notify.wants(&event) {
             return;
@@ -520,12 +522,10 @@ impl DockView {
             return;
         };
         let (title, detail) = model::describe(&event, snap);
-        if self.settings.windows_notifications
-            && let Some(native) = self.native
-            && platform::fullscreen_app()
-        {
-            let (title, body) = (title.to_string(), detail.to_string());
-            cx.spawn(async move |_, _| platform::notify(native, &title, &body)).detach();
+        if self.settings.windows_notifications && platform::fullscreen_app() {
+            use crate::notify::toast;
+            let launch = toast::Activation::Agent(key.session, key.worker.as_deref().map(str::to_string));
+            toast::post(&toast::notification(NOTIFICATION_ID.into(), title.to_string(), detail.to_string(), None, &launch, &[]));
         }
         let Some(kind) = kind else {
             // Questions show as the live approval toast.
@@ -1662,7 +1662,7 @@ impl DockView {
         let steer = div()
             .id("dock-steer")
             .w_full()
-            .on_hover(cx.listener(|_, hovered: &bool, _, _| platform::set_click_activates(*hovered)))
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| platform::set_click_activates(this.native, *hovered)))
             .child(self.steer.clone());
         v_flex()
             .id("dock-panel")

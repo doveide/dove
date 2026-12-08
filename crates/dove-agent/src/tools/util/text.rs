@@ -149,28 +149,11 @@ pub fn io_message(error: &io::Error, display: &str) -> String {
     }
 }
 
-/// The verbatim (`\\?\`) spelling of a long Windows path, which lifts the
-/// 260-character limit; `None` elsewhere or when it would not help.
-fn long_path(path: &Path) -> Option<PathBuf> {
-    if !cfg!(windows) || !path.is_absolute() {
-        return None;
-    }
-    let text = path.to_string_lossy();
-    if text.len() < 248 || text.starts_with(r"\\?\") {
-        return None;
-    }
-    let native = text.replace('/', "\\");
-    Some(PathBuf::from(match native.strip_prefix(r"\\") {
-        Some(unc) => format!(r"\\?\UNC\{unc}"),
-        None => format!(r"\\?\{native}"),
-    }))
-}
-
 /// Run `op` on `path`, again on its verbatim spelling when a long path
 /// failed as not found.
 fn with_long_path<T>(path: &Path, op: impl Fn(&Path) -> io::Result<T>) -> io::Result<T> {
     match op(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => match long_path(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match dove_os::paths::long_path(path) {
             Some(long) => op(&long),
             None => Err(error),
         },

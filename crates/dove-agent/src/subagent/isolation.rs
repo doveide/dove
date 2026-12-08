@@ -175,7 +175,7 @@ fn replace_prefixes(text: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
         return text.to_owned();
     }
-    let fold = |s: &str| if cfg!(windows) { s.to_ascii_lowercase() } else { s.to_owned() };
+    let fold = |s: &str| dove_os::paths::fold_ascii_case(s);
     let (haystack, needle) = (fold(text), fold(from));
     let mut out = String::with_capacity(text.len());
     let mut at = 0;
@@ -839,10 +839,6 @@ fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
     let identity = ["-c", "user.name=Flock", "-c", "user.email=flock@dove.invalid", "-c", "commit.gpgsign=false"];
     let mut commit: Vec<&str> = NO_HOOKS.to_vec();
     commit.extend(identity);
-    // A commit starts `git maintenance run --auto`, which (git 2.54's default)
-    // prunes every `.git/worktrees` entry without a `gitdir` file yet: a
-    // sibling's `worktree add` in progress, which then fails.
-    commit.extend(["-c", "maintenance.auto=false"]);
     commit.extend(["commit", "-q", "--no-verify", "--allow-empty", "-m", "Flock: the lead's tree"]);
     git(copy, &commit)?;
     git(copy, &["rev-parse", "HEAD"]).map(|base| base.trim().to_owned())
@@ -1029,14 +1025,8 @@ fn split_z(bytes: &[u8]) -> Vec<String> {
 }
 
 fn command(program: &str) -> Command {
-    #[allow(unused_mut)]
     let mut command = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: no console flashes from the IDE.
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     command
 }
 

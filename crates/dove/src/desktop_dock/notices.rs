@@ -1,18 +1,18 @@
 //! System notifications where the desktop dock is not offered (macOS,
 //! Linux): what the dock's toasts announce (per `Notify me when`) goes to
-//! the system's notification centre while Dove's window is not the active
-//! one. Clicking a notification brings Dove back on that agent.
+//! the system's notification centre ([`crate::notify::toast`]) while Dove's
+//! window is not the active one. Clicking a notification brings Dove back
+//! on that agent.
 //!
 //! - [`Notices`] decides what to post from snapshots alone, without a
 //!   window or the system (tested below).
 //! - [`SystemNotices`] reads the store and posts what [`Notices`] returns.
 //!
-//! On macOS the system only delivers them to a signed app bundle:
-//! `cargo run -p dove` wraps dove in one (`tools/dev/macos-run.sh`).
+//! On macOS the system only delivers them to an app bundle: `cargo run -p
+//! dove` wraps dove in one (`tools/dev/macos-run.sh`).
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
-use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::*;
 
 use super::{
@@ -21,7 +21,8 @@ use super::{
     settings::NotifyOn,
     watch::{QUIET_START, Watch},
 };
-use crate::agents::{AgentSession, AgentStore};
+use crate::agents::AgentStore;
+use crate::notify::toast::{self, Activation};
 
 /// One notification to post: which agent, and what it says.
 #[derive(Clone, Debug, PartialEq)]
@@ -98,8 +99,8 @@ impl SystemNotices {
     }
 
     /// Read the agents again and post what is due. `main_active`: Dove's
-    /// window is the active one. Without a window there is nothing to post
-    /// from (nor to open on a click).
+    /// window is the active one. Without a window there is nothing to open
+    /// on a click.
     pub fn refresh(
         &mut self,
         store: &Entity<AgentStore>,
@@ -111,36 +112,25 @@ impl SystemNotices {
         let snaps = self.watch.snapshot(store, cx);
         let in_front = main.is_none() || main_active;
         let due = self.notices.update(snaps, notify, in_front, Instant::now());
-        let Some(main) = main else {
+        if main.is_none() {
             return;
-        };
+        }
         for notice in due {
-            if let Some(session) = self.watch.session(notice.key.session).cloned() {
-                post(notice, session, main, cx);
-            }
+            let launch = Activation::Agent(notice.key.session, notice.key.worker.as_deref().map(str::to_string));
+            toast::post(&toast::notification(notice.id().to_string(), notice.title.to_string(), notice.body.to_string(), None, &launch, &[]));
         }
     }
 }
 
-/// Ids of the notifications [`post`] sends.
-struct AgentNotice;
-
-/// Post `notice` to the system's notification centre from `main`; a click
-/// opens its agent.
-fn post(notice: Notice, session: Entity<AgentSession>, main: AnyWindowHandle, cx: &mut App) {
-    let worker = notice.key.worker.clone();
-    let notification = Notification::new()
-        .id1::<AgentNotice>(notice.id())
-        .title(notice.title)
-        .message(notice.body)
-        .system()
-        .on_click(move |_, _, cx| {
-            // Called inside an update of Dove's window, which `open_agent`
-            // updates itself.
-            let (session, worker) = (session.clone(), worker.clone());
-            cx.defer(move |cx| DesktopDock::open_agent(session, worker, cx));
-        });
-    let _ = main.update(cx, |_, window, cx| window.push_notification(notification, cx));
+impl DesktopDock {
+    /// Open the agent a system notification told about: session `session`
+    /// (its entity id) and its `worker`, if it is still there.
+    pub fn open_agent_by_id(session: u64, worker: Option<Arc<str>>, cx: &mut App) {
+        let found = AgentStore::global(cx).read(cx).sessions().iter().find(|entity| entity.entity_id().as_u64() == session).cloned();
+        if let Some(session) = found {
+            Self::open_agent(session, worker, cx);
+        }
+    }
 }
 
 #[cfg(test)]

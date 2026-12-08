@@ -153,12 +153,7 @@ pub fn spawn_process_logged(
     if cwd.is_dir() {
         command.current_dir(cwd);
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    dove_os::spawn::quiet(&mut command);
     let mut child = command.spawn()?;
     let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -741,18 +736,14 @@ mod tests {
     #[test]
     fn a_real_process_without_a_console() {
         // Any program that exits at once stands in for a crashing server.
-        let program = if cfg!(windows) { "cmd" } else { "true" };
-        let args = if cfg!(windows) {
-            vec!["/C".to_owned(), "echo broken 1>&2".to_owned()]
-        } else {
-            Vec::new()
-        };
+        let shell = dove_os::spawn::shell_line_parts("echo broken 1>&2");
+        assert!(shell.env.is_empty(), "the server's command takes no variables");
         let mut config = config(Backoff {
             max_restarts: 0,
             ..quick()
         });
-        config.program = PathBuf::from(program);
-        config.args = args;
+        config.program = shell.program;
+        config.args = shell.args;
         let (server, events) = LanguageServer::start(config).unwrap();
         match next(&events) {
             Event::Failed(reason) => assert!(reason.contains("initialize failed"), "{reason}"),

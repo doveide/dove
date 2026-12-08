@@ -37,16 +37,8 @@ pub(crate) fn login(cx: &LoginContext<'_>) -> anyhow::Result<LoginOutcome> {
 
 /// The legacy `ai.perplexity.mac` app's session (newer apps keep it in a
 /// restricted Keychain).
-#[cfg(target_os = "macos")]
 fn native_app_token() -> Option<String> {
-    let output = std::process::Command::new("defaults").args(["read", "ai.perplexity.mac", "authToken"]).output().ok()?;
-    let token = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (output.status.success() && !token.is_empty() && token != "(null)").then_some(token)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn native_app_token() -> Option<String> {
-    None
+    dove_os::secrets::app_preference("ai.perplexity.mac", "authToken")
 }
 
 /// A JWT's `exp` minus five minutes, else never (Perplexity's sessions live

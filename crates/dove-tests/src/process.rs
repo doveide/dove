@@ -38,17 +38,7 @@ fn command(spec: &Command) -> std::process::Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        command.process_group(0);
-    }
+    dove_os::spawn::own_group(dove_os::spawn::quiet(&mut command));
     command
 }
 
@@ -135,7 +125,7 @@ impl RunHandle {
     pub fn stop(&self) {
         self.control.stopped.store(true, Ordering::SeqCst);
         if let Some(pid) = *self.control.pid.lock().unwrap_or_else(|err| err.into_inner()) {
-            dove_build::kill_tree(pid);
+            dove_os::process::kill_tree(pid);
         }
     }
 
@@ -203,7 +193,7 @@ fn run_step(
     let mut child = command(step).spawn()?;
     *control.pid.lock().unwrap_or_else(|err| err.into_inner()) = Some(child.id());
     if control.stopped.load(Ordering::SeqCst) {
-        dove_build::kill_tree(child.id());
+        dove_os::process::kill_tree(child.id());
     }
     let (lines, received) = mpsc::channel::<String>();
     let readers = [

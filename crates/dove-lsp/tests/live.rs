@@ -35,13 +35,7 @@ const PATIENCE: Duration = Duration::from_secs(90);
 /// Programs on PATH, but never a server (so dove's own install is what
 /// runs) nor Node.js (so dove's own is installed too).
 fn which(program: &str) -> Option<PathBuf> {
-    if !matches!(program, "go" | "python" | "python3") {
-        return None;
-    }
-    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ""] } else { &[""] };
-    std::env::split_paths(&std::env::var_os("PATH")?).find_map(|dir| {
-        exts.iter().map(|ext| dir.join(format!("{program}{ext}"))).find(|path| path.is_file())
-    })
+    matches!(program, "go" | "python" | "python3").then(|| dove_os::paths::which(program)).flatten()
 }
 
 /// What to ask of the server about the sample.

@@ -222,12 +222,8 @@ impl Client {
         for (key, value) in &command.env {
             process.env(key, value);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            process.creation_flags(CREATE_NO_WINDOW);
-        }
+        // Its own group on Unix, so `kill` reaches what it started.
+        dove_os::spawn::own_group(dove_os::spawn::quiet(&mut process));
         let mut child = process
             .spawn()
             .map_err(|err| ClientError::Io(format!("could not start {}: {err}", command.program.display())))?;
@@ -418,8 +414,7 @@ fn kill(child: &mut Child) {
     if matches!(child.try_wait(), Ok(Some(_))) {
         return;
     }
-    #[cfg(windows)]
-    dove_build::kill_tree(child.id());
+    dove_os::process::kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }

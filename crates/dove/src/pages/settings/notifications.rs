@@ -35,7 +35,29 @@ fn never_shown(_: &App) -> bool {
     false
 }
 
-const WINDOWS: &str = "Windows notifications";
+/// The OS doesn't show Dove's notifications here ([`notify::toast::available`]).
+fn system_unavailable(_: &App) -> bool {
+    !notify::toast::available()
+}
+
+/// Why, and where they go instead.
+const SYSTEM_UNAVAILABLE: &str = if cfg!(target_os = "macos") {
+    "macOS shows Dove's notifications only when Dove runs from its app bundle. Until then they show in Dove's corner and the bell."
+} else {
+    "No notification service answers on this desktop, so Dove's notifications show in its corner and the bell."
+};
+
+/// This desktop has a tray (or Dock) for Dove to stay in.
+fn tray_offered(_: &App) -> bool {
+    dove_os::tray::supported()
+}
+
+/// The taskbar (or Dock) can carry a count here.
+fn badge_offered(_: &App) -> bool {
+    dove_os::badge::supported()
+}
+
+const SYSTEM: &str = dove_os::notify::NOTIFICATIONS_TITLE;
 const QUIET: &str = "Quiet";
 const CLOSED: &str = "When the window is closed";
 
@@ -74,14 +96,15 @@ pub const SETTINGS: &[Setting] = &[
     channel("notify.spending.sound", false),
     channel("notify.shared_flow.dove", true),
     channel("notify.shared_flow.windows", false),
-    Setting::new(ids::ONLY_AWAY, Page::Notifications, WINDOWS, "Only when I'm in another app", Def::Bool(true), Control::Toggle)
+    Setting::new(ids::ONLY_AWAY, Page::Notifications, SYSTEM, "Only when I'm in another app", Def::Bool(true), Control::Toggle)
         .words("toast focus front banner"),
-    Setting::new(ids::DETAILS, Page::Notifications, WINDOWS, "Show the details", Def::Bool(true), Control::Toggle)
+    Setting::new(ids::DETAILS, Page::Notifications, SYSTEM, "Show the details", Def::Bool(true), Control::Toggle)
         .desc("The command or question, not just \u{201c}an agent needs you\u{201d}")
         .words("privacy toast text"),
-    Setting::new(ids::BUTTONS, Page::Notifications, WINDOWS, "Buttons on them", Def::Bool(true), Control::Toggle)
+    Setting::new(ids::BUTTONS, Page::Notifications, SYSTEM, "Buttons on them", Def::Bool(true), Control::Toggle)
         .desc("Allow once, Open")
         .words("toast actions allow"),
+    Setting::new("notify.windows.unavailable", Page::Notifications, SYSTEM, "", Def::Null, Control::Note(SYSTEM_UNAVAILABLE)).when(system_unavailable),
     Setting::new(ids::PAUSE, Page::Notifications, QUIET, "Pause notifications", Def::Null, Control::Custom(pause_select))
         .words("pause mute snooze do not disturb"),
     Setting::new(ids::QUIET, Page::Notifications, QUIET, "Quiet hours", Def::Bool(false), Control::Toggle)
@@ -89,12 +112,21 @@ pub const SETTINGS: &[Setting] = &[
         .words("night do not disturb sleep"),
     Setting::new("notify.quiet.note", Page::Notifications, QUIET, "", Def::Null, Control::Note("While quiet, agents that need you simply wait.")),
     Setting::new(ids::TRAY, Page::Notifications, CLOSED, "Keep agents working", Def::Bool(true), Control::Toggle)
-        .desc("Dove stays in the tray")
-        .words("tray background close quit"),
-    Setting::new(ids::TASKBAR_COUNT, Page::Notifications, CLOSED, "Count on the taskbar icon", Def::Bool(true), Control::Toggle)
-        .desc("How many things need you")
-        .words("badge taskbar count overlay")
-        .on_change(notify::tray::update),
+        .desc(if dove_os::tray::lives_in_dock() { "Dove stays in the Dock, its menu in the menu bar" } else { "Dove stays in the tray" })
+        .words("tray dock menu bar background close quit")
+        .when(tray_offered),
+    Setting::new(
+        ids::TASKBAR_COUNT,
+        Page::Notifications,
+        CLOSED,
+        if dove_os::tray::lives_in_dock() { "Count on the Dock icon" } else { "Count on the taskbar icon" },
+        Def::Bool(true),
+        Control::Toggle,
+    )
+    .desc("How many things need you")
+    .words("badge taskbar dock count overlay")
+    .when(badge_offered)
+    .on_change(notify::tray::update),
     Setting::new(ids::PAUSED_UNTIL, Page::Notifications, QUIET, "", Def::Int(0), Control::Note("")).when(never_shown),
     Setting::new(ids::MUTED, Page::Notifications, QUIET, "", Def::Strs(&[]), Control::Note("")).when(never_shown),
     Setting::new(ids::CARRIED, Page::Notifications, QUIET, "", Def::Bool(false), Control::Note("")).when(never_shown),
@@ -152,7 +184,11 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                         .id(SharedString::from(format!("notify-{}-{channel}", kind.id())))
                         .control(
                             accesskit::Role::CheckBox,
-                            format!("{label}: {}", match channel { "dove" => "in Dove", "windows" => "from Windows", _ => "with a sound" }),
+                            match channel {
+                                "dove" => format!("{label}: in Dove"),
+                                "windows" => format!("{label}: from {}", dove_os::notify::SYSTEM_NAME),
+                                _ => format!("{label}: with a sound"),
+                            },
                             &t,
                         )
                         .aria_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False })
@@ -213,7 +249,7 @@ fn table(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
                 .pr(px(8.))
                 .child(div().flex_1().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Tell me when"))
                 .child(head("In Dove"))
-                .child(head("Windows"))
+                .child(head(dove_os::notify::SYSTEM_TITLE))
                 .child(head("Sound")),
         )
         .child(kit::card(rows, &t))

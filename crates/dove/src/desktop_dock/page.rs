@@ -447,8 +447,8 @@ impl DesktopDockPage {
                 ))
                 .child(row("Notify me when", None, chips, false, t))
                 .child(row(
-                    "Also show Windows notifications",
-                    Some("Use the Windows notification centre when the dock is hidden behind a full-screen app."),
+                    dove_os::notify::NOTIFICATIONS_TITLE,
+                    Some("Also show them when the dock is hidden behind a full-screen app."),
                     windows,
                     true,
                     t,

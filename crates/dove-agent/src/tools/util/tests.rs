@@ -23,13 +23,13 @@ fn mixed_line_endings_survive_on_untouched_lines() {
 
 #[test]
 fn display_paths_are_relative_inside_cwd() {
-    let cwd = if cfg!(windows) { Path::new("C:/work/proj") } else { Path::new("/work/proj") };
+    let cwd = if dove_os::paths::DRIVES { Path::new("C:/work/proj") } else { Path::new("/work/proj") };
     let inside = cwd.join("src").join("main.rs");
     assert_eq!(display_path(cwd, &inside), "src/main.rs");
     assert_eq!(display_path(cwd, cwd), ".");
-    let outside = if cfg!(windows) { Path::new("C:/other/x.rs") } else { Path::new("/other/x.rs") };
+    let outside = if dove_os::paths::DRIVES { Path::new("C:/other/x.rs") } else { Path::new("/other/x.rs") };
     assert_eq!(display_path(cwd, outside), slash(outside));
-    if cfg!(windows) {
+    if dove_os::paths::DRIVES {
         assert_eq!(display_path(cwd, Path::new(r"c:\WORK\proj\a.rs")), "a.rs");
         assert_eq!(resolve_path(cwd, "/d/data/x"), Path::new("D:/data/x"));
     }

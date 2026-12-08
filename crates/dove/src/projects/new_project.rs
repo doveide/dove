@@ -98,17 +98,13 @@ pub fn starter_files(starter: Starter, name: &str) -> Vec<(&'static str, String)
 }
 
 fn run(program: &str, args: &[&str], cwd: &Path) -> Result<(), String> {
-    let path = crate::toolchains::find_program(program).ok_or_else(|| match program {
+    let path = dove_os::paths::find_program(program).ok_or_else(|| match program {
         "cargo" => "cargo isn't installed. Install Rust from rustup.rs, or pick another starter.".to_string(),
         _ => format!("{program} isn't installed."),
     })?;
     let mut command = std::process::Command::new(path);
     command.args(args).current_dir(cwd).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
+    dove_os::spawn::quiet(&mut command);
     let output = command.output().map_err(|err| format!("Couldn't run {program}: {err}"))?;
     if output.status.success() {
         return Ok(());
@@ -374,7 +370,7 @@ mod tests {
         assert!(!root.join(".git").exists());
         let python = create("py", &parent, Starter::Python, true).unwrap();
         assert!(python.join("main.py").is_file());
-        if crate::toolchains::find_program("git").is_some() {
+        if dove_os::paths::find_program("git").is_some() {
             assert!(python.join(".git").is_dir());
         }
         // The same name again is refused, not overwritten.

@@ -28,7 +28,7 @@ pub fn welcome(root: PathBuf, cx: &mut App) {
 
 /// Whether the panel of the project at `root` greets.
 pub(super) fn shown_for(root: &Path, cx: &App) -> bool {
-    cx.try_global::<FirstChat>().and_then(|first| first.0.as_deref()).is_some_and(|known| crate::projects::model::same_path(known, root))
+    cx.try_global::<FirstChat>().and_then(|first| first.0.as_deref()).is_some_and(|known| dove_os::paths::same_path(known, root))
 }
 
 /// A task started, or New task: the greeting is over.
