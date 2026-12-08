@@ -54,6 +54,14 @@ pub fn build_context(branch: &[Entry]) -> SessionContext {
     SessionContext { messages: replayable(messages), model, effort }
 }
 
+/// Where the entries a request sends from `branch` begin: the newest
+/// compaction's first kept entry, else the root.
+pub(crate) fn sent_from(branch: &[Entry]) -> usize {
+    let Some(at) = branch.iter().rposition(|entry| matches!(entry.body, EntryBody::Compaction { .. })) else { return 0 };
+    let EntryBody::Compaction { first_kept_entry_id, .. } = &branch[at].body else { unreachable!() };
+    branch[..at].iter().position(|entry| entry.id == *first_kept_entry_id).unwrap_or(at)
+}
+
 /// The latest model change, else (until the first one) the model of the
 /// latest assistant message; the latest effort change.
 fn model_and_effort(branch: &[Entry]) -> (Option<String>, Option<Effort>) {

@@ -2317,6 +2317,7 @@ dependencies = [
  "html5ever",
  "http",
  "ignore",
+ "image",
  "imagesize 0.14.0",
  "libc",
  "log",

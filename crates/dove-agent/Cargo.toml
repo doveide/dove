@@ -48,6 +48,8 @@ base64.workspace = true
 imagesize = "0.14"
 # computer: screenshots, window icons and dialog pictures saved as PNG.
 png = "0.18"
+# Images made smaller before they go to a model (the formats `read` sends).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 # Guards: streaming condition matching (a lazy DFA stepped byte by byte, so a
 # stream is scanned once), guard file frontmatter, ast-grep conditions over
 # what an edit introduces (0.44: the tree-sitter 0.26 the editor builds).

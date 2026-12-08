@@ -3468,6 +3468,126 @@ fn a_host_tool_runs_and_its_image_shows_as_a_screenshot() {
     assert!(last.messages.iter().any(|m| matches!(m, Message::ToolResult(_)) && has_image(m)));
 }
 
+/// A host tool whose result carries a 4000×3000 PNG as it is, the way a
+/// session saved before images were fitted holds one.
+struct FullSizeShot;
+
+impl crate::tools::HostTool for FullSizeShot {
+    fn name(&self) -> &str {
+        "full_shot"
+    }
+
+    fn description(&self) -> &str {
+        "A screenshot at full size"
+    }
+
+    fn parameters(&self) -> Json {
+        json!({ "type": "object", "properties": {} })
+    }
+
+    fn run(&self, _args: Json, _cx: &ToolCx) -> ToolOutput {
+        use base64::Engine;
+        let png = crate::tools::image::tests::encoded(4000, 3000, image::ImageFormat::Png);
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        ToolOutput {
+            content: vec![text("A screenshot"), Content::Image { data, mime_type: "image/png".into() }],
+            is_error: false,
+            details: Default::default(),
+        }
+    }
+}
+
+/// The issue's 400: one image is over the provider's limit for a request
+/// with many images.
+const IMAGE_TOO_LARGE: &str = "HTTP 400: invalid_request_error: messages.82.content.0.image.source.base64.data: At least one of the image dimensions exceed max allowed size for many-image requests: 3000 pixels";
+
+/// The pixel sizes of the images `messages` carry, oldest first.
+fn image_sizes<'a>(messages: impl IntoIterator<Item = &'a Message>) -> Vec<(u32, u32)> {
+    messages
+        .into_iter()
+        .flat_map(|message| match message {
+            Message::User(user) => user.content.as_slice(),
+            Message::ToolResult(result) => result.content.as_slice(),
+            Message::Assistant(_) => &[],
+        })
+        .filter(|block| matches!(block, Content::Image { .. }))
+        .map(crate::tools::image::tests::block_size)
+        .collect()
+}
+
+fn stored_messages(h: &Harness) -> Vec<Message> {
+    h.branch()
+        .into_iter()
+        .filter_map(|body| match body {
+            EntryBody::Message { message } => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A session whose model calls `full_shot`, then answers through `refuse`
+/// (`true`: the image 400 instead of an answer).
+fn with_full_size_shot(refuse: impl Fn(&Context) -> bool + Send + Sync + 'static) -> (Harness, Arc<AtomicUsize>) {
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            reply(sink, vec![call("c1", "full_shot", json!({}))], StopReason::ToolUse);
+        } else if refuse(ctx) {
+            count.fetch_add(1, Ordering::SeqCst);
+            let _ = sink(StreamEvent::Done(message(Vec::new(), StopReason::Error, Some(IMAGE_TOO_LARGE))));
+        } else {
+            reply(sink, vec![text("The window looks fine.")], StopReason::Stop);
+        }
+    });
+    setup.overrides = Overrides { host_tools: vec![Arc::new(FullSizeShot)], ..Overrides::default() };
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "how does it look?".into(), attachments: Vec::new() });
+    (h, refused)
+}
+
+#[test]
+fn an_image_too_large_for_the_provider_is_made_smaller_and_sent_again() {
+    let (mut h, refused) = with_full_size_shot(|ctx| image_sizes(&ctx.messages).iter().any(|&(width, height)| width.max(height) > 3000));
+    h.until_status(Status::Done);
+    assert_eq!(refused.load(Ordering::SeqCst), 1, "refused once, then sent again");
+    assert_eq!(h.notices(NoticeLevel::Info), ["Made 1 earlier image smaller to fit the provider's limit."]);
+    assert!(h.notices(NoticeLevel::Error).is_empty(), "{:?}", h.notices(NoticeLevel::Error));
+    // The request sent again, and the history kept for the next ones, carry it fitted.
+    let last = h.requests().pop().unwrap();
+    assert_eq!(image_sizes(&last.messages), [(1238, 929)]);
+    assert_eq!(image_sizes(&stored_messages(&h)), [(1238, 929)]);
+}
+
+#[test]
+fn images_still_refused_give_way_then_the_turn_fails_saying_why() {
+    let (mut h, refused) = with_full_size_shot(|_| true);
+    let failed = h.until("failed", |event| matches!(event, Event::Status(Status::Failed(_))));
+    let Event::Status(Status::Failed(error)) = failed else { unreachable!() };
+    assert!(error.contains("3000 pixels") && error.contains("a new chat"), "{error}");
+    // Made smaller, then removed, then given up on: three refusals, no loop.
+    assert_eq!(refused.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        h.notices(NoticeLevel::Info),
+        [
+            "Made 1 earlier image smaller to fit the provider's limit.",
+            "Removed 1 older image from the conversation to fit the provider's limit.",
+        ]
+    );
+    // The work is kept: the result stays, its image replaced by a note.
+    let stored = stored_messages(&h);
+    assert!(image_sizes(&stored).is_empty());
+    let result = stored.iter().find_map(|message| match message {
+        Message::ToolResult(result) => Some(crate::agent_loop::text_of(&result.content)),
+        _ => None,
+    });
+    assert!(result.unwrap().contains(crate::tools::image::IMAGE_REMOVED));
+}
+
 /// A tool with a card: it streams one while it runs and ends with another.
 struct CardedTool;
 

@@ -293,6 +293,18 @@ impl SessionStore {
         Ok(id.into())
     }
 
+    /// Put `body` in place of entry `id`'s, where it stands in the tree: a
+    /// message whose images were made smaller to fit a provider's limit.
+    pub fn replace_body(&self, session: &str, id: &str, body: &EntryBody) -> anyhow::Result<()> {
+        let json = serde_json::to_value(body)?;
+        let changed =
+            self.db().execute("UPDATE entries SET body = ?3 WHERE id = ?1 AND session_id = ?2", params![id, session, json.to_string()])?;
+        if changed == 0 {
+            bail!("entry {id} is not in session {session}");
+        }
+        Ok(())
+    }
+
     pub fn leaf(&self, session: &str) -> anyhow::Result<Option<EntryId>> {
         Ok(session_info(&self.db(), session)?.leaf)
     }
@@ -1310,6 +1322,20 @@ mod tests {
         store.append(&s, message(user("second"))).unwrap();
         other.join().unwrap();
         assert_eq!(texts(&store, &s), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_replaced_body_keeps_its_place_in_the_branch() {
+        let store = memory();
+        let s = store.create(Path::new("/work")).unwrap().id;
+        let first = store.append(&s, message(user("look at this"))).unwrap();
+        store.append(&s, message(assistant("seen"))).unwrap();
+        store.replace_body(&s, &first, &message(user("look at this, smaller"))).unwrap();
+        let branch = store.branch(&s).unwrap();
+        assert_eq!(branch.len(), 2);
+        assert_eq!(branch[0].id, first);
+        assert_eq!(branch[0].body, message(user("look at this, smaller")));
+        assert!(store.replace_body("elsewhere", &first, &message(user("x"))).is_err());
     }
 
     #[test]

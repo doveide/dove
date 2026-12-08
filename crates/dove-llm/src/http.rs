@@ -286,6 +286,11 @@ pub fn classify_error(status: Option<u16>, body: &str) -> ErrorClass {
     let status = status.or_else(|| status_prefix(body));
     let text = body.to_lowercase();
     let usage_limit = matches!(status, Some(402 | 429));
+    // A client error a smaller image fixes, unlike any other 4xx.
+    let fixable = !matches!(status, Some(401 | 403 | 408 | 409 | 425 | 429 | 500..=599));
+    if fixable && is_image_too_large_text(&text) {
+        return ErrorClass::ImageTooLarge { limit: image_pixel_limit(&text) };
+    }
     if !usage_limit && (is_overflow_text(&text) || status == Some(413)) {
         return ErrorClass::Overflow;
     }
@@ -528,6 +533,32 @@ fn is_overflow_text(text: &str) -> bool {
         .any(|context| text.contains(context) && ["exceeded", "overflow", "too small"].iter().any(|word| text.contains(word)))
 }
 
+/// A provider's refusal of an image as too large, as lowercase substrings.
+const IMAGE_TOO_LARGE_PATTERNS: &[&str] = &[
+    // Anthropic: "At least one of the image dimensions exceed max allowed size …".
+    "image dimensions exceed",
+    "image dimension exceeds",
+    // Anthropic and Bedrock: "image exceeds 5 MB maximum"; "The provided image exceeds …".
+    "image exceeds",
+    "image size exceeds",
+    "image too large",
+    "image is too large",
+    "image_too_large",
+];
+
+fn is_image_too_large_text(text: &str) -> bool {
+    IMAGE_TOO_LARGE_PATTERNS.iter().any(|pattern| text.contains(pattern)) || (text.contains("image.source") && text.contains("exceed"))
+}
+
+/// The pixel limit an image refusal states: the number before its last
+/// "pixels" or "px" ("… max allowed size for many-image requests: 3000 pixels").
+fn image_pixel_limit(text: &str) -> Option<u32> {
+    let at = ["pixel", "px"].iter().filter_map(|unit| text.rfind(unit)).max()?;
+    let before = text[..at].trim_end();
+    let digits = before.trim_end_matches(|c: char| c.is_ascii_digit());
+    before[digits.len()..].parse().ok().filter(|&limit| limit > 0)
+}
+
 /// Anthropic's 400 on a mutated thinking block: a retry replays it unchanged.
 fn is_thinking_signature_text(text: &str) -> bool {
     (text.contains("signature") && text.contains("thinking") && (text.contains("invalid") || text.contains("required")))
@@ -739,6 +770,26 @@ mod tests {
         assert_eq!(classify_error(None, "HTTP 400: tools.0: bad schema"), Fatal);
         assert_eq!(classify_error(None, "The input token count (1200000) exceeds the maximum number of tokens allowed"), Overflow);
         assert_eq!(classify_error(None, "refusal"), Fatal);
+    }
+
+    #[test]
+    fn an_image_too_large_is_told_from_other_client_errors() {
+        use ErrorClass::*;
+        let anthropic = "HTTP 400: invalid_request_error: messages.82.content.0.image.source.base64.data: At least one of the image dimensions exceed max allowed size for many-image requests: 3000 pixels";
+        assert_eq!(classify_error(None, anthropic), ImageTooLarge { limit: Some(3000) });
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.1.image.source.base64.data: At least one of the image dimensions exceed max allowed size: 8000 pixels"}}"#;
+        assert_eq!(classify_error(Some(400), body), ImageTooLarge { limit: Some(8000) });
+        // Bedrock passes Claude's refusal on as a ValidationException; a byte limit states no pixels.
+        let bedrock = "HTTP 400: ValidationException: messages.0.content.1.image.source.base64: image exceeds 5 MB maximum: 7340032 bytes > 5242880 bytes";
+        assert_eq!(classify_error(None, bedrock), ImageTooLarge { limit: None });
+        let nova = "HTTP 400: ValidationException: The provided image exceeds the maximum allowed dimensions of 8000px";
+        assert_eq!(classify_error(None, nova), ImageTooLarge { limit: Some(8000) });
+        let openai = "HTTP 400: invalid_request_error: Image too large: the image is 9000x9000 pixels, the most allowed is 8192 pixels";
+        assert_eq!(classify_error(None, openai), ImageTooLarge { limit: Some(8192) });
+        // A rate limit or a server error that mentions an image is still one.
+        assert_eq!(classify_error(Some(429), "image too large requests are rate limited"), Retryable);
+        assert_eq!(classify_error(Some(500), "image exceeds"), Retryable);
+        assert_eq!(classify_error(None, "HTTP 400: messages.2.content.0.image.source.base64: invalid base64"), Fatal);
     }
 
     #[test]
