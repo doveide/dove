@@ -970,7 +970,7 @@ impl Palette {
             .px(px(10.))
             .role(accesskit::Role::ProgressIndicator)
             .aria_label(words.clone())
-            .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.blue))
+            .child(crate::kit::spinner(13., t.blue))
             .child(div().text_size(px(12.)).text_color(t.text_secondary).child(words))
             .child(div().flex_1())
             .child(div().flex_none().w(px(120.)).h(px(4.)).rounded(px(2.)).bg(t.veil(0x1a)).child(div().h_full().w(px(120. * part)).rounded(px(2.)).bg(t.blue)))

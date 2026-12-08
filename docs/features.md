@@ -842,10 +842,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   their settings, keys, theme and language servers across (backing up `settings.json` first).
   - **General:** when Dove opens (reopen every project, the last one, or none), language
     (English), check for updates (only checks; About and the gear say when a new version is
-    out), save automatically after a pause, remove trailing spaces and end files with a new line
-    when saving, files to hide from Files and search (Include ignored files still finds them),
-    send crash reports (after a crash, offers a GitHub issue with the report filled in; nothing
-    is sent by itself), and Sharing (Live Share's name, network and conflicting edits).
+    out), run Dove as administrator (Windows, off by default: the profiler then records without
+    asking each time, but Windows blocks dragging files in from File Explorer; applies the next
+    time Dove starts), save automatically after a pause, remove trailing spaces and end files
+    with a new line when saving, files to hide from Files and search (Include ignored files still
+    finds them), send crash reports (after a crash, offers a GitHub issue with the report filled
+    in; nothing is sent by itself), and Sharing (Live Share's name, network and conflicting
+    edits).
   - **Appearance:** theme (Dark, Light, Match the system), accent colour, interface and code text
     size, code font, line height, ligatures, density (Compact makes rows and tab bars shorter),
     file type icons, which agent touched a file, and the motion, pace, panes overview and
@@ -976,14 +979,15 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   skips (from .gitignore) and greys them as "skipped", and the empty editor (or the Welcome
   tab of a project with no README) says files can be opened and edited already.
 - **No project open** — the start screen: Open a folder (Ctrl+O), Clone from GitHub, New
-  project (Ctrl+Alt+N), bringing VS Code's settings, Settings and AI and models on the left;
-  the recent projects on the right, pinned first, each with its branch and when it was last
-  opened, Open and New window on hover, double-click to open, right-click for Open, Open in a new
-  window, Pin to the top, Show in File Explorer, Copy path and Remove from recent (Undo for a
-  few seconds; the folder stays). A folder that moved offers Locate… or Remove. Find a project
-  (Ctrl+F) filters by name and folder, and offers to open a folder when nothing matches. The
-  project picker's All projects shows it too; opening a project that another window has open
-  offers to switch to that window instead.
+  project (Ctrl+Alt+N), bringing VS Code's settings, Settings and AI and models (Settings opens
+  in the start screen's place; leaving it comes back) on the left; the recent projects on the
+  right, pinned first, each with its branch and when it was last opened, Open and New window on
+  hover, double-click to open, right-click for Open, Open in a new window, Pin to the top, Show in
+  File Explorer, Copy path and Remove from recent (Undo for a few seconds; the folder stays). A
+  folder that moved offers Locate… or Remove. Find a project (Ctrl+F) filters by name and folder,
+  and offers to open a folder when nothing matches. A folder dropped anywhere on the window opens
+  and joins the recent projects. The project picker's All projects shows it too; opening a
+  project that another window has open offers to switch to that window instead.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy
   filter over the whole (gitignore-aware) file index. Right-click a file, a folder or the
   empty area (the folder itself) for what applies: New file / New folder (into the folder

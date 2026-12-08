@@ -2306,6 +2306,7 @@ dependencies = [
  "dove-dap",
  "dove-diff",
  "dove-flow",
+ "dove-git",
  "dove-home",
  "dove-llm",
  "dove-lsp",

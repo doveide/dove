@@ -8,10 +8,16 @@
 //! connected yet come last with Connect. Every row has the context size, the
 //! price per million input tokens, a check on the one in use and a star.
 //!
+//! It is dove's only model picker: every place that chooses a model opens it
+//! at its control with a [`Request`] (the model in use there, the filters it
+//! starts with, the Agents panel's effort row, what a pick applies to) and
+//! the window draws it once, over everything ([`overlay`]).
+//!
 //! Keys: ↑↓ move, Enter picks (or opens a provider), S stars (with an empty
-//! search), ← or Esc leave a provider, Esc closes.
+//! search), Tab changes what a pick applies to, ← or Esc leave a provider,
+//! Esc closes.
 
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -21,8 +27,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{models, ui};
+use super::{
+    dialog::{self, Dialog},
+    models, ui,
+};
 use crate::{
+    chrome::flight_bar::bounds_probe,
     settings::Settings,
     tasks::{self, ModelChoice},
     theme::{Tokens, tokens, with_alpha},
@@ -212,7 +222,11 @@ pub struct ModelPicker {
     /// picker has the row, and it is the compact one (330 px, no filters,
     /// no context column).
     effort: Option<Arc<str>>,
-    /// The recently picked models, as of opening.
+    /// What a pick applies to ("Just this run", "Save to the flow"), with
+    /// the row's label; empty: no row.
+    scopes: Option<(SharedString, Vec<SharedString>)>,
+    scope: usize,
+    /// The recently picked models, as of opening (the one in use first).
     recent: Vec<String>,
     search: Entity<InputState>,
     filters: Filters,
@@ -231,9 +245,7 @@ impl Focusable for ModelPicker {
 }
 
 impl ModelPicker {
-    /// `current`: the model in use (checked); `effort`: show the effort row
-    /// at this level.
-    pub fn new(current: Option<Arc<str>>, effort: Option<Arc<str>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(request: &Request, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let total = models::picker_models(cx).len();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(format!("Search {total} models")));
         search.update(cx, |search, cx| search.focus(window, cx));
@@ -243,17 +255,29 @@ impl ModelPicker {
                 cx.notify();
             }
         });
+        let mut recent = Settings::load().recent_models;
+        if let Some(current) = &request.current {
+            recent.retain(|id| **id != **current);
+            recent.insert(0, current.to_string());
+        }
         Self {
-            current,
-            effort,
-            recent: Settings::load().recent_models,
+            current: request.current.clone(),
+            effort: request.effort.as_ref().map(|(level, _)| level.clone()),
+            scopes: request.scopes.clone(),
+            scope: 0,
+            recent,
             search,
-            filters: Filters::default(),
+            filters: request.filters,
             provider: None,
             selected: None,
             scroll: ScrollHandle::new(),
             _subscription: subscription,
         }
+    }
+
+    /// Which of the scopes a pick applies to (0 without scopes).
+    pub fn scope(&self) -> usize {
+        self.scope
     }
 
     fn query(&self, cx: &App) -> String {
@@ -357,9 +381,19 @@ impl ModelPicker {
         }
     }
 
-    /// S stars the selected model while nothing is typed.
+    /// S stars the selected model while nothing is typed; Tab changes what
+    /// a pick applies to.
     fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
+        if keystroke.key == "tab" && !keystroke.modifiers.control && !keystroke.modifiers.alt {
+            if let Some((_, scopes)) = &self.scopes {
+                cx.stop_propagation();
+                let count = scopes.len();
+                self.scope = if keystroke.modifiers.shift { (self.scope + count - 1) % count } else { (self.scope + 1) % count };
+                cx.notify();
+            }
+            return;
+        }
         if keystroke.key != "s" || keystroke.modifiers.modified() || !self.query(cx).is_empty() {
             return;
         }
@@ -389,7 +423,7 @@ impl ModelPicker {
                 .into_any_element(),
             Line::Provider { provider, name, count } => {
                 let line = line.clone();
-                row_box(ix, selected, t)
+                row_box(ix, selected, format!("{name}, {count} models"), t)
                     .child(ui::brand(provider, t))
                     .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(name.clone()))
                     .child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(count.clone()))
@@ -412,7 +446,12 @@ impl ModelPicker {
                 } else {
                     None
                 };
-                row_box(ix, selected, t)
+                let label = match (*connected, current) {
+                    (false, _) => format!("{}, {}: connect", choice.name, choice.group),
+                    (true, true) => format!("{}, {}, in use", choice.name, choice.group),
+                    (true, false) => format!("{}, {}", choice.name, choice.group),
+                };
+                row_box(ix, selected, label, t)
                     .when(*hidden, |this| this.opacity(0.5))
                     .child(ui::brand(&choice.provider, t))
                     // A long name gives way (ellipsis) past 160 px, the
@@ -461,6 +500,8 @@ impl ModelPicker {
                         this.child(
                             div()
                                 .id(SharedString::from(format!("star-{id}")))
+                                .role(accesskit::Role::Button)
+                                .aria_label(if *starred { "Unstar" } else { "Star" })
                                 .flex_none()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |_, _, _, cx| {
@@ -481,9 +522,12 @@ impl ModelPicker {
     }
 }
 
-fn row_box(ix: usize, selected: bool, t: &Tokens) -> Stateful<Div> {
+fn row_box(ix: usize, selected: bool, label: String, t: &Tokens) -> Stateful<Div> {
     div()
-        .id(ix)
+        .id(("model-picker-row", ix))
+        .role(accesskit::Role::ListBoxOption)
+        .aria_label(label)
+        .aria_selected(selected)
         .flex()
         .flex_none()
         .items_center()
@@ -547,7 +591,10 @@ impl Render for ModelPicker {
                 let mut filters = self.filters;
                 let on = *field(&mut filters);
                 div()
-                    .id(ix)
+                    .id(("model-picker-filter", ix))
+                    .role(accesskit::Role::CheckBox)
+                    .aria_label(*label)
+                    .aria_selected(on)
                     .px(px(8.))
                     .py(px(2.))
                     .rounded(px(5.))
@@ -568,7 +615,9 @@ impl Render for ModelPicker {
             .child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.text_faint).child("context · price per 1M"));
         let back = self.provider.is_some().then(|| {
             div()
-                .id("back")
+                .id("model-picker-back")
+                .role(accesskit::Role::Button)
+                .aria_label("All models")
                 .flex()
                 .items_center()
                 .gap(px(6.))
@@ -605,7 +654,10 @@ impl Render for ModelPicker {
                 .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(["low", "medium", "high"].into_iter().map(|option| {
                     let on = &*level == option;
                     div()
-                        .id(option)
+                        .id(SharedString::from(format!("model-picker-effort-{option}")))
+                        .role(accesskit::Role::RadioButton)
+                        .aria_label(ui::capitalized(option))
+                        .aria_selected(on)
                         .px(px(10.))
                         .py(px(2.))
                         .rounded(px(5.))
@@ -621,6 +673,41 @@ impl Render for ModelPicker {
                         .child(ui::capitalized(option))
                 })))
         });
+        let scope = self.scopes.clone().map(|(label, options)| {
+            let chosen = self.scope;
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .px(px(9.))
+                .pt(px(8.))
+                .pb(px(4.))
+                .border_t_1()
+                .border_color(t.veil(0x12))
+                .child(div().flex_1().text_size(px(12.5)).text_color(t.text).child(label))
+                .child(div().flex().gap(px(2.)).p(px(2.)).rounded(px(7.)).bg(t.veil(0x0f)).children(options.into_iter().enumerate().map(|(ix, option)| {
+                    let on = ix == chosen;
+                    div()
+                        .id(("model-picker-scope", ix))
+                        .role(accesskit::Role::RadioButton)
+                        .aria_label(option.clone())
+                        .aria_selected(on)
+                        .px(px(10.))
+                        .py(px(2.))
+                        .rounded(px(5.))
+                        .when(on, |this| this.bg(t.veil(0x24)))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(if on { t.text } else { t.text_secondary })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.scope = ix;
+                            cx.notify();
+                        }))
+                        .child(option)
+                })))
+        });
+        let keys = if self.scopes.is_some() { "↑↓ move · Tab where · Enter pick · S star" } else { "↑↓ move · Enter pick · S star" };
         div()
             .id("model-picker")
             .flex()
@@ -640,7 +727,6 @@ impl Render for ModelPicker {
             .capture_action(cx.listener(Self::confirm))
             .capture_action(cx.listener(Self::dismiss))
             .capture_key_down(cx.listener(Self::key_down))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(ModelPickerEvent::Dismissed)))
             .child(search)
             .when(self.effort.is_none(), |this| this.child(filters))
             .children(back)
@@ -658,6 +744,7 @@ impl Render for ModelPicker {
                     .children(empty),
             )
             .children(effort)
+            .children(scope)
             .child(
                 div()
                     .flex()
@@ -671,7 +758,9 @@ impl Render for ModelPicker {
                     .border_color(t.veil(0x12))
                     .child(
                         div()
-                            .id("add-provider")
+                            .id("model-picker-add-provider")
+                            .role(accesskit::Role::Link)
+                            .aria_label("Add a provider")
                             .text_size(px(12.))
                             .line_height(px(15.))
                             .text_color(t.blue)
@@ -681,9 +770,269 @@ impl Render for ModelPicker {
                             .child("Add a provider"),
                     )
                     .child(div().flex_1())
-                    .child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.text_faint).child("↑↓ move · Enter pick · S star")),
+                    .child(div().text_size(px(11.)).line_height(px(13.)).text_color(t.text_faint).child(keys)),
             )
     }
+}
+
+// ----- Opening it -----
+
+/// Which way the picker opens from its control.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Side {
+    /// Under the control, over it when there is more room there.
+    #[default]
+    Auto,
+    /// Over the control (the chat box's model pill).
+    Above,
+    /// Left of the control, level with it (a popover's row).
+    Left,
+}
+
+type OnPick = Rc<dyn Fn(Arc<str>, usize, &mut Window, &mut App)>;
+type OnEffort = Rc<dyn Fn(Arc<str>, &mut Window, &mut App)>;
+
+/// How a place that chooses a model opens the picker: the model in use
+/// there, the filters it starts with, the effort row, what a pick applies
+/// to, and where it opens.
+pub struct Request {
+    key: SharedString,
+    current: Option<Arc<str>>,
+    filters: Filters,
+    effort: Option<(Arc<str>, OnEffort)>,
+    scopes: Option<(SharedString, Vec<SharedString>)>,
+    at: Option<Bounds<Pixels>>,
+    side: Side,
+    shift: Pixels,
+}
+
+impl Request {
+    /// `key` names the control: a second click on it closes the picker, and
+    /// [`anchor`] in it records where it opens. `current` is checked.
+    pub fn new(key: impl Into<SharedString>, current: Option<Arc<str>>) -> Self {
+        Self { key: key.into(), current, filters: Filters::default(), effort: None, scopes: None, at: None, side: Side::Auto, shift: px(0.) }
+    }
+
+    /// Starts with the Tools filter on (an agent's model).
+    pub fn tools(mut self) -> Self {
+        self.filters.tools = true;
+        self
+    }
+
+    /// The effort row at `level` (the compact picker); `set` gets a new one.
+    pub fn effort(mut self, level: Arc<str>, set: impl Fn(Arc<str>, &mut Window, &mut App) + 'static) -> Self {
+        self.effort = Some((level, Rc::new(set)));
+        self
+    }
+
+    /// A row choosing what a pick applies to ("Just this run", "Save to the
+    /// flow"); the pick gets the chosen one's index.
+    pub fn scopes(mut self, label: &'static str, options: &[&'static str]) -> Self {
+        self.scopes = Some((label.into(), options.iter().map(|option| SharedString::from(*option)).collect()));
+        self
+    }
+
+    /// Open from `bounds` (window coordinates), not the control's anchor.
+    pub fn at(mut self, bounds: Bounds<Pixels>) -> Self {
+        self.at = Some(bounds);
+        self
+    }
+
+    pub fn side(mut self, side: Side) -> Self {
+        self.side = side;
+        self
+    }
+
+    /// Move it right by `shift` (left when negative) from the control's left.
+    pub fn shift(mut self, shift: Pixels) -> Self {
+        self.shift = shift;
+        self
+    }
+
+    /// Open it, or close it when this control's is open; `picked` gets the
+    /// model (`provider/id`) and the scope's index.
+    pub fn open(self, window: &mut Window, cx: &mut App, picked: impl Fn(Arc<str>, usize, &mut Window, &mut App) + 'static) {
+        if is_open(&self.key, cx) {
+            close(true, cx);
+            return;
+        }
+        close(false, cx);
+        let anchor = self
+            .at
+            .or_else(|| cx.try_global::<Anchors>().and_then(|anchors| anchors.0.get(&self.key).copied()))
+            .unwrap_or_else(|| Bounds::new(window.mouse_position(), size(px(1.), px(1.))));
+        let restore = window.focused(cx);
+        let picker = cx.new(|cx| ModelPicker::new(&self, window, cx));
+        let picked: OnPick = Rc::new(picked);
+        let on_effort = self.effort.map(|(_, set)| set);
+        let events = window.subscribe(&picker, cx, move |picker, event: &ModelPickerEvent, window, cx| match event {
+            ModelPickerEvent::Picked(model) => {
+                let scope = picker.read(cx).scope();
+                let picked = picked.clone();
+                close(true, cx);
+                picked(model.clone(), scope, window, cx);
+            }
+            ModelPickerEvent::Effort(level) => {
+                if let Some(set) = &on_effort {
+                    set(level.clone(), window, cx);
+                }
+            }
+            ModelPickerEvent::AddProvider => {
+                close(true, cx);
+                window.defer(cx, |window, cx| dialog::open(Dialog::catalog(), window, cx));
+            }
+            ModelPickerEvent::Connect(provider) => {
+                close(true, cx);
+                let step = Dialog::connect(provider.clone());
+                window.defer(cx, move |window, cx| dialog::open(step, window, cx));
+            }
+            ModelPickerEvent::Dismissed => {
+                close(true, cx);
+            }
+        });
+        cx.set_global(Opened(Some(Open {
+            key: self.key,
+            window: window.window_handle(),
+            picker,
+            anchor,
+            follows: self.at.is_none(),
+            side: self.side,
+            shift: self.shift,
+            drawn: Rc::new(Cell::new(None)),
+            restore,
+            _events: events,
+        })));
+        cx.refresh_windows();
+    }
+}
+
+/// The open picker.
+struct Open {
+    key: SharedString,
+    window: AnyWindowHandle,
+    picker: Entity<ModelPicker>,
+    anchor: Bounds<Pixels>,
+    /// Whether it follows its control's anchor (a list scrolling).
+    follows: bool,
+    side: Side,
+    shift: Pixels,
+    /// Where it was drawn last.
+    drawn: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// What had the focus before it opened, and gets it back.
+    restore: Option<FocusHandle>,
+    _events: Subscription,
+}
+
+#[derive(Default)]
+struct Opened(Option<Open>);
+
+impl Global for Opened {}
+
+/// Where the controls that open the picker were drawn last, by key.
+#[derive(Default)]
+struct Anchors(std::collections::HashMap<SharedString, Bounds<Pixels>>);
+
+impl Global for Anchors {}
+
+/// Records where the control it is in (which must be `relative`) was
+/// drawn, for the picker it opens with `key`.
+pub fn anchor(key: impl Into<SharedString>) -> impl IntoElement {
+    let key = key.into();
+    canvas(
+        move |bounds, _, cx| {
+            let anchors = &mut cx.default_global::<Anchors>().0;
+            if anchors.get(&key) != Some(&bounds) {
+                anchors.insert(key, bounds);
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Whether the picker is open from the control `key`.
+pub fn is_open(key: &str, cx: &App) -> bool {
+    cx.try_global::<Opened>().and_then(|opened| opened.0.as_ref()).is_some_and(|open| &*open.key == key)
+}
+
+/// The key of the control the open picker opened from.
+pub fn open_key(cx: &App) -> Option<SharedString> {
+    cx.try_global::<Opened>().and_then(|opened| opened.0.as_ref()).map(|open| open.key.clone())
+}
+
+/// Whether a press at `position` lands in the open picker: what closes
+/// when pressed outside it keeps open then.
+pub fn holds(position: Point<Pixels>, cx: &App) -> bool {
+    cx.try_global::<Opened>().and_then(|opened| opened.0.as_ref()).and_then(|open| open.drawn.get()).is_some_and(|drawn| drawn.contains(&position))
+}
+
+/// Close the open picker, giving the focus back to what had it (`restore`:
+/// not after a press elsewhere, which focuses what it pressed, nor when what
+/// it opened from closes); `false` when none was open.
+pub fn close(restore: bool, cx: &mut App) -> bool {
+    let Some(open) = cx.try_global::<Opened>().is_some().then(|| cx.global_mut::<Opened>().0.take()).flatten() else {
+        return false;
+    };
+    if let Some(focus) = open.restore.filter(|_| restore) {
+        let window = open.window;
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| focus.focus(window, cx));
+        });
+    }
+    cx.refresh_windows();
+    true
+}
+
+/// How tall the picker gets at most, to choose a side.
+const TALLEST: f32 = 470.;
+/// Space between the picker and its control.
+const GAP: f32 = 4.;
+
+/// Where the picker's corner goes, and which corner, for a control at
+/// `anchor` in a window `viewport` tall.
+fn placement(anchor: Bounds<Pixels>, side: Side, shift: Pixels, viewport: Pixels) -> (Point<Pixels>, Anchor) {
+    let below = (point(anchor.left() + shift, anchor.bottom() + px(GAP)), Anchor::TopLeft);
+    let above = (point(anchor.left() + shift, anchor.top() - px(GAP)), Anchor::BottomLeft);
+    let room_below = viewport - anchor.bottom();
+    match side {
+        Side::Left => (point(anchor.left() - px(GAP), anchor.top() - px(6.)), Anchor::TopRight),
+        Side::Above => above,
+        Side::Auto if room_below >= px(TALLEST) || room_below >= anchor.top() => below,
+        Side::Auto => above,
+    }
+}
+
+/// The open picker, over `window` when it opened there: the window draws
+/// it once, over everything.
+pub fn overlay(window: &Window, cx: &App) -> Option<AnyElement> {
+    let open = cx.try_global::<Opened>()?.0.as_ref().filter(|open| open.window == window.window_handle())?;
+    let anchor = open
+        .follows
+        .then(|| cx.try_global::<Anchors>().and_then(|anchors| anchors.0.get(&open.key).copied()))
+        .flatten()
+        .unwrap_or(open.anchor);
+    let (position, corner) = placement(anchor, open.side, open.shift, window.viewport_size().height);
+    Some(
+        deferred(
+            anchored().position(position).anchor(corner).snap_to_window_with_margin(px(8.)).child(
+                div()
+                    .relative()
+                    // A press on its control is the control's: it closes it.
+                    .on_mouse_down_out(move |event: &MouseDownEvent, _, cx| {
+                        if !anchor.contains(&event.position) {
+                            close(false, cx);
+                        }
+                    })
+                    .child(open.picker.clone())
+                    .child(bounds_probe(open.drawn.clone())),
+            ),
+        )
+        .with_priority(3)
+        .into_any_element(),
+    )
 }
 
 #[cfg(test)]

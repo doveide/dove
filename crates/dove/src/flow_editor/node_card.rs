@@ -47,7 +47,7 @@ pub struct CardView<'a> {
     pub run: Option<&'a CardRun>,
     /// Added since the editor opened: fades in once (its generation, the fade).
     pub fresh: Option<(u64, Duration)>,
-    /// The model select was clicked (window px of its bottom left).
+    /// The model select was clicked (the picker opens at the select's anchor).
     pub on_model: Option<Click>,
     /// The problem's (or a paused run's) Fix was clicked.
     pub on_fix: Option<Click>,
@@ -145,7 +145,7 @@ pub fn model_glyph(logo: Option<&'static str>, size: f32, color: Hsla) -> AnyEle
 }
 
 /// The node's model select as cards draw it (also the inspector's look).
-fn model_chip(selector: &str, z: f32, t: &Tokens, on_model: Option<&Click>) -> Stateful<Div> {
+fn model_chip(node: &str, selector: &str, z: f32, t: &Tokens, on_model: Option<&Click>) -> Stateful<Div> {
     let (name, logo) = super::models::label(selector);
     let mut chip = h_flex()
         .id("model")
@@ -160,7 +160,7 @@ fn model_chip(selector: &str, z: f32, t: &Tokens, on_model: Option<&Click>) -> S
         .child(div().flex_1().min_w_0().truncate().text_size(px(11.5 * z)).text_color(t.text).child(name))
         .child(Icon::new(IconName::ChevronDown).size(px(14. * z)).text_color(t.text_secondary));
     if let Some(on_model) = on_model.cloned() {
-        chip = chip.cursor_pointer().on_mouse_down(MouseButton::Left, move |event, window, cx| {
+        chip = chip.relative().child(crate::ai::picker::anchor(super::card_model_key(node))).cursor_pointer().on_mouse_down(MouseButton::Left, move |event, window, cx| {
             cx.stop_propagation();
             on_model(event.position, window, cx);
         });
@@ -198,7 +198,7 @@ fn line_element(line: &Line, inner: f32, z: f32, t: &Tokens, view: &CardView) ->
                 .w_full()
                 .h(height)
                 .gap(px(6. * z))
-                .child(model_chip(selector, z, t, view.on_model.as_ref()))
+                .child(model_chip(view.node.id.as_str(), selector, z, t, view.on_model.as_ref()))
                 .children(fix.map(|fix| {
                     div()
                         .id("fix")
@@ -226,7 +226,7 @@ fn line_element(line: &Line, inner: f32, z: f32, t: &Tokens, view: &CardView) ->
             .h(height)
             .gap(px(8. * z))
             .child(div().flex_none().text_size(px(11. * z)).text_color(t.text_muted).child("Lead"))
-            .child(model_chip(selector, z, t, view.on_model.as_ref()))
+            .child(model_chip(view.node.id.as_str(), selector, z, t, view.on_model.as_ref()))
             .into_any_element(),
         Line::Tools(chips) => h_flex()
             .w_full()
@@ -439,7 +439,7 @@ pub fn render(view: CardView, t: &Tokens) -> AnyElement {
     // Head: icon, title, tag, a run's state (a trigger just starts it: none).
     let state_icon = match state.filter(|_| !view.node.kind.is_trigger()) {
         Some(NodeState::Done) => Some(Icon::new(IconName::CircleCheck).flex_none().size(px(14. * z)).text_color(f.done).into_any_element()),
-        Some(NodeState::Running) => Some(Icon::new(IconName::LoaderCircle).flex_none().size(px(14. * z)).text_color(f.running).into_any_element()),
+        Some(NodeState::Running) => Some(crate::kit::spinner(14. * z, f.running).into_any_element()),
         Some(NodeState::Failed(_)) => Some(Icon::new(IconName::TriangleAlert).flex_none().size(px(14. * z)).text_color(f.failed).into_any_element()),
         Some(NodeState::NeedsYou | NodeState::Waiting) => Some(Icon::new(IconName::Clock).flex_none().size(px(14. * z)).text_color(t.yellow).into_any_element()),
         _ => None,

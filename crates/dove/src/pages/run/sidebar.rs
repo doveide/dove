@@ -18,7 +18,7 @@ use super::{
     program::{self, Phase as ProgramPhase},
 };
 use crate::{
-    kit::{Btn, Control as _, MenuItem, Role, role_icon, skeleton},
+    kit::{Btn, Control as _, MenuItem, Role, role_icon, skeleton, spinner},
     panes::{
         build,
         debug::{
@@ -152,7 +152,7 @@ impl RunPage {
         let install = if installing {
             h_flex()
                 .gap(px(6.))
-                .child(spinner("adapter-installing", 13., t.text_secondary, cx))
+                .child(spinner(13., t.text_secondary))
                 .child(div().text_size(px(12.)).text_color(t.text_secondary).child(format!("Installing {name}…")))
                 .into_any_element()
         } else {
@@ -521,7 +521,7 @@ impl RunPage {
                 .cursor_pointer()
                 .hover(|style| style.bg(t.veil(0x0a)))
                 .child(if running {
-                    spinner(("run-task-spin", job as usize), 15., t.text_secondary, cx).into_any_element()
+                    spinner(15., t.text_secondary).into_any_element()
                 } else {
                     Icon::new(IconName::Play).size(px(15.)).text_color(t.text_secondary).into_any_element()
                 })
@@ -562,7 +562,7 @@ impl RunPage {
                 .cursor_pointer()
                 .hover(|style| style.bg(t.veil(0x0a)))
                 .child(if running {
-                    spinner(("run-more-task-spin", ix), 15., t.text_secondary, cx).into_any_element()
+                    spinner(15., t.text_secondary).into_any_element()
                 } else {
                     Icon::new(IconName::Play).size(px(15.)).text_color(t.text_secondary).into_any_element()
                 })
@@ -806,7 +806,7 @@ impl RunPage {
                         h_flex()
                             .w_full()
                             .gap(px(6.))
-                            .child(spinner("tests-finding", 13., t.text_secondary, cx))
+                            .child(spinner(13., t.text_secondary))
                             .child(div().text_size(px(12.)).text_color(t.text_secondary).child(label))
                             .child(div().flex_1())
                             .children(detail.map(|detail| div().text_size(px(11.5)).text_color(t.text_muted).child(detail))),
@@ -1051,7 +1051,7 @@ impl RunPage {
             .cursor_pointer()
             .when(selected, |this| this.bg(with_alpha(t.blue, 0x24)))
             .when(!selected, |this| this.hover(|style| style.bg(t.veil(0x0d))))
-            .child(status_icon(("test-state", ix), state, t, cx))
+            .child(status_icon(state, t))
             .child(div().truncate().when(hovered, |this| this.flex_shrink_0()).text_size(px(12.5)).text_color(t.text).child(name))
             .child(div().flex_1())
             .children(trailing.map(|trailing| div().flex_none().pr(px(4.)).child(trailing)))
@@ -1440,7 +1440,7 @@ fn render_card(card: Card, t: &Tokens) -> AnyElement {
         CardIcon::Bug => Icon::new(IconName::Bug).size(px(15.)).text_color(card.tone).into_any_element(),
         CardIcon::Dot(color) => div().flex_none().size(px(8.)).rounded_full().bg(color).into_any_element(),
         CardIcon::Alert => Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(card.tone).into_any_element(),
-        CardIcon::Spinner => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_muted).into_any_element(),
+        CardIcon::Spinner => spinner(13., t.text_muted).into_any_element(),
     };
     let has_actions = !card.actions.is_empty();
     v_flex()
@@ -1534,25 +1534,12 @@ pub(crate) fn progress_bar(fraction: f32, height: f32, t: &Tokens) -> Div {
         .child(div().h_full().rounded(px(2.)).bg(t.blue).w(relative(fraction.clamp(0., 1.))))
 }
 
-/// A turning loader icon.
-pub(crate) fn spinner(id: impl Into<ElementId>, size: f32, color: Hsla, cx: &App) -> AnyElement {
-    let icon = Icon::new(IconName::LoaderCircle).size(px(size)).text_color(color);
-    let period = crate::motion::duration(std::time::Duration::from_millis(900), cx);
-    if period.is_zero() {
-        return div().flex_none().child(icon).into_any_element();
-    }
-    div()
-        .flex_none()
-        .child(icon.with_animation(id, Animation::new(period).repeat(), |icon, delta| icon.rotate(radians(delta * std::f32::consts::TAU))))
-        .into_any_element()
-}
-
 /// A test's state as its row's icon.
-fn status_icon(id: impl Into<ElementId>, state: State, t: &Tokens, cx: &App) -> AnyElement {
+fn status_icon(state: State, t: &Tokens) -> AnyElement {
     let (icon, color, size) = match state {
         State::Passed => (IconName::CircleCheck, t.green, 12.),
         State::Failed => (IconName::TriangleAlert, t.red, 12.),
-        State::Running => return spinner(id, 13., t.text_secondary, cx),
+        State::Running => return spinner(13., t.text_secondary).into_any_element(),
         State::Queued => (IconName::CircleDashed, t.text_muted, 12.),
         State::Skipped => (IconName::CircleDashed, t.text_faint, 12.),
         State::NotRun => (IconName::Circle, t.text_faint, 12.),

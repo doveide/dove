@@ -805,7 +805,8 @@ impl ListState {
         let state = &mut *self.0.borrow_mut();
         state.wheel.cancel();
         let before = state.logical_scroll_top();
-        state.scroll(&before, height, delta, view, window, cx);
+        let from = state.shown_scroll_top(height);
+        state.scroll(&from, height, delta, view, window, cx);
         state.logical_scroll_top() != before
     }
 
@@ -1032,9 +1033,30 @@ impl StateInner {
             .last_layout_bounds
             .map_or(px(0.), |bounds| bounds.size.height);
         let step = self.wheel.step(cx.background_executor().now());
-        self.scroll(&scroll_top, height, step, current_view, window, cx);
+        let from = self.shown_scroll_top(height);
+        self.scroll(&from, height, step, current_view, window, cx);
         self.wheel_at = self.logical_scroll_top();
         self.wheel.is_active()
+    }
+
+    // dove patch: the top of what a viewport `height` tall shows, as an
+    // offset `scroll` moves from. A bottom-aligned list resting at its end
+    // (no anchor, or one past its last item) has a logical top past the
+    // last item: moving from there clamped every wheel step shorter than
+    // the viewport back to the end, so a wheel turned up from the end of a
+    // chat never moved it.
+    fn shown_scroll_top(&self, height: Pixels) -> ListOffset {
+        let padding = self.last_padding.unwrap_or_default();
+        let scroll_max =
+            (self.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let top = self.scroll_top(&self.logical_scroll_top()).min(scroll_max);
+        let (start, ..) = self
+            .items
+            .find::<ListItemSummary, _>((), &Height(top), Bias::Right);
+        ListOffset {
+            item_ix: start.count,
+            offset_in_item: top - start.height,
+        }
     }
 
     fn logical_scroll_top(&self) -> ListOffset {

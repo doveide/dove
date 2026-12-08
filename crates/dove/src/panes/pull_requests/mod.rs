@@ -506,7 +506,7 @@ impl PullRequestsPanel {
             .items_center()
             .justify_center()
             .gap(px(8.))
-            .child(Icon::new(icon).size(px(22.)).text_color(t.text_muted))
+            .child(crate::kit::icon_or_spinner(icon, 22., t.text_muted))
             .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(title))
             .children(detail.map(|detail| div().max_w(px(420.)).text_center().text_size(px(12.5)).text_color(t.text_muted).child(detail)))
             .children(fix.map(|(label, status)| {

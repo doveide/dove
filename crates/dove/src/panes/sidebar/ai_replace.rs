@@ -17,9 +17,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::Deserialize;
 
-use super::parts::spinner;
 use crate::{
-    kit::{Btn, Control as _},
+    kit::{Btn, Control as _, spinner},
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -227,7 +226,7 @@ impl Render for AiReplace {
                 .child(Btn::new("ai-replace-pick", "Pick matches").small().primary().kbd("Enter").on_click(cx.listener(|this, _, _, cx| this.pick(cx)))),
             State::Picking { .. } => h_flex()
                 .gap(px(8.))
-                .child(spinner("ai-replace-picking", 13., t.purple, cx))
+                .child(spinner(13., t.purple))
                 .child(div().flex_1().text_size(px(11.5)).text_color(t.text_secondary).child("AI is going through the matches"))
                 .child(Btn::new("ai-replace-close", "Close").small().on_click(cx.listener(|_, _, _, cx| cx.emit(AiReplaceEvent::Close)))),
             State::Failed(reason) => h_flex()

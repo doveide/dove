@@ -10,11 +10,11 @@ use dove_os::process::Spawned;
 use serde_json::json;
 
 use super::{
-    BashTool, DEFAULT_TIMEOUT, MAX_TIMEOUT, SessionBash, Shell, ShellKind,
+    BashTool, DEFAULT_TIMEOUT, MAX_TIMEOUT, SPAWN_NOTE, SessionBash, Shell, ShellKind, SpawnNote,
     cd::leading_cd,
     critical::reason,
     decode::Decoder,
-    description, leftovers_notice, module_hint, parse_timeout, path_conversion_hint,
+    description, leftovers_notice, module_hint, parse_timeout, path_conversion_hint, prepare,
     render::{self, FAILED, PASSED},
     shell,
     sink::{LineCounter, Sink, count_lines},
@@ -22,7 +22,7 @@ use super::{
     spawn_notice, timeout_notice,
 };
 use crate::tools::{
-    Scratch, Tool, ToolCx,
+    Scratch, Tool, ToolCx, ToolOutput,
     service::{ServiceTool, Services},
     testing::Harness,
     util,
@@ -40,6 +40,17 @@ fn is_critical(command: &str) -> bool {
 
 fn reason_of(command: &str) -> String {
     reason(command, None).unwrap_or_else(|| panic!("should ask first: {command}"))
+}
+
+/// The result's text without the wall-time notice (`Ran for 1.6 s.`), which
+/// a slow machine adds to the quickest command: what else the result says.
+fn untimed(harness: &Harness, output: &ToolOutput) -> String {
+    let text = harness.text(output);
+    let sections = text.split("\n\n").filter_map(|section| {
+        let (first, rest) = section.split_once('\n').unwrap_or((section, ""));
+        if first.starts_with("Ran for ") && first.ends_with('.') { (!rest.is_empty()).then_some(rest) } else { Some(section) }
+    });
+    sections.collect::<Vec<_>>().join("\n\n")
 }
 
 // --- critical patterns ----------------------------------------------------
@@ -328,7 +339,7 @@ fn leading_cd_runs_the_rest_in_that_directory() {
     harness.write_file("sub/marker.txt", "found the marker\n");
     let output = harness.run(&BashTool, json!({ "command": "cd sub && cat marker.txt" }));
     assert!(!output.is_error, "{}", harness.text(&output));
-    assert_eq!(harness.text(&output), "found the marker");
+    assert_eq!(untimed(&harness, &output), "found the marker");
 
     let output = harness.run(&BashTool, json!({ "command": "cd missing && ls" }));
     assert!(output.is_error);
@@ -341,7 +352,7 @@ fn cwd_must_be_an_existing_directory() {
     harness.write_file("dir/file.txt", "inside\n");
     let command = if is_bash() { "cat file.txt" } else { "Get-Content file.txt" };
     let output = harness.run(&BashTool, json!({ "command": command, "cwd": "dir" }));
-    assert_eq!(harness.text(&output), "inside");
+    assert_eq!(untimed(&harness, &output), "inside");
     let output = harness.run(&BashTool, json!({ "command": "ls", "cwd": "nope" }));
     assert!(output.is_error);
     let text = harness.text(&output);
@@ -363,7 +374,7 @@ fn commands_keep_scratch_files_in_the_sessions_own_folder() {
     let run_in = |command: &str, cwd: Option<&str>| {
         let output = BashTool.run(json!({ "command": command, "cwd": cwd }), &cx);
         assert!(!output.is_error, "{command} in {cwd:?}: {}", harness.text(&output));
-        harness.text(&output)
+        untimed(&harness, &output)
     };
     let run = |command: &str| run_in(command, None);
 
@@ -819,34 +830,53 @@ fn leftovers_notice_counts_and_points_at_service() {
 fn the_spawn_note_is_for_many_short_processes() {
     let spawned = |count, cpu_ms| Spawned { count, cpu: Duration::from_millis(cpu_ms) };
     assert_eq!(
-        spawn_notice(spawned(9512, 60_000), Duration::from_secs(181)).as_deref(),
+        spawn_notice(spawned(9512, 60_000), Duration::from_secs(181), SPAWN_NOTE).as_deref(),
         Some(
             "Spawned 9,512 processes in 181 s (~19 ms each on Windows): do per-item work inside one program (python, node, awk, \
              a single date call with a format loop) instead of starting a program per item."
         )
     );
-    let short = spawn_notice(spawned(250, 2500), Duration::from_millis(5500)).unwrap();
+    let short = spawn_notice(spawned(250, 2500), Duration::from_millis(5500), SPAWN_NOTE).unwrap();
     assert!(short.starts_with("Spawned 250 processes in 5.5 s (~22 ms each"), "{short}");
-    assert_eq!(spawn_notice(spawned(199, 100), Duration::from_secs(4)), None, "too few");
-    assert_eq!(spawn_notice(spawned(600, 400_000), Duration::from_secs(90)), None, "a build: each compiler worked for a while");
+    assert_eq!(spawn_notice(spawned(199, 100), Duration::from_secs(4), SPAWN_NOTE), None, "too few");
+    assert_eq!(spawn_notice(spawned(600, 400_000), Duration::from_secs(90), SPAWN_NOTE), None, "a build: each compiler worked for a while");
 }
 
-/// Git Bash starting a program per loop item trips the note; one program
-/// doesn't. (Only Windows counts what a command started.)
+/// Limits any machine's Git Bash meets: what it starts in a given time, and
+/// the CPU time each program takes, follow the machine's speed (`date` took
+/// ~0.3 s each on a slow arm64 runner). [`SPAWN_NOTE`]'s own limits are
+/// [`the_spawn_note_is_for_many_short_processes`]'s.
+const ANY_MACHINE: SpawnNote = SpawnNote { count: 8, cpu_each: Duration::from_secs(10) };
+
+/// Runs `args` as [`BashTool`] does, noting what the command started at
+/// `note`.
+fn run_noting_spawns(harness: &Harness, args: serde_json::Value, note: SpawnNote) -> ToolOutput {
+    let cx = harness.cx();
+    let mut call = prepare(&args, &cx).unwrap_or_else(|error| panic!("{error}"));
+    call.spawn_note = note;
+    call.run(&cx, None)
+}
+
+/// Git Bash starting a program per loop item trips the note: what it
+/// started is counted; one program doesn't. (Only Windows counts what a
+/// command started.)
 #[test]
 fn a_loop_starting_a_program_per_item_gets_the_spawn_note() {
     if !dove_os::shells::MSYS || !shell().is_git_bash() {
         return;
     }
     let harness = Harness::new();
-    let output = harness.run(&BashTool, json!({ "command": "for i in $(seq 1 150); do d=$(date -u +%s); done; echo looped" }));
+    let command = "for i in $(seq 1 30); do d=$(date -u +%s); done; echo looped";
+    let output = run_noting_spawns(&harness, json!({ "command": command, "timeout": MAX_TIMEOUT }), ANY_MACHINE);
     let text = harness.text(&output);
     assert!(!output.is_error && text.starts_with("looped"), "{text}");
     assert!(text.contains("\nSpawned ") && text.contains("instead of starting a program per item."), "{text}");
-    let output = harness.run(&BashTool, json!({ "command": "date -u +%s" }));
+    let output = run_noting_spawns(&harness, json!({ "command": "date -u +%s" }), ANY_MACHINE);
     assert!(!harness.text(&output).contains("Spawned"), "{}", harness.text(&output));
 }
 
+/// A command stopped at its timeout gets the note too, for what it started
+/// until then.
 #[test]
 fn a_timeout_while_spawning_heavily_says_so() {
     if !dove_os::shells::MSYS || !shell().is_git_bash() {
@@ -854,9 +884,7 @@ fn a_timeout_while_spawning_heavily_says_so() {
     }
     let harness = Harness::new();
     let command = "while true; do for i in 1 2 3 4 5 6 7 8; do date > /dev/null & done; wait; done";
-    // Ten seconds: a busy machine (the rest of the suite) starts a few
-    // dozen programs a second.
-    let output = harness.run(&BashTool, json!({ "command": command, "timeout": 10 }));
+    let output = run_noting_spawns(&harness, json!({ "command": command, "timeout": 10 }), ANY_MACHINE);
     let text = harness.text(&output);
     assert!(text.starts_with("[Stopped at the 10 s timeout]"), "{text}");
     assert!(text.contains("`timeout`") && text.contains("\nSpawned ") && text.contains("per item."), "{text}");
@@ -926,12 +954,12 @@ fn small_output_stays_inline_without_an_artifact() {
     let harness = Harness::new();
     let output = harness.run(&BashTool, json!({ "command": "echo hello" }));
     assert!(!output.is_error);
-    assert_eq!(harness.text(&output), "hello");
+    assert_eq!(untimed(&harness, &output), "hello");
     assert_eq!(output.details.artifact, None);
     assert!(!harness.artifacts.join("bash-call-test.log").exists());
 
     let output = harness.run(&BashTool, json!({ "command": if is_bash() { "true" } else { "$null" } }));
-    assert_eq!(harness.text(&output), "(finished, no output)");
+    assert_eq!(untimed(&harness, &output), "(finished, no output)");
 }
 
 #[test]
@@ -968,7 +996,7 @@ fn split_utf8_reaches_progress_and_body_whole() {
     }
     let harness = Harness::new();
     let output = harness.run(&BashTool, json!({ "command": "printf 'caf\\303'; sleep 0.3; printf '\\251!\\n'" }));
-    assert_eq!(harness.text(&output), "café!");
+    assert_eq!(untimed(&harness, &output), "café!");
     assert_eq!(*harness.progress.lock().unwrap(), "café!\n");
 }
 
@@ -1058,7 +1086,7 @@ fn background_leftovers_are_stopped_and_reported() {
     assert!(text.contains("`service`"));
 
     let output = harness.run(&BashTool, json!({ "command": "echo quiet" }));
-    assert_eq!(harness.text(&output), "quiet");
+    assert_eq!(untimed(&harness, &output), "quiet");
 }
 
 #[test]
@@ -1066,7 +1094,7 @@ fn environment_is_non_interactive() {
     let harness = Harness::new();
     let command = if is_bash() { "echo $GIT_TERMINAL_PROMPT $CI $TERM" } else { "Write-Output \"$env:GIT_TERMINAL_PROMPT $env:CI $env:TERM\"" };
     let output = harness.run(&BashTool, json!({ "command": command }));
-    assert_eq!(harness.text(&output), "0 true dumb");
+    assert_eq!(untimed(&harness, &output), "0 true dumb");
 }
 
 #[test]

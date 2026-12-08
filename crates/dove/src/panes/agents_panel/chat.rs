@@ -6,12 +6,14 @@
 //! as diagrams), a day line where a conversation
 //! picks up again, the Plan card where the work was handed out, the files
 //! a turn changed ("✓ gutter.rs +6 −2 kept"), and folded rows for work:
-//! "› read settings.rs, gutter.rs  6k". An agent's finished work shows in
+//! "› read settings.rs, gutter.rs  6k" and for what the model thought:
+//! "› Thought for 12 s  1k". An agent's finished work shows in
 //! the task's chat with its role's mark; its own chat ("Click an agent in
 //! the plan") shows every row of it, the one running "now".
 //!
 //! While the lead works its steps show live ("✓ Read gutter.rs", "◌
-//! Reading settings.rs 4 s") over a skeleton of the reply to come. A
+//! Writing main.cpp 4 s"), and its thinking as it streams in (its last
+//! lines under "◌ Thinking 6 s"), over a skeleton of the reply to come. A
 //! provider that doesn't answer shows "Can't reach Anthropic" with the
 //! retry's countdown; a message that never left is marked with Retry and
 //! Edit. Near a full context a card offers to compact.
@@ -30,6 +32,7 @@ use dove_agents::{Item, NoticeLevel, Status, ToolCall, ToolKind, ToolStatus};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, Sizable as _, h_flex,
+    scroll::{Scrollbar, ScrollbarMode, ScrollbarThumbStyle},
     text::{TextView, TextViewMotion, TextViewState},
     tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
@@ -72,9 +75,13 @@ pub(super) enum Row {
     /// the runtime handed it over in.
     Said(SharedString),
     Reply { item: usize },
-    /// A folded run of work: tool calls and thinking.
+    /// A folded run of work: its tool calls.
     Work { from: From, range: Range<usize> },
-    /// The lead's steps while it works, over a skeleton of its reply.
+    /// What the model thought in a stretch of work, folded: "› Thought for
+    /// 12 s"; opened, its text. `range` spans its thinking items.
+    Thought { range: Range<usize> },
+    /// The lead's steps while it works, and its thinking as it streams in,
+    /// over a skeleton of its reply.
     Thinking { range: Range<usize> },
     /// The files turn `range` changed.
     Changes { range: Range<usize> },
@@ -168,6 +175,8 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                     let live_run = last_turn && inputs.working && range.end == end;
                     // The runs and your messages among them, in item order.
                     let mut found: Vec<(usize, Row)> = Vec::new();
+                    // The run whose thinking the live row shows.
+                    let mut shown_live: Option<Range<usize>> = None;
                     for run in work_runs(items, range.clone()) {
                         let calls = items[run.clone()].iter().filter_map(|item| match item {
                             Item::Tool(call) => Some(call),
@@ -182,6 +191,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             let waits_on_agents = calls.clone().any(|call| hands_out(call) && matches!(call.status, ToolStatus::Running | ToolStatus::Pending));
                             if !waits_on_agents {
                                 found.push((run.end, Row::Thinking { range: run.clone() }));
+                                shown_live = Some(run.clone());
                             }
                             continue;
                         }
@@ -193,6 +203,16 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             continue;
                         }
                         found.push((run.start, Row::Work { from: From::Shown, range: run.clone() }));
+                    }
+                    // What it thought along the way, folded over the work
+                    // it led to; the live row shows what it thinks now.
+                    let thought: Vec<usize> = range
+                        .clone()
+                        .filter(|ix| !shown_live.as_ref().is_some_and(|live| live.contains(ix)))
+                        .filter(|ix| matches!(&items[*ix], Item::Thinking { text, .. } if !text.trim().is_empty()))
+                        .collect();
+                    if let (Some(first), Some(last)) = (thought.first(), thought.last()) {
+                        found.insert(0, (*first, Row::Thought { range: *first..*last + 1 }));
                     }
                     for ix in range.clone() {
                         if let Item::User { text, .. } = &items[ix] {
@@ -513,14 +533,7 @@ fn work_runs(items: &[Item], range: Range<usize>) -> Vec<Range<usize>> {
 pub(super) fn summary(calls: &[&ToolCall], counts: (usize, usize)) -> String {
     let Some(last) = calls.last() else { return String::new() };
     if matches!(last.status, ToolStatus::Running | ToolStatus::Pending) {
-        return match last.kind {
-            ToolKind::Read => format!("reading {}", subject(last)),
-            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => format!("editing {}", subject(last)),
-            ToolKind::Execute => format!("running {}", subject(last)),
-            ToolKind::Search => format!("searching {}", subject(last)),
-            _ if is_intent(&last.title) => lowercase_first(&last.title),
-            _ => format!("running {}", subject(last)),
-        };
+        return running_label(last);
     }
     if let [only] = calls
         && is_intent(&only.title)
@@ -628,6 +641,9 @@ pub(super) struct CodeBlock {
     /// The fence is still open (the reply is streaming).
     pub open: bool,
     pub diagram: Option<Diagram>,
+    /// How far its lines are scrolled sideways; kept while the block
+    /// streams in.
+    pub scroll: ScrollHandle,
 }
 
 /// A span of a reply: markdown, or a fence with its info string.
@@ -742,6 +758,10 @@ impl Reply {
                         Span::Code { info, code, open } => {
                             let (language, name, lines) = block_label(info, *open);
                             let mermaid = language == "mermaid";
+                            let scroll = match self.segments.get(ix) {
+                                Some(Segment::Code(old)) => old.scroll.clone(),
+                                _ => ScrollHandle::new(),
+                            };
                             Segment::Code(Rc::new(CodeBlock {
                                 name: name.map(SharedString::from),
                                 lines: lines.map(SharedString::from),
@@ -749,6 +769,7 @@ impl Reply {
                                 highlighted: highlight_lines(code, &language, &theme),
                                 open: *open,
                                 diagram: (mermaid && !*open).then(|| Diagram::parse(code)).flatten(),
+                                scroll,
                             }))
                         }
                     };
@@ -836,6 +857,7 @@ impl TaskView {
             Row::Said(text) => said_bubble(text, &t),
             Row::Reply { item } => self.render_reply(ix, item, &t, cx),
             Row::Work { from, range } => self.render_work(from, range, &t, cx),
+            Row::Thought { range } => self.render_thought(range, &t, cx),
             Row::Thinking { range } => self.render_thinking(range, &t, cx),
             Row::Changes { range } => self.render_changes(range, &t, cx),
             Row::Plan => {
@@ -1126,11 +1148,7 @@ impl TaskView {
                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
             );
         let body = if source {
-            v_flex()
-                .w_full()
-                .gap(px(2.))
-                .children(block.highlighted.iter().map(|(text, highlights)| code_line(text, highlights, t)))
-                .into_any_element()
+            code_lines(block, key, t)
         } else {
             crate::diagram::render(diagram, t, cx)
         };
@@ -1235,8 +1253,14 @@ impl TaskView {
             Vec::new()
         };
         let hover = t.veil(0x0d);
+        // Unique per row: each agent's runs count their items from 0, so
+        // two agents' first runs start at the same index.
+        let id = match from {
+            From::Shown => format!("chat-work-{}", range.start),
+            From::Agent(agent) => format!("chat-work-{agent}-{}", range.start),
+        };
         let head = h_flex()
-            .id(("chat-work", range.start + 100_000 * matches!(from, From::Agent(_)) as usize))
+            .id(SharedString::from(id))
             .control(accesskit::Role::Button, label.clone(), t)
             .aria_expanded(open)
             .w_full()
@@ -1272,46 +1296,108 @@ impl TaskView {
             .into_any_element()
     }
 
+    /// What the model thought, folded: "› Thought for 12 s  1k"; opened,
+    /// all of it.
+    fn render_thought(&self, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.shown().read(cx);
+        let (items, times) = (session.items(), session.times());
+        let key = range.start;
+        let open = self.open_thoughts.contains(&key);
+        let texts = items.get(range.clone()).unwrap_or_default().iter().filter_map(|item| match item {
+            Item::Thinking { text, .. } => Some(text.as_str()),
+            _ => None,
+        });
+        let chars: usize = texts.clone().map(str::len).sum();
+        let lines: Vec<SharedString> = if open {
+            texts.flat_map(str::lines).map(str::trim).filter(|line| !line.is_empty()).map(|line| SharedString::from(line.to_string())).collect()
+        } else {
+            Vec::new()
+        };
+        let label = thought_label(items, times, range.clone());
+        let hover = t.veil(0x0d);
+        let head = h_flex()
+            .id(("chat-thought", range.start))
+            .control(accesskit::Role::Button, label.clone(), t)
+            .aria_expanded(open)
+            .w_full()
+            .gap(px(7.))
+            .py(px(6.))
+            .pl(px(8.))
+            .pr(px(9.))
+            .cursor_pointer()
+            .hover(move |this| this.bg(hover))
+            .child(Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(12.)).text_color(t.text_muted))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(label)))
+            .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(format_tokens((chars / 4) as u64))))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_thought(key, cx)));
+        v_flex()
+            .w_full()
+            .rounded(px(7.))
+            .bg(t.veil(0x08))
+            .border_1()
+            .border_color(t.veil(0x0f))
+            .overflow_hidden()
+            .child(head)
+            .when(open, |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .gap(px(6.))
+                        .pb(px(9.))
+                        .pl(px(27.))
+                        .pr(px(12.))
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(t.text_secondary)
+                        .children(lines.into_iter().map(|line| div().child(line))),
+                )
+            })
+            .into_any_element()
+    }
+
     /// The lead's steps while it works ("✓ Read gutter.rs", "◌ Reading
-    /// settings.rs  4 s"), over the skeleton of its reply.
+    /// settings.rs  4 s") and its thinking as it streams in ("◌ Thinking
+    /// 6 s" over its last lines), over the skeleton of its reply until it
+    /// thinks.
     fn render_thinking(&self, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = self.shown().read(cx);
-        let mut steps = Vec::new();
-        for item in &session.items()[range.clone()] {
-            let Item::Tool(call) = item else { continue };
-            if !is_work(call) {
-                continue;
+        let (items, times) = (session.items(), session.times());
+        let now = SystemTime::now();
+        // Only its latest thinking shows here: the run's earlier thinking
+        // is the folded row's once the run is done.
+        let latest = range.clone().rev().find(|ix| matches!(items.get(*ix), Some(Item::Thinking { text, .. }) if !text.trim().is_empty()));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for ix in range.clone() {
+            match items.get(ix) {
+                Some(Item::Tool(call)) if is_work(call) => {
+                    let running = matches!(call.status, ToolStatus::Running | ToolStatus::Pending);
+                    let label = if running { running_label(call) } else { done_label(call) };
+                    let elapsed = running.then(|| session.tool_elapsed(&call.id)).flatten();
+                    rows.push(step_row(call.status, &label, elapsed, t));
+                }
+                Some(Item::Thinking { text, .. }) if Some(ix) == latest => {
+                    // Thinking still, while nothing came after it.
+                    let (status, label, elapsed) = if ix + 1 == items.len() {
+                        let since = times.get(ix).and_then(|at| now.duration_since(*at).ok());
+                        (ToolStatus::Running, "Thinking".to_string(), since)
+                    } else {
+                        (ToolStatus::Done, thought_label(items, times, ix..ix + 1), None)
+                    };
+                    rows.push(step_row(status, &label, elapsed, t));
+                    rows.push(thinking_tail(text, t));
+                }
+                _ => {}
             }
-            let running = matches!(call.status, ToolStatus::Running | ToolStatus::Pending);
-            let label = summary(&[call], (0, 0));
-            let label = if running { label } else { capitalize(&done_label(call)) };
-            let elapsed = running.then(|| session.tool_elapsed(&call.id)).flatten();
-            steps.push((label, call.status, elapsed));
         }
-        let rows = steps.into_iter().map(|(label, status, elapsed)| {
-            let running = matches!(status, ToolStatus::Running | ToolStatus::Pending);
-            h_flex()
-                .gap(px(7.))
-                .child(step_mark(status, t))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(if running { t.text } else { t.text_muted })
-                        .child(SharedString::from(capitalize(&label))),
-                )
-                .children(elapsed.map(|elapsed| {
-                    div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(SharedString::from(format!("{} s", elapsed.as_secs())))
-                }))
-        });
         v_flex()
             .w_full()
             .gap(px(8.))
             .children(rows)
-            .child(div().pt(px(1.)).child(skeleton("chat-skeleton-1", px(280.).into(), 9., t, cx)))
-            .child(skeleton("chat-skeleton-2", px(230.).into(), 9., t, cx))
-            .child(skeleton("chat-skeleton-3", px(160.).into(), 9., t, cx))
+            .when(latest.is_none(), |this| {
+                this.child(div().pt(px(1.)).child(skeleton("chat-skeleton-1", px(280.).into(), 9., t, cx)))
+                    .child(skeleton("chat-skeleton-2", px(230.).into(), 9., t, cx))
+                    .child(skeleton("chat-skeleton-3", px(160.).into(), 9., t, cx))
+            })
             .into_any_element()
     }
 
@@ -1321,6 +1407,8 @@ impl TaskView {
     fn render_changes(&self, range: Range<usize>, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let session = self.session.read(cx);
         let files = crate::changes::edits::turn_changes(session.items(), range.clone(), &[], session.cwd());
+        // Two turns can change the same file: its chip's id names the turn.
+        let turn = range.start;
         let pending: Vec<std::path::PathBuf> =
             crate::changes::sessions::existing(&self.session, cx).map(|set| set.read(cx).pending_in_turn(range, cx)).unwrap_or_default();
         let chips = files.into_iter().map(|file| {
@@ -1329,7 +1417,7 @@ impl TaskView {
             let path = file.path.clone();
             let hover = t.veil(0x12);
             h_flex()
-                .id(SharedString::from(format!("chat-file-{}", file.path.display())))
+                .id(SharedString::from(format!("chat-file-{turn}-{}", file.path.display())))
                 .control(accesskit::Role::Button, format!("Open {name}, {}", if kept { "kept" } else { "to keep" }), t)
                 .flex_none()
                 .gap(px(7.))
@@ -1599,18 +1687,127 @@ impl TaskView {
     }
 }
 
-/// What a finished call did, for the steps list: "Read gutter.rs".
+/// A call's verb, and what it acts on before its arguments name it:
+/// ("writing", "a file") while it runs, ("wrote", "a file") once done.
+/// `None`: the call reads as its own title.
+fn verb(call: &ToolCall, running: bool) -> Option<(&'static str, &'static str)> {
+    let pick = |now: &'static str, done: &'static str| if running { now } else { done };
+    let tool = |name: &str| call.title == name || call.title.strip_prefix(name).is_some_and(|rest| rest.starts_with(": "));
+    Some(match call.kind {
+        ToolKind::Read => (pick("reading", "read"), "a file"),
+        ToolKind::Edit if tool("write") => (pick("writing", "wrote"), "a file"),
+        ToolKind::Edit => (pick("editing", "edited"), "a file"),
+        ToolKind::Delete => (pick("deleting", "deleted"), "a file"),
+        ToolKind::Move => (pick("moving", "moved"), "a file"),
+        ToolKind::Execute => (pick("running", "ran"), "a command"),
+        ToolKind::Search => (pick("searching", "searched"), "the code"),
+        ToolKind::Fetch if is_intent(&call.title) => return None,
+        ToolKind::Fetch if tool("web_search") => (pick("searching", "searched"), "the web"),
+        ToolKind::Fetch => (pick("fetching", "fetched"), "a page"),
+        _ => return None,
+    })
+}
+
+/// Whether a call names nothing yet: its arguments are still streaming,
+/// and its title is only its tool's name ("write").
+fn bare(call: &ToolCall) -> bool {
+    call.diff.is_none() && call.locations.is_empty() && call.title.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+/// What a call is doing while it runs: "writing gutter.rs", "running
+/// cargo check"; "writing a file" while its arguments still stream.
+fn running_label(call: &ToolCall) -> String {
+    match verb(call, true) {
+        Some((verb, what)) if bare(call) => format!("{verb} {what}"),
+        Some((verb, _)) => format!("{verb} {}", subject(call)),
+        None if is_intent(&call.title) => lowercase_first(&call.title),
+        None if bare(call) => format!("using {}", call.title),
+        None => format!("running {}", subject(call)),
+    }
+}
+
+/// What a finished call did, for the steps list: "read gutter.rs".
 fn done_label(call: &ToolCall) -> String {
     if is_intent(&call.title) {
         return call.title.clone();
     }
-    match call.kind {
-        ToolKind::Read => format!("read {}", subject(call)),
-        ToolKind::Edit | ToolKind::Delete | ToolKind::Move => format!("edited {}", subject(call)),
-        ToolKind::Execute => format!("ran {}", subject(call)),
-        ToolKind::Search => format!("searched {}", subject(call)),
-        _ => subject(call),
+    match verb(call, false) {
+        Some((verb, what)) if bare(call) => format!("{verb} {what}"),
+        Some((verb, _)) => format!("{verb} {}", subject(call)),
+        None => subject(call),
     }
+}
+
+/// "Thought for 12 s": how long its thinking took to stream, from each
+/// thinking item to what came after it. A transcript read back has one
+/// time for a whole answer: "Thought".
+pub(super) fn thought_label(items: &[Item], times: &[SystemTime], range: Range<usize>) -> String {
+    let spent: Duration = range
+        .filter(|ix| matches!(items.get(*ix), Some(Item::Thinking { .. })))
+        .filter_map(|ix| times.get(ix + 1)?.duration_since(*times.get(ix)?).ok())
+        .sum();
+    match (spent.as_millis() + 500) / 1000 {
+        0 => "Thought".to_string(),
+        secs @ 1..60 => format!("Thought for {secs} s"),
+        secs if secs % 60 == 0 => format!("Thought for {} min", secs / 60),
+        secs => format!("Thought for {} min {} s", secs / 60, secs % 60),
+    }
+}
+
+/// A live step: its mark, what it does ("Reading settings.rs") and, while
+/// it runs, for how long.
+fn step_row(status: ToolStatus, label: &str, elapsed: Option<Duration>, t: &Tokens) -> AnyElement {
+    let running = matches!(status, ToolStatus::Running | ToolStatus::Pending);
+    h_flex()
+        .gap(px(7.))
+        .child(step_mark(status, t))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .text_color(if running { t.text } else { t.text_muted })
+                .child(SharedString::from(capitalize(label))),
+        )
+        .children(elapsed.map(|elapsed| {
+            div().flex_none().text_size(px(11.5)).text_color(t.text_faint).child(SharedString::from(format!("{} s", elapsed.as_secs())))
+        }))
+        .into_any_element()
+}
+
+/// Thinking as it streams in: its last four lines, the newest at the
+/// bottom. The box grows to four lines and no further, so the chat over
+/// it doesn't jump as more comes.
+fn thinking_tail(text: &str, t: &Tokens) -> AnyElement {
+    const LINE: f32 = 16.5;
+    let lines = last_words(text, 600)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| div().child(SharedString::from(line.to_string())));
+    // Lined up with the steps' labels; what doesn't fit goes over the top.
+    v_flex()
+        .w_full()
+        .max_h(px(4. * LINE))
+        .overflow_hidden()
+        .justify_end()
+        .pl(px(21.))
+        .child(v_flex().flex_none().w_full().text_size(px(11.5)).line_height(px(LINE)).text_color(t.text_muted).children(lines))
+        .into_any_element()
+}
+
+/// About the last `max` bytes of `text`, from a word's start.
+fn last_words(text: &str, max: usize) -> &str {
+    let text = text.trim_end();
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = text.len() - max;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let rest = &text[cut..];
+    rest.find(char::is_whitespace).map_or(rest, |at| rest[at..].trim_start())
 }
 
 fn capitalize(text: &str) -> String {
@@ -1629,11 +1826,7 @@ fn step_mark(status: ToolStatus, t: &Tokens) -> AnyElement {
         ToolStatus::Failed => Icon::new(IconName::X).size(px(13.)).text_color(t.red).into_any_element(),
         // 76810 "thinking": lucide loader-circle, 13px, turning in the AI's
         // purple.
-        ToolStatus::Running | ToolStatus::Pending => gpui_kit::component::spinner::Spinner::new()
-            .icon(Icon::new(IconName::LoaderCircle).size(px(13.)))
-            .xsmall()
-            .color(t.purple)
-            .into_any_element(),
+        ToolStatus::Running | ToolStatus::Pending => crate::kit::spinner(13., t.purple).into_any_element(),
     }
 }
 
@@ -1702,15 +1895,52 @@ fn code_block(block: Rc<CodeBlock>, key: (usize, usize), t: &Tokens) -> AnyEleme
                         .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))),
                 ),
         )
-        .children(block.highlighted.iter().map(|(text, highlights)| code_line(text, highlights, t)))
+        .child(code_lines(&block, key, t))
         .into_any_element()
 }
 
-/// One highlighted line of a code block.
+/// A block's highlighted lines, as wide as the longest: a line wider than
+/// the card scrolls sideways (shift+wheel, a trackpad's sideways swipe, the
+/// thin bar under the lines), while an up/down wheel goes on to the chat.
+fn code_lines(block: &CodeBlock, key: (usize, usize), t: &Tokens) -> AnyElement {
+    let (thumb, hover, active) = (t.veil(0x14), t.veil(0x24), t.veil(0x33));
+    let thumb_style = |bg: Hsla| move |style: ScrollbarThumbStyle| style.bg(bg).width(px(4.)).inset(px(1.)).radius(px(2.));
+    let lines = div()
+        .id(SharedString::from(format!("chat-code-lines-{}-{}", key.0, key.1)))
+        .w_full()
+        .flex()
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .track_scroll(&block.scroll)
+        .child(
+            v_flex()
+                .flex_none()
+                .min_w_full()
+                .gap(px(2.))
+                .children(block.highlighted.iter().map(|(text, highlights)| code_line(text, highlights, t))),
+        );
+    // The bar's 6px lane is the card's bottom padding, 2px under the last
+    // line; it shows only when a line is wider than the card.
+    let bar = div().absolute().left_0().right_0().bottom(px(-8.)).h(px(6.)).child(
+        Scrollbar::horizontal(&block.scroll)
+            .id(SharedString::from(format!("chat-code-bar-{}-{}", key.0, key.1)))
+            .mode(ScrollbarMode::Always)
+            .styles(|styles| {
+                styles
+                    .track(|style| style.width(px(6.)))
+                    .track_hover(|style| style.width(px(6.)))
+                    .track_active(|style| style.width(px(6.)))
+                    .thumb(thumb_style(thumb))
+                    .thumb_hover(thumb_style(hover))
+                    .thumb_active(thumb_style(active))
+            }),
+    );
+    div().relative().w_full().child(lines).child(bar).into_any_element()
+}
+
+/// One highlighted line of a code block, unwrapped.
 fn code_line(text: &SharedString, highlights: &[(Range<usize>, HighlightStyle)], t: &Tokens) -> Div {
     div()
-        .w_full()
-        .overflow_hidden()
         .whitespace_nowrap()
         .font_family(t.mono_font.clone())
         .text_size(px(11.5))
@@ -1765,7 +1995,10 @@ mod tests {
 
     use dove_agents::{Diff, Item, ItemId, PlanEntry, PlanStatus, ToolCall, ToolKind, ToolStatus};
 
-    use super::{Diagram, From, Inputs, Row, Span, block_label, build, fence_label, format_tokens, is_intent, retry_delay, said_in, spans, split_quote, summary, without_selection, work_runs};
+    use super::{
+        Diagram, From, Inputs, Row, Span, block_label, build, done_label, fence_label, format_tokens, is_intent, last_words, retry_delay, running_label,
+        said_in, spans, split_quote, summary, thought_label, without_selection, work_runs,
+    };
 
     fn call(kind: ToolKind, title: &str, path: Option<&str>, status: ToolStatus) -> ToolCall {
         ToolCall {
@@ -1828,6 +2061,86 @@ mod tests {
         assert_eq!(summary(&[&check, &editing], (0, 0)), "editing gutter.rs");
         let intent = call(ToolKind::Execute, "Built a 48k-file test repo", None, ToolStatus::Done);
         assert_eq!(summary(&[&intent], (0, 0)), "built a 48k-file test repo");
+    }
+
+    #[test]
+    fn a_call_still_streaming_says_what_it_will_do() {
+        // Its arguments haven't named anything yet: its title is its tool's.
+        let write = call(ToolKind::Edit, "write", None, ToolStatus::Pending);
+        assert_eq!(running_label(&write), "writing a file");
+        assert_eq!(summary(&[&write], (0, 0)), "writing a file");
+        // Its path has streamed: the file it writes.
+        let named = call(ToolKind::Edit, "write: src/core/Window.h", Some("src/core/Window.h"), ToolStatus::Pending);
+        assert_eq!(running_label(&named), "writing Window.h");
+        assert_eq!(done_label(&call(ToolKind::Edit, "write: a.h", Some("a.h"), ToolStatus::Done)), "wrote a.h");
+        assert_eq!(running_label(&call(ToolKind::Edit, "edit: a.h", Some("a.h"), ToolStatus::Running)), "editing a.h");
+        assert_eq!(running_label(&call(ToolKind::Execute, "bash", None, ToolStatus::Pending)), "running a command");
+        assert_eq!(running_label(&call(ToolKind::Read, "read", None, ToolStatus::Pending)), "reading a file");
+        assert_eq!(running_label(&call(ToolKind::Fetch, "web_search", None, ToolStatus::Pending)), "searching the web");
+        assert_eq!(running_label(&call(ToolKind::Other, "browser", None, ToolStatus::Pending)), "using browser");
+        // The model's own words stay its words.
+        assert_eq!(running_label(&call(ToolKind::Fetch, "Look up the D3D11 docs", None, ToolStatus::Running)), "look up the D3D11 docs");
+    }
+
+    #[test]
+    fn thinking_says_how_long_it_took_and_streams_its_last_words() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let think = Item::Thinking { id: "t".into(), text: "hmm".into() };
+        let read = Item::Tool(call(ToolKind::Read, "read: a.rs", Some("a.rs"), ToolStatus::Done));
+        let items = [think.clone(), read.clone(), think, read];
+        assert_eq!(thought_label(&items, &[at(0), at(12), at(12), at(15)], 0..1), "Thought for 12 s");
+        assert_eq!(thought_label(&items, &[at(0), at(12), at(12), at(15)], 0..3), "Thought for 15 s");
+        assert_eq!(thought_label(&items, &[at(0), at(75), at(75), at(75)], 0..1), "Thought for 1 min 15 s");
+        // Read back, a whole answer has one time.
+        assert_eq!(thought_label(&items, &[at(0), at(0), at(0), at(0)], 0..3), "Thought");
+        // Thinking still streaming: no time yet.
+        assert_eq!(thought_label(&items[..1], &[at(0)], 0..1), "Thought");
+        assert_eq!(last_words("one two three", 100), "one two three");
+        assert_eq!(last_words("one two three  ", 8), "three");
+        assert_eq!(last_words("aé b", 3), "b");
+    }
+
+    #[test]
+    fn what_it_thought_folds_over_the_work_it_led_to() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs);
+        let user = Item::User { id: "u".into(), text: "go".into(), attachments: Vec::new() };
+        let think = |text: &str| Item::Thinking { id: "t".into(), text: text.into() };
+        let say = |text: &str| Item::Assistant { id: "a".into(), text: text.into() };
+        let read = Item::Tool(call(ToolKind::Read, "read: a.rs", Some("a.rs"), ToolStatus::Done));
+        let times = [at(0), at(1), at(2), at(3), at(4), at(5)];
+        let rows = |items: &[Item], working: bool| {
+            build(&Inputs {
+                items,
+                times: &times[..items.len()],
+                working,
+                task: true,
+                agents: Vec::new(),
+                context: 0.1,
+                rewound_from: None,
+                brief: None,
+                said: &[],
+                now: at(20),
+            })
+        };
+        let you = Row::User { item: 0, user: 0 };
+        // Done: its thinking is a row of its own, over the reads it led to;
+        // thinking alone before the reply too.
+        assert_eq!(
+            rows(&[user.clone(), think("look first"), read.clone(), think("now answer"), say("Done")], false),
+            [you.clone(), Row::Thought { range: 1..4 }, Row::Work { from: From::Shown, range: 1..4 }, Row::Reply { item: 4 }]
+        );
+        assert_eq!(rows(&[user.clone(), think("easy"), say("Done")], false), [you.clone(), Row::Thought { range: 1..2 }, Row::Reply { item: 2 }]);
+        // Blank thinking is nothing to read.
+        assert_eq!(rows(&[user.clone(), think(" "), say("Done")], false), [you.clone(), Row::Reply { item: 2 }]);
+        // Thinking now: the live row shows it, not a folded one.
+        assert_eq!(rows(&[user.clone(), think("hmm")], true), [you.clone(), Row::Thinking { range: 1..2 }]);
+        // On to an edit: what it thought over the reads folds, the edit's
+        // run is live.
+        let editing = Item::Tool(call(ToolKind::Edit, "write", None, ToolStatus::Pending));
+        assert_eq!(
+            rows(&[user, think("look first"), read, editing], true),
+            [you, Row::Thought { range: 1..2 }, Row::Work { from: From::Shown, range: 1..3 }, Row::Thinking { range: 3..4 }]
+        );
     }
 
     #[test]

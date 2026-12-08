@@ -645,7 +645,7 @@ fn timed_out_card(session: &Entity<AgentSession>, id: &Arc<str>, info: &AskInfo,
                     let session = session.clone();
                     move |_, window, cx| {
                         if let Some(flow) = session.read(cx).flow() {
-                            super::open_flow(dove_flow::FlowId::new(flow.id.to_string()), window, cx);
+                            super::open_flow(dove_flow::FlowId::new(flow.id.to_string()), flow.flow.as_deref().cloned(), window, cx);
                         }
                     }
                 }))

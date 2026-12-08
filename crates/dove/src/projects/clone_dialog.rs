@@ -367,7 +367,7 @@ impl CloneDialog {
                         .flex()
                         .items_center()
                         .gap(px(7.))
-                        .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_muted))
+                        .child(crate::kit::spinner(13., t.text_muted))
                         .child(div().text_size(px(12.)).text_color(t.text_muted).child("Looking the repo up…"))
                         .into_any_element(),
                 );

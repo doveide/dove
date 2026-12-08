@@ -1,6 +1,6 @@
 //! The pieces of Settings › AI and models, Agents and Tools and MCP servers
 //! that the row kit doesn't have: model selects that open the
-//! [`ModelPicker`], the starred models, the permission section's header,
+//! [`picker`], the starred models, the permission section's header,
 //! "Always asks", and the team's rows (each role's model and its
 //! definition, roles of your own, Add a role). Spending moved to Settings ›
 //! Spending ([`crate::spending`]).
@@ -17,12 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
-use super::{
-    budget::money,
-    dialog::{self, Dialog},
-    models,
-    picker::{ModelPicker, ModelPickerEvent},
-};
+use super::{budget::money, models, picker};
 use crate::{
     actions::ShowCodeView,
     panes::PaneDeps,
@@ -220,67 +215,11 @@ impl Job {
     }
 }
 
-/// The open model picker: which select opened it.
-#[derive(Default)]
-struct OpenPicker {
-    key: Option<SharedString>,
-    picker: Option<Entity<ModelPicker>>,
-    _events: Option<Subscription>,
-}
-
-impl Global for OpenPicker {}
-
-/// Whether a model select's picker is open.
-pub fn picker_open(cx: &App) -> bool {
-    cx.try_global::<OpenPicker>().is_some_and(|open| open.key.is_some())
-}
-
-/// Close the open model picker; `false` when none was.
-pub fn close_open_picker(cx: &mut App) -> bool {
-    let open = cx.try_global::<OpenPicker>().is_some_and(|open| open.key.is_some());
-    if open {
-        close_picker(cx);
+impl Job {
+    /// Whether its model runs agents (the Tools filter starts on).
+    fn runs_agents(&self) -> bool {
+        !matches!(self, Job::Setting(_))
     }
-    open
-}
-
-fn close_picker(cx: &mut App) {
-    cx.set_global(OpenPicker::default());
-    cx.refresh_windows();
-}
-
-fn open_picker(key: SharedString, job: Job, window: &mut Window, cx: &mut App) {
-    if cx.try_global::<OpenPicker>().is_some_and(|open| open.key.as_ref() == Some(&key)) {
-        close_picker(cx);
-        return;
-    }
-    let current = job.current(cx);
-    let picker = cx.new(|cx| ModelPicker::new(current, None, window, cx));
-    let here = window.window_handle();
-    // The dialog opens over the picker's window, once this event is done.
-    let open_dialog = move |step: Dialog, cx: &mut App| {
-        cx.defer(move |cx| {
-            let _ = here.update(cx, |_, window, cx| dialog::open(step, window, cx));
-        })
-    };
-    let events = cx.subscribe(&picker, move |_, event: &ModelPickerEvent, cx| match event {
-        ModelPickerEvent::Picked(model) => {
-            job.apply(model.clone(), cx);
-            close_picker(cx);
-        }
-        ModelPickerEvent::AddProvider => {
-            close_picker(cx);
-            open_dialog(Dialog::catalog(), cx);
-        }
-        ModelPickerEvent::Connect(provider) => {
-            close_picker(cx);
-            open_dialog(Dialog::connect(provider.clone()), cx);
-        }
-        ModelPickerEvent::Dismissed => close_picker(cx),
-        ModelPickerEvent::Effort(_) => {}
-    });
-    cx.set_global(OpenPicker { key: Some(key), picker: Some(picker), _events: Some(events) });
-    cx.refresh_windows();
 }
 
 /// A model select: the model's logo, name and provider, and a chevron;
@@ -291,10 +230,17 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
     let t = tokens(cx);
     let current = job.current(cx);
     let choice = current.as_deref().and_then(|id| models::choice(id, cx));
-    let open = cx.try_global::<OpenPicker>().filter(|open| open.key.as_ref() == Some(&key)).and_then(|open| open.picker.clone());
+    let open = picker::is_open(&format!("model-{key}"), cx);
     let face_key = key.clone();
-    let face = div()
+    let label: SharedString = match &choice {
+        Some(choice) => format!("Model: {}, {}", choice.name, choice.group).into(),
+        None => "Model: choose one".into(),
+    };
+    div()
         .id(ElementId::Name(format!("model-{key}").into()))
+        .role(accesskit::Role::ComboBox)
+        .aria_label(label)
+        .relative()
         .flex()
         // Narrower than its words (a popover's row): the provider gives way
         // first, then the name, both ending in "…".
@@ -307,7 +253,7 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
         .rounded(px(6.))
         .bg(t.veil(0x0f))
         .border_1()
-        .border_color(if open.is_some() { t.blue } else { t.veil(0x1a) })
+        .border_color(if open { t.blue } else { t.veil(0x1a) })
         .cursor_pointer()
         .hover(|this| this.bg(t.veil(0x14)))
         .map(|this| match &choice {
@@ -326,19 +272,19 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
                             .child(choice.group.clone()),
                     )
                 }),
-            None => this.child(div().min_w_0().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(match current {
+            None => this.child(div().min_w_0().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(match current.clone() {
                 Some(selector) => SharedString::from(selector.to_string()),
                 None => "Choose a model".into(),
             })),
         })
         .child(div().flex_none().child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted)))
-        .on_click(move |_, window, cx| open_picker(face_key.clone(), job.clone(), window, cx));
-    div()
-        .relative()
-        .flex()
-        .min_w_0()
-        .child(face)
-        .when_some(open, |this, picker| this.child(crate::pages::settings::kit::drop_down(picker)))
+        .child(picker::anchor(format!("model-{key}")))
+        .on_click(move |_, window, cx| {
+            let request = picker::Request::new(format!("model-{face_key}"), job.current(cx));
+            let request = if job.runs_agents() { request.tools() } else { request };
+            let job = job.clone();
+            request.open(window, cx, move |model, _, _, cx| job.apply(model, cx));
+        })
         .into_any_element()
 }
 

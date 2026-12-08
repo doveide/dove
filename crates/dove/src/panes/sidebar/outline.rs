@@ -27,9 +27,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use gpui_kit::component::{h_flex, v_flex};
 
-use super::parts::{ask_footer, centred_state, primary_button, progress_bar, skeleton_row, spinner, state_button};
+use super::parts::{ask_footer, centred_state, primary_button, progress_bar, skeleton_row, state_button};
 use crate::{
-    kit::{Control as _, Menu, MenuEvent, MenuItem, Role, role_icon},
+    kit::{Control as _, Menu, MenuEvent, MenuItem, Role, role_icon, spinner},
     lsp::{
         OutlineSymbol, ServerNow, ServerStatus,
         installs::{self, Job},
@@ -997,7 +997,7 @@ impl OutlineView {
                     v_flex()
                         .child(
                             centred_state(
-                                spinner("outline-starting", 13., t.text_secondary, cx),
+                                spinner(13., t.text_secondary).into_any_element(),
                                 format!("Starting {}", now.name),
                                 starting_text(self.start_times.get(&start_key(now.name, self.deps.project.read(cx).root())).copied()),
                                 below,
@@ -1071,7 +1071,7 @@ impl OutlineView {
         };
         let state = match job {
             Some(Ok((verb, message, fraction))) => centred_state(
-                spinner("outline-installing", 13., t.text_secondary, cx),
+                spinner(13., t.text_secondary).into_any_element(),
                 format!("{verb} {name}"),
                 "The outline appears once it has started.",
                 vec![

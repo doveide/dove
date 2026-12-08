@@ -38,7 +38,7 @@ use gpui_kit::*;
 use super::{
     CodeRef,
     chat::{self, From, Inputs, Reply, Row},
-    model_menu::{ContextCard, ModelMenu, ModelMenuEvent},
+    model_menu::{ContextCard, chat_picker},
     symbol_picker::{SymbolPicker, SymbolPickerEvent},
 };
 use crate::{
@@ -120,6 +120,8 @@ pub struct TaskView {
     pub(super) rows: Vec<Row>,
     pub(super) replies: HashMap<usize, Reply>,
     pub(super) open_work: HashSet<(From, usize)>,
+    /// The folded thinking rows opened, by their first thinking item.
+    pub(super) open_thoughts: HashSet<usize>,
     /// Mermaid blocks showing their source instead of the diagram, by reply
     /// item and segment.
     pub(super) diagram_source: HashSet<(usize, usize)>,
@@ -149,7 +151,6 @@ pub struct TaskView {
     pub(super) bar_height: Rc<Cell<Pixels>>,
     menu: Option<(Entity<Menu>, Subscription)>,
     symbol_picker: Option<(Entity<SymbolPicker>, Subscription)>,
-    model_menu: Option<(Entity<ModelMenu>, Subscription)>,
     context_card: bool,
     /// Text to send once the rewind it waits for has landed.
     queued: Option<(String, Vec<Attachment>)>,
@@ -205,6 +206,7 @@ impl TaskView {
             rows: Vec::new(),
             replies: HashMap::new(),
             open_work: HashSet::new(),
+            open_thoughts: HashSet::new(),
             diagram_source: HashSet::new(),
             hovered: None,
             editing: None,
@@ -223,7 +225,6 @@ impl TaskView {
             reveal_row: Rc::default(),
             bar_height: Rc::default(),
             menu: None,
-            model_menu: None,
             symbol_picker: None,
             context_card: false,
             queued: None,
@@ -289,6 +290,7 @@ impl TaskView {
         }));
         self.replies.clear();
         self.open_work.clear();
+        self.open_thoughts.clear();
         self.diagram_source.clear();
         self.rebuild(cx);
         self.list.scroll_to(ListOffset { item_ix: self.rows.len(), offset_in_item: px(0.) });
@@ -319,6 +321,7 @@ impl TaskView {
         }
         self.replies.clear();
         self.open_work.clear();
+        self.open_thoughts.clear();
         self.diagram_source.clear();
         self.hovered = None;
         self.rebuild(cx);
@@ -456,9 +459,12 @@ impl TaskView {
                 }
             }
         }
-        // The last row may have changed its height (a reply that streams).
-        if let Some(last) = self.rows.len().checked_sub(1) {
-            self.list.remeasure_items(last..last + 1);
+        // The last row may have changed its height (a reply that streams),
+        // and so may the live row (thinking that streams, with the compact
+        // card under it).
+        let live = self.rows.iter().rposition(|row| matches!(row, Row::Thinking { .. }));
+        for at in [self.rows.len().checked_sub(1), live].into_iter().flatten() {
+            self.list.remeasure_items(at..at + 1);
         }
     }
 
@@ -606,6 +612,16 @@ impl TaskView {
             self.open_work.insert(key);
         }
         if let Some(row) = self.rows.iter().position(|row| matches!(row, Row::Work { from, range } if (*from, range.start) == key)) {
+            self.list.remeasure_items(row..row + 1);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_thought(&mut self, key: usize, cx: &mut Context<Self>) {
+        if !self.open_thoughts.remove(&key) {
+            self.open_thoughts.insert(key);
+        }
+        if let Some(row) = self.rows.iter().position(|row| matches!(row, Row::Thought { range } if range.start == key)) {
             self.list.remeasure_items(row..row + 1);
         }
         cx.notify();
@@ -1095,35 +1111,22 @@ impl TaskView {
     }
 
     pub(super) fn open_model_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.model_menu.take().is_some() {
-            cx.notify();
-            return;
-        }
         let current = self.session.read(cx).models().0.clone().or_else(|| tasks::default_model(cx));
         let effort = self.session.read(cx).effort().and_then(|effort| effort.level.clone());
         let anchor = self.composer.read(cx).model_anchor();
-        let menu = cx.new(|cx| ModelMenu::new(current, effort, anchor, window, cx));
-        let subscription = cx.subscribe_in(&menu, window, |this, _, event: &ModelMenuEvent, window, cx| {
-            match event {
-                ModelMenuEvent::Picked(id) => {
-                    let id = id.clone();
-                    this.session.update(cx, |session, cx| session.set_model(id, cx));
-                    this.model_menu = None;
-                    this.sync_composer(cx);
-                }
-                ModelMenuEvent::Effort(level) => {
-                    let level = level.clone();
-                    this.session.update(cx, |session, cx| {
-                        session.command(dove_agents::Command::SetThinking { level }, cx);
-                    });
-                }
-                ModelMenuEvent::Dismissed => this.model_menu = None,
-            }
-            this.focus_composer(window, cx);
-            cx.notify();
+        let session = self.session.clone();
+        let set_effort = move |level, _: &mut Window, cx: &mut App| {
+            session.update(cx, |session, cx| session.command(dove_agents::Command::SetThinking { level: Some(level) }, cx));
+        };
+        let this = cx.weak_entity();
+        chat_picker(format!("task-model-{}", cx.entity_id()), current, effort, anchor, set_effort).open(window, cx, move |model, _, window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.session.update(cx, |session, cx| session.set_model(model, cx));
+                this.sync_composer(cx);
+                this.focus_composer(window, cx);
+                cx.notify();
+            });
         });
-        self.model_menu = Some((menu, subscription));
-        cx.notify();
     }
 
     pub(super) fn redraw_in(&self, after: Duration, cx: &mut Context<Self>) {
@@ -1646,7 +1649,6 @@ impl Render for TaskView {
             .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &t, cx) } else { None })
             .children((self.host != Host::Transcript).then(|| div().flex_none().w_full().px(px(10.)).pb(px(10.)).child(self.composer.clone())))
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
-            .children(self.model_menu.as_ref().map(|(menu, _)| deferred(menu.clone()).with_priority(2)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
             .children(card)
             .when(takes_drops, |view| view.child(drop_target(&t)))

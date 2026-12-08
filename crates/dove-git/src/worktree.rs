@@ -1,0 +1,178 @@
+//! Worktrees dove makes of a project for its own work: an isolated agent's
+//! copy, a flow's try. Several are made and removed at once, in the same
+//! repository, while git commands of agents and of the user run in it.
+
+use std::{
+    fs,
+    path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
+
+use anyhow::Result;
+
+use crate::cli::git;
+
+/// No hooks run for a worktree dove makes for itself (its checkout, its
+/// bookkeeping commits): they are the user's, for their own checkouts.
+pub const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=.flock-no-hooks"];
+
+/// A commit dove makes in a worktree of its own runs no automatic
+/// maintenance (`git maintenance run --auto`, or `git gc --auto` before git
+/// 2.29): its worktree pruning would remove the entry of a worktree being
+/// added ([`add_detached`]), and a batch of agents commits in their copies
+/// while the next copies are added.
+pub const NO_MAINTENANCE: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+/// How often [`add_detached`] tries.
+const ADD_ATTEMPTS: usize = 3;
+
+/// `git worktree add` and `remove` read and rewrite `.git/worktrees`
+/// without a lock of their own: run together, one finds another's half-made
+/// entry and gives up ("failed to read .git/worktrees/…"). In this process
+/// they run one at a time; checking the files out, the slow part, does not
+/// wait for them.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn one_at_a_time() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A worktree of `revision` of `root` at `copy`, detached, with its files
+/// checked out or not (`checkout`), and no hooks run.
+///
+/// Git makes the worktree's entry in `.git/worktrees` and only then locks
+/// it; a `git worktree prune` run in that instant takes the entry for an
+/// abandoned one and removes it, and the add fails ("could not open
+/// '.git/worktrees/<name>/locked' for writing"). Git runs that prune by
+/// itself, as automatic maintenance after a commit (an agent's in its copy,
+/// the user's), so the add is made again; nothing is left of the failed
+/// one.
+pub fn add_detached(root: &Path, copy: &Path, revision: &str, checkout: bool) -> Result<()> {
+    let path = copy.to_string_lossy();
+    let mut args: Vec<&str> = NO_HOOKS.to_vec();
+    args.extend(["worktree", "add", "--detach"]);
+    if !checkout {
+        args.push("--no-checkout");
+    }
+    args.extend([&*path, revision]);
+    let name = copy.file_name().unwrap_or_default().to_string_lossy();
+    let _one_at_a_time = one_at_a_time();
+    let mut attempt = 1;
+    loop {
+        match git(root, &args) {
+            Err(error) if attempt < ADD_ATTEMPTS && pruned_while_adding(&error.to_string(), &name) => attempt += 1,
+            added => return added.map(|_| ()),
+        }
+    }
+}
+
+/// Git's `error` says the entry `worktrees/<name>` it was making went away
+/// under it (git's messages are read in the C locale).
+fn pruned_while_adding(error: &str, name: &str) -> bool {
+    !name.is_empty()
+        && (error.contains(&format!("worktrees/{name}/locked' for writing"))
+            || error.contains("could not create directory of '") && error.contains(&format!("worktrees/{name}'")))
+}
+
+/// Removes the worktree at `copy` of `root`: its files, and its entry. The
+/// folder goes too when git leaves it (on Windows, while anything still has
+/// a file in it open), and then the entry, which git removes by itself once
+/// the folder is gone. Never `git worktree prune`: it would remove the
+/// half-made entry of a worktree another process is adding ([`add_detached`]).
+pub fn remove(root: &Path, copy: &Path) {
+    let path = copy.to_string_lossy();
+    {
+        let _one_at_a_time = one_at_a_time();
+        let _ = git(root, &["worktree", "remove", "--force", &path]);
+    }
+    if copy.exists() {
+        let _ = fs::remove_dir_all(copy);
+        let _one_at_a_time = one_at_a_time();
+        let _ = git(root, &["worktree", "remove", "--force", &path]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A repository with `a.txt` committed. Its commits' automatic
+    /// maintenance runs before they return (git detaches it by default on
+    /// macOS and Linux, and it would prune the entry a test plants).
+    fn repo(dir: &Path) -> PathBuf {
+        let _ = fs::remove_dir_all(dir);
+        let root = dir.join("project");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]).unwrap();
+        for (key, value) in [("core.autocrlf", "false"), ("maintenance.autoDetach", "false"), ("gc.autoDetach", "false")] {
+            git(&root, &["config", key, value]).unwrap();
+        }
+        fs::write(root.join("a.txt"), "a\n").unwrap();
+        git(&root, &["add", "a.txt"]).unwrap();
+        git(&root, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "-m", "a"]).unwrap();
+        root
+    }
+
+    fn listed(root: &Path) -> usize {
+        git(root, &["worktree", "list", "--porcelain"]).unwrap().matches("worktree ").count()
+    }
+
+    #[test]
+    fn a_worktree_is_added_with_or_without_its_files_and_removed() {
+        let dir = std::env::temp_dir().join(format!("dove-git-worktree-{}", std::process::id()));
+        let root = repo(&dir);
+        let (files, bare) = (dir.join("files"), dir.join("bare"));
+        add_detached(&root, &files, "HEAD", true).unwrap();
+        add_detached(&root, &bare, "HEAD", false).unwrap();
+        assert_eq!(fs::read_to_string(files.join("a.txt")).unwrap(), "a\n");
+        assert!(bare.is_dir() && !bare.join("a.txt").exists());
+        let error = add_detached(&root, &files, "HEAD", true).unwrap_err().to_string();
+        assert!(error.contains("already exists"), "{error}");
+
+        remove(&root, &files);
+        remove(&root, &bare);
+        assert!(!files.exists() && !bare.exists());
+        assert_eq!(listed(&root), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Removing a worktree, also one whose folder git leaves behind, keeps
+    /// the half-made entry of a worktree another process is adding.
+    #[test]
+    fn removing_a_worktree_leaves_one_being_added_alone() {
+        let dir = std::env::temp_dir().join(format!("dove-git-worktree-others-{}", std::process::id()));
+        let root = repo(&dir);
+        let being_added = root.join(".git").join("worktrees").join("other");
+        let (plain, left) = (dir.join("plain"), dir.join("left"));
+        add_detached(&root, &plain, "HEAD", true).unwrap();
+        add_detached(&root, &left, "HEAD", true).unwrap();
+        fs::create_dir_all(&being_added).unwrap();
+        remove(&root, &plain);
+        // Without its `.git` file, git won't remove the folder.
+        fs::remove_file(left.join(".git")).unwrap();
+        remove(&root, &left);
+        assert!(!plain.exists() && !left.exists());
+        assert!(being_added.is_dir(), "the entry of the worktree being added was pruned");
+        fs::remove_dir(&being_added).unwrap();
+        assert_eq!(listed(&root), 1, "both entries are gone");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Pruned by another git in that instant, the add is made again; any
+    /// other failure is reported.
+    #[test]
+    fn an_add_whose_entry_was_pruned_under_it_is_told_from_other_failures() {
+        let pruned = "git worktree: Preparing worktree (detached HEAD 4be2d48)\nfatal: could not open '.git/worktrees/Worker4/locked' for writing: \
+                      No such file or directory";
+        assert!(pruned_while_adding(pruned, "Worker4"));
+        let gone = "git worktree: fatal: could not create directory of '.git/worktrees/Worker4': No such file or directory";
+        assert!(pruned_while_adding(gone, "Worker4"));
+        assert!(!pruned_while_adding(pruned, "Worker"), "another worktree's entry");
+        let exists = "git worktree: fatal: '/x/worktrees/session-1/Worker4' already exists";
+        assert!(!pruned_while_adding(exists, "Worker4"));
+        assert!(!pruned_while_adding("git worktree: fatal: invalid reference: HEAD", "Worker4"));
+    }
+}

@@ -155,8 +155,11 @@ pub fn record(id: &str, cx: &mut App) -> Option<Arc<RunRecord>> {
     let dir = agent_dir()?.join("flow-runs");
     let file = format!("{id}.jsonl");
     let cached = cx.default_global::<Records>().0.get(id).cloned();
-    // The flow's folder isn't known here: look in each (a handful).
-    let path = std::fs::read_dir(&dir).ok()?.flatten().map(|entry| entry.path().join(&file)).find(|path| path.exists())?;
+    // The flow's folder isn't known here: look in each (a handful), and at
+    // the top, where runs of flows without an id were kept.
+    let path = std::iter::once(dir.join(&file))
+        .chain(std::fs::read_dir(&dir).ok()?.flatten().map(|entry| entry.path().join(&file)))
+        .find(|path| path.is_file())?;
     let len = std::fs::metadata(&path).ok()?.len();
     if let Some((seen, record)) = &cached
         && *seen == len
@@ -187,11 +190,12 @@ pub fn paused_sessions(cx: &App) -> Vec<(Entity<AgentSession>, Approval)> {
     out
 }
 
-/// Open the editor on flow `id` (Open flow ↗).
-pub fn open_flow(id: FlowId, window: &mut Window, cx: &mut App) {
+/// Open the editor on the flow a run ran (Open flow ↗): flow `id` where it
+/// is now, else `ran`, the flow as the run kept it (never saved, or deleted).
+pub fn open_flow(id: FlowId, ran: Option<dove_flow::Flow>, window: &mut Window, cx: &mut App) {
     let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
     window.defer(cx, move |window, cx| {
-        workspace.update(cx, |workspace, cx| workspace.open_flow_editor(id, window, cx));
+        workspace.update(cx, |workspace, cx| workspace.open_run_flow(id, ran, window, cx));
     });
 }
 

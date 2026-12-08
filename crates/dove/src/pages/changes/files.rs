@@ -582,7 +582,7 @@ impl ChangesPage {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary))
+                    .child(crate::kit::spinner(13., t.text_secondary))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child(words)),
             )
             .child(working_bar(t, cx))

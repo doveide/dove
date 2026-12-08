@@ -60,7 +60,7 @@ Apache-2.0. Its NOTICE:
 
 ## gpui-pre: eased mouse-wheel scrolling
 
-- `gpui-pre/src/scroll_motion.rs` (new): `ScrollMotion { smooth }` global (re-exported as `gpui::ScrollMotion`, smooth when unset) and the `WheelScroll` 120ms cubic ease-out toward an accumulating wheel target, timed by the executor clock; `elements/div.rs` (`paint_scroll_listener`, `clamp_scroll_position`, `Interactivity::last_scroll_max`, new `ScrollHandle::scroll_by_wheel`), `gestures.rs` (`OngoingScroll::wheel`/`wheel_from`/`wheel_at`) and `elements/list.rs` (new `ListState::scroll_by_wheel`, `push_wheel`, `run_wheel_frame`, `StateInner::push_wheel`/`step_wheel`) ease `ScrollDelta::Lines` on overflow-scroll divs, `uniform_list` and `list`; pixel deltas stay direct. Marked `// dove patch`.
+- `gpui-pre/src/scroll_motion.rs` (new): `ScrollMotion { smooth }` global (re-exported as `gpui::ScrollMotion`, smooth when unset) and the `WheelScroll` 120ms cubic ease-out toward an accumulating wheel target, timed by the executor clock; `elements/div.rs` (`paint_scroll_listener`, `clamp_scroll_position`, `Interactivity::last_scroll_max`, new `ScrollHandle::scroll_by_wheel`), `gestures.rs` (`OngoingScroll::wheel`/`wheel_from`/`wheel_at`) and `elements/list.rs` (new `ListState::scroll_by_wheel`, `push_wheel`, `run_wheel_frame`, `StateInner::push_wheel`/`step_wheel`/`shown_scroll_top`) ease `ScrollDelta::Lines` on overflow-scroll divs, `uniform_list` and `list`; pixel deltas stay direct. A list's eased step moves from the top its view shows (`shown_scroll_top`), not from a bottom-aligned list's logical top, which at its end lies past the last item and clamped every step back to the end. Marked `// dove patch`.
 - `gpui-component/gpui-base/src/scrollbar.rs`: `ScrollbarHandle::scroll_by_wheel` (default jumps; `ScrollHandle`, `UniformListScrollHandle` and `ListState` ease). `scrollable_mask.rs` and `scroll_bounce.rs` route wheel lines through it instead of `set_offset`; two `scroll_bounce` tests advance the clock past the ease. Marked `// dove patch`.
 
 ## gpui-base: input motion
@@ -319,6 +319,12 @@ dove's automation turns recording on and its `stats` query reports `frame_source
 
 dove's automation `active` command calls it, so a parked test window can be told it is active (its focused caret shows and blinks) without taking the foreground from the user. Marked `// dove patch (active status)`.
 
+## gpui-pre: file drop modality
+
+- `gpui-pre/src/window.rs`, `Window::dispatch_event`: a file drop's `Entered`, `Pending` and `Submit` set the input modality to the mouse's, as a mouse move or press does. They left it as it was, so after a key press (keyboard modality) every hitbox reported itself not hovered and no `on_drop` ran: a folder dragged in from File Explorer after typing was ignored. On Windows no mouse event comes during an OLE drag to set it back.
+
+Marked `// dove patch (file drop modality)`.
+
 ## gpui-pre, gpui-base: tooltip block
 
 - `gpui-pre/src/window.rs`: `Window::block_tooltips(bool)` and `Window::tooltips_blocked()` (a refresh when it changes).
@@ -513,3 +519,11 @@ UI Automation (Narrator, NVDA, Windows' own automation) presses a control with t
 - `gpui-component/gpui-base/src/button.rs` and `gpui-component/gpui-component/src/button/button.rs`: `Selectable::open` (called by the popover, menu or dropdown a button triggers) also reports the button expanded or collapsed, so a dropdown's trigger button has Expand/Collapse (`gpui_component::Button` keeps a `popup_trigger` flag; gpui-base's is tested in `accessibility_role_label_and_disabled_action_surface`).
 
 Marked `// dove patch (a11y press)`.
+
+## gpui-pre: a11y transact
+
+- `gpui-pre/src/window.rs`, `gpui-pre/src/window/a11y.rs`: `Window::transact` threw away a failed prepaint's hitboxes, dispatch nodes and layouts but kept the a11y nodes it had pushed, so a list laying its items out again (an autoscroll to keep a focused field in view, as a new file's name field in Files does) pushed the same node ids twice and debug builds panicked ("Duplicate a11y node id"). `transact` now takes an `A11y::mark` and, on failure, `A11y::rollback` drops the nodes, child links, focusable entries and focus it added. Marked `// dove patch (a11y transact)`.
+
+## gpui-pre: a11y duplicates logged
+
+- `gpui-pre/src/window/a11y.rs`, `gpui-pre/src/element.rs`: upstream panics in debug builds when two elements push the same a11y node id in one frame (`debug_assert!` in `A11yNodeBuilder::can_push`), which closed dove (run from debug builds) over an a11y bookkeeping mistake. The second node is now dropped, as a release build does, and `A11yNodeBuilder::report_duplicate` logs one error per id naming both elements (element id, view, source place). Marked `// dove patch (a11y duplicates logged)`.

@@ -203,10 +203,7 @@ impl AgentsPage {
                             .cursor_pointer()
                             .hover(|this| this.text_color(t.text))
                             .child("Pick a cheaper model")
-                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                this.popup = Some(Popup::Models { session: session.clone(), anchor: event.position() });
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| this.pick_model(session.clone(), event.position(), window, cx))),
                     )
                 })
                 .into_any_element(),
@@ -326,9 +323,8 @@ impl AgentsPage {
                     }))
                 })
                 .when(!limited || !choices, |this| {
-                    this.child(Btn::new("switch-model", "Switch model").on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.popup = Some(Popup::Models { session: session.clone(), anchor: event.position() });
-                        cx.notify();
+                    this.child(Btn::new("switch-model", "Switch model").on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        this.pick_model(session.clone(), event.position(), window, cx)
                     })))
                 })
                 .when_some(link, |this, (label, url)| {
@@ -396,6 +392,8 @@ impl AgentsPage {
         let t = tokens(cx);
         let mark = match column {
             Column::NeedsYou => div().size(px(8.)).rounded_full().bg(t.yellow).into_any_element(),
+            // It turns while an agent in the column works.
+            Column::Working if count > 0 => crate::kit::spinner(13., t.text_secondary).into_any_element(),
             Column::Working => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary).into_any_element(),
             Column::ReadyToReview => Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green).into_any_element(),
             Column::Done => Icon::new(IconName::Check).size(px(14.)).text_color(t.text_secondary).into_any_element(),
@@ -463,6 +461,7 @@ impl AgentsPage {
                 let count = columns[ix].len() + if column == Column::Done { past.len() } else { 0 };
                 let mark = match column {
                     Column::NeedsYou => div().size(px(8.)).rounded_full().bg(t.yellow).into_any_element(),
+                    Column::Working if count > 0 => crate::kit::spinner(13., if on { t.text } else { t.text_secondary }).into_any_element(),
                     Column::Working => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element(),
                     Column::ReadyToReview => Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green).into_any_element(),
                     Column::Done => Icon::new(IconName::Check).size(px(14.)).text_color(if on { t.text } else { t.text_secondary }).into_any_element(),

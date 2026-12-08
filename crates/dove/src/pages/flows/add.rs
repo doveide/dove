@@ -29,6 +29,7 @@ use gpui_kit::*;
 
 use super::{Look, button, data::Models, dialog, gallery_view::brand, thumb};
 use crate::{
+    ai::picker,
     kit::{Menu, MenuEvent, MenuItem},
     project::NoticeLevel,
     theme::{tokens, with_alpha},
@@ -498,27 +499,15 @@ impl AddFlow {
         cx.notify();
     }
 
-    fn model_menu(&mut self, node: NodeId, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The model `node` runs on here, from the picker under the control `key`.
+    fn pick_model(&mut self, node: NodeId, key: SharedString, current: Option<Arc<str>>, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
-        let items = self
-            .models
-            .connected
-            .iter()
-            .map(|choice| {
-                let (this, node, id) = (this.clone(), node.clone(), choice.id.clone());
-                MenuItem::new(choice.name.clone())
-                    .logo(crate::chrome::provider_logo::logo(&choice.id, Some(&choice.provider)))
-                    .detail(self.models.provider_name(&choice.provider))
-                    .check_icon(self.picks.get(&node) == Some(&choice.id))
-                    .on_select(move |_, cx| {
-                        let _ = this.update(cx, |this, cx| {
-                            this.picks.insert(node.clone(), id.clone());
-                            cx.notify();
-                        });
-                    })
-            })
-            .collect();
-        self.open_menu(items, position, window, cx);
+        picker::Request::new(key, current).tools().open(window, cx, move |model, _, _, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.picks.insert(node.clone(), model);
+                cx.notify();
+            });
+        });
     }
 
     fn dest_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -696,8 +685,14 @@ impl AddFlow {
         let provider = super::data::provider_of(&model_id).to_owned();
         let warn = matches!(row.status, Status::NoKey { .. }) && picked.is_none();
         let node = row.node.clone();
+        let key: SharedString = format!("add-model-{ix}").into();
+        let open = picker::is_open(&key, cx);
+        let face_key = key.clone();
         let select = div()
             .id(("add-model", ix))
+            .role(accesskit::Role::ComboBox)
+            .aria_label(format!("{}: {name}", row.role))
+            .relative()
             .flex()
             .min_w_0()
             .items_center()
@@ -708,14 +703,15 @@ impl AddFlow {
             .rounded(px(6.))
             .bg(t.veil(0x0f))
             .border_1()
-            .border_color(t.veil(0x1a))
+            .border_color(if open { t.blue } else { t.veil(0x1a) })
             .cursor_pointer()
             .child(brand(&model_id, &t))
             .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name.clone()))
             .child(Icon::new(IconName::ChevronDown).flex_none().size(px(12.)).text_color(t.text_muted))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                let at = event.position();
-                this.model_menu(node.clone(), point(at.x - px(60.), at.y + px(16.)), window, cx);
+            .child(picker::anchor(key.clone()))
+            .on_click(cx.listener({
+                let current = model.clone();
+                move |this, _, window, cx| this.pick_model(node.clone(), face_key.clone(), current.clone(), window, cx)
             }));
         let shown: AnyElement = if warn || picked.is_some() {
             select.into_any_element()
@@ -723,6 +719,9 @@ impl AddFlow {
             let node = row.node.clone();
             div()
                 .id(("add-model-plain", ix))
+                .role(accesskit::Role::ComboBox)
+                .aria_label(format!("{}: {name}", row.role))
+                .relative()
                 .flex()
                 .min_w_0()
                 .items_center()
@@ -731,10 +730,8 @@ impl AddFlow {
                 .child(brand(&model_id, &t))
                 .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name))
                 .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(self.models.provider_name(&provider)))
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    let at = event.position();
-                    this.model_menu(node.clone(), point(at.x - px(60.), at.y + px(16.)), window, cx);
-                }))
+                .child(picker::anchor(key.clone()))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_model(node.clone(), key.clone(), model.clone(), window, cx)))
                 .into_any_element()
         };
         div()

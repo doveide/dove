@@ -145,7 +145,7 @@ pub(crate) fn action(id: impl Into<ElementId>, icon: Option<IconName>, label: im
         .when_some(fill.filter(|_| enabled || tone != Tone::Primary), |this, fill| this.bg(fill))
         .when(!enabled && tone == Tone::Primary, |this| this.bg(t.text.opacity(0.05)))
         .when(enabled, |this| this.cursor_pointer().hover(move |style| style.bg(hover)))
-        .children(icon.map(|icon| Icon::new(icon).size(px(13.))))
+        .children(icon.map(|icon| crate::kit::icon_or_spinner(icon, 13., ink)))
         .child(label.into())
         .children(key.map(|key| hint(key, hint_ink, t)))
 }

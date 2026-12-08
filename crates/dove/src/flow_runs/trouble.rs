@@ -24,6 +24,7 @@ use gpui_kit::*;
 use super::paused::{Pause, respond};
 use crate::{
     agents::AgentSession,
+    ai::picker,
     kit::{Btn, Menu, MenuEvent, MenuItem, menu_overlay},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -245,16 +246,45 @@ fn open_menu(items: Vec<MenuItem>, at: Point<Pixels>, window: &mut Window, cx: &
     cx.refresh_windows();
 }
 
-/// Pick another: the models the task can use; the paused agent goes on with it.
-fn pick_model(session: &Entity<AgentSession>, approval: &Arc<str>, at: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    let items = crate::tasks::model_choices(cx)
-        .into_iter()
-        .map(|choice| {
-            let (session, approval, id) = (session.clone(), approval.clone(), choice.id.clone());
-            MenuItem::new(choice.name.clone()).on_select(move |_, cx| respond(&session, &approval, "model", Some(&id), cx))
-        })
-        .collect();
-    open_menu(items, at, window, cx);
+/// Pick another: a model for the paused agent, which goes on with it. A
+/// retired model's (`retired`: it and the run) can replace it in the flow
+/// too.
+fn pick_model(session: &Entity<AgentSession>, approval: &Arc<str>, key: SharedString, retired: Option<(String, Arc<runs::RunRecord>)>, window: &mut Window, cx: &mut App) {
+    let (session, approval) = (session.clone(), approval.clone());
+    let request = picker::Request::new(key, None).tools();
+    let request = if retired.is_some() { request.scopes("Use it", &["This run only", "In the flow"]) } else { request };
+    request.open(window, cx, move |next, scope, window, cx| {
+        if let (1, Some((model, run))) = (scope, &retired) {
+            replace_in_flow(run, model, &next, window, cx);
+        }
+        respond(&session, &approval, "model", Some(&next), cx);
+    });
+}
+
+/// A Pick button that opens the model picker under it.
+fn pick_button(id: &'static str, label: &'static str, key: SharedString, open: impl Fn(SharedString, &mut Window, &mut App) + 'static) -> Div {
+    let anchor = picker::anchor(key.clone());
+    div().relative().child(Btn::new(id, label).on_click(move |_, window, cx| open(key.clone(), window, cx))).child(anchor)
+}
+
+/// Run every step of the flow on `model` (an effort kept) on `next` instead.
+fn replace_in_flow(run: &runs::RunRecord, model: &str, next: &str, window: &mut Window, cx: &mut App) {
+    let (model, next) = (model.to_owned(), next.to_owned());
+    save_flow(
+        run,
+        move |flow| {
+            for node in &mut flow.graph.nodes {
+                if let dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) = &mut node.kind
+                    && let Some(rest) = agent.model.strip_prefix(model.as_str())
+                    && (rest.is_empty() || rest.starts_with(':'))
+                {
+                    agent.model = format!("{next}{rest}");
+                }
+            }
+        },
+        window,
+        cx,
+    );
 }
 
 /// Settings › AI, where keys are.
@@ -287,7 +317,7 @@ fn files_of(session: &Entity<AgentSession>, run: &runs::RunRecord, node: &str, c
 }
 
 /// Save `edit` to the flow run `run` belongs to.
-fn save_flow(run: &runs::RunRecord, edit: impl FnOnce(&mut dove_flow::Flow), window: &mut Window, cx: &mut App) {
+pub(super) fn save_flow(run: &runs::RunRecord, edit: impl FnOnce(&mut dove_flow::Flow), window: &mut Window, cx: &mut App) {
     let Some(dir) = super::agent_dir() else { return };
     let store = dove_flow::FlowStore::open(&dir);
     let saved = store.load(&run.head.flow).map_err(|error| error.to_string()).and_then(|mut flow| {
@@ -490,7 +520,7 @@ fn too_big(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
         ways = ways.child(way(
             "Use another model".into(),
             "Just for this step.".into(),
-            Btn::new("trouble-toobig-pick", "Pick").on_click(move |event, window, cx| pick_model(&session, &id, event.position(), window, cx)),
+            pick_button("trouble-toobig-pick", "Pick", format!("trouble-toobig-pick-{id}").into(), move |key, window, cx| pick_model(&session, &id, key, None, window, cx)),
             false,
             t,
         ));
@@ -550,30 +580,19 @@ fn retired(session: &Entity<AgentSession>, approval: &Approval, facts: &HashMap<
     // when the column is too narrow for all three.
     let mut actions = h_flex().w_full().flex_wrap().gap(px(6.));
     let mut replace = h_flex().gap(px(6.));
-    let (session2, id2) = (session.clone(), id.clone());
-    actions = actions.child(Btn::new("trouble-retired-pick", "Pick another").on_click(move |event, window, cx| pick_model(&session2, &id2, event.position(), window, cx))).child(div().flex_1());
+    let (session2, id2, retired) = (session.clone(), id.clone(), run.clone().map(|run| (model.clone(), run)));
+    actions = actions
+        .child(pick_button("trouble-retired-pick", "Pick another", format!("trouble-retired-pick-{id}").into(), move |key, window, cx| {
+            pick_model(&session2, &id2, key, retired.clone(), window, cx)
+        }))
+        .child(div().flex_1());
     if let Some(option) = this_run {
         let next = option.trim_start_matches("this-run:").to_owned();
         replace = replace.child(answer("trouble-retired", "This run only", false, session, &id, option.clone(), None));
         let (session, id, run, model) = (session.clone(), id.clone(), run.clone(), model.clone());
         replace = replace.child(Btn::new("trouble-retired-flow", format!("Use {short} in the flow")).primary().on_click(move |_, window, cx| {
             if let Some(run) = &run {
-                let (model, next) = (model.clone(), next.clone());
-                save_flow(
-                    run,
-                    move |flow| {
-                        for node in &mut flow.graph.nodes {
-                            if let dove_flow::NodeKind::Agent(agent) | dove_flow::NodeKind::TeamLead(agent) = &mut node.kind
-                                && let Some(rest) = agent.model.strip_prefix(model.as_str())
-                                && (rest.is_empty() || rest.starts_with(':'))
-                            {
-                                agent.model = format!("{next}{rest}");
-                            }
-                        }
-                    },
-                    window,
-                    cx,
-                );
+                replace_in_flow(run, &model, &next, window, cx);
             }
             respond(&session, &id, &option, None, cx);
         }));

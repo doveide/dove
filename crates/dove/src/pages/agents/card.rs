@@ -516,7 +516,7 @@ impl AgentsPage {
                             .w_full()
                             .items_center()
                             .gap(px(6.))
-                            .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.purple))
+                            .child(crate::kit::spinner(13., t.purple))
                             .child(div().text_size(px(12.)).text_color(t.text).child(what))
                             .child(div().flex_1())
                             .when_some(compacting.left, |this, left| {

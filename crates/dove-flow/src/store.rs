@@ -94,6 +94,19 @@ pub enum MappedBy {
     Builtin,
 }
 
+/// Where the flow a run ran is now ([`FlowStore::locate`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// One of your flows.
+    User,
+    /// The open project's flow file that has it.
+    Project(PathBuf),
+    /// Deleted since: from your flows (`project: false`) or the project's.
+    Deleted { project: bool },
+    /// Never saved (a new flow tried before its first save).
+    Unsaved,
+}
+
 pub struct FlowStore {
     dir: PathBuf,
 }
@@ -191,6 +204,41 @@ impl FlowStore {
         flow.name = self.free_name(&flow.name);
         self.save(&mut flow)?;
         Ok(flow)
+    }
+
+    /// A flow edited before its first save (a new flow, one brought back
+    /// from a run), saved under the id it has, so the runs it made unsaved
+    /// stay its own; a new id when it has none or one that's taken. Its name
+    /// is made unique among the saved flows.
+    pub fn save_new(&self, mut flow: Flow) -> io::Result<Flow> {
+        if self.path(&flow.id).is_none_or(|path| path.exists()) {
+            flow.id = new_id();
+        }
+        flow.name = self.free_name(&flow.name);
+        self.save(&mut flow)?;
+        Ok(flow)
+    }
+
+    /// Where flow `id` is now, for a run of it (Open flow): one of yours, a
+    /// file of the project at `root` (by the id it holds, so a renamed file
+    /// is found), deleted from either (the trash or its Versions remember
+    /// it), or never saved.
+    pub fn locate(&self, root: Option<&Path>, id: &FlowId) -> Whereabouts {
+        let Some(path) = self.path(id) else { return Whereabouts::Unsaved };
+        if path.is_file() {
+            return Whereabouts::User;
+        }
+        if let Some(path) = root.and_then(|root| crate::project::find(root, id)) {
+            return Whereabouts::Project(path);
+        }
+        let trashed = path.file_name().is_some_and(|name| self.dir.join(TRASH_DIR).join(name).is_file());
+        if trashed || crate::saves::newest(&self.saves_dir(id)).is_some() {
+            return Whereabouts::Deleted { project: false };
+        }
+        if root.is_some_and(|root| crate::project::was_here(root, id)) {
+            return Whereabouts::Deleted { project: true };
+        }
+        Whereabouts::Unsaved
     }
 
     /// Moves it to the trash and drops every mapping to it. Flows deleted

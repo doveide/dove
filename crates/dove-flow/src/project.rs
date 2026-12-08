@@ -123,8 +123,9 @@ pub fn create(root: &Path, flow: &Flow) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Moves the user's flow into the project, keeping its id (so its runs
-/// stay its own); returns the path.
+/// Puts `flow` in the project keeping its id (a flow of yours moved in, a
+/// new flow tried before its first save), so its runs stay its own;
+/// returns the path.
 pub fn adopt(root: &Path, flow: &Flow) -> io::Result<PathBuf> {
     let path = free_path(root, &flow.name);
     save(&path, flow)?;
@@ -134,6 +135,22 @@ pub fn adopt(root: &Path, flow: &Flow) -> io::Result<PathBuf> {
 /// Removes the file. Its saves stay, so Versions still knows it.
 pub fn delete(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
+}
+
+/// The project's flow file that has flow `id`, whatever its file is named
+/// now.
+pub fn find(root: &Path, id: &FlowId) -> Option<PathBuf> {
+    if !own_id(id) {
+        return None;
+    }
+    list(root).into_iter().find_map(|(path, flow)| flow.is_ok_and(|flow| flow.id == *id).then_some(path))
+}
+
+/// Whether flow `id` was a flow of the project at `root`: its file is gone
+/// but the saves its Versions kept say it was here.
+pub fn was_here(root: &Path, id: &FlowId) -> bool {
+    let Ok(files) = fs::read_dir(saves::project_saves(&dir(root))) else { return false };
+    own_id(id) && files.filter_map(Result::ok).any(|file| saves::newest(&file.path()).is_some_and(|save| save.flow.id == *id))
 }
 
 /// `Reverse a function` → `reverse-a-function`; `flow` when nothing is left.

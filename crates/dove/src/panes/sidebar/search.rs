@@ -47,11 +47,11 @@ use super::{
     ai_replace::{self, AiReplace, AiReplaceEvent, Candidate, checkbox},
     find::{self, Batch, FileHits, Options, Scope},
     outline::short_dir,
-    parts::{ai_button, ask_footer, centred_state, progress_bar, skeleton_row, spinner, state_button, thousands},
+    parts::{ai_button, ask_footer, centred_state, progress_bar, skeleton_row, state_button, thousands},
     replace::{self, AfterEvent, AfterReplace, PreviewEvent, PreviewFile, Recent, ReplacePreview},
 };
 use crate::{
-    kit::{Control as _, Role, role_icon},
+    kit::{Control as _, Role, role_icon, spinner},
     panes::{PaneDeps, agents_panel, file_icon},
     project::{NoticeLevel, ProjectEvent},
     tasks,
@@ -1780,7 +1780,7 @@ impl SearchView {
             let text = if self.places_task.is_some() { "Picking the places" } else { "Turning it into searches" };
             return Some(
                 row(String::new())
-                    .child(spinner("search-asking", 13., t.purple, cx))
+                    .child(spinner(13., t.purple))
                     .child(div().flex_shrink(1.).min_w_0().truncate().text_size(px(11.5)).text_color(t.text_secondary).child(text))
                     .child(div().flex_1())
                     .child(
@@ -1809,7 +1809,7 @@ impl SearchView {
                     .flex_none()
                     .child(
                         row(format!("Searching · {} of {} files", thousands(run.searched), thousands(run.total)))
-                            .child(spinner("search-running", 13., t.text_secondary, cx))
+                            .child(spinner(13., t.text_secondary))
                             .child(
                                 div()
                                     .id("search-stop")
