@@ -57,6 +57,11 @@ impl FilePanel {
         self.agent_changes.hunks().iter().filter(|hunk| &*hunk.agent == agent).count()
     }
 
+    /// The name of the agent writing in this file (or paused there).
+    pub(super) fn agent_at_work_name(&self, cx: &mut App) -> Option<Arc<str>> {
+        self.agent_at_work(cx).map(|at| at.agent)
+    }
+
     /// The agent writing in this file (or paused there) and its line.
     fn agent_at_work(&self, cx: &mut App) -> Option<AtWork> {
         for in_file in tasks::agents_in_file(&self.path, cx) {
@@ -158,7 +163,8 @@ impl FilePanel {
         };
         let pane = self.bounds.get();
         let t = tokens(cx);
-        let color = at.role.color(&t);
+        // The flag and caret are solid marks: the vivid hue in both themes.
+        let color = crate::theme::vivid(at.role.color(&t));
         let left = line.left() - pane.left();
         let top = line.top() - pane.top();
         let flag = div()

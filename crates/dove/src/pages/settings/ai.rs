@@ -2,9 +2,9 @@
 //! and 122167): your providers ([`crate::ai::providers`], Add a provider in
 //! [`crate::ai::dialog`]), the starred models, which model does what (model
 //! selects open the model picker, [`crate::ai::picker`]), effort, what gets
-//! sent, this month's spend and the budget, and the agent runtime's routing,
-//! the lead's effort and the computer heads-up. The runtime settings are
-//! written to its config at once (`crate::ai::sync_agent_config`).
+//! sent, and the agent runtime's routing, the lead's effort and the
+//! computer heads-up (spending is Settings › Spending's). The runtime
+//! settings are written to its config at once (`crate::ai::sync_agent_config`).
 
 use gpui_kit::assets::IconName;
 
@@ -27,12 +27,6 @@ const EFFORT: &[Choice] = &[
     Choice::new(Def::Str("high"), "High"),
 ];
 
-const BUDGET_REACHED: &[Choice] = &[
-    Choice::new(Def::Str("pause"), "Pause and ask me")
-        .desc("Agents on paid models stop until you raise the budget, pick a local model, or the month ends."),
-    Choice::new(Def::Str("tell"), "Just tell me").desc("A notice says the budget is reached; agents go on."),
-];
-
 const ROUTING: &[Choice] = &[
     Choice::new(Def::Str("inherit"), "Same model").desc("Agents an agent starts run on its model unless their role has one."),
     Choice::new(Def::Str("mixed"), "Mixed by task").desc("Roles without a model get one that fits their work, from the same provider."),
@@ -52,7 +46,6 @@ fn never_shown(_: &gpui_kit::App) -> bool {
 
 const PROVIDERS: &str = "Your providers";
 const WHO: &str = "Which model does what";
-const SPENDING: &str = "Spending";
 
 pub const SETTINGS: &[Setting] = &[
     Setting::new("ai.providers.header", Page::Ai, PROVIDERS, "Your providers", Def::Null, Control::Header(providers::header))
@@ -97,14 +90,7 @@ pub const SETTINGS: &[Setting] = &[
         Def::Null,
         Control::Note("Code goes only to the provider of the model in use, and only when you ask or an agent works."),
     ),
-    Setting::new("ai.spend", Page::Ai, SPENDING, "This month", Def::Null, Control::Custom(ui::spend_meter))
-        .desc("Estimated from what your keys used through Dove. Providers bill you directly.")
-        .words("money cost spend usage"),
-    Setting::new(ids::BUDGET, Page::Ai, SPENDING, "Monthly budget", Def::Null, Control::Custom(ui::budget_field))
-        .words("money cost spend limit"),
-    Setting::new(ids::BUDGET_REACHED, Page::Ai, SPENDING, "When the budget is reached", Def::Str("pause"), Control::Select(BUDGET_REACHED))
-        .words("money cost spend limit pause"),
-    Setting::new(ids::PROVIDER_BUDGETS, Page::Ai, SPENDING, "Budgets per provider", Def::Null, Control::Note("")).when(never_shown),
+    Setting::new(ids::PROVIDER_BUDGETS, Page::Ai, PROVIDERS, "Budgets per provider", Def::Null, Control::Note("")).when(never_shown),
     Setting::new(ids::DISCONNECTED, Page::Ai, PROVIDERS, "Disconnected providers", Def::Strs(&[]), Control::Note("")).when(never_shown),
     Setting::new(ids::ENV_CONNECTED, Page::Ai, PROVIDERS, "Providers connected from the environment", Def::Strs(&[]), Control::Note("")).when(never_shown),
     Setting::new(ids::SHOWN, Page::Ai, PROVIDERS, "Models shown in pickers", Def::Null, Control::Note("")).when(never_shown),

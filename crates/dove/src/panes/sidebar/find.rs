@@ -143,22 +143,6 @@ fn preview(line: &str, line_no: u32, matches: &[Range<usize>]) -> Hit {
     }
 }
 
-/// `text` with every match of `re` replaced by `with`; `$1`, `${name}`
-/// expand in a regular expression search, anything else is taken as typed.
-/// Also how many matches were replaced.
-pub fn replace_in_text(text: &str, re: &Regex, with: &str, expand: bool) -> (String, usize) {
-    let count = re.find_iter(text).count();
-    if count == 0 {
-        return (text.to_string(), 0);
-    }
-    let replaced = if expand {
-        re.replace_all(text, with).into_owned()
-    } else {
-        re.replace_all(text, regex::NoExpand(with)).into_owned()
-    };
-    (replaced, count)
-}
-
 /// Include and exclude globs as typed under Filters: comma separated, each
 /// relative to the project (`src/**`, `*.rs`). A bare name (`target`)
 /// matches that file or folder at any depth.
@@ -410,12 +394,60 @@ pub fn rank_by_meaning(files: &mut [FileHits], patterns: &[Regex]) {
     files.sort_by_cached_key(|file| std::cmp::Reverse(score(file)));
 }
 
+/// Lines shown to the model when it picks the places, at most.
+pub const PLACES_HITS: usize = 80;
+/// Places listed at most.
+const PLACES: usize = 8;
+
+/// What the model is told when it picks the places a description is about.
+pub const PLACES_SYSTEM: &str = "You pick the lines of code a description is about. You get the description \
+and numbered lines (place and code). Answer with the best ones first, at most 8, one per line as \
+`<number> | <what the line does, in a few plain words>`, and nothing else.";
+
+/// The question: the description, then `hits` numbered ("gutter.rs:52 cx.update(…)").
+pub fn places_prompt(description: &str, hits: &[(String, String)]) -> String {
+    let mut prompt = format!("The description: {description}\n\nLines:\n");
+    for (id, (place, text)) in hits.iter().enumerate() {
+        prompt.push_str(&format!("{id}. {place} {}\n", text.trim()));
+    }
+    prompt
+}
+
+/// The model's places: (line number in the question, what it does), best
+/// first, each once; lines that don't read are left out.
+pub fn parse_places(answer: &str, count: usize) -> Vec<(usize, String)> {
+    let mut places: Vec<(usize, String)> = Vec::new();
+    for line in answer.lines() {
+        let line = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        let Some((id, why)) = line.split_once(['|', ':']) else {
+            continue;
+        };
+        let Ok(id) = id.trim().trim_end_matches('.').parse::<usize>() else {
+            continue;
+        };
+        if id >= count || places.iter().any(|(known, _)| *known == id) {
+            continue;
+        }
+        places.push((id, why.trim().trim_matches('`').to_owned()));
+        if places.len() == PLACES {
+            break;
+        }
+    }
+    places
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn re(query: &str, options: Options) -> Regex {
         matcher(query, options).unwrap().unwrap()
+    }
+
+    #[test]
+    fn the_places_read_best_first_once_each() {
+        let answer = "2 | Calls the redraw after edits settle\n0 | The redraw itself\n2 | again\n9 | out of range\nnoise";
+        assert_eq!(parse_places(answer, 3), [(2, "Calls the redraw after edits settle".to_owned()), (0, "The redraw itself".to_owned())]);
     }
 
     #[test]
@@ -463,15 +495,6 @@ mod tests {
         assert!(hit.preview.starts_with('…') && hit.preview.ends_with('…'));
         assert_eq!(&hit.preview[hit.ranges[0].clone()], "needle");
         assert_eq!(hit.column, 301);
-    }
-
-    #[test]
-    fn replacing_expands_groups_only_for_regular_expressions() {
-        let plain = re("a", Options::default());
-        assert_eq!(replace_in_text("a-A", &plain, "$0b", false), ("$0b-$0b".to_string(), 2));
-        let pattern = re(r"(\w+)_ms", Options { regex: true, ..Options::default() });
-        assert_eq!(replace_in_text("debounce_ms + x", &pattern, "${1}_millis", true).0, "debounce_millis + x");
-        assert_eq!(replace_in_text("none", &pattern, "y", true), ("none".to_string(), 0));
     }
 
     #[test]

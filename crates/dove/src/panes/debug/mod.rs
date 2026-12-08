@@ -61,7 +61,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f5", StartDebugging, None),
         KeyBinding::new("shift-f5", StopDebugging, None),
         KeyBinding::new(secondary!("shift-f5"), RestartDebugging, None),
-        KeyBinding::new("f6", PauseDebugging, None),
+        // F6 is NextArea (`actions`); while a session is live it pauses
+        // (`Workspace::move_area`).
         KeyBinding::new("f10", StepOver, None),
         KeyBinding::new("f11", StepInto, None),
         KeyBinding::new("shift-f11", StepOut, None),

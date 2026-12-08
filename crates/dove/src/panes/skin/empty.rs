@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use crate::{
     actions::{CommandPalette, FileFinder, ToggleExplorer, ToggleSidebar},
-    panes::{explorer::NewFile, file_icon},
+    panes::{explorer::NewFile, file_icon, welcome},
     theme::{Tokens, tokens, with_alpha},
     workspace::Workspace,
 };
@@ -37,6 +37,9 @@ pub(super) fn render(
         .upgrade()
         .map(|workspace| workspace.read(cx).recent_files(RECENT, cx))
         .unwrap_or_default();
+    // A big project still being read: what already works (147295's
+    // "Opening a big project").
+    let reading = workspace.upgrade().is_some_and(|workspace| welcome::reading_big(workspace.read(cx).project().read(cx)));
     let shortcuts: [(&'static str, Box<dyn Action>); 4] = [
         ("Find a file", Box::new(FileFinder)),
         ("Search, run a command, or ask AI", Box::new(CommandPalette)),
@@ -76,25 +79,29 @@ pub(super) fn render(
                 .border_b_1()
                 .border_color(t.veil(0x0f)),
         )
-        .child(
-            div().flex_1().flex().flex_col().items_center().justify_center().pb(px(30.)).child(
-                div()
-                    .w(px(320.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .when(!recent.is_empty(), |this| {
-                        this.child(caps("Recent", &t)).children(recent.into_iter().enumerate().map(|(ix, (path, shown))| {
-                            recent_row(ix, path, shown, &workspace, &t)
-                        }))
-                        .child(div().h(px(12.)))
-                    })
-                    .child(caps("Shortcuts", &t))
-                    .children(shortcuts.into_iter().enumerate().map(|(ix, (label, action))| {
-                        shortcut_row(ix, label, action, &workspace, window, &t)
-                    })),
-            ),
-        )
+        .child(div().flex_1().flex().flex_col().items_center().justify_center().pb(px(30.)).map(|this| {
+            if reading {
+                this.child(welcome::reading_note(&t))
+            } else {
+                this.child(
+                    div()
+                        .w(px(320.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .when(!recent.is_empty(), |this| {
+                            this.child(caps("Recent", &t)).children(recent.into_iter().enumerate().map(|(ix, (path, shown))| {
+                                recent_row(ix, path, shown, &workspace, &t)
+                            }))
+                            .child(div().h(px(12.)))
+                        })
+                        .child(caps("Shortcuts", &t))
+                        .children(shortcuts.into_iter().enumerate().map(|(ix, (label, action))| {
+                            shortcut_row(ix, label, action, &workspace, window, &t)
+                        })),
+                )
+            }
+        }))
         .into_any_element()
 }
 

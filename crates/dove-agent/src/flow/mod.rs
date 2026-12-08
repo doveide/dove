@@ -16,6 +16,7 @@ pub(crate) mod budget;
 pub(crate) mod check;
 pub(crate) mod compile;
 mod control;
+pub(crate) mod record;
 mod report;
 pub(crate) mod run;
 pub(crate) mod talk;

@@ -1,9 +1,9 @@
 //! The pieces of Settings › AI and models, Agents and Tools and MCP servers
 //! that the row kit doesn't have: model selects that open the
 //! [`ModelPicker`], the starred models, the permission section's header,
-//! "Always asks", the month's spend and the budget field, and the team's
-//! rows (each role's model and its definition, roles of your own, Add a
-//! role).
+//! "Always asks", and the team's rows (each role's model and its
+//! definition, roles of your own, Add a role). Spending moved to Settings ›
+//! Spending ([`crate::spending`]).
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -18,7 +18,7 @@ use gpui_kit::*;
 use serde_json::Value;
 
 use super::{
-    budget::{self, money},
+    budget::money,
     dialog::{self, Dialog},
     models,
     picker::{ModelPicker, ModelPickerEvent},
@@ -195,7 +195,7 @@ impl Job {
             Job::Lead => models::role_model("lead", cx),
             Job::Agents => models::role_model("worker", cx),
             Job::Setting(id) => Some(store::get::<String>(id, None)).filter(|id| !id.is_empty()).map(Arc::from),
-            Job::Role(role) => models::role_model(role, cx),
+            Job::Role(role) => models::role_model(role, cx).or_else(|| models::configured_role(role, cx).map(Arc::from)),
             Job::Custom(path) => custom_roles(cx).into_iter().find(|role| role.path == *path).and_then(|role| role.model),
         }
     }
@@ -207,6 +207,7 @@ impl Job {
             Job::Setting(id) => store::set(id, &Scope::User, Some(Value::from(&*model)), cx),
             Job::Role(role) => {
                 let roles: &'static [&'static str] = match *role {
+                    "ask" => &["ask"],
                     "lead" => &["lead"],
                     "worker" => &["worker"],
                     "reviewer" => &["reviewer"],
@@ -228,6 +229,11 @@ struct OpenPicker {
 }
 
 impl Global for OpenPicker {}
+
+/// Whether a model select's picker is open.
+pub fn picker_open(cx: &App) -> bool {
+    cx.try_global::<OpenPicker>().is_some_and(|open| open.key.is_some())
+}
 
 /// Close the open model picker; `false` when none was.
 pub fn close_open_picker(cx: &mut App) -> bool {
@@ -443,84 +449,7 @@ pub fn always_asks(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-// ----- AI and models › Spending -----
-
-/// "This month": the spend, the budget, a bar of each provider's share and
-/// the providers' amounts.
-pub fn spend_meter(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
-    let t = tokens(cx);
-    if cx.try_global::<budget::MonthSpend>().is_none() {
-        cx.set_global(budget::MonthSpend::default());
-        budget::refresh_spend(cx);
-    }
-    let total = budget::month_spend(cx);
-    let limit = budget::budget(cx);
-    let spend = cx.try_global::<budget::MonthSpend>().map(|spend| spend.by_provider.clone()).unwrap_or_default();
-    let names = provider_names();
-    let colours = [t.blue, t.purple, t.teal, t.pink, t.indigo, t.green];
-    let scale = limit.unwrap_or_else(|| total.unwrap_or(0.)).max(f64::EPSILON);
-    let parts: Vec<AnyElement> = spend
-        .iter()
-        .filter(|(_, usd)| *usd > 0.)
-        .enumerate()
-        .map(|(ix, (_, usd))| {
-            div().h_full().w(relative((usd / scale).min(1.) as f32)).bg(colours[ix % colours.len()]).into_any_element()
-        })
-        .collect();
-    let mut by_provider: Vec<String> = spend
-        .iter()
-        .map(|(provider, usd)| format!("{} ${}", name_of(&names, provider), money(*usd)))
-        .collect();
-    // "free" only for a provider none of whose models cost anything and
-    // that nothing was spent on (a gateway's free models don't make it free).
-    let choices = tasks::model_choices(cx);
-    for choice in &choices {
-        let provider = &*choice.provider;
-        let free = choices.iter().filter(|other| &*other.provider == provider).all(|other| other.price.is_none());
-        if !free || spend.iter().any(|(spent, _)| spent == provider) {
-            continue;
-        }
-        let line = format!("{} free", name_of(&names, &choice.provider));
-        if !by_provider.contains(&line) {
-            by_provider.push(line);
-        }
-    }
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(5.))
-        .w(px(260.))
-        .flex_none()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .line_height(px(16.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(t.text)
-                        .child(total.map_or_else(|| "…".to_string(), |total| format!("${}", money_cents(total)))),
-                )
-                .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(match limit {
-                    Some(limit) => format!("of ${} budget", money(limit)),
-                    None => "no budget".into(),
-                })),
-        )
-        .child(div().flex().w_full().h(px(4.)).rounded(px(2.)).overflow_hidden().bg(t.veil(0x1a)).children(parts))
-        .when(!by_provider.is_empty(), |this| {
-            this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(by_provider.join(" · ")))
-        })
-        .into_any_element()
-}
-
-/// Dollars with cents: "12.40".
-fn money_cents(usd: f64) -> String {
-    format!("{usd:.2}")
-}
+// ----- Providers' names -----
 
 /// Catalog provider names by id.
 pub fn provider_names() -> Vec<(String, String)> {
@@ -531,77 +460,6 @@ pub fn provider_names() -> Vec<(String, String)> {
 pub fn name_of(names: &[(String, String)], provider: &str) -> String {
     let name = names.iter().find(|(id, _)| id == provider).map_or(provider, |(_, name)| name.as_str());
     name.split(" (").next().unwrap_or(name).to_string()
-}
-
-/// The monthly budget's field: "$50"; empty for none. A value that isn't
-/// a number is refused and the old one stays.
-pub fn budget_field(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
-    let t = tokens(cx);
-    let field = budget_input(window, cx);
-    let error = cx.try_global::<BudgetInput>().and_then(|input| input.error.clone());
-    div()
-        .flex()
-        .flex_col()
-        .items_end()
-        .gap(px(4.))
-        .flex_none()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .w(px(90.))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .bg(t.input_bg)
-                .border_1()
-                .border_color(if error.is_some() { t.red } else { t.veil(0x1a) })
-                .child(Input::new(&field).appearance(false).px_0().py_0().text_size(px(12.5))),
-        )
-        .when_some(error, |this, error| this.child(div().text_size(px(11.5)).text_color(t.red).child(error)))
-        .into_any_element()
-}
-
-/// The budget field's state.
-struct BudgetInput {
-    field: Entity<InputState>,
-    error: Option<SharedString>,
-    _events: Subscription,
-}
-
-impl Global for BudgetInput {}
-
-fn budget_input(window: &mut Window, cx: &mut App) -> Entity<InputState> {
-    if let Some(input) = cx.try_global::<BudgetInput>() {
-        let field = input.field.clone();
-        // Follow the stored value while the field isn't being typed in.
-        if !field.read(cx).focus_handle(cx).is_focused(window) && input.error.is_none() {
-            let shown = budget::budget(cx).map(|budget| format!("${}", money(budget))).unwrap_or_default();
-            if field.read(cx).value() != shown.as_str() {
-                field.update(cx, |field, cx| field.set_value(shown, window, cx));
-            }
-        }
-        return field;
-    }
-    let field = cx.new(|cx| InputState::new(window, cx).placeholder("None"));
-    let shown = budget::budget(cx).map(|budget| format!("${}", money(budget))).unwrap_or_default();
-    field.update(cx, |field, cx| field.set_value(shown, window, cx));
-    let events = cx.subscribe(&field, |field, event: &InputEvent, cx| {
-        if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-            let text = field.read(cx).value().to_string();
-            let error = match parse_budget(&text) {
-                Ok(value) => {
-                    budget::set_budget(value, cx);
-                    None
-                }
-                Err(error) => Some(SharedString::from(error)),
-            };
-            cx.update_global::<BudgetInput, _>(|input, _| input.error = error);
-            cx.refresh_windows();
-        }
-    });
-    cx.set_global(BudgetInput { field: field.clone(), error: None, _events: events });
-    field
 }
 
 /// "$50", "50", "1,200.50" → the amount; "" → no budget.

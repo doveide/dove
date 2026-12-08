@@ -26,6 +26,10 @@ pub(crate) struct TalkPolicy {
     /// The wire (`scope/wire`) of each pair, both ways round: a message
     /// between them pulses it in the live view.
     pub wires: HashMap<(NodePath, NodePath), Arc<str>>,
+    /// How many questions an agent of the first node may ask one of the
+    /// second in a run: the can-talk wire's "at most" (both ways round
+    /// when it says so).
+    pub asks: HashMap<(NodePath, NodePath), u32>,
 }
 
 impl TalkPolicy {
@@ -42,6 +46,12 @@ impl TalkPolicy {
     /// The can-talk wire between `from` and `to`, if one joins them.
     pub fn wire(&self, from: Option<&NodePath>, to: Option<&NodePath>) -> Option<Arc<str>> {
         self.wires.get(&(from?.clone(), to?.clone())).cloned()
+    }
+
+    /// How many questions `from` may ask `to` in a run, when a can-talk
+    /// wire with a limit joins them that way round.
+    pub fn ask_limit(&self, from: &NodePath, to: &NodePath) -> Option<u32> {
+        self.asks.get(&(from.clone(), to.clone())).copied()
     }
 }
 

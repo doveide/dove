@@ -45,6 +45,23 @@ actions!(
         NewTask,
         /// The status bar's go to line popup (Ctrl G).
         GoToLine,
+        /// The keys for where you are, over the window (Ctrl /).
+        ShowKeys,
+        /// Keyboard focus to the next area (Files, the editor, the
+        /// terminal, the agents panel, the top bar), and back (F6, Shift F6).
+        NextArea,
+        PreviousArea,
+        /// The sidebar's Search tab: find inside the project's files
+        /// (Ctrl Shift F).
+        FindInFiles,
+        /// What needs you, from anywhere (Ctrl Shift N).
+        JumpToNeedsYou,
+        /// Answer the request in view (the agents panel's task, else the
+        /// first that needs you): allow it once (Alt A), deny it (Alt D), or
+        /// allow its kind for the rest of the task (Alt W).
+        AllowRequest,
+        DenyRequest,
+        AlwaysAllowRequest,
         /// Show or hide the Code view's sidebar (Files, Search, Outline),
         /// its bottom panel, its agents panel, and the status bar.
         ToggleSidebar,
@@ -222,6 +239,10 @@ actions!(
         GoToProjectSymbol,
         /// Keep the agent's latest changes: dismiss its Changes card.
         KeepChanges,
+        /// Show who last changed each line of the file pane's file, or hide it.
+        ToggleBlame,
+        /// The file pane's file's history, over the code.
+        ShowFileHistory,
         /// The first run's welcome, again.
         ShowFirstRun,
         /// Zoom the image of an image file's pane in.
@@ -261,6 +282,10 @@ actions!(
         FlowNudgeRightFar,
         FlowNudgeUpFar,
         FlowNudgeDownFar,
+        /// Tab on the flow canvas: focus the selected node's next pin (above
+        /// gpui-component Root's own "tab", which moves focus out of the canvas).
+        FlowNextPin,
+        FlowPrevPin,
         /// Fit the flow in the canvas.
         FlowFit,
         FlowZoomIn,
@@ -355,7 +380,20 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("alt-8", FocusBlock8, None),
         KeyBinding::new("alt-9", FocusBlock9, None),
         KeyBinding::new(secondary!("shift-a"), NewAgent, None),
-        KeyBinding::new("alt-a", ShowAgents, None),
+        // Ctrl / shows the keys for where you are, the editor too (its line
+        // comment is Ctrl K Ctrl C).
+        KeyBinding::new(secondary!("/"), ShowKeys, None),
+        KeyBinding::new("f6", NextArea, None),
+        KeyBinding::new("shift-f6", PreviousArea, None),
+        KeyBinding::new(secondary!("shift-n"), JumpToNeedsYou, None),
+        KeyBinding::new(secondary!("shift-f"), FindInFiles, None),
+        KeyBinding::new("alt-a", AllowRequest, None),
+        KeyBinding::new("alt-d", DenyRequest, None),
+        KeyBinding::new("alt-w", AlwaysAllowRequest, None),
+        KeyBinding::new(secondary!("1"), ShowCodeView, None),
+        KeyBinding::new(secondary!("2"), ShowAgentsView, None),
+        KeyBinding::new(secondary!("3"), ShowChangesView, None),
+        KeyBinding::new(secondary!("4"), ShowRunView, None),
         KeyBinding::new("alt-shift-a", OpenAgentsManager, None),
         KeyBinding::new("ctrl-shift-`", NewTerminal, None),
         KeyBinding::new("ctrl-`", ToggleTerminalDock, None),
@@ -380,6 +418,7 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new(secondary!("alt-shift-c"), CopyRelativePath, Some(FILE_CONTEXT)),
         KeyBinding::new("alt-shift-r", RevealInFiles, Some(FILE_CONTEXT)),
         KeyBinding::new("ctrl-alt-`", OpenTerminalHere, Some(FILE_CONTEXT)),
+        KeyBinding::new("ctrl-alt-b", ToggleBlame, Some(FILE_CONTEXT)),
         KeyBinding::new(secondary!("i"), AskAgentAboutSelection, Some(FILE_CONTEXT)),
         // Over the editor's own Cmd/Ctrl+. (its code actions menu): the
         // same depth, bound later, so this one wins.
@@ -420,6 +459,8 @@ pub fn default_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("shift-right", FlowNudgeRightFar, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("shift-up", FlowNudgeUpFar, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new("shift-down", FlowNudgeDownFar, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new("tab", FlowNextPin, Some(FLOW_CANVAS_CONTEXT)),
+        KeyBinding::new("shift-tab", FlowPrevPin, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("0"), FlowFit, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("="), FlowZoomIn, Some(FLOW_CANVAS_CONTEXT)),
         KeyBinding::new(secondary!("+"), FlowZoomIn, Some(FLOW_CANVAS_CONTEXT)),
@@ -638,6 +679,13 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
             IconName::Workflow,
             EditFlockFlow,
         ),
+        spec(
+            Agents,
+            "Keep the agent's change here",
+            Some("the change at the cursor"),
+            IconName::Check,
+            KeepChanges,
+        ),
     ];
     commands.extend([
         spec(
@@ -782,6 +830,7 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
     }
     commands.extend([
         spec(View, "Toggle explorer", None, IconName::PanelLeft, ToggleExplorer),
+        spec(View, "Find in files", Some("search inside the project's files"), IconName::Search, FindInFiles),
         spec(View, "Toggle git panel", None, IconName::GitBranch, ToggleGitPanel),
         spec(
             View,
@@ -806,6 +855,8 @@ pub fn commands(shell: &str, active_theme: ThemeId, nest: bool, project: bool) -
         ),
         spec(Git, "Switch branch…", Some("the branch menu: switch, stash and switch, agents' branches"), IconName::GitBranch, ShowBranches),
         spec(Git, "New branch…", Some("from here, taking your changes along"), IconName::GitBranch, NewBranch),
+        spec(Git, "Blame", Some("who last changed each line of this file"), IconName::RotateCcwClock, ToggleBlame),
+        spec(Git, "File history", Some("every commit that changed this file"), IconName::RotateCcwClock, ShowFileHistory),
         spec(
             Git,
             "Pull requests",

@@ -1,81 +1,108 @@
-//! The Flock flow editor (design/app/flock-flow-editor.png): a full-window
-//! overlay over the workspace, opened from Settings › Models & roles (Edit,
-//! New flow), "Edit Flock flow…" in the palette or the composer's flow
-//! chip. A title bar (the crumb back to Settings, the flow's name and saved
-//! state, the validity pill, Templates, Test run, Done), the palette on the
-//! left, the canvas, and the inspector on the right.
+//! The flow editor (135464, 137464, 138643, 141904; sheet 139811): the
+//! Agents view's page for one flow, between the top bar and the status bar.
 //!
-//! Like the other overlays it is always rendered by the workspace and draws
-//! nothing while hidden. Flows are per user, so this is not a view of the
-//! project: it edits a file under the agent directory through `FlowStore`,
-//! saving 400 ms after each change.
+//! - The flow header (52px): ‹ Flows (‹ Flow inside a team), the flow's
+//!   tile, name and summary (inside a team the crumb), Edit | Runs |
+//!   Versions, what's going on ("Saved · applies to new runs", "1 change to
+//!   keep", "Trying with a sample request", a problem), Share (or Save flow
+//!   while it isn't saved yet), what a run costs about, "Starts from …" and
+//!   Try it (Stop while it runs).
+//! - Edit: the left panel's tabs (Build with AI | Nodes | Flow; while
+//!   trying, the try), the canvas, and the right panel (the selection's
+//!   details; while trying, the selected node's part of the run).
+//! - Runs and Versions: the flow's runs (`crate::flow_runs`) and versions
+//!   (`crate::pages::flows::versions`) under the same header.
 //!
-//! "Flow" here is a Flock flow, not the Flow board (`panes/flow`).
+//! The canvas's menus and popovers live here: the node menu, "Add a node",
+//! a loop's limit, "can ask", a problem's Fix, a comment's title, the
+//! model picker.
 
 pub mod canvas;
 pub mod doc;
 pub mod edit;
 pub mod geometry;
 pub mod inspector;
+pub mod models;
 pub mod node_card;
 pub mod paint;
 pub mod palette;
-pub mod report_sheet;
-pub mod tools_sheet;
+pub mod preview;
 pub mod run_view;
+mod ai;
+mod flow_tab;
+mod teams;
+mod trying;
+mod ui;
 
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, path::PathBuf, rc::Rc, sync::Arc};
 
 use dove_flow::{
-    Severity, Target,
-    model::{Flow, FlowId, PortRef, Wire, WireId},
+    model::{AfterLimit, Flow, NodeId, NodeKind, PortRef, Wire, WireId},
     store::FlowStore,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{
+    Icon, Sizable as _, h_flex,
+    tooltip::{ManagedTooltipExt as _, Tooltip},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use self::{
+    ai::{AiEvent, AiPanel},
     canvas::{CanvasEvent, FlowCanvas},
-    doc::{DocEvent, FlowDoc, SaveState},
+    doc::{DocEvent, FlowDoc, Place, SaveState, Selection},
+    flow_tab::FlowTab,
     inspector::{Inspector, InspectorEvent},
-    palette::{Palette, PaletteEvent, QuickAdd, QuickAddEvent},
+    palette::{Existing, NodeSearch, Palette, PaletteEvent, Pick, SearchEvent},
+    trying::{Trying, TryingEvent},
+    ui::{HEADER_H, LEFT_W, TABS_H},
 };
 use crate::{
-    chrome::top_strip,
+    agents::AgentStore,
+    chrome::model_picker::{ModelPicker, ModelPickerEvent},
+    flow_runs::RunsView,
     flow_triggers::FlowLibrary,
-    motion,
-    ai::sheet::flock_flows::{TemplatePicker, TemplatePickerEvent},
-    theme::{Tokens, tokens},
+    kit::{Menu, MenuEvent, MenuItem, menu_overlay},
+    pages::flows::{data::FlowRef, share, versions::VersionsView},
+    theme::{Tokens, tokens, with_alpha},
 };
-
-const TITLE_H: f32 = 48.;
-const FADE_IN: Duration = Duration::from_millis(160);
-const FADE_OUT: Duration = Duration::from_millis(120);
-/// A notice ("A swarm needs one way in…") shows this long.
-const NOTICE_FOR: Duration = Duration::from_secs(4);
-const BUTTON_H: f32 = 30.;
 
 #[derive(Clone, Debug)]
 pub enum FlowEditorEvent {
-    /// Done: closed. Back to Settings › Models & roles when it came from there.
+    /// Closed (‹ Flows, or another page took the view).
     Closed { back_to_settings: bool },
-    /// Test run: a new Flock chat on this flow (previews MCP posts unless `post`).
-    TestRun { flow: FlowId, post: bool },
-    /// "Add MCP server": Settings › MCP.
+    /// "Connect DeepSeek…", "Add MCP server": Settings › AI or › Tools.
+    OpenProviders,
     OpenMcpSettings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Visibility {
-    Hidden,
-    Open,
-    Closing,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    Ai,
+    Nodes,
+    Flow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Edit,
+    Runs,
+    Versions,
+}
+
+/// The editor drawn last: the one a panel's menu opens in.
+struct Current(WeakEntity<FlowEditor>);
+
+impl Global for Current {}
+
+/// Open `items` as a menu at `at` over the flow editor (the details'
+/// selects use it).
+pub(crate) fn open_menu(items: Vec<MenuItem>, at: Point<Pixels>, width: f32, window: &mut Window, cx: &mut App) {
+    let Some(editor) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) else { return };
+    editor.update(cx, |editor, cx| editor.show_menu(items, at, width, window, cx));
 }
 
 /// What's open while editing.
@@ -83,34 +110,50 @@ struct Session {
     doc: Entity<FlowDoc>,
     canvas: Entity<FlowCanvas>,
     inspector: Entity<Inspector>,
+    ai: Entity<AiPanel>,
+    flow_tab: Entity<FlowTab>,
+    trying: Option<Entity<Trying>>,
+    runs: Option<Entity<RunsView>>,
+    versions: Option<Entity<VersionsView>>,
     _subscriptions: Vec<Subscription>,
 }
 
-struct QuickAddOpen {
-    popover: Entity<QuickAdd>,
+struct SearchOpen {
+    popover: Entity<NodeSearch>,
     world: geometry::Pos,
     from: Option<PortRef>,
     _subscription: Subscription,
 }
 
+/// A popover over the canvas.
+enum Popover {
+    /// A loop's limit, or "can ask" (with its "What for").
+    Wire { wire: WireId, at: Point<Pixels>, purpose: Entity<TextareaState>, _subscription: Subscription },
+    /// A comment's title.
+    Comment { at: Point<Pixels>, title: Entity<InputState>, _subscription: Subscription },
+}
+
 pub struct FlowEditor {
-    visibility: Visibility,
-    generation: u64,
+    open: bool,
     focus_handle: FocusHandle,
     restore_focus: Option<FocusHandle>,
-    from_settings: bool,
     session: Option<Session>,
     palette: Entity<Palette>,
-    quick_add: Option<QuickAddOpen>,
-    templates: Option<(Entity<TemplatePicker>, Subscription)>,
-    problems_open: bool,
-    test_menu_open: bool,
-    notice: Option<(SharedString, Instant)>,
+    left: Left,
+    /// A narrow window: the left panel open as a drawer over the canvas.
+    drawer: Option<Left>,
+    /// An unsaved copy of a template ("Change it first"): ‹ Templates and Discard.
+    template: Option<String>,
+    mode: Mode,
+    search: Option<SearchOpen>,
+    menu: Option<(Entity<Menu>, Subscription)>,
+    picker: Option<(Entity<ModelPicker>, Subscription)>,
+    popover: Option<Popover>,
+    notice: Option<SharedString>,
     notice_task: Option<Task<()>>,
-    close_task: Option<Task<()>>,
-    /// The project the editor was opened from: its MCP servers.
+    /// The project it was opened from (its MCP servers, Save flow's place).
     cwd: Option<PathBuf>,
-    /// What the environment check last looked at (models and MCP uses).
+    /// What the environment check last looked at.
     env_signature: Option<String>,
     env_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -124,27 +167,79 @@ impl Focusable for FlowEditor {
     }
 }
 
+/// A notice shows this long.
+const NOTICE_FOR: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// "Starts from …": the trigger kinds, as the header and the Flow tab say them.
+pub(crate) const STARTS: [(&str, &str, &str); 7] = [
+    ("onTask", "Starts from a task", "A task you give it"),
+    ("onPrComment", "Starts from a PR comment", "A comment on a PR"),
+    ("onFileSave", "Starts from a file save", "A saved file"),
+    ("onSchedule", "Starts from a schedule", "A schedule"),
+    ("onMerge", "Starts from a merge", "A merge"),
+    ("onIssue", "Starts from an issue", "An issue"),
+    ("onPullRequest", "Starts from a pull request", "A pull request opening"),
+];
+
+/// Which of [`STARTS`] `kind` is.
+pub(crate) fn start_index(kind: &NodeKind) -> Option<usize> {
+    Some(match kind {
+        NodeKind::OnPrompt => 0,
+        NodeKind::OnPrComment { .. } => 1,
+        NodeKind::OnFileSave { .. } => 2,
+        NodeKind::OnSchedule { .. } => 3,
+        NodeKind::OnMerge { .. } => 4,
+        NodeKind::OnIssue { .. } => 5,
+        NodeKind::OnPullRequest { .. } => 6,
+        _ => return None,
+    })
+}
+
+/// A new trigger of [`STARTS`] `ix`.
+pub(crate) fn start_kind(ix: usize) -> NodeKind {
+    match ix {
+        4 => NodeKind::OnMerge { branch: None },
+        5 => NodeKind::OnIssue { label: None },
+        6 => NodeKind::OnPullRequest { branch: None },
+        ix => palette::new_kind(STARTS[ix.min(3)].0).unwrap_or(NodeKind::OnPrompt),
+    }
+}
+
+/// Where the flow `doc` is saved, as the Flows page names it.
+fn flow_ref(doc: &FlowDoc) -> Option<FlowRef> {
+    match doc.place()? {
+        Place::User(_) => Some(FlowRef::User(doc.flow().id.clone())),
+        Place::Project(path) => Some(FlowRef::Project(path.clone())),
+    }
+}
+
 impl FlowEditor {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let palette = cx.new(|cx| Palette::new(window, cx));
         let subscriptions = vec![cx.subscribe_in(&palette, window, |this, _, event: &PaletteEvent, window, cx| match event {
             PaletteEvent::Add(id) => this.add_at_center(id, window, cx),
+            PaletteEvent::AddTeam(name) => {
+                let kind = NodeKind::Swarm { swarm: dove_flow::model::SwarmId::new(format!("saved:{name}")) };
+                this.add_kind_at_center(kind, window, cx);
+            }
         })];
+        cx.set_global(Current(cx.entity().downgrade()));
         FlowEditor {
-            visibility: Visibility::Hidden,
-            generation: 0,
+            open: false,
             focus_handle: cx.focus_handle(),
             restore_focus: None,
-            from_settings: false,
             session: None,
             palette,
-            quick_add: None,
-            templates: None,
-            problems_open: false,
-            test_menu_open: false,
+            left: Left::Nodes,
+            drawer: None,
+            template: None,
+            mode: Mode::Edit,
+            search: None,
+            menu: None,
+            picker: None,
+            popover: None,
             notice: None,
             notice_task: None,
-            close_task: None,
             cwd: None,
             env_signature: None,
             env_task: None,
@@ -153,42 +248,49 @@ impl FlowEditor {
     }
 
     pub fn is_visible(&self) -> bool {
-        self.visibility == Visibility::Open
+        self.open
     }
 
-    /// Open on `flow` (saved through `store`; `None` edits a scratch copy).
-    /// `cwd`: the project it was opened from, for its MCP servers.
-    pub fn open(
+    /// Open on `flow` saved at `place` (`None`: not saved yet, until Save flow).
+    pub fn open_at(
         &mut self,
         flow: Flow,
-        store: Option<Arc<FlowStore>>,
+        place: Option<Place>,
+        template: Option<String>,
         cwd: Option<PathBuf>,
-        from_settings: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.visibility == Visibility::Hidden {
+        self.template = template.filter(|name| !name.is_empty() && place.is_none());
+        if !self.open {
             self.restore_focus = window.focused(cx);
         }
         self.flush(cx);
-        let doc = cx.new(|_| FlowDoc::new(flow, store));
+        // Keys connected since the last open show as connected.
+        models::refresh();
+        let flow_id = flow.id.clone();
+        let doc = cx.new(|_| FlowDoc::new(flow, place));
         let canvas = cx.new(|cx| FlowCanvas::new(doc.clone(), cx));
-        let cwd_for_check = cwd.clone();
-        let inspector = cx.new(|cx| Inspector::new(doc.clone(), cwd, window, cx));
+        let inspector = cx.new(|cx| Inspector::new(doc.clone(), cx));
+        let ai = cx.new(|cx| AiPanel::new(doc.clone(), window, cx));
+        let flow_tab = cx.new(|cx| FlowTab::new(doc.clone(), window, cx));
         let subscriptions = vec![
-            cx.subscribe_in(&canvas, window, |this, _, event: &CanvasEvent, window, cx| match event {
-                CanvasEvent::QuickAdd { screen, world, from } => this.open_quick_add(*screen, *world, from.clone(), window, cx),
-                CanvasEvent::Notice(text) => this.show_notice(text.clone(), cx),
-                CanvasEvent::OpenCopy { .. } => {}
-            }),
-            cx.subscribe(&inspector, |this, _, event: &InspectorEvent, cx| match event {
-                InspectorEvent::OpenMcpSettings => cx.emit(FlowEditorEvent::OpenMcpSettings),
+            cx.subscribe_in(&canvas, window, |this, _, event: &CanvasEvent, window, cx| this.canvas_event(event, window, cx)),
+            cx.subscribe_in(&inspector, window, |this, _, event: &InspectorEvent, window, cx| match event {
+                InspectorEvent::PickModel { node, anchor } => this.pick_model(node.clone(), *anchor, window, cx),
+                InspectorEvent::Tools { node, at } => this.tools_menu(node.clone(), *at, window, cx),
+                InspectorEvent::AddInput { node, at } => this.inputs_menu(node.clone(), *at, window, cx),
                 InspectorEvent::Notice(text) => this.show_notice(text.clone(), cx),
+            }),
+            cx.subscribe(&ai, |this, _, event: &AiEvent, cx| match event {
+                AiEvent::Notice(text) => this.show_notice(text.clone(), cx),
             }),
             cx.subscribe(&doc, |this, doc, event: &DocEvent, cx| {
                 if matches!(event, DocEvent::Saved) && *doc.read(cx).save_state() == SaveState::Saved {
-                    // Composer chips, the Advanced card and triggers read the library.
                     FlowLibrary::refresh_global(cx);
+                    if let Some(versions) = this.session.as_ref().and_then(|session| session.versions.clone()) {
+                        versions.update(cx, |versions, cx| versions.refresh(cx));
+                    }
                 }
                 if matches!(event, DocEvent::Changed) {
                     this.check_environment(cx);
@@ -197,60 +299,105 @@ impl FlowEditor {
             }),
         ];
         let focus = canvas.read(cx).focus_handle(cx);
-        self.session = Some(Session { doc, canvas, inspector, _subscriptions: subscriptions });
-        self.cwd = cwd_for_check;
+        self.session = Some(Session { doc, canvas, inspector, ai, flow_tab, trying: None, runs: None, versions: None, _subscriptions: subscriptions });
+        self.cwd = cwd;
         self.env_signature = None;
         self.check_environment(cx);
-        self.from_settings = from_settings;
-        self.quick_add = None;
-        self.templates = None;
-        self.problems_open = false;
-        self.test_menu_open = false;
+        self.left = Left::Nodes;
+        self.drawer = None;
+        self.mode = Mode::Edit;
+        self.search = None;
+        self.menu = None;
+        self.picker = None;
+        self.popover = None;
         self.notice = None;
-        self.close_task = None;
-        if self.visibility != Visibility::Open {
-            self.visibility = Visibility::Open;
-            self.generation += 1;
+        self.open = true;
+        if crate::flow_runs::runs_view::wants_runs(&flow_id, cx) {
+            self.set_mode(Mode::Runs, window, cx);
         }
+        window.dispatch_action(Box::new(crate::actions::ShowAgentsView), cx);
         focus.focus(window, cx);
         cx.notify();
     }
 
-    /// Done: save what's pending, fade out, hand focus back.
+    /// Open on `flow` saved in your flows (`store`; `None`: not saved yet).
+    pub fn open(&mut self, flow: Flow, store: Option<Arc<FlowStore>>, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_at(flow, store.map(Place::User), None, cwd, window, cx);
+    }
+
+    /// A new flow from a description (the Flows page's "Describe a flow…"):
+    /// a starting flow, and Build with AI asked to make what it says.
+    pub fn build_with_ai(&mut self, prompt: String, cwd: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut flow = dove_flow::templates::template("blank").unwrap_or_else(|| dove_flow::default_flow(&[], false));
+        flow.id = dove_flow::store::new_id();
+        flow.name = prompt.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
+        flow.summary = prompt.clone();
+        self.open_at(flow, None, None, cwd, window, cx);
+        self.left = Left::Ai;
+        if let Some(session) = &self.session {
+            session.ai.update(cx, |ai, cx| ai.ask(prompt, cx));
+        }
+    }
+
+    /// Leave the editor: save what's pending, hand focus back.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visibility != Visibility::Open {
+        if !self.open {
             return;
         }
         self.flush(cx);
-        self.visibility = Visibility::Closing;
-        self.generation += 1;
-        self.quick_add = None;
-        self.templates = None;
-        let fade = motion::duration(FADE_OUT, cx);
-        let restore = self.restore_focus.take();
-        if let Some(previous) = restore {
+        if let Some(trying) = self.session.as_ref().and_then(|session| session.trying.clone()) {
+            trying.update(cx, |trying, cx| trying.stop(cx));
+        }
+        self.open = false;
+        self.session = None;
+        self.search = None;
+        self.menu = None;
+        self.picker = None;
+        self.popover = None;
+        if let Some(previous) = self.restore_focus.take() {
             previous.focus(window, cx);
         }
-        self.close_task = Some(cx.spawn(async move |this, cx| {
-            if !fade.is_zero() {
-                cx.background_executor().timer(fade).await;
-            }
-            let _ = this.update(cx, |this, cx| {
-                if this.visibility == Visibility::Closing {
-                    this.visibility = Visibility::Hidden;
-                    this.session = None;
-                    cx.notify();
-                }
-            });
-        }));
         FlowLibrary::refresh_global(cx);
-        cx.emit(FlowEditorEvent::Closed { back_to_settings: self.from_settings });
+        cx.emit(FlowEditorEvent::Closed { back_to_settings: false });
         cx.notify();
     }
 
-    /// Check the environment (models signed in, MCP servers set up) off the
-    /// UI thread, when what it looks at changed: at open, and after an edit
-    /// to a model, a grant, an MCP tool node or a report destination.
+    /// ‹ Flows: back to the Flows page.
+    fn back_to_flows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let templates = self.is_template_copy(cx);
+        self.close(window, cx);
+        if templates {
+            crate::pages::flows::open_templates(window, cx);
+        } else {
+            crate::pages::flows::open(window, cx);
+        }
+    }
+
+    /// Whether the open flow is a template's copy not saved yet.
+    fn is_template_copy(&self, cx: &App) -> bool {
+        self.template.is_some() && self.session.as_ref().is_some_and(|session| session.doc.read(cx).place().is_none())
+    }
+
+    /// Reopen after Share moved the flow between your flows and the project's.
+    fn reopen(&mut self, at: FlowRef, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = self.cwd.clone();
+        match at {
+            FlowRef::Project(path) => match dove_flow::project::read(&path) {
+                Ok(flow) => self.open_at(flow, Some(Place::Project(path)), None, cwd, window, cx),
+                Err(err) => self.show_notice(format!("The flow can't open: {err}").into(), cx),
+            },
+            FlowRef::User(id) => {
+                let Some(dir) = dove_agents::native::agent_dir() else { return };
+                let store = Arc::new(FlowStore::open(&dir));
+                match store.load(&id) {
+                    Ok(flow) => self.open_at(flow, Some(Place::User(store)), None, cwd, window, cx),
+                    Err(err) => self.show_notice(format!("The flow can't open: {err}").into(), cx),
+                }
+            }
+            FlowRef::Builtin => {}
+        }
+    }
+
     fn check_environment(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let flow = session.doc.read(cx).flow().clone();
@@ -262,17 +409,14 @@ impl FlowEditor {
         let Some(cwd) = self.cwd.clone().or_else(dove_agents::native::agent_dir) else { return };
         let doc = session.doc.downgrade();
         let work = cx.background_executor().spawn(async move { dove_agents::native::check_flow(&flow, &cwd) });
-        self.env_task = Some(cx.spawn(async move |_, cx| {
-            match work.await {
-                Ok(problems) => {
-                    let _ = doc.update(cx, |doc, cx| doc.set_env_problems(problems, cx));
-                }
-                Err(err) => log::warn!("checking the flow's models and MCP servers: {err:#}"),
+        self.env_task = Some(cx.spawn(async move |_, cx| match work.await {
+            Ok(problems) => {
+                let _ = doc.update(cx, |doc, cx| doc.set_env_problems(problems, cx));
             }
+            Err(err) => log::warn!("checking the flow's models and MCP servers: {err:#}"),
         }));
     }
 
-    /// Write a pending change now (Done, or another flow opening).
     fn flush(&mut self, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         if let Some(Err(err)) = session.doc.update(cx, |doc, _| doc.flush()) {
@@ -281,7 +425,7 @@ impl FlowEditor {
     }
 
     fn show_notice(&mut self, text: SharedString, cx: &mut Context<Self>) {
-        self.notice = Some((text, Instant::now()));
+        self.notice = Some(text);
         self.notice_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_FOR).await;
             let _ = this.update(cx, |this, cx| {
@@ -292,159 +436,657 @@ impl FlowEditor {
         cx.notify();
     }
 
+    fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = mode;
+        let Some(session) = &mut self.session else { return };
+        let doc = session.doc.read(cx);
+        let id = doc.flow().id.clone();
+        let at = flow_ref(doc);
+        match mode {
+            Mode::Runs if session.runs.is_none() => session.runs = Some(cx.new(|cx| RunsView::new(id, window, cx))),
+            Mode::Versions if session.versions.is_none() => {
+                if let Some(at) = at {
+                    session.versions = Some(cx.new(|cx| VersionsView::new(at, window, cx)));
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// Versions, for "See what changed" on a flow someone else changed.
+    pub fn show_versions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_mode(Mode::Versions, window, cx);
+    }
+
+    /// Save flow: a flow that isn't saved yet goes to the project's
+    /// `.dove/flows` (or your flows without a project) and saves from now on.
+    fn save_flow(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let flow = session.doc.read(cx).flow().clone();
+        let result = match self.cwd.clone() {
+            Some(root) => dove_flow::project::create(&root, &flow).and_then(|path| session.doc.update(cx, |doc, cx| doc.set_place(Place::Project(path), cx))),
+            None => match dove_agents::native::agent_dir() {
+                Some(dir) => {
+                    let store = Arc::new(FlowStore::open(&dir));
+                    store.create(flow).and_then(|saved| {
+                        session.doc.update(cx, |doc, cx| {
+                            doc.set_id(saved.id.clone());
+                            doc.set_place(Place::User(store), cx)
+                        })
+                    })
+                }
+                None => Err(std::io::Error::other("no configuration folder")),
+            },
+        };
+        match result {
+            Ok(()) => FlowLibrary::refresh_global(cx),
+            Err(err) => self.show_notice(format!("The flow couldn't be saved: {err}").into(), cx),
+        }
+        cx.notify();
+    }
+
+    /// Starts from …: the top level's trigger becomes `ix`'s kind.
+    fn set_start(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        session.doc.update(cx, |doc, cx| {
+            if !doc.scope().is_empty() {
+                doc.leave_to(0, cx);
+            }
+            let kind = start_kind(ix);
+            match doc.graph().nodes.iter().find(|node| node.kind.is_trigger()).map(|node| node.id.clone()) {
+                Some(id) => doc.update_whole(&id, None, |node| node.kind = kind, cx),
+                None => {
+                    let left = doc.graph().nodes.iter().map(|node| node.at[0]).fold(f32::MAX, f32::min);
+                    let top = doc.graph().nodes.iter().map(|node| node.at[1]).fold(f32::MAX, f32::min);
+                    let at = if left == f32::MAX { [0., 0.] } else { [left - 200., top] };
+                    doc.add_node(kind, geometry::snap(at), Vec::new(), cx);
+                }
+            }
+        });
+    }
+
+    /// Select what the first error points at (its team entered) and scroll it into view.
+    fn reveal_problem(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let target = session.doc.read(cx).problems().find(|problem| problem.severity == dove_flow::Severity::Error).and_then(|problem| problem.at.first().cloned());
+        let Some(target) = target else { return };
+        if !session.doc.update(cx, |doc, cx| doc.reveal(&target, cx)) {
+            return;
+        }
+        if let dove_flow::Target::Node { node, .. } = &target {
+            let canvas = session.canvas.clone();
+            let node = node.clone();
+            // After the canvas has laid out the entered scope.
+            cx.defer(move |cx| {
+                canvas.update(cx, |canvas, cx| {
+                    if let Some(rect) = canvas.node_rect(&node) {
+                        canvas.center_on(rect, cx);
+                    }
+                })
+            });
+        }
+    }
+
+    fn try_it(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(|session| session.doc.read(cx).error_count() > 0) {
+            self.reveal_problem(cx);
+            self.show_notice("Fix the flow's problem first: Try it is off until it's fixed.".into(), cx);
+            return;
+        }
+        let Some(session) = &mut self.session else { return };
+        let trying = match &session.trying {
+            Some(trying) => trying.clone(),
+            None => {
+                let trying = cx.new(|cx| Trying::new(session.doc.clone(), session.canvas.clone(), self.cwd.clone(), window, cx));
+                session._subscriptions.push(cx.subscribe_in(&trying, window, |this, _, event: &TryingEvent, window, cx| match event {
+                    TryingEvent::Close => {
+                        if let Some(session) = &mut this.session {
+                            session.trying = None;
+                            session.canvas.update(cx, |canvas, cx| canvas.clear_run(cx));
+                        }
+                        cx.notify();
+                    }
+                    TryingEvent::Earlier => this.set_mode(Mode::Runs, window, cx),
+                    TryingEvent::Notice(text) => this.show_notice(text.clone(), cx),
+                }));
+                session.trying = Some(trying.clone());
+                trying
+            }
+        };
+        trying.update(cx, |trying, cx| trying.start(window, cx));
+        cx.notify();
+    }
+
     // Adding nodes.
 
     fn add_at_center(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = match id {
+            "team" => NodeKind::Swarm { swarm: dove_flow::model::SwarmId::new("") },
+            id => match palette::new_kind(id) {
+                Some(kind) => kind,
+                None => return,
+            },
+        };
+        self.add_kind_at_center(kind, window, cx);
+    }
+
+    fn add_kind_at_center(&mut self, kind: NodeKind, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        let Some(kind) = palette::new_kind(id) else { return };
         let center = session.canvas.read(cx).center_world();
-        let at = geometry::snap([center[0] - geometry::NODE_W / 2., center[1] - geometry::HEADER_H]);
+        let at = geometry::snap([center[0] - geometry::node_width(&kind, false) / 2., center[1] - geometry::HEAD_H]);
         session.doc.update(cx, |doc, cx| doc.add_node(kind, at, Vec::new(), cx));
         let focus = session.canvas.read(cx).focus_handle(cx);
         focus.focus(window, cx);
     }
 
-    fn open_quick_add(
-        &mut self,
-        screen: Point<Pixels>,
-        world: geometry::Pos,
-        from: Option<PortRef>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = &self.session else { return };
-        let from_port = from.as_ref().and_then(|end| {
-            let doc = session.doc.read(cx);
-            let node = doc.node(&end.node)?;
-            dove_flow::ports::find(&node.kind, &doc.flow().swarms, &end.port)
-        });
-        let swarms = session.doc.read(cx).flow().swarms.clone();
-        let takes = move |kind: &dove_flow::model::NodeKind| match &from_port {
-            Some(port) => palette::compatible_port(kind, &swarms, port).is_some(),
-            None => true,
-        };
-        let popover = cx.new(|cx| QuickAdd::new(screen, takes, window, cx));
-        let subscription = cx.subscribe_in(&popover, window, |this, _, event: &QuickAddEvent, window, cx| {
-            let open = this.quick_add.take();
-            if let (QuickAddEvent::Picked(id), Some(open)) = (event, open) {
-                this.add_from_quick(id, open.world, open.from, window, cx);
-            }
-            if let Some(session) = &this.session {
-                let focus = session.canvas.read(cx).focus_handle(cx);
-                focus.focus(window, cx);
-            }
-            cx.notify();
-        });
-        self.quick_add = Some(QuickAddOpen { popover, world, from, _subscription: subscription });
-        cx.notify();
-    }
-
-    /// A node picked in quick add, wired to the port the drag came from.
-    fn add_from_quick(&mut self, id: &str, world: geometry::Pos, from: Option<PortRef>, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else { return };
-        let Some(kind) = palette::new_kind(id) else { return };
-        let doc = session.doc.clone();
-        let wire = from.and_then(|end| {
-            let doc = doc.read(cx);
-            let node = doc.node(&end.node)?;
-            let port = dove_flow::ports::find(&node.kind, &doc.flow().swarms, &end.port)?;
-            let other = palette::compatible_port(&kind, &doc.flow().swarms, &port)?;
-            let blank = PortRef { node: dove_flow::model::NodeId::new(""), port: other.id.clone() };
-            let (from, to, wire_kind) = match port.dir {
-                dove_flow::ports::PortDir::In => (blank, end, dove_flow::ports::infer(&other, &port)?),
-                _ => (end, blank, dove_flow::ports::infer(&port, &other)?),
-            };
-            Some(Wire { id: WireId::new(""), kind: wire_kind, from, to, retry: None })
-        });
-        // The new card's port lands where the drag let go.
-        let at = match &wire {
-            Some(wire) if wire.to.node.as_str().is_empty() => [world[0], world[1] - geometry::HEADER_H - 20.],
-            Some(_) => [world[0] - geometry::NODE_W, world[1] - geometry::HEADER_H - 20.],
-            None => [world[0] - geometry::NODE_W / 2., world[1] - geometry::HEADER_H / 2.],
-        };
-        doc.update(cx, |doc, cx| doc.add_node(kind, geometry::snap(at), wire.into_iter().collect(), cx));
-    }
-
-    // Title bar actions.
-
-    fn open_templates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.session.as_ref().and_then(|session| session.doc.read(cx).flow().template.clone());
-        let picker = cx.new(|cx| TemplatePicker::new(selected.as_deref(), window, cx));
-        let subscription = cx.subscribe_in(&picker, window, |this, _, event: &TemplatePickerEvent, window, cx| {
-            this.templates = None;
-            match event {
-                TemplatePickerEvent::Picked { flow } => {
-                    if let Some(session) = &this.session {
-                        session.doc.update(cx, |doc, cx| doc.use_template(flow.clone(), cx));
-                        session.canvas.update(cx, |canvas, cx| canvas.fit(cx));
-                    }
-                }
-                TemplatePickerEvent::Imported { path } => this.import(path.clone(), cx),
-                TemplatePickerEvent::Cancelled => {}
-            }
-            if let Some(session) = &this.session {
-                let focus = session.canvas.read(cx).focus_handle(cx);
-                focus.focus(window, cx);
-            }
-            cx.notify();
-        });
-        self.templates = Some((picker, subscription));
-        cx.notify();
-    }
-
-    /// A `.dove-flow` file's graph into this flow (as a template is).
-    fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else { return };
-        let parsed = std::fs::read_to_string(&path)
-            .map_err(|err| dove_flow::LoadError::Io(err.to_string()))
-            .and_then(|text| dove_flow::parse(&text));
-        match parsed {
-            Ok(flow) => {
-                session.doc.update(cx, |doc, cx| doc.use_template(flow, cx));
-                session.canvas.update(cx, |canvas, cx| canvas.fit(cx));
-            }
-            Err(err) => self.show_notice(format!("{} couldn't be imported: {err}", path.display()).into(), cx),
-        }
-    }
-
-    fn test_run(&mut self, post: bool, cx: &mut Context<Self>) {
-        self.test_menu_open = false;
+    /// "Add a node" at `screen`, from pin `from` when a drag let go or
+    /// `connect` (C on a focused pin: the inputs already there that take it).
+    fn open_search(&mut self, screen: Point<Pixels>, world: geometry::Pos, from: Option<PortRef>, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
         let doc = session.doc.read(cx);
-        if doc.error_count() > 0 {
-            self.show_notice("Fix the flow's problems first: errors block a test run.".into(), cx);
-            return;
-        }
-        let flow = doc.flow().id.clone();
-        session.doc.update(cx, |doc, _| {
-            if let Some(Err(err)) = doc.flush() {
-                log::warn!("saving the flow before its test run: {err}");
-            }
+        let swarms = doc.flow().swarms.clone();
+        let from_port = from.as_ref().and_then(|end| {
+            let node = doc.node(&end.node)?;
+            let port = dove_flow::ports::find(&node.kind, &swarms, &end.port)?;
+            let label = if port.label.is_empty() { end.port.to_string() } else { port.label.clone() };
+            Some((port, label))
         });
-        cx.emit(FlowEditorEvent::TestRun { flow, post });
+        // Inputs already on the canvas that take what the pin gives.
+        let existing: Vec<Existing> = match &from_port {
+            Some((port, from_label)) if port.dir == dove_flow::ports::PortDir::Out && port.ty == dove_flow::ports::PortType::Data => doc
+                .graph()
+                .nodes
+                .iter()
+                .filter(|node| from.as_ref().is_some_and(|from| from.node != node.id))
+                .flat_map(|node| {
+                    dove_flow::ports::ports(&node.kind, &swarms)
+                        .into_iter()
+                        .filter(|input| input.dir == dove_flow::ports::PortDir::In && dove_flow::ports::infer(port, input).is_some())
+                        .map(|input| {
+                            let report = matches!(node.kind, NodeKind::ReportToYou(_));
+                            let title = geometry::node_title(&swarms, node);
+                            // An input that takes several wires gets a row named after the pin.
+                            let name = if input.multi {
+                                from_label.clone()
+                            } else {
+                                // As the card writes it ("question" for a check's value).
+                                Some(geometry::port_label(&node.kind, &input)).filter(|label| !label.is_empty()).unwrap_or_else(|| input.id.to_string())
+                            };
+                            Existing {
+                                port: PortRef { node: node.id.clone(), port: input.id.clone() },
+                                label: if report { title } else { format!("{title} · {name}") },
+                                // What it takes, as the keyboard's "Connect … to" says it.
+                                takes: if report {
+                                    "in the summary".to_owned()
+                                } else {
+                                    input.pin.unwrap_or(dove_flow::model::PinType::Text).word().to_owned()
+                                },
+                                color: geometry::node_color(node),
+                                icon: node_card::node_icon(node),
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let popover = cx.new(|cx| NodeSearch::new(screen, from_port, existing, connect, swarms, window, cx));
+        let subscription = cx.subscribe_in(&popover, window, |this, _, event: &SearchEvent, window, cx| {
+            let open = this.search.take();
+            if let Some(session) = &this.session {
+                session.canvas.update(cx, |canvas, cx| canvas.set_pending(None, cx));
+            }
+            if let (SearchEvent::Picked(pick), Some(open)) = (event, open) {
+                this.picked(pick.clone(), open.world, open.from, window, cx);
+            }
+            if let Some(session) = &this.session {
+                let focus = session.canvas.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
+            cx.notify();
+        });
+        let pending = from.clone().filter(|_| !connect).map(|from| (from, world));
+        if let Some(session) = &self.session {
+            session.canvas.update(cx, |canvas, cx| canvas.set_pending(pending, cx));
+        }
+        self.search = Some(SearchOpen { popover, world, from, _subscription: subscription });
+        cx.notify();
     }
 
-    fn reveal_problem(&mut self, target: Target, cx: &mut Context<Self>) {
+    /// A row of "Add a node" picked: a new node wired to the pin the drag
+    /// came from, an existing input wired to it, a comment, or paste.
+    fn picked(&mut self, pick: Pick, world: geometry::Pos, from: Option<PortRef>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = &self.session else { return };
-        self.problems_open = false;
-        let shown = session.doc.update(cx, |doc, cx| doc.reveal(&target, cx));
-        if !shown {
+        let doc = session.doc.clone();
+        match pick {
+            Pick::Comment => session.canvas.update(cx, |canvas, cx| canvas.comment_around_selection(cx)),
+            Pick::Paste => session.canvas.update(cx, |canvas, cx| canvas.paste(window, cx)),
+            Pick::Existing(to) => {
+                let Some(from) = from else { return };
+                let wire = doc.read(cx).node(&from.node).zip(doc.read(cx).node(&to.node)).and_then(|(a, b)| {
+                    let swarms = &doc.read(cx).flow().swarms;
+                    let out = dove_flow::ports::find(&a.kind, swarms, &from.port)?;
+                    let input = dove_flow::ports::find(&b.kind, swarms, &to.port)?;
+                    Some(Wire::new(WireId::new(""), dove_flow::ports::infer(&out, &input)?, from.clone(), to.clone()))
+                });
+                if let Some(wire) = wire {
+                    doc.update(cx, |doc, cx| doc.connect(wire, None, cx));
+                }
+            }
+            Pick::New(id) => {
+                let kind = match id {
+                    "team" => NodeKind::Swarm { swarm: dove_flow::model::SwarmId::new("") },
+                    id => match palette::new_kind(id) {
+                        Some(kind) => kind,
+                        None => return,
+                    },
+                };
+                let wire = from.and_then(|end| {
+                    let doc = doc.read(cx);
+                    let node = doc.node(&end.node)?;
+                    let port = dove_flow::ports::find(&node.kind, &doc.flow().swarms, &end.port)?;
+                    let other = palette::compatible_port(&kind, &doc.flow().swarms, &port)?;
+                    let blank = PortRef { node: NodeId::new(""), port: other.id.clone() };
+                    Some(match port.dir {
+                        dove_flow::ports::PortDir::In => Wire::new(WireId::new(""), dove_flow::ports::infer(&other, &port)?, blank, end),
+                        _ => Wire::new(WireId::new(""), dove_flow::ports::infer(&port, &other)?, end, blank),
+                    })
+                });
+                let width = geometry::node_width(&kind, !doc.read(cx).scope().is_empty());
+                let at = match &wire {
+                    Some(wire) if wire.to.node.as_str().is_empty() => [world[0], world[1] - geometry::HEAD_H - 20.],
+                    Some(_) => [world[0] - width, world[1] - geometry::HEAD_H - 20.],
+                    None => [world[0] - width / 2., world[1] - geometry::HEAD_H / 2.],
+                };
+                if matches!(kind, NodeKind::Swarm { .. }) {
+                    doc.update(cx, |doc, cx| doc.add_node(kind, geometry::snap(at), Vec::new(), cx));
+                } else {
+                    doc.update(cx, |doc, cx| doc.add_node(kind, geometry::snap(at), wire.into_iter().collect(), cx));
+                }
+            }
+        }
+    }
+
+    // The canvas's events.
+
+    fn canvas_event(&mut self, event: &CanvasEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            CanvasEvent::QuickAdd { screen, world, from, connect } => self.open_search(*screen, *world, from.clone(), *connect, window, cx),
+            CanvasEvent::Notice(text) => self.show_notice(text.clone(), cx),
+            CanvasEvent::Menu { screen, world, node } => match node {
+                Some(_) => self.node_menu(*screen, window, cx),
+                None => self.open_search(*screen, *world, None, false, window, cx),
+            },
+            CanvasEvent::Wire { wire, screen } => self.open_wire(wire.clone(), *screen, window, cx),
+            CanvasEvent::Model { node, screen } => {
+                let anchor = Bounds::new(*screen, size(px(1.), px(1.)));
+                self.pick_model(node.clone(), anchor, window, cx);
+            }
+            CanvasEvent::Problem { node, screen } => self.problem_menu(node.clone(), *screen, window, cx),
+            CanvasEvent::Details { node } => {
+                if let Some(session) = &self.session {
+                    let node = node.clone();
+                    session.doc.update(cx, |doc, cx| doc.select(Selection::node(node), cx));
+                    let inspector = session.inspector.clone();
+                    cx.defer_in(window, move |_, window, cx| inspector.update(cx, |inspector, cx| inspector.focus_name(window, cx)));
+                }
+            }
+            CanvasEvent::Comment { id, screen } => self.open_comment(id.clone(), *screen, window, cx),
+            CanvasEvent::InstallServer => cx.emit(FlowEditorEvent::OpenMcpSettings),
+            // A paused node's Fix ("Paused: Anthropic key not valid"): that node, and where keys are fixed.
+            CanvasEvent::Fix(path) => {
+                if let Some(session) = &self.session {
+                    let node = NodeId::new(path.rsplit('/').next().unwrap_or(path));
+                    session.doc.update(cx, |doc, cx| doc.select(Selection::node(node), cx));
+                }
+                cx.emit(FlowEditorEvent::OpenProviders);
+            }
+            CanvasEvent::OpenCopy { .. } | CanvasEvent::RunNode { .. } | CanvasEvent::RunWire { .. } => {}
+        }
+    }
+
+    pub(crate) fn show_menu(&mut self, items: Vec<MenuItem>, at: Point<Pixels>, width: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = cx.new(|cx| Menu::new(items, at, Anchor::TopLeft, window, cx).width(width));
+        let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, window, cx| {
+            if matches!(event, MenuEvent::Dismissed) {
+                this.menu = None;
+                if let Some(session) = &this.session {
+                    let focus = session.canvas.read(cx).focus_handle(cx);
+                    focus.focus(window, cx);
+                }
+                cx.notify();
+            }
+        });
+        self.menu = Some((menu, subscription));
+        cx.notify();
+    }
+
+    /// Right-click on a node (or on several selected).
+    fn node_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let canvas = session.canvas.clone();
+        let inspector = session.inspector.clone();
+        let ai = session.ai.clone();
+        let this = cx.entity().downgrade();
+        let selection = doc.read(cx).selection().clone();
+        let count = selection.nodes.len();
+        let dispatch = |action: Box<dyn Action>| move |window: &mut Window, cx: &mut App| window.dispatch_action(action.boxed_clone(), cx);
+        let mut items = Vec::new();
+        if count > 1 {
+            items.push(MenuItem::new("Collapse into a team").kbd("Ctrl G").icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
+            {
+                let canvas = canvas.clone();
+                items.push(MenuItem::new("Add a comment around").kbd("C").icon(IconName::FileText).on_select(move |_, cx| canvas.update(cx, |canvas, cx| canvas.comment_around_selection(cx))));
+            }
+            items.push(MenuItem::new(format!("Duplicate {count} nodes")).kbd("Ctrl D").icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
+            items.push(MenuItem::separator());
+            {
+                let (ai, this) = (ai.clone(), this.clone());
+                items.push(MenuItem::new("Ask AI about these").ai().on_select(move |window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.left = Left::Ai;
+                        cx.notify();
+                    });
+                    ai.update(cx, |ai, cx| ai.focus_with("", window, cx));
+                }));
+            }
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new(format!("Delete {count} nodes")).kbd("Del").icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
+        } else {
+            let Some(node) = selection.single_node().and_then(|id| doc.read(cx).node(id)).cloned() else { return };
+            let id = node.id.clone();
+            let name = geometry::node_title(&doc.read(cx).flow().swarms, &node);
+            {
+                let (doc, inspector, id) = (doc.clone(), inspector.clone(), id.clone());
+                items.push(MenuItem::new("Rename").kbd("F2").icon(IconName::PencilLine).on_select(move |window, cx| {
+                    doc.update(cx, |doc, cx| doc.select(Selection::node(id.clone()), cx));
+                    let inspector = inspector.clone();
+                    window.defer(cx, move |window, cx| inspector.update(cx, |inspector, cx| inspector.focus_name(window, cx)));
+                }));
+            }
+            if let Some(model) = models::node_model(&node.kind) {
+                let current = geometry::strip_effort(model.trim()).to_owned();
+                let choices = model_choices(this.clone(), doc.clone(), id.clone(), &current, at, doc.read(cx).flow());
+                items.push(MenuItem::new("Change model").logo(models::label(&current).1).submenu(choices).submenu_width(240.));
+            }
+            if matches!(node.kind, NodeKind::Swarm { .. }) {
+                let (doc, id) = (doc.clone(), id.clone());
+                items.push(MenuItem::new("Open the team").kbd("Enter").icon(IconName::LogIn).on_select(move |_, cx| {
+                    doc.update(cx, |doc, cx| {
+                        doc.enter(&id, cx);
+                    });
+                }));
+                items.push(MenuItem::new("Take apart").kbd("Ctrl Shift G").on_select(dispatch(Box::new(crate::actions::FlowUngroup))));
+            }
+            items.push(MenuItem::new("Duplicate").kbd("Ctrl D").icon(IconName::Copy).on_select(dispatch(Box::new(crate::actions::FlowDuplicate))));
+            items.push(MenuItem::new("Collapse into a team").kbd("Ctrl G").icon(IconName::Bot).on_select(dispatch(Box::new(crate::actions::FlowMakeSwarm))));
+            {
+                let (doc, id) = (doc.clone(), id.clone());
+                let off = node.off;
+                items.push(
+                    MenuItem::new(if off { "Turn on" } else { "Turn off" })
+                        .detail(if off { "runs again" } else { "skipped in runs" })
+                        .icon(if off { IconName::Power } else { IconName::Minus })
+                        .on_select(move |_, cx| doc.update(cx, |doc, cx| doc.update_whole(&id, None, |node| node.off = !off, cx))),
+                );
+            }
+            items.push(MenuItem::separator());
+            {
+                let (ai, this) = (ai.clone(), this.clone());
+                items.push(MenuItem::new("Ask AI to change this node").ai().on_select(move |window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.left = Left::Ai;
+                        cx.notify();
+                    });
+                    ai.update(cx, |ai, cx| ai.focus_with(&format!("Change {name}: "), window, cx));
+                }));
+            }
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Delete").kbd("Del").icon(IconName::Trash).danger().on_select(dispatch(Box::new(crate::actions::FlowDelete))));
+        }
+        self.show_menu(items, at, 260., window, cx);
+    }
+
+    /// A node's problem Fix: use the same model through another provider,
+    /// connect its provider, pick another model, or turn the node off.
+    fn problem_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let Some(found) = doc.read(cx).node(&node).cloned() else { return };
+        let this = cx.entity().downgrade();
+        let catalog = models::catalog();
+        let mut items = Vec::new();
+        if let Some(selector) = models::node_model(&found.kind)
+            && let Some(model) = catalog.find(&selector)
+        {
+            if let Some(other) = catalog.same_elsewhere(model) {
+                let (doc, node) = (doc.clone(), node.clone());
+                let selector = other.selector.clone();
+                let same_price = (other.input - model.input).abs() < 1e-9 && (other.output - model.output).abs() < 1e-9;
+                items.push(
+                    MenuItem::new(format!("Use it through {}", models::provider_name(&other.provider)))
+                        .detail(if same_price { "connected · same price" } else { "connected" })
+                        .icon(IconName::LayoutGrid)
+                        .on_select(move |_, cx| doc.update(cx, |doc, cx| set_model(doc, &node, &selector, cx))),
+                );
+            }
+            if !model.connected {
+                let this = this.clone();
+                items.push(MenuItem::new(format!("Connect {}…", models::provider_name(&model.provider))).icon(IconName::Plus).on_select(move |_, cx| {
+                    let _ = this.update(cx, |_, cx| cx.emit(FlowEditorEvent::OpenProviders));
+                }));
+            }
+            let current = geometry::strip_effort(selector.trim()).to_owned();
+            let choices = model_choices(this.clone(), doc.clone(), node.clone(), &current, at, doc.read(cx).flow());
+            items.push(MenuItem::new("Pick another model").icon(IconName::Sparkles).submenu(choices).submenu_width(240.));
+        }
+        // MCP servers missing, signed out or waiting (C03–C05).
+        let mcp = doc.read(cx).node_problems(&node).iter().any(|problem| matches!(problem.code, "C03" | "C04" | "C05"));
+        if matches!(found.kind, NodeKind::McpTool { .. }) || mcp {
+            let this = this.clone();
+            items.push(MenuItem::new("Set up MCP servers…").on_select(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.emit(FlowEditorEvent::OpenMcpSettings));
+            }));
+        }
+        items.push(MenuItem::separator());
+        {
+            let doc = doc.clone();
+            items.push(
+                MenuItem::new("Turn this node off")
+                    .icon(IconName::Minus)
+                    .on_select(move |_, cx| doc.update(cx, |doc, cx| doc.update_whole(&node, None, |node| node.off = true, cx))),
+            );
+        }
+        self.show_menu(items, at, 290., window, cx);
+    }
+
+    /// A model for `node` (an agent's, a check's judge).
+    fn pick_model(&mut self, node: NodeId, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let Some(found) = session.doc.read(cx).node(&node).cloned() else { return };
+        let current: Arc<str> = models::node_model(&found.kind).map(|model| geometry::strip_effort(model.trim()).to_owned()).unwrap_or_default().into();
+        let catalog = models::catalog();
+        let list: Vec<dove_agents::ModelInfo> = catalog
+            .connected()
+            .into_iter()
+            .map(|model| dove_agents::ModelInfo { id: model.selector.clone().into(), name: models::short_name(&model.name).into(), provider: Some(models::provider_name(&model.provider).into()) })
+            .collect();
+        if list.is_empty() {
+            self.show_notice("No model is connected: connect a provider in Settings › AI.".into(), cx);
             return;
         }
-        let node = match &target {
-            Target::Node { node, .. } => Some(node.clone()),
-            Target::Wire { wire, .. } => session.doc.read(cx).wire(wire).map(|wire| wire.from.node.clone()),
-            Target::Flow => None,
-        };
-        let canvas = session.canvas.clone();
-        // The scope may have changed: lay out next frame, then centre.
-        cx.defer(move |cx| {
-            canvas.update(cx, |canvas, cx| {
-                if let Some(rect) = node.and_then(|node| canvas.node_rect(&node)) {
-                    canvas.center_on(rect, cx);
-                }
-            });
+        let doc = session.doc.clone();
+        let picker = cx.new(|cx| ModelPicker::new(list, Some(current), anchor, window, cx));
+        let subscription = cx.subscribe_in(&picker, window, move |this, _, event: &ModelPickerEvent, window, cx| {
+            if let ModelPickerEvent::Selected(id) = event {
+                doc.update(cx, |doc, cx| set_model(doc, &node, id, cx));
+            }
+            this.picker = None;
+            // Back to the canvas, so its keys work again.
+            if let Some(session) = &this.session {
+                session.canvas.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            cx.notify();
         });
+        self.picker = Some((picker, subscription));
+        cx.notify();
+    }
+
+    /// "+ Tool": what an agent may use, ticked.
+    fn tools_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        use dove_flow::model::{Builtin, McpGrant, McpGrants};
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let Some(agent) = doc.read(cx).node(&node).and_then(|found| found.kind.agent()).cloned() else { return };
+        let mut items = vec![MenuItem::section("Built in")];
+        for (builtin, label) in [
+            (Builtin::EditFiles, "Edit files"),
+            (Builtin::Terminal, "Terminal"),
+            (Builtin::Debugger, "Debugger"),
+            (Builtin::Browser, "Browser"),
+            (Builtin::Computer, "Computer"),
+            (Builtin::Web, "Web search"),
+        ] {
+            let on = agent.tools.builtin.contains(&builtin);
+            let (doc, node) = (doc.clone(), node.clone());
+            items.push(MenuItem::new(label).checked(on).on_select(move |_, cx| {
+                doc.update(cx, |doc, cx| {
+                    doc.update_node(&node, None, |kind| {
+                        if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                            if on {
+                                agent.tools.builtin.remove(&builtin);
+                            } else {
+                                agent.tools.builtin.insert(builtin);
+                            }
+                        }
+                    }, cx)
+                })
+            }));
+        }
+        let servers: Vec<String> = AgentStore::read_global(cx).mcp_servers().iter().map(|server| server.name.to_string()).collect();
+        if !servers.is_empty() {
+            items.push(MenuItem::section("MCP servers"));
+        }
+        for server in servers.clone() {
+            let on = match &agent.tools.mcp {
+                McpGrants::All => true,
+                McpGrants::Some(grants) => grants.contains_key(&server),
+            };
+            let (doc, node, all) = (doc.clone(), node.clone(), servers.clone());
+            items.push(MenuItem::new(geometry::title_case(&server)).checked(on).on_select(move |_, cx| {
+                doc.update(cx, |doc, cx| {
+                    doc.update_node(&node, None, |kind| {
+                        if let NodeKind::Agent(agent) | NodeKind::TeamLead(agent) = kind {
+                            let mut grants = match &agent.tools.mcp {
+                                McpGrants::All => all.iter().map(|name| (name.clone(), McpGrant::All)).collect(),
+                                McpGrants::Some(grants) => grants.clone(),
+                            };
+                            if on {
+                                grants.remove(&server);
+                            } else {
+                                grants.insert(server.clone(), McpGrant::All);
+                            }
+                            agent.tools.mcp = McpGrants::Some(grants);
+                        }
+                    }, cx)
+                })
+            }));
+        }
+        let this = cx.entity().downgrade();
+        items.push(MenuItem::separator());
+        items.push(MenuItem::new("Add MCP server…").icon(IconName::Plus).on_select(move |_, cx| {
+            let _ = this.update(cx, |_, cx| cx.emit(FlowEditorEvent::OpenMcpSettings));
+        }));
+        self.show_menu(items, at, 240., window, cx);
+    }
+
+    /// "Add an input": every other node's output that can feed `node`.
+    fn inputs_menu(&mut self, node: NodeId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let read = doc.read(cx);
+        let swarms = read.flow().swarms.clone();
+        let Some(target) = read.node(&node).cloned() else { return };
+        let Some(input) = dove_flow::ports::find(&target.kind, &swarms, &dove_flow::model::PortId::new("inputs")) else { return };
+        let taken: Vec<PortRef> = read.graph().wires.iter().filter(|wire| wire.to.node == node).map(|wire| wire.from.clone()).collect();
+        let mut items = Vec::new();
+        for other in read.graph().nodes.iter().filter(|other| other.id != node) {
+            for port in dove_flow::ports::ports(&other.kind, &swarms) {
+                let from = PortRef { node: other.id.clone(), port: port.id.clone() };
+                if port.dir != dove_flow::ports::PortDir::Out || port.ty != dove_flow::ports::PortType::Data || taken.contains(&from) {
+                    continue;
+                }
+                let Some(kind) = dove_flow::ports::infer(&port, &input) else { continue };
+                let label = if port.label.is_empty() { port.id.to_string() } else { port.label.clone() };
+                let wire = Wire::new(WireId::new(""), kind, from, PortRef { node: node.clone(), port: input.id.clone() });
+                let doc = doc.clone();
+                items.push(MenuItem::new(label).detail(format!("from {}", geometry::node_title(&swarms, other))).on_select(move |_, cx| {
+                    let wire = wire.clone();
+                    doc.update(cx, |doc, cx| doc.connect(wire, None, cx));
+                }));
+            }
+        }
+        if items.is_empty() {
+            self.show_notice("No other node gives anything yet.".into(), cx);
+            return;
+        }
+        self.show_menu(items, at, 260., window, cx);
+    }
+
+    fn open_wire(&mut self, wire: WireId, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let (purpose_text, ask) = doc.read(cx).wire(&wire).map_or((String::new(), false), |wire| {
+            (wire.ask.as_ref().map(|ask| ask.purpose.clone()).unwrap_or_default(), geometry::is_ask(wire))
+        });
+        // A new "can ask" says what for first.
+        let fresh = ask && purpose_text.is_empty();
+        let purpose = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 3).placeholder("what it can ask for").default_value(purpose_text));
+        if fresh {
+            purpose.update(cx, |purpose, cx| purpose.focus(window, cx));
+        }
+        let id = wire.clone();
+        let subscription = cx.subscribe(&purpose, move |_, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = state.read(cx).value().to_string();
+                doc.update(cx, |doc, cx| {
+                    if let Some(mut after) = doc.wire(&id).cloned() {
+                        after.ask.get_or_insert_with(Default::default).purpose = text;
+                        doc.put_wire(after, cx);
+                    }
+                });
+            }
+        });
+        self.popover = Some(Popover::Wire { wire, at, purpose, _subscription: subscription });
+        cx.notify();
+    }
+
+    fn open_comment(&mut self, id: String, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else { return };
+        let doc = session.doc.clone();
+        let text = doc.read(cx).graph().comments.iter().find(|comment| comment.id == id).map(|comment| comment.text.clone()).unwrap_or_default();
+        let title = cx.new(|cx| InputState::new(window, cx).placeholder("Title").default_value(text));
+        title.update(cx, |title, cx| title.focus(window, cx));
+        let subscription = cx.subscribe(&title, move |this, state, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                let text = state.read(cx).value().to_string();
+                doc.update(cx, |doc, cx| {
+                    let mut comments = doc.graph().comments.clone();
+                    if let Some(comment) = comments.iter_mut().find(|comment| comment.id == id) {
+                        comment.text = text;
+                    }
+                    doc.set_comments(comments, Some("comment"), cx);
+                });
+            }
+            InputEvent::PressEnter { .. } => {
+                this.popover = None;
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.popover = Some(Popover::Comment { at, title, _subscription: subscription });
         cx.notify();
     }
 
@@ -452,21 +1094,22 @@ impl FlowEditor {
         if event.keystroke.key != "escape" {
             return;
         }
-        if self.problems_open || self.test_menu_open {
-            self.problems_open = false;
-            self.test_menu_open = false;
+        // This listens before anything inside (capture), so it closes what
+        // floats on top itself: a popover, the search, a menu, the picker.
+        let search = self.search.take().is_some();
+        if self.popover.take().is_some() || search || self.menu.take().is_some() || self.picker.take().is_some() {
+            if let Some(session) = &self.session {
+                session.canvas.update(cx, |canvas, cx| canvas.set_pending(None, cx));
+                let focus = session.canvas.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            }
             cx.stop_propagation();
             cx.notify();
             return;
         }
-        // Esc closes an open sheet, picker or menu first; in the palette
-        // search or an inspector field it then goes back to the canvas.
         if let Some(session) = &self.session {
             let canvas_focus = session.canvas.read(cx).focus_handle(cx);
-            let closed = session.inspector.update(cx, |inspector, cx| inspector.escape(cx));
-            if closed {
-                cx.stop_propagation();
-            } else if !canvas_focus.contains_focused(window, cx) {
+            if !canvas_focus.contains_focused(window, cx) && self.mode == Mode::Edit {
                 canvas_focus.focus(window, cx);
                 cx.stop_propagation();
             }
@@ -475,341 +1118,517 @@ impl FlowEditor {
 
     // Drawing.
 
-    fn render_title(&self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let session = self.session.as_ref();
-        let doc = session.map(|session| session.doc.read(cx));
-        let name = doc.map(|doc| doc.flow().name.clone()).unwrap_or_default();
-        let saved = match doc.map(|doc| doc.save_state().clone()) {
-            Some(SaveState::Saved) | None => "your flow · saved".to_owned(),
-            Some(SaveState::Pending) | Some(SaveState::Saving) => "your flow · saving…".to_owned(),
-            Some(SaveState::Failed(err)) => format!("your flow · not saved: {err}"),
-        };
-        let scope_names = doc.map(|doc| doc.scope_names()).unwrap_or_default();
-        let errors = doc.map_or(0, |doc| doc.error_count());
+    fn render_header(&self, session: &Session, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // A run replaying (Runs): its own title and right side; back goes to the runs.
+        let replay_title = session.runs.as_ref().filter(|_| self.mode == Mode::Runs).and_then(|runs| runs.read(cx).header_title(cx));
+        let replaying = replay_title.is_some();
+        session.canvas.update(cx, |canvas, cx| canvas.set_replaying(replaying, cx));
+        let doc = session.doc.read(cx);
+        let flow = doc.flow();
+        let scope = doc.scope().to_vec();
+        let names = doc.scope_names();
+        let errors = doc.error_count();
+        let inside = !scope.is_empty();
+        let trying = session.trying.as_ref().map(|trying| trying.read(cx));
+        let running = trying.is_some_and(Trying::running);
+        let flow_cost = models::run_cost(flow);
+        let template = self.is_template_copy(cx);
 
-        // The crumb: Settings › Models & roles › Flow (› swarm…).
-        let crumb_muted = t.text_muted;
-        let mut crumb = h_flex().gap(px(8.)).text_size(px(13.)).text_color(t.text_muted);
-        if self.from_settings {
-            crumb = crumb
-                .child(
-                    div()
-                        .id("flow-crumb-settings")
-                        // Over the title bar's drag area: a button, not a place to drag the window.
-                        .occlude()
-                        .cursor_pointer()
-                        .hover(move |style| style.text_color(crumb_muted.opacity(1.)))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx)))
-                        .child("Settings"),
-                )
-                .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.line_number))
-                .child("Models & roles");
-        }
-        let depth = scope_names.len();
-        let flow_label = div()
-            .id("flow-crumb-flow")
-            // Over the title bar's drag area: a button, not a place to drag the window.
-            .occlude()
-            .when(depth == 0, |label| label.text_color(t.text).font_weight(FontWeight::MEDIUM))
-            .when(depth > 0, |label| {
-                label.cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(session) = &this.session {
-                        session.doc.update(cx, |doc, cx| doc.leave_to(0, cx));
-                    }
-                }))
+        let back = h_flex()
+            .id("flow-back")
+            .flex_none()
+            .h(px(23.))
+            .pl(px(6.))
+            .pr(px(8.))
+            .gap(px(4.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(t.veil(0x24))
+            .cursor_pointer()
+            .hover({
+                let hover = t.veil(0x0d);
+                move |style| style.bg(hover)
             })
-            .child(if self.from_settings { "Flow" } else { "Flock flow" });
-        crumb = crumb.child(flow_label);
-        for (ix, swarm) in scope_names.iter().enumerate() {
-            let last = ix + 1 == depth;
-            crumb = crumb.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.line_number)).child(
-                div()
-                    .id(("flow-crumb-swarm", ix))
-                    // Over the title bar's drag area: a button, not a place to drag the window.
-                    .occlude()
-                    .when(last, |label| label.text_color(t.text).font_weight(FontWeight::MEDIUM))
-                    .when(!last, |label| {
-                        label.cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(Icon::new(IconName::ChevronLeft).size(px(12.)).text_color(t.text))
+            .child(div().text_size(px(12.)).text_color(t.text).child(if replaying { "Runs" } else if inside { "Flow" } else if template { "Templates" } else { "Flows" }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if replaying {
+                    if let Some(runs) = this.session.as_ref().and_then(|session| session.runs.clone()) {
+                        runs.update(cx, |runs, cx| runs.leave_replay(cx));
+                    }
+                } else if inside {
+                    if let Some(session) = &this.session {
+                        session.doc.update(cx, |doc, cx| {
+                            doc.leave(cx);
+                        });
+                    }
+                } else {
+                    this.back_to_flows(window, cx);
+                }
+            }));
+
+        // A template's copy shows the template's own look (Fix failing tests: an indigo flask).
+        let (tile_icon, tile_color) = if inside {
+            (IconName::Bot, t.blue)
+        } else if template {
+            let (icon, hue) = crate::pages::flows::data::template_look(flow.template.as_deref().unwrap_or_default());
+            (icon, hue.color(t))
+        } else {
+            (IconName::GitFork, t.orange)
+        };
+        let tile = div()
+            .flex_none()
+            .size(px(28.))
+            .rounded(px(8.))
+            .bg(with_alpha(tile_color, 0x2e))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(tile_icon).size(px(if inside { 19. } else if template { 15. } else { 13. })).text_color(tile_color));
+
+        let title: AnyElement = match replay_title {
+            Some(title) => title,
+            None if inside => {
+                let mut crumb = h_flex().gap(px(5.)).child(
+                    div()
+                        .id("flow-crumb-top")
+                        .text_size(px(14.))
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(session) = &this.session {
-                                session.doc.update(cx, |doc, cx| doc.leave_to(ix + 1, cx));
+                                session.doc.update(cx, |doc, cx| doc.leave_to(0, cx));
                             }
                         }))
-                    })
-                    .child(swarm.clone()),
-            );
-        }
+                        .child(flow.name.clone()),
+                );
+                let depth = names.len();
+                for (ix, name) in names.iter().enumerate() {
+                    let last = ix + 1 == depth;
+                    crumb = crumb.child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)).child(
+                        div()
+                            .id(("flow-crumb", ix))
+                            .text_size(px(14.))
+                            .when(last, |label| label.font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+                            .when(!last, |label| {
+                                label.text_color(t.text_muted).cursor_pointer().on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    if let Some(session) = &this.session {
+                                        session.doc.update(cx, |doc, cx| doc.leave_to(ix + 1, cx));
+                                    }
+                                }))
+                            })
+                            .child(name.clone()),
+                    );
+                }
+                let from = names.last().cloned().unwrap_or_default();
+                v_flex()
+                    .min_w_0()
+                    .gap(px(1.))
+                    .child(crumb)
+                    .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(format!("A team inside the flow. Double-clicked from the {from} node.")))
+                    .into_any_element()
+            }
+            None => v_flex()
+                .min_w_0()
+                .gap(px(1.))
+                .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(flow.name.clone()))
+                .child(div().truncate().text_size(px(11.5)).text_color(t.text_muted).child(if template { "Your copy of a Dove template".to_owned() } else { flow.summary.clone() }))
+                .into_any_element(),
+        };
 
-        let pill = self.render_validity(t, cx);
-        let hover = t.hover_bg;
-        let outline = |id: &'static str, label: &'static str| {
+        let mode_ix = match self.mode {
+            Mode::Edit => 0,
+            Mode::Runs => 1,
+            Mode::Versions => 2,
+        };
+        let weak = cx.entity().downgrade();
+        let modes = div().pl(px(12.)).child(ui::options("flow-mode", &["Edit", "Runs", "Versions"], mode_ix, t, move |ix, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.set_mode([Mode::Edit, Mode::Runs, Mode::Versions][ix], window, cx));
+        }));
+
+        // What's going on.
+        let state: SharedString = if running {
+            "Trying with a sample request".into()
+        } else if errors > 0 {
+            if errors == 1 { "1 problem · Try it is off until it's fixed".into() } else { format!("{errors} problems · Try it is off until they're fixed").into() }
+        } else if let Some(ai) = doc.ai() {
+            match ai.nodes.len() + usize::from(ai.nodes.is_empty()) {
+                1 => "1 change to keep".into(),
+                n => format!("{n} changes to keep").into(),
+            }
+        } else if self.mode == Mode::Versions
+            && let Some(comparing) = session.versions.as_ref().and_then(|versions| versions.read(cx).comparing())
+        {
+            comparing.into()
+        } else {
+            match (doc.place(), doc.save_state()) {
+                (None, _) => "Not saved yet".into(),
+                (_, SaveState::Saved) if inside => "Saved".into(),
+                (_, SaveState::Saved) => "Saved · applies to new runs".into(),
+                (_, SaveState::Pending | SaveState::Saving) => "Saving…".into(),
+                (_, SaveState::Failed(err)) => format!("Not saved: {err}").into(),
+            }
+        };
+        let state_color = if errors > 0 && !running {
+            t.red
+        } else if template && doc.place().is_none() {
+            t.yellow
+        } else {
+            t.text_muted
+        };
+
+        let share: AnyElement = match flow_ref(doc) {
+            Some(at) => {
+                let weak = cx.entity().downgrade();
+                let on_moved: share::OnMoved = Rc::new(move |at, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.reopen(at, window, cx));
+                });
+                share::share_button(at, on_moved, cx)
+            }
+            None => h_flex()
+                .gap(px(10.))
+                .when(template, |row| {
+                    row.child(ui::outline("flow-discard", "Discard", None, t).on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back_to_flows(window, cx))))
+                })
+                .child(if template {
+                    ui::blue("flow-save", "Save flow", t)
+                } else {
+                    ui::outline("flow-save", "Save flow", Some(IconName::Save), t)
+                }
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.save_flow(cx))))
+                .into_any_element(),
+        };
+
+        let cost_text = if inside {
+            let team: f64 = scope_cost(doc);
+            format!("about {} of the {} run", ui::money(team), ui::money(flow_cost))
+        } else {
+            format!("about {} a run", ui::money(flow_cost))
+        };
+        let cost = div().flex_none().h(px(21.)).px(px(9.)).flex().items_center().rounded(px(6.)).bg(t.veil(0x0d)).text_size(px(12.)).text_color(t.text_secondary).child(cost_text);
+
+        let start_ix = flow.graph.nodes.iter().find_map(|node| start_index(&node.kind)).unwrap_or(0);
+        let starts = (!inside).then(|| {
+            ui::select("flow-starts", STARTS[start_ix].1, None, t).on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let weak = cx.entity().downgrade();
+                let items = STARTS
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, (_, label, _))| {
+                        let weak = weak.clone();
+                        MenuItem::new(*label).checked(ix == start_ix).on_select(move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| this.set_start(ix, cx));
+                        })
+                    })
+                    .collect();
+                this.show_menu(items, event.position(), 240., window, cx);
+            }))
+        });
+
+        let try_button = if running {
             h_flex()
-                .id(id)
-                // Over the title bar's drag area: a button, not a place to drag the window.
-                .occlude()
-                .h(px(BUTTON_H))
-                .px(px(14.))
+                .id("flow-stop")
+                .flex_none()
+                .h(px(23.))
+                .pl(px(10.))
+                .pr(px(12.))
+                .gap(px(6.))
                 .rounded(px(7.))
                 .border_1()
-                .border_color(t.border_strong)
-                .text_size(px(13.))
-                .text_color(t.text)
+                .border_color(t.red)
                 .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(label)
-        };
-        let test_run = h_flex()
-            .child(
-                outline("flow-test-run", "Test run")
-                    .rounded_r(px(0.))
-                    .when(errors > 0, |button| button.opacity(0.5))
-                    .tooltip(move |window, cx| {
-                        let text = if errors > 0 { "Fix the flow's errors to test it" } else { "A new Flock chat on this flow; MCP posts are previews" };
-                        Tooltip::new(text).build(window, cx)
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_run(false, cx))),
-            )
-            .child(
-                h_flex()
-                    .id("flow-test-run-menu")
-                    // Over the title bar's drag area: a button, not a place to drag the window.
-                    .occlude()
-                    .h(px(BUTTON_H))
-                    .px(px(6.))
-                    .rounded_r(px(7.))
-                    .border_1()
-                    .border_l_0()
-                    .border_color(t.border_strong)
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_secondary))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.test_menu_open = !this.test_menu_open;
-                        cx.notify();
-                    })),
-            );
-        let primary = t.primary;
-        let done = h_flex()
-            .id("flow-done")
-            // Over the title bar's drag area: a button, not a place to drag the window.
-            .occlude()
-            .h(px(BUTTON_H))
-            .px(px(18.))
-            .rounded(px(7.))
-            .bg(primary)
-            .text_size(px(13.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(t.on_primary)
-            .cursor_pointer()
-            .hover(move |style| style.bg(primary.opacity(0.88)))
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx)))
-            .child("Done");
-
-        // The overlay covers the app's top strip, so this bar is the window's
-        // title bar: its empty space drags the window (and double-click
-        // zooms it) exactly as the strip does, and it ends in the caption buttons.
-        let captions = top_strip::caption_buttons(window, cx, t);
-        let bar = h_flex()
-            .id("flow-title-bar")
-            .h_full()
-            .min_w_0()
-            .flex_1()
-            .pl(top_strip::leading_inset(window))
-            .pr(px(if captions.is_some() { 12. } else { 16. }))
-            .when(!cfg!(target_family = "wasm"), |bar| bar.window_control_area(WindowControlArea::Drag))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(14.))
-                    .child(img(t.brand_mark).flex_none().size(px(20.)))
-                    .child(crumb),
-            )
-            .child(
-                v_flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(1.))
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
-                    .child(div().text_size(px(12.)).text_color(t.text_muted).child(saved)),
-            )
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(pill)
-                    .child(outline("flow-templates", "Templates").on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        this.open_templates(window, cx)
-                    })))
-                    .child(test_run)
-                    .child(done),
-            );
-        top_strip::window_moves(
-            h_flex()
-                .id("flow-title")
-                .flex_none()
-                .w_full()
-                .h(px(TITLE_H))
-                .bg(t.flow.chrome_bg)
-                .border_b_1()
-                .border_color(t.border),
-            "flow-title-drag",
-            window,
-            cx,
-        )
-        .child(bar)
-        .children(captions)
-    }
-
-    fn render_validity(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let doc = self.session.as_ref().map(|session| session.doc.read(cx));
-        let (errors, warnings, agents) = doc.map_or((0, 0, 0), |doc| (doc.error_count(), doc.warning_count(), doc.agent_count()));
-        let plural = |n: usize, word: &str| if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") };
-        let (color, icon, label) = if errors > 0 {
-            (t.danger, IconName::CircleAlert, plural(errors + warnings, "problem"))
-        } else if warnings > 0 {
-            (t.warning, IconName::TriangleAlert, plural(warnings, "warning"))
+                .child(Icon::new(IconName::Square).size(px(13.)).text_color(t.red))
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.red).child("Stop"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(trying) = this.session.as_ref().and_then(|session| session.trying.clone()) {
+                        trying.update(cx, |trying, cx| trying.stop(cx));
+                    }
+                }))
+                .into_any_element()
         } else {
-            (t.status_done, IconName::Check, format!("Flow is valid · {}", plural(agents, "agent")))
+            ui::white("flow-try", "Try it", Some(IconName::Play), t)
+                .when(errors > 0, |button| button.opacity(0.5))
+                .managed_tooltip(move |window, cx| Tooltip::new(if errors > 0 { "Fix the flow's problem first" } else { "Run it on a copy of your files" }).build(window, cx))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.try_it(window, cx)))
+                .into_any_element()
         };
+
+        let right: Option<AnyElement> = session.runs.as_ref().filter(|_| self.mode == Mode::Runs).and_then(|runs| runs.read(cx).header_right(cx));
+        let _ = window;
         h_flex()
-            .id("flow-validity")
-            // Over the title bar's drag area: a button, not a place to drag the window.
-            .occlude()
-            .h(px(BUTTON_H))
-            .px(px(12.))
-            .gap(px(6.))
-            .rounded(px(7.))
-            .bg(color.opacity(0.12))
-            .border_1()
-            .border_color(color.opacity(0.25))
-            .text_size(px(12.5))
-            .text_color(color)
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.problems_open = !this.problems_open;
-                cx.notify();
-            }))
-            .child(Icon::new(icon).size(px(13.)).text_color(color))
-            .child(label)
+            .id("flow-header")
+            .flex_none()
+            .w_full()
+            .h(px(HEADER_H))
+            .pl(px(12.))
+            .pr(px(14.))
+            .gap(px(10.))
+            .bg(t.chrome_bg)
+            .child(back)
+            .child(tile)
+            .child(div().min_w_0().child(title))
+            // A template's copy has nothing to run or compare yet.
+            .when(!template, |row| row.child(modes))
+            .child(div().flex_1())
+            .children(right)
+            .when(!replaying, |row| {
+                row.child(
+                    div()
+                        .id("flow-state")
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(state_color)
+                        .child(state)
+                        .when(errors > 0 && !running, |line| {
+                            line.cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.reveal_problem(cx)))
+                        }),
+                )
+            })
+            .child(share)
+            .when(!replaying && !template, |row| row.child(cost).children(starts))
+            .when(!template, |row| row.child(try_button))
+            .into_any_element()
     }
 
-    fn render_problems(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.problems_open {
-            return None;
+    fn render_left(&self, session: &Session, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(trying) = &session.trying {
+            return div().flex_none().w(px(LEFT_W)).h_full().bg(t.chrome_bg).child(trying.clone()).into_any_element();
         }
-        let doc = self.session.as_ref()?.doc.read(cx);
-        let problems: Vec<_> = doc.problems().cloned().collect();
-        let mut list = v_flex().p(px(6.)).gap(px(2.));
-        if problems.is_empty() {
-            list = list.child(div().p(px(10.)).text_size(px(12.5)).text_color(t.text_secondary).child("Nothing to fix: this flow can run."));
-        }
-        for (ix, problem) in problems.into_iter().enumerate() {
-            let color = if problem.severity == Severity::Error { t.danger } else { t.warning };
-            let target = problem.at.first().cloned();
-            let hover = t.hover_bg;
-            list = list.child(
-                h_flex()
-                    .id(("flow-problem", ix))
-                    .items_start()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(move |style| style.bg(hover))
-                    .child(div().pt(px(2.)).child(Icon::new(if problem.severity == Severity::Error { IconName::CircleAlert } else { IconName::TriangleAlert }).size(px(13.)).text_color(color)))
-                    .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(t.text).child(problem.message.clone()))
-                    .child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(problem.code))
-                    .when_some(target, |row, target| {
-                        row.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.reveal_problem(target.clone(), cx)))
-                    }),
-            );
-        }
-        Some(
-            deferred(
-                div()
-                    .id("flow-problems")
-                    .absolute()
-                    .top(px(TITLE_H + 4.))
-                    .right(px(260.))
-                    .w(px(380.))
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .rounded(t.radius_popover)
-                    .bg(t.popover_bg)
-                    .backdrop_blur(t.popover_blur)
-                    .border_1()
-                    .border_color(t.glass_border)
-                    .shadow(t.popover_shadows())
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.problems_open = false;
-                        cx.notify();
-                    }))
-                    .child(list),
-            )
-            .with_priority(2)
-            .into_any_element(),
-        )
-    }
-
-    fn render_test_menu(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.test_menu_open {
-            return None;
-        }
-        let hover = t.hover_bg;
-        let row = |id: &'static str, label: &'static str, detail: &'static str| {
-            v_flex()
+        let tab = |id: &'static str, label: &'static str, which: Left, this: &Self, cx: &mut Context<Self>| {
+            let selected = this.left == which;
+            let ai = which == Left::Ai;
+            let hover = t.veil(0x0d);
+            h_flex()
                 .id(id)
-                .px(px(10.))
-                .py(px(7.))
+                .flex_none()
+                .h(px(23.))
+                .pl(px(if ai { 8. } else { 9. }))
+                .pr(px(9.))
+                .gap(px(5.))
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(move |style| style.bg(hover))
-                .child(div().text_size(px(13.)).text_color(t.text).child(label))
-                .child(div().text_size(px(11.5)).text_color(t.text_muted).child(detail))
+                .when(selected && ai, |tab| tab.bg(with_alpha(t.purple, 0x29)))
+                .when(selected && !ai, |tab| tab.bg(t.veil(0x17)))
+                .when(!selected, |tab| tab.hover(move |style| style.bg(hover)))
+                .when(ai, |tab| tab.child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple)))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .when(selected, |label| label.font_weight(FontWeight::MEDIUM).text_color(t.text))
+                        .when(!selected, |label| label.text_color(t.text_secondary))
+                        .child(label),
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.left = which;
+                    if which == Left::Ai
+                        && let Some(session) = &this.session
+                    {
+                        session.ai.update(cx, |ai, cx| ai.focus_with("", window, cx));
+                    }
+                    cx.notify();
+                }))
+        };
+        let tabs = h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(TABS_H))
+            .px(px(8.))
+            .gap(px(2.))
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(tab("flow-tab-ai", "Build with AI", Left::Ai, self, cx))
+            .child(tab("flow-tab-nodes", "Nodes", Left::Nodes, self, cx))
+            .child(tab("flow-tab-flow", "Flow", Left::Flow, self, cx));
+        let body: AnyElement = match self.left {
+            Left::Ai => session.ai.clone().into_any_element(),
+            Left::Nodes => self.palette.clone().into_any_element(),
+            Left::Flow => session.flow_tab.clone().into_any_element(),
+        };
+        v_flex().flex_none().w(px(LEFT_W)).h_full().bg(t.chrome_bg).child(tabs).child(div().flex_1().min_h_0().child(body)).into_any_element()
+    }
+
+    fn render_right(&self, session: &Session, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(trying) = &session.trying {
+            let doc = session.doc.read(cx);
+            if let Some(node) = doc.selection().single_node().and_then(|id| doc.node(id)).cloned()
+                && let Some(panel) = trying.read(cx).node_panel(&node, doc.flow(), t, cx)
+            {
+                return div().id("flow-run-details").flex_none().w(px(ui::RIGHT_W)).h_full().bg(t.chrome_bg).overflow_y_scroll().child(panel).into_any_element();
+            }
+        }
+        session.inspector.clone().into_any_element()
+    }
+
+    fn render_popover(&self, t: &Tokens, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let session = self.session.as_ref()?;
+        // Each card and where it opens, in window coordinates: an ask's
+        // under its pill, a loop's above its wire, a comment's under its title.
+        let (card, place) = match self.popover.as_ref()? {
+            Popover::Comment { at, title, .. } => (
+                ui::floating("flow-comment-title", 260., t).p(px(10.)).child(
+                    ui::field_box(t).h(px(28.)).child(Input::new(title).appearance(false).px_0().py_0().text_size(px(12.5))),
+                ),
+                point(at.x, at.y + px(8.)),
+            ),
+            Popover::Wire { wire, at, purpose, .. } => {
+                let doc = session.doc.read(cx);
+                let wire = doc.wire(wire)?.clone();
+                let graph = doc.graph();
+                let swarms = &doc.flow().swarms;
+                let name = |id: &NodeId| graph.node(id).map(|node| geometry::node_title(swarms, node)).unwrap_or_default();
+                let doc_entity = session.doc.clone();
+                if geometry::is_ask(&wire) {
+                    let ask = wire.ask.clone().unwrap_or_default();
+                    let (asker, asked) = (name(&wire.from.node), name(&wire.to.node));
+                    let put = {
+                        let doc = doc_entity.clone();
+                        let wire = wire.clone();
+                        Rc::new(move |change: &dyn Fn(&mut dove_flow::model::Ask), cx: &mut App| {
+                            let mut after = wire.clone();
+                            change(after.ask.get_or_insert_with(Default::default));
+                            doc.update(cx, |doc, cx| doc.put_wire(after, cx));
+                        })
+                    };
+                    let max = ask.max;
+                    let step = put.clone();
+                    let flip = put.clone();
+                    let both = ask.both_ways;
+                    let remove = {
+                        let doc = doc_entity.clone();
+                        let id = wire.id.clone();
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            doc.update(cx, |doc, cx| {
+                                if let Some(edit) = edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([id.clone()])) {
+                                    doc.apply(edit, cx);
+                                }
+                            });
+                            this.popover = None;
+                            cx.notify();
+                        })
+                    };
+                    let dot = |id: &NodeId| graph.node(id).map_or(t.text_muted, |node| node_card::hue(geometry::node_color(node), t));
+                    let purpose_focused = Focusable::focus_handle(purpose.read(cx), cx).is_focused(window);
+                    let card = ui::floating("flow-ask", 320., t)
+                        .p(px(14.))
+                        .child(
+                            v_flex()
+                                .gap(px(10.))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(ui::dot(dot(&wire.from.node)))
+                                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(asker))
+                                        .child(div().text_size(px(12.)).text_color(t.text_muted).child("can ask"))
+                                        .child(ui::dot(dot(&wire.to.node)))
+                                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(asked.clone())),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap(px(6.))
+                                        .child(div().text_size(px(11.5)).text_color(t.text_secondary).child("What for"))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .px(px(5.))
+                                                .py(px(6.))
+                                                .rounded(px(7.))
+                                                .bg(t.input_bg)
+                                                .border_1()
+                                                .border_color(if purpose_focused { t.accent } else { t.veil(0x1a) })
+                                                .child(Textarea::new(purpose).appearance(false).xsmall().text_size(px(12.5))),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(8.))
+                                        .child(div().text_size(px(12.5)).text_color(t.text).child("At most"))
+                                        .child(ui::stepper("flow-ask-max", max.to_string(), "times", t, move |up, _, cx| {
+                                            let next = if up { max.saturating_add(1).min(20) } else { max.saturating_sub(1).max(1) };
+                                            step(&move |ask: &mut dove_flow::model::Ask| ask.max = next, cx)
+                                        }))
+                                        .child(div().flex_1())
+                                        .child(crate::pages::settings::kit::toggle("flow-ask-both", both, t, move |on, _, cx| {
+                                            flip(&move |ask: &mut dove_flow::model::Ask| ask.both_ways = on, cx)
+                                        }))
+                                        .child(div().text_size(px(12.5)).text_color(t.text).child("Both ways")),
+                                )
+                                .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!(
+                                    "{asked} answers with its own model and tools. Each question is shown in the run."
+                                )))
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(div().flex_1())
+                                        .child(ui::outline("flow-ask-remove", "Remove", None, t).on_click(remove))
+                                        .child(ui::white("flow-ask-done", "Done", None, t).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.popover = None;
+                                            cx.notify();
+                                        }))),
+                                ),
+                        );
+                    (card, point(at.x - px(8.), at.y + px(18.)))
+                } else {
+                    let back_to = name(&wire.to.node);
+                    let from = name(&wire.from.node);
+                    let times = wire.retry.unwrap_or(2);
+                    let after = wire.after_limit;
+                    let step = {
+                        let doc = doc_entity.clone();
+                        let id = wire.id.clone();
+                        move |up: bool, _: &mut Window, cx: &mut App| {
+                            let next = if up { times.saturating_add(1).min(20) } else { times.saturating_sub(1).max(1) };
+                            doc.update(cx, |doc, cx| doc.set_retry(&id, Some(next), cx));
+                        }
+                    };
+                    let after_select = {
+                        let doc = doc_entity.clone();
+                        let wire = wire.clone();
+                        ui::select("flow-loop-after", if after == AfterLimit::GoOn { "Go on anyway" } else { "Stop and tell me" }, None, t).on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            let items = [(AfterLimit::StopAndTell, "Stop and tell me"), (AfterLimit::GoOn, "Go on anyway")]
+                                .into_iter()
+                                .map(|(choice, label)| {
+                                    let doc = doc.clone();
+                                    let wire = wire.clone();
+                                    MenuItem::new(label).checked(choice == after).on_select(move |_, cx| {
+                                        let after = Wire { after_limit: choice, ..wire.clone() };
+                                        doc.update(cx, |doc, cx| doc.put_wire(after, cx));
+                                    })
+                                })
+                                .collect();
+                            this.show_menu(items, event.position(), 200., window, cx);
+                        }))
+                    };
+                    let label = |text: &'static str| div().w(px(62.)).flex_none().text_size(px(12.5)).text_color(t.text).child(text);
+                    let card = ui::floating("flow-loop", 300., t).p(px(14.)).child(
+                        v_flex()
+                            .gap(px(10.))
+                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("Going back to {back_to}")))
+                            .child(h_flex().gap(px(8.)).child(label("At most")).child(ui::stepper("flow-loop-times", times.to_string(), "times", t, step)))
+                            .child(h_flex().gap(px(8.)).child(label("After that")).child(after_select))
+                            .child(div().text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(format!(
+                                "Each time, {back_to} also gets what {from} said was missing."
+                            ))),
+                    );
+                    (card, point(at.x - px(35.), at.y - px(117.)))
+                }
+            }
         };
         Some(
-            deferred(
-                v_flex()
-                    .id("flow-test-menu")
-                    .absolute()
-                    .top(px(TITLE_H + 4.))
-                    .right(px(84.))
-                    .w(px(260.))
-                    .p(px(6.))
-                    .rounded(t.radius_popover)
-                    .bg(t.popover_bg)
-                    .backdrop_blur(t.popover_blur)
-                    .border_1()
-                    .border_color(t.glass_border)
-                    .shadow(t.popover_shadows())
-                    .occlude()
-                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| {
-                        this.test_menu_open = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        row("flow-test-preview", "Test run", "MCP posts show as previews in the chat")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_run(false, cx))),
-                    )
-                    .child(
-                        row("flow-test-post", "Test run, post for real", "Report destinations really post")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_run(true, cx))),
-                    ),
-            )
+            deferred(anchored().position(place).snap_to_window_with_margin(px(8.)).child(card.on_mouse_down_out(cx.listener(
+                |this, _: &MouseDownEvent, _, cx| {
+                    this.popover = None;
+                    cx.notify();
+                },
+            ))))
             .with_priority(2)
             .into_any_element(),
         )
     }
 
-    /// The `flowEditor` key of the automation `state`: what's open, the
-    /// shown graph, the selection and the problems.
+    /// The `flowEditor` key of the automation `state`.
     #[cfg(automation)]
     pub fn automation_state(&self, cx: &App) -> serde_json::Value {
-        let Some(session) = self.session.as_ref().filter(|_| self.visibility == Visibility::Open) else {
+        let Some(session) = self.session.as_ref().filter(|_| self.open) else {
             return serde_json::json!({ "open": false });
         };
         let doc = session.doc.read(cx);
@@ -821,16 +1640,19 @@ impl FlowEditor {
             "flow": doc.flow().id.as_str(),
             "name": doc.flow().name,
             "rev": doc.flow().rev,
+            "mode": format!("{:?}", self.mode),
+            "left": format!("{:?}", self.left),
             "saved": match doc.save_state() { SaveState::Saved => "saved".to_owned(), SaveState::Pending => "pending".to_owned(), SaveState::Saving => "saving".to_owned(), SaveState::Failed(err) => format!("failed: {err}") },
+            "placed": doc.place().is_some(),
             "scope": doc.scope().iter().map(|id| id.as_str()).collect::<Vec<_>>(),
             "nodes": graph.nodes.iter().map(|node| {
                 let screen = canvas.world_to_window(node.at);
                 serde_json::json!({
                     "id": node.id.as_str(),
                     "kind": serde_json::to_value(&node.kind).ok().and_then(|kind| kind.get("kind").cloned()),
-                    "title": geometry::title(&doc.flow().swarms, &node.kind),
+                    "title": geometry::node_title(&doc.flow().swarms, node),
+                    "off": node.off,
                     "at": node.at,
-                    // Window px of the card's top left, for clicks.
                     "screen": [f32::from(screen.x), f32::from(screen.y)],
                     "size": canvas.node_rect(&node.id).map(|rect| [rect.w * view.zoom, rect.h * view.zoom]),
                 })
@@ -841,129 +1663,121 @@ impl FlowEditor {
                 "from": format!("{}.{}", wire.from.node, wire.from.port),
                 "to": format!("{}.{}", wire.to.node, wire.to.port),
                 "retry": wire.retry,
+                "ask": wire.ask.as_ref().map(|ask| serde_json::json!({ "purpose": ask.purpose, "max": ask.max, "both": ask.both_ways })),
             })).collect::<Vec<_>>(),
             "selection": {
                 "nodes": doc.selection().nodes.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
                 "wires": doc.selection().wires.iter().map(|id| id.as_str()).collect::<Vec<_>>(),
             },
-            "problems": doc.problems().map(|problem| serde_json::json!({ "code": problem.code, "message": problem.message })).collect::<Vec<_>>(),
+            "problems": doc.problems().map(|problem| serde_json::json!({ "code": problem.code, "message": problem.message, "error": problem.severity == dove_flow::Severity::Error })).collect::<Vec<_>>(),
+            "ai_pending": doc.ai().is_some(),
             "zoom": view.zoom,
             "pan": view.pan,
             "can_undo": doc.can_undo(),
             "can_redo": doc.can_redo(),
-            "quick_add": self.quick_add.is_some(),
-            "templates": self.templates.is_some(),
-            "notice": self.notice.as_ref().map(|(text, _)| text.to_string()),
-            // Palette rows' centres in window px, by kind id (scripted drags).
+            "search": self.search.is_some(),
+            "menu": self.menu.is_some(),
+            "picker": self.picker.is_some(),
+            "popover": self.popover.is_some(),
+            "notice": self.notice.as_ref().map(|text| text.to_string()),
             "palette": self.palette.read(cx).row_centers().into_iter().map(|(id, at)| (id.to_owned(), serde_json::json!(at))).collect::<serde_json::Map<_, _>>(),
             "inspector": session.inspector.read(cx).automation_state(cx),
+            "ai": session.ai.read(cx).automation_state(),
+            "trying": session.trying.as_ref().map(|trying| trying.read(cx).automation_state(cx)),
         })
     }
 
-    /// Port anchors in window px, for automation drags (`node.port` keys).
+    /// Pin anchors in window px, for automation drags (`node.port` keys).
     #[cfg(automation)]
     pub fn port_positions(&self, cx: &App) -> serde_json::Value {
         let Some(session) = &self.session else { return serde_json::Value::Null };
         let doc = session.doc.read(cx);
         let canvas = session.canvas.read(cx);
+        let in_team = !doc.scope().is_empty();
         let mut map = serde_json::Map::new();
-        for node in &doc.graph().nodes {
-            let wired = |port: &dove_flow::model::PortId| {
-                doc.graph().wires.iter().any(|wire| (wire.from.node == node.id && &wire.from.port == port) || (wire.to.node == node.id && &wire.to.port == port))
-            };
-            let card = geometry::card(&doc.flow().swarms, node, &wired, false, &[]);
+        for (node, card) in geometry::cards(doc.flow(), doc.graph(), in_team) {
             for slot in &card.ports {
                 let at = [node.at[0] + slot.at[0], node.at[1] + slot.at[1]];
                 let screen = canvas.world_to_window(at);
-                map.insert(format!("{}.{}", node.id, slot.port.id), serde_json::json!([f32::from(screen.x), f32::from(screen.y)]));
+                let key = match &slot.wire {
+                    Some(wire) => format!("{}.{}#{}", node.id, slot.port.id, wire),
+                    None => format!("{}.{}", node.id, slot.port.id),
+                };
+                map.insert(key, serde_json::json!([f32::from(screen.x), f32::from(screen.y)]));
             }
         }
         serde_json::Value::Object(map)
     }
 }
 
-impl Render for FlowEditor {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.visibility == Visibility::Hidden {
-            return div().into_any_element();
-        }
-        let Some(session) = &self.session else { return div().into_any_element() };
-        let t = tokens(cx);
-        let open = self.visibility == Visibility::Open;
-        let canvas = session.canvas.clone();
-        let inspector = session.inspector.clone();
-        let title = self.render_title(&t, window, cx);
-        let problems = self.render_problems(&t, cx);
-        let test_menu = self.render_test_menu(&t, cx);
-        let notice = self.notice.as_ref().map(|(text, _)| {
-            div().absolute().top(px(TITLE_H + 12.)).left_0().right_0().flex().justify_center().child(
-                h_flex()
-                    .max_w(px(560.))
-                    .px(px(14.))
-                    .py(px(8.))
-                    .gap(px(8.))
-                    .rounded(px(8.))
-                    .bg(t.popover_bg)
-                    .border_1()
-                    .border_color(t.glass_border)
-                    .shadow(t.popover_shadows())
-                    .text_size(px(12.5))
-                    .text_color(t.text)
-                    .child(Icon::new(IconName::Info).size(px(14.)).text_color(t.text_secondary))
-                    .child(text.clone()),
-            )
-        });
-        let fade = motion::duration(if open { FADE_IN } else { FADE_OUT }, cx);
-        let overlay = v_flex()
-            .id("flow-editor")
-            .absolute()
-            .inset_0()
-            .bg(t.flow.canvas_bg)
-            .text_color(t.text)
-            .font_family(t.ui_font.clone())
-            .line_height(relative(1.21))
-            .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(Self::on_key_down))
-            .when(open, |overlay| overlay.occlude())
-            .child(title)
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(self.palette.clone())
-                    .child(div().flex_1().min_w_0().h_full().child(canvas))
-                    .child(inspector),
-            )
-            .children(notice)
-            .children(problems)
-            .children(test_menu)
-            .children(self.quick_add.as_ref().map(|open| open.popover.clone()))
-            .children(self.templates.as_ref().map(|(picker, _)| picker.clone()));
-        if fade.is_zero() {
-            return if open { overlay.into_any_element() } else { div().into_any_element() };
-        }
-        overlay
-            .with_animation(("flow-editor-fade", self.generation), Animation::new(fade), move |overlay, t| {
-                let eased = 1. - (1. - t).powi(3);
-                overlay.opacity(if open { eased } else { 1. - eased })
-            })
-            .into_any_element()
+/// "Change model" and "Pick another model": the connected models to switch
+/// `node` to at once (those `flow` already runs on first; its own,
+/// `current`, ticked; the first dozen, its own first when it's further
+/// down), then the picker for the rest.
+fn model_choices(this: WeakEntity<FlowEditor>, doc: Entity<FlowDoc>, node: NodeId, current: &str, at: Point<Pixels>, flow: &Flow) -> Vec<MenuItem> {
+    let catalog = models::catalog();
+    let mut connected = catalog.connected();
+    // The models the flow already runs on come first: the likeliest pick.
+    let used: BTreeSet<String> = std::iter::once(&flow.graph)
+        .chain(flow.swarms.values().map(|swarm| &swarm.graph))
+        .flat_map(|graph| &graph.nodes)
+        .filter_map(|node| models::node_model(&node.kind))
+        .filter_map(|selector| catalog.find(&selector).map(|model| model.selector.clone()))
+        .collect();
+    connected.sort_by_key(|choice| !used.contains(&choice.selector));
+    if let Some(own) = connected.iter().skip(12).position(|choice| choice.selector == current) {
+        let own = connected.remove(12 + own);
+        connected.insert(0, own);
     }
+    let mut choices: Vec<MenuItem> = connected
+        .into_iter()
+        .take(12)
+        .map(|choice| {
+            let (doc, node, selector) = (doc.clone(), node.clone(), choice.selector.clone());
+            MenuItem::new(models::short_name(&choice.name))
+                .logo(models::label(&choice.selector).1)
+                .detail(models::provider_name(&choice.provider))
+                .checked(choice.selector == current)
+                .on_select(move |_, cx| doc.update(cx, |doc, cx| set_model(doc, &node, &selector, cx)))
+        })
+        .collect();
+    if !choices.is_empty() {
+        choices.push(MenuItem::separator());
+    }
+    choices.push(MenuItem::new("All models…").on_select(move |window, cx| {
+        let anchor = Bounds::new(at, size(px(1.), px(1.)));
+        let _ = this.update(cx, |this, cx| this.pick_model(node.clone(), anchor, window, cx));
+    }));
+    choices
+}
+
+/// Set `node`'s model (an agent's keeps its effort apart; a check's judge).
+fn set_model(doc: &mut FlowDoc, node: &NodeId, selector: &str, cx: &mut Context<FlowDoc>) {
+    let selector = selector.to_owned();
+    doc.update_node(node, None, |kind| match kind {
+        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => agent.model = selector,
+        NodeKind::Branch { condition: dove_flow::model::Condition::Judge { model, .. } } => *model = selector,
+        _ => {}
+    }, cx);
+}
+
+/// What the team shown costs about a run (its nodes' share).
+fn scope_cost(doc: &FlowDoc) -> f64 {
+    let mut flow = doc.flow().clone();
+    flow.graph = doc.graph().clone();
+    flow.swarms.clear();
+    models::run_cost(&flow)
 }
 
 /// What the environment check depends on: every node's model, MCP grants,
 /// MCP tool and report destinations, by node.
 fn environment_signature(flow: &Flow) -> String {
-    use dove_flow::model::NodeKind;
     let graphs = std::iter::once(&flow.graph).chain(flow.swarms.values().map(|swarm| &swarm.graph));
     let mut parts = Vec::new();
     for graph in graphs {
         for node in &graph.nodes {
             let part = match &node.kind {
-                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
-                    serde_json::json!([node.id.as_str(), agent.model, agent.effort, agent.tools.mcp])
-                }
+                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => serde_json::json!([node.id.as_str(), agent.model, agent.effort, agent.tools.mcp]),
                 NodeKind::McpTool { server, tool, .. } => serde_json::json!([node.id.as_str(), server, tool]),
                 NodeKind::ReportToYou(report) => serde_json::json!([node.id.as_str(), report.destinations]),
                 _ => continue,
@@ -972,4 +1786,141 @@ fn environment_signature(flow: &Flow) -> String {
         }
     }
     serde_json::Value::Array(parts).to_string()
+}
+
+impl Render for FlowEditor {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.open {
+            return div().into_any_element();
+        }
+        cx.set_global(Current(cx.entity().downgrade()));
+        let Some(session) = self.session.as_ref() else { return div().into_any_element() };
+        let t = tokens(cx);
+        let header = self.render_header(session, &t, window, cx);
+        let body: AnyElement = match self.mode {
+            Mode::Runs => match &session.runs {
+                Some(runs) => div().flex_1().min_h_0().bg(t.panel_bg).child(runs.clone()).into_any_element(),
+                None => div().flex_1().into_any_element(),
+            },
+            Mode::Versions => match &session.versions {
+                Some(versions) => div().flex_1().min_h_0().bg(t.panel_bg).child(versions.clone()).into_any_element(),
+                None => div()
+                    .flex_1()
+                    .bg(t.panel_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.5))
+                    .text_color(t.text_muted)
+                    .child("Versions start once the flow is saved.")
+                    .into_any_element(),
+            },
+            Mode::Edit if crate::narrow::Fit::of(window).sidebar_rail => {
+                // A narrow window (173386): the panels become drawers on
+                // the canvas's sides; the details slide in for a selection.
+                let doc = session.doc.read(cx);
+                let details = !doc.selection().is_empty() || session.trying.is_some();
+                let rail_button = |id: &'static str, icon: IconName, which: Left, this: &Self, cx: &mut Context<Self>| {
+                    let open = this.drawer == Some(which);
+                    let ai = which == Left::Ai;
+                    div()
+                        .id(id)
+                        .size(px(28.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(if ai { with_alpha(t.purple, 0x2e) } else if open { t.veil(0x1a) } else { t.veil(0x0a) })
+                        .child(Icon::new(icon).size(px(if ai { 13. } else { 15. })).text_color(if ai { t.purple } else { t.text }))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.drawer = if this.drawer == Some(which) { None } else { Some(which) };
+                            this.left = which;
+                            cx.notify();
+                        }))
+                };
+                let rail = v_flex()
+                    .flex_none()
+                    .w(px(36.))
+                    .h_full()
+                    .py(px(8.))
+                    .gap(px(6.))
+                    .items_center()
+                    .bg(t.chrome_bg)
+                    .child(rail_button("flow-rail-ai", IconName::Sparkles, Left::Ai, self, cx))
+                    .child(rail_button("flow-rail-nodes", IconName::Plus, Left::Nodes, self, cx))
+                    .child(rail_button("flow-rail-flow", IconName::SlidersHorizontal, Left::Flow, self, cx));
+                let left = self.drawer.map(|_| {
+                    let panel = self.render_left(session, &t, cx);
+                    div().absolute().left_0().top_0().bottom_0().shadow(vec![t.drop_shadow(0., 20., 0x80)]).occlude().child(panel)
+                });
+                let right = details.then(|| {
+                    let panel = self.render_right(session, &t, cx);
+                    div().absolute().right_0().top_0().bottom_0().shadow(vec![t.drop_shadow(0., 20., 0x80)]).occlude().child(panel)
+                });
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .gap(px(1.))
+                    .child(rail)
+                    .child(div().relative().flex_1().min_w_0().h_full().child(session.canvas.clone()).children(left).children(right))
+                    .into_any_element()
+            }
+            Mode::Edit => {
+                let left = self.render_left(session, &t, cx);
+                let right = self.render_right(session, &t, cx);
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .gap(px(1.))
+                    .child(left)
+                    .child(div().flex_1().min_w_0().h_full().child(session.canvas.clone()))
+                    .child(div().flex_none().h_full().child(right))
+                    .into_any_element()
+            }
+        };
+        let notice = self.notice.as_ref().map(|text| {
+            div().absolute().top(px(HEADER_H + 12.)).left_0().right_0().flex().justify_center().child(
+                h_flex()
+                    .max_w(px(560.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .bg(t.tooltip_bg)
+                    .border_1()
+                    .border_color(t.veil(0x14))
+                    .shadow(vec![t.drop_shadow(10., 24., 0x80)])
+                    .text_size(px(12.5))
+                    .text_color(t.text)
+                    .child(Icon::new(IconName::Info).size(px(14.)).text_color(t.text_secondary))
+                    .child(text.clone()),
+            )
+        });
+        let popover = self.render_popover(&t, window, cx);
+        v_flex()
+            .id("flow-editor")
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(crate::shell::top_bar::HEIGHT + px(1.))
+            .bottom(crate::shell::status_bar::HEIGHT + px(1.))
+            .gap(px(1.))
+            .bg(t.hairline)
+            .text_color(t.text)
+            .font_family(t.ui_font.clone())
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_key_down))
+            .occlude()
+            .child(header)
+            .child(body)
+            .children(notice)
+            .children(popover)
+            .children(self.search.as_ref().map(|open| open.popover.clone()))
+            .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
+            .children(self.picker.as_ref().map(|(picker, _)| picker.clone()))
+            .into_any_element()
+    }
 }

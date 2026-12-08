@@ -20,8 +20,12 @@ pub mod json;
 pub mod keys;
 pub mod kit;
 pub mod kit_more;
+pub mod notifications;
 pub mod projects;
 pub mod restart;
+mod picker;
+pub mod rules;
+pub mod spending;
 pub mod terminal;
 pub mod tools;
 
@@ -42,6 +46,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    kit::Control as _,
     panes::PaneDeps,
     settings::{
         registry::{self, Control, Def, Page, PageDef, Setting},
@@ -56,11 +61,13 @@ pub const PANEL_NAME: &str = "dove.page.settings";
 /// Every page, in the navigation's order.
 pub const PAGES: &[&PageDef] = &[
     &general::PAGE,
+    &notifications::PAGE,
     &appearance::PAGE,
     &editor::PAGE,
     &terminal::PAGE,
     &ai::PAGE,
     &agents::PAGE,
+    &spending::PAGE,
     &tools::PAGE,
     &git::PAGE,
     &keys::PAGE,
@@ -196,6 +203,7 @@ impl SettingsView {
 
     fn pick(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
+        rules::close(cx);
         self.clear_search(window, cx);
         kit::Popup::close(cx);
         cx.notify();
@@ -304,6 +312,7 @@ impl SettingsView {
             .child(
                 div()
                     .id("settings-back")
+                    .control(gpui_kit::accesskit::Role::Button, format!("Back to {back_label}"), &t)
                     .flex()
                     .items_center()
                     .gap(px(4.))
@@ -341,6 +350,7 @@ impl SettingsView {
                 this.child(
                     div()
                         .id("settings-search-clear")
+                        .control(gpui_kit::accesskit::Role::Button, "Clear the search", &t)
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.clear_search(window, cx);
@@ -386,6 +396,11 @@ impl SettingsView {
             let dim = count == Some(0);
             div()
                 .id(ElementId::Name(format!("settings-nav-{}", page.title).into()))
+                .control(gpui_kit::accesskit::Role::Tab, match count {
+                    Some(n) => format!("{}, {n} found", page.title),
+                    None => page.title.to_string(),
+                }, &t)
+                .aria_selected(selected)
                 .flex()
                 .flex_none()
                 .items_center()
@@ -414,6 +429,7 @@ impl SettingsView {
         let foot_link = |id: &'static str, icon: IconName, text: &'static str| {
             div()
                 .id(id)
+                .control(gpui_kit::accesskit::Role::Link, text, &t)
                 .flex()
                 .items_center()
                 .gap(px(7.))
@@ -462,6 +478,8 @@ impl SettingsView {
         let has_project = self.root(cx).is_some();
         div()
             .id(id)
+            .control(gpui_kit::accesskit::Role::RadioButton, label.clone(), t)
+            .aria_toggled(gpui_kit::accesskit::Toggled::from(on))
             .flex()
             .flex_1()
             .justify_center()
@@ -587,10 +605,36 @@ impl SettingsView {
             }
             _ => kit::page_header(page.title, None, page.subtitle, &t),
         };
-        out.push(header.into_any_element());
         let settings: Vec<&'static Setting> = Self::shown_settings(page, cx).collect();
+        // Notifications and Spending: what the page is about on the left
+        // (its blocks with no section), its settings in a column on the
+        // right (with the right column's own blocks, ids ending ".side").
+        if let Some((left_width, right_top)) = two_columns(page.id) {
+            let (left, right): (Vec<&'static Setting>, Vec<&'static Setting>) =
+                settings.into_iter().partition(|setting| setting.section.is_empty() && !setting.id.ends_with(".side"));
+            let left = self.render_sections(left, window, cx);
+            let right = self.render_sections(right, window, cx);
+            out.push(
+                div()
+                    .flex()
+                    .gap(px(28.))
+                    .child(div().flex().flex_none().flex_col().gap(px(18.)).w(px(left_width)).child(header).children(left))
+                    .child(div().flex().flex_none().flex_col().gap(px(18.)).w(px(TWO_COLUMN_RIGHT)).pt(px(right_top)).children(right))
+                    .into_any_element(),
+            );
+            return out;
+        }
+        out.push(header.into_any_element());
         out.extend(self.render_sections(settings, window, cx));
         out
+    }
+
+    /// The content column's width (with its left padding).
+    fn content_width(&self) -> f32 {
+        match two_columns(self.page) {
+            Some((left, _)) if self.query.is_empty() => CONTENT_PAD.2 + left + 28. + TWO_COLUMN_RIGHT,
+            _ => CONTENT_WIDTH,
+        }
     }
 
     fn render_results(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -705,10 +749,24 @@ impl SettingsView {
 fn nav_icon_size(page: Page) -> f32 {
     match page {
         Page::General | Page::Agents | Page::Tools => 19.,
-        Page::Appearance | Page::Keys => 15.,
+        Page::Notifications => 16.,
+        Page::Appearance | Page::Keys | Page::Spending => 15.,
         Page::Git | Page::Projects | Page::About => 14.,
         Page::Terminal | Page::Ai => 13.,
         Page::Editor => 12.,
+    }
+}
+
+/// The right column of a two-column page (Notifications, Spending).
+const TWO_COLUMN_RIGHT: f32 = 380.;
+
+/// A two-column page's left column width and how far down its right
+/// column starts (level with the left one's first card).
+fn two_columns(page: Page) -> Option<(f32, f32)> {
+    match page {
+        Page::Notifications => Some((640., 78.)),
+        Page::Spending => Some((660., 64.)),
+        _ => None,
     }
 }
 
@@ -747,8 +805,14 @@ impl Panel for SettingsView {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let nav = self.render_nav(window, cx);
+        // A narrow window: the list of pages becomes a picker at the top.
+        let narrow = crate::narrow::Fit::of(window).compact_bar;
+        let nav = (!narrow).then(|| self.render_nav(window, cx));
+        let picker = narrow.then(|| self.render_picker_bar(window, cx));
         let body = if self.query.is_empty() { self.render_page(window, cx) } else { self.render_results(window, cx) };
+        // Agents › Permission rules, in place of the Agents page.
+        let rules_page = (self.query.is_empty() && self.page == Page::Agents && rules::is_open(cx)).then(|| rules::render(self.root(cx), window, cx));
+        let showing_rules = rules_page.is_some();
         let banner = self.render_banner(cx);
         let import = self.import.clone();
         div()
@@ -761,32 +825,38 @@ impl Render for SettingsView {
             .flex()
             .gap(px(1.))
             .bg(t.hairline)
-            .child(div().flex_none().w(px(NAV_WIDTH)).h_full().child(nav))
+            .when_some(nav, |this, nav| this.child(div().flex_none().w(px(NAV_WIDTH)).h_full().child(nav)))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .flex()
+                    .flex_col()
                     .bg(t.panel_bg)
+                    .children(picker)
                     .child(
                         div()
                             .id("settings-scroll")
-                            .size_full()
+                            .w_full()
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .on_scroll({
                                 let goto = self.goto.clone();
                                 move |_, _, _| goto.set(None)
                             })
-                            .child({
+                            .when_some(rules_page, |this, page| this.child(page))
+                            .when(!showing_rules, |this| this.child({
                                 let content_top = self.content_top.clone();
                                 div()
                                     .relative()
                                     .flex()
                                     .flex_col()
                                     .gap(px(22.))
-                                    .w(px(CONTENT_WIDTH))
+                                    .w(px(self.content_width()))
                                     .pt(px(CONTENT_PAD.0))
                                     .pb(px(CONTENT_PAD.1))
                                     .pl(px(CONTENT_PAD.2))
@@ -798,7 +868,7 @@ impl Render for SettingsView {
                                             .size_0(),
                                     )
                                     .children(body)
-                            }),
+                            })),
                     )
                     .children(banner),
             )

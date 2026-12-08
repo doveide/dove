@@ -131,7 +131,7 @@ struct RawError {
 }
 
 /// The `data` of a GraphQL answer, or its first error.
-fn data<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, GhError> {
+pub(super) fn data<T: for<'de> Deserialize<'de>>(json: &str) -> Result<T, GhError> {
     let response: Response<T> =
         serde_json::from_str(json).map_err(|err| GhError::Other(format!("GitHub's answer was not understood: {err}")))?;
     match (response.data, response.errors.into_iter().next()) {
@@ -187,6 +187,14 @@ pub fn unread<'a>(stamps: impl IntoIterator<Item = (DateTime<Utc>, Option<&'a st
         .count() as u32
 }
 
+/// How many of `total` comments are by someone other than `login`: the
+/// row's "3 comments" are the reviewers' to answer, not yours. Only the
+/// newest are fetched with their authors, so yours further back count.
+fn by_others(total: u32, stamps: &[Stamp], login: &str) -> u32 {
+    let mine = stamps.iter().filter(|stamp| stamp.author.as_ref().is_some_and(|author| author.login.eq_ignore_ascii_case(login))).count() as u32;
+    total.saturating_sub(mine)
+}
+
 fn summary(pr: RawPr, threads: &[StampThread], login: &str, seen: &dyn Fn(u64) -> Option<DateTime<Utc>>) -> PrSummary {
     let stamps = pr
         .comments
@@ -195,7 +203,8 @@ fn summary(pr: RawPr, threads: &[StampThread], login: &str, seen: &dyn Fn(u64) -
         .chain(threads.iter().flat_map(|thread| &thread.comments.nodes))
         .map(|stamp| (stamp.created_at, stamp.author.as_ref().map(|author| author.login.as_str())));
     let unread = unread(stamps, login, seen(pr.number));
-    let comments = pr.comments.total_count + threads.iter().map(|thread| thread.comments.total_count).sum::<u32>();
+    let comments = by_others(pr.comments.total_count, &pr.comments.nodes, login)
+        + threads.iter().map(|thread| by_others(thread.comments.total_count, &thread.comments.nodes, login)).sum::<u32>();
     PrSummary {
         number: pr.number,
         title: pr.title,
@@ -353,7 +362,8 @@ pub fn pr(json: &str, seen: Option<DateTime<Utc>>) -> Result<PrDetail, GhError> 
         .collect::<Vec<_>>();
     let thread_stamps = threads.iter().flat_map(|thread| &thread.comments).map(|comment| (comment.created, Some(comment.author.as_str())));
     let unread = unread(stamps.into_iter().chain(thread_stamps), &login, seen);
-    let comments = detail.pr.comments.total_count + threads.iter().map(|thread| thread.comments.len() as u32).sum::<u32>();
+    let comments = by_others(detail.pr.comments.total_count, &detail.pr.comments.nodes, &login)
+        + threads.iter().flat_map(|thread| &thread.comments).filter(|comment| !comment.author.eq_ignore_ascii_case(&login)).count() as u32;
     let mut summary = summary(detail.pr, &[], &login, &|_| None);
     summary.unread = unread;
     summary.comments = comments;
@@ -511,7 +521,8 @@ mod tests {
         assert_eq!((asked.number, asked.author.as_str(), asked.head.as_str(), asked.base.as_str()), (15003, "williammartin", "wm/report", "trunk"));
         assert_eq!(asked.review, ReviewState::Requested);
         assert_eq!(asked.checks, Checks { passed: 2, failed: 0, pending: 2, total: 4 });
-        assert_eq!(asked.comments, 3);
+        // Comments by others only: the viewer's own reply doesn't count.
+        assert_eq!(asked.comments, 2);
         // Never seen: everyone else's comments are unread; the viewer's own
         // (whatever the login's case) never are.
         assert_eq!(asked.unread, 2);
@@ -584,7 +595,8 @@ mod tests {
         let old = &detail.threads[1];
         assert_eq!((old.line, old.original_line, old.side, old.resolved, old.outdated), (None, Some(40), Side::Left, true, true));
         assert_eq!(old.comments[0].author, "ghost");
-        // Two posted comments; only the one after the last look is unread.
+        // Two posted comments, both by others; only the one after the last
+        // look is unread.
         assert_eq!(detail.summary.comments, 2);
         assert_eq!(detail.summary.unread, 1);
     }

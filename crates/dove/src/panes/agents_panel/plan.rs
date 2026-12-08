@@ -22,7 +22,7 @@ use gpui_kit::*;
 use super::task_view::{Host, TaskView};
 use crate::{
     agents::AgentSession,
-    kit::{Btn, Menu, MenuItem, Role, role_icon},
+    kit::{Btn, Control as _, Menu, MenuItem, Role, role_icon},
     tasks::{self, Answer, PlanRow},
     theme::{Tokens, with_alpha},
 };
@@ -184,14 +184,18 @@ impl TaskView {
     }
 
     /// The Plan card.
-    pub(super) fn render_plan(&mut self, t: &Tokens, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_plan(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let steps = self.plan_steps(cx);
         let session = self.session.read(cx);
         let done = steps.iter().filter(|step| step.finished).count();
         let total = steps.len().max(1);
         let spent = tasks::spent(session.started_at().elapsed(), session.usage().cost_usd);
         let paused = matches!(session.status(), Status::Interrupted) || !tasks::paused(&self.session, cx).is_empty();
+        // "6m · $0.41": a click shows what it cost by agent and model, in a
+        // card hanging under the head.
+        let (cost, cost_card) = crate::spending::popover::task_cost_chip(&self.session, spent, t, window, cx);
         let header = h_flex()
+            .relative()
             .w_full()
             .gap(px(8.))
             .py(px(9.))
@@ -200,10 +204,12 @@ impl TaskView {
             .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Plan"))
             .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("{done} of {} done", steps.len()))))
             .child(div().flex_1())
-            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(spent)));
+            .child(cost)
+            .children(cost_card);
         let progress = progress_bar(done as f32 / total as f32, t);
         let count = steps.len();
-        let rows: Vec<AnyElement> = steps.into_iter().enumerate().map(|(ix, step)| self.render_step(ix, count, step, t, cx)).collect();
+        let keyboard = window.last_input_was_keyboard();
+        let rows: Vec<AnyElement> = steps.into_iter().enumerate().map(|(ix, step)| self.render_step(ix, count, step, keyboard, t, cx)).collect();
         let link = match self.host {
             Host::CodePanel | Host::Transcript => "Open in Agents ↗",
             Host::AgentsTab => "See changes ↗",
@@ -220,6 +226,7 @@ impl TaskView {
             .child(
                 h_flex()
                     .id("plan-pause")
+                    .control(accesskit::Role::Button, if paused { "Resume all" } else { "Pause all" }, t)
                     .gap(px(5.))
                     .cursor_pointer()
                     .text_color(t.text_secondary)
@@ -237,6 +244,7 @@ impl TaskView {
             .child(
                 div()
                     .id("plan-edit")
+                    .control(accesskit::Role::Button, "Edit plan", t)
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
                     .cursor_pointer()
@@ -248,6 +256,7 @@ impl TaskView {
             .child(
                 div()
                     .id("plan-open")
+                    .control(accesskit::Role::Link, link.trim_end_matches(" ↗"), t)
                     .text_size(px(12.))
                     .text_color(t.blue)
                     .cursor_pointer()
@@ -270,7 +279,7 @@ impl TaskView {
     }
 
     /// One step's row.
-    fn render_step(&mut self, ix: usize, count: usize, step: StepView, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_step(&mut self, ix: usize, count: usize, step: StepView, keyboard: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let needs_you = step.standing == Standing::NeedsYou;
         let hovered = self.step_hovered == Some(ix);
         let menu_open = self.step_menu == Some(ix);
@@ -290,6 +299,7 @@ impl TaskView {
             None => (SharedString::from(step.row.text.clone()), if step.row.status == PlanStatus::Done { t.text_secondary } else { t.text }),
         };
         let label = step.standing.label();
+        let name = if label.is_empty() { format!("Step {}: {}", ix + 1, step.row.text) } else { format!("Step {}: {}, {label}", ix + 1, step.row.text) };
         let status = match &step.standing {
             Standing::NeedsYou => h_flex()
                 .flex_none()
@@ -314,6 +324,7 @@ impl TaskView {
             let more_bounds = self.step_more_bounds.clone();
             let more = div()
                 .id(("plan-step-more", ix))
+                .control(accesskit::Role::Button, format!("More for step {}", ix + 1), t)
                 .absolute()
                 .right(px(-3.))
                 .top(px(-5.))
@@ -366,7 +377,7 @@ impl TaskView {
                 .child(Icon::new(IconName::Check).size(px(14.)).text_color(t.text_muted))
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(ran)))
         });
-        let request = step.request.clone().map(|approval| self.render_request(&approval, false, t, cx));
+        let request = step.request.clone().map(|approval| self.render_request(&approval, false, keyboard, t, cx));
         // A step with a third row (what it ran, its request) spaces its rows
         // wider: gap 6 and 10 below (4315's and 7996's Reviewer).
         let roomy = needs_you || ran.is_some() || request.is_some();
@@ -374,6 +385,7 @@ impl TaskView {
         let row_hover = t.veil(0x0d);
         let row = v_flex()
             .id(("plan-step", ix))
+            .map(|this| if agent.is_some() { this.control(accesskit::Role::Button, name, t) } else { this.role(accesskit::Role::ListItem).aria_label(name) })
             .w_full()
             .gap(px(if roomy { 6. } else { 3. }))
             .pt(px(8.))
@@ -409,7 +421,22 @@ impl TaskView {
     /// An agent's request: "wants to run", the command, and Deny / Always
     /// allow / Allow. `standalone` frames a request no plan step holds
     /// (the lead's own, a question).
-    pub(super) fn render_request(&self, approval: &Approval, standalone: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// `keyboard`: the window's last input was the keyboard (a card shows
+    /// the keys that answer it).
+    pub(super) fn render_request(&self, approval: &Approval, standalone: bool, keyboard: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        // A flow's question or a pause: the task's flow section draws it (flow_runs).
+        if crate::flow_runs::is_mine(approval) {
+            return div().into_any_element();
+        }
+        // A call asking permission: its own card (sheet 149755).
+        let at = crate::approvals::At::Panel { standalone, keyboard };
+        if let Some(card) = crate::approvals::card(&self.session, approval, at, cx) {
+            return card;
+        }
+        // A guard's pause: its own card.
+        if approval.options.iter().any(|option| option.id.as_ref() == dove_agents::GUARD_CHANGE) {
+            return self.render_guard_pause(approval, t, cx);
+        }
         let parts = tasks::request_parts(&approval.title, approval.detail.as_deref());
         let id = approval.id.clone();
         let session = self.session.clone();
@@ -449,6 +476,7 @@ impl TaskView {
                     this.child(
                         div()
                             .id(SharedString::from(format!("always-{}", approval.id)))
+                            .control(accesskit::Role::Button, "Always allow", t)
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
                             .cursor_pointer()
@@ -460,7 +488,7 @@ impl TaskView {
                 .child(Btn::new(SharedString::from(format!("allow-{}", approval.id)), "Allow").primary().tall().on_click(respond(Answer::Allow)))
                 .into_any_element()
         } else {
-            // A question or a guard's pause: its own choices.
+            // A question: its own choices.
             let session = self.session.clone();
             h_flex()
                 .w_full()
@@ -491,7 +519,7 @@ impl TaskView {
                     .py(px(6.))
                     .px(px(9.))
                     .rounded(px(6.))
-                    .bg(gpui_kit::black().opacity(0.3))
+                    .bg(t.shade(0x4d))
                     .font_family(t.mono_font.clone())
                     .text_size(px(11.5))
                     .line_height(px(15.))
@@ -504,6 +532,68 @@ impl TaskView {
                 this.child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(approval.detail.clone().unwrap_or_default())))
             })
             .child(answers)
+            .into_any_element()
+    }
+
+    /// A guard's pause as 151912 draws one ("Looks stuck"): "⟳ Paused: same
+    /// failing command ×3" with who it paused at the right, what tripped it,
+    /// and Stop, then Change approach and Continue.
+    fn render_guard_pause(&self, approval: &Approval, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let what = session
+            .guard_pause(&approval.id)
+            .map(crate::panes::agent::guard_subject)
+            .or_else(|| crate::approvals::guard_pause(&approval.title).map(str::to_owned))
+            .unwrap_or_else(|| approval.title.to_string());
+        let who = tasks::request_parts(&approval.title, None)
+            .agent
+            .and_then(|name| tasks::find_agent(session.subagents(), &name).map(|agent| tasks::agent_role(agent).label()))
+            .unwrap_or("AI");
+        let button = |option: &str, label: &'static str, primary: bool| {
+            approval.options.iter().any(|known| known.id.as_ref() == option).then(|| {
+                let (session, id, option): (Entity<AgentSession>, Arc<str>, Arc<str>) = (self.session.clone(), approval.id.clone(), option.into());
+                let button = Btn::new(SharedString::from(format!("guard-{option}-{id}")), label);
+                let button = if primary { button.primary() } else { button };
+                button.on_click(move |_, _, cx| session.update(cx, |session, cx| session.respond(id.clone(), option.clone(), cx)))
+            })
+        };
+        v_flex()
+            .w_full()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(with_alpha(t.yellow, 0x0d))
+            .border_1()
+            .border_color(with_alpha(t.yellow, 0x66))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(t.yellow))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.yellow)
+                            .child(SharedString::from(format!("Paused: {what}"))),
+                    )
+                    .child(div().flex_1())
+                    .child(div().flex_none().text_size(px(11.5)).text_color(t.text_muted).child(who)),
+            )
+            .children(approval.detail.clone().map(|detail| {
+                div().text_size(px(12.5)).line_height(px(17.)).text_color(t.text).child(SharedString::from(detail))
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(8.))
+                    .children(button(dove_agents::GUARD_STOP, "Stop", false))
+                    .child(div().flex_1())
+                    .children(button(dove_agents::GUARD_CHANGE, "Change approach", false))
+                    .children(button(dove_agents::GUARD_CONTINUE, "Continue", true)),
+            )
             .into_any_element()
     }
 
@@ -579,6 +669,7 @@ impl TaskView {
                     .child(
                         h_flex()
                             .id("pinned-plan-show")
+                            .control(accesskit::Role::Button, "Show the plan", t)
                             .flex_none()
                             .gap(px(4.))
                             .py(px(2.))
@@ -742,10 +833,15 @@ fn agent_changes(session: &AgentSession, agent: &Subagent) -> (usize, usize) {
         })
 }
 
-/// What a working agent last ran: "ran cargo test · 12 passed".
+/// What a working agent last ran: "ran cargo test · 12 passed". A call
+/// you said no to didn't run.
 fn last_ran(worker: &AgentSession) -> Option<String> {
     worker.items().iter().rev().find_map(|item| match item {
-        dove_agents::Item::Tool(call) if call.kind == ToolKind::Execute && matches!(call.status, ToolStatus::Done | ToolStatus::Failed) => {
+        dove_agents::Item::Tool(call)
+            if call.kind == ToolKind::Execute
+                && matches!(call.status, ToolStatus::Done | ToolStatus::Failed)
+                && crate::approvals::outcome(call).is_none() =>
+        {
             let command = call.title.strip_prefix("$ ").unwrap_or(&call.title);
             let command: String = command.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
             Some(format!("ran {command} · {}", run_outcome(&call.output, call.status)))

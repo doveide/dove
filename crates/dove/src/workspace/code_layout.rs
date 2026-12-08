@@ -24,6 +24,7 @@ use crate::{
         terminal::Shell,
     },
     settings::CodeLayout,
+    narrow::{self, Fit, Over},
 };
 
 /// How many recently closed tabs the ⋯ menu remembers.
@@ -48,6 +49,23 @@ pub(super) struct State {
     agents: Option<Arc<dyn BasePanelView>>,
     /// The file tabs closed lately, newest first, with when.
     closed: VecDeque<(PathBuf, Instant)>,
+    /// In a narrow window (`crate::narrow`): the sidebar and the agents
+    /// panel out of the dock as rails, the one open over the editor (and
+    /// the view it opened in), and the parts pinned docked anyway.
+    rail_sidebar: Option<Arc<dyn BasePanelView>>,
+    rail_agents: Option<Arc<dyn BasePanelView>>,
+    over: Option<(Over, ViewKind)>,
+    /// The file in front when the sidebar opened over the editor: opening
+    /// another one closes it.
+    over_file: Option<PathBuf>,
+    pinned_sidebar: bool,
+    pinned_agents: bool,
+    /// The first fit after a layout was made or restored: a part shown in
+    /// Settings › Layout but missing from the dock (a layout saved while
+    /// it was a rail) is made anew.
+    fitted: bool,
+    /// The rail's lit tab: the one the sidebar last showed from it.
+    tab: SidebarTab,
 }
 
 /// Which hideable panel a pane is.
@@ -156,8 +174,17 @@ impl Workspace {
         self.enter_code(window, cx);
         if !self.settings.code_layout.agents_panel {
             self.toggle_agents_panel(window, cx);
-        } else if self.part_panel(Part::Agents, cx).is_none() {
+        } else if self.part_panel(Part::Agents, cx).is_none() && self.code.rail_agents.is_none() {
             self.unstash(Part::Agents, window, cx);
+        }
+        // A narrow window: the panel slides over the editor from its rail.
+        if Fit::of(window).agents_rail && !self.code.pinned_agents {
+            self.rail(Part::Agents, true, false, window, cx);
+        }
+        if let Some(panel) = self.code.rail_agents.clone() {
+            self.code.over = Some((Over::Agents, ViewKind::Code));
+            cx.notify();
+            return panel.view().downcast::<AgentsPanel>().ok();
         }
         let panel = self.part_panel(Part::Agents, cx)?;
         let id = panel.panel_id(cx);
@@ -312,9 +339,12 @@ impl Workspace {
         if self.part_panel(part, cx).is_some() {
             return;
         }
+        // A rail's pane, else the hidden one, else a new one.
         let panel = match part {
-            Part::Sidebar => self.code.sidebar.take().or_else(|| Some(self.new_sidebar(window, cx))),
-            Part::Agents => self.code.agents.take().or_else(|| self.new_agents_panel(window, cx)),
+            Part::Sidebar => {
+                self.code.rail_sidebar.take().or_else(|| self.code.sidebar.take()).or_else(|| Some(self.new_sidebar(window, cx)))
+            }
+            Part::Agents => self.code.rail_agents.take().or_else(|| self.code.agents.take()).or_else(|| self.new_agents_panel(window, cx)),
         };
         let Some(panel) = panel else {
             return;
@@ -370,6 +400,18 @@ impl Workspace {
     /// Ctrl B. Hidden, the sidebar leaves a strip of its tabs.
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
+        // A narrow window: Ctrl B opens and closes the sidebar over the
+        // editor, or sends a pinned one back to its rail.
+        if self.settings.code_layout.sidebar && Fit::of(window).sidebar_rail {
+            if self.code.pinned_sidebar {
+                self.code.pinned_sidebar = false;
+                cx.notify();
+            } else if self.code.rail_sidebar.is_some() {
+                let tab = self.rail_tab(cx);
+                self.toggle_sidebar_over(tab, window, cx);
+            }
+            return;
+        }
         let mut layout = self.settings.code_layout;
         layout.sidebar = !layout.sidebar;
         if layout.sidebar {
@@ -383,6 +425,17 @@ impl Workspace {
     /// Ctrl L.
     pub(super) fn toggle_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
+        // A narrow window: Ctrl L slides the panel over the editor and back,
+        // or sends a pinned one back to its rail.
+        if self.settings.code_layout.agents_panel && Fit::of(window).agents_rail {
+            if self.code.pinned_agents {
+                self.code.pinned_agents = false;
+                cx.notify();
+            } else if self.code.rail_agents.is_some() {
+                self.toggle_agents_over(window, cx);
+            }
+            return;
+        }
         let mut layout = self.settings.code_layout;
         layout.agents_panel = !layout.agents_panel;
         if layout.agents_panel {
@@ -392,6 +445,284 @@ impl Workspace {
         }
         self.save_code_layout(layout, cx);
     }
+
+    // Narrow windows (`crate::narrow`).
+
+    /// Rail or dock the sidebar and the agents panel for the window's width
+    /// now. Drawing calls it every frame; it acts once the width (or the
+    /// view) asks for a change. A part goes to its rail in any view (out of
+    /// the Code view's dock), and back to the dock in the Code view only.
+    pub(super) fn fit_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blank {
+            return;
+        }
+        let fit = Fit::of(window);
+        let layout = self.settings.code_layout;
+        let sidebar = fit.sidebar_rail && layout.sidebar && !self.code.pinned_sidebar;
+        let agents = fit.agents_rail && layout.agents_panel && !self.code.pinned_agents;
+        let in_code = self.dock_area == self.views.code().dock;
+        let sidebar_moves = sidebar != self.code.rail_sidebar.is_some() && (sidebar || in_code);
+        let agents_moves = agents != self.code.rail_agents.is_some() && (agents || in_code);
+        let first = !self.code.fitted && in_code;
+        if sidebar_moves || agents_moves || first {
+            cx.defer_in(window, move |this, window, cx| {
+                let in_code = this.dock_area == this.views.code().dock;
+                let first = !this.code.fitted && in_code;
+                if in_code {
+                    this.code.fitted = true;
+                }
+                if sidebar || in_code {
+                    this.rail(Part::Sidebar, sidebar, first, window, cx);
+                }
+                if agents || in_code {
+                    this.rail(Part::Agents, agents, first, window, cx);
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    /// `part` out of the Code view's dock to its rail (`on`), or back. On
+    /// the `first` fit, a part Settings › Layout shows but the dock lacks
+    /// is made anew.
+    fn rail(&mut self, part: Part, on: bool, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let railed = match part {
+            Part::Sidebar => self.code.rail_sidebar.is_some(),
+            Part::Agents => self.code.rail_agents.is_some(),
+        };
+        let shown = match part {
+            Part::Sidebar => self.settings.code_layout.sidebar,
+            Part::Agents => self.settings.code_layout.agents_panel,
+        };
+        if on && !railed {
+            let panel = match self.part_panel(part, cx) {
+                Some(panel) => {
+                    let id = panel.panel_id(cx);
+                    self.views.code().dock.clone().update(cx, |dock, cx| dock.remove_panel_id(id, window, cx));
+                    panel
+                }
+                None if first && shown => match part {
+                    Part::Sidebar => self.new_sidebar(window, cx),
+                    Part::Agents => match self.new_agents_panel(window, cx) {
+                        Some(panel) => panel,
+                        None => return,
+                    },
+                },
+                None => return,
+            };
+            match part {
+                Part::Sidebar => self.code.rail_sidebar = Some(panel),
+                Part::Agents => self.code.rail_agents = Some(panel),
+            }
+            self.layout_changed(window, cx);
+        } else if !on && railed {
+            if self.code.over.is_some_and(|(over, _)| over == Self::over_of(part)) {
+                self.code.over = None;
+            }
+            self.unstash(part, window, cx);
+        } else if !on && first && shown && self.part_panel(part, cx).is_none() {
+            self.unstash(part, window, cx);
+        }
+    }
+
+    fn over_of(part: Part) -> Over {
+        match part {
+            Part::Sidebar => Over::Sidebar,
+            Part::Agents => Over::Agents,
+        }
+    }
+
+    /// The rail's lit tab.
+    fn rail_tab(&self, _: &App) -> SidebarTab {
+        self.code.tab
+    }
+
+    /// A rail's tab: the sidebar over the editor on `tab`, or (open on it
+    /// already) closed again.
+    pub(crate) fn toggle_sidebar_over(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.code.rail_sidebar.clone() else { return };
+        let open = self.code.over.is_some_and(|(over, _)| over == Over::Sidebar);
+        if open && self.code.tab == tab {
+            self.close_over(window, cx);
+            return;
+        }
+        self.code.tab = tab;
+        self.code.over = Some((Over::Sidebar, self.views.current()));
+        self.code.over_file = self.active_file().map(|file| file.read(cx).path().to_path_buf());
+        if let Ok(sidebar) = panel.view().downcast::<SidebarPanel>() {
+            sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_collapsed(false, cx);
+                sidebar.show_tab(tab, window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// The rail's bot: the agents panel slides over the editor, or away.
+    pub(crate) fn toggle_agents_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.code.rail_agents.clone() else {
+            self.reveal_agents_panel(window, cx);
+            return;
+        };
+        if self.code.over.is_some_and(|(over, _)| over == Over::Agents) {
+            self.close_over(window, cx);
+            return;
+        }
+        self.code.over = Some((Over::Agents, self.views.current()));
+        panel.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// The rail's Ask AI: the panel over the editor, its chat box focused.
+    pub(crate) fn ask_from_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.code.over.is_some_and(|(over, _)| over == Over::Agents) {
+            self.toggle_agents_over(window, cx);
+        }
+        if crate::panes::agents_panel::shown_task(cx).is_none() {
+            crate::panes::agents_panel::new_task_with(Vec::new(), window, cx);
+        }
+    }
+
+    /// Close what is open over the editor, focus back on the file in front.
+    pub(crate) fn close_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code.over.take().is_some() {
+            if let Some(file) = self.active_file() {
+                file.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The rail's panel button: the sidebar docked beside the editor
+    /// however narrow the window (Ctrl B sends it back).
+    pub(crate) fn pin_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.code.pinned_sidebar = true;
+        self.rail(Part::Sidebar, false, false, window, cx);
+        cx.notify();
+    }
+
+    /// The agents panel's pin: docked however narrow the window, or back to
+    /// sliding over from its rail.
+    pub(crate) fn pin_agents_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        self.code.pinned_agents = !self.code.pinned_agents;
+        if self.code.pinned_agents {
+            self.rail(Part::Agents, false, false, window, cx);
+            if let Some(panel) = self.part_panel(Part::Agents, cx) {
+                panel.focus_handle(cx).focus(window, cx);
+            }
+        } else if Fit::of(window).agents_rail {
+            self.rail(Part::Agents, true, false, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sidebar_railed(&self) -> bool {
+        self.code.rail_sidebar.is_some()
+    }
+
+    pub(super) fn agents_railed(&self) -> bool {
+        self.code.rail_agents.is_some()
+    }
+
+    /// The railed sidebar over the editor on its tab (left open if it is).
+    pub(super) fn open_sidebar_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.code.over.is_some_and(|(over, _)| over == Over::Sidebar) {
+            let tab = self.code.tab;
+            self.toggle_sidebar_over(tab, window, cx);
+        }
+    }
+
+    /// The focus of the sidebar (`sidebar`) or of the agents panel, docked
+    /// or railed.
+    pub(super) fn code_part_focus(&self, sidebar: bool, cx: &App) -> Option<FocusHandle> {
+        let (part, railed) = if sidebar { (Part::Sidebar, &self.code.rail_sidebar) } else { (Part::Agents, &self.code.rail_agents) };
+        railed.clone().or_else(|| self.part_panel(part, cx)).map(|panel| panel.focus_handle(cx))
+    }
+
+    /// Whether the agents panel is in sight: docked, or sliding over.
+    pub(crate) fn agents_panel_in_sight(&self) -> bool {
+        self.settings.code_layout.agents_panel
+            && (self.code.rail_agents.is_none() || self.code.over.is_some_and(|(over, _)| over == Over::Agents))
+    }
+
+    /// How much of the window's right edge the agents panel takes in the
+    /// Code view: its rail and the panel sliding over the editor, or the
+    /// panel docked on the right. What floats over the editor (the "needs
+    /// you" notice) keeps clear of it.
+    pub(crate) fn agents_right_extent(&self, cx: &App) -> Pixels {
+        if self.views.current() != ViewKind::Code || !self.settings.code_layout.agents_panel {
+            return px(0.);
+        }
+        if self.code.rail_agents.is_some() {
+            let sliding = self.code.over.is_some_and(|(over, opened_in)| over == Over::Agents && opened_in == ViewKind::Code);
+            return narrow::RAIL_WIDTH + px(1.) + if sliding { narrow::AGENTS_OVER_WIDTH } else { px(0.) };
+        }
+        let dock = self.dock_area.read(cx);
+        match dock.dock_size(DockPlacement::Right) {
+            Some(size) if !self.settings.code_layout.agents_left && dock.is_dock_open(DockPlacement::Right) => size,
+            _ => px(0.),
+        }
+    }
+
+    /// What a narrow window draws around and over the view: the rails at
+    /// its edges and the pane open over the editor. Also tells the agents
+    /// panel's header whether to show its pin.
+    pub(super) fn narrow_layers(&mut self, window: &mut Window, cx: &mut Context<Self>) -> NarrowLayers {
+        let t = tokens(cx);
+        let view = self.views.current();
+        let fit = Fit::of(window);
+        // What opened over the editor stays with its view, and the sidebar
+        // closes once a file opens from it.
+        let file = self.active_file().map(|file| file.read(cx).path().to_path_buf());
+        let over = match self.code.over {
+            Some((over, opened_in)) if opened_in == view => Some(over),
+            _ => None,
+        };
+        let over = match over {
+            Some(Over::Sidebar) if file != self.code.over_file || self.code.rail_sidebar.is_none() => None,
+            Some(Over::Agents) if self.code.rail_agents.is_none() => None,
+            over => over,
+        };
+        if over.is_none() {
+            self.code.over = None;
+        }
+        cx.set_global(narrow::AgentsPin {
+            sliding: over == Some(Over::Agents),
+            pinned: self.code.pinned_agents && fit.agents_rail,
+        });
+        let left = (view == ViewKind::Code && self.code.rail_sidebar.is_some())
+            .then(|| narrow::left_rail(self.code.tab, over == Some(Over::Sidebar), &t).into_any_element());
+        let right = (!self.blank && matches!(view, ViewKind::Code | ViewKind::Agents) && fit.agents_rail && self.settings.code_layout.agents_panel && !self.code.pinned_agents)
+            .then(|| narrow::agents_rail(over == Some(Over::Agents), cx).into_any_element());
+        let pane = match over {
+            Some(Over::Sidebar) => self.code.rail_sidebar.as_ref().map(|panel| narrow::sidebar_over(panel.view(), &t)),
+            Some(Over::Agents) => self.code.rail_agents.as_ref().map(|panel| narrow::agents_over(panel.view(), &t)),
+            None => None,
+        };
+        let over = pane.map(|pane| {
+            pane.id("narrow-over")
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.close_over(window, cx);
+                    }
+                }))
+                .into_any_element()
+        });
+        NarrowLayers { left, right, over }
+    }
+}
+
+/// [`Workspace::narrow_layers`]: the rails beside the view and what is open
+/// over it.
+pub(super) struct NarrowLayers {
+    pub(super) left: Option<AnyElement>,
+    pub(super) right: Option<AnyElement>,
+    pub(super) over: Option<AnyElement>,
+}
+
+impl Workspace {
 
     /// Ctrl J. Shown again with nothing in it, it opens a terminal,
     /// Problems and Output.

@@ -1,0 +1,201 @@
+//! Flow runs in the UI: a flow's Runs tab (the list, a run's detail and its
+//! replay, frames 152337 / 153489 / sheet 154744), what a flow asks you in
+//! the middle of a run (150201 / 150820) and a run that can't go on and
+//! waits, its work kept (151255 / 151912).
+//!
+//! Every run of a user's flow is kept by the runtime (`dove_flow::runs`,
+//! `dove_agent::flow::record`); this module reads those files. A run that
+//! goes on now is one of an open session's ([`live_runs`]).
+
+pub mod ask;
+pub mod notices;
+pub mod paused;
+pub mod replay;
+pub mod runs_view;
+pub mod task;
+pub mod trouble;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
+
+use dove_agents::Approval;
+use dove_flow::{
+    FlowId, Node, NodeColor,
+    runs::{RunRecord, RunStore},
+};
+use gpui_kit::*;
+
+#[allow(unused_imports)] // why: the flow editor and Ctrl K reach them here as they land
+pub use runs_view::{RunsView, open_run};
+
+use crate::{
+    agents::{AgentSession, AgentStore},
+    theme::Tokens,
+};
+
+/// The runs' store, under dove's agent directory.
+pub fn store() -> Option<RunStore> {
+    dove_agents::native::agent_dir().map(|dir| RunStore::open(&dir))
+}
+
+pub fn agent_dir() -> Option<PathBuf> {
+    dove_agents::native::agent_dir()
+}
+
+/// The runs going on in this dove (their ids), with the session running each.
+pub fn live_runs(cx: &App) -> HashMap<String, Entity<AgentSession>> {
+    let mut live = HashMap::new();
+    for session in AgentStore::read_global(cx).sessions() {
+        if let Some(run) = session.read(cx).flow().and_then(|flow| flow.run.as_ref())
+            && run.finished.is_none()
+            && !run.replayed
+        {
+            live.insert(run.id.to_string(), session.clone());
+        }
+    }
+    live
+}
+
+/// The open session whose chat is `id` (a run's task).
+pub fn session_of(id: &str, cx: &App) -> Option<Entity<AgentSession>> {
+    AgentStore::global(cx).read(cx).session_of_chat(id, cx)
+}
+
+/// "today 14:02", "yesterday 18:12", "Mon 11:20", "12 Nov 09:47".
+pub fn when(started_at_ms: i64) -> String {
+    use chrono::{Datelike as _, Local, TimeZone as _};
+    let Some(at) = Local.timestamp_millis_opt(started_at_ms).single() else { return String::new() };
+    let today = Local::now().date_naive();
+    let day = at.date_naive();
+    let time = at.format("%H:%M");
+    match (today - day).num_days() {
+        0 => format!("today {time}"),
+        1 => format!("yesterday {time}"),
+        2..=6 => format!("{} {time}", at.format("%a")),
+        _ if day.year() == today.year() => format!("{} {time}", at.format("%-d %b")),
+        _ => format!("{} {time}", at.format("%-d %b %Y")),
+    }
+}
+
+/// A node's colour as the design draws its dot and header.
+pub fn hue(color: NodeColor, t: &Tokens) -> Hsla {
+    match color {
+        NodeColor::Teal => t.teal,
+        NodeColor::Indigo => t.indigo,
+        NodeColor::Pink => t.pink,
+        NodeColor::Orange => t.orange,
+        NodeColor::Blue => t.blue,
+        NodeColor::Grey => t.text_muted,
+        NodeColor::Green => t.green,
+        NodeColor::Yellow => t.yellow,
+    }
+}
+
+/// The colour of node `path` of `flow` (a swarm's inner node by its own).
+pub fn node_hue(flow: Option<&dove_flow::Flow>, path: &str, t: &Tokens) -> Hsla {
+    find(flow, path).map_or(t.text_muted, |node| hue(color_of(node), t))
+}
+
+/// The colour a node wears: its own, else its kind's (agents teal, checks
+/// orange, asks and reports yellow, triggers green, tools grey).
+pub fn color_of(node: &Node) -> NodeColor {
+    use dove_flow::NodeKind;
+    node.color.unwrap_or(match &node.kind {
+        NodeKind::Agent(_) | NodeKind::TeamLead(_) => NodeColor::Teal,
+        NodeKind::Swarm { .. } => NodeColor::Blue,
+        NodeKind::Branch { .. } | NodeKind::LoopUntil { .. } => NodeColor::Orange,
+        NodeKind::AskMeFirst { .. } | NodeKind::ReportToYou(_) | NodeKind::SwarmOutput { .. } | NodeKind::OpenPullRequest { .. } => NodeColor::Yellow,
+        kind if kind.is_trigger() || matches!(kind, NodeKind::SwarmInput) => NodeColor::Green,
+        _ => NodeColor::Grey,
+    })
+}
+
+/// Node `path` (`swarm/inner`) of `flow`.
+pub fn find<'a>(flow: Option<&'a dove_flow::Flow>, path: &str) -> Option<&'a Node> {
+    let flow = flow?;
+    let mut graph = &flow.graph;
+    let mut parts = path.split('/').peekable();
+    while let Some(id) = parts.next() {
+        let node = graph.nodes.iter().find(|node| node.id.as_str() == id)?;
+        if parts.peek().is_none() {
+            return Some(node);
+        }
+        let dove_flow::NodeKind::Swarm { swarm } = &node.kind else { return None };
+        graph = &flow.swarms.get(swarm)?.graph;
+    }
+    None
+}
+
+/// A model selector as the design names it ("Opus 5.5", "DeepSeek V4").
+pub fn model_name(selector: &str) -> String {
+    if selector.trim().is_empty() {
+        return String::new();
+    }
+    crate::panes::agents_panel::pretty_model(selector)
+}
+
+/// Whether an approval is one of this module's: an Ask me question, a
+/// pause, or a run's spend limit.
+pub fn is_mine(approval: &Approval) -> bool {
+    ask::is_ask(&approval.id) || paused::is_pause(&approval.id) || trouble::is_budget(&approval.id)
+}
+
+/// Run records read once per change of their file (by id; a run's file
+/// grows while it goes, so a new length reads it again).
+#[derive(Default)]
+struct Records(HashMap<String, (u64, Arc<RunRecord>)>);
+
+impl Global for Records {}
+
+/// Run `id`'s record, cached while its file doesn't change.
+pub fn record(id: &str, cx: &mut App) -> Option<Arc<RunRecord>> {
+    let dir = agent_dir()?.join("flow-runs");
+    let file = format!("{id}.jsonl");
+    let cached = cx.default_global::<Records>().0.get(id).cloned();
+    // The flow's folder isn't known here: look in each (a handful).
+    let path = std::fs::read_dir(&dir).ok()?.flatten().map(|entry| entry.path().join(&file)).find(|path| path.exists())?;
+    let len = std::fs::metadata(&path).ok()?.len();
+    if let Some((seen, record)) = &cached
+        && *seen == len
+    {
+        return Some(record.clone());
+    }
+    let record = Arc::new(RunRecord::parse(&std::fs::read_to_string(&path).ok()?)?);
+    cx.default_global::<Records>().0.insert(id.to_owned(), (len, record.clone()));
+    Some(record)
+}
+
+/// The ids of every pending approval of `session` this module draws.
+pub fn mine(session: &Entity<AgentSession>, cx: &App) -> Vec<Approval> {
+    session.read(cx).approvals().filter(|approval| is_mine(approval)).cloned().collect()
+}
+
+/// Every session whose pending approvals include a pause.
+pub fn paused_sessions(cx: &App) -> Vec<(Entity<AgentSession>, Approval)> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for session in AgentStore::read_global(cx).sessions() {
+        if let Some(approval) = session.read(cx).approvals().find(|approval| paused::is_pause(&approval.id))
+            && seen.insert(session.entity_id())
+        {
+            out.push((session.clone(), approval.clone()));
+        }
+    }
+    out
+}
+
+/// Open the editor on flow `id` (Open flow ↗).
+pub fn open_flow(id: FlowId, window: &mut Window, cx: &mut App) {
+    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
+    window.defer(cx, move |window, cx| {
+        workspace.update(cx, |workspace, cx| workspace.open_flow_editor(id, window, cx));
+    });
+}
+
+/// Show a task on the Agents board, open in its right column.
+pub fn open_task(session: Entity<AgentSession>, window: &mut Window, cx: &mut App) {
+    crate::pages::agents::open_task(session, window, cx);
+}

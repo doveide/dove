@@ -22,13 +22,19 @@ const TOAST_WIDTH: f32 = 380.;
 /// The toasts over the bottom right: agents in other projects, clones.
 pub fn toasts(shell: &Entity<ProjectShell>, cx: &App) -> Option<AnyElement> {
     let this = shell.read(cx);
-    if this.toasts.is_empty() && this.clones.is_empty() {
+    // The first launch's status bar and an open clone dialog already show a
+    // clone's progress.
+    let shown_elsewhere = |job: &super::clone::CloneJob| {
+        this.first_run.is_some() || matches!(&this.modal, Some((super::Modal::Clone(dialog), _)) if dialog.read(cx).job == Some(job.id))
+    };
+    let clones: Vec<_> = this.clones.iter().filter(|job| !shown_elsewhere(job)).map(super::clone::CloneJob::view).collect();
+    if this.toasts.is_empty() && clones.is_empty() {
         return None;
     }
     let t = tokens(cx);
     let bar_top = t.dock_bar_bottom + t.dock_bar_height;
     let mut column = v_flex().gap(px(8.)).items_end();
-    for job in this.clones.iter().map(super::clone::CloneJob::view) {
+    for job in clones {
         column = column.child(
             toast_card(&t)
                 .child(

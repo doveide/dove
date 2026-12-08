@@ -4,6 +4,7 @@
 
 pub mod agents;
 pub mod changes;
+pub mod flows;
 pub mod run;
 pub mod settings;
 

@@ -198,6 +198,32 @@ pub(crate) fn list_dir(path: &Path) -> Result<Vec<DirEntry>, ReadError> {
     Ok(entries)
 }
 
+/// The folders among `entries` (the root's) that the root's `.gitignore`
+/// or `.git/info/exclude` leave out, which reading the project skips.
+fn ignored_folders(root: &Path, entries: &[DirEntry]) -> Vec<SharedString> {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+    // A file that isn't there adds nothing.
+    let _ = builder.add(root.join(".gitignore"));
+    let _ = builder.add(root.join(".git").join("info").join("exclude"));
+    let Ok(ignore) = builder.build() else { return Vec::new() };
+    entries
+        .iter()
+        .filter(|entry| entry.is_dir && entry.name != ".git" && ignore.matched(&entry.path, true).is_ignore())
+        .map(|entry| entry.name.clone())
+        .collect()
+}
+
+/// "node_modules and target", "a, b and 3 more".
+fn and_list(names: &[SharedString]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [a, b] => format!("{a} and {b}"),
+        [a, b, c] => format!("{a}, {b} and {c}"),
+        [a, b, rest @ ..] => format!("{a}, {b} and {} more", rest.len()),
+    }
+}
+
 /// `listing` without what Settings › General › Hide these from Files hides
 /// (`hidden`: the project root and what matches paths relative to it).
 fn shown(listing: Listing, hidden: Option<&(PathBuf, globset::GlobSet)>) -> Listing {
@@ -341,6 +367,9 @@ pub struct FileTree {
     details: HashSet<PathBuf>,
     /// Letters typed to jump to a name, and when the last came.
     typed: (String, Instant),
+    /// The top-level folders git ignores, which reading the project skips
+    /// ("node_modules", "target"), for the root they were worked out for.
+    skipped: std::cell::RefCell<Option<(PathBuf, Vec<SharedString>)>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -426,6 +455,7 @@ impl FileTree {
             drag_row: None,
             details: HashSet::new(),
             typed: (String::new(), Instant::now()),
+            skipped: std::cell::RefCell::default(),
             _subscriptions: subscriptions,
         };
         this.read_hidden(cx);
@@ -437,6 +467,22 @@ impl FileTree {
 
     fn root(&self, cx: &App) -> PathBuf {
         self.deps.project.read(cx).root().to_path_buf()
+    }
+
+    /// The top-level folders git ignores ([`ignored_folders`]), once the
+    /// root is listed.
+    fn skipped(&self, cx: &App) -> Vec<SharedString> {
+        let root = self.root(cx);
+        let mut cache = self.skipped.borrow_mut();
+        if let Some((known, names)) = cache.as_ref()
+            && *known == root
+        {
+            return names.clone();
+        }
+        let Some(Ok(entries)) = self.children.get(&root) else { return Vec::new() };
+        let names = ignored_folders(&root, entries);
+        *cache = Some((root, names.clone()));
+        names
     }
 
     /// Read Hide these from Files again; whether it changed.
@@ -1592,6 +1638,24 @@ mod tests {
     use super::*;
     // Not gpui's `test` (the glob brings it): the standard one.
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn reading_skips_the_folders_gitignore_leaves_out() {
+        let root = std::env::temp_dir().join(format!("dove-skipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for folder in ["node_modules", "target", "src", ".git"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        std::fs::write(root.join(".gitignore"), "node_modules/\n/target\n*.log\n").unwrap();
+        let entries = read_dir(&root);
+        let mut skipped = ignored_folders(&root, &entries);
+        skipped.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(skipped, vec![SharedString::from("node_modules"), SharedString::from("target")]);
+        assert_eq!(and_list(&skipped), "node_modules and target");
+        let many: Vec<SharedString> = ["a", "b", "c", "d"].into_iter().map(SharedString::from).collect();
+        assert_eq!(and_list(&many), "a, b and 2 more");
+    }
 
     #[test]
     fn changed_files_count_in_every_folder_above_them() {

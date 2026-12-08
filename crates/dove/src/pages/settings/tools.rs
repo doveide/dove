@@ -8,7 +8,7 @@
 use gpui_kit::assets::IconName;
 
 use crate::{
-    ai::{ids, mcp, sync_agent_config},
+    ai::{ids, mcp, mcp_share, sync_agent_config},
     settings::registry::{Choice, Control, Def, Hue, Page, PageDef, Setting},
 };
 
@@ -39,6 +39,9 @@ pub const SETTINGS: &[Setting] = &[
         .words("add a server browse servers mcp"),
     Setting::new("tools.servers", Page::Tools, "Connected", "Tool servers", Def::Null, Control::Block(mcp::rows))
         .words("mcp servers github postgres linear sign in"),
+    Setting::new("tools.from_other_tools", Page::Tools, "Connected", "From your other tools", Def::Null, Control::Block(mcp_share::row))
+        .words("import mcp servers claude code codex gemini cursor opencode copilot add")
+        .when(mcp_share::offered),
     Setting::new(ids::BROWSER, Page::Tools, "Connected", "Browser", Def::Bool(true), Control::Toggle)
         .desc("Built in · open pages and take screenshots")
         .words("browser tool web screenshot")

@@ -1,23 +1,27 @@
-//! The flow canvas: the grid and wires in one `canvas()` paint, the node
-//! cards as absolutely positioned elements over it, the ports and the
-//! drag's ghost wire painted over those, then the wire label pills, the
-//! legend, the zoom control and the minimap. The same canvas runs the
-//! editor (gestures edit the [`FlowDoc`]) and the live view (read-only, with
-//! a [`RunOverlay`] of node states and wire pulses).
+//! The flow canvas (135464): the grid and wires in one `canvas()` paint,
+//! comment boxes and node cards as absolutely positioned elements over it,
+//! the pins and the drag's ghost wire painted over those, then the wire
+//! label pills, the pin and refusal tips, the legend, the zoom control and,
+//! inside a team, the "Inside Research team · Esc to go back" banner. The
+//! same canvas runs the editor (gestures edit the [`FlowDoc`]) and the run
+//! views (read-only, with a [`RunOverlay`] of node states and wire labels).
 //!
-//! Hit testing is geometric, from the layout drawn last frame, in the
-//! design's order: ports, cards, wire pills, wires, the background.
+//! Hit testing is geometric, from the layout drawn last frame: pins, reroute
+//! dots, cards, comment heads, wires, the background.
 //!
-//! Gestures: drag a card to move it (and the rest of the selection; snaps
-//! to 8px, Alt doesn't), drag from a port to connect (compatible ports light
-//! up; release on a card for its first compatible free port, on the
-//! background for quick add), drag from a wired input to lift its wire off,
-//! drag the background for a marquee (Shift adds), middle-drag or the wheel
-//! to pan, Ctrl+wheel to zoom about the pointer.
-//!
-//! Nothing animates at rest: hover only re-renders on input, the swarm
-//! zoom is a one-shot transition, and the live view's moving dots ask for
-//! frames only while a node runs and the window is active.
+//! Gestures (139811): drag a card to move it (and the rest of the
+//! selection; snaps to 8px, Alt doesn't); drag from a pin to see what fits
+//! (inputs that take it light up; one that doesn't turns the wire red and
+//! says why; let go on nothing for a search of what can take it); drag from
+//! a plugged input to lift its wire; drag from "can ask" onto an agent to
+//! let it ask that one; drag the background for a marquee (Shift adds);
+//! middle-drag or the wheel to pan, Ctrl+wheel to zoom about the pointer;
+//! double-click a wire for a reroute dot (drag it to bend the wire,
+//! double-click it to take it out); drag a comment's title to move it with
+//! the nodes inside, its corner to size it; right-click for the menus.
+//! Keys: Tab moves through the selected node's pins, C connects from the
+//! one in focus (else adds a comment around the selection), Enter opens
+//! the details or a team, arrows move the node, Delete deletes.
 
 use std::{
     cell::Cell,
@@ -27,32 +31,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dove_agents::{NodeState, Pulse};
+use dove_agents::NodeState;
 use dove_flow::{
-    model::{Node, NodeId, NodeKind, PortId, PortRef, Wire, WireId, WireKind},
+    model::{Ask, Comment, Node, NodeId, NodeKind, PinType, PortId, PortRef, Wire, WireId, WireKind},
     ports::{self, PortDir, PortType},
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip};
+use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
     doc::{DocEvent, FlowDoc, Selection},
-    geometry::{self, Card, Line, Pos, Rect, Viewport, WirePath},
-    node_card::{self, CardRun, CardView},
+    geometry::{self, Card, CardCx, Pin, Pos, Rect, Side, Viewport, WireLook, WirePath},
+    node_card::{self, CardRun, CardView, OffAction},
     paint::{self, PortShape, WireShape},
     palette::PaletteDrag,
 };
 use crate::{
     actions::{
         FLOW_CANVAS_CONTEXT, FlowCopy, FlowCut, FlowDelete, FlowDuplicate, FlowEnterSwarm, FlowFit, FlowFrameSelection,
-        FlowMakeSwarm, FlowNudgeDown, FlowNudgeDownFar, FlowNudgeLeft, FlowNudgeLeftFar, FlowNudgeRight, FlowNudgeRightFar,
-        FlowNudgeUp, FlowNudgeUpFar, FlowPaste, FlowQuickAdd, FlowRedo, FlowSelectAll, FlowUndo, FlowUngroup, FlowZoomIn,
+        FlowMakeSwarm, FlowNextPin, FlowNudgeDown, FlowNudgeDownFar, FlowNudgeLeft, FlowNudgeLeftFar, FlowNudgeRight,
+        FlowNudgeRightFar, FlowNudgeUp, FlowNudgeUpFar, FlowPaste, FlowPrevPin, FlowQuickAdd, FlowRedo, FlowSelectAll,
+        FlowUndo, FlowUngroup, FlowZoomIn,
         FlowZoomOut,
     },
     motion,
-    theme::{Tokens, tokens},
+    theme::{Tokens, tokens, with_alpha},
     viewport_math,
 };
 
@@ -61,25 +66,29 @@ const DRAG_SLOP: f32 = 3.;
 /// Arrows nudge the selection by this; with Shift, the far one.
 const NUDGE: f32 = 8.;
 const NUDGE_FAR: f32 = 32.;
-/// Entering or leaving a swarm zooms over this long (none with reduced motion).
+/// Entering or leaving a team zooms over this long (none with reduced motion).
 const SWARM_ZOOM: Duration = Duration::from_millis(220);
 const CARD_FADE: Duration = Duration::from_millis(120);
-/// The live view's wire pulses stay this long.
+/// A run's wire pulses stay this long.
 const PULSE_LIFE: Duration = Duration::from_secs(4);
-const MINIMAP_W: f32 = 180.;
-const MINIMAP_H: f32 = 116.;
-const LEGEND_H: f32 = 36.;
-const OVERLAY_MARGIN: f32 = 12.;
+const OVERLAY_MARGIN: f32 = 14.;
+/// A comment box's title bar and its size handle.
+const COMMENT_HEAD: f32 = 30.;
+const COMMENT_HANDLE: f32 = 14.;
 
-// The live view's overlay.
+// The run views' overlay.
 
-/// What a run shows on the canvas (the live view feeds this from
-/// `FlowEvent`s).
+/// What a run shows on the canvas.
 #[derive(Clone, Debug, Default)]
 pub struct RunOverlay {
-    /// By node path: `n4`, or `n9/n2` inside a swarm.
+    /// By node path: `n4`, or `n9/n2` inside a team.
     pub nodes: HashMap<Arc<str>, NodeRun>,
     pub pulses: Vec<WirePulse>,
+    /// Wires lit with a pill (`212 lines`, `asked 2 times`), drawn as long
+    /// as they are set (no fading).
+    pub lit: Vec<(Arc<str>, String)>,
+    /// A replay at a loop: the wire that went back, lit red with its reason.
+    pub back: Option<(Arc<str>, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,38 +98,91 @@ pub struct NodeRun {
     pub detail: Option<String>,
     /// The node's copies: their agent names and states.
     pub copies: Vec<(Arc<str>, NodeState)>,
-    /// A swarm's progress: copies done of started.
+    /// A team's progress: copies done of started.
     pub progress: Option<(u32, u32)>,
     /// The node's spend so far.
     pub spend: Option<f64>,
+    /// A replay: not reached yet at this moment (drawn faded).
+    pub dim: bool,
+    /// It stopped and can be fixed ("Paused: Anthropic key not valid"):
+    /// drawn red with this line and a Fix button (`CanvasEvent::Fix`).
+    pub fix: Option<String>,
+}
+
+impl Default for NodeRun {
+    fn default() -> Self {
+        Self { state: NodeState::Idle, detail: None, copies: Vec::new(), progress: None, spend: None, dim: false, fix: None }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct WirePulse {
-    /// Scope path + wire id: `w5`, or `n3/v4` inside a swarm.
+    /// Scope path + wire id: `w5`, or `n3/v4` inside a team.
     pub wire: Arc<str>,
     pub label: String,
-    pub pulse: Pulse,
     pub since: Instant,
 }
 
 #[derive(Clone, Debug)]
 pub enum CanvasEvent {
-    /// A connect drag let go on the background (`from`: the port it came
-    /// from), or Space: quick add at `world`, shown at `screen` (window px).
-    QuickAdd { screen: Point<Pixels>, world: Pos, from: Option<PortRef> },
-    /// Something the user tried was refused ("‘result’ can't connect to ‘start’").
+    /// Let go on nothing while dragging from a pin (`from`), Space, or the
+    /// canvas menu's search: "Add a node" at `world`, shown at `screen`.
+    /// `connect`: C on a focused pin ("Connect pseudocode to…").
+    QuickAdd { screen: Point<Pixels>, world: Pos, from: Option<PortRef>, connect: bool },
+    /// Something the user tried was refused.
     Notice(SharedString),
     /// The live view: an agent copy double-clicked (open its watch tab).
     OpenCopy { agent: Arc<str> },
+    /// The Fix button of a node with `NodeRun::fix` (its path).
+    Fix(Arc<str>),
+    /// Run view: a node clicked (its path), at `screen` (window px).
+    RunNode { node: Arc<str>, screen: Point<Pixels> },
+    /// Run view: a wire clicked (scope path + wire id), at `screen`.
+    RunWire { wire: Arc<str>, screen: Point<Pixels> },
+    /// Right-click: on `node` (selected first), else on the canvas at `world`.
+    Menu { screen: Point<Pixels>, world: Pos, node: Option<NodeId> },
+    /// A loop's wire or a "can ask" wire clicked: its popover.
+    Wire { wire: WireId, screen: Point<Pixels> },
+    /// A node's model select clicked.
+    Model { node: NodeId, screen: Point<Pixels> },
+    /// A node's problem Fix clicked.
+    Problem { node: NodeId, screen: Point<Pixels> },
+    /// Enter or a double-click on a node that isn't a team: its details.
+    Details { node: NodeId },
+    /// A comment's title double-clicked: rename it.
+    Comment { id: String, screen: Point<Pixels> },
+    /// A turned-off node's Install: set its MCP server up.
+    InstallServer,
 }
 
-/// The end of a connect drag that stays put.
+/// A pin under the pointer.
 #[derive(Clone, Debug, PartialEq)]
-struct DragEnd {
+struct Hit {
     port: PortRef,
     dir: PortDir,
     ty: PortType,
+    side: Side,
+    /// A data input's row for this wire.
+    wire: Option<WireId>,
+    pin: Pin,
+    label: String,
+    at: Pos,
+}
+
+/// The end of a drag from a pin that stays put.
+#[derive(Clone, Debug, PartialEq)]
+struct DragEnd {
+    hit: Hit,
+}
+
+/// Where a drag from a pin would go: a pin that fits, or one that doesn't
+/// (and why: the two lines of the tip).
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Fits(Hit),
+    Refused(Hit, [String; 2]),
+    /// An agent's card, for a "can ask" drag.
+    Card(NodeId),
 }
 
 #[derive(Clone, Debug)]
@@ -130,10 +192,15 @@ enum Gesture {
     /// Pressed on a card; becomes a move past the slop.
     Pressed { node: NodeId, from: Point<Pixels>, additive: bool },
     Moving { from: Pos, starts: Vec<(NodeId, Pos)>, snap: bool },
-    Connecting { from: DragEnd, cursor: Pos, target: Option<PortRef>, replacing: Option<WireId> },
+    Connecting { from: DragEnd, cursor: Pos, target: Option<Target>, replacing: Option<WireId> },
     Marquee { from: Pos, to: Pos, base: Selection },
-    /// Dragging on the minimap.
-    Minimap,
+    /// A reroute dot: the wire as it was, which dot.
+    Dot { before: Wire, index: usize },
+    /// A comment's title (moving it and the nodes inside) or its corner.
+    CommentMove { before: Vec<Comment>, id: String, from: Pos, start: Rect, nodes: Vec<(NodeId, Pos)> },
+    CommentSize { before: Vec<Comment>, id: String, from: Pos, start: Rect },
+    /// Pressed in the run view: a click once let go without moving.
+    RunPress { from: Point<Pixels>, pan0: Pos },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,7 +216,7 @@ struct Transition {
 struct Layout {
     cards: Vec<(Node, Card)>,
     wires: Vec<(Wire, WirePath)>,
-    /// The graph's bounds with no ports revealed: what the auto-fit frames.
+    /// The graph's bounds with nothing revealed: what the auto-fit frames.
     stable_bounds: Option<Rect>,
 }
 
@@ -162,41 +229,70 @@ impl Layout {
         self.card(id).map(|(node, card)| geometry::node_rect(node, card))
     }
 
-    fn anchor(&self, end: &PortRef, toward: Option<Pos>) -> Option<Pos> {
+    fn anchor(&self, end: &PortRef, wire: Option<&Wire>) -> Option<Pos> {
         let (node, card) = self.card(&end.node)?;
-        card.anchor(node.at, &end.port, toward)
+        card.anchor(node.at, &end.port, wire)
     }
 
     /// The topmost card under `world`.
     fn node_at(&self, world: Pos) -> Option<&Node> {
-        self.cards
-            .iter()
-            .rev()
-            .find(|(node, card)| geometry::node_rect(node, card).contains(world))
-            .map(|(node, _)| node)
+        self.cards.iter().rev().find(|(node, card)| geometry::node_rect(node, card).contains(world)).map(|(node, _)| node)
     }
 
-    /// The port under `world`, within `reach` world units.
-    fn port_at(&self, world: Pos, reach: f32) -> Option<(PortRef, PortDir, PortType)> {
-        let mut best: Option<(f32, PortRef, PortDir, PortType)> = None;
+    /// The pin under `world`, within `reach` world units.
+    fn pin_at(&self, world: Pos, reach: f32) -> Option<Hit> {
+        let mut best: Option<(f32, Hit)> = None;
         for (node, card) in self.cards.iter().rev() {
             for slot in &card.ports {
-                let anchors = match slot.side {
-                    geometry::Side::Talk => vec![
-                        [node.at[0] + slot.at[0], node.at[1]],
-                        [node.at[0] + slot.at[0], node.at[1] + card.size[1]],
-                    ],
-                    _ => vec![[node.at[0] + slot.at[0], node.at[1] + slot.at[1]]],
-                };
-                for anchor in anchors {
-                    let d = ((anchor[0] - world[0]).powi(2) + (anchor[1] - world[1]).powi(2)).sqrt();
-                    if d <= reach && best.as_ref().is_none_or(|(best, ..)| d < *best) {
-                        best = Some((d, PortRef { node: node.id.clone(), port: slot.port.id.clone() }, slot.port.dir, slot.port.ty));
-                    }
+                let at = [node.at[0] + slot.at[0], node.at[1] + slot.at[1]];
+                let d = ((at[0] - world[0]).powi(2) + (at[1] - world[1]).powi(2)).sqrt();
+                let reach = if slot.side == Side::Helper { reach * 1.6 } else { reach };
+                if d <= reach && best.as_ref().is_none_or(|(best, _)| d < *best) {
+                    let hit = Hit {
+                        port: slot.port_ref(&node.id),
+                        dir: slot.port.dir,
+                        ty: slot.port.ty,
+                        side: slot.side,
+                        wire: slot.wire.clone(),
+                        pin: slot.pin,
+                        label: slot.label.clone(),
+                        at,
+                    };
+                    best = Some((d, hit));
                 }
             }
         }
-        best.map(|(_, port, dir, ty)| (port, dir, ty))
+        best.map(|(_, hit)| hit)
+    }
+
+    /// Every input pin of every card (for a drag's targets).
+    fn inputs(&self) -> Vec<Hit> {
+        let mut out = Vec::new();
+        for (node, card) in &self.cards {
+            for slot in card.ports.iter().filter(|slot| slot.side == Side::Left) {
+                out.push(Hit {
+                    port: slot.port_ref(&node.id),
+                    dir: slot.port.dir,
+                    ty: slot.port.ty,
+                    side: slot.side,
+                    wire: slot.wire.clone(),
+                    pin: slot.pin,
+                    label: slot.label.clone(),
+                    at: [node.at[0] + slot.at[0], node.at[1] + slot.at[1]],
+                });
+            }
+        }
+        out
+    }
+
+    /// A reroute dot under `world`: its wire and index.
+    fn dot_at(&self, world: Pos, reach: f32) -> Option<(Wire, usize)> {
+        self.wires.iter().find_map(|(wire, _)| {
+            wire.via
+                .iter()
+                .position(|dot| ((dot[0] - world[0]).powi(2) + (dot[1] - world[1]).powi(2)).sqrt() <= reach)
+                .map(|index| (wire.clone(), index))
+        })
     }
 
     fn wire_at(&self, world: Pos, reach: f32, prefer: &BTreeSet<WireId>) -> Option<WireId> {
@@ -211,11 +307,12 @@ impl Layout {
     }
 
     fn bounds(&self) -> Option<Rect> {
-        self.cards
-            .iter()
-            .map(|(node, card)| geometry::node_rect(node, card))
-            .reduce(|a, b| a.union(&b))
+        self.cards.iter().map(|(node, card)| geometry::node_rect(node, card)).reduce(|a, b| a.union(&b))
     }
+}
+
+fn comment_rect(comment: &Comment) -> Rect {
+    Rect { x: comment.at[0], y: comment.at[1], w: comment.size[0], h: comment.size[1] }
 }
 
 pub struct FlowCanvas {
@@ -230,21 +327,31 @@ pub struct FlowCanvas {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Fit the graph once the canvas knows its size.
     fit_pending: bool,
-    /// The user moved the view (pan, zoom, a swarm entered): stop auto-fitting.
+    /// The user moved the view (pan, zoom, a team entered): stop auto-fitting.
     view_touched: bool,
-    /// The graph bounds the view was last fitted to.
     fitted_world: Option<Rect>,
     gesture: Gesture,
     hover_node: Option<NodeId>,
-    hover_port: Option<PortRef>,
+    hover_pin: Option<Hit>,
+    hover_dot: bool,
+    /// The pin a drag let go of on nothing, and where, while the search of
+    /// what takes it is open: a dashed wire runs from it to there.
+    pending: Option<(PortRef, Pos)>,
+    /// The pin Tab moved to on the selected node.
+    focus_pin: Option<usize>,
     layout: Layout,
     /// Nodes added since the canvas opened fade in; the generation keys it.
     known: BTreeSet<NodeId>,
     fresh: HashMap<NodeId, u64>,
     generation: u64,
-    minimap: bool,
     run: Option<RunOverlay>,
+    /// What a wire carried on the last try (`212 lines, about 2K tokens`), for a pin's tip.
+    carried: HashMap<WireId, String>,
+    /// A run replays over the canvas: the legend and zoom make room for its play bar.
+    replaying: bool,
     pulse_timer: Option<Task<()>>,
+    /// Nodes whose Install was clicked: on again once their server is there.
+    installing: BTreeSet<NodeId>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -256,7 +363,7 @@ impl Focusable for FlowCanvas {
     }
 }
 
-/// A node's path in run events: the scope's swarm nodes, then its id.
+/// A node's path in run events: the scope's team nodes, then its id.
 pub fn node_path(scope: &[NodeId], node: &NodeId) -> String {
     let mut path = String::new();
     for step in scope {
@@ -267,16 +374,43 @@ pub fn node_path(scope: &[NodeId], node: &NodeId) -> String {
     path
 }
 
+/// The card line a run adds: a team's "9 of 12 done · $0.31", else its detail ("round 2 of 5").
+fn run_line(run: Option<&RunOverlay>, path: &str) -> Option<String> {
+    let state = run?.nodes.get(path)?;
+    match state.progress {
+        Some((done, total)) => Some(match state.spend {
+            Some(spend) => format!("{done} of {total} done · ${spend:.2}"),
+            None => format!("{done} of {total} done"),
+        }),
+        None => state.detail.clone(),
+    }
+}
+
 fn ease_out(t: f32) -> f32 {
     1. - (1. - t.clamp(0., 1.)).powi(3)
 }
 
 fn lerp_view(a: Viewport, b: Viewport, t: f32) -> Viewport {
-    // Zoom eases geometrically so the motion feels even.
     let zoom = a.zoom * (b.zoom / a.zoom).powf(t);
-    // The world point at the view's centre-ish moves linearly in screen terms.
     let pan = [a.pan[0] + (b.pan[0] - a.pan[0]) * t, a.pan[1] + (b.pan[1] - a.pan[1]) * t];
     Viewport { pan, zoom }
+}
+
+/// Whether runs-next wires lead from `start` to `goal` (so a wire back
+/// from `goal` to `start` closes a loop).
+fn reaches(graph: &dove_flow::model::Graph, start: &NodeId, goal: &NodeId) -> bool {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![start.clone()];
+    while let Some(node) = stack.pop() {
+        if &node == goal {
+            return true;
+        }
+        if !seen.insert(node.clone()) {
+            continue;
+        }
+        stack.extend(graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.from.node == node).map(|wire| wire.to.node.clone()));
+    }
+    false
 }
 
 impl FlowCanvas {
@@ -285,7 +419,7 @@ impl FlowCanvas {
         Self::build(doc, true, cx)
     }
 
-    /// A read-only canvas for the live view; feed it with [`Self::set_run`].
+    /// A read-only canvas for the run views; feed it with [`Self::set_run`].
     pub fn run_view(doc: Entity<FlowDoc>, cx: &mut Context<Self>) -> Self {
         Self::build(doc, false, cx)
     }
@@ -296,8 +430,7 @@ impl FlowCanvas {
             match event {
                 DocEvent::ScopeChanged => this.scope_changed(cx),
                 DocEvent::Changed => this.note_new_nodes(cx),
-                DocEvent::SelectionChanged => {}
-                // Saving changes nothing the canvas draws.
+                DocEvent::SelectionChanged => this.focus_pin = None,
                 DocEvent::Saved => return,
             }
             cx.notify();
@@ -315,14 +448,19 @@ impl FlowCanvas {
             fitted_world: None,
             gesture: Gesture::Idle,
             hover_node: None,
-            hover_port: None,
+            hover_pin: None,
+            hover_dot: false,
+            pending: None,
+            focus_pin: None,
             layout: Layout::default(),
             known,
             fresh: HashMap::new(),
             generation: 0,
-            minimap: false,
             run: None,
+            carried: HashMap::new(),
+            replaying: false,
             pulse_timer: None,
+            installing: BTreeSet::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -332,9 +470,8 @@ impl FlowCanvas {
         self.view
     }
 
-    /// The live view's node states and pulses.
+    /// A run's node states and wire labels.
     pub fn set_run(&mut self, run: RunOverlay, cx: &mut Context<Self>) {
-        // One timer for the next pulse to fade, not frames.
         let next_expiry = run.pulses.iter().map(|pulse| pulse.since + PULSE_LIFE).min();
         self.pulse_timer = next_expiry.map(|at| {
             cx.spawn(async move |this, cx| {
@@ -350,6 +487,37 @@ impl FlowCanvas {
         });
         self.run = Some(run);
         cx.notify();
+    }
+
+    /// No run shown any more (the try ended and was put away).
+    pub fn clear_run(&mut self, cx: &mut Context<Self>) {
+        self.run = None;
+        self.pulse_timer = None;
+        cx.notify();
+    }
+
+    /// What each wire carried on the last try, for the pins' tips.
+    pub fn set_carried(&mut self, carried: HashMap<WireId, String>, cx: &mut Context<Self>) {
+        self.carried = carried;
+        cx.notify();
+    }
+
+    /// The pin whose search is open and the point it was let go at (none
+    /// once the search closes).
+    pub fn set_pending(&mut self, pending: Option<(PortRef, Pos)>, cx: &mut Context<Self>) {
+        if self.pending != pending {
+            self.pending = pending;
+            cx.notify();
+        }
+    }
+
+    /// A run replays over the canvas (its play bar takes the legend's and
+    /// zoom's place).
+    pub fn set_replaying(&mut self, replaying: bool, cx: &mut Context<Self>) {
+        if self.replaying != replaying {
+            self.replaying = replaying;
+            cx.notify();
+        }
     }
 
     fn note_new_nodes(&mut self, cx: &mut Context<Self>) {
@@ -369,10 +537,10 @@ impl FlowCanvas {
         self.fresh.clear();
         self.gesture = Gesture::Idle;
         self.hover_node = None;
-        self.hover_port = None;
+        self.hover_pin = None;
         let from = self.view;
         if depth > self.saved_views.len() {
-            // Entered: from the swarm card's bounds to the inner graph fitted.
+            // Entered: from the team node's bounds to the inside fitted.
             let card = self.doc.read(cx).selection().single_node().cloned();
             let card_rect = card.and_then(|card| self.layout.rect(&card));
             self.saved_views.push(self.view);
@@ -382,7 +550,6 @@ impl FlowCanvas {
             let to = Viewport::fit(inner, view_size);
             let start = match card_rect {
                 Some(card) => {
-                    // The inner graph squeezed into the card's screen rect.
                     let screen = [from.to_screen([card.x, card.y]), from.to_screen([card.right(), card.bottom()])];
                     let zoom = ((screen[1][0] - screen[0][0]) / inner.w.max(1.)).min((screen[1][1] - screen[0][1]) / inner.h.max(1.));
                     let zoom = zoom.max(0.02);
@@ -396,8 +563,7 @@ impl FlowCanvas {
             self.start_transition(start, to, cx);
         } else {
             while self.saved_views.len() > depth {
-                let restored = self.saved_views.pop().unwrap_or_default();
-                self.view = restored;
+                self.view = self.saved_views.pop().unwrap_or_default();
             }
             self.start_transition(from, self.view, cx);
         }
@@ -405,8 +571,7 @@ impl FlowCanvas {
 
     fn start_transition(&mut self, from: Viewport, to: Viewport, cx: &mut Context<Self>) {
         let duration = motion::duration(SWARM_ZOOM, cx);
-        self.transition =
-            (!duration.is_zero() && from != to).then_some(Transition { from, to, started: Instant::now(), duration });
+        self.transition = (!duration.is_zero() && from != to).then_some(Transition { from, to, started: Instant::now(), duration });
         cx.notify();
     }
 
@@ -473,7 +638,7 @@ impl FlowCanvas {
         cx.notify();
     }
 
-    /// Scroll so `world` shows at the canvas's centre (a problem's node).
+    /// Scroll so `rect` shows at the canvas's centre.
     pub fn center_on(&mut self, rect: Rect, cx: &mut Context<Self>) {
         self.view_touched = true;
         let [w, h] = self.view_size();
@@ -508,66 +673,174 @@ impl FlowCanvas {
 
     // Layout.
 
+    /// Each installed server and its tools (as last listed).
+    fn installed_tools(installed: Option<&[String]>, cx: &App) -> Vec<(String, Vec<String>)> {
+        installed
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| Some((name.clone(), crate::ai::mcp::tools_of(name, cx)?.0)))
+            .collect()
+    }
+
+    /// The installed servers' names, read once when the flow has a node
+    /// that is off (it may be off for a server that isn't installed).
+    fn read_servers(&self, cx: &mut App) {
+        if crate::ai::mcp::names(cx).is_none() && self.doc.read(cx).graph().nodes.iter().any(|node| node.off) {
+            crate::ai::mcp::servers(cx);
+        }
+    }
+
+    /// Nodes whose Install was clicked turn back on once their server is
+    /// installed.
+    fn turn_on_installed(&mut self, cx: &mut Context<Self>) {
+        self.read_servers(cx);
+        if self.installing.is_empty() {
+            return;
+        }
+        let Some(installed) = crate::ai::mcp::names(cx) else { return };
+        let ready: Vec<NodeId> = {
+            let graph = self.doc.read(cx).graph();
+            self.installing
+                .iter()
+                .filter(|id| graph.node(id).is_none_or(|node| geometry::missing_server(&node.kind, &installed).is_none()))
+                .cloned()
+                .collect()
+        };
+        for id in ready {
+            self.installing.remove(&id);
+            self.doc.update(cx, |doc, cx| doc.update_whole(&id, None, |node| node.off = false, cx));
+        }
+    }
+
+    /// A turned-off node's Install (Settings › Tools and MCP servers; it
+    /// turns on once the server is there) or "Use X instead" (its tool
+    /// moves to that server and it turns on).
+    fn turned_off_action(&mut self, id: &NodeId, action: OffAction, cx: &mut Context<Self>) {
+        match action {
+            OffAction::Install => {
+                self.installing.insert(id.clone());
+                cx.emit(CanvasEvent::InstallServer);
+            }
+            OffAction::Instead => {
+                let Some(installed) = crate::ai::mcp::names(cx) else { return };
+                let tools = Self::installed_tools(Some(installed.as_slice()), cx);
+                let Some(kind) = self.doc.read(cx).graph().node(id).map(|node| node.kind.clone()) else { return };
+                let Some((to, tool_name)) = geometry::instead(&kind, &tools) else { return };
+                self.doc.update(cx, |doc, cx| {
+                    doc.update_whole(
+                        id,
+                        None,
+                        |node| {
+                            match &mut node.kind {
+                                NodeKind::McpTool { server, tool, .. } => {
+                                    *server = to;
+                                    *tool = tool_name;
+                                }
+                                // An agent's grant moves to that server, its tools by name.
+                                NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
+                                    if let dove_flow::model::McpGrants::Some(grants) = &mut agent.tools.mcp {
+                                        let installed: Vec<String> = tools.iter().map(|(name, _)| name.clone()).collect();
+                                        let missing = grants.keys().find(|name| !installed.contains(name)).cloned();
+                                        if let Some(grant) = missing.and_then(|missing| grants.remove(&missing)) {
+                                            let grant = match grant {
+                                                dove_flow::model::McpGrant::Only(listed) => {
+                                                    let theirs = tools.iter().find(|(name, _)| *name == to).map(|(_, list)| list.as_slice()).unwrap_or_default();
+                                                    let first = |name: &str| name.split(['_', '-', '.']).next().unwrap_or_default().to_ascii_lowercase();
+                                                    dove_flow::model::McpGrant::Only(
+                                                        listed
+                                                            .iter()
+                                                            .filter_map(|tool| theirs.iter().find(|other| *other == tool || first(other) == first(tool)).cloned())
+                                                            .collect(),
+                                                    )
+                                                }
+                                                all => all,
+                                            };
+                                            grants.insert(to, grant);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            node.off = false;
+                        },
+                        cx,
+                    )
+                });
+            }
+        }
+    }
+
     fn compute_layout(&self, cx: &App) -> Layout {
         let doc = self.doc.read(cx);
         let flow = doc.flow();
         let graph = doc.graph();
-        let connecting = matches!(self.gesture, Gesture::Connecting { .. });
-        let lifted = match &self.gesture {
-            Gesture::Connecting { replacing: Some(id), .. } => Some(id.clone()),
-            _ => None,
+        let (connecting, source, lifted) = match &self.gesture {
+            Gesture::Connecting { from, replacing, .. } => (true, Some(&from.hit.port.node), replacing.clone()),
+            _ => (false, None, None),
         };
-        let scope = doc.scope().to_vec();
-        let run = self.run.as_ref();
-        let laid: Vec<(Node, Card, Rect)> = graph
-            .nodes
-            .iter()
-            .map(|node| {
-                let wired = |port: &PortId| {
-                    graph.wires.iter().any(|wire| {
-                        Some(&wire.id) != lifted.as_ref()
-                            && ((wire.from.node == node.id && &wire.from.port == port)
-                                || (wire.to.node == node.id && &wire.to.port == port))
-                    })
-                };
-                let reveal = self.editable && (connecting || self.hover_node.as_ref() == Some(&node.id));
-                let extra = run.map(|run| run_lines(run, &node_path(&scope, &node.id))).unwrap_or_default();
-                let chip = run
-                    .and_then(|run| run.nodes.get(node_path(&scope, &node.id).as_str()))
-                    .and_then(|state| node_card::state_label(&state.state))
-                    .map(geometry::state_chip_width);
-                let lay = |reveal: bool| {
-                    let mut card = geometry::card(&flow.swarms, node, &wired, reveal, &extra);
-                    // A run's state chip takes the badge's place: room for it beside the title.
-                    if chip.is_some() {
-                        geometry::fit_title(&mut card, chip);
-                    }
-                    card
-                };
-                let card = lay(reveal);
-                // What the auto-fit frames: the card as it is when nothing reveals its ports.
-                let stable = if reveal { geometry::node_rect(node, &lay(false)) } else { geometry::node_rect(node, &card) };
-                (node.clone(), card, stable)
-            })
-            .collect();
-        let stable_bounds = laid.iter().map(|(_, _, rect)| *rect).reduce(|a, b| a.union(&b));
-        let cards = laid.into_iter().map(|(node, card, _)| (node, card)).collect();
-        let mut layout = Layout { cards, wires: Vec::new(), stable_bounds };
+        let in_team = !doc.scope().is_empty();
+        let problem = |node: &Node| -> Option<String> {
+            let problem = doc.node_problems(&node.id).into_iter().find(|problem| problem.severity == dove_flow::Severity::Error)?;
+            // A provider that isn't connected says so, and where else the
+            // same model is (the Fix menu offers it).
+            let signed_out = match problem.code {
+                "C02" => super::models::node_model(&node.kind).and_then(|selector| super::models::catalog().not_connected(&selector)),
+                _ => None,
+            };
+            Some(signed_out.unwrap_or_else(|| problem.message.clone()))
+        };
+        // Nodes turned off for an MCP server that isn't installed say so
+        // (only read when something is off).
+        let installed = graph.nodes.iter().any(|node| node.off).then(|| crate::ai::mcp::names(cx)).flatten();
+        let tools = Self::installed_tools(installed.as_deref(), cx);
+        let mut cards = Vec::with_capacity(graph.nodes.len());
+        let mut stable: Option<Rect> = None;
+        for node in &graph.nodes {
+            // A hovered card (and the one a wire is dragged from) shows its
+            // optional outputs; a selected one rests as it is (the design's
+            // selected cards add no rows).
+            let reveal = self.editable && (self.hover_node.as_ref() == Some(&node.id) || source == Some(&node.id));
+            let lay = |reveal: bool| {
+                let mut card = geometry::card(&CardCx { flow, graph, in_team, reveal, connecting, lifted: lifted.as_ref() }, node);
+                if node.off
+                    && let Some(installed) = &installed
+                    && let Some(server) = geometry::missing_server(&node.kind, installed)
+                {
+                    let instead = geometry::instead(&node.kind, &tools);
+                    geometry::add_turned_off(&mut card, server, instead.as_ref().map(|(server, _)| server.as_str()));
+                }
+                if self.editable && let Some(problem) = problem(node) {
+                    geometry::add_problem(&mut card, problem);
+                }
+                card.lines.extend(run_line(self.run.as_ref(), &node_path(doc.scope(), &node.id)).map(geometry::Line::Muted));
+                card
+            };
+            let card = lay(reveal);
+            let rest = if reveal { geometry::node_rect(node, &lay(false)) } else { geometry::node_rect(node, &card) };
+            stable = Some(stable.map_or(rest, |stable| stable.union(&rest)));
+            cards.push((node.clone(), card));
+        }
+        for comment in &graph.comments {
+            let rect = comment_rect(comment);
+            stable = Some(stable.map_or(rect, |stable| stable.union(&rect)));
+        }
+        let mut layout = Layout { cards, wires: Vec::new(), stable_bounds: stable };
         for wire in &graph.wires {
-            if Some(&wire.id) == lifted.as_ref() {
+            // In a team, a member's "can ask" another is its card's chip.
+            if Some(&wire.id) == lifted.as_ref() || (in_team && geometry::member_ask(graph, wire)) {
                 continue;
             }
-            let from_rect = layout.rect(&wire.from.node);
-            let to_rect = layout.rect(&wire.to.node);
-            let toward_to = to_rect.map(|rect| rect.center());
-            let toward_from = from_rect.map(|rect| rect.center());
-            let (Some(from), Some(to)) = (layout.anchor(&wire.from, toward_to), layout.anchor(&wire.to, toward_from)) else {
-                continue;
+            let (Some(from), Some(to)) = (layout.anchor(&wire.from, Some(wire)), layout.anchor(&wire.to, Some(wire))) else { continue };
+            let (Some(from_rect), Some(to_rect)) = (layout.rect(&wire.from.node), layout.rect(&wire.to.node)) else { continue };
+            let path = if geometry::is_ask(wire) {
+                let top = layout.card(&wire.to.node).and_then(|(_, card)| card.helper.as_ref()).is_some_and(|helper| helper.top);
+                geometry::ask_path(from, to, top)
+            } else if !wire.via.is_empty() {
+                geometry::through(from, &wire.via, to)
+            } else {
+                geometry::route(from, to, from_rect, to_rect, wire.retry.is_some())
             };
-            let retry_top = (wire.kind == WireKind::RunsNext && wire.retry.is_some())
-                .then(|| from_rect.zip(to_rect).map(|(a, b)| a.y.min(b.y)))
-                .flatten();
-            layout.wires.push((wire.clone(), geometry::wire_path(wire.kind, from, to, retry_top)));
+            layout.wires.push((wire.clone(), path));
         }
         layout
     }
@@ -575,7 +848,6 @@ impl FlowCanvas {
     // Input.
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // In the editor any press means the user is at work: the view stays put from now on.
         if self.editable {
             self.view_touched = true;
         }
@@ -585,11 +857,33 @@ impl FlowCanvas {
         let additive = event.modifiers.shift || event.modifiers.control;
         self.transition = None;
 
-        // Ports.
-        if self.editable
-            && let Some((port, dir, ty)) = self.layout.port_at(world, reach)
-        {
-            self.start_connect(port, dir, ty, world, cx);
+        if !self.editable {
+            if event.click_count >= 2
+                && let Some(node) = self.layout.node_at(world).cloned()
+            {
+                self.double_click(&node, cx);
+                return;
+            }
+            self.gesture = Gesture::RunPress { from: event.position, pan0: self.view.pan };
+            self.view_touched = true;
+            cx.notify();
+            return;
+        }
+        // Reroute dots.
+        if let Some((wire, index)) = self.layout.dot_at(world, geometry::DOT_HIT / self.view.zoom) {
+            if event.click_count >= 2 {
+                let mut after = wire.clone();
+                after.via.remove(index);
+                self.doc.update(cx, |doc, cx| doc.put_wire(after, cx));
+            } else {
+                self.gesture = Gesture::Dot { before: wire, index };
+            }
+            cx.stop_propagation();
+            return;
+        }
+        // Pins.
+        if let Some(hit) = self.layout.pin_at(world, reach) {
+            self.start_connect(hit, world, cx);
             cx.stop_propagation();
             return;
         }
@@ -613,38 +907,89 @@ impl FlowCanvas {
                 Selection::node(node.id.clone())
             };
             self.doc.update(cx, |doc, cx| doc.select(next, cx));
-            if self.editable {
-                self.gesture = Gesture::Pressed { node: node.id, from: event.position, additive };
-            }
+            self.gesture = Gesture::Pressed { node: node.id, from: event.position, additive };
             cx.notify();
             return;
         }
-        // Wires.
+        // Comments: the title moves it, the corner sizes it.
+        let comments = self.doc.read(cx).graph().comments.clone();
+        for comment in comments.iter().rev() {
+            let rect = comment_rect(comment);
+            let corner = Rect { x: rect.right() - COMMENT_HANDLE, y: rect.bottom() - COMMENT_HANDLE, w: COMMENT_HANDLE, h: COMMENT_HANDLE };
+            if corner.contains(world) {
+                self.gesture = Gesture::CommentSize { before: comments.clone(), id: comment.id.clone(), from: world, start: rect };
+                return;
+            }
+            let head = Rect { h: COMMENT_HEAD, ..rect };
+            if head.contains(world) {
+                if event.click_count >= 2 {
+                    cx.emit(CanvasEvent::Comment { id: comment.id.clone(), screen: event.position });
+                    return;
+                }
+                let nodes = self
+                    .layout
+                    .cards
+                    .iter()
+                    .filter(|(node, card)| rect.encloses(&geometry::node_rect(node, card)))
+                    .map(|(node, _)| (node.id.clone(), node.at))
+                    .collect();
+                self.gesture = Gesture::CommentMove { before: comments.clone(), id: comment.id.clone(), from: world, start: rect, nodes };
+                return;
+            }
+        }
+        // Wires: a click selects (a loop's or an ask's opens its popover); a
+        // double-click puts a reroute dot there.
         let preferred = self.doc.read(cx).selection().wires.clone();
-        if let Some(wire) = self.layout.wire_at(world, geometry::WIRE_HIT / self.view.zoom, &preferred) {
+        if let Some(id) = self.layout.wire_at(world, geometry::WIRE_HIT / self.view.zoom, &preferred) {
+            let wire = self.layout.wires.iter().find(|(wire, _)| wire.id == id).map(|(wire, _)| wire.clone());
+            if event.click_count >= 2
+                && let Some(wire) = wire.filter(|wire| !geometry::is_ask(wire))
+            {
+                let mut after = wire.clone();
+                let index = dot_index(&self.layout, &wire, world);
+                after.via.insert(index, geometry::snap(world));
+                self.doc.update(cx, |doc, cx| doc.put_wire(after, cx));
+                return;
+            }
             let mut next = if additive { self.doc.read(cx).selection().clone() } else { Selection::default() };
-            if !next.wires.remove(&wire) {
-                next.wires.insert(wire);
+            if !next.wires.remove(&id) {
+                next.wires.insert(id.clone());
             }
             self.doc.update(cx, |doc, cx| doc.select(next, cx));
+            if let Some(wire) = self.layout.wires.iter().find(|(wire, _)| wire.id == id).map(|(wire, _)| wire)
+                && (wire.retry.is_some() || geometry::is_ask(wire))
+            {
+                cx.emit(CanvasEvent::Wire { wire: id, screen: event.position });
+            }
             return;
         }
-        // The background: a marquee (the editor) or a pan (the live view).
-        if self.editable {
-            let base = if additive { self.doc.read(cx).selection().clone() } else { Selection::default() };
-            self.doc.update(cx, |doc, cx| doc.select(base.clone(), cx));
-            self.gesture = Gesture::Marquee { from: world, to: world, base };
-        } else {
-            self.doc.update(cx, |doc, cx| doc.select(Selection::default(), cx));
-            self.gesture = Gesture::Panning { from: event.position, pan0: self.view.pan };
-            self.view_touched = true;
-        }
+        // The background: a marquee.
+        let base = if additive { self.doc.read(cx).selection().clone() } else { Selection::default() };
+        self.doc.update(cx, |doc, cx| doc.select(base.clone(), cx));
+        self.gesture = Gesture::Marquee { from: world, to: world, base };
         cx.notify();
     }
 
+    fn on_right_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        if !self.editable {
+            return;
+        }
+        let world = self.world(event.position);
+        let node = self.layout.node_at(world).map(|node| node.id.clone());
+        if let Some(node) = &node
+            && !self.doc.read(cx).selection().nodes.contains(node)
+        {
+            let node = node.clone();
+            self.doc.update(cx, |doc, cx| doc.select(Selection::node(node), cx));
+        }
+        cx.emit(CanvasEvent::Menu { screen: event.position, world, node });
+        cx.stop_propagation();
+    }
+
     fn double_click(&mut self, node: &Node, cx: &mut Context<Self>) {
+        self.gesture = Gesture::Idle;
         if matches!(node.kind, NodeKind::Swarm { .. }) {
-            self.gesture = Gesture::Idle;
             let id = node.id.clone();
             self.doc.update(cx, |doc, cx| {
                 doc.select(Selection::node(id.clone()), cx);
@@ -652,117 +997,167 @@ impl FlowCanvas {
             });
             return;
         }
-        if !self.editable
-            && let Some(run) = &self.run
-        {
-            let scope = self.doc.read(cx).scope().to_vec();
-            let path: Arc<str> = node_path(&scope, &node.id).into();
-            if let Some((agent, _)) = run.nodes.get(&path).and_then(|state| {
-                state.copies.iter().find(|(_, state)| *state == NodeState::Running).or(state.copies.first())
-            }) {
-                cx.emit(CanvasEvent::OpenCopy { agent: agent.clone() });
+        if !self.editable {
+            if let Some(run) = &self.run {
+                let scope = self.doc.read(cx).scope().to_vec();
+                let path: Arc<str> = node_path(&scope, &node.id).into();
+                if let Some((agent, _)) = run.nodes.get(&path).and_then(|state| {
+                    state.copies.iter().find(|(_, state)| *state == NodeState::Running).or(state.copies.first())
+                }) {
+                    cx.emit(CanvasEvent::OpenCopy { agent: agent.clone() });
+                }
             }
+            return;
         }
+        cx.emit(CanvasEvent::Details { node: node.id.clone() });
     }
 
-    fn start_connect(&mut self, port: PortRef, dir: PortDir, ty: PortType, world: Pos, cx: &mut Context<Self>) {
-        let graph = self.doc.read(cx).graph().clone();
-        // Dragging from a wired input lifts its (last) wire off, as in UE.
-        if dir == PortDir::In
-            && let Some(wire) = graph.wires.iter().rev().find(|wire| wire.to == port)
-        {
-            let flow = self.doc.read(cx).flow().clone();
-            let from_node = graph.node(&wire.from.node);
-            let found = from_node.and_then(|node| ports::find(&node.kind, &flow.swarms, &wire.from.port));
-            if let Some(from_port) = found {
-                self.gesture = Gesture::Connecting {
-                    from: DragEnd { port: wire.from.clone(), dir: from_port.dir, ty: from_port.ty },
-                    cursor: world,
-                    target: None,
-                    replacing: Some(wire.id.clone()),
-                };
+    fn start_connect(&mut self, hit: Hit, world: Pos, cx: &mut Context<Self>) {
+        // Dragging from a plugged input lifts its wire off.
+        if hit.dir == PortDir::In && hit.side != Side::Helper {
+            let graph = self.doc.read(cx).graph().clone();
+            let lifted = match &hit.wire {
+                Some(id) => graph.wire(id).cloned(),
+                None => graph.wires.iter().rev().find(|wire| wire.to == hit.port && !geometry::is_ask(wire)).cloned(),
+            };
+            if let Some(wire) = lifted
+                && let Some(from) = self.layout.cards.iter().find(|(node, _)| node.id == wire.from.node).and_then(|(node, card)| {
+                    card.slot_for(&wire.from.port, Some(&wire)).map(|slot| Hit {
+                        port: wire.from.clone(),
+                        dir: slot.port.dir,
+                        ty: slot.port.ty,
+                        side: slot.side,
+                        wire: None,
+                        pin: slot.pin,
+                        label: slot.label.clone(),
+                        at: [node.at[0] + slot.at[0], node.at[1] + slot.at[1]],
+                    })
+                })
+            {
+                self.gesture = Gesture::Connecting { from: DragEnd { hit: from }, cursor: world, target: None, replacing: Some(wire.id) };
                 cx.notify();
                 return;
             }
         }
-        self.gesture = Gesture::Connecting { from: DragEnd { port, dir, ty }, cursor: world, target: None, replacing: None };
+        self.gesture = Gesture::Connecting { from: DragEnd { hit }, cursor: world, target: None, replacing: None };
         cx.notify();
     }
 
-    /// Whether a wire from the drag's fixed end to `other` would be allowed,
-    /// and the wire (outputs first).
-    fn candidate(&self, from: &DragEnd, other: &PortRef, replacing: Option<&WireId>, cx: &App) -> Result<Wire, String> {
+    /// The wire a drag from `from` to `to` makes, or why it can't.
+    fn candidate(&self, from: &DragEnd, to: &Hit, replacing: Option<&WireId>, cx: &App) -> Result<(Wire, Option<WireId>), [String; 2]> {
         let doc = self.doc.read(cx);
+        let flow = doc.flow();
         let mut graph = doc.graph().clone();
         if let Some(lifted) = replacing {
             graph.wires.retain(|wire| &wire.id != lifted);
         }
-        let flow = doc.flow();
-        let other_dir = graph
-            .node(&other.node)
-            .and_then(|node| ports::find(&node.kind, &flow.swarms, &other.port))
-            .map(|port| port.dir)
-            .ok_or_else(|| "That port is gone.".to_owned())?;
-        let (out, into) = match (from.dir, other_dir) {
-            (PortDir::In, _) => (other.clone(), from.port.clone()),
-            (PortDir::Side, PortDir::Side) => (from.port.clone(), other.clone()),
-            _ => (from.port.clone(), other.clone()),
-        };
-        if graph.wires.iter().any(|wire| wire.from == out && wire.to == into) {
-            return Err("They're already wired.".to_owned());
+        let (out, into) = if from.hit.dir == PortDir::In { (to, &from.hit) } else { (&from.hit, to) };
+        if out.dir != PortDir::Out || into.dir != PortDir::In {
+            return Err(["Can't connect".to_owned(), "Go from an output on the right to an input on the left.".to_owned()]);
         }
-        let kind = ports::connect(&graph, &flow.swarms, &out, &into).map_err(|refusal| refusal.to_string())?;
-        // A runs-next wire back into an agent's start that closes a loop is a retry.
-        let retry = (kind == WireKind::RunsNext && into.port.as_str() == "start" && reaches(&graph, &into.node, &out.node))
-            .then_some(3);
-        Ok(Wire { id: WireId::new(""), kind, from: out, to: into, retry })
+        if out.side == Side::Helper || into.side == Side::Helper {
+            return Err(["Can't connect".to_owned(), "Drop “can ask” on an agent.".to_owned()]);
+        }
+        // A plugged data row takes another wire of its type in its place.
+        let mut replaces = into.wire.clone();
+        if into.ty == PortType::Data {
+            let given = geometry::source_pin(graph.node(&out.port.node), &flow.swarms, &out.port.port);
+            let taken = match into.pin {
+                Pin::Dot(ty) => Some(ty),
+                _ => None,
+            };
+            if let Some(taken) = taken {
+                let rows: Vec<(String, PinType)> = self
+                    .layout
+                    .card(&into.port.node)
+                    .map(|(_, card)| {
+                        card.ports
+                            .iter()
+                            .filter(|slot| slot.side == Side::Left)
+                            .filter_map(|slot| match slot.pin {
+                                Pin::Dot(ty) => Some((slot.label.clone(), ty)),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(refusal) = geometry::refusal(&out.label, given, &into.label, taken, &rows) {
+                    return Err(refusal);
+                }
+            }
+            if replaces.is_none()
+                && let Some(port) = graph.node(&into.port.node).and_then(|node| ports::find(&node.kind, &flow.swarms, &into.port.port))
+                && !port.multi
+            {
+                replaces = graph.wires.iter().find(|wire| wire.to == into.port).map(|wire| wire.id.clone());
+            }
+        }
+        if let Some(old) = &replaces {
+            graph.wires.retain(|wire| &wire.id != old);
+        }
+        if graph.wires.iter().any(|wire| wire.from == out.port && wire.to == into.port && into.wire.is_none() && replaces.is_none()) {
+            return Err(["Already connected".to_owned(), "These two are wired already.".to_owned()]);
+        }
+        let kind = ports::connect(&graph, &flow.swarms, &out.port, &into.port)
+            .map_err(|refusal| ["Can't connect".to_owned(), refusal.to_string()])?;
+        let mut wire = Wire::new(WireId::new(""), kind, out.port.clone(), into.port.clone());
+        // A then wire back into a node that leads here closes a loop: at most 2×.
+        if kind == WireKind::RunsNext && reaches(&graph, &into.port.node, &out.port.node) {
+            wire.retry = Some(2);
+        }
+        Ok((wire, replaces.or_else(|| replacing.cloned())))
     }
 
-    fn drag_target(&self, from: &DragEnd, world: Pos, replacing: Option<&WireId>, cx: &App) -> Option<PortRef> {
-        let reach = geometry::PORT_HIT * 1.5 / self.view.zoom;
-        if let Some((port, ..)) = self.layout.port_at(world, reach)
-            && self.candidate(from, &port, replacing, cx).is_ok()
-        {
-            return Some(port);
+    fn drag_target(&self, from: &DragEnd, world: Pos, replacing: Option<&WireId>, cx: &App) -> Option<Target> {
+        // "Can ask": onto an agent or a team.
+        if from.hit.side == Side::Helper {
+            let node = self.layout.node_at(world)?;
+            let agent = node.kind.agent().is_some() || matches!(node.kind, NodeKind::Swarm { .. });
+            return (agent && node.id != from.hit.port.node).then(|| Target::Card(node.id.clone()));
         }
-        // Over a card: its first compatible free port.
-        let node = self.layout.node_at(world)?;
-        let doc = self.doc.read(cx);
-        let ports = ports::ports(&node.kind, &doc.flow().swarms);
-        ports
-            .iter()
-            .map(|port| PortRef { node: node.id.clone(), port: port.id.clone() })
-            .filter(|port| port != &from.port)
-            .find(|port| {
-                let free = !doc.graph().wires.iter().any(|wire| &wire.to == port || &wire.from == port);
-                free && self.candidate(from, port, replacing, cx).is_ok()
-            })
+        let reach = geometry::PORT_HIT * 1.6 / self.view.zoom;
+        if let Some(hit) = self.layout.pin_at(world, reach).filter(|hit| hit.port.node != from.hit.port.node || hit.port != from.hit.port) {
+            return Some(match self.candidate(from, &hit, replacing, cx) {
+                Ok(_) => Target::Fits(hit),
+                Err(why) => Target::Refused(hit, why),
+            });
+        }
+        // Over a card: its first input that fits.
+        let node = self.layout.node_at(world)?.id.clone();
+        self.layout
+            .inputs()
+            .into_iter()
+            .filter(|hit| hit.port.node == node)
+            .find(|hit| self.candidate(from, hit, replacing, cx).is_ok())
+            .map(Target::Fits)
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.gesture, Gesture::Idle) {
             self.update_hover(event.position, cx);
             return;
         }
-        let _ = window;
         self.drag_to(event.position, event.modifiers, cx);
     }
 
     fn update_hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         if !self.bounds.get().contains(&position) {
-            if self.hover_node.is_some() || self.hover_port.is_some() {
+            if self.hover_node.is_some() || self.hover_pin.is_some() || self.hover_dot {
                 self.hover_node = None;
-                self.hover_port = None;
+                self.hover_pin = None;
+                self.hover_dot = false;
                 cx.notify();
             }
             return;
         }
         let world = self.world(position);
-        let port = self.layout.port_at(world, geometry::PORT_HIT / self.view.zoom).map(|(port, ..)| port);
-        let node = port.as_ref().map(|port| port.node.clone()).or_else(|| self.layout.node_at(world).map(|node| node.id.clone()));
-        if node != self.hover_node || port != self.hover_port {
+        let pin = self.layout.pin_at(world, geometry::PORT_HIT / self.view.zoom);
+        let node = pin.as_ref().map(|pin| pin.port.node.clone()).or_else(|| self.layout.node_at(world).map(|node| node.id.clone()));
+        let dot = self.layout.dot_at(world, geometry::DOT_HIT / self.view.zoom).is_some();
+        if node != self.hover_node || pin != self.hover_pin || dot != self.hover_dot {
             self.hover_node = node;
-            self.hover_port = port;
+            self.hover_pin = pin;
+            self.hover_dot = dot;
             cx.notify();
         }
     }
@@ -770,8 +1165,8 @@ impl FlowCanvas {
     fn drag_to(&mut self, position: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
         let world = self.world(position);
         match self.gesture.clone() {
-            Gesture::Idle | Gesture::Minimap => {}
-            Gesture::Panning { from, pan0 } => {
+            Gesture::Idle => {}
+            Gesture::Panning { from, pan0 } | Gesture::RunPress { from, pan0 } => {
                 self.view.pan = [pan0[0] + f32::from(position.x - from.x), pan0[1] + f32::from(position.y - from.y)];
                 cx.notify();
             }
@@ -819,6 +1214,35 @@ impl FlowCanvas {
                 self.doc.update(cx, |doc, cx| doc.select(next, cx));
                 cx.notify();
             }
+            Gesture::Dot { before, index } => {
+                let mut wire = before.clone();
+                if let Some(dot) = wire.via.get_mut(index) {
+                    *dot = if modifiers.alt { world } else { geometry::snap(world) };
+                }
+                self.doc.update(cx, |doc, cx| doc.preview_wire(&wire, cx));
+            }
+            Gesture::CommentMove { before, id, from, start, nodes } => {
+                let delta = [world[0] - from[0], world[1] - from[1]];
+                let at = geometry::snap([start.x + delta[0], start.y + delta[1]]);
+                let shift = [at[0] - start.x, at[1] - start.y];
+                let comments = before
+                    .iter()
+                    .map(|comment| if comment.id == id { Comment { at, ..comment.clone() } } else { comment.clone() })
+                    .collect();
+                let moves: Vec<(NodeId, Pos)> = nodes.iter().map(|(node, at)| (node.clone(), [at[0] + shift[0], at[1] + shift[1]])).collect();
+                self.doc.update(cx, |doc, cx| {
+                    doc.preview_comments(comments, cx);
+                    doc.preview_moves(&moves, cx);
+                });
+            }
+            Gesture::CommentSize { before, id, from, start } => {
+                let size = [(start.w + world[0] - from[0]).max(160.), (start.h + world[1] - from[1]).max(80.)];
+                let comments = before
+                    .iter()
+                    .map(|comment| if comment.id == id { Comment { size: geometry::snap(size), ..comment.clone() } } else { comment.clone() })
+                    .collect();
+                self.doc.update(cx, |doc, cx| doc.preview_comments(comments, cx));
+            }
         }
     }
 
@@ -836,44 +1260,101 @@ impl FlowCanvas {
                 };
                 self.doc.update(cx, |doc, cx| doc.commit_moves(moves, cx));
             }
-            Gesture::Connecting { from, target, replacing, .. } => match target {
-                Some(target) => match self.candidate(&from, &target, replacing.as_ref(), cx) {
-                    Ok(wire) => self.doc.update(cx, |doc, cx| doc.connect(wire, replacing, cx)),
-                    Err(why) => cx.emit(CanvasEvent::Notice(why.into())),
-                },
-                None => {
-                    if let Some(lifted) = replacing {
-                        // Let go on nothing: the lifted wire is removed.
-                        self.doc.update(cx, |doc, cx| {
-                            if let Some(edit) = super::edit::Edit::remove(
-                                doc.flow(),
-                                doc.scope(),
-                                &BTreeSet::new(),
-                                &BTreeSet::from([lifted]),
-                            ) {
-                                doc.apply(edit, cx);
-                            }
-                        });
-                    } else if let Some((port, ..)) =
-                        self.layout.port_at(self.world(position), geometry::PORT_HIT * 1.5 / self.view.zoom)
-                    {
-                        // Let go on a port that doesn't take it: say why.
-                        let why = match self.candidate(&from, &port, None, cx) {
-                            Err(why) => why,
-                            Ok(_) => "That port is taken; remove its wire first.".to_owned(),
-                        };
-                        cx.emit(CanvasEvent::Notice(why.into()));
-                    } else if self.layout.node_at(self.world(position)).is_some() {
-                        cx.emit(CanvasEvent::Notice("Nothing on that node takes this wire.".into()));
-                    } else {
-                        let world = self.world(position);
-                        cx.emit(CanvasEvent::QuickAdd { screen: position, world, from: Some(from.port) });
-                    }
+            Gesture::RunPress { from, .. } => {
+                let moved = f32::from((position.x - from.x).abs()).max(f32::from((position.y - from.y).abs()));
+                if moved < DRAG_SLOP {
+                    self.run_click(position, cx);
                 }
-            },
+            }
+            Gesture::Dot { before, .. } => self.doc.update(cx, |doc, cx| doc.commit_wire(before, cx)),
+            Gesture::CommentMove { before, nodes, .. } => {
+                let moves: Vec<_> = {
+                    let doc = self.doc.read(cx);
+                    nodes.iter().filter_map(|(id, from)| doc.node(id).map(|node| (id.clone(), *from, node.at))).collect()
+                };
+                self.doc.update(cx, |doc, cx| doc.commit_comment_drag(before, moves, cx));
+            }
+            Gesture::CommentSize { before, .. } => self.doc.update(cx, |doc, cx| doc.commit_comment_drag(before, Vec::new(), cx)),
+            Gesture::Connecting { from, target, replacing, .. } => self.end_connect(from, target, replacing, position, cx),
             _ => {}
         }
+        // The hover froze while the drag ran: what's under the pointer now.
+        self.update_hover(position, cx);
         cx.notify();
+    }
+
+    fn end_connect(&mut self, from: DragEnd, target: Option<Target>, replacing: Option<WireId>, position: Point<Pixels>, cx: &mut Context<Self>) {
+        match target {
+            Some(Target::Fits(hit)) => match self.candidate(&from, &hit, replacing.as_ref(), cx) {
+                Ok((wire, replaces)) => self.doc.update(cx, |doc, cx| doc.connect(wire, replaces, cx)),
+                Err(why) => cx.emit(CanvasEvent::Notice(why[1].clone().into())),
+            },
+            Some(Target::Refused(..)) => {
+                // Said on the canvas while dragging; let go, nothing changes
+                // (a lifted wire goes back).
+            }
+            Some(Target::Card(node)) => {
+                // "Can ask": the asker's hands into the other's task.
+                let (asker, asked) = if from.hit.port.port.as_str() == "hands" {
+                    (from.hit.port.node.clone(), node)
+                } else {
+                    (node, from.hit.port.node.clone())
+                };
+                let exists = self.doc.read(cx).graph().wires.iter().any(|wire| {
+                    geometry::is_ask(wire) && wire.from.node == asker && wire.to.node == asked
+                });
+                if exists {
+                    cx.emit(CanvasEvent::Notice("It can ask that one already.".into()));
+                    return;
+                }
+                let mut wire = Wire::new(
+                    WireId::new(""),
+                    WireKind::HandsWorkTo,
+                    PortRef { node: asker, port: PortId::new("hands") },
+                    PortRef { node: asked, port: PortId::new("task") },
+                );
+                wire.ask = Some(Ask::default());
+                let id = self.doc.update(cx, |doc, cx| {
+                    doc.connect(wire, None, cx);
+                    doc.graph().wires.last().map(|wire| wire.id.clone())
+                });
+                if let Some(id) = id {
+                    cx.emit(CanvasEvent::Wire { wire: id, screen: position });
+                }
+            }
+            None => {
+                if let Some(lifted) = replacing {
+                    // Let go on nothing: the lifted wire is gone.
+                    self.doc.update(cx, |doc, cx| {
+                        if let Some(edit) = super::edit::Edit::remove(doc.flow(), doc.scope(), &BTreeSet::new(), &BTreeSet::from([lifted])) {
+                            doc.apply(edit, cx);
+                        }
+                    });
+                } else if self.layout.node_at(self.world(position)).is_some() {
+                    cx.emit(CanvasEvent::Notice("Nothing on that node takes this.".into()));
+                } else if from.hit.side != Side::Helper {
+                    let world = self.world(position);
+                    cx.emit(CanvasEvent::QuickAdd { screen: position, world, from: Some(from.hit.port), connect: false });
+                }
+            }
+        }
+    }
+
+    /// A click in the run views: the node or wire under it.
+    fn run_click(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let world = self.world(position);
+        let scope = self.doc.read(cx).scope().to_vec();
+        if let Some(node) = self.layout.node_at(world) {
+            let node = node.id.clone();
+            self.doc.update(cx, |doc, cx| doc.select(Selection::node(node.clone()), cx));
+            cx.emit(CanvasEvent::RunNode { node: node_path(&scope, &node).into(), screen: position });
+            return;
+        }
+        if let Some(wire) = self.layout.wire_at(world, geometry::WIRE_HIT / self.view.zoom, &BTreeSet::new()) {
+            cx.emit(CanvasEvent::RunWire { wire: node_path(&scope, &NodeId::new(wire.as_str())).into(), screen: position });
+            return;
+        }
+        self.doc.update(cx, |doc, cx| doc.select(Selection::default(), cx));
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -892,34 +1373,114 @@ impl FlowCanvas {
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key != "escape" {
+    /// The selected node's pins, in Tab order (inputs top to bottom, then outputs).
+    fn focusable_pins(&self, cx: &App) -> Vec<Hit> {
+        let Some(id) = self.doc.read(cx).selection().single_node().cloned() else { return Vec::new() };
+        let Some((node, card)) = self.layout.card(&id) else { return Vec::new() };
+        let mut slots: Vec<&geometry::PortSlot> = card.ports.iter().filter(|slot| slot.side == Side::Left).collect();
+        slots.extend(card.ports.iter().filter(|slot| slot.side != Side::Left));
+        slots
+            .into_iter()
+            .map(|slot| Hit {
+                port: slot.port_ref(&node.id),
+                dir: slot.port.dir,
+                ty: slot.port.ty,
+                side: slot.side,
+                wire: slot.wire.clone(),
+                pin: slot.pin,
+                label: slot.label.clone(),
+                at: [node.at[0] + slot.at[0], node.at[1] + slot.at[1]],
+            })
+            .collect()
+    }
+
+    /// Tab / Shift+Tab: the selected node's next or previous pin. With no
+    /// pin to focus the key goes on to the window's own focus order.
+    fn step_pin(&mut self, back: bool, cx: &mut Context<Self>) {
+        let count = if self.editable { self.focusable_pins(cx).len() } else { 0 };
+        if count == 0 {
+            cx.propagate();
             return;
         }
-        if !matches!(self.gesture, Gesture::Idle) {
-            // Cancel the drag: moved cards go back.
-            if let Gesture::Moving { starts, .. } = &self.gesture {
-                let starts = starts.clone();
-                self.doc.update(cx, |doc, cx| doc.preview_moves(&starts, cx));
-            }
-            self.gesture = Gesture::Idle;
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-        let handled = self.doc.update(cx, |doc, cx| {
-            if doc.leave(cx) {
-                true
-            } else if !doc.selection().is_empty() {
-                doc.select(Selection::default(), cx);
-                true
-            } else {
-                false
-            }
+        self.focus_pin = Some(match (self.focus_pin, back) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(at), false) => (at + 1) % count,
+            (Some(at), true) => (at + count - 1) % count,
         });
-        if handled {
-            cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let plain = !event.keystroke.modifiers.control && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.platform;
+        match key {
+            "escape" => {
+                if !matches!(self.gesture, Gesture::Idle) {
+                    // Cancel the drag: moved cards go back.
+                    if let Gesture::Moving { starts, .. } = &self.gesture {
+                        let starts = starts.clone();
+                        self.doc.update(cx, |doc, cx| doc.preview_moves(&starts, cx));
+                    }
+                    self.gesture = Gesture::Idle;
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                if self.focus_pin.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+                let handled = self.doc.update(cx, |doc, cx| {
+                    if doc.leave(cx) {
+                        true
+                    } else if !doc.selection().is_empty() {
+                        doc.select(Selection::default(), cx);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            }
+            "c" if self.editable && plain && !event.keystroke.modifiers.shift => {
+                let pins = self.focusable_pins(cx);
+                if let Some(pin) = self.focus_pin.and_then(|at| pins.get(at)) {
+                    let screen = self.world_to_window(pin.at);
+                    cx.emit(CanvasEvent::QuickAdd { screen, world: [pin.at[0] + 80., pin.at[1]], from: Some(pin.port.clone()), connect: true });
+                } else {
+                    self.comment_around_selection(cx);
+                }
+                cx.stop_propagation();
+            }
+            _ => {}
         }
+    }
+
+    /// C, "Add a comment around": a comment box framing the selection (or
+    /// at the canvas's centre).
+    pub fn comment_around_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.editable {
+            return;
+        }
+        let selection = self.doc.read(cx).selection().clone();
+        let rect = selection.nodes.iter().filter_map(|id| self.layout.rect(id)).reduce(|a, b| a.union(&b));
+        let rect = match rect {
+            Some(rect) => Rect { x: rect.x - 16., y: rect.y - COMMENT_HEAD - 12., w: rect.w + 32., h: rect.h + COMMENT_HEAD + 28. },
+            None => {
+                let c = self.center_world();
+                Rect { x: c[0] - 160., y: c[1] - 90., w: 320., h: 180. }
+            }
+        };
+        self.doc.update(cx, |doc, cx| {
+            let mut comments = doc.graph().comments.clone();
+            let id = doc.comment_id();
+            comments.push(Comment { id, at: geometry::snap([rect.x, rect.y]), size: geometry::snap([rect.w, rect.h]), text: "Comment".to_owned(), color: None });
+            doc.set_comments(comments, None, cx);
+        });
     }
 
     fn nudge(&mut self, dx: f32, dy: f32, cx: &mut Context<Self>) {
@@ -944,7 +1505,7 @@ impl FlowCanvas {
         });
     }
 
-    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return };
         let at = self.pointer_world(window).unwrap_or_else(|| self.center_world());
         let pasted = self.doc.update(cx, |doc, cx| doc.paste(&text, geometry::snap(at), cx));
@@ -971,7 +1532,7 @@ impl FlowCanvas {
             let world = self.center_world();
             (self.world_to_window(world), world)
         };
-        cx.emit(CanvasEvent::QuickAdd { screen, world, from: None });
+        cx.emit(CanvasEvent::QuickAdd { screen, world, from: None, connect: false });
     }
 
     fn on_drop(&mut self, drag: &PaletteDrag, window: &mut Window, cx: &mut Context<Self>) {
@@ -979,105 +1540,97 @@ impl FlowCanvas {
             return;
         }
         let world = self.world(window.mouse_position());
-        let at = geometry::snap([world[0] - geometry::NODE_W / 2., world[1] - geometry::HEADER_H / 2.]);
         let kind = drag.kind.clone();
-        self.doc.update(cx, |doc, cx| doc.add_node(kind, at, Vec::new(), cx));
+        // An agent let go on "Add a member" joins the team, the Lead asking it.
+        if matches!(kind, NodeKind::Agent(_)) && self.member_slot(cx).is_some_and(|slot| slot.contains(world)) {
+            self.doc.update(cx, |doc, cx| doc.add_member(Some(kind), cx));
+        } else {
+            let at = geometry::snap([world[0] - 95., world[1] - geometry::HEAD_H / 2.]);
+            self.doc.update(cx, |doc, cx| doc.add_node(kind, at, Vec::new(), cx));
+        }
         self.focus_handle.focus(window, cx);
     }
 
-    fn minimap_jump(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        self.view_touched = true;
-        let Some(world) = self.layout.bounds() else { return };
-        let bounds = self.bounds.get();
-        let map = minimap_rect(bounds);
-        let scale = minimap_scale(world);
-        let local = [f32::from(position.x - map.origin.x) - 6., f32::from(position.y - map.origin.y) - 6.];
-        let target = [world.x + local[0] / scale, world.y + local[1] / scale];
-        let [w, h] = self.view_size();
-        self.view.pan = [w / 2. - target[0] * self.view.zoom, h / 2. - target[1] * self.view.zoom];
-        cx.notify();
+    /// The "Add a member" card's place, inside a team with a Lead.
+    fn member_slot(&self, cx: &App) -> Option<Rect> {
+        if !self.editable {
+            return None;
+        }
+        let rect = |node: &Node| {
+            self.layout
+                .cards
+                .iter()
+                .find(|(laid, _)| laid.id == node.id)
+                .map_or(Rect { x: node.at[0], y: node.at[1], w: 0., h: 0. }, |(laid, card)| geometry::node_rect(laid, card))
+        };
+        geometry::member_slot(self.doc.read(cx).graph(), rect)
     }
 }
 
-/// Whether runs-next wires lead from `start` to `goal` (so a wire back
-/// from `goal` to `start` closes a loop).
-fn reaches(graph: &dove_flow::model::Graph, start: &NodeId, goal: &NodeId) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut stack = vec![start.clone()];
-    while let Some(node) = stack.pop() {
-        if &node == goal {
-            return true;
-        }
-        if !seen.insert(node.clone()) {
-            continue;
-        }
-        stack.extend(graph.wires.iter().filter(|wire| wire.kind == WireKind::RunsNext && wire.from.node == node).map(|wire| wire.to.node.clone()));
-    }
-    false
+/// Where a new reroute dot goes among `wire`'s dots: after the ones nearer
+/// its start than `world`.
+fn dot_index(layout: &Layout, wire: &Wire, world: Pos) -> usize {
+    let Some(start) = layout.anchor(&wire.from, Some(wire)) else { return wire.via.len() };
+    let along = |p: Pos| ((p[0] - start[0]).powi(2) + (p[1] - start[1]).powi(2)).sqrt();
+    let here = along(world);
+    wire.via.iter().filter(|dot| along(**dot) < here).count()
 }
 
-/// The extra card lines a run adds: progress and detail.
-fn run_lines(run: &RunOverlay, path: &str) -> Vec<Line> {
-    let Some(state) = run.nodes.get(path) else { return Vec::new() };
-    let mut lines = Vec::new();
-    if let Some((done, total)) = state.progress {
-        lines.push(Line::Progress(done, total));
-        let mut text = format!("{done} of {total} done");
-        if let Some(spend) = state.spend {
-            text.push_str(&format!(" · ${spend:.2}"));
-        }
-        lines.push(Line::Muted(text));
-    } else if let Some(detail) = &state.detail {
-        lines.push(Line::Muted(detail.clone()));
-    }
-    lines
-}
-
-fn minimap_rect(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
-    let right = bounds.origin.x + bounds.size.width - px(OVERLAY_MARGIN);
-    let bottom = bounds.origin.y + bounds.size.height - px(OVERLAY_MARGIN + LEGEND_H + 8.);
-    Bounds::new(point(right - px(MINIMAP_W), bottom - px(MINIMAP_H)), size(px(MINIMAP_W), px(MINIMAP_H)))
-}
-
-fn minimap_scale(world: Rect) -> f32 {
-    ((MINIMAP_W - 12.) / world.w.max(1.)).min((MINIMAP_H - 12.) / world.h.max(1.))
-}
-
-fn pill(icon: Option<IconName>, label: SharedString, color: Hsla, t: &Tokens) -> Div {
-    let f = &t.flow;
+/// A wire label pill: an icon, the words, a border in the wire's colour.
+pub(super) fn pill(icon: Option<IconName>, label: SharedString, border: Hsla, t: &Tokens) -> Div {
     h_flex()
         .flex_none()
-        .h(px(22.))
-        .px(px(9.))
-        .gap(px(5.))
-        .rounded_full()
-        .bg(f.pill_bg)
+        .h(px(19.))
+        .pl(px(6.))
+        .pr(px(7.))
+        .gap(px(4.))
+        .rounded(px(9.))
+        .bg(t.flow.pill_bg)
         .border_1()
-        .border_color(f.pill_border)
-        .text_size(px(12.))
-        .text_color(color)
+        .border_color(border)
+        .text_size(px(11.))
+        .text_color(t.text_secondary)
         .whitespace_nowrap()
-        .children(icon.map(|icon| Icon::new(icon).size(px(13.)).text_color(color)))
+        .children(icon.map(|icon| Icon::new(icon).size(px(13.)).text_color(t.text_secondary)))
         .child(label)
 }
 
 /// A zero-size anchor at canvas-local `at` whose child is centred on it.
-fn centred_at(at: Pos, child: impl IntoElement) -> Div {
+pub(super) fn centred_at(at: Pos, child: impl IntoElement) -> Div {
+    div().absolute().left(px(at[0])).top(px(at[1])).size_0().flex().items_center().justify_center().child(child)
+}
+
+/// A tip card (pin hover, refusal, reroute dot) at canvas-local `at`.
+fn tip(at: Pos, width: f32, lines: Vec<(SharedString, Hsla, bool)>, t: &Tokens) -> Div {
     div()
         .absolute()
         .left(px(at[0]))
         .top(px(at[1]))
-        .size_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(child)
+        .w(px(width))
+        .px(px(11.))
+        .py(px(8.))
+        .rounded(px(8.))
+        // The design's canvas tips sit a step lighter than other tooltips (#48484a in Dark).
+        .bg(t.tooltip_bg.blend(white().opacity(0.07)))
+        .border_1()
+        .border_color(t.veil(0x14))
+        .shadow(vec![t.drop_shadow(10., 24., 0x80)])
+        .occlude()
+        .child(v_flex().gap(px(3.)).children(lines.into_iter().map(|(text, color, strong)| {
+            div()
+                .text_size(px(11.5))
+                .line_height(px(16.))
+                .text_color(color)
+                .when(strong, |line| line.font_weight(FontWeight::SEMIBOLD))
+                .child(text)
+        })))
 }
 
 impl Render for FlowCanvas {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let f = t.flow.clone();
+        self.turn_on_installed(cx);
         self.layout = self.compute_layout(cx);
         let view = self.shown_view(window);
         let z = view.zoom;
@@ -1085,6 +1638,92 @@ impl Render for FlowCanvas {
         let selection = doc.selection().clone();
         let scope = doc.scope().to_vec();
         let fade = motion::duration(CARD_FADE, cx);
+        let ai = doc.ai().cloned();
+        let weak = cx.weak_entity();
+
+        // Comments, behind everything.
+        let mut comments: Vec<AnyElement> = doc
+            .graph()
+            .comments
+            .iter()
+            .map(|comment| {
+                let hue = comment.color.map_or(t.green, |color| node_card::hue(color, &t));
+                let at = view.to_screen(comment.at);
+                div()
+                    .absolute()
+                    .left(px(at[0]))
+                    .top(px(at[1]))
+                    .w(px(comment.size[0] * z))
+                    .h(px(comment.size[1] * z))
+                    .rounded(px(8. * z))
+                    .bg(with_alpha(hue, 0x0f))
+                    .border_1()
+                    .border_color(with_alpha(hue, 0x4d))
+                    .child(
+                        h_flex()
+                            .h(px(COMMENT_HEAD * z))
+                            .px(px(10. * z))
+                            .gap(px(7. * z))
+                            .rounded_t(px(8. * z))
+                            .bg(with_alpha(hue, 0x26))
+                            .child(Icon::new(IconName::MessageSquare).size(px(13. * z)).text_color(hue))
+                            .child(div().truncate().text_size(px(12.5 * z)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(comment.text.clone())),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        // Inside a team with a Lead: the dashed "Add a member" card right of
+        // the members (141904); a click or an agent dropped on it adds one
+        // the Lead can ask.
+        if let Some(slot) = self.member_slot(cx) {
+            let at = view.to_screen([slot.x, slot.y]);
+            let hover = t.veil(0x08);
+            comments.push(
+                v_flex()
+                    .id("flow-add-member-card")
+                    .absolute()
+                    .left(px(at[0]))
+                    .top(px(at[1]))
+                    .w(px(slot.w * z))
+                    .h(px(slot.h * z))
+                    .rounded(px(geometry::RADIUS * z))
+                    .border(px(1.5))
+                    .border_dashed()
+                    .border_color(t.veil(0x33))
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3. * z))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(Icon::new(IconName::Plus).size(px(14. * z)).text_color(t.text_secondary))
+                    .child(div().text_size(px(12.5 * z)).text_color(t.text_secondary).child("Add a member"))
+                    .child(div().text_size(px(11. * z)).text_color(t.text_muted).child("or drag an agent in"))
+                    // The canvas under it would start a marquee.
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.doc.update(cx, |doc, cx| doc.add_member(None, cx));
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        // Several nodes selected with nothing else among them: one dashed box
+        // round them all (139811 "Collapse into a team") instead of a border each.
+        let group = (self.editable && selection.nodes.len() > 1)
+            .then(|| {
+                let picked = |node: &Node| selection.nodes.contains(&node.id);
+                let outline = self
+                    .layout
+                    .cards
+                    .iter()
+                    .filter(|(node, _)| picked(node))
+                    .map(|(node, card)| geometry::node_rect(node, card))
+                    .reduce(|a, b| a.union(&b))?
+                    .inflate(16.);
+                let alone = !self.layout.cards.iter().any(|(node, card)| !picked(node) && geometry::node_rect(node, card).intersects(&outline));
+                alone.then_some(outline)
+            })
+            .flatten();
 
         // Cards.
         let cards: Vec<AnyElement> = self
@@ -1094,41 +1733,72 @@ impl Render for FlowCanvas {
             .map(|(node, card)| {
                 let path = node_path(&scope, &node.id);
                 let run = self.run.as_ref().and_then(|run| run.nodes.get(path.as_str()));
-                let card_run = run.map(|run| CardRun {
-                    state: Some(run.state.clone()),
-                    copies_running: (run.copies.len() as u32).max(run.progress.map_or(0, |(_, total)| total)),
+                let card_run = run.map(|run| CardRun { state: Some(run.state.clone()), dim: run.dim, fix: run.fix.clone() });
+                let problem = card.lines.iter().any(|line| matches!(line, geometry::Line::Problem(_)));
+                let id = node.id.clone();
+                let on_model = self.editable.then(|| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    Rc::new(move |screen: Point<Pixels>, _: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |_, cx| cx.emit(CanvasEvent::Model { node: id.clone(), screen }));
+                    }) as Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>
                 });
-                let errors = doc.node_problems(&node.id).iter().filter(|problem| problem.severity == dove_flow::Severity::Error).count();
+                let on_fix = {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    let path: Arc<str> = path.clone().into();
+                    let paused = card_run.as_ref().is_some_and(|run| run.fix.is_some());
+                    Some(Rc::new(move |screen: Point<Pixels>, _: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |_, cx| {
+                            if paused {
+                                cx.emit(CanvasEvent::Fix(path.clone()));
+                            } else {
+                                cx.emit(CanvasEvent::Problem { node: id.clone(), screen });
+                            }
+                        });
+                    }) as Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>)
+                };
+                let on_off = self.editable.then(|| {
+                    let weak = weak.clone();
+                    let id = id.clone();
+                    Rc::new(move |action: OffAction, _: &mut Window, cx: &mut App| {
+                        let _ = weak.update(cx, |this, cx| this.turned_off_action(&id, action, cx));
+                    }) as Rc<dyn Fn(OffAction, &mut Window, &mut App)>
+                });
                 node_card::render(
                     CardView {
                         node,
                         card,
                         screen: view.to_screen(node.at),
                         zoom: z,
-                        selected: selection.nodes.contains(&node.id),
-                        errors,
+                        selected: selection.nodes.contains(&node.id) && group.is_none(),
+                        problem,
+                        ai: ai.as_ref().is_some_and(|ai| ai.nodes.contains(&node.id)),
                         run: card_run.as_ref(),
                         fresh: self.fresh.get(&node.id).map(|generation| (*generation, fade)),
+                        on_model,
+                        on_fix,
+                        on_off,
                     },
                     &t,
                 )
             })
             .collect();
 
-        // Wires and ports, for the paint closures.
-        let wire_problems: BTreeSet<WireId> =
-            self.layout.wires.iter().filter(|(wire, _)| !doc.wire_problems(&wire.id).is_empty()).map(|(wire, _)| wire.id.clone()).collect();
+        // Wires and pins, for the paint closures.
+        let flow = doc.flow();
+        let graph = doc.graph();
         let connecting = match &self.gesture {
             Gesture::Connecting { from, cursor, target, replacing } => Some((from.clone(), *cursor, target.clone(), replacing.clone())),
             _ => None,
         };
-        // In a run, a wire into a node that hasn't started is a grey dashed
-        // pending path (flock-flow-swarms-live.png).
-        let pending = |to: &NodeId| {
-            self.run.as_ref().is_some_and(|run| {
-                matches!(
-                    run.nodes.get(node_path(&scope, to).as_str()).map(|state| &state.state),
-                    None | Some(NodeState::Idle | NodeState::Queued)
+        let path_of = |wire: &str| node_path(&scope, &NodeId::new(wire));
+        let back = self.run.as_ref().and_then(|run| run.back.clone());
+        let reached = |to: &NodeId| {
+            self.run.as_ref().is_none_or(|run| {
+                !matches!(
+                    run.nodes.get(node_path(&scope, to).as_str()).map(|state| (&state.state, state.dim)),
+                    None | Some((NodeState::Idle | NodeState::Queued, _)) | Some((_, true))
                 )
             })
         };
@@ -1136,99 +1806,106 @@ impl Render for FlowCanvas {
             .layout
             .wires
             .iter()
-            .map(|(wire, path)| {
-                let pending = wire.kind != WireKind::CanTalk && pending(&wire.to.node);
-                WireShape {
-                    path: path.clone(),
-                    ty: geometry::wire_port_type(wire.kind),
-                    dashed: wire.kind == WireKind::CanTalk || pending,
-                    dotted: wire.retry.is_some(),
-                    selected: selection.wires.contains(&wire.id),
-                    problem: wire_problems.contains(&wire.id),
-                    faded: connecting.is_some(),
-                    pending,
-                }
+            .map(|(wire, path)| WireShape {
+                path: path.clone(),
+                look: geometry::wire_look(graph, &flow.swarms, wire),
+                ai: ai.as_ref().is_some_and(|ai| ai.wires.contains(&wire.id)),
+                selected: selection.wires.contains(&wire.id),
+                problem: {
+                    let problems = doc.wire_problems(&wire.id);
+                    let error = problems.iter().any(|problem| problem.severity == dove_flow::Severity::Error);
+                    (!problems.is_empty()).then_some(if error { t.red } else { t.warning })
+                },
+                faded: connecting.is_some() || !reached(&wire.to.node),
+                alarm: back.as_ref().is_some_and(|(id, _)| id.as_ref() == path_of(wire.id.as_str())),
+                dots: wire.via.clone(),
             })
             .collect();
+        let focused = self.focus_pin.and_then(|at| self.focusable_pins(cx).get(at).cloned());
         let mut port_shapes: Vec<PortShape> = Vec::new();
         for (node, card) in &self.layout.cards {
             for slot in &card.ports {
-                let port_ref = PortRef { node: node.id.clone(), port: slot.port.id.clone() };
+                let at = [node.at[0] + slot.at[0], node.at[1] + slot.at[1]];
                 let (lit, dimmed) = match &connecting {
-                    Some((from, _, target, replacing)) => {
-                        let is_from = from.port == port_ref;
-                        let ok = !is_from && self.candidate(from, &port_ref, replacing.as_ref(), cx).is_ok();
-                        (target.as_ref() == Some(&port_ref) || is_from, !ok && !is_from)
+                    Some((from, _, target, _)) => {
+                        let is_from = from.hit.at == at;
+                        let target_here = matches!(target, Some(Target::Fits(hit)) if hit.at == at);
+                        let fits = slot.side == Side::Left && from.hit.dir == PortDir::Out && from.hit.side != Side::Helper;
+                        (is_from || target_here, !is_from && !target_here && !fits && slot.side != Side::Helper)
                     }
-                    None => (self.hover_port.as_ref() == Some(&port_ref), false),
+                    None => {
+                        let hovered = self.hover_pin.as_ref().is_some_and(|hit| hit.at == at);
+                        let focus = focused.as_ref().is_some_and(|hit| hit.at == at);
+                        (hovered || focus, false)
+                    }
                 };
-                let mut anchors = vec![[node.at[0] + slot.at[0], node.at[1] + slot.at[1]]];
-                if slot.side == geometry::Side::Talk {
-                    anchors.push([node.at[0] + slot.at[0], node.at[1] + card.size[1]]);
-                    // A wired diamond shows only where its wires meet the card.
-                    let ends: Vec<Pos> = self
-                        .layout
-                        .wires
-                        .iter()
-                        .filter_map(|(wire, path)| {
-                            let first = path.segments.first()?[0];
-                            let last = path.segments.last()?[3];
-                            if wire.from == port_ref {
-                                Some(first)
-                            } else if wire.to == port_ref {
-                                Some(last)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    if !ends.is_empty() && connecting.is_none() {
-                        anchors.retain(|at| ends.iter().any(|end| (end[1] - at[1]).abs() < 0.5));
-                    }
-                }
-                for at in anchors {
-                    port_shapes.push(PortShape { at, ty: slot.port.ty, lit, dimmed });
-                }
+                port_shapes.push(PortShape { at, pin: slot.pin, lit, dimmed });
             }
         }
-        let ghost = connecting.as_ref().and_then(|(from, cursor, target, _)| {
-            let fixed = self.layout.anchor(&from.port, Some(*cursor))?;
-            let loose = target.as_ref().and_then(|target| self.layout.anchor(target, Some(fixed))).unwrap_or(*cursor);
-            let path = match (from.ty, from.dir) {
-                (PortType::Talk, _) => geometry::wire_path(WireKind::CanTalk, fixed, loose, None),
-                (_, PortDir::In) => geometry::wire_path(WireKind::Results, loose, fixed, None),
-                _ => geometry::wire_path(WireKind::Results, fixed, loose, None),
-            };
-            Some((path, from.ty))
-        });
+        let refused_pin = match &connecting {
+            Some((_, _, Some(Target::Refused(hit, _)), _)) => Some(hit.at),
+            _ => None,
+        };
+        let ghost = connecting
+            .as_ref()
+            .map(|(from, cursor, target, _)| {
+                let fixed = from.hit.at;
+                let (loose, refused) = match target {
+                    Some(Target::Fits(hit)) => (hit.at, false),
+                    Some(Target::Refused(hit, _)) => (hit.at, true),
+                    _ => (*cursor, false),
+                };
+                let look = match (from.hit.side, from.hit.pin) {
+                    (Side::Helper, _) => WireLook::Ask,
+                    (_, Pin::Dot(ty) | Pin::Ring(ty)) => WireLook::Data(ty),
+                    _ => WireLook::Then,
+                };
+                let path = if from.hit.side == Side::Helper {
+                    geometry::ask_path(fixed, loose, false)
+                } else {
+                    geometry::ghost(fixed, loose, from.hit.dir == PortDir::In)
+                };
+                (path, look, refused, false)
+            })
+            .or_else(|| {
+                // Let go on nothing: dashed to where the search opened.
+                let (from, world) = self.pending.as_ref()?;
+                let (node, card) = self.layout.card(&from.node)?;
+                let slot = card.slot_for(&from.port, None)?;
+                let at = card.anchor(node.at, &from.port, None)?;
+                let look = match slot.pin {
+                    Pin::Dot(ty) | Pin::Ring(ty) => WireLook::Data(ty),
+                    _ => WireLook::Then,
+                };
+                Some((geometry::ghost(at, *world, slot.side == Side::Left), look, false, true))
+            });
         let marquee = match &self.gesture {
             Gesture::Marquee { from, to, .. } => Some(Rect::from_points(*from, *to)),
             _ => None,
         };
 
-        // The live view's moving dots: on wires into running nodes, only
-        // while the window is active (frames stop when it isn't).
+        // Moving dots on wires into running nodes, from nodes this run
+        // reached (a loop back that hasn't fired stays still), while the
+        // window is active.
+        let state_of = |node: &NodeId| self.run.as_ref().and_then(|run| run.nodes.get(node_path(&scope, node).as_str())).map(|node| &node.state);
         let running: BTreeSet<NodeId> = self
-            .run
-            .as_ref()
-            .map(|run| {
-                self.layout
-                    .cards
-                    .iter()
-                    .filter(|(node, _)| {
-                        run.nodes.get(node_path(&scope, &node.id).as_str()).is_some_and(|state| state.state == NodeState::Running)
-                    })
-                    .map(|(node, _)| node.id.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
+            .layout
+            .cards
+            .iter()
+            .filter(|(node, _)| state_of(&node.id) == Some(&NodeState::Running))
+            .map(|(node, _)| node.id.clone())
+            .collect();
         let animate = !running.is_empty() && window.is_window_active() && !motion::duration(Duration::from_millis(1), cx).is_zero();
-        let dots: Vec<(WirePath, PortType)> = if animate {
+        let dots: Vec<(WirePath, Hsla)> = if animate {
             self.layout
                 .wires
                 .iter()
-                .filter(|(wire, _)| matches!(wire.kind, WireKind::RunsNext | WireKind::HandsWorkTo) && running.contains(&wire.to.node))
-                .map(|(wire, path)| (path.clone(), geometry::wire_port_type(wire.kind)))
+                .filter(|(wire, _)| {
+                    !geometry::is_ask(wire)
+                        && running.contains(&wire.to.node)
+                        && state_of(&wire.from.node).is_some_and(|state| !matches!(state, NodeState::Idle | NodeState::Queued))
+                })
+                .map(|(wire, path)| (path.clone(), paint::look_color(geometry::wire_look(graph, &flow.swarms, wire), &f)))
                 .collect()
         } else {
             Vec::new()
@@ -1237,67 +1914,95 @@ impl Render for FlowCanvas {
             window.request_animation_frame();
         }
 
-        // Labels: can talk, retries, live pulses; the crossing-talk stubs inside a swarm.
+        // Labels: loops' limits, "can ask", a run's lit wires and pulses.
         let mut labels: Vec<AnyElement> = Vec::new();
         let label_zoom = z >= geometry::LOD_HEADER;
-        let run_pulses: HashMap<String, &WirePulse> = self
+        let lit: HashMap<String, String> = self
             .run
             .as_ref()
             .map(|run| {
-                run.pulses
-                    .iter()
-                    .filter(|pulse| pulse.since.elapsed() < PULSE_LIFE)
-                    .map(|pulse| (pulse.wire.to_string(), pulse))
-                    .collect()
+                let mut lit: HashMap<String, String> = run.lit.iter().map(|(wire, label)| (wire.to_string(), label.clone())).collect();
+                for pulse in run.pulses.iter().filter(|pulse| pulse.since.elapsed() < PULSE_LIFE) {
+                    lit.insert(pulse.wire.to_string(), pulse.label.clone());
+                }
+                if let Some((wire, reason)) = &run.back {
+                    lit.insert(wire.to_string(), reason.clone());
+                }
+                lit
             })
             .unwrap_or_default();
+        let rects: Vec<geometry::Rect> = self.layout.cards.iter().map(|(node, card)| geometry::node_rect(node, card)).collect();
+        // A pill slides along its wire (or beside it) until it's off every node.
+        let spot = |path: &WirePath, text: &str, icon: bool| {
+            let half = (text.chars().count() as f32 * 6. + 13. + if icon { 17. } else { 0. }) / 2.;
+            view.to_screen(super::preview::clear_spot(path, &rects, z, half))
+        };
         for (wire, path) in &self.layout.wires {
-            let at = view.to_screen(path.label_at);
-            let key = node_path(&scope, &NodeId::new(wire.id.as_str()));
-            if let Some(pulse) = run_pulses.get(&key) {
-                let (icon, color) = match pulse.pulse {
-                    Pulse::Message => (IconName::MessageSquare, f.talk),
-                    Pulse::Result => (IconName::Circle, f.data),
-                    Pulse::Token => (IconName::ArrowRight, f.exec),
-                };
-                labels.push(centred_at(at, pill(Some(icon), pulse.label.clone().into(), color, &t)).into_any_element());
+            let look = geometry::wire_look(graph, &flow.swarms, wire);
+            let color = paint::look_color(look, &f);
+            // A "then" carries nothing to name: no pill, its usual label stays.
+            if let Some(label) = lit.get(&path_of(wire.id.as_str())).filter(|label| !label.is_empty()) {
+                let icon = geometry::is_ask(wire).then_some(IconName::Reply);
+                labels.push(centred_at(spot(path, label, icon.is_some()), pill(icon, label.clone().into(), with_alpha(color, 0x80), &t)).into_any_element());
                 continue;
             }
             if !label_zoom {
                 continue;
             }
+            let at = view.to_screen(path.label_at);
             if let Some(retry) = wire.retry {
-                labels.push(
-                    centred_at(at, pill(Some(IconName::Repeat), format!("retry · up to {retry}").into(), t.text_secondary, &t))
-                        .into_any_element(),
-                );
-            } else if wire.kind == WireKind::CanTalk {
-                labels.push(centred_at(at, pill(Some(IconName::MessageSquare), "can talk".into(), f.talk, &t)).into_any_element());
+                let port = ports::find(&graph.node(&wire.from.node).map(|node| node.kind.clone()).unwrap_or(NodeKind::OnPrompt), &flow.swarms, &wire.from.port)
+                    .map_or_else(|| wire.from.port.to_string(), |port| port.label);
+                let text = format!("{port} · at most {retry}×");
+                labels.push(centred_at(spot(path, &text, false), pill(None, text.into(), with_alpha(color, 0x80), &t)).into_any_element());
+            } else if geometry::is_ask(wire)
+                && self.editable
+                // A Lead's asks: the member's "the Lead can ask" says it.
+                && !graph.node(&wire.from.node).is_some_and(|from| matches!(from.kind, NodeKind::TeamLead(_)))
+            {
+                let word = if wire.ask.as_ref().is_some_and(|ask| ask.max > 1) { "can ask for more" } else { "can ask" };
+                labels.push(centred_at(at, pill(Some(IconName::Reply), word.into(), with_alpha(color, 0x80), &t)).into_any_element());
             }
         }
-        if let Some((outer_scope, swarm_node)) = scope.split_last().map(|(last, rest)| (rest.to_vec(), last.clone())) {
-            let flow = doc.flow();
-            if let (Some(outer), Some(lead)) = (
-                super::edit::graph(flow, &outer_scope),
-                doc.flow().swarms.get(&doc.scope_swarm().unwrap_or_default()).and_then(geometry::swarm_lead),
-            ) {
-                let others: Vec<String> = outer
-                    .wires
-                    .iter()
-                    .filter(|wire| wire.kind == WireKind::CanTalk && (wire.from.node == swarm_node || wire.to.node == swarm_node))
-                    .filter_map(|wire| {
-                        let other = if wire.from.node == swarm_node { &wire.to.node } else { &wire.from.node };
-                        outer.node(other).map(|node| super::edit::node_name(flow, node))
-                    })
-                    .collect();
-                if let (Some(rect), false) = (self.layout.rect(&lead.id), others.is_empty()) {
-                    let at = view.to_screen([rect.center()[0], rect.y - 18.]);
-                    labels.push(
-                        centred_at(at, pill(Some(IconName::MessageSquare), format!("talks to {}", others.join(", ")).into(), f.talk, &t))
-                            .into_any_element(),
-                    );
-                }
-            }
+
+        // Tips: a refused wire, a hovered pin, a reroute dot.
+        let local = |world: Pos| view.to_screen(world);
+        // Kept inside the canvas: the inspector covers what's right of it.
+        let wide = f32::from(self.bounds.get().size.width);
+        let fit = |place: [f32; 2], width: f32| [place[0].min(wide - width - 6.).max(4.), place[1]];
+        let mut tips: Vec<AnyElement> = Vec::new();
+        if let Some((_, _, Some(Target::Refused(hit, why)), _)) = &connecting {
+            let at = local(hit.at);
+            tips.push(
+                tip(
+                    fit([at[0] + 14., at[1] + 12.], 280.),
+                    280.,
+                    vec![("Can't connect".into(), t.red, true), (why[0].clone().into(), t.text, false), (why[1].clone().into(), t.text_secondary, false)],
+                    &t,
+                )
+                .into_any_element(),
+            );
+        } else if connecting.is_none()
+            && self.editable
+            && let Some(hit) = &self.hover_pin
+            && let Some(lines) = pin_tip(hit, doc, &self.carried)
+        {
+            let at = local(hit.at);
+            // An input's tip hangs to its left, over the wire it comes in by.
+            let place = fit(if hit.side == Side::Left { [at[0] - 280., at[1] + 18.] } else { [at[0] + 10., at[1] + 12.] }, 268.);
+            tips.push(tip(place, 268., lines.into_iter().enumerate().map(|(ix, line)| (line.into(), if ix <= 1 { t.text } else { t.text_secondary }, ix == 0)).collect(), &t).into_any_element());
+        } else if self.hover_dot && connecting.is_none() {
+            let pointer = window.mouse_position();
+            let at = self.local(pointer);
+            tips.push(
+                tip(
+                    fit([at[0] + 12., at[1] + 12.], 240.),
+                    240.,
+                    vec![("Reroute dot".into(), t.text, true), ("Double-click a wire to add one. Drag it to bend the wire.".into(), t.text_secondary, false)],
+                    &t,
+                )
+                .into_any_element(),
+            );
         }
 
         let bounds_cell = self.bounds.clone();
@@ -1305,10 +2010,9 @@ impl Render for FlowCanvas {
             self.fit_pending = true;
         }
         let fit_pending = self.fit_pending;
-        let weak = cx.weak_entity();
         let grid_f = f.clone();
         let wires_f = f.clone();
-        let danger = t.danger;
+        let danger = t.red;
         let dragging = !matches!(self.gesture, Gesture::Idle);
         let started = Instant::now();
         let base = canvas(
@@ -1319,8 +2023,6 @@ impl Render for FlowCanvas {
                     bounds_cell.set(bounds);
                     if (resized || fit_pending) && f32::from(bounds.size.width) > 1. {
                         let _ = weak.update(cx, |this, cx| {
-                            // Until the user pans or zooms, the view keeps the
-                            // whole graph in sight as the panel or the cards change size.
                             if this.view_touched {
                                 return;
                             }
@@ -1340,13 +2042,14 @@ impl Render for FlowCanvas {
             move |bounds, _, window, _| {
                 window.paint_quad(fill(bounds, grid_f.canvas_bg));
                 paint::paint_grid(bounds, &view, &grid_f, window);
+                if let Some(rect) = group {
+                    paint::paint_marquee(rect, bounds.origin, &view, &grid_f, window);
+                }
                 for wire in &wires {
                     paint::paint_wire(wire, bounds.origin, &view, &wires_f, danger, window);
                 }
-                // Moving dots on wires into running nodes.
                 let phase = (started.elapsed().as_secs_f32() * 0.6).fract();
-                for (path, ty) in &dots {
-                    let color = paint::wire_color(*ty, &wires_f);
+                for (path, color) in &dots {
                     let samples = geometry::sample(path);
                     let count = (samples.len() / 12).max(2);
                     for k in 0..count {
@@ -1355,7 +2058,7 @@ impl Render for FlowCanvas {
                         let s = view.to_screen(at);
                         let r = (2.5 * view.zoom).max(1.5);
                         let c = point(bounds.origin.x + px(s[0]), bounds.origin.y + px(s[1]));
-                        window.paint_quad(fill(Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r))), color).corner_radii(px(r)));
+                        window.paint_quad(fill(Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r))), *color).corner_radii(px(r)));
                     }
                 }
             },
@@ -1364,14 +2067,22 @@ impl Render for FlowCanvas {
         .inset_0();
 
         let top_f = f.clone();
+        let node_bg = f.node_bg;
         let top = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
                 for port in &port_shapes {
-                    paint::paint_port(port, bounds.origin, &view, &top_f, window);
+                    paint::paint_port(port, bounds.origin, &view, &top_f, node_bg, window);
                 }
-                if let Some((path, ty)) = &ghost {
-                    paint::paint_ghost(path, *ty, bounds.origin, &view, &top_f, window);
+                if let Some((path, look, refused, dashed)) = &ghost {
+                    if *refused {
+                        paint::paint_refused(path, bounds.origin, &view, danger, window);
+                    } else {
+                        paint::paint_ghost(path, *look, *dashed, bounds.origin, &view, &top_f, window);
+                    }
+                }
+                if let Some(pin) = refused_pin {
+                    paint::paint_pin_ring(pin, bounds.origin, &view, danger, window);
                 }
                 if let Some(rect) = marquee {
                     paint::paint_marquee(rect, bounds.origin, &view, &top_f, window);
@@ -1389,6 +2100,7 @@ impl Render for FlowCanvas {
                     return;
                 }
                 let moves = weak.clone();
+                let ups = moves_weak(&moves);
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
                         let _ = moves.update(cx, |this, cx| {
@@ -1400,7 +2112,6 @@ impl Render for FlowCanvas {
                         });
                     }
                 });
-                let ups = weak.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {
                         let _ = ups.update(cx, |this, cx| this.end_gesture(event.position, cx));
@@ -1412,22 +2123,83 @@ impl Render for FlowCanvas {
         .size_0();
 
         let cursor = match &self.gesture {
-            Gesture::Panning { .. } => CursorStyle::ClosedHand,
-            Gesture::Moving { .. } => CursorStyle::ClosedHand,
+            Gesture::Panning { .. } | Gesture::Moving { .. } | Gesture::CommentMove { .. } | Gesture::Dot { .. } => CursorStyle::ClosedHand,
             Gesture::Connecting { .. } => CursorStyle::Crosshair,
-            _ if self.hover_port.is_some() && self.editable => CursorStyle::Crosshair,
-            _ if self.hover_node.is_some() && self.editable => CursorStyle::PointingHand,
+            Gesture::CommentSize { .. } => CursorStyle::ResizeUpLeftDownRight,
+            _ if (self.hover_pin.is_some() || self.hover_dot) && self.editable => CursorStyle::Crosshair,
+            _ if self.hover_node.is_some() => CursorStyle::PointingHand,
             _ => CursorStyle::Arrow,
         };
 
-        let minimap = self.minimap.then(|| self.render_minimap(view, &t, cx));
+        let team = (!scope.is_empty()).then(|| {
+            let name = doc.scope_names().last().cloned().unwrap_or_default();
+            h_flex()
+                .id("flow-inside-team")
+                .absolute()
+                .left(px(OVERLAY_MARGIN))
+                .top(px(OVERLAY_MARGIN))
+                .h(px(29.))
+                .px(px(10.))
+                .gap(px(8.))
+                .rounded(px(7.))
+                .bg(with_alpha(t.blue, 0x1f))
+                .border_1()
+                .border_color(with_alpha(t.blue, 0x66))
+                .cursor_pointer()
+                .occlude()
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.doc.update(cx, |doc, cx| {
+                        doc.leave(cx);
+                    });
+                }))
+                .child(Icon::new(IconName::Bot).size(px(15.)).text_color(t.blue))
+                .child(div().text_size(px(12.5)).text_color(t.text).child(format!("Inside {name}")))
+                .child(div().text_size(px(12.)).text_color(t.text_muted).child("· Esc to go back"))
+        });
+
+        // Keyboard on the canvas (174566 "The flow editor"): what the keys
+        // do, where the legend sits.
+        let keys = (self.focus_pin.is_some() && self.editable).then(|| {
+            let kbd = |key: &'static str| {
+                div()
+                    .flex_none()
+                    .h(px(16.))
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(4.))
+                    .bg(t.veil(0x12))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(10.5))
+                    .child(key)
+            };
+            h_flex()
+                .id("flow-keys")
+                .absolute()
+                .left(px(OVERLAY_MARGIN))
+                .bottom(px(OVERLAY_MARGIN + 7.))
+                .h(px(30.))
+                .px(px(10.))
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(f.legend_bg)
+                .border_1()
+                .border_color(f.legend_border)
+                .text_size(px(11.5))
+                .text_color(t.text_muted)
+                .children(
+                    [("Tab", "next pin"), ("C", "connect"), ("Enter", "details"), ("arrows", "move node"), ("Del", "delete")]
+                        .into_iter()
+                        .flat_map(|(key, what)| [kbd(key).into_any_element(), div().child(what).into_any_element()]),
+                )
+        });
+
         div()
             .id("flow-canvas")
-            // Leaving the canvas hides the ports a hover revealed.
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                if !*hovered && (this.hover_node.is_some() || this.hover_port.is_some()) {
+                if !*hovered && (this.hover_node.is_some() || this.hover_pin.is_some()) {
                     this.hover_node = None;
-                    this.hover_port = None;
+                    this.hover_pin = None;
                     cx.notify();
                 }
             }))
@@ -1439,6 +2211,7 @@ impl Render for FlowCanvas {
             .bg(f.canvas_bg)
             .cursor(cursor)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_down))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -1483,7 +2256,7 @@ impl Render for FlowCanvas {
                 if !this.editable {
                     return;
                 }
-                if let Err(why) = this.doc.update(cx, |doc, cx| doc.make_swarm(cx)) {
+                if let Err(why) = this.doc.update(cx, |doc, cx| doc.make_swarm(true, cx)) {
                     cx.emit(CanvasEvent::Notice(why.into()));
                 }
             }))
@@ -1497,7 +2270,12 @@ impl Render for FlowCanvas {
             }))
             .on_action(cx.listener(|this, _: &FlowEnterSwarm, _, cx| {
                 let Some(node) = this.doc.read(cx).selection().single_node().cloned() else { return };
-                this.doc.update(cx, |doc, cx| doc.enter(&node, cx));
+                let team = this.doc.read(cx).node(&node).is_some_and(|node| matches!(node.kind, NodeKind::Swarm { .. }));
+                if team {
+                    this.doc.update(cx, |doc, cx| doc.enter(&node, cx));
+                } else if this.editable {
+                    cx.emit(CanvasEvent::Details { node });
+                }
             }))
             .on_action(cx.listener(|this, _: &FlowQuickAdd, window, cx| {
                 if this.editable {
@@ -1509,6 +2287,8 @@ impl Render for FlowCanvas {
             .on_action(cx.listener(|this, _: &FlowNudgeUp, _, cx| this.nudge(0., -NUDGE, cx)))
             .on_action(cx.listener(|this, _: &FlowNudgeDown, _, cx| this.nudge(0., NUDGE, cx)))
             .on_action(cx.listener(|this, _: &FlowNudgeLeftFar, _, cx| this.nudge(-NUDGE_FAR, 0., cx)))
+            .on_action(cx.listener(|this, _: &FlowNextPin, _, cx| this.step_pin(false, cx)))
+            .on_action(cx.listener(|this, _: &FlowPrevPin, _, cx| this.step_pin(true, cx)))
             .on_action(cx.listener(|this, _: &FlowNudgeRightFar, _, cx| this.nudge(NUDGE_FAR, 0., cx)))
             .on_action(cx.listener(|this, _: &FlowNudgeUpFar, _, cx| this.nudge(0., -NUDGE_FAR, cx)))
             .on_action(cx.listener(|this, _: &FlowNudgeDownFar, _, cx| this.nudge(0., NUDGE_FAR, cx)))
@@ -1517,184 +2297,146 @@ impl Render for FlowCanvas {
             .on_action(cx.listener(|this, _: &FlowZoomOut, _, cx| this.zoom_step(false, cx)))
             .on_action(cx.listener(|this, _: &FlowFrameSelection, _, cx| this.frame_selection(cx)))
             .child(base)
+            .children(comments)
             .children(cards)
             .child(top)
             .children(labels)
+            .children(tips)
             .child(drag_listeners)
-            .child(self.render_legend(&t))
-            .children(minimap)
-            .child(self.render_zoom(z, &t, cx))
+            .children(team)
+            .when(keys.is_none() && !self.replaying, |el| el.child(self.render_legend(&t)))
+            .children(keys)
+            .when(!self.replaying, |el| el.child(self.render_zoom(z, &t, cx)))
+    }
+}
+
+fn moves_weak(weak: &WeakEntity<FlowCanvas>) -> WeakEntity<FlowCanvas> {
+    weak.clone()
+}
+
+/// A hovered pin's tip (139811 "Hover a pin"): its name, its type and where
+/// it comes from or goes, what it carried last time, and what the node gets.
+fn pin_tip(hit: &Hit, doc: &FlowDoc, carried: &HashMap<WireId, String>) -> Option<Vec<String>> {
+    let graph = doc.graph();
+    let flow = doc.flow();
+    let name = |id: &NodeId| graph.node(id).map(|node| geometry::node_title(&flow.swarms, node)).unwrap_or_default();
+    match (hit.side, hit.pin) {
+        (Side::Helper, _) => Some(vec![hit.label.clone(), "Drag onto an agent to let it ask that one.".to_owned()]),
+        (Side::Left, Pin::Dot(ty)) => {
+            let wire = match &hit.wire {
+                Some(id) => graph.wire(id),
+                None => graph.wires.iter().find(|wire| wire.to == hit.port && !geometry::is_ask(wire)),
+            }?;
+            let mut lines = vec![hit.label.clone(), format!("{} · from {}", ty.word(), name(&wire.from.node))];
+            if let Some(size) = carried.get(&wire.id) {
+                lines.push(format!("Last run: {size}"));
+            }
+            if let Some(agent) = graph.node(&hit.port.node).and_then(|node| node.kind.agent())
+                && agent.no_project_files
+                && !agent.sees_conversation
+            {
+                lines.push(format!("{} gets only this and its instructions.", name(&hit.port.node)));
+            }
+            Some(lines)
+        }
+        (Side::Left, Pin::Ring(_)) => Some(vec![hit.label.clone(), "Drop any output here to give it one more input.".to_owned()]),
+        (Side::Right, Pin::Dot(ty)) => {
+            let to: Vec<String> = graph.wires.iter().filter(|wire| wire.from == hit.port).map(|wire| name(&wire.to.node)).collect();
+            let mut lines = vec![hit.label.clone()];
+            lines.push(if to.is_empty() { format!("{} · drag to see what takes it", ty.word()) } else { format!("{} · to {}", ty.word(), to.join(", ")) });
+            Some(lines)
+        }
+        _ => None,
     }
 }
 
 impl FlowCanvas {
     fn render_legend(&self, t: &Tokens) -> impl IntoElement {
         let f = &t.flow;
-        let sample = |color: Hsla, dashed: bool| -> AnyElement {
-            if dashed {
-                h_flex()
-                    .w(px(22.))
-                    .gap(px(3.))
-                    .children((0..3).map(|_| div().w(px(5.)).h(px(2.)).rounded_full().bg(color)))
-                    .into_any_element()
-            } else {
-                div().w(px(22.)).h(px(2.)).rounded_full().bg(color).into_any_element()
-            }
-        };
-        let entry = |color: Hsla, dashed: bool, label: &'static str| {
-            h_flex().gap(px(7.)).child(sample(color, dashed)).child(div().text_color(t.text_secondary).child(label))
+        let dot = |color: Hsla, label: &'static str| {
+            h_flex().gap(px(5.)).child(div().size(px(8.)).rounded_full().bg(color)).child(label)
         };
         h_flex()
             .id("flow-legend")
             .absolute()
-            .left(px(OVERLAY_MARGIN + 4.))
-            .bottom(px(OVERLAY_MARGIN))
-            .h(px(LEGEND_H - 8.))
-            .px(px(12.))
-            .gap(px(20.))
+            .left(px(OVERLAY_MARGIN))
+            .bottom(px(OVERLAY_MARGIN + 7.))
+            .h(px(27.))
+            .px(px(10.))
+            .gap(px(12.))
             .rounded(px(8.))
-            .bg(f.chrome_bg.opacity(0.92))
+            .bg(f.legend_bg)
             .border_1()
-            .border_color(t.border_strong)
-            .text_size(px(12.))
+            .border_color(f.legend_border)
+            .text_size(px(11.))
+            .text_color(t.text_secondary)
             .occlude()
-            .child(entry(f.exec, false, "runs next"))
-            .child(entry(f.delegate, false, "hands work to"))
-            .child(entry(f.data, false, "results"))
-            .child(entry(f.talk, true, "can talk"))
+            .child(h_flex().gap(px(5.)).child(div().w(px(16.)).h(px(2.)).bg(f.exec)).child("then"))
+            .child(dot(f.pin_text, "text"))
+            .child(dot(f.pin_files, "files"))
+            .child(dot(f.pin_yesno, "yes / no"))
+            .child(dot(f.pin_list, "list"))
+            .child(
+                h_flex()
+                    .gap(px(5.))
+                    .child(h_flex().gap(px(5.)).children((0..3).map(|_| div().w(px(4.)).h(px(2.)).bg(f.ask))))
+                    .child("can ask"),
+            )
     }
 
     fn render_zoom(&self, zoom: f32, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let f = &t.flow;
         let hover = t.hover_bg;
-        let button = |id: &'static str, icon: IconName| {
+        let button = |id: &'static str, icon: IconName, size: f32| {
             div()
                 .id(id)
-                .size(px(24.))
+                .size(px(22.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(5.))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .child(Icon::new(icon).size(px(14.)).text_color(t.text_secondary))
+                .child(Icon::new(icon).size(px(size)).text_color(t.text_secondary))
         };
         h_flex()
             .id("flow-zoom")
             .absolute()
-            .right(px(OVERLAY_MARGIN + 4.))
-            .bottom(px(OVERLAY_MARGIN))
-            .h(px(LEGEND_H - 8.))
+            .right(px(OVERLAY_MARGIN + 18.))
+            .bottom(px(OVERLAY_MARGIN + 4.))
+            .h(px(30.))
             .px(px(4.))
             .gap(px(2.))
             .rounded(px(8.))
-            .bg(f.chrome_bg.opacity(0.92))
+            .bg(f.legend_bg)
             .border_1()
-            .border_color(t.border_strong)
+            .border_color(f.legend_border)
             .occlude()
             .child(
-                button("flow-zoom-map", IconName::Map)
-                    .when(self.minimap, |b| b.bg(t.hover_bg))
-                    .tooltip(|window, cx| Tooltip::new("Minimap").build(window, cx))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.minimap = !this.minimap;
-                        cx.notify();
-                    })),
-            )
-            .child(div().w(px(1.)).h(px(14.)).bg(t.border))
-            .child(
-                button("flow-zoom-out", IconName::Minus)
+                button("flow-zoom-out", IconName::Minus, 16.)
                     .tooltip(|window, cx| Tooltip::new("Zoom out").build(window, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_step(false, cx))),
             )
             .child(
                 div()
                     .id("flow-zoom-reset")
-                    .w(px(48.))
-                    .text_center()
-                    .font_family(t.mono_font.clone())
-                    .text_size(px(12.))
+                    .px(px(6.))
+                    .text_size(px(11.5))
                     .text_color(t.text_secondary)
                     .cursor_pointer()
-                    .tooltip(|window, cx| Tooltip::new(concat!("Zoom to 100% · ", crate::actions::secondary_name!(), "+0 fits")).build(window, cx))
+                    .tooltip(|window, cx| Tooltip::new("Zoom to 100%").build(window, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_to(1., cx)))
                     .child(format!("{}%", (zoom * 100.).round())),
             )
             .child(
-                button("flow-zoom-in", IconName::Plus)
+                button("flow-zoom-in", IconName::Plus, 15.)
                     .tooltip(|window, cx| Tooltip::new("Zoom in").build(window, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.zoom_step(true, cx))),
             )
-    }
-
-    fn render_minimap(&self, view: Viewport, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let f = t.flow.clone();
-        let Some(world) = self.layout.bounds() else { return div().into_any_element() };
-        let scale = minimap_scale(world);
-        let rects: Vec<(Rect, Hsla)> = self
-            .layout
-            .cards
-            .iter()
-            .map(|(node, card)| {
-                let (head, _) = node_card::group_colors(geometry::group(&node.kind), t);
-                (geometry::node_rect(node, card), head)
-            })
-            .collect();
-        let visible = view.visible(self.view_size());
-        let selection = f.selection;
-        div()
-            .id("flow-minimap")
-            .absolute()
-            .right(px(OVERLAY_MARGIN + 4.))
-            .bottom(px(OVERLAY_MARGIN + LEGEND_H + 8.))
-            .w(px(MINIMAP_W))
-            .h(px(MINIMAP_H))
-            .rounded(px(8.))
-            .bg(f.chrome_bg.opacity(0.92))
-            .border_1()
-            .border_color(t.border_strong)
-            .overflow_hidden()
-            .occlude()
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.gesture = Gesture::Minimap;
-                    this.minimap_jump(event.position, cx);
-                    cx.stop_propagation();
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if matches!(this.gesture, Gesture::Minimap) && event.pressed_button == Some(MouseButton::Left) {
-                    this.minimap_jump(event.position, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.gesture = Gesture::Idle;
-                    cx.notify();
-                }),
-            )
             .child(
-                canvas(
-                    |_, _, _| {},
-                    move |bounds, _, window, _| {
-                        let map = |p: Pos| {
-                            point(bounds.origin.x + px(6. + (p[0] - world.x) * scale), bounds.origin.y + px(6. + (p[1] - world.y) * scale))
-                        };
-                        for (rect, color) in &rects {
-                            let b = Bounds::from_corners(map([rect.x, rect.y]), map([rect.right(), rect.bottom()]));
-                            window.paint_quad(fill(b, *color).corner_radii(px(2.)));
-                        }
-                        let a = map([visible.x, visible.y]);
-                        let b = map([visible.right(), visible.bottom()]);
-                        let shown = Bounds::from_corners(a, b).intersect(&bounds);
-                        window.paint_quad(quad(shown, px(2.), selection.opacity(0.08), px(1.), selection, BorderStyle::Solid));
-                    },
-                )
-                .size_full(),
+                button("flow-zoom-fit", IconName::Maximize2, 17.)
+                    .tooltip(|window, cx| Tooltip::new("Fit the flow").build(window, cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx))),
             )
-            .into_any_element()
     }
 }

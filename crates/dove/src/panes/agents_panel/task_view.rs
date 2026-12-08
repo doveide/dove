@@ -44,7 +44,7 @@ use super::{
 use crate::{
     agents::{AgentSession, AgentSessionEvent},
     changes::edits::{FileChanges, apply_undo, turn_changes, undo_plan},
-    kit::{Btn, Menu, MenuEvent, MenuItem, menu_overlay, ring},
+    kit::{Btn, Control as _, Menu, MenuEvent, MenuItem, menu_overlay, ring},
     panes::{
         PaneDeps,
         agent::{
@@ -53,7 +53,7 @@ use crate::{
         },
     },
     project::NoticeLevel as Level,
-    tasks::{self, Permission},
+    tasks,
     theme::{Tokens, tokens, with_alpha},
     workspace::notify,
 };
@@ -419,7 +419,9 @@ impl TaskView {
             chat::build(&Inputs {
                 items: shown_session.items(),
                 times: shown_session.times(),
-                working: turn_runs(shown_session),
+                // Waiting on you (a request, a guard's pause), it isn't
+                // writing anything: its card shows, not the skeleton.
+                working: turn_runs(shown_session) && !shown_session.needs_you(),
                 task,
                 agents,
                 context: session.usage().context_used.unwrap_or(0.),
@@ -534,16 +536,9 @@ impl TaskView {
                 }
             }
             ComposerEvent::Stop => self.session.update(cx, |session, cx| session.cancel(cx)),
-            ComposerEvent::PermissionPicked(permission) => {
-                tasks::set_permission(&self.session, *permission, cx);
-                if *permission == Permission::AlwaysAllow {
-                    // Always allow answers what already waits.
-                    let pending: Vec<Arc<str>> = self.session.read(cx).approvals().map(|approval| approval.id.clone()).collect();
-                    for id in pending {
-                        tasks::answer(&self.session, &id, tasks::Answer::Allow, cx);
-                    }
-                }
-            }
+            // The runtime lets a call waiting on the task run once Always
+            // allow allows it; a guard's pause or a question still waits.
+            ComposerEvent::PermissionPicked(permission) => tasks::set_permission(&self.session, *permission, cx),
             ComposerEvent::AddContext => self.open_context_menu(window, cx),
             ComposerEvent::ContextDetails => {
                 self.context_card = !self.context_card;
@@ -763,6 +758,8 @@ impl TaskView {
         let option = |id: &'static str, label: &'static str, selected: bool, detail: Option<String>, undo: bool| {
             h_flex()
                 .id(id)
+                .control(accesskit::Role::RadioButton, match &detail { Some(detail) => format!("{label}, {detail}"), None => label.to_owned() }, t)
+                .aria_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False })
                 .w_full()
                 .gap(px(8.))
                 .py(px(6.))
@@ -816,7 +813,7 @@ impl TaskView {
                     .py(px(6.))
                     .px(px(8.))
                     .rounded(px(7.))
-                    .bg(gpui_kit::black().opacity(0.2))
+                    .bg(t.shade(0x33))
                     .child(ring(14., 1.75, used, t.text, t))
                     .child(div().text_size(px(12.)).text_color(t.text_secondary).child("Context"))
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(SharedString::from(format!("{}%", (used * 100.).round() as u32))))
@@ -1271,6 +1268,7 @@ impl TaskView {
                 .child(
                     div()
                         .id("task-ready-review")
+                        .control(accesskit::Role::Button, "Review", t)
                         .flex_none()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
@@ -1285,7 +1283,7 @@ impl TaskView {
     }
 
     /// Requests no plan step holds: the lead's own, a question.
-    fn render_loose_requests(&self, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_loose_requests(&self, keyboard: bool, t: &Tokens, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let session = self.session.read(cx);
         let held: Vec<Arc<str>> = session
             .subagents()
@@ -1293,7 +1291,7 @@ impl TaskView {
             .filter_map(|agent| super::plan::approval_of(session.approvals(), agent).map(|approval| approval.id.clone()))
             .collect();
         let loose: Vec<dove_agents::Approval> = session.approvals().filter(|approval| !held.contains(&approval.id)).cloned().collect();
-        loose.iter().map(|approval| div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, t, cx)).into_any_element()).collect()
+        loose.iter().map(|approval| div().w_full().px(px(14.)).pb(px(10.)).child(self.render_request(approval, true, keyboard, t, cx)).into_any_element()).collect()
     }
 }
 
@@ -1388,7 +1386,7 @@ fn model_label(model: Option<&str>, cx: &App) -> Option<(SharedString, Option<&'
 }
 
 /// "anthropic/claude-opus-5-5" as "Opus 5.5".
-fn pretty_model(model: &str) -> String {
+pub(crate) fn pretty_model(model: &str) -> String {
     let id = model.rsplit('/').next().unwrap_or(model);
     let id = id.strip_prefix("claude-").unwrap_or(id);
     let mut words: Vec<String> = Vec::new();
@@ -1584,13 +1582,14 @@ impl Render for TaskView {
             .size_full()
         };
         let ready = self.render_ready(&t, cx);
-        let loose = if self.agent.is_none() { self.render_loose_requests(&t, cx) } else { Vec::new() };
+        let loose = if self.agent.is_none() { self.render_loose_requests(window.last_input_was_keyboard(), &t, cx) } else { Vec::new() };
         // Not while a rewind waits on you: its card is what to look at.
         let latest = (self.scrolled_up() && self.rewind.is_none()).then(|| {
             let list = self.list.clone();
             div().absolute().bottom(px(8.)).left_0().right_0().flex().justify_center().child(
                 h_flex()
                     .id("chat-latest")
+                    .control(accesskit::Role::Button, "Jump to the latest", &t)
                     .gap(px(5.))
                     .py(px(4.))
                     .px(px(10.))
@@ -1616,7 +1615,12 @@ impl Render for TaskView {
                 cx.notify();
             }))
         });
-        let _ = window;
+        // A flow task: its flow, its steps and what the flow asks you (flow_runs).
+        let flow = if self.agent.is_none() { crate::flow_runs::task::section(&self.session, window, cx) } else { None };
+        // A task on no flow of its own that paused (sheet 151912's cards).
+        let paused = if self.agent.is_none() && flow.is_none() { crate::flow_runs::task::loose(&self.session, window, cx) } else { None };
+        // Its steps say what each agent does: no plan card under them.
+        let pinned = pinned.filter(|_| flow.is_none());
         let takes_drops = self.host != Host::Transcript;
         v_flex()
             .id("task-view")
@@ -1633,6 +1637,8 @@ impl Render for TaskView {
                     });
                 }))
             })
+            .children(flow)
+            .children(paused)
             .children(pinned)
             .children(ready)
             .child(div().relative().flex_1().min_h_0().w_full().child(chat).child(watch).child(chat_scrollbar(&self.list, &t)).children(latest))

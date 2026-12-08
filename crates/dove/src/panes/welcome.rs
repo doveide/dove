@@ -1,5 +1,6 @@
 //! The welcome screen: the centre of the default layout when the project
-//! has no starter file.
+//! has no starter file. While a big project is read it says what already
+//! works, as the empty editor does (147295's "Opening a big project").
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
@@ -12,23 +13,53 @@ use gpui_kit::*;
 
 use crate::{
     actions::{CommandPalette, FileFinder, NewTerminal, OpenFolder},
-
     panes::{PaneDeps, home_relative},
-    theme::tokens,
+    project::Project,
+    theme::{Tokens, tokens},
 };
+
+/// From how many files a project still being read says what already works.
+const BIG_PROJECT: usize = 5_000;
+
+/// Whether `project` is big and still being read.
+pub fn reading_big(project: &Project) -> bool {
+    let (read, last) = project.index_progress();
+    project.is_indexing() && read.max(last.unwrap_or(0)) >= BIG_PROJECT
+}
+
+/// "You can open and edit files now.", and what already works.
+pub fn reading_note(t: &Tokens) -> Div {
+    v_flex()
+        .items_center()
+        .gap(px(10.))
+        .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("You can open and edit files now."))
+        .child(
+            div()
+                .w(px(300.))
+                .text_center()
+                .text_size(px(12.5))
+                .line_height(px(18.))
+                .text_color(t.text_muted)
+                .child("Search and Ask AI already work on what's been read, and get more complete as Dove finishes."),
+        )
+}
 
 pub const PANEL_NAME: &str = "dove.welcome";
 
 pub struct WelcomePanel {
     deps: PaneDeps,
     focus_handle: FocusHandle,
+    /// Re-render as the project is read (the reading note comes and goes).
+    _project: Subscription,
 }
 
 impl WelcomePanel {
     pub fn new(deps: PaneDeps, cx: &mut Context<Self>) -> Self {
+        let _project = cx.observe(&deps.project, |_, _, cx| cx.notify());
         Self {
             deps,
             focus_handle: cx.focus_handle(),
+            _project,
         }
     }
 }
@@ -81,14 +112,13 @@ fn action_button(id: &'static str, icon: IconName, label: &'static str, action: 
 impl Render for WelcomePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let root = home_relative(self.deps.project.read(cx).root());
-        v_flex()
-            .id("dove-welcome")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap(px(20.))
+        let project = self.deps.project.read(cx);
+        let base = v_flex().id("dove-welcome").track_focus(&self.focus_handle).size_full().items_center().justify_center();
+        if reading_big(project) {
+            return base.pb(px(30.)).child(reading_note(&t));
+        }
+        let root = home_relative(project.root());
+        base.gap(px(20.))
             .child(img(t.brand_logo).h(px(150.)).w(px(122.)))
             .child(
                 div()

@@ -103,7 +103,8 @@ fn hero(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
     let state = updates::state(cx);
     let (icon, line) = update_line(&state, &t);
     let newer = matches!(state, UpdateState::Newer { .. });
-    let mark = if t.dark { "brand/dove-mark-ink.png" } else { "brand/dove-mark-cream.png" };
+    // Ink on the light mark tile (`t.mark_bg`) in both themes.
+    let mark = "brand/dove-mark-ink.png";
     div()
         .flex()
         .items_center()

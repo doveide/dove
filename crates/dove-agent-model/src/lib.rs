@@ -321,6 +321,83 @@ pub struct Approval {
     /// The tool call this approval is about, when there is one.
     pub tool: Option<ItemId>,
     pub options: Vec<ApprovalOption>,
+    /// What the call asking permission would do, for its card; `None` for
+    /// a question, a guard's pause or a budget's offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<Box<PermissionRequest>>,
+}
+
+/// A call asking permission, read for its card: the kind of action, what
+/// it names, why (the agent's own words), and what it would change.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PermissionRequest {
+    pub kind: RequestKind,
+    /// The command line, `GET <url>`, the path or the tool it names.
+    pub subject: String,
+    /// Why, in the agent's own words: what it wrote just before the call.
+    pub why: Option<String>,
+    /// What it would do, one line each.
+    pub facts: Vec<RequestFact>,
+    /// The lines an edit adds (`+ `) and removes (`- `).
+    pub diff: Vec<String>,
+    /// The files a delete removes, as the project names them.
+    pub files: Vec<String>,
+    /// What a push sends.
+    pub push: Option<PushInfo>,
+    /// The same command made safer, which the user may allow instead (an
+    /// install without its scripts).
+    pub safer: Option<String>,
+    /// The name of the project the call works in ("dove").
+    pub project: Option<String>,
+}
+
+/// The kinds of action a permission card tells apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum RequestKind {
+    #[default]
+    Other,
+    Run,
+    /// A command that installs packages (runs code from the internet).
+    Install,
+    Edit,
+    /// An edit to a file outside the project.
+    EditOutside,
+    Delete,
+    Internet,
+    /// A push or publish: always asks.
+    Push,
+    Mcp,
+    /// Driving the mouse and keyboard.
+    Computer,
+}
+
+/// One thing a call would do, and the mark it is shown with.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RequestFact {
+    pub mark: FactMark,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum FactMark {
+    Check,
+    Clock,
+    Offline,
+    Online,
+    Lock,
+    Warn,
+    Download,
+    Undo,
+    Eye,
+}
+
+/// What a push sends: `feat/x → origin`, `3 commits · 4 files · +38 −11`,
+/// and the pull request it opens.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PushInfo {
+    pub target: String,
+    pub stats: Option<String>,
+    pub pull_request: Option<String>,
 }
 
 impl Approval {

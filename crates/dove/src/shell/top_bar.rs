@@ -24,7 +24,7 @@ use crate::{
     actions::{CommandPalette, OpenSettings, ShowAgentsView, ShowBranches, ShowChangesView, ShowCodeView, ShowRunView},
     app_menu, lean, motion,
     chrome::top_strip::{caption_buttons, leading_inset, window_moves},
-    kit::{self, Segmented, Tone},
+    kit::{self, Control as _, Segmented, Tone},
     projects::ProjectSwitcher,
     shell::popups::{Anchors, Popup, ShellPopups, Slot, probe},
     theme::{Tokens, tokens, with_alpha},
@@ -33,8 +33,8 @@ use crate::{
 /// The bar's height and the space between its parts.
 pub const HEIGHT: Pixels = px(44.);
 const GAP: Pixels = px(10.);
-/// The command field's width.
-const FIELD_WIDTH: Pixels = px(420.);
+/// The command field's width (376 since the bell came in).
+const FIELD_WIDTH: Pixels = px(376.);
 const FIELD_PLACEHOLDER: &str = "Search files, run a command, or ask AI";
 
 /// The four views the bar switches between.
@@ -110,6 +110,9 @@ pub struct TopBarInfo {
     pub open: Option<Popup>,
     /// The Settings page is shown: the gear stays lifted.
     pub settings_page: bool,
+    /// No project to show them yet (the first launch, the start screen):
+    /// the four views are dimmed and can't be picked.
+    pub views_off: bool,
 }
 
 #[derive(IntoElement)]
@@ -123,15 +126,9 @@ impl TopBar {
     }
 }
 
-/// The mark is ink on a light tile in the dark theme, and the other way
-/// round in the light one.
-fn tile_mark(t: &Tokens) -> &'static str {
-    if t.dark {
-        "brand/dove-mark-ink.png"
-    } else {
-        "brand/dove-mark-cream.png"
-    }
-}
+/// The mark is ink on a light tile (`t.mark_bg`) in both themes, as the
+/// light frames draw it too (169979).
+const TILE_MARK: &str = "brand/dove-mark-ink.png";
 
 /// The dove mark: a 20px tile, the button for dove's menu.
 fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -156,6 +153,7 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
                 .size(px(20.))
                 .p_0()
                 .tooltip("Menu")
+                .accessibility_label("Dove menu")
                 .child(
                     div()
                         .flex()
@@ -164,7 +162,7 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
                         .size(px(20.))
                         .rounded(px(6.))
                         .bg(t.mark_bg)
-                        .child(img(tile_mark(t)).w(px(14.)).h(px(13.2))),
+                        .child(img(TILE_MARK).w(px(14.)).h(px(13.2))),
                 )
                 .dropdown_menu(move |menu, window, cx| {
                     let focused = before.read(cx).clone();
@@ -178,10 +176,14 @@ fn mark(t: &Tokens, window: &mut Window, cx: &mut App) -> impl IntoElement {
         )
 }
 
-/// The project chip: its tile, name and a chevron; it opens the project
-/// picker (lighter while it is open).
-fn project_chip(name: SharedString, letter: SharedString, color: Hsla, open: bool, slot: Slot, t: &Tokens) -> impl IntoElement {
+/// The project chip: its tile, name and a chevron ("No project" without
+/// one); it opens the project picker (lighter while it is open).
+fn project_chip(project: Option<(SharedString, SharedString, Hsla)>, open: bool, slot: Slot, t: &Tokens) -> impl IntoElement {
     let hover = t.veil(0x14);
+    let name = match &project {
+        Some((name, _, _)) => format!("Project: {name}"),
+        None => "No project".to_string(),
+    };
     div()
         .id("top-bar-project")
         .relative()
@@ -199,20 +201,29 @@ fn project_chip(name: SharedString, letter: SharedString, color: Hsla, open: boo
         .when(!open, |this| this.hover(move |this| this.bg(hover)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ProjectSwitcher), cx))
+        .control(accesskit::Role::Button, name, t)
+        .aria_expanded(open)
         .when(!open, |this| {
             this.managed_tooltip(|window, cx| Tooltip::new("Switch project").action(&ProjectSwitcher, None).build(window, cx))
         })
         .child(probe(slot))
-        .child(kit::avatar(letter, color, 20.).rounded(px(5.)).text_size(px(10.5)))
-        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name))
+        .map(|this| match project {
+            Some((name, letter, color)) => this
+                .child(kit::avatar(letter, color, 20.).rounded(px(5.)).text_size(px(10.5)))
+                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name)),
+            None => this.child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child("No project")),
+        })
         .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
 }
 
 /// The command field: Ctrl K's home. While the palette is open its input
-/// sits here.
-fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, slot: Slot, t: &Tokens) -> impl IntoElement {
+/// sits here. A narrow window (`crate::narrow`) shortens it to its icon and
+/// keys (`compact`), then to a search button (`button`); open, it takes
+/// its full width again.
+fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, compact: bool, button: bool, slot: Slot, t: &Tokens) -> impl IntoElement {
     let open = input.is_some();
     let hover = t.veil(0x12);
+    let (compact, button) = (compact && !open, button && !open);
     kit::field(t)
         .id("top-bar-field")
         .relative()
@@ -221,17 +232,25 @@ fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, slot: Sl
         // then from the branch chip.
         .flex_shrink(100.)
         .min_w(px(32.))
-        .w(FIELD_WIDTH)
+        .map(|this| {
+            if button {
+                this.flex_none().w(px(30.)).justify_center().px_0()
+            } else if compact {
+                this.flex_none().h(px(28.)).px(px(9.)).gap(px(6.))
+            } else {
+                this.w(FIELD_WIDTH).h(px(30.)).pl(px(11.)).pr(px(6.))
+            }
+        })
+        .when(button, |this| this.h(px(30.)))
         .overflow_hidden()
-        .h(px(30.))
-        .pl(px(11.))
-        .pr(px(6.))
         .when(open, |this| this.bg(t.shade(0x40)).border_color(with_alpha(t.blue, 0xe5)))
         .when(!open, |this| {
             this.cursor_text()
                 .hover(move |this| this.bg(hover))
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(CommandPalette), cx))
+                .control(accesskit::Role::Button, FIELD_PLACEHOLDER, t)
         })
+        .when_some(keys.clone().filter(|_| !open), |this, keys| this.aria_keyshortcuts(keys))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(probe(slot))
         .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
@@ -247,18 +266,20 @@ fn command_field(input: Option<AnyElement>, keys: Option<SharedString>, slot: Sl
                 .items_center()
                 .gap_x(px(9.))
                 .overflow_hidden()
-                .child(match input {
-                    Some(input) => div().flex_1().min_w_0().child(input),
-                    None => div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.5))
-                        .text_color(t.text_muted)
-                        .child(FIELD_PLACEHOLDER),
+                .when(!compact && !button, |this| {
+                    this.child(match input {
+                        Some(input) => div().flex_1().min_w_0().child(input),
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(t.text_muted)
+                            .child(FIELD_PLACEHOLDER),
+                    })
                 })
                 // The design's key chips print in the secondary ink.
-                .when_some(keys, |this, keys| this.child(kit::kbd(keys, t).text_color(t.text_secondary))),
+                .when_some(keys.filter(|_| !button), |this, keys| this.child(kit::kbd(keys, t).text_color(t.text_secondary))),
         )
 }
 
@@ -285,6 +306,7 @@ fn branch_chip(branch: SharedString, slot: Slot, t: &Tokens) -> impl IntoElement
         .hover(move |this| this.bg(hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowBranches), cx))
+        .control(accesskit::Role::Button, format!("Branch: {branch}"), t)
         .child(probe(slot))
         .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_secondary))
         .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_secondary).child(branch))
@@ -316,6 +338,77 @@ impl Spin {
         let to = if self.hovered { SPIN_DEGREES } else { 0. };
         self.since.map_or(to, |since| spin_angle(self.from, to, since.elapsed(), duration))
     }
+}
+
+/// The bell: it opens the notifications ([`crate::notify::centre`]). A
+/// yellow count says how many things need you; a blue dot that others are
+/// unread. Paused, it says so ("Paused for 1 hour").
+fn bell_button(popups: WeakEntity<ShellPopups>, open: bool, slot: Slot, t: &Tokens, cx: &App) -> impl IntoElement {
+    let lifted = t.veil(0x1f);
+    let needs = crate::notify::needs_count(cx);
+    let unread = crate::notify::unread_count(cx);
+    let now = chrono::Local::now();
+    let paused = crate::notify::paused_until(now).map(|until| crate::notify::pause_label(until, now));
+    let paused_chip = paused.is_some();
+    let mut name = "Notifications".to_string();
+    if needs > 0 {
+        name.push_str(&format!(", {needs} need you"));
+    } else if unread > 0 {
+        name.push_str(&format!(", {unread} unread"));
+    }
+    if let Some(paused) = &paused {
+        name.push_str(&format!(", {paused}"));
+    }
+    div()
+        .id("top-bar-bell")
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .map(|this| match &paused {
+            Some(_) => this.h(px(24.)).pl(px(8.)).pr(px(9.)).bg(lifted),
+            None => this.size(px(30.)).when(open, |this| this.bg(lifted)),
+        })
+        .hover(move |this| this.bg(lifted))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .control(accesskit::Role::Button, name, t)
+        .aria_expanded(open)
+        .on_click(move |_, window, cx| {
+            let _ = popups.update(cx, |popups, cx| popups.toggle(Popup::Notifications, window, cx));
+        })
+        .when(!open, |this| this.managed_tooltip_at(Placement::Bottom, |window, cx| Tooltip::new("Notifications").build(window, cx)))
+        .child(probe(slot))
+        .child(Icon::new(if paused.is_some() { IconName::BellOff } else { IconName::Bell }).size(px(16.)).text_color(t.text_secondary))
+        .when_some(paused, |this, label| this.child(div().text_size(px(11.5)).text_color(t.text_muted).child(label)))
+        .when(needs > 0, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(-2.))
+                    .left(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(14.))
+                    .min_w(px(16.))
+                    .px(px(4.))
+                    .rounded(px(7.))
+                    .bg(t.yellow)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.chrome_bg)
+                    .child(if needs > 9 { "9+".to_string() } else { needs.to_string() }),
+            )
+        })
+        .when(needs == 0 && unread > 0, |this| {
+            // On the bell itself, also when the chip says it's paused.
+            let dot = div().absolute().size(px(7.)).rounded_full().bg(t.blue);
+            this.child(if paused_chip { dot.top(px(2.)).left(px(19.)) } else { dot.top(px(5.)).right(px(5.)) })
+        })
 }
 
 /// The settings gear: it opens the quick settings popover. Hovered, it
@@ -353,6 +446,8 @@ fn settings_button(
         .rounded(px(7.))
         .cursor_pointer()
         .when(open || page, |this| this.bg(lifted))
+        .control(accesskit::Role::Button, "Quick settings", t)
+        .aria_expanded(open)
         .hover(move |this| this.bg(lifted))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
@@ -405,13 +500,23 @@ fn settings_button(
 impl RenderOnce for TopBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
-        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open, settings_page } = self.info;
+        let TopBarInfo { project, view, needs_you, changes, branch, input, field_bounds, popups, anchors, open, settings_page, views_off } = self.info;
+        // A narrow window (`crate::narrow`): the Agents tag is its count, the
+        // tabs then lose their labels, the field shrinks and the branch
+        // chip leaves.
+        let fit = crate::narrow::Fit::of(window);
         let selected = view.and_then(|view| ViewTab::ALL.iter().position(|tab| *tab == view));
-        let views = ViewTab::ALL.iter().fold(Segmented::new("top-bar-views").large(), |control, tab| {
+        let views = ViewTab::ALL.iter().fold(Segmented::new("top-bar-views").large().name("Views"), |control, tab| {
             let trailing = match tab {
                 ViewTab::Agents if needs_you > 0 => Some(
                     kit::tag(
-                        if needs_you == 1 { "1 needs you".to_string() } else { format!("{needs_you} need you") },
+                        if fit.compact_bar {
+                            needs_you.to_string()
+                        } else if needs_you == 1 {
+                            "1 needs you".to_string()
+                        } else {
+                            format!("{needs_you} need you")
+                        },
                         Tone::Needs,
                         &t,
                     )
@@ -420,7 +525,8 @@ impl RenderOnce for TopBar {
                 ViewTab::Changes if changes > 0 => Some(kit::count(changes.to_string(), &t).into_any_element()),
                 _ => None,
             };
-            control.item_with(tab.label(), Some(tab.icon()), trailing, None).icon_size(tab.icon_size())
+            let (label, tooltip) = if fit.icon_tabs { ("", Some(SharedString::from(tab.label()))) } else { (tab.label(), None) };
+            control.item_with(label, Some(tab.icon()), trailing, tooltip).icon_size(tab.icon_size())
         });
         let views = views.selected(selected).on_select(|ix, window, cx| {
             window.dispatch_action(ViewTab::ALL[ix].action(), cx);
@@ -448,15 +554,21 @@ impl RenderOnce for TopBar {
                     this.on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
                 })
                 .child(mark(&t, window, cx))
-                .when_some(project, |this, (name, letter, color)| {
-                    this.child(project_chip(name, letter, color, open == Some(Popup::ProjectPicker), anchors.project.clone(), &t))
-                        .child(kit::vertical_divider(18., &t))
-                        .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(views))
-                })
+                .child(project_chip(project, open == Some(Popup::ProjectPicker), anchors.project.clone(), &t))
+                .child(kit::vertical_divider(18., &t))
+                .child(
+                    div()
+                        .relative()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(views_off, |this| this.opacity(0.3))
+                        .child(views)
+                        .when(views_off, |this| this.child(div().absolute().inset_0().occlude())),
+                )
                 .child(div().flex_1().min_w(px(0.)))
-                .child(command_field(input, crate::palette::keys_for(&CommandPalette, cx), field_bounds, &t))
+                .child(command_field(input, crate::palette::keys_for(&CommandPalette, cx), fit.short_field, fit.icon_tabs, field_bounds, &t))
                 .child(div().flex_1().min_w(px(0.)))
-                .when_some(branch, |this, branch| this.child(branch_chip(branch, anchors.branch.clone(), &t)))
+                .when_some(branch.filter(|_| !fit.compact_bar), |this, branch| this.child(branch_chip(branch, anchors.branch.clone(), &t)))
+                .child(bell_button(popups.clone(), open == Some(Popup::Notifications), anchors.bell.clone(), &t, cx))
                 .child(settings_button(popups, open == Some(Popup::Settings), settings_page, anchors.settings.clone(), &t, window, cx))
                 .when(captions.is_none(), |this| this.pr(px(14.))),
         )

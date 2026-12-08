@@ -15,12 +15,12 @@ pub mod budget;
 pub mod dialog;
 pub mod embedded;
 pub mod mcp;
+pub mod mcp_share;
 pub mod models;
 pub mod picker;
 pub mod providers;
 pub mod queue;
 pub mod sheet;
-pub mod telling;
 pub mod ui;
 
 use std::{path::Path, sync::Arc};
@@ -33,7 +33,7 @@ use crate::{
     tasks,
 };
 
-pub use budget::{BudgetAction, budget, budget_action, budget_reached, month_spend, refresh_spend};
+pub use budget::{BudgetAction, budget_action, budget_reached, refresh_spend};
 
 /// Registry ids.
 pub mod ids {
@@ -41,8 +41,6 @@ pub mod ids {
     pub const EFFORT: &str = "ai.effort";
     pub const NEVER_SEND: &str = "ai.never_send";
     pub const FILE_LIST: &str = "ai.send_file_list";
-    pub const BUDGET: &str = "ai.budget";
-    pub const BUDGET_REACHED: &str = "ai.budget_reached";
     /// Per provider, a monthly budget of its own ("Budget for OpenRouter").
     pub const PROVIDER_BUDGETS: &str = "ai.provider_budgets";
     pub const ALLOW_EDIT: &str = "agents.allow.edit";
@@ -70,8 +68,6 @@ pub mod ids {
     /// "Warn me when context reaches", in percent.
     pub const CONTEXT_WARNING: &str = "agents.context_warning";
     pub const TASKS_AT_ONCE: &str = "agents.tasks_at_once";
-    pub const NOTIFY_NEEDS: &str = "agents.tell.needs_you";
-    pub const NOTIFY_READY: &str = "agents.tell.ready";
     /// Reopened tasks that were cut off go on by themselves.
     pub const RESUME: &str = "agents.resume_interrupted";
 }
@@ -204,7 +200,6 @@ pub fn init(cx: &mut App) {
         return;
     }
     cx.set_global(Started);
-    telling::init(cx);
     let Some(dir) = dove_agents::native::agent_dir() else { return };
     let config = read_config(&dir);
     for synced in SYNCED {

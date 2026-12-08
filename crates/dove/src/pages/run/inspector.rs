@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     agents::AgentSession,
-    kit::{Btn, MenuItem, Role},
+    kit::{Btn, Control as _, MenuItem, Role},
     panes::debug::{
         self as debugger,
         condition::{ConditionEditor, ConditionEvent},
@@ -98,6 +98,7 @@ impl RunPage {
             .child(
                 h_flex()
                     .id("inspector-explain")
+                    .control(accesskit::Role::Button, "Explain this state", t)
                     .gap(px(5.))
                     .cursor_pointer()
                     .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
@@ -123,6 +124,7 @@ impl RunPage {
         // Watch.
         let add = div()
             .id("watch-add")
+            .control(accesskit::Role::Button, "Add a watch", t)
             .text_size(px(11.5))
             .text_color(t.blue)
             .cursor_pointer()
@@ -168,6 +170,8 @@ impl RunPage {
         let open = !self.closed_sections.contains(&section);
         h_flex()
             .id(("inspector-section", section as usize))
+            .control(accesskit::Role::Button, label.clone(), t)
+            .aria_expanded(open)
             .w_full()
             .pt(px(12.))
             .px(px(14.))
@@ -200,6 +204,8 @@ impl RunPage {
             let header = row.clone();
             return h_flex()
                 .id(("var-scope", ix))
+                .control(accesskit::Role::TreeItem, row.name.clone(), t)
+                .aria_expanded(row.expanded)
                 .w_full()
                 .h(px(24.))
                 .pl(px(14.))
@@ -248,6 +254,9 @@ impl RunPage {
         let _ = window;
         h_flex()
             .id(id)
+            .control(accesskit::Role::TreeItem, format!("{} = {}", row.name, row.value), t)
+            .aria_selected(selected)
+            .when(expandable, |this| this.aria_expanded(row.expanded))
             .w_full()
             .h(px(24.))
             .pl(px(14. + INDENT * row.depth as f32))
@@ -378,6 +387,8 @@ impl RunPage {
             let chosen = expression.clone();
             h_flex()
                 .id(("watch-suggestion", ix))
+                .control(accesskit::Role::ListItem, expression.clone(), t)
+                .aria_selected(ix == 0)
                 .w_full()
                 .h(px(24.))
                 .px(px(8.))
@@ -444,11 +455,14 @@ impl RunPage {
                 .hover(|style| style.bg(t.veil(0x0a)))
                 .text_size(px(11.5))
                 .text_color(t.text_faint)
-                .child(match (start >= below_main, count) {
-                    (true, 1) => "1 runtime frame".to_owned(),
-                    (true, _) => format!("{count} runtime frames"),
-                    (false, 1) => "1 frame without source".to_owned(),
-                    (false, _) => format!("{count} frames without source"),
+                .map(|this| {
+                    let text = match (start >= below_main, count) {
+                        (true, 1) => "1 runtime frame".to_owned(),
+                        (true, _) => format!("{count} runtime frames"),
+                        (false, 1) => "1 frame without source".to_owned(),
+                        (false, _) => format!("{count} frames without source"),
+                    };
+                    this.control(accesskit::Role::Button, format!("Show {text}"), t).child(text)
                 })
                 .managed_tooltip(|window, cx| Tooltip::new("Show them").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -473,6 +487,8 @@ impl RunPage {
             let name: SharedString = if ix == 0 || yours { short_frame(&frame.name).into() } else { frame.name.clone().into() };
             h_flex()
                 .id(("stack-frame", ix))
+                .control(accesskit::Role::ListItem, match &place { Some(place) => format!("{name}, {place}"), None => name.to_string() }, t)
+                .aria_selected(ix == live.frame)
                 .w_full()
                 .h(px(26.))
                 .pl(px(14.))
@@ -545,6 +561,7 @@ impl RunPage {
                 let menu_spec = spec.clone();
                 h_flex()
                     .id(("breakpoint", ix))
+                    .control(accesskit::Role::ListItem, format!("Breakpoint in {name}, {detail}"), t)
                     .w_full()
                     .h(px(24.))
                     .pl(px(14.))
@@ -593,6 +610,7 @@ impl RunPage {
                 .child(
                     div()
                         .id(("watchpoint-remove", ix))
+                        .control(accesskit::Role::Button, format!("Remove the watchpoint on {}", watchpoint.name), t)
                         .flex_none()
                         .size(px(16.))
                         .flex()
@@ -678,6 +696,8 @@ impl RunPage {
             .child(
                 h_flex()
                     .id(if run { "give-run" } else { "give-state" })
+                    .control(accesskit::Role::Button, label, t)
+                    .aria_expanded(popover.is_some())
                     .w_full()
                     .pt(px(10.))
                     .px(px(14.))
@@ -761,6 +781,8 @@ impl RunPage {
                 let weak = session.downgrade();
                 h_flex()
                     .id(("give-task", ix))
+                    .control(accesskit::Role::RadioButton, format!("{}, in {title}", role.label()), t)
+                    .aria_toggled(if selected { accesskit::Toggled::True } else { accesskit::Toggled::False })
                     .w_full()
                     .py(px(5.))
                     .gap(px(8.))
@@ -780,6 +802,8 @@ impl RunPage {
         choices.push(
             h_flex()
                 .id("give-new")
+                .control(accesskit::Role::RadioButton, "A new task", t)
+                .aria_toggled(if current.is_none() { accesskit::Toggled::True } else { accesskit::Toggled::False })
                 .w_full()
                 .py(px(5.))
                 .gap(px(8.))
@@ -1004,6 +1028,7 @@ impl RunPage {
             };
             h_flex()
                 .id(("process-warning", ix))
+                .control(accesskit::Role::Button, format!("{}, {detail}", line.message), t)
                 .w_full()
                 .items_start()
                 .gap(px(7.))
@@ -1044,6 +1069,7 @@ impl RunPage {
         let action = |id: &'static str, icon: IconName, size: f32, label: &'static str, hint: &'static str| {
             h_flex()
                 .id(id)
+                .control(accesskit::Role::Button, label, t)
                 .w_full()
                 .gap(px(8.))
                 .cursor_pointer()
@@ -1099,6 +1125,8 @@ impl RunPage {
             .child(
                 h_flex()
                     .id("give-run")
+                    .control(accesskit::Role::Button, label, t)
+                    .aria_expanded(popover.is_some())
                     .w_full()
                     .pt(px(8.))
                     .px(px(14.))

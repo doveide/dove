@@ -141,8 +141,13 @@ impl FilePanel {
     /// Hand code to the agents as `ask` says. The agents panel shows the
     /// result.
     pub(crate) fn send_to_agents(&mut self, ask: Ask, window: &mut Window, cx: &mut Context<Self>) {
-        let code = self.code_at_cursor(cx);
         let subject = self.subject(cx);
+        // Explain answers right under the code; Continue in chat goes on there.
+        if ask == Ask::Explain && self.load_error.is_none() && !self.rendered {
+            self.explain_selection(format!("Explain {subject}."), cx);
+            return;
+        }
+        let code = self.code_at_cursor(cx);
         let (prompt, code) = match &ask {
             Ask::AddToChat | Ask::AboutCode => (String::new(), code),
             Ask::Fix => (format!("Fix {subject}."), code),

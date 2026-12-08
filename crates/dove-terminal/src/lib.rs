@@ -39,7 +39,7 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Font, FontStyle,
     FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoAction, ParentElement, Pixels, Point, Render,
-    ScrollEvent, SharedString, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
+    ScrollEvent, SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled, Task, TextAlign, TextRun,
     UnderlineStyle, Window, canvas, div, fill, font, outline, point, prelude::FluentBuilder as _,
     px, size, AppContext as _, Entity,
 };
@@ -1368,6 +1368,11 @@ impl Render for TerminalView {
             .id("dove-terminal")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            // A screen reader hears the terminal by its title and reads its
+            // last lines (read only while one is listening).
+            .role(gpui::Role::Terminal)
+            .aria_label(self.title())
+            .when(window.is_a11y_active(), |this| this.aria_value(self.last_lines(40).join("\n")))
             .size_full()
             .relative()
             .when(fill_background, |this| this.bg(style.palette.background))

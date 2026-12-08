@@ -31,6 +31,8 @@ pub use gpui_base::input::{
 pub use gpui_base::input::{LineBackground, LineBackgroundCollection};
 // dove patch (line gaps)
 pub use gpui_base::input::LineGap;
+// dove patch (line margin)
+pub use gpui_base::input::{LineMargin, MarginLine};
 // dove patch (editor gutter)
 pub use gpui_base::input::{EditorScrollbarContext, EditorScrollbarRenderer, GutterGeometry};
 // dove patch (completion look)

@@ -76,6 +76,30 @@ pub fn non_interactive_env() -> impl Iterator<Item = (&'static str, &'static str
     NON_INTERACTIVE.iter().chain(PLATFORM).copied()
 }
 
+/// The model providers' keys: never in an agent's commands (Settings ›
+/// Agents › Permission rules › Built in: "Your API keys").
+pub const API_KEYS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "TOGETHER_API_KEY",
+    "FIREWORKS_API_KEY",
+    "CEREBRAS_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "COHERE_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "HF_TOKEN",
+];
+
 /// A command that runs `line` in `shell` with the non-interactive
 /// environment, and with the session's scratch folder (made here) as its
 /// temp folder: `TMPDIR`, `TMP`, `TEMP`, and `/tmp` in Git Bash. The caller
@@ -92,6 +116,9 @@ pub(crate) fn session_command(shell: &Shell, line: &str, scratch: Option<&Scratc
         _ => shell.command(line),
     };
     command.envs(non_interactive_env());
+    for key in API_KEYS {
+        command.env_remove(key);
+    }
     command.envs(USER_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(k, v)| (k, v)));
     if let Some(scratch) = scratch.filter(|_| !shell.is_git_bash()) {
         command.envs(scratch.env());

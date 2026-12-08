@@ -34,7 +34,7 @@ use dove_llm::{AbortSignal, Effort, Json, Model, Usage};
 
 use super::{
     AgentDef, DEFAULT_AGENT, Started, SubagentSpawner, TaskResult, TaskSpec,
-    bus::{End, Member, SavedAgent},
+    bus::{End, Member, Revive, SavedAgent},
     isolation::{Isolation, Merged, MergeMode, PathMap},
     policy,
     watch::Watch,
@@ -136,6 +136,15 @@ impl Desk {
             queue.shown = None;
             (self.emit)(Event::ApprovalResolved { id: id.into() });
             self.show_next(&mut queue);
+        }
+    }
+
+    /// The session's approval mode changed: tell every agent whose request
+    /// waits here, so one the new mode lets run stops waiting.
+    pub fn mode_changed(&self, mode: Option<&str>) {
+        let queue = self.queue();
+        for ticket in queue.shown.iter().chain(&queue.waiting) {
+            let _ = ticket.reply.send(Inbox::Ui(Command::SetApprovalMode { mode: mode.map(Arc::from) }));
         }
     }
 
@@ -332,6 +341,9 @@ struct Job {
     seat: Option<Arc<Member>>,
     /// What a revived agent continues from.
     revival: Option<Revival>,
+    /// Brought back to answer this question (its id): no continuation, and
+    /// its result answers it.
+    answers: Option<i64>,
 }
 
 /// What the session saved of an agent that `resume` brings back.
@@ -768,7 +780,7 @@ impl Spawner {
                     },
                     _ => None,
                 };
-                Job { id, spec, plan, seat, revival }
+                Job { id, spec, plan, seat, revival, answers: None }
             })
             .collect()
     }
@@ -881,7 +893,8 @@ impl Spawner {
             agent: None,
             task,
             role: None,
-            model: None,
+            // A "run again from a step" may pick this step's model, this run only.
+            model: self.run.as_ref().and_then(|run| run.model_override(node)),
             effort: None,
             output_schema: None,
             resume: None,
@@ -890,6 +903,29 @@ impl Spawner {
         };
         let jobs = self.prepare_with(vec![spec], Some(node));
         self.run_jobs(&jobs, context, &Arc::default(), 0, abort, true).pop().expect("one job ran")
+    }
+
+    /// `revive.name`, a finished agent of flow node `revive.node`, comes
+    /// back from its own transcript to answer `revive.question`: it answers
+    /// on the bus (or its result does), its result goes to nobody else and
+    /// nothing after its node runs again. Blocking.
+    pub fn answer_finished(&self, revive: Revive) {
+        let spec = TaskSpec {
+            name: None,
+            agent: None,
+            task: answer_prompt(&revive),
+            role: None,
+            model: None,
+            effort: None,
+            output_schema: None,
+            resume: Some(revive.name.to_string()),
+            isolated: false,
+            merge: None,
+        };
+        let Some(mut job) = self.prepare_items(vec![(spec, None)], Some(&revive.node)).pop() else { return };
+        job.answers = Some(revive.question);
+        let abort = self.background_abort.clone();
+        self.run_seated(&job, "", &Arc::default(), false, &abort, true);
     }
 
     /// The definition and model an item running `agent` (a child of this
@@ -905,7 +941,7 @@ impl Spawner {
         };
         // The parent picks a model per task where the flow lets it (and in
         // the built-in flow, where an explicit one was always honoured).
-        let picks = child.parent_picks_model || flow.is_builtin();
+        let picks = child.parent_picks_model || flow.is_builtin() || (fixed.is_some() && spec.model.is_some());
         let (model, effort, auto, role) = self.child_model(spec, &child.def, picks).ok_or("No model is available for the agent.")?;
         Ok(Plan { def: child.def.clone(), model, effort, auto, role, node: child.path.clone(), flow: flow.clone() })
     }
@@ -924,7 +960,7 @@ impl Spawner {
     /// copy's continuation (tests, retries, a sibling) runs before its
     /// parent reads the result.
     fn run_one(&self, job: &Job, context: &str, shared_tree: bool, abort: &AbortSignal, quiet: bool) -> TaskResult {
-        let Job { id, spec, plan, seat, revival } = job;
+        let Job { id, spec, plan, seat, revival, answers } = job;
         let started = Instant::now();
         let agent_name = spec.agent.as_deref().unwrap_or(DEFAULT_AGENT).to_owned();
         let plan = match plan {
@@ -1154,6 +1190,8 @@ impl Spawner {
         // The cut-off agents under it, which it brings back as it goes on.
         let below = revival.as_ref().and_then(|revival| revival.cut_off.clone());
         let prompt = match (revival, &below) {
+            // Brought back to answer: the question is its instruction.
+            (Some(_), _) if answers.is_some() => spec.task.clone(),
             (Some(_), Some(below)) => {
                 let (own, _) = resuming::split(below.clone(), Some(&**id));
                 let names: Vec<String> = own.into_iter().map(|(agent, _)| agent.name).collect();
@@ -1180,7 +1218,7 @@ impl Spawner {
         let outcome = run_copy(history, prompt, below.unwrap_or_default());
         let mut result = result_of(&outcome);
         let stopped_by_user = std::cell::Cell::new(outcome.stopped_by_user);
-        if let Some(run) = &self.run {
+        if let Some(run) = self.run.as_ref().filter(|_| answers.is_none()) {
             let transcript = Mutex::new(outcome.history);
             // The same copy goes on from its transcript (the continuation's
             // retry, with the failing tests as the instruction).
@@ -1195,6 +1233,12 @@ impl Spawner {
             };
             let copy = CopyRun { node: &plan.node, agent: id, cwd: &cwd, abort, rerun: &rerun };
             result = run.continuation(copy, result, self);
+        }
+        // Brought back to answer: its result is the answer unless it gave one.
+        if let (Some(question), Some(seat)) = (answers, seat)
+            && result.exit_code == 0
+        {
+            seat.answer_unless_answered(*question, &result.output);
         }
         let stopped_by_user = stopped_by_user.get();
         let status = match result.exit_code {
@@ -1321,6 +1365,18 @@ pub(crate) fn default_name(agent: &str, index: usize) -> String {
 /// The first user message of a subagent.
 fn user_prompt(assignment: &str) -> String {
     format!("Your assignment:\n\n{assignment}")
+}
+
+/// What a finished agent brought back to answer a question reads.
+fn answer_prompt(revive: &Revive) -> String {
+    format!(
+        "You finished your part of this flow. @{asker} asks you (question #{id}):\n\n{body}\n\nYour work so far is above: \
+         answer from it, looking again only for what it doesn't cover, and don't redo your task. Reply with `answer` \
+         (question {id}), or `yield` the answer.",
+        asker = revive.asker,
+        id = revive.question,
+        body = revive.body.trim(),
+    )
 }
 
 /// The message a revived agent continues with, after its saved transcript:

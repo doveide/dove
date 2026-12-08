@@ -214,6 +214,24 @@ pub fn step(lens: &[usize], at: Option<(usize, usize)>, dir: Dir) -> Option<(usi
     }
 }
 
+/// Where the arrow `dir` goes from card `at` in a grid of `len` cards,
+/// `across` to a row (a narrow window's one column): left and right within
+/// the row, up and down a row; at an edge it stays. With no card chosen
+/// yet, the first card.
+pub fn grid_step(len: usize, across: usize, at: Option<usize>, dir: Dir) -> Option<usize> {
+    if len == 0 || across == 0 {
+        return None;
+    }
+    let Some(at) = at.filter(|at| *at < len) else { return Some(0) };
+    Some(match dir {
+        Dir::Left if at % across > 0 => at - 1,
+        Dir::Right if at % across + 1 < across && at + 1 < len => at + 1,
+        Dir::Up if at >= across => at - across,
+        Dir::Down if at + across < len => at + across,
+        _ => at,
+    })
+}
+
 /// How full the context is before it is worth compacting: the card warns
 /// "Context almost full" and its ring turns yellow.
 pub fn almost_full() -> f32 {
@@ -589,6 +607,22 @@ mod tests {
 
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn arrows_walk_a_two_wide_grid_and_stop_at_its_edges() {
+        // Five cards: rows [0 1] [2 3] [4].
+        assert_eq!(grid_step(5, 2, None, Dir::Down), Some(0), "the first card first");
+        assert_eq!(grid_step(5, 2, Some(0), Dir::Right), Some(1));
+        assert_eq!(grid_step(5, 2, Some(1), Dir::Right), Some(1), "the row's end");
+        assert_eq!(grid_step(5, 2, Some(1), Dir::Down), Some(3));
+        assert_eq!(grid_step(5, 2, Some(3), Dir::Down), Some(3), "no card under it");
+        assert_eq!(grid_step(5, 2, Some(2), Dir::Down), Some(4));
+        assert_eq!(grid_step(5, 2, Some(4), Dir::Right), Some(4), "the last card has no neighbour");
+        assert_eq!(grid_step(5, 2, Some(4), Dir::Up), Some(2));
+        assert_eq!(grid_step(5, 2, Some(2), Dir::Left), Some(2), "the row's start");
+        assert_eq!(grid_step(0, 2, None, Dir::Down), None, "nothing to choose");
+        assert_eq!(grid_step(3, 2, Some(9), Dir::Up), Some(0), "a card gone: back to the first");
+    }
 
     #[test]
     fn a_retry_notice_says_how_long_it_waits() {

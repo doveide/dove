@@ -11,7 +11,7 @@ use dove_agent_model::{Approval, ApprovalKind, ApprovalOption, ItemId};
 use serde_json::Value;
 
 use crate::{
-    permissions::{self, Rules},
+    permissions::{self, Rules, rules},
     tools::ToolTier,
 };
 
@@ -19,6 +19,60 @@ use crate::{
 pub const ALLOW_ONCE: &str = "allow";
 pub const ALLOW_ALWAYS: &str = "allow-always";
 pub const REJECT_ONCE: &str = "deny";
+/// Allow, running another command line in place of the one asked (an
+/// install without its scripts): this id, a line break, the command.
+pub const ALLOW_WITH: &str = "allow-with";
+
+/// What a denied call's result says.
+pub const DENIED: &str = "Not run: the user denied permission for this call.";
+/// What a call denied with the user's reason says, before the reason.
+pub const SAID_NO: &str = "Not run: the user said no. Their reason: ";
+
+/// The option that allows the call as `command` instead.
+pub fn allow_with(command: &str) -> String {
+    format!("{ALLOW_WITH}\n{}", command.trim())
+}
+
+/// The option that denies the call and tells the agent `reason`.
+pub fn deny_saying(reason: &str) -> String {
+    format!("{REJECT_ONCE}\n{}", reason.trim())
+}
+
+/// An answer to a call's approval, read from the option sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer<'a> {
+    Allow,
+    /// Allow it, and the tool for the rest of the session.
+    AllowAlways,
+    /// Allow it, run as this command line.
+    AllowWith(&'a str),
+    /// Deny it, with the user's reason if they gave one.
+    Deny(Option<&'a str>),
+}
+
+/// Read `option`: anything not an allow denies.
+pub fn answer(option: &str) -> Answer<'_> {
+    let (head, rest) = match option.split_once('\n') {
+        Some((head, rest)) => (head, Some(rest.trim()).filter(|rest| !rest.is_empty())),
+        None => (option, None),
+    };
+    match (head, rest) {
+        (ALLOW_ONCE, _) | (ALLOW_WITH, None) => Answer::Allow,
+        (ALLOW_ALWAYS, _) => Answer::AllowAlways,
+        (ALLOW_WITH, Some(command)) => Answer::AllowWith(command),
+        (_, reason) => Answer::Deny(reason),
+    }
+}
+
+/// What a denied call's result says, with the user's reason if any.
+pub fn denied(reason: Option<&str>) -> String {
+    reason.map_or_else(|| DENIED.to_owned(), |reason| format!("{SAID_NO}{reason}"))
+}
+
+/// The user's reason in a denied call's result.
+pub fn said_no(output: &str) -> Option<&str> {
+    output.trim_start().strip_prefix(SAID_NO).map(str::trim)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ApprovalMode {
@@ -95,6 +149,9 @@ pub struct ApprovalPolicy {
     /// ([`permissions`]): applies unless the session's mode is Always
     /// allow (a Never still refuses, a push still asks).
     pub rules: Rules,
+    /// The agent's folder: all projects' added rules
+    /// ([`permissions::rules`]) and the record of what ran without asking.
+    pub agent_dir: Option<std::path::PathBuf>,
     /// Tools allowed for the rest of the session.
     session_grants: Arc<Mutex<HashSet<String>>>,
     /// The mode the user picked for this session (its task's Ask or Always
@@ -109,6 +166,7 @@ impl ApprovalPolicy {
             mode,
             per_tool: HashMap::new(),
             rules: Rules::default(),
+            agent_dir: None,
             session_grants: Arc::default(),
             session_mode: Arc::default(),
         }
@@ -121,6 +179,12 @@ impl ApprovalPolicy {
 
     pub fn is_granted(&self, tool: &str) -> bool {
         self.session_grants.lock().unwrap_or_else(PoisonError::into_inner).contains(tool)
+    }
+
+    /// Allow every call that reaches the internet for the rest of the
+    /// session (Any website, for this task only).
+    pub fn grant_internet(&self) {
+        self.grant(INTERNET_GRANT);
     }
 
     /// The policy of a new session: these policies, its own mode not yet
@@ -145,39 +209,119 @@ impl ApprovalPolicy {
         self.decide_call(tool, &Value::Null, tier, None)
     }
 
-    /// A `deny` policy wins; a safety override always asks, whatever was
-    /// granted, and so does a push or publish; then `allow` and session
-    /// grants; then `prompt`; then the call's kind of action: Never
-    /// refuses, Always allow (the mode `yolo`) allows, else its policy.
+    /// A Never rule wins, unless the user allowed this command once after
+    /// it stopped it; a `deny` policy wins; a safety override always asks,
+    /// whatever was granted, and so does a push or publish; then `allow`
+    /// and session grants; then `prompt`; then the call's kind of action:
+    /// Never refuses, Always allow (the mode `yolo`) allows, an edit
+    /// outside the project asks, else its policy. What runs without asking
+    /// is recorded ([`permissions::rules::record`]).
     pub fn decide_call(&self, tool: &str, args: &Value, tier: &ToolTier, cwd: Option<&std::path::Path>) -> Decision {
         let policy = self.per_tool.get(tool).copied();
+        let added = rules::Added::load(self.agent_dir.as_deref(), cwd);
+        let line = args.get("command").and_then(Value::as_str);
+        if let Some(once) = line.and_then(|line| added.once(line)) {
+            rules::use_once(&once);
+            self.record(tool, args, cwd, Some(permissions::Category::Run), Some(once.pattern));
+            return Decision::Allow;
+        }
+        let never = match line {
+            Some(line) => added.denied_command(line),
+            None => internet_url(tool, args).and_then(|url| added.site(url)).filter(|found| found.rule.effect == rules::Effect::Deny),
+        };
+        if let Some(found) = never {
+            return Decision::Deny(rules::refusal(&found.pattern));
+        }
         if policy == Some(Policy::Deny) {
             return Decision::Deny(format!("Tool `{tool}` is denied by the approval policy (tools.approval.{tool}: deny)."));
         }
         if let Some(reason) = &tier.override_reason {
             return Decision::Prompt { reason: Some(reason.clone()) };
         }
+        if cwd.is_some_and(|cwd| permissions::request::changes_rules(tool, args, cwd, self.agent_dir.as_deref())) {
+            return Decision::Prompt { reason: Some(RULES_REASON.to_owned()) };
+        }
         let mode = self.effective_mode();
         let project = cwd.map(permissions::project_rules).unwrap_or_default();
-        let verdict = project.over(&self.rules).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &project.commands);
+        let mut commands = project.commands.clone();
+        commands.extend(added.allowed_commands().cloned());
+        let mut verdict = project.over(&self.rules).judge(tool, args, tier.tier, mode == ApprovalMode::AlwaysAsk, &commands);
         if verdict.category == Some(permissions::Category::Publish) {
             return Decision::Prompt { reason: Some(permissions::PUBLISH_REASON.to_owned()) };
         }
         if let (Policy::Deny, Some(category)) = (verdict.policy, verdict.category) {
             return Decision::Deny(permissions::refusal(category));
         }
-        if policy == Some(Policy::Allow) || self.is_granted(tool) {
+        let mut pattern = line.and_then(|line| rules::allowing(commands.iter().chain(&self.rules.allowed_commands), line));
+        if verdict.category == Some(permissions::Category::Internet) && verdict.policy != Policy::Allow {
+            let site = match line {
+                Some(line) => added.allows_reading(line),
+                None => internet_url(tool, args).and_then(|url| added.site(url)).filter(|found| found.rule.effect == rules::Effect::Allow),
+            };
+            if let Some(site) = site {
+                verdict.policy = Policy::Allow;
+                pattern = Some(site.pattern);
+            }
+        }
+        let internet = verdict.category == Some(permissions::Category::Internet) && self.is_granted(INTERNET_GRANT);
+        if policy == Some(Policy::Allow) || self.is_granted(tool) || internet {
+            self.record(tool, args, cwd, verdict.category, None);
             return Decision::Allow;
         }
         if policy == Some(Policy::Prompt) {
             return Decision::Prompt { reason: None };
         }
-        match verdict.policy {
+        let outside = matches!(verdict.category, Some(permissions::Category::Edit | permissions::Category::Delete))
+            && cwd.is_some_and(|cwd| permissions::request::reaches_outside(tool, args, cwd));
+        let decision = match verdict.policy {
             _ if mode == ApprovalMode::Yolo => Decision::Allow,
             Policy::Prompt => Decision::Prompt { reason: None },
+            _ if outside => Decision::Prompt { reason: None },
             _ => Decision::Allow,
+        };
+        if decision == Decision::Allow {
+            self.record(tool, args, cwd, verdict.category, pattern);
         }
+        decision
     }
+
+    /// Whether `tool` editing outside the project (`cwd`) asks you first:
+    /// then the request card shows the change and you decide, and the
+    /// out-of-scope guard leaves the edit to it. Always allow (the mode or
+    /// a grant for the task) and a tool set to allow let it through
+    /// unasked, and the guard catches it.
+    pub fn asks_outside(&self, tool: &str, args: &Value, cwd: &std::path::Path) -> bool {
+        permissions::request::reaches_outside(tool, args, cwd)
+            && self.effective_mode() != ApprovalMode::Yolo
+            && self.per_tool.get(tool) != Some(&Policy::Allow)
+            && !self.is_granted(tool)
+    }
+
+    /// Note a call that runs without asking (one that only reads isn't).
+    fn record(&self, tool: &str, args: &Value, cwd: Option<&std::path::Path>, category: Option<permissions::Category>, pattern: Option<String>) {
+        let (Some(agent_dir), Some(category)) = (&self.agent_dir, category) else { return };
+        let request = permissions::request::describe(tool, args, crate::tools::Tier::Write, cwd, None);
+        let kind = match category {
+            permissions::Category::Run | permissions::Category::Publish => "command",
+            permissions::Category::Internet => "site",
+            permissions::Category::Edit => "edit",
+            permissions::Category::Delete => "delete",
+            permissions::Category::McpRead | permissions::Category::McpChange => "tool",
+        };
+        let what = if request.subject.is_empty() { tool.to_owned() } else { request.subject };
+        rules::record(agent_dir, rules::Ran { at: rules::now(), what, kind: kind.to_owned(), project: cwd.map(std::path::Path::to_path_buf), pattern });
+    }
+}
+
+/// The session grant of every call that reaches the internet.
+const INTERNET_GRANT: &str = "\u{1}internet";
+
+/// Why a change to what agents may do asks, whatever is allowed.
+pub const RULES_REASON: &str = "This changes what agents may do without asking.";
+
+/// The address a `web` or `browser` call reaches.
+fn internet_url<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
+    matches!(tool, "web" | "browser").then(|| args.get("url").and_then(Value::as_str)).flatten()
 }
 
 /// The dialog for one call: allow it once, allow the tool for the rest of
@@ -201,7 +345,7 @@ pub fn approval_request(
         (Some(reason), None) => Some(reason.to_owned()),
         (None, detail) => detail,
     };
-    Approval { id: id.into(), title: title.to_owned(), detail, tool: item, options }
+    Approval { id: id.into(), title: title.to_owned(), detail, tool: item, options, request: None }
 }
 
 #[cfg(test)]
@@ -232,6 +376,63 @@ mod tests {
         policy.grant("bash");
         let push = policy.decide_call("bash", &bash("git push"), &exec, None);
         assert!(matches!(push, Decision::Prompt { reason: Some(_) }), "a push asks whatever was allowed");
+    }
+
+    #[test]
+    fn added_rules_allow_refuse_and_are_counted() {
+        let (agent_dir, project) = (crate::session::testing::TempDir::new(), crate::session::testing::TempDir::new());
+        let mut policy = ApprovalPolicy::new(ApprovalMode::Write);
+        policy.agent_dir = Some(agent_dir.path().to_path_buf());
+        let file = rules::project_file(project.path());
+        rules::add(&file, rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["cargo bench *".into()], Some("gutter".into()))).unwrap();
+        rules::add(&rules::user_file(agent_dir.path()), rules::Rule::new(rules::Target::Command, rules::Effect::Deny, vec!["rm -rf *".into()], None)).unwrap();
+        rules::add(&rules::user_file(agent_dir.path()), rules::Rule::new(rules::Target::Site, rules::Effect::Allow, vec!["docs.rs".into()], None)).unwrap();
+        let (exec, cwd) = (tier(Tier::Exec), Some(project.path()));
+        let bash = |line: &str| json!({ "command": line });
+        assert_eq!(policy.decide_call("bash", &bash("cargo bench -p dove-git"), &exec, cwd), Decision::Allow);
+        assert_eq!(policy.decide_call("bash", &bash("cargo bench -p dove-git"), &exec, None), Decision::Prompt { reason: None }, "dove's rule, not another project's");
+        policy.set_session_mode(Some(ApprovalMode::Yolo));
+        let stopped = policy.decide_call("bash", &bash("rm -rf target/"), &exec, cwd);
+        assert!(matches!(&stopped, Decision::Deny(text) if rules::refused_pattern(text) == Some("rm -rf *")), "a Never rule holds under Always allow: {stopped:?}");
+        policy.set_session_mode(None);
+        assert_eq!(policy.decide_call("web", &json!({ "url": "https://docs.rs/notify" }), &exec, cwd), Decision::Allow, "an allowed site");
+        assert_eq!(policy.decide_call("web", &json!({ "url": "https://example.com" }), &exec, cwd), Decision::Prompt { reason: None });
+        let mut once = rules::Rule::new(rules::Target::Command, rules::Effect::Allow, vec!["rm -rf target/".into()], None);
+        once.once = true;
+        rules::add(&file, once).unwrap();
+        assert_eq!(policy.decide_call("bash", &bash("rm -rf target/"), &exec, cwd), Decision::Allow, "allowed this once");
+        assert!(matches!(policy.decide_call("bash", &bash("rm -rf target/"), &exec, cwd), Decision::Deny(_)), "and only once");
+        let usage = rules::usage(agent_dir.path());
+        assert_eq!(usage.counts.get("cargo bench *"), Some(&1));
+        assert_eq!(usage.counts.get("docs.rs"), Some(&1));
+        assert!(usage.ran.iter().any(|ran| ran.what == "GET https://docs.rs/notify" && ran.kind == "site"));
+    }
+
+    #[test]
+    fn edits_outside_the_project_and_to_the_rules_ask() {
+        let project = crate::session::testing::TempDir::new();
+        let policy = ApprovalPolicy::new(ApprovalMode::Write);
+        let write = tier(Tier::Write);
+        let edit = |path: &str| json!({ "path": path, "content": "x" });
+        let cwd = Some(project.path());
+        assert_eq!(policy.decide_call("write", &edit("src/a.rs"), &write, cwd), Decision::Allow);
+        assert_eq!(policy.decide_call("write", &edit("../elsewhere/a.rs"), &write, cwd), Decision::Prompt { reason: None });
+        policy.set_session_mode(Some(ApprovalMode::Yolo));
+        assert_eq!(policy.decide_call("write", &edit("../elsewhere/a.rs"), &write, cwd), Decision::Allow, "Always allow covers it");
+        let rules = policy.decide_call("write", &edit(".dove/permissions.json"), &write, cwd);
+        assert_eq!(rules, Decision::Prompt { reason: Some(RULES_REASON.into()) }, "an agent can't widen its own rules unasked");
+    }
+
+    #[test]
+    fn answers_read_back() {
+        assert_eq!(answer(ALLOW_ONCE), Answer::Allow);
+        assert_eq!(answer(ALLOW_ALWAYS), Answer::AllowAlways);
+        assert_eq!(answer(&allow_with("npm i x --ignore-scripts")), Answer::AllowWith("npm i x --ignore-scripts"));
+        assert_eq!(answer(&deny_saying("  Too slow.  ")), Answer::Deny(Some("Too slow.")));
+        assert_eq!(answer(&deny_saying("")), Answer::Deny(None));
+        assert_eq!(answer("anything"), Answer::Deny(None));
+        assert_eq!(said_no(&denied(Some("Too slow."))), Some("Too slow."));
+        assert_eq!(denied(None), DENIED);
     }
 
     #[test]

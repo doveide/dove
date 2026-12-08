@@ -120,6 +120,11 @@ pub enum HoverCardEvent {
     /// Go to definition was clicked on such a card before the definition
     /// was known: the host goes, from this byte offset.
     GoToDefinition(usize),
+    /// Fix with AI on a problem: the editor changes 0-based `lines` as
+    /// `instruction` says, in place.
+    FixWithAi { lines: std::ops::Range<usize>, instruction: String },
+    /// Explain on a problem: the answer under 0-based `lines`.
+    Explain { lines: std::ops::Range<usize>, question: String },
 }
 
 /// An agent's change the hovered line is in, as the file pane knows it.
@@ -900,6 +905,15 @@ impl HoverCard {
         let Some(problem) = self.problem.as_ref() else {
             return;
         };
+        // In the editor, Fix with AI writes the fix in place, as a change
+        // to keep or undo ("Ask AI inside the editor" › Fix a problem).
+        if matches!(self.host, Host::Editor(_)) {
+            let line = Self::problem_line(problem);
+            let instruction = format!("Fix this {}.", problem_said(&problem.entry));
+            cx.emit(HoverCardEvent::FixWithAi { lines: line..line + 1, instruction });
+            self.dismiss(cx);
+            return;
+        }
         let ask = HoverAsk {
             prompt: format!("Fix this {}.", problem_said(&problem.entry)),
             line: Self::problem_line(problem),
@@ -907,6 +921,17 @@ impl HoverCard {
         };
         let fallback = self.problem_prompt(cx);
         self.ask_agents(ask, fallback, window, cx);
+    }
+
+    /// Explain the problem in place, under its line.
+    fn explain_problem(&mut self, cx: &mut Context<Self>) {
+        let Some(problem) = self.problem.as_ref() else {
+            return;
+        };
+        let line = Self::problem_line(problem);
+        let question = format!("Explain this {} and what would fix it.", problem_said(&problem.entry));
+        cx.emit(HoverCardEvent::Explain { lines: line..line + 1, question });
+        self.dismiss(cx);
     }
 
     /// Ask the agent that wrote the problem's line about it.
@@ -1195,7 +1220,7 @@ impl HoverCard {
             );
         }
         let mut actions = vec![
-            footer_button("hover-fix-now", Some(IconName::Sparkles), "Fix now", None, true, t)
+            footer_button("hover-fix-now", Some(IconName::Sparkles), "Fix with AI", None, true, t)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
                     this.fix_now(window, cx);
@@ -1203,6 +1228,14 @@ impl HoverCard {
                 .into_any_element(),
         ];
         if matches!(self.host, Host::Editor(_)) {
+            actions.push(
+                footer_button("hover-explain-problem", None, "Explain", None, false, t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.explain_problem(cx);
+                    }))
+                    .into_any_element(),
+            );
             actions.push(
                 footer_button(
                     "hover-quick-fix",

@@ -24,7 +24,6 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use gpui_kit::{App, ScrollMotion, base::input::InputMotion};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 pub mod registry;
@@ -352,25 +351,6 @@ fn read_user_file() -> Result<Option<serde_json::Value>> {
         Ok(raw) if raw.is_object() => Ok(Some(raw)),
         Ok(_) => anyhow::bail!("{} isn't a JSON object: fix it, then dove saves again", path.display()),
         Err(err) => anyhow::bail!("{} isn't valid JSON ({err}): fix it, then dove saves again", path.display()),
-    }
-}
-
-impl Settings {
-    /// Install the caret, scroll and typing motion switches as the globals
-    /// inputs, editors and scrollables read, and redraw every window. They are
-    /// independent of [`Pace`]. Under the lean look (`crate::lean`) all of
-    /// them are off.
-    pub fn apply_motion(&self, cx: &mut App) {
-        let moving = !crate::lean::is_on(cx);
-        cx.set_global(InputMotion {
-            smooth_caret: moving && self.smooth_caret,
-            smooth_scroll: moving && self.smooth_scroll,
-            typing_animation: moving && self.typing_animation,
-        });
-        cx.set_global(ScrollMotion {
-            smooth: moving && self.smooth_scroll,
-        });
-        cx.refresh_windows();
     }
 }
 

@@ -8,9 +8,11 @@
 //! per tab; clicking one asks to show the sidebar on that tab
 //! ([`SidebarEvent::Expand`]). The Code view owns hiding and showing.
 
+pub mod ai_replace;
 pub mod find;
 pub mod outline;
 pub(crate) mod parts;
+pub mod replace;
 pub mod search;
 
 use std::path::Path;
@@ -33,6 +35,7 @@ use crate::{
         explorer::{self, FileTree, TreeEvent},
         panel_state,
     },
+    kit::Control as _,
     theme::tokens,
 };
 use outline::OutlineView;
@@ -172,10 +175,17 @@ impl SidebarPanel {
         cx.notify();
     }
 
-    /// Search only `folder` (the tree's Search in folder).
+    /// Find in folder: Search with `folder` in Only (the tree's Find in folder).
     pub fn search_in(&mut self, folder: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |search, cx| search.set_folder(folder, cx));
+        self.search.update(cx, |search, cx| search.set_folder(folder, window, cx));
         self.show_tab(SidebarTab::Search, window, cx);
+    }
+
+    /// Search the project for `text`: the Search tab with it as the query,
+    /// searched, its field focused (Ctrl K's "Search inside files for …").
+    pub fn search_for(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(SidebarTab::Search, window, cx);
+        self.search.update(cx, |search, cx| search.search_for(text, window, cx));
     }
 
     /// Draw the hidden strip instead of the tabs (the Code view sets it
@@ -211,6 +221,9 @@ impl SidebarPanel {
             .flex_none()
             .h(px(40.))
             .px(px(8.))
+            .id("sidebar-header")
+            .role(accesskit::Role::TabList)
+            .aria_label("Sidebar")
             .gap(px(2.))
             .children(SidebarTab::ALL.into_iter().map(|tab| {
                 let selected = self.tab == tab;
@@ -225,6 +238,8 @@ impl SidebarPanel {
                     .line_height(px(15.))
                     .when(selected, |this| this.bg(t.veil(0x17)).font_weight(FontWeight::MEDIUM).text_color(t.text))
                     .when(!selected, |this| this.text_color(t.text_secondary).hover(|this| this.bg(t.veil(0x0a))))
+                    .control(accesskit::Role::Tab, tab.label(), &t)
+                    .aria_selected(selected)
                     .child(tab.label())
                     .on_click(cx.listener(move |this, _, window, cx| this.show_tab(tab, window, cx)))
             }))
@@ -233,6 +248,7 @@ impl SidebarPanel {
                 this.child(
                     div()
                         .id("sidebar-new-file")
+                        .control(accesskit::Role::Button, "New file", &t)
                         .flex()
                         .flex_none()
                         .items_center()
@@ -268,6 +284,7 @@ impl SidebarPanel {
                 let (icon, size) = tab.icon();
                 div()
                     .id(("sidebar-rail-tab", tab as usize))
+                    .control(accesskit::Role::Button, format!("Show {}", tab.label()), &t)
                     .flex()
                     .flex_none()
                     .items_center()

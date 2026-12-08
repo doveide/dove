@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dove_flow::model::{
-    Flow, FlowLimits, Graph, GuardRef, Node, NodeId, NodeKind, PortId, PortRef, Pos, Swarm, SwarmId, TalkMode, Wire,
+    Comment, Flow, FlowLimits, Graph, GuardRef, Node, NodeId, NodeKind, PortId, PortRef, Pos, Swarm, SwarmId, TalkMode, Wire,
     WireId, WireKind,
 };
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,10 @@ pub enum Edit {
     Move { scope: ScopePath, moves: Vec<(NodeId, Pos, Pos)> },
     /// Any inspector field of a node.
     SetNode { scope: ScopePath, node: NodeId, before: NodeKind, after: NodeKind },
+    /// A whole node: its name, colour, turned off, and its kind.
+    PutNode { scope: ScopePath, before: Node, after: Node },
+    /// The comment boxes of a graph.
+    SetComments { scope: ScopePath, before: Vec<Comment>, after: Vec<Comment> },
     /// A wire's retry count.
     SetWire { scope: ScopePath, before: Wire, after: Wire },
     /// Name, summary, limits, messaging.
@@ -153,6 +157,12 @@ impl Edit {
             Edit::SetWire { scope, before, after } => {
                 Edit::SetWire { scope: scope.clone(), before: after.clone(), after: before.clone() }
             }
+            Edit::PutNode { scope, before, after } => {
+                Edit::PutNode { scope: scope.clone(), before: after.clone(), after: before.clone() }
+            }
+            Edit::SetComments { scope, before, after } => {
+                Edit::SetComments { scope: scope.clone(), before: after.clone(), after: before.clone() }
+            }
             Edit::SetFlow { before, after } => Edit::SetFlow { before: after.clone(), after: before.clone() },
             Edit::PutSwarm { id, before, after } => {
                 Edit::PutSwarm { id: id.clone(), before: after.clone(), after: before.clone() }
@@ -211,6 +221,17 @@ impl Edit {
                 let Some(graph) = graph_mut(flow, scope) else { return };
                 if let Some(wire) = graph.wires.iter_mut().find(|wire| wire.id == after.id) {
                     *wire = after.clone();
+                }
+            }
+            Edit::PutNode { scope, after, .. } => {
+                let Some(graph) = graph_mut(flow, scope) else { return };
+                if let Some(node) = graph.nodes.iter_mut().find(|at| at.id == after.id) {
+                    *node = after.clone();
+                }
+            }
+            Edit::SetComments { scope, after, .. } => {
+                if let Some(graph) = graph_mut(flow, scope) {
+                    graph.comments.clone_from(after);
                 }
             }
             Edit::SetFlow { after, .. } => after.put(flow),
@@ -307,45 +328,25 @@ pub fn swarm_id(flow: &Flow, name: &str) -> SwarmId {
 /// A node's display name in messages: an agent's role, a tool's title, the
 /// kind's name otherwise.
 pub fn node_name(flow: &Flow, node: &Node) -> String {
-    match &node.kind {
-        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) if !agent.role.trim().is_empty() => agent.role.clone(),
-        NodeKind::Swarm { swarm } => flow.swarms.get(swarm).map_or_else(|| "Swarm".to_owned(), |swarm| swarm.name.clone()),
-        NodeKind::RunCommand { title, .. }
-        | NodeKind::RunTests { title, .. }
-        | NodeKind::Build { title, .. }
-        | NodeKind::McpTool { title, .. }
-            if !title.trim().is_empty() =>
-        {
-            title.clone()
-        }
-        kind => kind_name(kind).to_owned(),
-    }
+    super::geometry::node_title(&flow.swarms, node)
 }
 
-/// The palette's name for a kind.
-pub fn kind_name(kind: &NodeKind) -> &'static str {
-    match kind {
-        NodeKind::Agent(_) => "Agent",
-        NodeKind::TeamLead(_) => "Team lead",
-        NodeKind::Swarm { .. } => "Swarm",
-        NodeKind::SwarmInput => "Swarm input",
-        NodeKind::SwarmOutput { .. } => "Output",
-        NodeKind::Branch { .. } => "Branch",
-        NodeKind::Parallel { .. } => "Parallel",
-        NodeKind::WaitForAll { .. } => "Wait for all",
-        NodeKind::LoopUntil { .. } => "Loop until",
-        NodeKind::AskMeFirst { .. } => "Ask me first",
-        NodeKind::RunCommand { .. } => "Run command",
-        NodeKind::RunTests { .. } => "Run tests",
-        NodeKind::Build { .. } => "Build",
-        NodeKind::Commit { .. } => "Commit",
-        NodeKind::McpTool { .. } => "MCP tool",
-        NodeKind::OnPrompt => "On prompt",
-        NodeKind::OnPrComment { .. } => "On PR comment",
-        NodeKind::OnFileSave { .. } => "On file save",
-        NodeKind::OnSchedule { .. } => "On schedule",
-        NodeKind::ReportToYou(_) => "Report to you",
+/// `base` ("Lead"), numbered ("Lead 2") when an agent anywhere in the flow
+/// is already called that: agents address each other by name.
+pub fn free_role(flow: &Flow, base: &str) -> String {
+    let taken: BTreeSet<String> = std::iter::once(&flow.graph)
+        .chain(flow.swarms.values().map(|swarm| &swarm.graph))
+        .flat_map(|graph| &graph.nodes)
+        .filter_map(|node| node.kind.agent())
+        .map(|agent| agent.role.trim().to_lowercase())
+        .collect();
+    let mut role = base.to_owned();
+    let mut n = 2;
+    while taken.contains(&role.to_lowercase()) {
+        role = format!("{base} {n}");
+        n += 1;
     }
+    role
 }
 
 // Swarms.
@@ -355,6 +356,14 @@ pub fn kind_name(kind: &NodeKind) -> &'static str {
 /// rightmost node (as the fixtures lay them out).
 const INNER_LEFT: f32 = 216.;
 const OUTPUT_GAP: f32 = 240.;
+/// A made team's new Lead (as 141904 lays it out): right of the input, its
+/// pins level with the input's; the members in a row below it; the output
+/// this far right of the rightmost card.
+const LEAD_LEFT: f32 = 256.;
+const LEAD_PIN_Y: f32 = 24.;
+const MEMBERS_LEFT: f32 = 68.;
+const MEMBERS_BELOW: f32 = 168.;
+const LEAD_OUTPUT_GAP: f32 = 122.;
 
 /// Why a selection can't become a swarm, as the editor says it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,10 +373,16 @@ pub struct SwarmRefusal(pub String);
 /// a [`Swarm`] holding them with a Swarm input wired to their entry and a
 /// Swarm output per results wire leaving them, and a Swarm node at their
 /// centre wired as they were. `size` gives a node's card size (for centring).
+///
+/// With `new_lead` (Ctrl+G, the menu) a new Lead takes the team's work and
+/// asks each selected agent; its `then` and its answer are the team's.
+/// Without it (a new team, already a Lead alone) the selection's own entry
+/// takes the work.
 pub fn make_swarm(
     flow: &Flow,
     scope: &[NodeId],
     selection: &BTreeSet<NodeId>,
+    new_lead: bool,
     ids: &mut Ids,
     size: impl Fn(&Flow, &Node) -> [f32; 2],
 ) -> Result<(Edit, NodeId), SwarmRefusal> {
@@ -375,13 +390,13 @@ pub fn make_swarm(
     let Some(outer) = graph(flow, scope) else { return refuse("This level of the flow is gone.".into()) };
     let picked: Vec<&Node> = outer.nodes.iter().filter(|node| selection.contains(&node.id)).collect();
     if picked.is_empty() {
-        return refuse("Select the nodes to put in a swarm first.".into());
+        return refuse("Select the nodes to put in a team first.".into());
     }
     if let Some(node) = picked.iter().find(|node| node.kind.is_trigger()) {
-        return refuse(format!("‘{}’ starts the flow; triggers stay outside a swarm.", node_name(flow, node)));
+        return refuse(format!("‘{}’ starts the flow; triggers stay outside a team.", node_name(flow, node)));
     }
     if let Some(node) = picked.iter().find(|node| matches!(node.kind, NodeKind::SwarmInput | NodeKind::SwarmOutput { .. })) {
-        return refuse(format!("‘{}’ belongs to this swarm; leave it out.", node_name(flow, node)));
+        return refuse(format!("‘{}’ belongs to this team; leave it out.", node_name(flow, node)));
     }
     let inside = |id: &NodeId| selection.contains(id);
     let name_of = |id: &NodeId| outer.node(id).map_or_else(|| id.to_string(), |node| node_name(flow, node));
@@ -389,8 +404,8 @@ pub fn make_swarm(
     let incoming: Vec<&Wire> = outer.wires.iter().filter(|wire| !inside(&wire.from.node) && inside(&wire.to.node)).collect();
     let outgoing: Vec<&Wire> = outer.wires.iter().filter(|wire| inside(&wire.from.node) && !inside(&wire.to.node)).collect();
 
-    // One way in: every runs-next and hands-work-to wire from outside ends
-    // on the same node, the swarm's entry.
+    // The nodes that get work from outside: the swarm's entry without a
+    // Lead, so there may be only one; a new Lead takes it from all of them.
     let mut entries: Vec<&NodeId> = Vec::new();
     for wire in &incoming {
         match wire.kind {
@@ -401,84 +416,75 @@ pub fn make_swarm(
             }
             WireKind::Results => {
                 return refuse(format!(
-                    "‘{}’ takes results from outside; a swarm takes only work. Leave it out or wire it inside.",
+                    "‘{}’ takes results from outside; a team takes only work. Leave it out or wire it inside.",
                     name_of(&wire.to.node)
                 ));
             }
             WireKind::CanTalk => {}
         }
     }
-    if entries.len() > 1 {
+    if !new_lead && entries.len() > 1 {
         return refuse(format!(
-            "A swarm needs one way in: ‘{}’ and ‘{}’ both get work from outside.",
+            "A team needs one way in: ‘{}’ and ‘{}’ both get work from outside.",
             name_of(entries[0]),
             name_of(entries[1])
         ));
     }
-    let entry = match entries.first() {
-        Some(entry) => (*entry).clone(),
-        // No wire in yet: the first agent nothing inside hands work to.
-        None => match picked.iter().find(|node| {
-            node.kind.agent().is_some()
-                && !outer.wires.iter().any(|wire| wire.to.node == node.id && inside(&wire.from.node) && wire.kind == WireKind::HandsWorkTo)
-        }) {
-            Some(node) => node.id.clone(),
-            None => return refuse("A swarm needs an agent to start it.".into()),
-        },
+    // The node the team is named after, and without a Lead its entry: the
+    // first that gets work from outside, else the first agent nothing
+    // inside hands work to.
+    let first = match entries.first() {
+        Some(entry) => Some((*entry).clone()),
+        None => picked
+            .iter()
+            .find(|node| {
+                node.kind.agent().is_some()
+                    && !outer.wires.iter().any(|wire| wire.to.node == node.id && inside(&wire.from.node) && wire.kind == WireKind::HandsWorkTo)
+            })
+            .map(|node| node.id.clone()),
+    };
+    let lead = new_lead.then(|| ids.node());
+    let entry = match (&lead, &first) {
+        (Some(lead), _) => lead.clone(),
+        (None, Some(first)) => first.clone(),
+        (None, None) => return refuse("A team needs an agent to start it.".into()),
     };
     for wire in incoming.iter().chain(&outgoing) {
         if wire.kind == WireKind::CanTalk {
             let end = if inside(&wire.from.node) { &wire.from.node } else { &wire.to.node };
             if *end != entry {
                 return refuse(format!(
-                    "Only the swarm's lead talks outside it: ‘{}’ has a can-talk wire leaving the selection.",
+                    "Only the team's lead talks outside it: ‘{}’ has a can-talk wire leaving the selection.",
                     name_of(end)
                 ));
             }
         }
     }
+    // A retry goes back into one agent; a team can't be one's target. Taking
+    // the wire's source in keeps the loop inside.
+    if let Some(wire) = incoming.iter().find(|wire| wire.retry.is_some()) {
+        return refuse(format!(
+            "‘{}’ goes back to ‘{}’ to try again; put ‘{}’ in the team too, or leave ‘{}’ out.",
+            name_of(&wire.from.node),
+            name_of(&wire.to.node),
+            name_of(&wire.from.node),
+            name_of(&wire.to.node)
+        ));
+    }
     if let Some(wire) = outgoing.iter().find(|wire| wire.kind == WireKind::HandsWorkTo) {
         return refuse(format!(
-            "‘{}’ hands work to ‘{}’ outside the selection; put both in the swarm or neither.",
+            "‘{}’ hands work to ‘{}’ outside the selection; put both in the team or neither.",
             name_of(&wire.from.node),
             name_of(&wire.to.node)
         ));
     }
 
-    // The inner graph: the picked nodes moved so the input fits on their left.
-    let min_x = picked.iter().map(|node| node.at[0]).fold(f32::INFINITY, f32::min);
-    let min_y = picked.iter().map(|node| node.at[1]).fold(f32::INFINITY, f32::min);
-    let shift = |at: Pos| [at[0] - min_x + INNER_LEFT, at[1] - min_y];
-    let mut inner_nodes: Vec<Node> = picked.iter().map(|node| Node { at: shift(node.at), ..(*node).clone() }).collect();
-    let entry_y = inner_nodes.iter().find(|node| node.id == entry).map_or(0., |node| node.at[1]);
-    let max_x = inner_nodes.iter().map(|node| node.at[0]).fold(INNER_LEFT, f32::max);
-    let mut inner_wires: Vec<Wire> =
-        outer.wires.iter().filter(|wire| inside(&wire.from.node) && inside(&wire.to.node)).cloned().collect();
-
-    let input = ids.node();
-    let output = ids.node();
-    let wire = |kind: WireKind, from: (&NodeId, &str), to: (&NodeId, &str), ids: &mut Ids| Wire {
-        id: ids.wire(),
-        kind,
-        from: PortRef { node: from.0.clone(), port: PortId::new(from.1) },
-        to: PortRef { node: to.0.clone(), port: PortId::new(to.1) },
-        retry: None,
-    };
-    let starts_by_exec = incoming.iter().any(|wire| wire.kind == WireKind::RunsNext);
-    if starts_by_exec {
-        inner_wires.push(wire(WireKind::RunsNext, (&input, "then"), (&entry, "start"), ids));
-    }
-    let entry_takes_work = outer
-        .node(&entry)
-        .is_some_and(|node| dove_flow::ports::find(&node.kind, &flow.swarms, &PortId::new("task")).is_some());
-    if entry_takes_work {
-        inner_wires.push(wire(WireKind::HandsWorkTo, (&input, "task"), (&entry, "task"), ids));
-    }
-
     // Results leaving the selection: one output per outside input they
-    // feed, named after the first source port ("result"; editable).
+    // feed, named after the first source port ("result"; editable). A Lead
+    // answers under the first one's name ("answer" when none leaves).
     let mut outputs: Vec<(String, PortRef)> = Vec::new();
     let mut output_of: HashMap<PortRef, String> = HashMap::new();
+    let mut output_wires: Vec<(PortRef, String)> = Vec::new();
     for leaving in outgoing.iter().filter(|wire| wire.kind == WireKind::Results) {
         let name = match output_of.get(&leaving.to) {
             Some(name) => name.clone(),
@@ -495,33 +501,169 @@ pub fn make_swarm(
                 name
             }
         };
-        inner_wires.push(wire(WireKind::Results, (&leaving.from.node, leaving.from.port.as_str()), (&output, &name), ids));
+        output_wires.push((leaving.from.clone(), name));
     }
-    // Done: the runs-next wires leaving the selection, else the entry agent's `then`.
-    let exits: Vec<&&Wire> = outgoing.iter().filter(|wire| wire.kind == WireKind::RunsNext).collect();
-    let mut done_from: Vec<PortRef> = Vec::new();
-    for exit in &exits {
-        if !done_from.contains(&exit.from) {
-            done_from.push(exit.from.clone());
+    let answer = lead.as_ref().map(|lead| {
+        // The first result leaving the selection, by the name its agent returns it under ("explanation").
+        let said = outgoing
+            .iter()
+            .find(|wire| wire.kind == WireKind::Results)
+            .and_then(|wire| outer.node(&wire.from.node))
+            .and_then(|node| node.kind.agent())
+            .and_then(|agent| agent.returns.as_ref())
+            .map(|returns| returns.name.trim().to_owned())
+            .filter(|name| !name.is_empty());
+        let old = outputs.first().map(|(name, _)| name.clone());
+        let name = match (&old, said) {
+            (Some(old), Some(said)) if !outputs.iter().any(|(name, _)| *name == said) => {
+                outputs[0].0.clone_from(&said);
+                for fed in output_of.values_mut().filter(|fed| **fed == *old) {
+                    fed.clone_from(&said);
+                }
+                said
+            }
+            (Some(old), _) => old.clone(),
+            (None, _) => "answer".to_owned(),
+        };
+        output_wires.retain(|(_, fed)| Some(fed) != old.as_ref() && *fed != name);
+        output_wires.insert(0, (PortRef { node: lead.clone(), port: PortId::new("result") }, name.clone()));
+        if outputs.is_empty() {
+            outputs.push((name.clone(), PortRef { node: lead.clone(), port: PortId::new("result") }));
         }
+        name
+    });
+    let lead_node = lead.as_ref().zip(answer.as_ref()).map(|(lead, answer)| Node {
+        name: String::new(),
+        color: None,
+        off: false,
+        id: lead.clone(),
+        at: [0., 0.],
+        kind: NodeKind::TeamLead(dove_flow::model::AgentNode {
+            role: free_role(flow, "Lead"),
+            purpose: "Splits the job, asks members, writes the answer".to_owned(),
+            returns: Some(dove_flow::model::Returns { ty: dove_flow::model::PinType::Text, name: answer.clone() }),
+            ..Default::default()
+        }),
+    });
+
+    // The inner graph: the picked nodes moved so the input fits on their
+    // left, or below a Lead.
+    let min_x = picked.iter().map(|node| node.at[0]).fold(f32::INFINITY, f32::min);
+    let min_y = picked.iter().map(|node| node.at[1]).fold(f32::INFINITY, f32::min);
+    let lead_size = lead_node.as_ref().map(|node| size(flow, node));
+    let offset = lead_size.map_or([INNER_LEFT, 0.], |[_, h]| [MEMBERS_LEFT, h + MEMBERS_BELOW]);
+    let shift = |at: Pos| [at[0] - min_x + offset[0], at[1] - min_y + offset[1]];
+    let mut inner_nodes: Vec<Node> = picked.iter().map(|node| Node { at: shift(node.at), ..(*node).clone() }).collect();
+    let mut inner_wires: Vec<Wire> =
+        outer.wires.iter().filter(|wire| inside(&wire.from.node) && inside(&wire.to.node)).cloned().collect();
+    let wire = |kind: WireKind, from: (&NodeId, &str), to: (&NodeId, &str), ids: &mut Ids| Wire {
+        after_limit: Default::default(),
+        ask: None,
+        via: Vec::new(),
+        id: ids.wire(),
+        kind,
+        from: PortRef { node: from.0.clone(), port: PortId::new(from.1) },
+        to: PortRef { node: to.0.clone(), port: PortId::new(to.1) },
+        retry: None,
+    };
+    if let Some(mut node) = lead_node {
+        // As the design lays a team out: the Lead right of the input, the
+        // members it asks in a row below it.
+        node.at = [LEAD_LEFT, 0.];
+        // The members side by side in the order they stood, each as wide as
+        // a card in a team (wider than outside, so keeping their old
+        // places would overlap them).
+        let mut order: Vec<usize> = (0..inner_nodes.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (inner_nodes[a].at, inner_nodes[b].at);
+            a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1]))
+        });
+        let mut x = MEMBERS_LEFT;
+        for ix in order {
+            inner_nodes[ix].at = [x, offset[1]];
+            x += size(flow, &inner_nodes[ix])[0] + super::geometry::MEMBER_GAP;
+        }
+        // A member the flow runs inside the team (after another, or from a
+        // Parallel lane) can't also be asked: it keeps its place.
+        let run_inside = |member: &NodeId| {
+            inner_wires.iter().any(|wire| {
+                wire.to.node == *member
+                    && match wire.kind {
+                        WireKind::RunsNext => wire.to.port.as_str() == "start" && wire.retry.is_none(),
+                        WireKind::HandsWorkTo => wire.from.port.as_str() != "hands",
+                        _ => false,
+                    }
+            })
+        };
+        let asked: Vec<NodeId> =
+            picked.iter().filter(|member| member.kind.agent().is_some() && !run_inside(&member.id)).map(|member| member.id.clone()).collect();
+        for member in &asked {
+            inner_wires.push(Wire { ask: Some(Default::default()), ..wire(WireKind::HandsWorkTo, (&node.id, "hands"), (member, "task"), ids) });
+        }
+        inner_nodes.insert(0, node);
     }
-    if done_from.is_empty() && picked.iter().any(|node| node.id == entry && node.kind.agent().is_some()) {
-        done_from.push(PortRef { node: entry.clone(), port: PortId::new("then") });
+    // The input and output sit level with the entry's top pin.
+    let (entry_y, output_x) = match lead_size {
+        Some(_) => {
+            let right = inner_nodes.iter().map(|node| node.at[0] + size(flow, node)[0]).fold(LEAD_LEFT, f32::max);
+            (LEAD_PIN_Y, right + LEAD_OUTPUT_GAP)
+        }
+        None => {
+            let max_x = inner_nodes.iter().map(|node| node.at[0]).fold(INNER_LEFT, f32::max);
+            (inner_nodes.iter().find(|node| node.id == entry).map_or(0., |node| node.at[1]), max_x + OUTPUT_GAP)
+        }
+    };
+
+    let input = ids.node();
+    let output = ids.node();
+    let starts_by_exec = incoming.iter().any(|wire| wire.kind == WireKind::RunsNext);
+    if starts_by_exec || lead.is_some() {
+        inner_wires.push(wire(WireKind::RunsNext, (&input, "then"), (&entry, "start"), ids));
+    }
+    let entry_takes_work = lead.is_some()
+        || outer.node(&entry).is_some_and(|node| dove_flow::ports::find(&node.kind, &flow.swarms, &PortId::new("task")).is_some());
+    if entry_takes_work {
+        inner_wires.push(wire(WireKind::HandsWorkTo, (&input, "task"), (&entry, "task"), ids));
+    }
+    for (from, name) in &output_wires {
+        inner_wires.push(wire(WireKind::Results, (&from.node, from.port.as_str()), (&output, name), ids));
+    }
+    // Done: a Lead's `then`; else the runs-next wires leaving the
+    // selection, else the entry agent's `then`.
+    let mut done_from: Vec<PortRef> = Vec::new();
+    if let Some(lead) = &lead {
+        done_from.push(PortRef { node: lead.clone(), port: PortId::new("then") });
+    } else {
+        for exit in outgoing.iter().filter(|wire| wire.kind == WireKind::RunsNext) {
+            if !done_from.contains(&exit.from) {
+                done_from.push(exit.from.clone());
+            }
+        }
+        if done_from.is_empty() && picked.iter().any(|node| node.id == entry && node.kind.agent().is_some()) {
+            done_from.push(PortRef { node: entry.clone(), port: PortId::new("then") });
+        }
     }
     for from in &done_from {
         inner_wires.push(wire(WireKind::RunsNext, (&from.node, from.port.as_str()), (&output, "done"), ids));
     }
-    inner_nodes.insert(0, Node { id: input.clone(), at: [0., entry_y], kind: NodeKind::SwarmInput });
+    inner_nodes.insert(0, Node { name: String::new(), color: None, off: false, id: input.clone(), at: [0., entry_y], kind: NodeKind::SwarmInput });
     inner_nodes.push(Node {
+        name: String::new(),
+        color: None,
+        off: false,
         id: output.clone(),
-        at: [max_x + OUTPUT_GAP, entry_y],
+        at: [output_x, entry_y],
         kind: NodeKind::SwarmOutput { outputs: outputs.iter().map(|(name, _)| name.clone()).collect() },
     });
 
-    let entry_name = picked.iter().find(|node| node.id == entry).map(|node| node_name(flow, node)).unwrap_or_default();
-    let swarm_name = if entry_name.is_empty() { "Swarm".to_owned() } else { format!("{entry_name} swarm") };
+    let entry_name = first
+        .as_ref()
+        .and_then(|first| picked.iter().find(|node| node.id == *first))
+        .map(|node| node_name(flow, node))
+        .unwrap_or_default();
+    let swarm_name = if entry_name.is_empty() { "Team".to_owned() } else { format!("{entry_name} team") };
     let swarm = swarm_id(flow, &swarm_name);
-    let def = Swarm { name: swarm_name, graph: Graph { nodes: inner_nodes, wires: inner_wires } };
+    let def = Swarm { name: swarm_name, graph: Graph { comments: Vec::new(), nodes: inner_nodes, wires: inner_wires }, ..Swarm::default() };
 
     // The Swarm node at the selection's centre, wired as the selection was.
     let node_id = ids.node();
@@ -530,7 +672,7 @@ pub fn make_swarm(
         (right.max(node.at[0] + w), bottom.max(node.at[1] + h))
     });
     let center = [(min_x + max_right) / 2., (min_y + max_bottom) / 2.];
-    let mut swarm_node = Node { id: node_id.clone(), at: [0., 0.], kind: NodeKind::Swarm { swarm: swarm.clone() } };
+    let mut swarm_node = Node { name: String::new(), color: None, off: false, id: node_id.clone(), at: [0., 0.], kind: NodeKind::Swarm { swarm: swarm.clone() } };
     let mut flow_with_def = flow.clone();
     flow_with_def.swarms.insert(swarm.clone(), def.clone());
     let [w, h] = size(&flow_with_def, &swarm_node);
@@ -544,7 +686,11 @@ pub fn make_swarm(
             WireKind::CanTalk => "talk",
             WireKind::Results => continue,
         };
-        rewired.push(Wire { to: PortRef { node: node_id.clone(), port: PortId::new(port) }, ..(*wire_in).clone() });
+        let rewire = Wire { to: PortRef { node: node_id.clone(), port: PortId::new(port) }, ..(*wire_in).clone() };
+        // Several entries fed from one port became the Lead's: one wire.
+        if !rewired.iter().any(|done| done.from == rewire.from && done.to == rewire.to) {
+            rewired.push(rewire);
+        }
     }
     for wire_out in &outgoing {
         let from = match wire_out.kind {
@@ -566,7 +712,26 @@ pub fn make_swarm(
     let put = Edit::PutSwarm { id: swarm, before: None, after: Some(def) };
     put.apply(&mut after_remove);
     let added = Edit::add(&after_remove, scope, vec![swarm_node], rewired);
-    Ok((Edit::Batch(vec![removed, put, added]), node_id))
+    let mut edits = vec![removed, put, added];
+    // A Lead asking the members is one level deeper: raise the flow's
+    // nesting limit as far as that needs, so the team runs.
+    if lead.is_some() {
+        let deep = |flow: &Flow| dove_flow::validate(flow).iter().any(|problem| problem.code == "F12");
+        edits[2].apply(&mut after_remove);
+        if deep(&after_remove) && !deep(flow) {
+            let before = FlowMeta::of(&after_remove);
+            let mut raised = before.clone();
+            for _ in 0..3 {
+                raised.limits.max_depth = raised.limits.max_depth.saturating_add(1);
+                raised.put(&mut after_remove);
+                if !deep(&after_remove) {
+                    break;
+                }
+            }
+            edits.push(Edit::SetFlow { before, after: raised });
+        }
+    }
+    Ok((Edit::Batch(edits), node_id))
 }
 
 /// Put a Swarm node's inner nodes back in its place, wired as the swarm's
@@ -611,6 +776,9 @@ pub fn ungroup(
     let nodes: Vec<Node> = inner_nodes
         .iter()
         .map(|inner| Node {
+            name: String::new(),
+            color: None,
+            off: false,
             id: renamed(&inner.id),
             at: [(inner.at[0] + offset[0]).round(), (inner.at[1] + offset[1]).round()],
             kind: inner.kind.clone(),
@@ -627,6 +795,9 @@ pub fn ungroup(
     for inner in def.graph.wires.iter().filter(|wire| !is_io(&wire.from.node) && !is_io(&wire.to.node)) {
         let id = fresh_wire(inner, ids);
         wires.push(Wire {
+            after_limit: Default::default(),
+            ask: None,
+            via: Vec::new(),
             id,
             from: PortRef { node: renamed(&inner.from.node), port: inner.from.port.clone() },
             to: PortRef { node: renamed(&inner.to.node), port: inner.to.port.clone() },
@@ -671,7 +842,7 @@ pub fn ungroup(
         };
         for (ix, (from, to)) in ends.into_iter().enumerate() {
             let id = if ix == 0 { outer_wire.id.clone() } else { fresh_wire(outer_wire, ids) };
-            wires.push(Wire { id, from, to, ..outer_wire.clone() });
+            wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id, from, to, ..outer_wire.clone() });
         }
     }
 
@@ -785,7 +956,7 @@ impl Fragment {
             .map(|node| {
                 let id = ids.node();
                 rename.insert(node.id.clone(), id.clone());
-                Node { id, at: [node.at[0] - min_x + at[0], node.at[1] - min_y + at[1]], kind: re_swarm(&node.kind) }
+                Node { name: String::new(), color: None, off: false, id, at: [node.at[0] - min_x + at[0], node.at[1] - min_y + at[1]], kind: re_swarm(&node.kind) }
             })
             .collect();
         let wires: Vec<Wire> = self
@@ -793,6 +964,9 @@ impl Fragment {
             .iter()
             .filter_map(|wire| {
                 Some(Wire {
+                    after_limit: Default::default(),
+                    ask: None,
+                    via: Vec::new(),
                     id: ids.wire(),
                     from: PortRef { node: rename.get(&wire.from.node)?.clone(), port: wire.from.port.clone() },
                     to: PortRef { node: rename.get(&wire.to.node)?.clone(), port: wire.to.port.clone() },

@@ -39,7 +39,6 @@ use crate::{
         nest::{NestCard, NestEvent, NestKind, NestView},
         top_strip,
     },
-    first_run::{FirstRun, FirstRunEvent},
     pages::{agents::AgentsPage, run::RunPage},
     history::History,
     motion,
@@ -73,6 +72,7 @@ use crate::{
 };
 
 mod code_layout;
+mod keyboard;
 
 /// Bumped when the default layout changes incompatibly; older saved layouts
 /// are then replaced by the default.
@@ -109,8 +109,6 @@ const ORCHESTRATION_FLOW_NEEDS_WIDTH: Pixels = px(340.);
 const FRAME_WIDTH: Pixels = px(1440.);
 /// The docks sized against the window.
 const DOCKS: [DockPlacement; 3] = [DockPlacement::Left, DockPlacement::Right, DockPlacement::Bottom];
-/// The empty window's one line, while no project is open.
-const NO_PROJECT: &str = concat!("No project open. Open a folder with + or ", crate::actions::secondary_name!(), "+O.");
 /// Regions in the order their blocks appear in the flight bar.
 const BAR_ORDER: [DockPlacement; 4] = [
     DockPlacement::Left,
@@ -456,7 +454,6 @@ pub struct Workspace {
     view_fade: Option<ViewFade>,
     palette: Entity<Palette>,
     nest: Entity<NestView>,
-    first_run: Entity<FirstRun>,
     /// The top bar's and status bar's popups.
     shell_popups: Entity<ShellPopups>,
     agents_manager: Entity<AgentsManager>,
@@ -503,6 +500,9 @@ pub struct Workspace {
     history: History,
     /// The Code view's arrangement: hidden panels, closed tabs.
     code: code_layout::State,
+    /// F6's areas, the keys overlay, the jump to what needs you, the
+    /// read-out (`keyboard`).
+    keys: keyboard::State,
     /// How the code view's docks follow the window.
     dock_fit: DockFit,
     _subscriptions: Vec<Subscription>,
@@ -534,7 +534,6 @@ impl Workspace {
         let palette = cx.new(|cx| Palette::new(weak.clone(), window, cx));
         let shell_popups = cx.new(|cx| ShellPopups::new(weak.clone(), window, cx));
         let nest = cx.new(NestView::new);
-        let first_run = cx.new(|cx| FirstRun::new(window, cx));
         let agents_manager = cx.new(AgentsManager::new);
         let flow_editor = cx.new(|cx| FlowEditor::new(window, cx));
         let agent_store = AgentStore::global(cx);
@@ -576,17 +575,6 @@ impl Workspace {
                     this.arm_watch(session);
                 }
             }),
-            cx.subscribe_in(&first_run, window, |this, _, event: &FirstRunEvent, window, cx| match event {
-                FirstRunEvent::Changed => this.settings_changed(window, cx),
-                FirstRunEvent::OpenFolder(path) => {
-                    // A new project of the window (crate::projects), opened
-                    // outside this update: the window's shell updates us.
-                    let path = path.clone();
-                    window.defer(cx, move |window, cx| crate::projects::open_project(path, window, cx));
-                }
-                FirstRunEvent::OpenSettings(page) => this.open_settings_page(*page, window, cx),
-                FirstRunEvent::ConnectHost => crate::remote::toggle_switcher(window, cx),
-            }),
             cx.subscribe_in(
                 &agents_manager,
                 window,
@@ -604,7 +592,7 @@ impl Workspace {
                     }
                     cx.notify();
                 }
-                FlowEditorEvent::TestRun { flow, post } => this.test_run_flow(flow.clone(), *post, window, cx),
+                FlowEditorEvent::OpenProviders => this.open_settings_page(crate::settings::registry::Page::Ai, window, cx),
                 FlowEditorEvent::OpenMcpSettings => this.open_settings_page(crate::settings::registry::Page::Tools, window, cx),
             }),
             // The top bar and the status bar count the agents' tasks.
@@ -660,7 +648,6 @@ impl Workspace {
             view_fade: None,
             palette,
             nest,
-            first_run,
             shell_popups,
             agents_manager,
             flow_editor,
@@ -684,17 +671,12 @@ impl Workspace {
             blank,
             history: History::default(),
             code: code_layout::State::default(),
+            keys: keyboard::State::default(),
             dock_fit: DockFit::default(),
             _subscriptions: subscriptions,
         };
         if !blank {
             this.restore_layout(window, cx);
-        }
-        // The very first launch opens on the welcome (over the shown
-        // project, not one restored in the background).
-        if !this.settings.first_run_done && !crate::projects::opening_in_background(cx) {
-            let focus = this.focus_handle.clone();
-            this.first_run.update(cx, |first_run, cx| first_run.show(focus, window, cx));
         }
         if !blank {
             build::load_targets(this.root(cx), cx);
@@ -747,6 +729,11 @@ impl Workspace {
             self.refocus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the status bar shows (Settings › Appearance).
+    pub(crate) fn status_bar_shown(&self) -> bool {
+        self.settings.code_layout.status_bar
     }
 
     fn root(&self, cx: &App) -> PathBuf {
@@ -1109,6 +1096,7 @@ impl Workspace {
             || crate::remote::overlay(cx).is_some()
             || crate::live_share::overlay(cx).is_some()
             || crate::ai::overlay(window, cx).is_some()
+            || crate::pages::flows::dialog_open(window, cx)
     }
 
     // Layout persistence. Only the code view's layout is saved; tool views
@@ -1558,9 +1546,8 @@ impl Workspace {
 
     // The Flock flow editor.
 
-    /// Open the editor on the saved flow `id`; Done goes back to Settings
-    /// when `from_settings`.
-    pub fn open_flow_editor(&mut self, id: FlowId, from_settings: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open the editor on the saved flow `id`.
+    pub fn open_flow_editor(&mut self, id: FlowId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(agent_dir) = dove_agents::native::agent_dir() else {
             notify(window, cx, NoticeLevel::Error, "The Flock flow can't open: no configuration folder");
             return;
@@ -1570,10 +1557,43 @@ impl Workspace {
             Ok(flow) => {
                 self.close_overlays(window, cx);
                 let cwd = (!self.blank).then(|| self.root(cx));
-                self.flow_editor.update(cx, |editor, cx| editor.open(flow, Some(store), cwd, from_settings, window, cx));
+                self.flow_editor.update(cx, |editor, cx| editor.open(flow, Some(store), cwd, window, cx));
             }
             Err(err) => notify(window, cx, NoticeLevel::Error, format!("The Flock flow can't open: {err}")),
         }
+    }
+
+    /// Open the editor on the project flow file at `path` (`.dove/flows/<slug>.json`).
+    pub fn open_project_flow(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match dove_flow::project::read(&path) {
+            Ok(flow) => {
+                self.close_overlays(window, cx);
+                let cwd = (!self.blank).then(|| self.root(cx));
+                self.flow_editor.update(cx, |editor, cx| editor.open_at(flow, Some(crate::flow_editor::doc::Place::Project(path)), None, cwd, window, cx));
+            }
+            Err(err) => notify(window, cx, NoticeLevel::Error, format!("The flow can't open: {err}")),
+        }
+    }
+
+    /// [`Self::open_project_flow`] on its Versions tab ("See what changed" of a pulled flow).
+    pub fn open_project_flow_versions(&mut self, path: std::path::PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_project_flow(path, window, cx);
+        self.flow_editor.update(cx, |editor, cx| editor.show_versions(window, cx));
+    }
+
+    /// Open the editor on `flow`, not saved until Save flow (a new flow, a
+    /// template's copy: `template` names it in the header).
+    pub fn open_unsaved_flow(&mut self, flow: dove_flow::Flow, template: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        let cwd = (!self.blank).then(|| self.root(cx));
+        self.flow_editor.update(cx, |editor, cx| editor.open_at(flow, None, Some(template.unwrap_or_default()), cwd, window, cx));
+    }
+
+    /// The Flows page's "Describe a flow…": a new flow Build with AI makes from `prompt`.
+    pub fn build_flow_with_ai(&mut self, prompt: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_overlays(window, cx);
+        let cwd = (!self.blank).then(|| self.root(cx));
+        self.flow_editor.update(cx, |editor, cx| editor.build_with_ai(prompt, cwd, window, cx));
     }
 
     /// "Edit Flock flow…": the flow this project uses; with none of its own,
@@ -1599,29 +1619,7 @@ impl Workspace {
                 }
             }
         };
-        self.open_flow_editor(id, false, window, cx);
-    }
-
-    /// The editor's Test run: a new Flock chat on the flow. A flow without
-    /// On prompt fires its first trigger with a sample payload.
-    fn test_run_flow(&mut self, id: FlowId, post: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(flock) = self.startable_flock(window, cx) else { return };
-        let trigger = dove_agents::native::agent_dir()
-            .map(|dir| FlowStore::open(&dir))
-            .and_then(|store| store.load(&id).ok())
-            .and_then(|flow| {
-                let prompt = flow.graph.nodes.iter().any(|node| matches!(node.kind, dove_flow::model::NodeKind::OnPrompt));
-                (!prompt).then(|| flow.graph.nodes.iter().find(|node| node.kind.is_trigger()).map(|node| node.id.clone())).flatten()
-            });
-        self.flow_editor.update(cx, |editor, cx| editor.close(window, cx));
-        let root = self.root(cx);
-        let choice = dove_agents::FlowChoice::TestRun { flow: id.as_str().into(), post };
-        let session = AgentStore::global(cx).update(cx, |store, cx| store.start_with_flow(&flock, root, choice, cx));
-        if let Some(trigger) = trigger {
-            let payload = dove_agents::TriggerPayload { text: "A test run of this flow.".to_owned(), ..Default::default() };
-            session.update(cx, |session, cx| session.fire(trigger.as_str().into(), payload, cx));
-        }
-        self.open_session(session, window, cx);
+        self.open_flow_editor(id, window, cx);
     }
 
     /// Show `session`'s task in the Code view's agents panel.
@@ -1994,7 +1992,7 @@ impl Workspace {
         });
         cx.spawn_in(window, async move |this, cx| {
             let prepared = work.await;
-            let _ = this.update_in(cx, |this, window, cx| match prepared {
+            let _ = this.update_in(cx, |_, window, cx| match prepared {
                 Ok(prepared) => {
                     let (tree, brief) = (prepared.tree.clone(), prepared.brief.clone());
                     let prompt = crate::pr_flock::jobs::prompt(&prepared.pr);
@@ -2002,22 +2000,14 @@ impl Workspace {
                     session.update(cx, |session, cx| session.rename(format!("Address review on #{number}").into(), cx));
                     crate::pr_flock::run::ReviewRun::register(root, prepared, &session, cx);
                     session.update(cx, |session, cx| session.prompt(prompt, vec![dove_agents::Attachment::from_path(brief)], cx));
-                    this.open_session(session, window, cx);
+                    // The run shows in the pull request's Conversation (its
+                    // card has Open task), where its replies land.
+                    window.defer(cx, move |window, cx| crate::pages::changes::show_pull_request(number, window, cx));
                 }
                 Err(err) => notify(window, cx, NoticeLevel::Error, format!("Can't start a task for #{number}: {err:#}")),
             });
         })
         .detach();
-    }
-
-    fn settings_changed(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.settings = Settings::load();
-        self.settings.apply_motion(cx);
-        if !settings::store::get::<bool>("appearance.panes_overview", None) && self.nest.read(cx).is_visible() {
-            self.nest_held = false;
-            self.nest.update(cx, |nest, cx| nest.hide(cx));
-        }
-        cx.notify();
     }
 
     fn nest_cards(&self, cx: &App) -> Vec<NestCard> {
@@ -2782,9 +2772,14 @@ impl Workspace {
         self.focus_panel(PanelId::from(pane.entity_id()), window, cx);
     }
 
-    /// Show pull request `number` in the Changes pane; `review`: with the
-    /// Submit review popover up once it is read.
+    /// Show pull request `number`: its Conversation in the Changes view;
+    /// `review`: in the Changes pane with the Submit review popover up once
+    /// it is read.
     pub fn open_pull_request(&mut self, number: u64, review: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !review {
+            window.defer(cx, move |window, cx| crate::pages::changes::show_pull_request(number, window, cx));
+            return;
+        }
         self.open_changes(OpenChanges { source: crate::panes::changes_view::Source::PullRequest { number }, root: None }, window, cx);
         if review && let Some(pane) = self.panels_of::<ChangesView>(cx).into_iter().next() {
             pane.update(cx, |pane, cx| pane.open_pr_submit(window, cx));
@@ -3168,8 +3163,22 @@ impl Workspace {
     /// and Changes views, the branch, and the palette's input while Ctrl K
     /// is open.
     fn top_bar_info(&self, cx: &App) -> TopBarInfo {
+        let mut info = self.top_bar_base(cx);
+        // The first launch and the start screen: the views wait for a
+        // project, and the chip names the one the first launch picked.
+        if let Some(bar) = crate::projects::bar_state(self.weak.entity_id(), cx) {
+            info.views_off = bar.views_off;
+            info.view = None;
+            if let Some(name) = bar.project {
+                info.project = Some(crate::projects::chip(name, cx));
+            }
+        }
+        info
+    }
+
+    fn top_bar_base(&self, cx: &App) -> TopBarInfo {
         let palette = self.palette.read(cx);
-        let input = palette.is_open().then(|| palette.input_element());
+        let input = palette.is_open().then(|| palette.input_element(cx));
         let popups = self.shell_popups.read(cx);
         let (anchors, open) = (popups.anchors(), popups.open_popup());
         if self.blank {
@@ -3185,6 +3194,7 @@ impl Workspace {
                 anchors,
                 open,
                 settings_page: false,
+                views_off: false,
             };
         }
         let project = self.project.read(cx);
@@ -3213,12 +3223,23 @@ impl Workspace {
             anchors,
             open,
             settings_page: self.views.current() == ViewKind::Settings,
+            views_off: false,
         }
     }
 
     /// The status bar: the branch, problems, agents, and the active file's
     /// caret, indentation, encoding and language.
     fn status_info(&self, cx: &App) -> StatusInfo {
+        let mut info = self.status_base(cx);
+        // "No project open", or the first launch's clone.
+        if let Some(note) = crate::projects::bar_state(self.weak.entity_id(), cx).and_then(|bar| bar.note) {
+            let t = tokens(cx);
+            info.extras.insert(0, div().text_size(px(11.5)).text_color(t.text_muted).child(note).into_any_element());
+        }
+        info
+    }
+
+    fn status_base(&self, cx: &App) -> StatusInfo {
         let popups = self.shell_popups.read(cx);
         let (anchors, open) = (popups.anchors(), popups.open_popup());
         if self.blank {
@@ -3247,7 +3268,7 @@ impl Workspace {
         };
         StatusInfo {
             branch,
-            problems: problems::counts(cx),
+            problems: Some(problems::counts(cx)),
             working,
             needs_you,
             // The caret shows in the Code and Changes views, as the design has it.
@@ -3432,6 +3453,10 @@ impl Render for Workspace {
             self.note_focus(window, cx);
         }
         let t = tokens(cx);
+        // A narrow window: the panes that became rails, and what is open
+        // over the editor (`crate::narrow`).
+        self.fit_width(window, cx);
+        let narrow = self.narrow_layers(window, cx);
         // A view switch cross-fades: the view shown before fades out under
         // the new one fading in (no fade under reduced motion: see
         // `show_view`).
@@ -3460,22 +3485,14 @@ impl Render for Workspace {
                     .and_then(|(progress, from)| Some(view_layer(from.clone()?, 1. - progress))),
             )
             .child(view_layer(self.dock_area.clone(), fade.as_ref().map_or(1., |(progress, _)| *progress)));
-        // No project open: the window's colour and one quiet line, like the
-        // empty layout's.
-        let canvas: AnyElement = if self.blank {
-            div()
-                .id("dove-no-project")
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(div().text_size(t.row_size).text_color(t.text_muted).child(NO_PROJECT))
-                .into_any_element()
-        } else {
-            view_layers.into_any_element()
+        // The first launch, or with no project open the start screen
+        // (crate::projects), in the views' place.
+        let canvas: AnyElement = match crate::projects::canvas(self.weak.entity_id(), cx) {
+            Some(canvas) => canvas,
+            None => view_layers.into_any_element(),
         };
 
-        let top_bar = TopBar::new(self.top_bar_info(cx));
+        let top_bar = self.top_bar_region(TopBar::new(self.top_bar_info(cx)), cx);
         let status_bar = self.settings.code_layout.status_bar.then(|| StatusBar::new(self.status_info(cx)));
         // Ctrl K's dropdown hangs centred under the command field.
         let field = self.field_bounds.get();
@@ -3549,12 +3566,10 @@ impl Render for Workspace {
             }))
             .on_action(|_: &OpenDocs, _, cx| cx.open_url(DOCS_URL))
             .on_action(|_: &SendFeedback, _, cx| cx.open_url(FEEDBACK_URL))
-            .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| {
-                this.close_overlays(window, cx);
-                let focus = this.focus_handle.clone();
-                this.first_run.update(cx, |first_run, cx| first_run.show(focus, window, cx));
-            }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowKeys, window, cx| this.show_keys(window, cx)))
+            .on_action(cx.listener(|this, _: &NextArea, window, cx| this.move_area(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousArea, window, cx| this.move_area(false, window, cx)))
             .on_action(cx.listener(|this, action: &SelectTheme, _, cx| this.select_theme(&action.0, cx)))
             // Everything else works in a project: with none open these
             // aren't handled (the palette lists them disabled).
@@ -3590,6 +3605,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ShowAgentsView, window, cx| this.show_tab(ViewTab::Agents, window, cx)))
             .on_action(cx.listener(|this, _: &ShowChangesView, window, cx| this.show_tab(ViewTab::Changes, window, cx)))
             .on_action(cx.listener(|this, _: &ShowRunView, window, cx| this.show_tab(ViewTab::Run, window, cx)))
+            .on_action(cx.listener(|this, _: &JumpToNeedsYou, window, cx| this.jump_to_needs_you(window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::FindInFiles, window, cx| this.search_files_for("", window, cx)))
+            .on_action(cx.listener(|this, _: &AllowRequest, _, cx| this.answer_request(tasks::Answer::Allow, cx)))
+            .on_action(cx.listener(|this, _: &DenyRequest, _, cx| this.answer_request(tasks::Answer::Deny, cx)))
+            .on_action(cx.listener(|this, _: &AlwaysAllowRequest, _, cx| this.answer_request(tasks::Answer::AlwaysAllow, cx)))
             .on_action(cx.listener(|this, _: &ShowBranches, window, cx| {
                 let popups = this.shell_popups.clone();
                 window.defer(cx, move |window, cx| popups.update(cx, |popups, cx| popups.toggle(Popup::Branches, window, cx)));
@@ -3716,9 +3736,22 @@ impl Render for Workspace {
                     .size_full()
                     .gap(px(1.))
                     .child(top_bar)
-                    .child(div().flex_1().min_h_0().child(canvas))
+                    .child(
+                        div()
+                            .flex()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .gap(px(1.))
+                            .children(narrow.left)
+                            .child(div().flex_1().min_w_0().h_full().child(canvas))
+                            .children(narrow.right)
+                            .children(narrow.over),
+                    )
                     .children(status_bar),
             )
+            // The flow editor: the Agents view's page for one flow, under the sheets.
+            .children((self.views.current() == ViewKind::Agents).then(|| self.flow_editor.clone()))
             // Agents' live browsers float over the panes, under the sheets.
             .children(crate::browser_live::overlay(
                 crate::shell::top_bar::HEIGHT + px(1.),
@@ -3729,11 +3762,12 @@ impl Render for Workspace {
             // the one the open agents panel shows, with its own Allow).
             .children(crate::pages::agents::needs_you_notice(
                 self.views.current() != ViewKind::Agents
-                    && !(self.views.current() == ViewKind::Code && self.settings.code_layout.agents_panel && crate::panes::agents_panel::lists_tasks(cx)),
-                (self.views.current() == ViewKind::Code && self.settings.code_layout.agents_panel)
+                    && !(self.views.current() == ViewKind::Code && self.agents_panel_in_sight() && crate::panes::agents_panel::lists_tasks(cx)),
+                (self.views.current() == ViewKind::Code && self.agents_panel_in_sight())
                     .then(|| crate::panes::agents_panel::shown_task(cx))
                     .flatten()
                     .map(|task| task.session.entity_id()),
+                self.agents_right_extent(cx),
                 cx,
             ))
             // The Projects sheet's scrim.
@@ -3749,13 +3783,19 @@ impl Render for Workspace {
                     .child(self.palette.clone()),
             )
             .child(self.shell_popups.clone())
+            // A notification while Dove is in front (crate::notify::banner).
+            .children(crate::notify::banner::overlay(window, cx))
+            // "This task may cost about $2.40" (crate::spending::estimate).
+            .children(crate::spending::estimate::overlay(window, cx))
             .children(crate::remote::overlay(cx))
             .children(crate::live_share::overlay(cx))
             .children(crate::projects::overlays(false, window, cx))
             .child(self.nest.clone())
-            .child(self.first_run.clone())
             .child(self.agents_manager.clone())
-            .child(self.flow_editor.clone())
+            // F6's ring, Ctrl /, Ctrl Shift N and the read-out.
+            .children(self.keyboard_layers(window, cx))
+            // The Flows dialogs (Add a flow, Restore, a merge, a shared flow's first run).
+            .children(crate::pages::flows::overlay(window, cx))
             // Add a provider and the MCP server dialog, over the window
             // whichever pane or page opened them: drawn here only, so each
             // shows once a frame.

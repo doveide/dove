@@ -16,6 +16,7 @@ use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::kit::Control as _;
 use crate::theme::tokens;
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -173,6 +174,10 @@ impl RenderOnce for Btn {
         let disabled = self.disabled;
         let on_click = self.on_click;
         let tooltip = self.tooltip;
+        // What a screen reader names it: its label, else (an icon alone) its
+        // tooltip.
+        let name: SharedString = if self.label.is_empty() { tooltip.clone().unwrap_or_default() } else { self.label.clone() };
+        let keys = self.kbd.clone();
         div()
             .id(self.id)
             .flex()
@@ -191,7 +196,9 @@ impl RenderOnce for Btn {
             .font_weight(weight)
             .text_color(text)
             .whitespace_nowrap()
-            .when(disabled, |this| this.opacity(0.4))
+            .when(disabled, |this| this.opacity(0.4).role(accesskit::Role::Button).aria_label(name.clone()).aria_disabled(true))
+            .when(!disabled, |this| this.control(accesskit::Role::Button, name, &t))
+            .when_some(keys, |this, keys| this.aria_keyshortcuts(keys))
             .when(!disabled, |this| {
                 this.cursor_pointer()
                     .hover(move |this| this.bg(hover_bg))
@@ -232,6 +239,8 @@ pub struct IconBtn {
     radius: Pixels,
     color: Option<Hsla>,
     tooltip: Option<SharedString>,
+    /// What a screen reader calls it when there is no tooltip to say it.
+    name: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -246,6 +255,7 @@ impl IconBtn {
             radius: px(6.),
             color: None,
             tooltip: None,
+            name: None,
             on_click: None,
         }
     }
@@ -273,6 +283,12 @@ impl IconBtn {
         self
     }
 
+    /// Names the button for screen readers without a tooltip ("Clear search").
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
     pub fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_click = Some(Rc::new(handler));
         self
@@ -285,6 +301,7 @@ impl RenderOnce for IconBtn {
         let hover = t.veil(0x0d);
         let color = self.color.unwrap_or(t.text_secondary);
         let on_click = self.on_click;
+        let name: SharedString = self.name.or_else(|| self.tooltip.clone()).unwrap_or_else(|| format!("{:?}", self.icon).into());
         div()
             .id(self.id)
             .flex()
@@ -294,6 +311,7 @@ impl RenderOnce for IconBtn {
             .size(self.size)
             .rounded(self.radius)
             .cursor_pointer()
+            .control(accesskit::Role::Button, name, &t)
             .hover(move |this| this.bg(hover))
             .when_some(on_click, |this, on_click| {
                 this.on_click(move |event, window, cx| {

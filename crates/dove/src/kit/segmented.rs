@@ -10,6 +10,7 @@ use gpui_kit::component::{Icon, tooltip::{ManagedTooltipExt as _, Tooltip}};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::kit::Control as _;
 use crate::theme::tokens;
 
 type SelectHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
@@ -31,16 +32,24 @@ pub struct Segmented {
     selected: Option<usize>,
     large: bool,
     on_select: Option<SelectHandler>,
+    /// What a screen reader calls the whole control ("Views").
+    name: Option<SharedString>,
 }
 
 impl Segmented {
     /// A small control (11.5px labels); [`Segmented::large`] for the top bar's.
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), segments: Vec::new(), selected: None, large: false, on_select: None }
+        Self { id: id.into(), segments: Vec::new(), selected: None, large: false, on_select: None, name: None }
     }
 
     pub fn large(mut self) -> Self {
         self.large = true;
+        self
+    }
+
+    /// Names the control for screen readers.
+    pub fn name(mut self, name: impl Into<SharedString>) -> Self {
+        self.name = Some(name.into());
         self
     }
 
@@ -91,6 +100,8 @@ impl RenderOnce for Segmented {
             .p(px(if large { 3. } else { 2. }))
             .rounded(px(if large { 9. } else { 7. }))
             .bg(t.veil(0x0a))
+            .role(accesskit::Role::TabList)
+            .when_some(self.name, |this, name| this.aria_label(name))
             .children(self.segments.into_iter().enumerate().map(|(ix, segment)| {
                 let selected = self.selected == Some(ix);
                 let on_select = self.on_select.clone();
@@ -113,6 +124,13 @@ impl RenderOnce for Segmented {
                     .text_color(text)
                     .whitespace_nowrap()
                     .cursor_pointer()
+                    // An icon alone is named by its tooltip.
+                    .control(
+                        accesskit::Role::Tab,
+                        if segment.label.is_empty() { segment.tooltip.clone().unwrap_or_default() } else { segment.label.clone() },
+                        &t,
+                    )
+                    .aria_selected(selected)
                     .when(selected, |this| this.bg(selected_bg))
                     .when(!selected, |this| this.hover(move |this| this.bg(hover)))
                     .when_some(on_select, |this, on_select| {
@@ -128,7 +146,7 @@ impl RenderOnce for Segmented {
                                 .text_color(if selected { t.text } else { t.text_secondary }),
                         )
                     })
-                    .child(segment.label)
+                    .when(!segment.label.is_empty(), |this| this.child(segment.label))
                     .children(segment.trailing)
             }))
     }

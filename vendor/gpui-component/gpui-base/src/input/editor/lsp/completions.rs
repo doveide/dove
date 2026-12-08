@@ -160,11 +160,29 @@ pub struct InlineCompletionHint {
     pub label: SharedString,
     pub label_font: SharedString,
     pub label_text: Hsla,
+    /// More keys and what they do, after the first ("Ctrl →", "one word").
+    pub more: Vec<(SharedString, SharedString)>,
+    /// Words after the keys in the label's ink ("· qwen3-coder on this computer").
+    pub tail: SharedString,
 }
 
 /// Characters that make up the word a completion session filters with.
 fn is_word_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+/// dove patch (inline hint): where the next word of `text` ends: what comes
+/// before the word (spaces, punctuation) and the word itself; a line break
+/// first is taken alone.
+fn first_word_end(text: &str) -> usize {
+    if text.starts_with('\n') {
+        return 1;
+    }
+    let lead = text.find(|ch: char| is_word_char(ch) || ch == '\n').unwrap_or(text.len());
+    if text[lead..].starts_with('\n') {
+        return lead.max(1);
+    }
+    text[lead..].find(|ch: char| !is_word_char(ch)).map_or(text.len(), |end| lead + end)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1004,8 +1022,10 @@ impl InputBaseState<EditorMode> {
     }
 
     /// Check if an inline completion suggestion is currently displayed.
+    /// dove patch (inline hint): public, so the app's own Tab (the next
+    /// edit) leaves Tab to a suggestion showing.
     #[inline]
-    pub(crate) fn has_inline_completion(&self) -> bool {
+    pub fn has_inline_completion(&self) -> bool {
         self.extras.inline_completion.item.is_some()
     }
 
@@ -1013,6 +1033,26 @@ impl InputBaseState<EditorMode> {
     pub(crate) fn clear_inline_completion(&mut self, cx: &mut Context<Self>) {
         self.extras.inline_completion = InlineCompletion::default();
         cx.notify();
+    }
+
+    /// dove patch (inline hint): accept the inline completion's next word
+    /// (with what leads up to it); the rest stays shown. Returns true if
+    /// there was a completion.
+    pub(crate) fn accept_inline_completion_word(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(mut item) = self.extras.inline_completion.item.take() else {
+            return false;
+        };
+        let text = item.insert_text.clone();
+        let split = first_word_end(&text);
+        let cursor = self.cursor();
+        let range_utf16 = self.range_to_utf16(&(cursor..cursor));
+        self.replace_text_in_range_silent(Some(range_utf16), &text[..split], window, cx);
+        if split < text.len() {
+            item.insert_text = text[split..].to_string();
+            self.extras.inline_completion.item = Some(item);
+        }
+        cx.notify();
+        true
     }
 
     /// Accept the inline completion, inserting it at the cursor position.
@@ -1037,6 +1077,16 @@ impl InputBaseState<EditorMode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ctrl_right_takes_one_word_of_a_suggestion() {
+        assert_eq!(first_word_end("self.debounce * 4"), 4);
+        assert_eq!(first_word_end(".debounce * 4"), 9);
+        assert_eq!(first_word_end(" * 4"), 4);
+        assert_eq!(first_word_end("\n    x"), 1);
+        assert_eq!(first_word_end(");\n    x"), 2);
+        assert_eq!(first_word_end("word"), 4);
+    }
 
     #[test]
     fn positions_follow_typing_at_the_caret() {

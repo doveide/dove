@@ -33,7 +33,7 @@ pub mod file_renames;
 pub mod installs;
 mod outline;
 mod signature;
-mod suggest;
+pub(crate) mod suggest;
 mod symbols;
 mod words;
 
@@ -627,6 +627,11 @@ impl LspDocument {
     /// Whether the server lists the file's symbols.
     pub fn has_symbols(&self, cx: &App) -> bool {
         self.provider.running(cx).is_some_and(|(_, info)| info.has_document_symbols())
+    }
+
+    /// Whether the file's server is up (started and answering).
+    pub fn is_running(&self, cx: &App) -> bool {
+        self.provider.running(cx).is_some()
     }
 
     /// The file's symbols, in the server's order.
@@ -1581,7 +1586,7 @@ impl CompletionProvider for WordsProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<lsp::InlineCompletionResponse>> {
-        suggest::suggest(text, offset, self.language_id, cx)
+        suggest::suggest(text, offset, self.language_id, &self.path, cx)
     }
 
     fn inline_completion_debounce(&self) -> std::time::Duration {
@@ -2015,7 +2020,7 @@ impl CompletionProvider for DocProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<lsp::InlineCompletionResponse>> {
-        suggest::suggest(text, offset, self.language_id, cx)
+        suggest::suggest(text, offset, self.language_id, &self.path, cx)
     }
 
     fn inline_completion_debounce(&self) -> std::time::Duration {

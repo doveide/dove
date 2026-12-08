@@ -201,6 +201,10 @@ pub struct Button {
     /// as it is open. Kept apart from `selected` because the two states mean
     /// different things, even though they paint the same today.
     open: bool,
+    /// dove patch (a11y press): a popover, menu or dropdown set `open`, so
+    /// this button triggers one and reports whether it's open (expanded),
+    /// which is how UI Automation presses it.
+    popup_trigger: bool,
     toggled: Option<bool>,
     role: RoleOverride,
     variant: ButtonVariant,
@@ -256,6 +260,7 @@ impl Button {
             disabled: false,
             selected: false,
             open: false,
+            popup_trigger: false,
             toggled: None,
             role: RoleOverride::default(),
             variant: ButtonVariant::default(),
@@ -589,6 +594,7 @@ impl Selectable for Button {
 
     fn open(mut self, open: bool) -> Self {
         self.open = open;
+        self.popup_trigger = true;
         self
     }
 
@@ -833,6 +839,7 @@ impl RenderOnce for Button {
             }
         }))
         .selected(selected)
+        .when(self.popup_trigger, |this| this.aria_expanded(self.open))
         .disabled(disabled)
         // Base layers semantic states over the builder chain, so the caller's
         // own style is replayed inside each state to keep it the closest layer.

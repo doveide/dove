@@ -21,7 +21,7 @@ use super::{
     sidebar::{ai_button, empty_icon, progress_bar, spinner},
 };
 use crate::{
-    kit::{Btn, MenuItem, Role, role_icon},
+    kit::{Btn, Control as _, MenuItem, Role, role_icon},
     panes::{
         debug::{
             self as debugger,
@@ -64,6 +64,7 @@ impl RunPage {
             let active = ix == self.active_file || self.split.is_some_and(|split| split.other == ix);
             let dirty = file.read(cx).is_dirty();
             let name: SharedString = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into();
+            let close_label = format!("Close {name}");
             // A library's file (a frame outside the project): "gpui · read only".
             let library = (!debugger::model::path_key(&path).starts_with(&debugger::model::path_key(&root)))
                 .then(|| library_name(&path))
@@ -71,6 +72,8 @@ impl RunPage {
             let group = SharedString::from(format!("run-file-tab-{ix}"));
             h_flex()
                 .id(("run-file-tab", ix))
+                .control(accesskit::Role::Tab, if dirty { format!("{name}, unsaved") } else { name.to_string() }, t)
+                .aria_selected(active)
                 .group(group.clone())
                 .flex_none()
                 .h_full()
@@ -99,6 +102,8 @@ impl RunPage {
                 .child(
                     div()
                         .id(("run-file-close", ix))
+                        .role(accesskit::Role::Button)
+                        .aria_label(close_label)
                         .size(px(16.))
                         .flex()
                         .items_center()
@@ -118,6 +123,7 @@ impl RunPage {
         });
         let split = h_flex()
             .id("run-editor-split")
+            .control(accesskit::Role::Button, "Split", t)
             .flex_none()
             .h(px(23.))
             .px(px(8.))
@@ -130,6 +136,7 @@ impl RunPage {
             .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.open_split_menu(event.position(), window, cx)));
         let more = div()
             .id("run-editor-more")
+            .control(accesskit::Role::Button, "All files and more", t)
             .flex_none()
             .size(px(28.))
             .flex()
@@ -215,6 +222,7 @@ impl RunPage {
                 .child(
                     div()
                         .id("run-frame-back")
+                        .control(accesskit::Role::Link, "Back to where it stopped", t)
                         .text_size(px(12.))
                         .text_color(t.blue)
                         .cursor_pointer()
@@ -342,6 +350,8 @@ impl RunPage {
             };
             h_flex()
                 .id(("run-tab", tab as usize))
+                .control(accesskit::Role::Tab, match &badge { Some((text, _)) => format!("{label}, {text}"), None => label.to_string() }, t)
+                .aria_selected(selected)
                 .flex_none()
                 .h_full()
                 .px(px(if full { 12. } else { 11. }))
@@ -524,6 +534,7 @@ impl RunPage {
                             .child(
                                 div()
                                     .id("explain-follow-up")
+                                    .control(accesskit::Role::Button, "Ask a follow-up", t)
                                     .text_size(px(12.))
                                     .text_color(t.blue)
                                     .cursor_pointer()
@@ -537,6 +548,7 @@ impl RunPage {
                             .child(
                                 div()
                                     .id("explain-copy")
+                                    .control(accesskit::Role::Button, "Copy", t)
                                     .text_size(px(12.))
                                     .text_color(t.text_muted)
                                     .cursor_pointer()
@@ -754,6 +766,8 @@ impl RunPage {
             let selected = self.level == level;
             h_flex()
                 .id(id)
+                .control(accesskit::Role::Tab, match count { Some((count, _)) => format!("{label}, {count}"), None => label.to_owned() }, t)
+                .aria_selected(selected)
                 .gap(px(4.))
                 .py(px(2.))
                 .px(px(8.))
@@ -809,6 +823,8 @@ impl RunPage {
             .child(
                 h_flex()
                     .id("output-follow")
+                    .control(accesskit::Role::CheckBox, "Follow new lines", t)
+                    .aria_toggled(if follow { accesskit::Toggled::True } else { accesskit::Toggled::False })
                     .gap(px(6.))
                     .cursor_pointer()
                     .child(
@@ -831,6 +847,7 @@ impl RunPage {
             .child(
                 div()
                     .id("output-clear")
+                    .control(accesskit::Role::Button, "Clear", t)
                     .text_size(px(12.))
                     .text_color(t.text_secondary)
                     .cursor_pointer()
@@ -858,6 +875,7 @@ impl RunPage {
             let label = place.label();
             div()
                 .id(("log-place", ix))
+                .control(accesskit::Role::Link, format!("Open {label}"), t)
                 .flex_none()
                 .font_family(t.mono_font.clone())
                 .text_size(px(11.5))
@@ -1127,6 +1145,7 @@ impl RunPage {
                 .children(place.map(|(path, label, line)| {
                     div()
                         .id(("problem-place", ix))
+                        .control(accesskit::Role::Link, format!("Open {label}"), t)
                         .flex_none()
                         .font_family(t.mono_font.clone())
                         .text_size(px(11.5))
@@ -1154,6 +1173,7 @@ impl RunPage {
             .child(
                 h_flex()
                     .id("problems-give")
+                    .control(accesskit::Role::Button, "Give to Worker", t)
                     .flex_none()
                     .gap(px(5.))
                     .py(px(3.))
@@ -1301,6 +1321,7 @@ impl RunPage {
             let label = format!("{}:{}", place.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(), place.line);
             div()
                 .id("test-place")
+                .control(accesskit::Role::Link, format!("Open {label}"), t)
                 .flex_none()
                 .font_family(t.mono_font.clone())
                 .text_size(px(11.5))
@@ -1496,6 +1517,7 @@ fn outline_ai(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div
     let purple = t.purple;
     h_flex()
         .id(id)
+        .control(accesskit::Role::Button, label, t)
         .flex_none()
         .gap(px(5.))
         .py(px(3.))
@@ -1516,6 +1538,7 @@ fn outline_ai(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div
 fn red_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div> {
     h_flex()
         .id(id)
+        .control(accesskit::Role::Button, label, t)
         .flex_none()
         .gap(px(5.))
         .py(px(3.))
@@ -1533,7 +1556,7 @@ fn red_button(id: &'static str, label: &'static str, t: &Tokens) -> Stateful<Div
 
 /// A text link.
 fn link(id: &'static str, label: &'static str, color: Hsla) -> Stateful<Div> {
-    div().id(id).flex_none().text_size(px(12.)).text_color(color).cursor_pointer().child(label)
+    div().id(id).role(accesskit::Role::Link).aria_label(label).flex_none().text_size(px(12.)).text_color(color).cursor_pointer().child(label)
 }
 
 /// The task to hand work to: a live one with an agent in `role`, else the

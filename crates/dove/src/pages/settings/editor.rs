@@ -103,6 +103,9 @@ pub const SETTINGS: &[Setting] = &[
         Control::Number { min: 0., max: 2_000., step: 50., unit: "ms" },
     )
     .words("delay debounce ai suggestion"),
+    Setting::new(crate::lsp::suggest::OFF_IN, Page::Editor, "Suggestions", "AI suggestions off in", Def::Strs(&[]), Control::Chips { add: "Markdown, .env files" })
+        .desc("Languages by name, or files by pattern.")
+        .words("ai suggestions off disable language files"),
     Setting::new("editor.language_servers", Page::Editor, "Languages", "Language servers", Def::Null, Control::Block(controls::languages))
         .words("language server lsp rust-analyzer typescript python install update remove node runtime toolchain"),
     Setting::new("editor.open_problems_on_failure", Page::Editor, "Languages", "Show problems when a build fails", Def::Bool(true), Control::Toggle)

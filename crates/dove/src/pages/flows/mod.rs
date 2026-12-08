@@ -1,0 +1,1084 @@
+//! The Flows page (frame "Dove IDE · Agents · Flows"): what the board's
+//! Tasks | Flows switch shows in the Agents view. The flows of the project
+//! (`.dove/flows`, shared through git) and the user's own, each a card with
+//! its graph drawn small, how it starts and what it uses, how often it ran
+//! and what a run costs, the one new tasks use; describing a flow for AI to
+//! build; Import (Add a flow: from a link, a file or pasted); New flow; the
+//! templates (a few here, all nine on their own page, "Start from a
+//! template").
+
+pub mod add;
+pub mod conflict;
+mod dialog;
+pub mod data;
+pub mod first_run;
+mod git;
+pub mod pulled;
+mod gallery_view;
+pub mod share;
+pub mod thumb;
+pub mod versions;
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use dove_flow::{BUILTIN_ID, Flow, FlowId, project, store::FlowStore};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{
+    Icon, WindowExt as _,
+    input::{Input, InputEvent, InputState},
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use self::data::{DEFAULT_TEAM_SUMMARY, Entry, FlowRef, Loaded, Models};
+use crate::{
+    kit::{Control as _, Menu, MenuEvent, MenuItem},
+    panes::PaneDeps,
+    project::NoticeLevel,
+    theme::{Tokens, tokens, with_alpha},
+    workspace::notify,
+};
+
+pub use dialog::{is_open as dialog_open, overlay};
+
+/// Whether the Agents view shows Flows rather than the board.
+#[derive(Default)]
+struct Shown(bool);
+
+impl Global for Shown {}
+
+pub fn shown(cx: &App) -> bool {
+    cx.try_global::<Shown>().is_some_and(|shown| shown.0)
+}
+
+/// Show the Flows page (or the board) in the Agents view.
+pub fn show(flows: bool, cx: &mut App) {
+    cx.set_global(Shown(flows));
+    cx.refresh_windows();
+}
+
+/// The Agents view on Flows: the board's "Flows", the flow chip's "Edit
+/// flows", the flow editor's "‹ Flows".
+pub fn open(window: &mut Window, cx: &mut App) {
+    show(true, cx);
+    if let Some(page) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) {
+        page.update(cx, |page, cx| page.go(Route::List, cx));
+    }
+    window.dispatch_action(Box::new(crate::actions::ShowAgentsView), cx);
+}
+
+/// "See all 9 templates": the Agents view on the templates.
+pub fn open_templates(window: &mut Window, cx: &mut App) {
+    open(window, cx);
+    if let Some(page) = cx.try_global::<Current>().and_then(|current| current.0.upgrade()) {
+        page.update(cx, |page, cx| page.go(Route::Templates, cx));
+    }
+}
+
+/// The page last drawn (one per window's Agents view).
+struct Current(WeakEntity<FlowsPage>);
+
+impl Global for Current {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    List,
+    Templates,
+}
+
+/// The four templates the list offers, in the design's order.
+const LIST_TEMPLATES: [&str; 4] = ["fix-failing-tests", "port-a-file", "nightly-updates", "explain-a-codebase"];
+
+/// The describe box's suggestions.
+const SUGGESTIONS: [&str; 4] = [
+    "Opus thinks, DeepSeek writes the code",
+    "Two models answer, a third picks",
+    "Ask Opus yes or no before anything is pushed",
+    "Use IDA to pull functions out, then explain them",
+];
+
+pub struct FlowsPage {
+    deps: PaneDeps,
+    focus_handle: FocusHandle,
+    pub(crate) route: Route,
+    search: Entity<InputState>,
+    query: SharedString,
+    describe: Entity<InputState>,
+    pub(crate) gallery: gallery_view::GalleryState,
+    loaded: Option<Loaded>,
+    pub(crate) models: Models,
+    loading: Option<Task<()>>,
+    /// What the project's flow folder looked like at the last read (names
+    /// and times), to read again when git or an editor changes it.
+    stamp: Vec<(PathBuf, std::time::SystemTime)>,
+    menu: Option<(Entity<Menu>, Subscription)>,
+    _subscriptions: Vec<Subscription>,
+    _poll: Task<()>,
+}
+
+impl FlowsPage {
+    pub fn new(deps: PaneDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search flows"));
+        let describe = cx.new(|cx| InputState::new(window, cx).placeholder("Describe a flow: who does what, with which model, and what each one sees"));
+        let gallery = gallery_view::GalleryState::new(window, cx);
+        let mut subscriptions = vec![
+            cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
+                if let InputEvent::Change = event {
+                    this.query = input.read(cx).value();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&describe, window, |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.build_described(window, cx);
+                }
+            }),
+        ];
+        subscriptions.extend(gallery.subscriptions(window, cx));
+        if let Some(library) = crate::flow_triggers::FlowLibrary::global(cx) {
+            subscriptions.push(cx.observe(&library, |this, _, cx| this.reload(cx)));
+        }
+        // The roles are read after the page first draws (and again when one is
+        // set or a provider connects): what each card's models are follows them.
+        subscriptions.push(cx.observe_global::<crate::ai::models::Roles>(|this, cx| {
+            this.models = Models::read(cx);
+            cx.notify();
+        }));
+        // The project's folder, every few seconds while dove is open: a pull
+        // or an edit in another program shows without a click.
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(4)).await;
+                let Ok(root) = this.update(cx, |this, cx| this.root(cx)) else { break };
+                let stamp = cx.background_executor().spawn(async move { stamp(root.as_deref()) }).await;
+                if this.update(cx, |this, cx| if this.stamp != stamp { this.reload(cx) }).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut page = Self {
+            deps,
+            focus_handle: cx.focus_handle(),
+            route: Route::List,
+            search,
+            query: SharedString::default(),
+            describe,
+            gallery,
+            loaded: None,
+            models: Models::read(cx),
+            loading: None,
+            stamp: Vec::new(),
+            menu: None,
+            _subscriptions: subscriptions,
+            _poll: poll,
+        };
+        page.reload(cx);
+        page
+    }
+
+    pub(crate) fn root(&self, cx: &App) -> Option<PathBuf> {
+        let project = self.deps.project.read(cx);
+        (!project.is_none()).then(|| project.root().to_path_buf())
+    }
+
+    pub(crate) fn go(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.route = route;
+        self.menu = None;
+        cx.notify();
+    }
+
+    /// Read every flow again (off the UI thread).
+    pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        let agent_dir = dove_agents::native::agent_dir();
+        self.models = Models::read(cx);
+        let read = cx.background_executor().spawn(async move {
+            let builtin = dove_flow::default_flow(&dove_flow::default::bundled(), false);
+            let loaded = data::load(agent_dir.as_deref(), root.as_deref(), builtin);
+            let stamp = stamp(root.as_deref());
+            (loaded, stamp)
+        });
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let (loaded, stamp) = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.loaded = Some(loaded);
+                this.stamp = stamp;
+                this.loading = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    /// The flow new tasks in this project use.
+    fn used_for_new_tasks(&self) -> Option<FlowId> {
+        self.loaded.as_ref().map(Loaded::used_for_new_tasks)
+    }
+
+    // Actions.
+
+    /// Open a flow: the editor (a project flow whose file git left with
+    /// conflict markers: the change-by-change merge); the Default team's
+    /// roles in Settings.
+    pub(crate) fn edit(at: &FlowRef, window: &mut Window, cx: &mut App) {
+        let Some(workspace) = workspace(cx) else { return };
+        match at.clone() {
+            FlowRef::Builtin => window.defer(cx, move |window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_settings_at(crate::settings::registry::Page::Agents, Some("agents.team.header"), window, cx);
+                });
+            }),
+            FlowRef::User(id) => window.defer(cx, move |window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.open_flow_editor(id, window, cx));
+            }),
+            FlowRef::Project(path) if conflict::conflicted(&path) => conflict::open(path, window, cx),
+            FlowRef::Project(path) => window.defer(cx, move |window, cx| {
+                workspace.update(cx, |workspace, cx| workspace.open_project_flow(path, window, cx));
+            }),
+        }
+    }
+
+    /// A new flow from `flow` (a template, a copy, the empty one), saved in
+    /// the project when one is open, else the user's; then opened.
+    pub(crate) fn create(&mut self, flow: Flow, window: &mut Window, cx: &mut Context<Self>) {
+        let root = self.root(cx);
+        let made = match &root {
+            Some(root) => project::create(root, &flow).map(FlowRef::Project).map_err(|error| error.to_string()),
+            None => match dove_agents::native::agent_dir() {
+                Some(dir) => FlowStore::open(&dir).create(flow).map(|flow| FlowRef::User(flow.id)).map_err(|error| error.to_string()),
+                None => Err("no configuration folder".into()),
+            },
+        };
+        match made {
+            Ok(at) => {
+                crate::flow_triggers::FlowLibrary::refresh_global(cx);
+                self.reload(cx);
+                Self::edit(&at, window, cx);
+            },
+            Err(error) => notify(window, cx, NoticeLevel::Error, format!("The flow couldn't be saved: {error}")),
+        }
+    }
+
+    /// "New flow": an empty flow in the editor, saved only by its Save flow.
+    fn new_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut flow) = dove_flow::templates::template("blank") else { return };
+        flow.name = "New flow".into();
+        flow.template = None;
+        let Some(workspace) = workspace(cx) else { return };
+        window.defer(cx, move |window, cx| workspace.update(cx, |workspace, cx| workspace.open_unsaved_flow(flow, None, window, cx)));
+    }
+
+    /// "Describe a flow": AI builds it from the words (the flow editor's
+    /// Build with AI).
+    fn build_described(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.describe.read(cx).value().trim().to_string();
+        let Some(workspace) = workspace(cx).filter(|_| !prompt.is_empty()) else { return };
+        self.describe.update(cx, |input, cx| input.set_value("", window, cx));
+        window.defer(cx, move |window, cx| workspace.update(cx, |workspace, cx| workspace.build_flow_with_ai(prompt, window, cx)));
+    }
+
+    fn suggest(&mut self, text: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.describe.update(cx, |input, cx| input.set_value(text, window, cx));
+        let focus = self.describe.read(cx).focus_handle(cx);
+        focus.focus(window, cx);
+    }
+
+    /// This project's new tasks use the flow at `at` (the built-in: the
+    /// mapping goes, so the default applies).
+    fn use_for_new_tasks(&mut self, at: &FlowRef, every_project: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = dove_agents::native::agent_dir() else { return };
+        let store = FlowStore::open(&dir);
+        let id = at.index_id();
+        let written = if every_project {
+            store.set_default((id.as_str() != BUILTIN_ID).then_some(&id))
+        } else {
+            match self.loaded.as_ref().and_then(|loaded| loaded.project_key.clone()) {
+                Some(key) => store.set_project(&key, Some(&id)),
+                None => store.set_default((id.as_str() != BUILTIN_ID).then_some(&id)),
+            }
+        };
+        match written {
+            Ok(()) => {
+                crate::flow_triggers::FlowLibrary::refresh_global(cx);
+                self.reload(cx);
+            },
+            Err(error) => notify(window, cx, NoticeLevel::Error, format!("That couldn't be saved: {error}")),
+        }
+    }
+
+    fn duplicate(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(flow) = entry.flow.as_deref() else { return };
+        let mut copy = flow.clone();
+        copy.name = format!("{} copy", flow.name);
+        if entry.at == FlowRef::Builtin {
+            copy = dove_flow::templates::template("flock").unwrap_or(copy);
+            copy.name = format!("{} copy", data::DEFAULT_TEAM);
+        }
+        self.create(copy, window, cx);
+    }
+
+    /// Deletes the flow; Undo puts it back.
+    fn delete(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        let name = entry.name.clone();
+        let undo: Box<dyn Fn(&mut App)> = match &entry.at {
+            FlowRef::Builtin => return,
+            FlowRef::User(id) => {
+                let Some(dir) = dove_agents::native::agent_dir() else { return };
+                if let Err(error) = FlowStore::open(&dir).delete(id) {
+                    notify(window, cx, NoticeLevel::Error, format!("{name} couldn't be deleted: {error}"));
+                    return;
+                }
+                let id = id.clone();
+                Box::new(move |_| {
+                    let _ = FlowStore::open(&dir).restore(&id);
+                })
+            },
+            FlowRef::Project(path) => {
+                let text = std::fs::read(path).unwrap_or_default();
+                if let Err(error) = project::delete(path) {
+                    notify(window, cx, NoticeLevel::Error, format!("{name} couldn't be deleted: {error}"));
+                    return;
+                }
+                let path = path.clone();
+                Box::new(move |_| {
+                    let _ = dove_flow::store::write_atomic(&path, &text);
+                })
+            },
+        };
+        crate::flow_triggers::FlowLibrary::refresh_global(cx);
+        self.reload(cx);
+        let undo = std::rc::Rc::new(undo);
+        let page = cx.entity().downgrade();
+        let notification = gpui_kit::component::notification::Notification::new().autohide(true).content(move |_, _, cx| {
+            let t = tokens(cx);
+            let (undo, page) = (undo.clone(), page.clone());
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().text_size(px(12.5)).text_color(t.text).child(format!("Deleted {name}")))
+                .child(crate::kit::Btn::new("flow-deleted-undo", "Undo").on_click(move |_, _, cx| {
+                    undo(cx);
+                    crate::flow_triggers::FlowLibrary::refresh_global(cx);
+                    let _ = page.update(cx, |page, cx| page.reload(cx));
+                }))
+                .into_any_element()
+        });
+        window.push_notification(notification, cx);
+    }
+
+    /// "Export as a file…": the flow's JSON wherever the user picks.
+    pub(crate) fn export(flow: Arc<Flow>, cx: &mut App) {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+        let suggested = format!("{}.json", project::slug(&flow.name));
+        let picked = cx.prompt_for_new_path(&home, Some(&suggested));
+        cx.spawn(async move |cx| {
+            let Ok(Ok(Some(path))) = picked.await else { return };
+            let text = dove_flow::to_json(&flow);
+            let written = cx.background_executor().spawn(async move { dove_flow::store::write_atomic(&path, text.as_bytes()) }).await;
+            if let Err(error) = written {
+                cx.update(|cx| {
+                    if let Some(window) = cx.active_window() {
+                        let _ = window.update(cx, |_, window, cx| notify(window, cx, NoticeLevel::Error, format!("The flow wasn't exported: {error}")));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_menu(&mut self, items: Vec<MenuItem>, position: Point<Pixels>, anchor: Anchor, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = cx.new(|cx| Menu::new(items, position, anchor, window, cx).width(240.));
+        let subscription = cx.subscribe(&menu, |this, _, event: &MenuEvent, cx| {
+            if matches!(event, MenuEvent::Dismissed) {
+                this.menu = None;
+                cx.notify();
+            }
+        });
+        let focus = menu.read(cx).focus_handle(cx);
+        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        self.menu = Some((menu, subscription));
+        cx.notify();
+    }
+
+    /// A card's ⋯ menu.
+    fn entry_menu(&mut self, entry: Entry, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        let used = self.used_for_new_tasks().is_some_and(|id| id == entry.at.index_id());
+        let call = |page: &WeakEntity<Self>, entry: &Entry, act: fn(&mut Self, &Entry, &mut Window, &mut Context<Self>)| {
+            let (page, entry) = (page.clone(), entry.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| act(page, &entry, window, cx));
+            }
+        };
+        let mut items = Vec::new();
+        if entry.at != FlowRef::Builtin && entry.flow.is_some() {
+            let at = entry.at.clone();
+            items.push(MenuItem::new("Edit").icon(IconName::Pencil).on_select(move |window, cx| Self::edit(&at, window, cx)));
+        }
+        if entry.at == FlowRef::Builtin {
+            let at = entry.at.clone();
+            items.push(MenuItem::new("Change who does what").icon(IconName::Pencil).on_select(move |window, cx| Self::edit(&at, window, cx)));
+        }
+        if entry.flow.is_some() {
+            items.push(
+                MenuItem::new("Use for new tasks")
+                    .check_icon(used)
+                    .detail(if self.root(cx).is_some() { "in this project" } else { "" })
+                    .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, false, window, cx))),
+            );
+            items.push(
+                MenuItem::new("Use in every project")
+                    .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, true, window, cx))),
+            );
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Duplicate").icon(IconName::Copy).on_select(call(&page, &entry, Self::duplicate)));
+        }
+        if let (Some(flow), false) = (entry.flow.clone(), entry.at == FlowRef::Builtin) {
+            let text = dove_flow::to_json(&flow);
+            items.push(MenuItem::new("Export as a file…").icon(IconName::ArrowDown).on_select(move |_, cx| Self::export(flow.clone(), cx)));
+            items.push(MenuItem::new("Copy as text").icon(IconName::Copy).on_select(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))));
+            if let Some(root) = self.root(cx) {
+                let (at, page) = (entry.at.clone(), page.clone());
+                let label = if matches!(at, FlowRef::Project(_)) { "Keep it just for me" } else { "Move into this project" };
+                items.push(MenuItem::new(label).on_select(move |window, cx| {
+                    share::move_flow(&at, &root, window, cx);
+                    let _ = page.update(cx, |page, cx| page.reload(cx));
+                }));
+            }
+        }
+        if let FlowRef::Project(path) = &entry.at {
+            let path = path.clone();
+            items.push(MenuItem::new("Open the file").icon(IconName::FileText).on_select(move |window, cx| {
+                window.dispatch_action(Box::new(crate::actions::ShowCodeView), cx);
+                crate::pages::changes::reveal_file(&path, None, window, cx);
+            }));
+        }
+        if entry.at != FlowRef::Builtin {
+            items.push(MenuItem::separator());
+            items.push(MenuItem::new("Delete").icon(IconName::Trash).danger().on_select(call(&page, &entry, Self::delete)));
+        }
+        self.open_menu(items, position, Anchor::TopRight, window, cx);
+    }
+
+    fn new_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        let act = |page: &WeakEntity<Self>, act: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+            let page = page.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let _ = page.update(cx, |page, cx| act(page, window, cx));
+            }
+        };
+        let items = vec![
+            MenuItem::new("Empty flow").icon(IconName::Plus).on_select(act(&page, Self::new_empty)),
+            MenuItem::new("From a template…").icon(IconName::LayoutGrid).on_select(act(&page, |page, _, cx| page.go(Route::Templates, cx))),
+            MenuItem::new("Describe it to AI…").icon(IconName::Sparkles).ai().on_select(act(&page, |page, window, cx| {
+                let focus = page.describe.read(cx).focus_handle(cx);
+                focus.focus(window, cx);
+            })),
+            MenuItem::separator(),
+            MenuItem::new("Import…").icon(IconName::ArrowDown).on_select(move |window, cx| add::open(None, window, cx)),
+        ];
+        self.open_menu(items, position, Anchor::TopRight, window, cx);
+    }
+
+    // Drawing.
+
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .flex_none()
+            .w_full()
+            .h(px(52.))
+            .items_center()
+            .gap(px(12.))
+            .px(px(16.))
+            .bg(t.chrome_bg)
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(tasks_flows_switch(true, &t))
+            .child(div().text_size(px(12.5)).text_color(t.text_muted).whitespace_nowrap().child("Who works on a task, with which model, and in what order."))
+            .child(div().flex_1())
+            .child(search_field(&self.search, 220., 28., &t))
+            .child(
+                div()
+                    .id("flows-import")
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(27.))
+                    .pl(px(10.))
+                    .pr(px(11.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(t.veil(0x24))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(t.veil(0x0d)))
+                    .child(Icon::new(IconName::ArrowDown).size(px(12.)).text_color(t.text))
+                    .child(div().text_size(px(12.5)).text_color(t.text).child("Import"))
+                    .on_click(|_, window, cx| add::open(None, window, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(28.))
+                    .rounded(px(7.))
+                    .bg(t.text)
+                    .child(
+                        div()
+                            .id("flows-new")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(25.))
+                            .px(px(10.))
+                            .cursor_pointer()
+                            .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.chrome_bg))
+                            .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.chrome_bg).child("New flow"))
+                            .on_click(cx.listener(|this, _, window, cx| this.new_empty(window, cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(28.)).bg(gpui_kit::black().opacity(0x26 as f32 / 255.)))
+                    .child(
+                        div()
+                            .id("flows-new-menu")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(28.))
+                            .h(px(24.))
+                            .cursor_pointer()
+                            .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.chrome_bg))
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                let at = event.position();
+                                this.new_menu(point(at.x + px(14.), at.y + px(16.)), window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_describe(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .gap(px(10.))
+            .py(px(14.))
+            .px(px(16.))
+            .rounded(px(12.))
+            .bg(with_alpha(t.purple, 0x0f))
+            .border_1()
+            .border_color(with_alpha(t.purple, 0x47))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(28.))
+                    .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.describe).appearance(false).px_0().py_0().text_size(px(13.5))))
+                    .child(
+                        div()
+                            .id("flows-describe-send")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(28.))
+                            .rounded(px(8.))
+                            .bg(t.text)
+                            .cursor_pointer()
+                            .child(Icon::new(IconName::ArrowUp).size(px(14.)).text_color(t.chrome_bg))
+                            .on_click(cx.listener(|this, _, window, cx| this.build_described(window, cx))),
+                    ),
+            )
+            .child(div().flex().flex_wrap().items_center().gap(px(8.)).children(SUGGESTIONS.iter().enumerate().map(|(ix, text)| {
+                div()
+                    .id(("flows-suggestion", ix))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(25.))
+                    .pl(px(9.))
+                    .pr(px(10.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(with_alpha(t.purple, 0x59))
+                    .cursor_pointer()
+                    .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
+                    .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
+                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child(*text))
+                    .on_click(cx.listener(move |this, _, window, cx| this.suggest(text, window, cx)))
+            })))
+            .into_any_element()
+    }
+
+    fn render_card(&self, ix: usize, entry: &Entry, used: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let (icon, hue) = data::look(&entry.at, entry.flow.as_deref());
+        let blocker = entry.flow.as_deref().and_then(|flow| data::blocker(flow, &self.models));
+        let problem = entry.error.clone().map(|error| format!("Couldn't open · {error}")).or(blocker);
+        let border = if problem.is_some() {
+            with_alpha(t.red, 0x80)
+        } else if entry.conflicted {
+            with_alpha(t.orange, 0x80)
+        } else if used {
+            with_alpha(t.blue, 0x73)
+        } else {
+            t.veil(0x14)
+        };
+        let summary = match (&entry.at, entry.flow.as_deref()) {
+            (FlowRef::Builtin, _) => DEFAULT_TEAM_SUMMARY.to_owned(),
+            (_, Some(flow)) if !flow.summary.trim().is_empty() => flow.summary.clone(),
+            (_, Some(flow)) => dove_flow::store::describe(flow),
+            (_, None) => String::new(),
+        };
+        let meta = entry.flow.as_deref().map(|flow| {
+            let cost = entry.average.unwrap_or_else(|| crate::flow_editor::models::run_cost(flow));
+            format!("{} · about {} a run", data::shape(flow, &self.models), data::money(cost))
+        });
+        let at = entry.at.clone();
+        let menu_entry = entry.clone();
+        div()
+            .id(("flow-card", ix))
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .py(px(14.))
+            .px(px(16.))
+            .rounded(px(12.))
+            .bg(t.raised_bg)
+            .border_1()
+            .border_color(border)
+            .cursor_pointer()
+            .hover(|this| this.bg(t.veil(0x0a).blend(t.raised_bg)))
+            .on_click(move |_, window, cx| Self::edit(&at, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(tile(icon, hue, 30., 8., &t))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(entry.name.clone()))
+                                    .when(used, |this| {
+                                        this.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .h(px(13.))
+                                                .px(px(6.))
+                                                .rounded(px(4.))
+                                                .bg(with_alpha(t.blue, 0x2e))
+                                                .text_size(px(10.5))
+                                                .text_color(t.blue)
+                                                .child("used for new tasks"),
+                                        )
+                                    }),
+                            )
+                            .child(div().h(px(30.)).overflow_hidden().line_clamp(2).text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(summary)),
+                    )
+                    .child(
+                        div()
+                            .id(("flow-card-menu", ix))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.))
+                            .rounded(px(5.))
+                            .hover(|this| this.bg(t.veil(0x14)))
+                            .child(Icon::new(IconName::Ellipsis).size(px(15.)).text_color(t.text_muted))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                let at = event.position();
+                                this.entry_menu(menu_entry.clone(), point(at.x + px(11.), at.y + px(14.)), window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div().w_full().h(px(108.)).child(match entry.flow.as_deref() {
+                    Some(flow) => thumb::thumbnail(flow, 418., 108., &self.models, &BTreeMap::new(), true, cx),
+                    None => div().size_full().rounded(px(8.)).bg(gpui_kit::black().opacity(0.22)).into_any_element(),
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(14.))
+                    .text_size(px(11.5))
+                    .child(div().truncate().text_color(t.text_muted).children(meta))
+                    .child(div().flex_1())
+                    .map(|this| match problem {
+                        Some(problem) => this.child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(Icon::new(IconName::TriangleAlert).flex_none().size(px(12.)).text_color(t.red))
+                                .child(div().truncate().text_color(t.red).child(problem)),
+                        ),
+                        None if entry.conflicted => this.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(5.))
+                                .child(Icon::new(IconName::GitCompare).size(px(12.)).text_color(t.orange))
+                                .child(div().text_color(t.orange).child("Both of you changed it · Solve the merge")),
+                        ),
+                        None => this.children(data::used(entry.runs).map(|used| div().text_color(t.text_faint).child(used))),
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_blank(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        div()
+            .id("flows-blank")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h(px(150.))
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(12.))
+            .border_1()
+            .border_dashed()
+            .border_color(t.veil(0x1f))
+            .cursor_pointer()
+            .hover(|this| this.bg(t.veil(0x08)))
+            .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
+            .child(div().text_size(px(12.5)).text_color(t.text_secondary).child("Start from an empty flow"))
+            .on_click(cx.listener(|this, _, window, cx| this.new_empty(window, cx)))
+            .into_any_element()
+    }
+
+    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let used = self.used_for_new_tasks();
+        let entries: Vec<Entry> = self.loaded.as_ref().map_or_else(Vec::new, |loaded| loaded.entries.iter().filter(|entry| data::matches(entry, &self.query)).cloned().collect());
+        let total = self.loaded.as_ref().map_or(0, |loaded| loaded.entries.len());
+        let mut cells: Vec<AnyElement> =
+            entries.iter().enumerate().map(|(ix, entry)| self.render_card(ix, entry, used.as_ref() == Some(&entry.at.index_id()), cx)).collect();
+        if self.query.trim().is_empty() {
+            cells.push(self.render_blank(cx));
+        }
+        // A grid, so every column is a third whatever its card holds.
+        let grid = (!cells.is_empty()).then(|| div().grid().grid_cols(3).items_start().gap_x(px(14.)).gap_y(px(10.)).w_full().children(cells));
+        let label = if self.query.trim().is_empty() { format!("YOUR FLOWS · {total}") } else { format!("YOUR FLOWS · {} OF {total}", entries.len()) };
+        div()
+            .id("flows-body")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(22.))
+            .py(px(22.))
+            .px(px(28.))
+            .overflow_y_scroll()
+            .child(self.render_describe(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .gap(px(10.))
+                    .child(div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(label))
+                    .when(self.loaded.is_none(), |this| this.child(div().text_size(px(12.5)).text_color(t.text_muted).child("Reading your flows…")))
+                    .when(self.loaded.is_some() && entries.is_empty() && !self.query.trim().is_empty(), |this| {
+                        this.child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!("No flow matches “{}”.", self.query.trim())))
+                    })
+                    .children(grid),
+            )
+            .child(self.render_list_templates(cx))
+            .into_any_element()
+    }
+
+    fn render_list_templates(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let count = dove_flow::gallery::GALLERY.len();
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child("START FROM A TEMPLATE"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("flows-all-templates")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .child(div().text_size(px(12.)).text_color(t.blue).child(format!("See all {count} templates")))
+                            .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.blue))
+                            .on_click(cx.listener(|this, _, _, cx| this.go(Route::Templates, cx))),
+                    ),
+            )
+            .child(div().flex().items_center().gap(px(12.)).children(LIST_TEMPLATES.iter().filter_map(|id| {
+                let entry = dove_flow::gallery::GALLERY.iter().find(|entry| entry.id == *id)?;
+                let (icon, hue) = data::template_look(id);
+                Some(
+                    div()
+                        .id(SharedString::from(format!("flows-template-{id}")))
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(10.))
+                        .py(px(10.))
+                        .px(px(12.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(t.veil(0x14))
+                        .cursor_pointer()
+                        .hover(|this| this.bg(t.veil(0x08)))
+                        .child(tile(icon, hue, 26., 8., &t))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(2.))
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(entry.name))
+                                .child(div().h(px(32.)).line_clamp(2).text_size(px(11.5)).line_height(px(16.)).text_color(t.text_muted).child(entry.short)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.gallery.chosen = gallery_view::Chosen::Dove(id);
+                            this.go(Route::Templates, cx);
+                        })),
+                )
+            })))
+            .into_any_element()
+    }
+}
+
+impl Focusable for FlowsPage {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for FlowsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        cx.set_global(Current(cx.entity().downgrade()));
+        let t = tokens(cx);
+        let body = match self.route {
+            Route::List => div().flex().flex_col().size_full().child(self.render_header(cx)).child(self.render_list(cx)).into_any_element(),
+            Route::Templates => self.render_templates(window, cx),
+        };
+        div()
+            .id("flows-page")
+            .key_context("FlowsPage")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.panel_bg)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.route == Route::Templates {
+                    this.go(Route::List, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(body)
+            .when_some(self.menu.as_ref(), |this, (menu, _)| this.child(crate::kit::menu_overlay(menu, cx)))
+    }
+}
+
+// Shared pieces.
+
+pub(crate) fn workspace(cx: &App) -> Option<Entity<crate::workspace::Workspace>> {
+    cx.try_global::<PaneDeps>().and_then(|deps| deps.workspace.upgrade())
+}
+
+/// The banner over a project flow file (`.dove/flows/*.json`) in the code
+/// editor: "This is a Dove flow." with Open as a graph; with git's conflict
+/// markers in it, the change-by-change merge instead.
+pub fn file_banner(path: &Path, cx: &App) -> Option<AnyElement> {
+    if !project::is_flow_file(path) {
+        return None;
+    }
+    let t = tokens(cx);
+    let conflicted = conflict::conflicted(path);
+    let (words, more, action) = if conflicted {
+        ("Both of you changed this flow.", "Pick a side for each change rather than each line.", "Solve the merge")
+    } else {
+        ("This is a Dove flow.", "Edits here show up in the graph too.", "Open as a graph")
+    };
+    let path = path.to_path_buf();
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .px(px(12.))
+            .py(px(8.))
+            .bg(with_alpha(t.orange, 0x14))
+            .border_b_1()
+            .border_color(t.veil(0x0f))
+            .child(Icon::new(if conflicted { IconName::GitCompare } else { IconName::GitFork }).size(px(13.)).text_color(t.orange))
+            .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(words))
+            .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_muted).child(more))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("flow-file-open-graph")
+                    .flex()
+                    .items_center()
+                    .h(px(21.))
+                    .px(px(9.))
+                    .rounded(px(6.))
+                    .bg(t.text)
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.chrome_bg)
+                    .cursor_pointer()
+                    .hover(|this| this.opacity(0.9))
+                    .child(action)
+                    .on_click(move |_, window, cx| {
+                        if conflicted {
+                            conflict::open(path.clone(), window, cx);
+                        } else {
+                            FlowsPage::edit(&FlowRef::Project(path.clone()), window, cx);
+                        }
+                    }),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The project's folder, then the file names and times of its flow folder:
+/// a project opening after the page, or a flow file changing, makes a new stamp.
+fn stamp(root: Option<&Path>) -> Vec<(PathBuf, std::time::SystemTime)> {
+    let Some(root) = root else { return Vec::new() };
+    let mut out = vec![(root.to_path_buf(), std::time::SystemTime::UNIX_EPOCH)];
+    let Ok(entries) = std::fs::read_dir(project::dir(root)) else { return out };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?.modified().ok()?)))
+        .collect();
+    files.sort();
+    out.extend(files);
+    out
+}
+
+/// "Tasks | Flows": the board's switch, `flows` on.
+pub fn tasks_flows_switch(flows: bool, t: &Tokens) -> AnyElement {
+    let option = |id: &'static str, label: &'static str, on: bool| {
+        div()
+            .id(id)
+            .control(gpui_kit::accesskit::Role::Tab, label, t)
+            .aria_selected(on)
+            .flex()
+            .items_center()
+            .h(px(24.))
+            .px(px(12.))
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .when(on, |this| this.bg(t.veil(0x24)).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+            .when(!on, |this| this.text_color(t.text_secondary).cursor_pointer().hover(|this| this.bg(t.veil(0x0d))))
+            .child(label)
+    };
+    div()
+        .id("tasks-flows")
+        .role(gpui_kit::accesskit::Role::TabList)
+        .aria_label("Tasks or flows")
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(2.))
+        .rounded(px(8.))
+        .bg(t.veil(0x0f))
+        .child(option("show-tasks", "Tasks", !flows).on_click(|_, _, cx| show(false, cx)))
+        .child(option("show-flows", "Flows", flows).on_click(|_, window, cx| open(window, cx)))
+        .into_any_element()
+}
+
+/// A search box: icon, input, `w`×`h`.
+pub(crate) fn search_field(input: &Entity<InputState>, w: f32, h: f32, t: &Tokens) -> AnyElement {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(7.))
+        .w(px(w))
+        .h(px(h))
+        .px(px(10.))
+        .rounded(px(7.))
+        .bg(t.veil(0x0d))
+        .border_1()
+        .border_color(t.veil(0x14))
+        .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
+        .child(div().flex_1().min_w_0().child(Input::new(input).appearance(false).px_0().py_0().text_size(px(12.5))))
+        .into_any_element()
+}
+
+/// An icon on its hue's tile.
+pub(crate) fn tile(icon: IconName, hue: data::Hue, size: f32, radius: f32, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded(px(radius))
+        .bg(hue.tile(t))
+        .child(Icon::new(icon).size(px((size / 2.).round())).text_color(hue.color(t)))
+}
+
+/// The design's small buttons (23 tall, 12 px words).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Look {
+    Outline,
+    /// Light fill, dark words ("Install", "Restore").
+    Light,
+    /// Blue fill ("Add flow", "Use this template").
+    Blue,
+}
+
+pub(crate) fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, look: Look, t: &Tokens) -> Stateful<Div> {
+    let base = div().id(id).flex().flex_none().items_center().gap(px(5.)).h(px(23.)).rounded(px(6.)).text_size(px(12.)).cursor_pointer().whitespace_nowrap();
+    match look {
+        Look::Outline => base.px(px(10.)).border_1().border_color(t.veil(0x24)).text_color(t.text).hover(|this| this.bg(t.veil(0x0d))),
+        Look::Light => base.px(px(9.)).bg(t.text).text_color(t.chrome_bg).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9)),
+        Look::Blue => base.px(px(9.)).bg(t.blue).text_color(gpui_kit::white()).font_weight(FontWeight::SEMIBOLD).hover(|this| this.opacity(0.9)),
+    }
+    .child(label.into())
+}

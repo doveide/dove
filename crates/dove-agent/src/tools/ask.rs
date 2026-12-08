@@ -115,6 +115,7 @@ impl AskQuestion {
             title: self.text.clone(),
             detail: (!details.is_empty()).then(|| details.join("\n")),
             tool: None,
+            request: None,
             options,
         }
     }

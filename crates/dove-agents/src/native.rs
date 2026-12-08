@@ -259,6 +259,14 @@ pub fn mcp_servers(cwd: &Path) -> anyhow::Result<Vec<McpServerAuth>> {
         .collect())
 }
 
+/// What `server` last wrote to stderr in the newest running session that
+/// has a log of it, oldest line first (a run's "See its log").
+pub fn mcp_log(server: &str) -> anyhow::Result<Vec<String>> {
+    let runtime = runtime()?;
+    let hubs = runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(hubs.iter().rev().filter_map(Weak::upgrade).map(|hub| hub.log(server)).find(|log| !log.is_empty()).unwrap_or_default())
+}
+
 /// Retry `server` in running sessions, a failing one included.
 pub fn mcp_retry(server: &str) -> anyhow::Result<()> {
     reconnect_everywhere(&*runtime()?, server);
@@ -427,6 +435,37 @@ fn reconnect_everywhere(runtime: &Runtime, server: &str) {
 /// pull request's pre-review, the suggestion while typing). Blocking: call
 /// it from a background executor, never on the UI thread.
 pub fn complete(role: &str, system: &str, prompt: &str) -> anyhow::Result<String> {
+    complete_streaming(role, system, prompt, |_| true)
+}
+
+/// What a streamed answer reports as it comes ([`complete_streaming`]).
+pub enum Streamed<'a> {
+    /// The model answering, by its name ("Opus 5.5"), once before any text.
+    Model(&'a str),
+    /// More of the answer's text.
+    Text(&'a str),
+}
+
+/// [`complete`], with the answer reported as it streams: `on` gets the
+/// model's name, then each piece of text; returning false stops the
+/// answer there, and what came so far is the result (Ctrl+I's Stop).
+pub fn complete_streaming(role: &str, system: &str, prompt: &str, on: impl FnMut(Streamed<'_>) -> bool) -> anyhow::Result<String> {
+    complete_priced(role, system, prompt, on).map(|answer| answer.text)
+}
+
+/// A finished one-shot answer and what it cost ([`complete_priced`]).
+pub struct Priced {
+    pub text: String,
+    /// The provider that answered ("anthropic", "ollama").
+    pub provider: String,
+    /// Dollars, as the provider's prices give it; `None` when the answer
+    /// was stopped before its usage came.
+    pub cost: Option<f64>,
+}
+
+/// [`complete_streaming`], with the answer's cost: what Explain and
+/// Replace with AI show beside the model's name ("Haiku 5 · $0.001").
+pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMut(Streamed<'_>) -> bool) -> anyhow::Result<Priced> {
     use dove_llm::CredentialSource as _;
     let runtime = runtime()?;
     let roles = dove_agent::resolve_roles(&runtime.catalog, &*runtime.auth, &runtime.agent_dir);
@@ -454,13 +493,33 @@ pub fn complete(role: &str, system: &str, prompt: &str) -> anyhow::Result<String
     };
     let options = dove_llm::StreamOptions { max_tokens: Some(4096), ..dove_llm::StreamOptions::default() };
     let mut reply = None;
-    provider.stream(&model, &context, &options, &auth, &mut |event| {
-        if let dove_llm::StreamEvent::Done(message) = event {
-            reply = Some(message);
-        }
-        std::ops::ControlFlow::Continue(())
-    });
-    reply_text(reply.context("The model sent no answer.")?)
+    let mut so_far = String::new();
+    let mut stopped = !on(Streamed::Model(&model.name));
+    if !stopped {
+        provider.stream(&model, &context, &options, &auth, &mut |event| match event {
+            dove_llm::StreamEvent::TextDelta { delta, .. } => {
+                so_far.push_str(&delta);
+                if on(Streamed::Text(&delta)) {
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    stopped = true;
+                    std::ops::ControlFlow::Break(())
+                }
+            }
+            dove_llm::StreamEvent::Done(message) => {
+                reply = Some(message);
+                std::ops::ControlFlow::Continue(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        });
+    }
+    let provider = model.provider.to_string();
+    if stopped {
+        return Ok(Priced { text: so_far.trim().to_owned(), provider, cost: None });
+    }
+    let reply = reply.context("The model sent no answer.")?;
+    let cost = Some(reply.usage.cost.total);
+    Ok(Priced { text: reply_text(reply)?, provider, cost })
 }
 
 /// The model `role` runs on, else the lead's.

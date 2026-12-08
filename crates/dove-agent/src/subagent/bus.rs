@@ -94,6 +94,22 @@ pub(crate) struct Outgoing<'a> {
 /// the hub locked: it must not block or use the bus.
 pub(crate) type Relay = Arc<dyn Fn(Outgoing<'_>) + Send + Sync>;
 
+/// A question for an agent of a flow run that already finished: the agent
+/// comes back from its own transcript to answer it.
+pub(crate) struct Revive {
+    /// The finished agent's name and its node.
+    pub name: Arc<str>,
+    pub node: NodePath,
+    /// Who asks, and the question's id and text.
+    pub asker: Arc<str>,
+    pub question: i64,
+    pub body: String,
+}
+
+/// Runs a [`Revive`] to its end (the revived agent answers on the bus, or
+/// its result is the answer); nothing after its node runs again. Blocking.
+pub(crate) type Reviver = Arc<dyn Fn(Revive) + Send + Sync>;
+
 /// What a proxy seat shows of the teammate's agent it stands for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Remote {
@@ -941,6 +957,9 @@ struct Seat {
     /// The Flock flow node it is a copy of (`None`: the conductor, or a
     /// session outside flows).
     node: Option<NodePath>,
+    /// The name a user's flow gives its entry agent (`Analyst1`, as its
+    /// node's copies are named): the session's own agent answers to it too.
+    alias: Option<Arc<str>>,
     /// Told to stop on purpose (the user's Stop, its lead's, its parent's
     /// end): it ends `stopped`. Else an end before it finished is the
     /// session's (dove closing): `interrupted`. Shared with its
@@ -968,6 +987,13 @@ struct Run {
     /// The flow run its agents work in now, for the live view's message
     /// pulses.
     flow_run: Option<RunId>,
+    /// Brings a finished agent of the flow run back to answer a question
+    /// asked of it over a can-talk wire (`None`: a finished agent can't be
+    /// asked).
+    reviver: Option<Reviver>,
+    /// Questions asked this flow run over each can-talk wire, by the
+    /// asker's node and the asked one's (their limit is the wire's).
+    asked: HashMap<(NodePath, NodePath), u32>,
     /// A bridge's run of teammates' agents (Live Share proxies), with no
     /// root of its own.
     team: bool,
@@ -1075,6 +1101,8 @@ impl Hub {
             notice: None,
             talk: None,
             flow_run: None,
+            reviver: None,
+            asked: HashMap::new(),
             team: false,
             adopt: false,
         };
@@ -1249,6 +1277,8 @@ impl Hub {
             notice: None,
             talk: None,
             flow_run: None,
+            reviver: None,
+            asked: HashMap::new(),
             team: true,
             adopt,
         };
@@ -1380,6 +1410,7 @@ fn seat(run: u64, name: Arc<str>, role: Arc<str>, parent: Option<u64>, model: &s
         urgent: 0,
         told_to_stop: Arc::default(),
         node: None,
+        alias: None,
         proxy: None,
     }
 }
@@ -1474,6 +1505,11 @@ fn emit_board(run: &Run) {
 /// A name as written (`@Task1`, `task1`) matches `name`.
 fn same_name(name: &str, written: &str) -> bool {
     name.eq_ignore_ascii_case(written.trim().trim_start_matches('@'))
+}
+
+/// `seat` answers to `written`: its name, or the entry agent's flow name.
+fn answers_to(seat: &Seat, written: &str) -> bool {
+    same_name(&seat.name, written) || seat.alias.as_deref().is_some_and(|alias| same_name(alias, written))
 }
 
 impl State {
@@ -1576,6 +1612,48 @@ impl State {
         policy.allows(me.node.as_ref(), them.node.as_ref(), kin)
     }
 
+    /// `written`, one name, is an agent of `from`'s flow run that finished
+    /// and that a can-talk wire lets `from` ask, with no live agent of that
+    /// name: its seat, the run's reviver and what to revive it with.
+    fn finished_peer(&self, from: u64, written: &str) -> Option<(u64, Reviver, Revive)> {
+        let me = self.seats.get(&from)?;
+        let run = self.runs.get(&me.run)?;
+        let (reviver, policy) = (run.reviver.clone()?, run.talk.as_ref()?);
+        let in_run = self.members(me.run);
+        let named: Vec<u64> = in_run.into_iter().filter(|key| answers_to(&self.seats[key], written)).collect();
+        if named.iter().any(|key| self.live(*key)) {
+            return None;
+        }
+        let key = *named.last()?;
+        let seat = &self.seats[&key];
+        let node = seat.node.clone()?;
+        if seat.proxy.is_some() || !policy.allows(me.node.as_ref(), Some(&node), Kin::Other) {
+            return None;
+        }
+        let revive = Revive { name: seat.name.clone(), node, asker: me.name.clone(), question: 0, body: String::new() };
+        Some((key, reviver, revive))
+    }
+
+    /// One more question from `from` to `to` over their can-talk wire: an
+    /// error once the wire's "at most" is reached this flow run.
+    fn count_ask(&mut self, from: u64, to: u64) -> Result<(), String> {
+        let (Some(me), Some(them)) = (self.seats.get(&from), self.seats.get(&to)) else { return Ok(()) };
+        let (Some(asker), Some(asked)) = (me.node.clone(), them.node.clone()) else { return Ok(()) };
+        if me.run != them.run {
+            return Ok(());
+        }
+        let name = them.alias.clone().unwrap_or_else(|| them.name.clone());
+        let Some(run) = self.runs.get_mut(&me.run) else { return Ok(()) };
+        let Some(limit) = run.talk.as_ref().and_then(|policy| policy.ask_limit(&asker, &asked)) else { return Ok(()) };
+        let asked = run.asked.entry((asker, asked)).or_default();
+        if *asked >= limit {
+            let times = if limit == 1 { "once".to_owned() } else { format!("{limit} times") };
+            return Err(format!("You've asked @{name} {times} this run, as often as this flow lets you; go on with what you have."));
+        }
+        *asked += 1;
+        Ok(())
+    }
+
     /// "@X isn't someone you can talk to in this flow. You can reach: …"
     fn refusal(&self, from: u64, address: &str) -> String {
         format!("{address} isn't someone you can talk to in this flow. You can reach: {}.", self.reach(from))
@@ -1591,7 +1669,7 @@ impl State {
         }
         for key in me.map(|me| self.members(me.run)).unwrap_or_default() {
             if key != from && Some(key) != parent && self.live(key) && self.may_talk(from, key) {
-                reach.push(format!("@{}", self.seats[&key].name));
+                reach.push(format!("@{}", self.seats[&key].alias.as_ref().unwrap_or(&self.seats[&key].name)));
             }
         }
         if reach.is_empty() { "nobody yet".to_owned() } else { reach.join(", ") }
@@ -1627,7 +1705,7 @@ impl State {
         }
         let in_run = self.members(me.run);
         // A live agent first: a finished one may share a revived agent's name.
-        let named = |live: bool| in_run.iter().find(|key| self.live(**key) == live && same_name(&self.seats[*key].name, bare));
+        let named = |live: bool| in_run.iter().find(|key| self.live(**key) == live && answers_to(&self.seats[*key], bare));
         if let Some(key) = named(true).or_else(|| named(false)) {
             let seat = &self.seats[key];
             if filtered && !self.may_talk(from, *key) {
@@ -1690,7 +1768,7 @@ impl State {
         let known: Vec<String> = in_run
             .iter()
             .filter(|key| **key != from && self.live(**key) && (!filtered || self.may_talk(from, **key)))
-            .map(|key| format!("@{}", self.seats[key].name))
+            .map(|key| format!("@{}", self.seats[key].alias.as_ref().unwrap_or(&self.seats[key].name)))
             .collect();
         Err(format!(
             "No agent `{address}` in this run. Live: {}; also @parent, @children, @<role>, #flock.",
@@ -1815,11 +1893,14 @@ impl Member {
     }
 
     /// This root's Flock flow: the node it is (the entry agent's; `None`:
-    /// the conductor) and who may talk to whom in its run (`None`: anyone).
-    pub fn set_flow(&self, node: Option<NodePath>, talk: Option<Arc<TalkPolicy>>) {
+    /// the conductor), the name its node's copies would have (`Analyst1`:
+    /// a user's flow's entry agent answers to it as well as to its own) and
+    /// who may talk to whom in its run (`None`: anyone).
+    pub fn set_flow(&self, node: Option<NodePath>, alias: Option<String>, talk: Option<Arc<TalkPolicy>>) {
         let mut st = self.hub.lock();
         let Some(seat) = st.seats.get_mut(&self.key) else { return };
         seat.node = node;
+        seat.alias = alias.map(Arc::from);
         let run = seat.run;
         if let Some(run) = st.runs.get_mut(&run) {
             run.talk = talk;
@@ -1827,12 +1908,24 @@ impl Member {
     }
 
     /// The flow run this root's agents work in now (messages between agents
-    /// joined by a can-talk wire pulse it in the live view).
+    /// joined by a can-talk wire pulse it in the live view); each run counts
+    /// its questions afresh.
     pub fn set_flow_run(&self, flow_run: Option<RunId>) {
         let mut st = self.hub.lock();
         let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
         if let Some(run) = st.runs.get_mut(&run) {
             run.flow_run = flow_run;
+            run.asked.clear();
+        }
+    }
+
+    /// How this root's flow run brings a finished agent back to answer a
+    /// question ([`Self::ask`]).
+    pub fn set_reviver(&self, reviver: Option<Reviver>) {
+        let mut st = self.hub.lock();
+        let Some(run) = st.seats.get(&self.key).map(|seat| seat.run) else { return };
+        if let Some(run) = st.runs.get_mut(&run) {
+            run.reviver = reviver;
         }
     }
 
@@ -2495,6 +2588,10 @@ impl Member {
                 }
             }
         }
+        // What agents of a flow run say is kept for its Runs tab.
+        if let Some(flow_run) = runs.first().and_then(|run| st.runs.get(run)).and_then(|run| run.flow_run.clone()) {
+            crate::flow::record::said(&flow_run, &self.name, to.as_str(), kind, body);
+        }
         for run in runs {
             if let Some(run) = st.runs.get(&run) {
                 (run.emit)(Event::AgentMessage {
@@ -2569,30 +2666,51 @@ impl Member {
     }
 
     /// Ask one agent `question` and block until it answers, `timeout`
-    /// passes or `abort` fires.
+    /// passes or `abort` fires. An agent of the flow run that finished
+    /// already, asked over a can-talk wire, comes back from its own
+    /// transcript to answer (nothing after it runs again).
     pub fn ask(&self, to: &str, question: &str, timeout: Duration, abort: &AbortSignal) -> Result<Asked, String> {
         if question.trim().is_empty() {
             return Err("The question is empty.".into());
         }
-        let (slot, target) = {
+        let (slot, target, revive) = {
             let mut st = self.hub.lock();
-            let target = match st.resolve(self.key, to, &[], true)? {
-                Target::Direct(keys) if keys.len() == 1 => keys[0],
-                _ => return Err("Ask one agent (a name or @parent); for many, `message` a channel instead.".into()),
+            let (target, revive) = match st.finished_peer(self.key, to) {
+                Some((key, reviver, revive)) => (key, Some((reviver, revive))),
+                None => match st.resolve(self.key, to, &[], true)? {
+                    Target::Direct(keys) if keys.len() == 1 => (keys[0], None),
+                    _ => return Err("Ask one agent (a name or @parent); for many, `message` a channel instead.".into()),
+                },
             };
-            let sent = self.post(&mut st, Target::Direct(vec![target]), MessageKind::Question, question, None, false)?;
+            st.count_ask(self.key, target)?;
+            // A finished agent's mailbox is gone: the question is kept (and
+            // shown) and goes to it as its instruction.
+            let quiet = revive.is_some();
+            let sent = self.post_with(&mut st, Target::Direct(vec![target]), MessageKind::Question, question, None, false, quiet)?;
             let slot = (store_key(st.run_of(self.key)?.1), sent.id);
             st.asks.insert(slot, None);
-            (slot, target)
+            (slot, target, revive)
         };
         let qid = slot.1;
         let target_name = self.hub.lock().seat(target).map_or_else(|| Arc::from("?"), |seat| seat.name.clone());
+        let mut revived = revive.map(|(reviver, revive)| self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
         let deadline = Instant::now() + timeout;
-        let waited = self.hub.wait_for(self.key, deadline, abort, |st| match st.asks.get(&slot) {
-            Some(Some(answer)) => Some(Ok(*answer)),
-            _ if !st.live(target) => Some(Err(())),
-            _ => None,
-        });
+        let waited = loop {
+            let waited = self.hub.wait_for(self.key, deadline, abort, |st| match st.asks.get(&slot) {
+                Some(Some(answer)) => Some(Ok(*answer)),
+                _ if revived.as_ref().map_or(!st.live(target), |done| done.load(Ordering::SeqCst)) => Some(Err(())),
+                _ => None,
+            });
+            // It was just finishing: it comes back to answer all the same.
+            if matches!(waited, Waited::Got(Err(()))) && revived.is_none() {
+                let found = self.hub.lock().finished_peer(self.key, to);
+                if let Some((_, reviver, revive)) = found {
+                    revived = Some(self.revive(reviver, Revive { question: qid, body: question.to_owned(), ..revive }));
+                    continue;
+                }
+            }
+            break waited;
+        };
         let mut st = self.hub.lock();
         st.asks.remove(&slot);
         match waited {
@@ -2609,6 +2727,36 @@ impl Member {
             Waited::Got(Err(())) => Err(format!("@{target_name} finished without answering question #{qid}.")),
             Waited::TimedOut => Ok(Asked::TimedOut { question: qid, to: target_name }),
             Waited::Aborted => Err("Aborted.".into()),
+        }
+    }
+
+    /// Run `revive` on a thread of its own (the revived agent answers on the
+    /// bus; a late answer reaches the asker like any message); set once it
+    /// ended.
+    fn revive(&self, reviver: Reviver, revive: Revive) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let (hub, finished, name) = (self.hub.clone(), done.clone(), revive.name.clone());
+        let spawned = std::thread::Builder::new().name("dove-flock-revive".into()).spawn(move || {
+            reviver(revive);
+            finished.store(true, Ordering::SeqCst);
+            hub.changed.notify_all();
+        });
+        if let Err(error) = spawned {
+            log::error!("flock: can't bring @{name} back to answer: {error}");
+            done.store(true, Ordering::SeqCst);
+        }
+        done
+    }
+
+    /// A revived agent's result answers `question` when it didn't call
+    /// `answer` itself.
+    pub fn answer_unless_answered(&self, question: i64, text: &str) {
+        let open = {
+            let st = self.hub.lock();
+            st.run_of(self.key).is_ok_and(|(_, run)| run.store.answer_of(question).is_ok_and(|answer| answer.is_none()))
+        };
+        if open && let Err(error) = self.answer(question, text) {
+            log::warn!("flock: @{} couldn't answer #{question}: {error}", self.name);
         }
     }
 

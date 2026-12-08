@@ -277,6 +277,8 @@ impl ShellPopups {
     fn control_row(&self, id: &'static str, label: &'static str, selected: bool, t: &Tokens) -> Stateful<Div> {
         div()
             .id(id)
+            .role(accesskit::Role::Group)
+            .aria_label(label)
             .flex()
             .flex_none()
             .items_center()
@@ -315,6 +317,8 @@ impl ShellPopups {
             let hover = t.veil(0x0d);
             div()
                 .id(id)
+                .role(accesskit::Role::Button)
+                .aria_label(if delta < 0. { "Smaller text" } else { "Larger text" })
                 .flex()
                 .flex_none()
                 .items_center()
@@ -380,7 +384,7 @@ impl ShellPopups {
     }
 
     fn spend_control(&self, t: &Tokens, cx: &App) -> AnyElement {
-        let spend = ai::month_spend(cx).map(|spent| spend_label(spent, ai::budget(cx)));
+        let spend = crate::spending::month_total(cx).map(|spent| spend_label(spent, None));
         self.control_row("gear-spend", "This month", false, t)
             .on_mouse_move(self.hover_row(None, None))
             .when_some(spend, |this, (label, used)| {
@@ -444,6 +448,9 @@ impl ShellPopups {
         };
         self.control_row(if sub == Sub::Layout { "gear-layout" } else { "gear-model" }, label, selected, t)
             .cursor_pointer()
+            .role(accesskit::Role::Button)
+            .aria_label(label)
+            .aria_selected(selected)
             .on_mouse_move(self.hover_row(Some(slot), Some(sub)))
             .on_click(move |_, window, cx| {
                 let _ = this.update(cx, |this, cx| this.set_sub(Some(sub), NONE, window, cx));
@@ -458,6 +465,9 @@ impl ShellPopups {
         let target = row.target.clone();
         div()
             .id(("gear-item", slot))
+            .role(accesskit::Role::MenuItem)
+            .aria_label(row.label.clone())
+            .aria_selected(self.selected == slot)
             .flex()
             .flex_none()
             .items_center()
@@ -558,6 +568,9 @@ impl ShellPopups {
             .child(
                 div()
                     .id("gear-all-models")
+                    .role(accesskit::Role::Link)
+                    .aria_label(foot.label.clone())
+                    .aria_selected(selected_line == Some(foot_ix))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -601,6 +614,9 @@ impl ShellPopups {
         };
         div()
             .id(("gear-model", ix))
+            .role(accesskit::Role::MenuItem)
+            .aria_label(row.label.clone())
+            .aria_selected(selected)
             .flex()
             .flex_none()
             .items_center()
@@ -639,6 +655,8 @@ impl ShellPopups {
                 this.child(
                     div()
                         .id(("gear-model-star", ix))
+                        .role(accesskit::Role::Button)
+                        .aria_label(if starred { "Unstar" } else { "Star" })
                         .flex_none()
                         .cursor_pointer()
                         .on_click(move |_, _, cx| {
@@ -711,6 +729,9 @@ fn seg(
             let hover = t.veil(0x0d);
             div()
                 .id((id, ix))
+                .role(accesskit::Role::RadioButton)
+                .aria_label(*label)
+                .aria_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False })
                 .flex()
                 .flex_none()
                 .items_center()

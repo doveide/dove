@@ -3,7 +3,7 @@
 //! refuses each call by it: `dove_agent::permissions`), the commands that
 //! never ask, the team (each role's model and what it is told, roles of
 //! your own), context and how many tasks work at once, when to tell you,
-//! then guards, the team's flows and the desktop dock. The runtime's
+//! then guards and the desktop dock (flows are Agents › Flows). The runtime's
 //! settings are written to its config at once (`crate::ai::sync_agent_config`).
 
 use gpui_kit::assets::IconName;
@@ -72,13 +72,6 @@ const COMPACT: &[Choice] = &[
     Choice::new(Def::Str("off"), "Never").desc("A task stops when its context is full."),
 ];
 
-const TELL: &[Choice] = &[
-    Choice::new(Def::Str("notice_sound"), "Notice in the corner and a sound"),
-    Choice::new(Def::Str("notice"), "Notice in the corner"),
-    Choice::new(Def::Str("sound"), "Only a sound"),
-    Choice::new(Def::Str("off"), "Nothing").desc("The task still shows in Needs you and on the board."),
-];
-
 const TEAM: &str = "The team";
 const CONTEXT: &str = "Context";
 
@@ -130,6 +123,8 @@ pub const SETTINGS: &[Setting] = &[
         Def::Null,
         Control::Note("Always allow in a task's chat skips Ask for that task only, and keeps a record of what ran."),
     ),
+    Setting::new("agents.rules.header", Page::Agents, "Commands that never ask", "Commands that never ask", Def::Null, Control::Header(rules_link))
+        .words("permission rules always allow never websites"),
     Setting::new(ids::ALLOWED_COMMANDS, Page::Agents, "Commands that never ask", "Allowed commands", Def::Strs(&[]), Control::Chips { add: "cargo test *" })
         .desc("Exact commands or patterns.")
         .words("allow list whitelist commands patterns")
@@ -166,18 +161,38 @@ pub const SETTINGS: &[Setting] = &[
         .desc("A task cut off when Dove closed goes on by itself when Dove opens again.")
         .words("restart reopen continue crash")
         .legacy("/resume_interrupted_agents"),
-    Setting::new(ids::NOTIFY_NEEDS, Page::Agents, "Telling you", "When a task needs you", Def::Str("notice_sound"), Control::Select(TELL))
-        .words("notify notification sound alert"),
-    Setting::new(ids::NOTIFY_READY, Page::Agents, "Telling you", "When a task is ready to review", Def::Str("notice"), Control::Select(TELL))
-        .words("notify notification sound alert done finished"),
     Setting::new("agents.guards", Page::Agents, "", "Guards", Def::Null, Control::Block(embedded::guards))
         .words("guards conflicts teammates protect files"),
-    Setting::new("agents.flows", Page::Agents, "", "Flows", Def::Null, Control::Block(embedded::flows))
-        .words("flows team flow templates"),
     Setting::new("agents.dock", Page::Agents, "", "Desktop dock", Def::Null, Control::Block(embedded::dock))
         .words("desktop dock notifications toasts")
         .when(dock_supported),
 ];
+
+/// "Commands that never ask", and the way to every rule: "All permission
+/// rules ›".
+fn rules_link(_: &crate::settings::store::RowCx, _: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {
+    use gpui_kit::component::{Icon, h_flex};
+    use gpui_kit::*;
+    let t = crate::theme::tokens(cx);
+    h_flex()
+        .w_full()
+        .gap(px(8.))
+        .px(px(4.))
+        .child(div().text_size(px(12.5)).line_height(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_secondary).child("Commands that never ask"))
+        .child(div().flex_1())
+        .child(
+            h_flex()
+                .id("agents-all-rules")
+                .gap(px(4.))
+                .cursor_pointer()
+                .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.blue))
+                .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.blue).child("All permission rules"))
+                .on_click(|_, _, cx| {
+                    crate::pages::settings::rules::open_here(cx);
+                }),
+        )
+        .into_any_element()
+}
 
 #[cfg(test)]
 mod tests {

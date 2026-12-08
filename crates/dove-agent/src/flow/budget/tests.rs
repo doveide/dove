@@ -74,9 +74,11 @@ fn eighty_percent_warns_once_and_the_limit_pauses_until_the_user_continues() {
 
     assert_eq!(budget.charge(Some(&"n2".into()), 1.25), BudgetState::Paused);
     let question = fx.question();
-    assert_eq!(question.title, "‘Research + build’ has spent its $10.00 budget. Continue?");
+    assert_eq!(question.title, "‘Research + build’ reached its $10.00 limit for a run.");
     let labels: Vec<&str> = question.options.iter().map(|option| option.label.as_str()).collect();
-    assert_eq!(labels, ["Continue up to $15", "Continue up to $20", "Stop the run"]);
+    // $0.25 past the limit and a quarter of it for the next request, rounded up.
+    assert_eq!(labels, ["Allow $3.00 more, this run only", "Raise the flow's limit", "Stop and keep what's done"]);
+    assert!(question.detail.as_deref().unwrap().ends_with("kind=budget;node=n2;flow=Research + build;spent=10.25;limit=10.00;allow=3.00"));
 
     // Two agents wait before their next request.
     let budget = Arc::new(budget);
@@ -92,9 +94,9 @@ fn eighty_percent_warns_once_and_the_limit_pauses_until_the_user_continues() {
     for agent in waiting {
         assert_eq!(agent.join().unwrap(), Ok(()));
     }
-    until("the new limit", || budget.limit() == Some(15.0));
+    until("the new limit", || budget.limit() == Some(13.0));
     assert!(!budget.paused());
-    assert_eq!(fx.states().last(), Some(&BudgetState::Ok), "11.25 of 15 is under 80 %");
+    assert_eq!(fx.states().last(), Some(&BudgetState::Ok), "10.25 of 13 is under 80 %");
 }
 
 #[test]

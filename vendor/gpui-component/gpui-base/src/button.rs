@@ -26,6 +26,9 @@ pub struct Button {
     style: StyleRefinement,
     semantic_styles: ButtonStyles,
     selected: bool,
+    /// dove patch (a11y press): set by a popover or menu this button
+    /// triggers ([`Selectable::open`]), and reported as expanded.
+    expanded: Option<bool>,
     disabled: bool,
     children: SmallVec<[AnyElement; 2]>,
     on_click: Option<ClickHandler>,
@@ -46,6 +49,7 @@ impl Button {
             style: StyleRefinement::default(),
             semantic_styles: ButtonStyles::default(),
             selected: false,
+            expanded: None,
             disabled: false,
             children: SmallVec::new(),
             on_click: None,
@@ -166,6 +170,14 @@ impl Selectable for Button {
     fn is_selected(&self) -> bool {
         self.selected
     }
+
+    // dove patch (a11y press): a popup's trigger says whether its popup is
+    // open, which also makes it pressable by UI Automation (Expand and
+    // Collapse, as GPUI clicks for those).
+    fn open(mut self, open: bool) -> Self {
+        self.expanded = Some(open);
+        Button::selected(self, open)
+    }
 }
 
 /// Semantic styles supported by [`Button`].
@@ -239,6 +251,7 @@ impl RenderOnce for Button {
             .when_some(self.accessibility_label, |this, label| {
                 this.aria_label(label)
             })
+            .when_some(self.expanded, |this, expanded| this.aria_expanded(expanded))
             // Keep the current focus in the dispatch tree when activation
             // disables this button, so Tab can still leave it in either direction.
             .when(
@@ -618,7 +631,7 @@ mod tests {
 
     #[gpui::test]
     fn accessibility_role_label_and_disabled_action_surface(cx: &mut TestAppContext) {
-        type Captured = Arc<Mutex<Option<(accesskit::Node, accesskit::Node)>>>;
+        type Captured = Arc<Mutex<Option<(accesskit::Node, accesskit::Node, accesskit::Node)>>>;
 
         struct A11yProbe {
             captured: Captured,
@@ -648,7 +661,8 @@ mod tests {
                                 .accessibility_label("Save")
                                 .on_click(|_, _, _| {}),
                         );
-                        *captured.lock().unwrap() = Some((enabled, disabled));
+                        let menu = info(Button::new("menu").accessibility_label("Menu").open(false));
+                        *captured.lock().unwrap() = Some((enabled, disabled, menu));
                     },
                     |_, _, _, _| {},
                 )
@@ -661,7 +675,7 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
-        let (enabled, disabled) = result.lock().unwrap().take().unwrap();
+        let (enabled, disabled, menu) = result.lock().unwrap().take().unwrap();
         assert_eq!(enabled.role(), Role::Button);
         assert_eq!(enabled.label(), Some("Save"));
         assert!(enabled.supports_action(accesskit::Action::Click));
@@ -670,5 +684,7 @@ mod tests {
         assert!(!disabled.supports_action(accesskit::Action::Click));
         assert!(!enabled.is_disabled());
         assert!(disabled.is_disabled());
+        // dove patch (a11y press): a popup's trigger reports whether it's open.
+        assert_eq!(menu.is_expanded(), Some(false));
     }
 }

@@ -67,7 +67,7 @@ fn random_wires(rng: &mut Rng, flow: &Flow, graph: &mut Graph, count: usize, ids
         let from = PortRef { node: from.id.clone(), port: outs[rng.below(outs.len())].id.clone() };
         let to = PortRef { node: to.id.clone(), port: ins[rng.below(ins.len())].id.clone() };
         if let Ok(kind) = ports::connect(graph, &flow.swarms, &from, &to) {
-            graph.wires.push(Wire { id: ids.wire(), kind, from, to, retry: None });
+            graph.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: ids.wire(), kind, from, to, retry: None });
         }
     }
 }
@@ -79,11 +79,11 @@ fn random_flow(rng: &mut Rng) -> Flow {
     let count = 3 + rng.below(8);
     let mut graph = Graph::default();
     for n in 0..count {
-        graph.nodes.push(Node { id: ids.node(), at: [rng.below(900) as f32, rng.below(700) as f32], kind: random_kind(rng, n) });
+        graph.nodes.push(Node { name: String::new(), color: None, off: false, id: ids.node(), at: [rng.below(900) as f32, rng.below(700) as f32], kind: random_kind(rng, n) });
     }
     // Sometimes a swarm placed at the top level.
     if rng.chance(50) {
-        graph.nodes.push(Node { id: ids.node(), at: [400., 400.], kind: NodeKind::Swarm { swarm: SwarmId::new("research") } });
+        graph.nodes.push(Node { name: String::new(), color: None, off: false, id: ids.node(), at: [400., 400.], kind: NodeKind::Swarm { swarm: SwarmId::new("research") } });
     }
     let extra = rng.below(count);
     random_wires(rng, &flow, &mut graph, count + extra, &mut ids);
@@ -100,7 +100,7 @@ fn random_edit(rng: &mut Rng, flow: &Flow, ids: &mut Ids) -> Option<Edit> {
     let graph = &flow.graph;
     Some(match rng.below(10) {
         0 => {
-            let node = Node { id: ids.node(), at: [10., 20.], kind: random_kind(rng, 99) };
+            let node = Node { name: String::new(), color: None, off: false, id: ids.node(), at: [10., 20.], kind: random_kind(rng, 99) };
             let mut scratch = flow.clone();
             scratch.graph.nodes.push(node.clone());
             let mut grown = scratch.graph.clone();
@@ -132,7 +132,7 @@ fn random_edit(rng: &mut Rng, flow: &Flow, ids: &mut Ids) -> Option<Edit> {
             after.limits.max_agents = 7;
             Edit::SetFlow { before, after }
         }
-        6 => make_swarm(flow, &scope, &random_subset(rng, graph), ids, size).ok()?.0,
+        6 => make_swarm(flow, &scope, &random_subset(rng, graph), rng.chance(50), ids, size).ok()?.0,
         7 => {
             let swarm = graph.nodes.iter().find(|node| matches!(node.kind, NodeKind::Swarm { .. }))?;
             ungroup(flow, &scope, &swarm.id, ids, size)?.0
@@ -232,7 +232,8 @@ fn making_a_swarm_of_an_ungrouped_swarm_gives_back_the_fixture_form() {
         assert!(!flow.swarms.contains_key(&SwarmId::new(swarm)), "{swarm}: its definition went with its only node");
         assert_eq!(inner.len(), 3);
 
-        let (made, node) = make_swarm(&flow, &[], &inner, &mut ids, size).unwrap();
+        // Without a new Lead (as a new team is made) it's the fixture's form.
+        let (made, node) = make_swarm(&flow, &[], &inner, false, &mut ids, size).unwrap();
         made.apply(&mut flow);
         let NodeKind::Swarm { swarm: made_id } = &flow.graph.node(&node).unwrap().kind else { panic!("not a swarm node") };
         let made_def = &flow.swarms[made_id];
@@ -269,31 +270,75 @@ fn making_a_swarm_of_an_ungrouped_swarm_gives_back_the_fixture_form() {
 }
 
 #[test]
-fn a_swarm_needs_one_way_in() {
+fn a_new_lead_takes_the_teams_work_and_asks_its_agents() {
     let flow: Flow = dove_flow::parse(REVERSE).unwrap();
     let mut ids = Ids::for_flow(&flow);
-    // C++ Agent and IDA Agent both get work from the Orchestrator.
-    let both = BTreeSet::from([NodeId::new("n3"), NodeId::new("n5")]);
-    let refusal = make_swarm(&flow, &[], &both, &mut ids, size).unwrap_err();
-    assert_eq!(refusal.0, "A swarm needs one way in: ‘C++ Agent’ and ‘IDA Agent’ both get work from outside.");
+    let pick = |ids: &[&str]| ids.iter().map(|id| NodeId::new(*id)).collect::<BTreeSet<_>>();
+    // C++ Agent, Run tests, IDA Agent and its Summarizer: two get work from the Orchestrator.
+    let team = pick(&["n3", "n4", "n5", "n6"]);
+    // Without a Lead that's two ways in.
+    let refusal = make_swarm(&flow, &[], &team, false, &mut ids, size).unwrap_err();
+    assert_eq!(refusal.0, "A team needs one way in: ‘C++ Agent’ and ‘IDA Agent’ both get work from outside.");
     // Triggers stay outside.
-    let trigger = BTreeSet::from([NodeId::new("n1"), NodeId::new("n2")]);
-    assert!(make_swarm(&flow, &[], &trigger, &mut ids, size).unwrap_err().0.contains("triggers stay outside"));
-    // IDA Agent with its Summarizer is one way in.
-    let ida = BTreeSet::from([NodeId::new("n5"), NodeId::new("n6")]);
-    let (edit, node) = make_swarm(&flow, &[], &ida, &mut ids, size).unwrap();
+    assert!(make_swarm(&flow, &[], &pick(&["n1", "n2"]), true, &mut ids, size).unwrap_err().0.contains("triggers stay outside"));
+    // IDA Agent's can-talk wire with C++ Agent would leave the team.
+    assert!(make_swarm(&flow, &[], &pick(&["n5", "n6"]), true, &mut ids, size).unwrap_err().0.contains("Only the team's lead talks outside it"));
+
+    let (edit, node) = make_swarm(&flow, &[], &team, true, &mut ids, size).unwrap();
     let mut made = flow.clone();
     edit.apply(&mut made);
-    let swarm = match &made.graph.node(&node).unwrap().kind {
-        NodeKind::Swarm { swarm } => made.swarms[swarm].clone(),
-        _ => panic!(),
-    };
-    assert_eq!(swarm.name, "IDA Agent swarm");
-    // IDA's result to Report became the swarm's `result` output.
+    let NodeKind::Swarm { swarm } = &made.graph.node(&node).unwrap().kind else { panic!("not a swarm node") };
+    let def = &made.swarms[swarm];
+    assert_eq!(def.name, "C++ Agent team");
+    let leads: Vec<&Node> = def.graph.nodes.iter().filter(|node| matches!(node.kind, NodeKind::TeamLead(_))).collect();
+    assert_eq!(leads.len(), 1);
+    let lead = leads[0];
+    let NodeKind::TeamLead(agent) = &lead.kind else { unreachable!() };
+    assert_eq!(agent.role, "Lead");
+    assert_eq!(agent.returns.as_ref().map(|returns| returns.name.as_str()), Some("result"));
+    let id_of = |kind: fn(&NodeKind) -> bool| def.graph.nodes.iter().find(|node| kind(&node.kind)).unwrap().id.clone();
+    let (input, output) = (id_of(|kind| matches!(kind, NodeKind::SwarmInput)), id_of(|kind| matches!(kind, NodeKind::SwarmOutput { .. })));
+    let wires: BTreeSet<String> = def
+        .graph
+        .wires
+        .iter()
+        .filter(|wire| wire.from.node == lead.id || wire.to.node == lead.id || wire.to.node == output)
+        .map(|wire| {
+            let end = |end: &PortRef| {
+                let name = if end.node == lead.id { "LEAD" } else if end.node == input { "IN" } else if end.node == output { "OUT" } else { end.node.as_str() };
+                format!("{name}.{}", end.port)
+            };
+            format!("{:?}{} {} -> {}", wire.kind, if wire.ask.is_some() { " ask" } else { "" }, end(&wire.from), end(&wire.to))
+        })
+        .collect();
+    let expected: BTreeSet<String> = [
+        "RunsNext IN.then -> LEAD.start",
+        "HandsWorkTo IN.task -> LEAD.task",
+        "HandsWorkTo ask LEAD.hands -> n3.task",
+        "HandsWorkTo ask LEAD.hands -> n5.task",
+        "HandsWorkTo ask LEAD.hands -> n6.task",
+        "RunsNext LEAD.then -> OUT.done",
+        "Results LEAD.result -> OUT.result",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(wires, expected);
+    // Outside: the Orchestrator hands the team its work once; the answer goes to Report.
+    let into_team: Vec<&Wire> = made.graph.wires.iter().filter(|wire| wire.to.node == node).collect();
+    assert_eq!(into_team.len(), 1, "{into_team:#?}");
+    assert_eq!((into_team[0].from.node.as_str(), into_team[0].to.port.as_str()), ("n2", "task"));
     assert!(made.graph.wires.iter().any(|wire| wire.from == PortRef { node: node.clone(), port: PortId::new("result") }
         && wire.to.node.as_str() == "n7"));
-    // The can-talk wire with C++ Agent now ends on the swarm.
-    assert!(made.graph.wires.iter().any(|wire| wire.kind == WireKind::CanTalk && wire.to.node == node));
+    // And it runs as the fixture did: no error the fixture didn't have.
+    let errors = |flow: &Flow| -> Vec<String> {
+        dove_flow::validate(flow).into_iter().filter(|problem| problem.severity == dove_flow::Severity::Error).map(|problem| problem.message).collect()
+    };
+    let before = errors(&flow);
+    let new: Vec<String> = errors(&made).into_iter().filter(|message| !before.contains(message)).collect();
+    assert!(new.is_empty(), "{new:#?}");
+    // A second team's Lead gets its own name.
+    assert_eq!(free_role(&made, "Lead"), "Lead 2");
 }
 
 #[test]
@@ -349,4 +394,33 @@ fn scopes_reach_into_swarms() {
     let edit = Edit::Move { scope: vec![NodeId::new("n3")], moves: vec![(NodeId::new("s2"), [216., 80.], [0., 0.])] };
     edit.apply(&mut flow);
     assert_eq!(flow.swarms[&SwarmId::new("research")].graph.node(&NodeId::new("s2")).unwrap().at, [0., 0.]);
+}
+
+#[test]
+fn a_team_keeps_a_retry_inside_or_isnt_made() {
+    // The design's "Reverse a function" with its Enough? check between
+    // Reverser and Coder, whose "no" sends Analyst back to try again.
+    let mut flow = dove_flow::gallery::gallery("reverse-a-function").unwrap();
+    let end = |node: &str, port: &str| PortRef { node: NodeId::new(node), port: PortId::new(port) };
+    let condition = Condition::Judge { question: "Complete enough to rewrite?".into(), model: String::new() };
+    flow.graph.nodes.push(Node { name: "Enough?".into(), ..Node::new(NodeId::new("enough"), [600., 120.], NodeKind::Branch { condition }) });
+    flow.graph.wires.retain(|wire| !(wire.from.node.as_str() == "reverser" && wire.from.port.as_str() == "then"));
+    flow.graph.wires.extend([
+        Wire::new(WireId::new("e1"), WireKind::RunsNext, end("reverser", "then"), end("enough", "check")),
+        Wire::new(WireId::new("e2"), WireKind::Results, end("reverser", "result"), end("enough", "value")),
+        Wire::new(WireId::new("e3"), WireKind::RunsNext, end("enough", "yes"), end("coder", "start")),
+        Wire { retry: Some(2), ..Wire::new(WireId::new("e4"), WireKind::RunsNext, end("enough", "no"), end("analyst", "start")) },
+    ]);
+    let mut ids = Ids::for_flow(&flow);
+    let pick = |ids: &[&str]| ids.iter().map(|id| NodeId::new(*id)).collect::<BTreeSet<_>>();
+    // Enough?'s "no" goes back to Analyst to try again: without Enough? the
+    // team would be that retry's target, which no flow can run.
+    let refusal = make_swarm(&flow, &[], &pick(&["analyst", "reverser"]), true, &mut ids, size).unwrap_err();
+    assert_eq!(refusal.0, "‘Enough?’ goes back to ‘Analyst’ to try again; put ‘Enough?’ in the team too, or leave ‘Analyst’ out.");
+    // With it, the loop is inside and the flow stays valid.
+    let (edit, _) = make_swarm(&flow, &[], &pick(&["analyst", "reverser", "enough"]), true, &mut ids, size).unwrap();
+    let mut made = flow.clone();
+    edit.apply(&mut made);
+    let errors: Vec<_> = dove_flow::validate(&made).into_iter().filter(|problem| problem.severity == dove_flow::Severity::Error).collect();
+    assert!(errors.is_empty(), "{errors:#?}");
 }

@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
-    actions::{SplitDown, SplitRight},
+    actions::{CloseWindow, SplitDown, SplitRight},
     app_menu,
     project::{Notice, NoticeLevel},
     theme::{Tokens, tokens},
@@ -213,8 +213,16 @@ impl Caption {
             (t.hover_bg, t.text)
         };
         let (icon, size) = self.icon();
+        let name = match self {
+            Caption::Minimize => "Minimize",
+            Caption::Maximize => "Maximize",
+            Caption::Restore => "Restore",
+            Caption::Close => "Close",
+        };
         div()
             .id(self.id())
+            .role(accesskit::Role::Button)
+            .aria_label(name)
             .flex()
             .flex_none()
             .items_center()
@@ -227,7 +235,14 @@ impl Caption {
             .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
             .active(move |style| style.bg(hover_bg.opacity(0.8)).text_color(hover_fg))
             // Windows hit-tests the areas itself; Linux needs the clicks.
-            .when(cfg!(target_os = "windows"), |this| this.window_control_area(self.area()))
+            .when(cfg!(target_os = "windows"), |this| {
+                // UI Automation can't press a hit-test area: press it here.
+                this.window_control_area(self.area()).on_a11y_action(accesskit::Action::Click, move |_, window, cx| match self {
+                    Caption::Minimize => window.minimize_window(),
+                    Caption::Maximize | Caption::Restore => window.zoom_window(),
+                    Caption::Close => window.dispatch_action(Box::new(CloseWindow), cx),
+                })
+            })
             .when(cfg!(target_os = "linux"), |this| {
                 this.on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();

@@ -104,6 +104,9 @@ pub struct ReviewRun {
     /// Jobs that already waited for their worker's result to arrive.
     waited: HashSet<usize>,
     finishing: Option<Task<()>>,
+    /// Nothing is committed, pushed or replied until you say so: the
+    /// finished jobs wait (the Changes view's "Push and reply").
+    held: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -124,6 +127,7 @@ impl ReviewRun {
                 queue: VecDeque::new(),
                 waited: HashSet::new(),
                 finishing: None,
+                held: true,
                 _subscriptions: subscriptions,
             }
         });
@@ -134,6 +138,23 @@ impl ReviewRun {
         })
         .detach();
         run
+    }
+
+    /// The run for pull request `number`, and its session.
+    pub fn for_pr(number: u64, cx: &App) -> Option<(Entity<AgentSession>, Entity<Self>)> {
+        cx.try_global::<ReviewRuns>()?.0.values().filter(|run| run.read(cx).pr.number == number).find_map(|run| Some((run.read(cx).session.upgrade()?, run.clone())))
+    }
+
+    /// Whether finished jobs wait for you to let them push.
+    pub fn held(&self) -> bool {
+        self.held
+    }
+
+    /// Let the finished jobs (and those to come) commit, push and reply.
+    pub fn approve(&mut self, cx: &mut Context<Self>) {
+        self.held = false;
+        cx.notify();
+        self.drain(cx);
     }
 
     /// Follow the session: tie its workers to jobs and move each job on.
@@ -191,7 +212,7 @@ impl ReviewRun {
     /// Commit, push and reply for the next finished job, unless one is
     /// being finished.
     fn drain(&mut self, cx: &mut Context<Self>) {
-        if self.finishing.is_some() {
+        if self.finishing.is_some() || self.held {
             return;
         }
         let Some(ix) = self.queue.pop_front() else { return };

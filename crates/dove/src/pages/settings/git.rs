@@ -73,6 +73,10 @@ pub const SETTINGS: &[Setting] = &[
         .desc("Rebase keeps history in a straight line.")
         .words("pull merge rebase")
         .project(),
+    Setting::new("git.pull_ask", Page::Git, "Pulling and pushing", "Ask when both sides moved", Def::Bool(true), Control::Toggle)
+        .desc("Before a pull that has to merge or rebase, Dove asks which; off, it does what When pulling says.")
+        .words("pull diverged ask rebase merge always do this")
+        .project(),
     Setting::new("git.fetch_minutes", Page::Git, "Pulling and pushing", "Check GitHub for new commits", Def::Int(5), Control::Select(FETCH))
         .words("fetch auto fetch remote incoming interval")
         .project(),
@@ -87,6 +91,9 @@ pub const SETTINGS: &[Setting] = &[
         .words("gpg ssh signature verified signing"),
     Setting::new("git.default_branch", Page::Git, "Committing", "Default branch for new projects", Def::Null, Control::Block(branch_row))
         .words("init main master trunk defaultBranch"),
+    Setting::new("git.blame_line", Page::Git, "Blame", "Blame on the current line", Def::Bool(false), Control::Toggle)
+        .desc("A quiet note at the end of the line you're on. Hover for the commit. Ctrl Alt B shows who changed every line.")
+        .words("blame annotate who changed current line gitlens author"),
 ];
 
 /// How Pull brings the remote's commits into `root`'s branch.
@@ -95,6 +102,11 @@ pub fn pull_mode(root: &Path) -> dove_git::sync::PullMode {
         "rebase" => dove_git::sync::PullMode::Rebase,
         _ => dove_git::sync::PullMode::Merge,
     }
+}
+
+/// Whether a pull in `root` asks how, when both sides moved.
+pub fn pull_asks(root: &Path) -> bool {
+    store::get("git.pull_ask", Some(root))
 }
 
 /// How often `root` is fetched by itself, in minutes; 0: never.
@@ -110,6 +122,11 @@ pub fn push_after_commit(root: &Path) -> bool {
 /// Whether the Changes view of `root` shows the pull requests.
 pub fn show_pull_requests(root: &Path) -> bool {
     store::get("git.show_pull_requests", Some(root))
+}
+
+/// Whether the line you're on carries who last changed it.
+pub fn blame_line(root: &Path) -> bool {
+    store::get("git.blame_line", Some(root))
 }
 
 /// The style of the commit messages AI writes in `root`.

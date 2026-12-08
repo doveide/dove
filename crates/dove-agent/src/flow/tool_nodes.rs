@@ -64,22 +64,158 @@ pub(super) fn run(run: &FlowRun, path: &NodePath, kind: &NodeKind, token: &Paylo
         },
         NodeKind::Commit { message, push } => commit(run, &title, message, *push, &input, cwd, abort),
         NodeKind::McpTool { server, tool, args, .. } => mcp(run, &title, server, tool, args, &input, cwd, abort),
+        NodeKind::OpenPullRequest { title: pr_title, draft } => {
+            let changes = run.latest(path, "changes").unwrap_or_else(|| input.clone());
+            open_pull_request(run, &title, pr_title, *draft, &changes, cwd, abort)
+        },
         _ => (false, format!("{title} isn't a tool node"), None),
     };
-    let detail = first_line(&text, if ok { "done" } else { "failed" });
+    let detail = outcome_line(&text, ok);
     if ok {
-        run.set_node(path, NodeState::Done, Some(detail));
+        run.set_node(path, NodeState::Done, Some(detail.clone()));
     } else {
         run.set_node(path, NodeState::Failed(detail.as_str().into()), None);
     }
     let output = Payload { from: Some(path.clone()), text: tail(&text, OUTPUT_CHARS).to_owned(), data, files: Vec::new(), ok: Some(ok) };
     let checks = matches!(kind, NodeKind::RunTests { .. } | NodeKind::Build { .. });
+    let passed = || Payload { text: if ok { "yes" } else { "no" }.to_owned(), data: Some(Json::Bool(ok)), ..output.clone() };
+    if checks && !run.hops(path, "then").is_empty() {
+        // Wired the design's way: `then` goes on either way and `passed`
+        // carries yes or no.
+        let port = if ok { "yes" } else { "no" };
+        return vec![
+            ("output".to_owned(), output.clone()),
+            ("passed".to_owned(), passed()),
+            (port.to_owned(), output.clone()),
+            ("then".to_owned(), output),
+        ];
+    }
     let (pass, fail) = if checks { ("yes", "no") } else { ("then", "failed") };
     let port = if ok { pass } else { fail };
     if !ok && !run.hops(path, fail).iter().any(|hop| hop.kind == dove_flow::WireKind::RunsNext) {
-        run.fail(format!("{title}: {}", first_line(&text, "failed")));
+        run.fail(format!("{title}: {detail}"));
     }
-    vec![("output".to_owned(), output.clone()), (port.to_owned(), output)]
+    let mut fires = vec![("output".to_owned(), output.clone())];
+    if checks {
+        fires.push(("passed".to_owned(), passed()));
+    }
+    if matches!(kind, NodeKind::OpenPullRequest { .. }) {
+        fires.push(("url".to_owned(), output.clone()));
+    }
+    fires.push((port.to_owned(), output));
+    fires
+}
+
+/// What a node's output says in a few words: "2 of 14 failed", "14 tests
+/// pass" (from the last line that counts passed and failed tests: cargo's
+/// "test result", pytest's and jest's summaries), else its first line.
+fn outcome_line(text: &str, ok: bool) -> String {
+    let count = |line: &str, word: &str| -> Option<u32> {
+        let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|word| !word.is_empty()).collect();
+        words.windows(2).find_map(|pair| if pair[1].trim_end_matches(['.', ':']) == word { pair[0].parse().ok() } else { None })
+    };
+    let counted = text.lines().rev().find_map(|line| {
+        let line = line.to_lowercase();
+        let (passed, failed) = (count(&line, "passed"), count(&line, "failed"));
+        (passed.is_some() || failed.is_some()).then(|| (passed.unwrap_or(0), failed.unwrap_or(0)))
+    });
+    match counted {
+        Some((passed, failed)) if failed > 0 => format!("{failed} of {} failed", passed + failed),
+        Some((1, _)) => "1 test passes".to_owned(),
+        Some((passed, _)) if passed > 0 => format!("{passed} tests pass"),
+        _ => first_line(text, if ok { "done" } else { "failed" }),
+    }
+}
+
+/// Open a pull request for what the run changed: a new branch when on the
+/// default one, a commit of the working tree (message written by the light
+/// model), push, then `gh pr create`. The PR's URL is the output.
+fn open_pull_request(
+    run: &FlowRun,
+    title: &str,
+    pr_title: &str,
+    draft: bool,
+    changes: &Payload,
+    cwd: &Path,
+    abort: &AbortSignal,
+) -> (bool, String, Option<Json>) {
+    let item = Item::new(run, title, ToolKind::Execute);
+    let tier = ToolTier { tier: Tier::Exec, override_reason: None };
+    let shown = "git switch -c <branch> && git commit && git push -u && gh pr create";
+    if let Err(error) = approve(run, "bash", &tier, title, Some(shown.to_owned()), &item.call.id, abort) {
+        item.finish(run, false, &error, None);
+        return (false, error, None);
+    }
+    let exec = |program: &str, args: &[&str]| -> Result<String, String> {
+        let output = Process::new(program).args(args).current_dir(cwd).output().map_err(|error| format!("can't run {program}: {error}"))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        if output.status.success() { Ok(text) } else { Err(text.trim().to_owned()) }
+    };
+    let result = (|| -> Result<String, String> {
+        exec("git", &["add", "-A"])?;
+        let staged = exec("git", &["diff", "--staged", "--stat"])?;
+        let message = if staged.trim().is_empty() {
+            None
+        } else {
+            let written = written_message(run, &staged, changes, abort);
+            Some(if written.trim().is_empty() { format!("{}: changes", run.compiled.flow.name) } else { written })
+        };
+        let branch = exec("git", &["rev-parse", "--abbrev-ref", "HEAD"])?.trim().to_owned();
+        let default = exec("git", &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .map(|head| head.trim().trim_start_matches("origin/").to_owned())
+            .unwrap_or_else(|_| "main".to_owned());
+        let subject = match (pr_title.trim(), &message) {
+            ("", Some(message)) => first_line(message, "Changes"),
+            ("", None) => run.compiled.flow.name.clone(),
+            (title, _) => report::render(title, &report::Vars::of_input(run, changes)),
+        };
+        let branch = if branch == default || branch == "HEAD" {
+            let new = pr_branch(&subject);
+            exec("git", &["switch", "-c", &new])?;
+            new
+        } else {
+            branch
+        };
+        if let Some(message) = &message {
+            item.progress(run, &format!("{}\n", first_line(message, "")));
+            exec("git", &["commit", "-m", message.trim()])?;
+        }
+        item.progress(run, &exec("git", &["push", "-u", "origin", &branch])?);
+        let body = tail(changes.text.trim(), 6000).to_owned();
+        let mut args = vec!["pr", "create", "--title", subject.as_str(), "--body", body.as_str(), "--head", branch.as_str()];
+        if draft {
+            args.push("--draft");
+        }
+        let created = exec("gh", &args)?;
+        Ok(created.lines().rev().find(|line| line.trim().starts_with("http")).unwrap_or(created.trim()).trim().to_owned())
+    })();
+    match result {
+        Ok(url) => {
+            item.finish(run, true, &url, None);
+            (true, url.clone(), Some(json!({ "url": url })))
+        },
+        Err(error) => {
+            item.finish(run, false, &error, None);
+            (false, error, None)
+        },
+    }
+}
+
+/// A branch name from a PR's title: `flow/reverse-sub-140021a0`.
+fn pr_branch(subject: &str) -> String {
+    let mut slug = String::new();
+    for c in subject.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+        if slug.len() >= 40 {
+            break;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    format!("flow/{}", if slug.is_empty() { "changes" } else { slug })
 }
 
 /// Call the session's tool `name` with `args` as `title`: approved, shown,
@@ -343,5 +479,20 @@ impl Item {
             ..self.call.clone()
         };
         run.ui(Event::ItemUpdated(dove_agent_model::Item::Tool(call)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outcome_line;
+
+    #[test]
+    fn a_checks_outcome_counts_its_tests() {
+        let cargo = "running 14 tests\ntest crc_matches_c_on_empty ... FAILED\ntest result: FAILED. 12 passed; 2 failed; 0 ignored\n";
+        assert_eq!(outcome_line(cargo, false), "2 of 14 failed");
+        assert_eq!(outcome_line("test result: ok. 14 passed; 0 failed; 0 ignored", true), "14 tests pass");
+        assert_eq!(outcome_line("===== 1 failed, 9 passed in 0.31s =====", false), "1 of 10 failed");
+        assert_eq!(outcome_line("Tests:       11 passed, 11 total", true), "11 tests pass");
+        assert_eq!(outcome_line("Built in 3s\nwarning: unused", true), "Built in 3s");
     }
 }

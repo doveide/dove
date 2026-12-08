@@ -50,11 +50,13 @@ use crate::settings::store::RowCx;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     General,
+    Notifications,
     Appearance,
     Editor,
     Terminal,
     Ai,
     Agents,
+    Spending,
     Tools,
     Git,
     Keys,
@@ -471,7 +473,7 @@ mod tests {
     #[test]
     fn pages_are_listed_once_in_the_navigations_order() {
         use Page::*;
-        let order = [General, Appearance, Editor, Terminal, Ai, Agents, Tools, Git, Keys, Projects, About];
+        let order = [General, Notifications, Appearance, Editor, Terminal, Ai, Agents, Spending, Tools, Git, Keys, Projects, About];
         assert_eq!(pages().iter().map(|page| page.id).collect::<Vec<_>>(), order.to_vec());
     }
 
