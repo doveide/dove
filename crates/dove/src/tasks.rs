@@ -211,13 +211,15 @@ fn belongs(root: Option<&std::path::Path>, trees: Option<&std::path::Path>, cwd:
     root.is_none_or(|root| contains(root, cwd)) || trees.is_some_and(|trees| contains(trees, cwd))
 }
 
-/// Agents working and tasks waiting on you, over the project's tasks: the
-/// status bar's "5 agents working · 2 need you".
+/// Agents working and what waits on you, over the project's tasks: the
+/// status bar's "5 agents working · 2 need you". A task counts its requests
+/// with a card, or one when it waits without one, as the "need you"
+/// popover lists them ([`crate::approvals::cards_or_one`]).
 pub fn counts(cx: &App) -> (usize, usize) {
     let ours = project_filter(cx);
     AgentStore::read_global(cx).sessions().iter().filter(|session| ours(session.read(cx))).fold((0, 0), |(working, needs), session| {
         let task = summarize(session, cx);
-        let needs = needs + usize::from(task.column == Column::NeedsYou);
+        let needs = needs + crate::approvals::cards_or_one(session.read(cx), task.column);
         // A task waiting for you can still have agents at work (the gutter
         // task's Worker while its Reviewer asks): they count too, the one
         // asking doesn't. A task the budget paused has none at work, like
@@ -260,7 +262,8 @@ pub fn summarize(session: &Entity<AgentSession>, cx: &App) -> TaskSummary {
     } else {
         column(s.status(), s.needs_you(), working, pending, reviewed(session, cx))
     };
-    let request = s.approval().map(|approval| Request {
+    // A wait that retries by itself (sheet 151912) is nothing to answer.
+    let request = s.approvals().find(|approval| !crate::flow_runs::trouble::waits_by_itself(&approval.id)).map(|approval| Request {
         id: approval.id.clone(),
         title: approval.title.clone().into(),
         detail: approval.detail.clone().map(SharedString::from),
@@ -720,8 +723,9 @@ pub fn init(cx: &mut App) {
     }
 }
 
-/// Run `session`'s agents on `permission` from their next call. Always
-/// allow keeps every edit of the task as it lands.
+/// Run `session`'s agents on `permission` from now on: a call waiting on
+/// the task runs if `permission` allows it (the runtime judges it again).
+/// Always allow keeps every edit of the task as it lands.
 pub fn set_permission(session: &Entity<AgentSession>, permission: Permission, cx: &mut App) {
     let id = session.entity_id();
     let mode: Arc<str> = permission.mode().into();
@@ -1025,6 +1029,8 @@ fn start_with(
         return None;
     };
     init(cx);
+    // A flow someone else made asks once before it first runs (crate::pages::flows::first_run).
+    let first_run = crate::pages::flows::first_run::of_task(flow.as_ref(), &root, cx);
     let session = store.update(cx, |store, cx| match flow {
         Some(flow) => store.start_with_flow(&info, root, flow, cx),
         None => store.start(&info, root, cx),
@@ -1032,6 +1038,28 @@ fn start_with(
     set_permission(&session, options.permission, cx);
     if let Some(model) = options.model {
         session.update(cx, |session, cx| session.set_model(model, cx));
+    }
+    if let Some((asked, at)) = first_run {
+        let (waiting, closing) = (session.clone(), session.clone());
+        let run = Box::new(move |cx: &mut App| {
+            let folder = waiting.read(cx).cwd().to_path_buf();
+            let spend_asks = cx
+                .active_window()
+                .and_then(|handle| handle.update(cx, |_, window, cx| crate::spending::estimate::ask_first(&waiting, &prompt, &attachments, &folder, window, cx)).ok())
+                .unwrap_or(false);
+            if !spend_asks {
+                crate::ai::queue::prompt_or_wait(&waiting, prompt, attachments, cx);
+            }
+        });
+        let cancel: Box<dyn FnOnce(&mut App)> = Box::new(move |cx: &mut App| AgentStore::global(cx).update(cx, |store, cx| store.close(&closing, cx)));
+        crate::pages::flows::first_run::ask(asked, at, run, Some(cancel), cx);
+        return Some(session);
+    }
+    // Settings › Spending: a task like earlier ones that cost more than
+    // the per-task limit asks first (crate::spending::estimate).
+    let folder = session.read(cx).cwd().to_path_buf();
+    if crate::spending::estimate::ask_first(&session, &prompt, &attachments, &folder, window, cx) {
+        return Some(session);
     }
     // Settings › Agents › Tasks at once: past it, the task waits in Working.
     crate::ai::queue::prompt_or_wait(&session, prompt, attachments, cx);
@@ -1091,6 +1119,13 @@ pub struct LocalModel {
     pub id: Arc<str>,
     /// "Ollama found · llama 3.3 70B".
     pub found: SharedString,
+}
+
+/// The catalog's models of providers with no credential yet (what a
+/// shared flow may name that can't run here until its provider is
+/// connected).
+pub fn unconnected_models(cx: &App) -> Vec<ModelChoice> {
+    cx.try_global::<Models>().map(|models| models.unconnected.clone()).unwrap_or_default()
 }
 
 /// Every model a task can run on, grouped by provider (loaded in the
@@ -1193,11 +1228,6 @@ pub fn load_models(cx: &mut App) {
         });
     });
     cx.default_global::<Models>().loading = Some(task);
-}
-
-/// The catalog's models of providers with no credential yet.
-pub fn unconnected_models(cx: &App) -> Vec<ModelChoice> {
-    cx.try_global::<Models>().map(|models| models.unconnected.clone()).unwrap_or_default()
 }
 
 /// Providers whose only credential is a key found in the environment.
@@ -1814,6 +1844,7 @@ mod tests {
             title: "$ ls".into(),
             detail: None,
             tool: None,
+            request: None,
             options: vec![
                 option("allow", ApprovalKind::AllowOnce),
                 option("allow-always", ApprovalKind::AllowAlways),

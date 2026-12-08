@@ -18,7 +18,7 @@ use super::{
     model::{self, Mine, Staged},
 };
 use crate::{
-    kit::Role,
+    kit::{Control as _, Role},
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -98,6 +98,7 @@ impl ChangesPage {
                     .child(
                         div()
                             .id("changes-rewrite")
+                            .control(accesskit::Role::Button, "Rewrite the message with AI", &t)
                             .flex()
                             .items_center()
                             .gap(px(3.))
@@ -117,6 +118,7 @@ impl ChangesPage {
                     message = message.h(px(if self.menu.is_none() { 112. } else { 96. })).gap(px(6.)).child(
                         div()
                             .id("changes-message-shown")
+                            .control(accesskit::Role::Button, format!("Commit message: {title}. Edit it"), &t)
                             .flex()
                             .flex_col()
                             .flex_1()
@@ -165,6 +167,8 @@ impl ChangesPage {
             .child(
                 div()
                     .id("changes-commit")
+                    .control(accesskit::Role::Button, self.busy.clone().unwrap_or(label.clone().into()), &t)
+                    .aria_disabled(!can_commit)
                     .h_full()
                     .flex()
                     .items_center()
@@ -174,17 +178,20 @@ impl ChangesPage {
                     .when(can_commit, |this| this.cursor_pointer().on_click(cx.listener(|this, _, window, cx| this.commit(Then::Nothing, window, cx))))
                     .child(self.busy.clone().unwrap_or(label.into())),
             )
-            .child(div().w(px(1.)).h_full().bg(gpui_kit::black().opacity(0.15)))
+            // The divider and the menu half's hover are the button's own ink,
+            // faint: dark on Dark's light button, light on Light's dark one.
+            .child(div().w(px(1.)).h_full().bg(t.on_primary.opacity(0.15)))
             .child(
                 div()
                     .id("changes-commit-menu")
+                    .control(accesskit::Role::Button, "More ways to commit", &t)
                     .h_full()
                     .flex()
                     .items_center()
                     .px(px(7.))
                     .rounded_r(px(7.))
                     .cursor_pointer()
-                    .hover(|this| this.bg(gpui_kit::black().opacity(0.12)))
+                    .hover(|this| this.bg(t.on_primary.opacity(0.12)))
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         // The menu takes the focus: the message shows as
                         // written, not as being edited, under it.
@@ -213,6 +220,8 @@ impl ChangesPage {
                     .child(
                         div()
                             .id("changes-amend")
+                            .control(accesskit::Role::CheckBox, "Amend", &t)
+                            .aria_toggled(if amend { accesskit::Toggled::True } else { accesskit::Toggled::False })
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -230,6 +239,7 @@ impl ChangesPage {
     fn write_it_button(&self, t: &Tokens, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("changes-write-it")
+            .control(accesskit::Role::Button, "Write the message with AI", t)
             .flex()
             .flex_none()
             .items_center()
@@ -342,12 +352,12 @@ impl ChangesPage {
     }
 
     fn commit_on_branch(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((message, agents)) = self.commit_message(window, cx) else { return };
+        let Some((message, agents, tasks)) = self.commit_message(window, cx) else { return };
         self.run_git(
             "Committing",
             move |root| {
                 dove_git::sync::create_branch(&root, &name, None)?;
-                dove_git::commit(&root, &dove_git::sync::with_assistants(&message, &agents), false)
+                dove_git::commit(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), false)
             },
             |this, result, window, cx| this.committed(result, Then::Nothing, window, cx),
             window,
@@ -355,25 +365,28 @@ impl ChangesPage {
         );
     }
 
-    /// The message to commit with and the agents to name, or why not.
-    fn commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(String, Vec<String>)> {
+    /// The message to commit with and the agents and tasks to name, or why
+    /// not.
+    fn commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(String, Vec<String>, Vec<String>)> {
         let message = self.commit.message.read(cx).value().to_string();
         if message.trim().is_empty() {
             Self::fail(window, cx, "Write a commit message first, or let AI write it.");
             self.commit.focus(window, cx);
             return None;
         }
-        // The agents behind the staged files you kept from tasks.
+        // The agents and tasks behind the staged files you kept from tasks.
         let staged: Vec<String> = self.deps.project.read(cx).git().map(|git| git.files.iter().filter(|file| file.staged.is_some()).map(|file| file.path.clone()).collect()).unwrap_or_default();
         let mut agents: Vec<String> = Vec::new();
+        let mut tasks: Vec<String> = Vec::new();
         for path in &staged {
-            if let Some(role) = self.kept_from.get(path)
-                && *role != Role::Ai
-            {
-                agents.push(role.label().to_string());
+            if let Some((role, task)) = self.kept_from.get(path) {
+                if *role != Role::Ai {
+                    agents.push(role.label().to_string());
+                }
+                tasks.push(task.clone());
             }
         }
-        Some((message, agents))
+        Some((message, agents, tasks))
     }
 
     /// Commit what is staged (amending when asked), then push if asked.
@@ -381,11 +394,11 @@ impl ChangesPage {
         if self.busy.is_some() {
             return;
         }
-        let Some((message, agents)) = self.commit_message(window, cx) else { return };
+        let Some((message, agents, tasks)) = self.commit_message(window, cx) else { return };
         let amend = self.commit.amend;
         self.run_git(
             if amend { "Amending" } else { "Committing" },
-            move |root| dove_git::commit(&root, &dove_git::sync::with_assistants(&message, &agents), amend),
+            move |root| dove_git::commit(&root, &dove_git::sync::with_trailers(&message, &agents, &tasks), amend),
             move |this, result, window, cx| this.committed(result, then, window, cx),
             window,
             cx,

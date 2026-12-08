@@ -1,12 +1,16 @@
 //! Cloning a repository as a new project: `git clone --progress` in the
-//! background, its progress read from git's stderr, and the clone opened
-//! when it is done.
+//! background, its progress (phase, sizes, speed) read from git's stderr,
+//! what git said when it fails, and Cancel (the clone stops and its folder
+//! goes).
 
 use std::{
     io::Read as _,
-    path::PathBuf,
-    process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use gpui_kit::*;
@@ -15,7 +19,7 @@ use super::{ProjectShell, model};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// A clone in progress, as the sheet and the toasts show it.
+/// A clone in progress, as the picker and the toasts show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CloneView {
     pub name: SharedString,
@@ -24,116 +28,240 @@ pub struct CloneView {
     pub progress: f32,
 }
 
+/// How a clone ended badly: git's own words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneError {
+    /// The last lines git wrote (its `remote:`, `error:` and `fatal:` lines).
+    pub said: String,
+}
+
 pub struct CloneJob {
     pub id: u64,
-    name: SharedString,
-    phase: SharedString,
-    progress: f32,
+    pub url: String,
+    pub name: SharedString,
+    /// What the dialog calls it: `owner/repo` on GitHub, else the folder name.
+    pub title: SharedString,
+    pub stats: model::CloneStats,
+    /// Open the clone as a project when it is done (off while the first
+    /// launch keeps it for its own "Open").
+    pub open_when_done: bool,
+    child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
     _task: Task<()>,
 }
 
 /// What the git thread reports.
 enum Report {
-    Progress(String, f32),
-    Done(Result<(), String>),
+    Progress(model::CloneStats),
+    Done(Result<(), CloneError>),
 }
 
 impl CloneJob {
     pub fn view(&self) -> CloneView {
         CloneView {
             name: self.name.clone(),
-            phase: self.phase.clone(),
-            progress: self.progress,
+            phase: model::phase_label(&self.stats.phase).into(),
+            progress: self.stats.progress,
         }
     }
 
-    /// Start `git clone --progress url dest`; the shell hears of its
-    /// progress and its end.
-    pub fn start(url: String, dest: PathBuf, window: &mut Window, cx: &mut Context<ProjectShell>) -> Self {
+    /// Start `git clone --progress url dest` (`full`: the whole history,
+    /// else a partial clone whose older contents git fetches when they are
+    /// first looked at); the shell hears of its progress and its end.
+    pub fn start(url: String, dest: PathBuf, full: bool, window: &mut Window, cx: &mut Context<ProjectShell>) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let name: SharedString = dest
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| url.clone())
             .into();
+        let title: SharedString = model::github_slug(&url).map_or_else(|| name.clone(), SharedString::from);
         let (sender, reports) = smol::channel::unbounded::<Report>();
-        let thread_dest = dest.clone();
+        let child: Arc<Mutex<Option<Child>>> = Arc::default();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (thread_url, thread_dest, thread_child, thread_cancelled) = (url.clone(), dest.clone(), child.clone(), cancelled.clone());
         let spawned = std::thread::Builder::new()
             .name("dove-git-clone".into())
-            .spawn(move || run(&url, &thread_dest, &sender));
+            .spawn(move || run(&thread_url, &thread_dest, full, &thread_child, &thread_cancelled, &sender));
+        let finished_dest = dest.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Err(err) = spawned {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.clone_finished(id, Err(format!("Could not start git: {err}")), window, cx)
+                    this.clone_finished(id, Err(CloneError { said: format!("Could not start git: {err}") }), window, cx)
                 });
                 return;
             }
             while let Ok(report) = reports.recv().await {
                 let done = match report {
-                    Report::Progress(phase, progress) => {
+                    Report::Progress(stats) => {
                         let _ = this.update(cx, |this, cx| {
                             if let Some(job) = this.clones.iter_mut().find(|job| job.id == id) {
-                                job.phase = phase.into();
-                                job.progress = progress;
+                                job.stats = stats;
                             }
-                            this.shown_workspace().update(cx, |_, cx| cx.notify());
-                            cx.notify();
+                            this.redraw_clone(cx);
                         });
                         None
                     }
                     Report::Done(result) => Some(result),
                 };
                 if let Some(result) = done {
-                    let dest = dest.clone();
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.clone_finished(id, result.map(|()| dest), window, cx)
-                    });
+                    let dest = finished_dest.clone();
+                    let _ = this.update_in(cx, |this, window, cx| this.clone_finished(id, result.map(|()| dest), window, cx));
                     return;
                 }
             }
         });
         Self {
             id,
+            url,
             name,
-            phase: "Starting git".into(),
-            progress: 0.,
+            title,
+            stats: model::CloneStats { phase: "Counting objects".into(), progress: 0., received: None, rate: None, receiving: None },
+            open_when_done: true,
+            child,
+            cancelled,
             _task: task,
         }
     }
+
+    /// Stop the clone; its folder is removed once git has exited.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut child) = self.child.lock()
+            && let Some(child) = child.as_mut()
+        {
+            let _ = child.kill();
+        }
+    }
+
+    /// "Getting files", "62%", "114 MB of 184 MB · 12 MB/s", "about 10 s left".
+    pub fn lines(&self) -> (&'static str, u32, Option<String>, Option<String>) {
+        let percent = (self.stats.progress * 100.).round() as u32;
+        let (amounts, left) = match (self.stats.received, self.stats.receiving) {
+            (Some(received), Some(receiving)) => {
+                let (amounts, left) = model::clone_amounts(received, receiving, self.stats.rate);
+                (Some(amounts), left)
+            }
+            _ => (None, None),
+        };
+        (model::phase_label(&self.stats.phase), percent, amounts, left)
+    }
 }
 
-/// Run the clone, reporting each progress line, then how it ended.
-fn run(url: &str, dest: &std::path::Path, reports: &smol::channel::Sender<Report>) {
-    let mut command = Command::new("git");
+/// `git` with what every clone step needs: no console window, no prompt
+/// for credentials.
+fn git_command(git: &Path) -> Command {
+    let mut command = Command::new(git);
     command
-        .args(["clone", "--progress", "--", url])
-        .arg(dest)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
         // Never wait on a terminal prompt for credentials.
-        .env("GIT_TERMINAL_PROMPT", "0");
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         // CREATE_NO_WINDOW: no console flashes from the IDE.
         command.creation_flags(0x0800_0000);
     }
+    command
+}
+
+/// Run the clone, reporting each progress line, then how it ended.
+fn run(url: &str, dest: &Path, full: bool, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) {
+    let git = crate::toolchains::find_program("git").unwrap_or_else(|| PathBuf::from("git"));
+    if let Some(parent) = dest.parent()
+        && let Err(err) = std::fs::create_dir_all(parent)
+    {
+        let _ = reports.send_blocking(Report::Done(Err(CloneError { said: format!("Could not make {}: {err}", parent.display()) })));
+        return;
+    }
+    let result = if full {
+        let mut clone = git_command(&git);
+        clone.args(["clone", "--progress", "--"]).arg(url).arg(dest);
+        step(clone, None, (0., 1.), slot, reports)
+    } else {
+        partial(&git, url, dest, slot, cancelled, reports)
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_dir_all(dest);
+        let _ = reports.send_blocking(Report::Done(Err(CloneError { said: String::new() })));
+        return;
+    }
+    let _ = reports.send_blocking(Report::Done(result));
+}
+
+/// A partial clone in three steps, so the files come with their sizes and
+/// speed: the history without file contents, then the files of the
+/// checked-out commit in one fetch (the fetch a plain checkout would run
+/// reports nothing), then the checkout. Stops early once `cancelled`. When
+/// a step after the first fails, the folder git made goes, as a failed
+/// `git clone` leaves nothing behind.
+fn partial(git: &Path, url: &str, dest: &Path, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
+    let mut clone = git_command(git);
+    clone.args(["clone", "--progress", "--filter=blob:none", "--no-checkout", "--"]).arg(url).arg(dest);
+    step(clone, None, (0., 0.3), slot, reports)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    // An empty repository has no commit to check out.
+    let Some(blobs) = head_blobs(git, dest) else { return Ok(()) };
+    let result = files(git, dest, blobs, slot, cancelled, reports);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    result
+}
+
+/// The partial clone's last steps: fetch `blobs` (HEAD's files), then
+/// check HEAD out.
+fn files(git: &Path, dest: &Path, blobs: Vec<u8>, slot: &Mutex<Option<Child>>, cancelled: &AtomicBool, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
+    if !blobs.is_empty() {
+        let mut fetch = git_command(git);
+        fetch.arg("-C").arg(dest).args(["fetch", "--progress", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "origin"]);
+        step(fetch, Some(blobs), (0.3, 0.65), slot, reports)?;
+        if cancelled.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+    }
+    let mut checkout = git_command(git);
+    checkout.arg("-C").arg(dest).args(["checkout", "--progress", "HEAD"]);
+    step(checkout, None, (0., 1.), slot, reports)
+}
+
+/// The ids of the files in `dest`'s HEAD, one a line; `None` without a
+/// HEAD.
+fn head_blobs(git: &Path, dest: &Path) -> Option<Vec<u8>> {
+    let mut list = git_command(git);
+    list.arg("-C").arg(dest).args(["ls-tree", "-r", "HEAD"]).stdin(Stdio::null()).stderr(Stdio::null());
+    let output = list.output().ok().filter(|output| output.status.success())?;
+    Some(model::tree_blobs(&String::from_utf8_lossy(&output.stdout)).into_bytes())
+}
+
+/// Run one git command of the clone: its progress lines are reported with
+/// the whole clone's progress put at `base + span * progress`; its stdin
+/// is `input`. Its last lines when it fails.
+fn step(mut command: Command, input: Option<Vec<u8>>, (base, span): (f32, f32), slot: &Mutex<Option<Child>>, reports: &smol::channel::Sender<Report>) -> Result<(), CloneError> {
+    command
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            let _ = reports.send_blocking(Report::Done(Err("git isn't installed (or not on PATH)".into())));
-            return;
-        }
-        Err(err) => {
-            let _ = reports.send_blocking(Report::Done(Err(format!("Could not run git: {err}"))));
-            return;
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(CloneError { said: "git isn't installed (or not on PATH).".into() }),
+        Err(err) => return Err(CloneError { said: format!("Could not run git: {err}") }),
     };
-    // git rewrites its progress line with `\r`; errors end with `\n`.
     let mut stderr = child.stderr.take().expect("piped stderr");
+    let writer = child.stdin.take().zip(input).map(|(mut stdin, input)| {
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = stdin.write_all(&input);
+        })
+    });
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(child);
+    }
+    // git rewrites its progress line with `\r`; errors end with `\n`.
     let mut line = Vec::new();
-    let mut last_lines: Vec<String> = Vec::new();
+    let mut said: Vec<String> = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         let read = match stderr.read(&mut buf) {
@@ -144,12 +272,13 @@ fn run(url: &str, dest: &std::path::Path, reports: &smol::channel::Sender<Report
             if byte == b'\r' || byte == b'\n' {
                 if !line.is_empty() {
                     let text = String::from_utf8_lossy(&line).into_owned();
-                    if let Some((phase, progress)) = model::clone_progress(&text) {
-                        let _ = reports.send_blocking(Report::Progress(phase, progress));
-                    } else if byte == b'\n' {
-                        last_lines.push(text);
-                        if last_lines.len() > 4 {
-                            last_lines.remove(0);
+                    if let Some(mut stats) = model::clone_stats(&text) {
+                        stats.progress = base + span * stats.progress;
+                        let _ = reports.send_blocking(Report::Progress(stats));
+                    } else if byte == b'\n' && !text.starts_with("Cloning into") {
+                        said.push(text);
+                        if said.len() > 6 {
+                            said.remove(0);
                         }
                     }
                     line.clear();
@@ -159,19 +288,16 @@ fn run(url: &str, dest: &std::path::Path, reports: &smol::channel::Sender<Report
             }
         }
     }
-    let result = match child.wait() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => {
-            let reason = last_lines
-                .iter()
-                .rev()
-                .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
-                .or(last_lines.last())
-                .cloned()
-                .unwrap_or_else(|| "git clone failed".into());
-            Err(format!("Clone failed: {reason}"))
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
+    let status = slot.lock().ok().and_then(|mut slot| slot.take()).map(|mut child| child.wait());
+    match status {
+        Some(Ok(status)) if status.success() => Ok(()),
+        Some(Ok(_)) | None => {
+            let said = said.iter().filter(|line| !line.trim().is_empty()).cloned().collect::<Vec<_>>().join("\n");
+            Err(CloneError { said: if said.is_empty() { "git clone failed".into() } else { said } })
         }
-        Err(err) => Err(format!("Clone failed: {err}")),
-    };
-    let _ = reports.send_blocking(Report::Done(result));
+        Some(Err(err)) => Err(CloneError { said: format!("git clone failed: {err}") }),
+    }
 }

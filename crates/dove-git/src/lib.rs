@@ -6,10 +6,13 @@
 //! run them on any thread and never hold a `git2::Repository` across awaits.
 
 mod cli;
+pub mod blame;
+pub mod branchwork;
 pub mod compare;
 pub mod config;
 pub mod graph;
 pub mod log;
+pub mod history;
 pub mod patch;
 pub mod stack;
 pub mod sync;

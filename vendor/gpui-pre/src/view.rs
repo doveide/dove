@@ -327,6 +327,9 @@ struct ViewElementState {
     /// The entities the view accessed while it was last drawn, in any phase,
     /// restored when its prepaint is reused so the window stays subscribed.
     accessed_entities: FxHashSet<EntityId>,
+    /// dove patch (a11y of cached views): what its prepaint added to the
+    /// a11y tree (`None`: a11y was off), replayed when the prepaint is reused.
+    a11y: Option<crate::window::a11y::A11yRecord>,
 }
 
 struct ViewElementCacheKey {
@@ -549,6 +552,10 @@ fn prepaint_view(
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
+                // dove patch (a11y of cached views): a reused prepaint pushes no
+                // a11y nodes, so the view's (every dock panel's) are replayed
+                // from when it last prepainted; recorded with a11y off, it
+                // prepaints again.
                 if let Some(mut element_state) = element_state
                     && element_state.cache_key.bounds == bounds
                     && element_state.cache_key.content_mask == content_mask
@@ -556,9 +563,16 @@ fn prepaint_view(
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && !window.dirty_views.contains(&entity_id)
                     && !window.refreshing
+                    && (!window.a11y.is_active() || element_state.a11y.is_some())
                 {
                     let prepaint_start = window.prepaint_index();
                     window.reuse_prepaint(element_state.prepaint_range.clone());
+                    if window.a11y.is_active()
+                        && let Some(record) = &element_state.a11y
+                    {
+                        let focused = window.focus;
+                        window.a11y.replay(record, focused);
+                    }
                     cx.entities
                         .extend_accessed(element_state.accessed_entities.iter().copied());
                     let prepaint_end = window.prepaint_index();
@@ -566,6 +580,8 @@ fn prepaint_view(
 
                     return (None, element_state);
                 }
+
+                let a11y_mark = window.a11y.is_active().then(|| window.a11y.mark());
 
                 let refreshing = mem::replace(&mut window.refreshing, true);
                 let prepaint_start = window.prepaint_index();
@@ -578,11 +594,13 @@ fn prepaint_view(
 
                 let prepaint_end = window.prepaint_index();
                 window.refreshing = refreshing;
+                let a11y = a11y_mark.map(|mark| window.a11y.record_since(mark));
 
                 (
                     Some(element),
                     ViewElementState {
                         accessed_entities,
+                        a11y,
                         prepaint_range: prepaint_start..prepaint_end,
                         paint_range: PaintIndex::default()..PaintIndex::default(),
                         cache_key: ViewElementCacheKey {

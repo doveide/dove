@@ -29,7 +29,7 @@ use gpui_kit::component::{h_flex, v_flex};
 
 use super::parts::{ask_footer, centred_state, primary_button, progress_bar, skeleton_row, spinner, state_button};
 use crate::{
-    kit::{Menu, MenuEvent, MenuItem, Role, role_icon},
+    kit::{Control as _, Menu, MenuEvent, MenuItem, Role, role_icon},
     lsp::{
         OutlineSymbol, ServerNow, ServerStatus,
         installs::{self, Job},
@@ -873,6 +873,8 @@ impl OutlineView {
         if let Some((count, first)) = self.imports.filter(|_| ix == 0) {
             let current = self.imports_current;
             return row_frame(("outline-imports", 0), 0, current, t)
+                .control(accesskit::Role::TreeItem, format!("{count} imports"), t)
+                .aria_selected(current)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.imports_current = true;
                     this.current = None;
@@ -904,6 +906,10 @@ impl OutlineView {
         let testing = self.testing.contains(&row.path);
         let (go, fold) = (row.path.clone(), row.path.clone());
         row_frame(("outline-row", ix), row.depth, current, t)
+            .control(accesskit::Role::TreeItem, format!("{word} {}", shown_name(word, &symbol.name)), t)
+            .aria_selected(current)
+            .aria_level(row.depth + 1)
+            .when(row.has_children, |this| this.aria_expanded(row.expanded))
             .on_click(cx.listener(move |this, _, window, cx| this.go_to(&go, window, cx)))
             .child(if row.has_children {
                 div()
@@ -1207,6 +1213,7 @@ impl OutlineView {
                     .child(
                         div()
                             .id("outline-server-settings")
+                            .control(accesskit::Role::Link, if memory { "Raise the memory limit" } else { "Server settings" }, t)
                             .cursor_pointer()
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
@@ -1375,6 +1382,9 @@ impl Render for OutlineView {
             .id("dove-outline")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
+            // Keyboard focus on the outline is announced as its tree.
+            .role(accesskit::Role::Tree)
+            .aria_label("Outline")
             .size_full()
             .on_action(cx.listener(|this, _: &ExplainSymbol, window, cx| this.explain(window, cx)))
             .when(has_file, |this| {
@@ -1429,6 +1439,8 @@ impl Render for OutlineView {
                         .child(
                             h_flex()
                                 .id("outline-follow")
+                                .control(accesskit::Role::CheckBox, "Follow cursor", &t)
+                                .aria_toggled(if follow { accesskit::Toggled::True } else { accesskit::Toggled::False })
                                 .flex_none()
                                 .gap(px(5.))
                                 .pt(px(2.))

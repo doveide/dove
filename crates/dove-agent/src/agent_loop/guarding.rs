@@ -232,6 +232,15 @@ impl Agent {
                 .flat_map(|paths| [Some(&paths.main), paths.given.as_ref(), Some(&paths.copy)].into_iter().flatten().cloned())
                 .collect();
             let mut seen = self.guards.behaviour.before(&planned, &tools, &self.cwd, &roots, Some(&self.run_ctx.scratch));
+            // An edit outside the project that asks you first is yours to
+            // answer on its request card (which shows the change), not the
+            // guard's to discard.
+            seen.retain(|sighting| {
+                sighting.detector != dove_agent_model::Detector::OutOfScope
+                    || !calls.iter().any(|(id, name, args)| {
+                        sighting.call.as_deref() == Some(id.as_str()) && self.policy.asks_outside(name, args, &self.cwd)
+                    })
+            });
             seen.extend(self.team_sightings(&calls));
             if calls.is_empty() {
                 // Healed calls arrived as calls: only what is left as text counts.
@@ -464,10 +473,17 @@ impl Agent {
             },
         }
         if let Act::Pause { firing, sighting } = act {
-            match self.guard_pause(firing, sighting) {
-                GuardAnswer::Continue => {},
-                GuardAnswer::ChangeApproach(text) => correction.get_or_insert_with(String::new).push_str(&text),
-                GuardAnswer::Stop => stop = true,
+            // The same failure while it keeps changing a file: "Looks stuck"
+            // asks instead (sheet 151912), and "3 more tries" holds it off.
+            let stuck = sighting.as_ref().filter(|seen| seen.detector == dove_agent_model::Detector::SameFailure && self.can_pause()).and_then(|_| self.stuck.standing());
+            match stuck {
+                Some(_) if self.stuck.holding() => {},
+                Some((file, edits, line)) => stop = self.stuck_pause(&file, edits, &line),
+                None => match self.guard_pause(firing, sighting) {
+                    GuardAnswer::Continue => {},
+                    GuardAnswer::ChangeApproach(text) => correction.get_or_insert_with(String::new).push_str(&text),
+                    GuardAnswer::Stop => stop = true,
+                },
             }
         }
         After { stop, correction }
@@ -489,6 +505,7 @@ impl Agent {
             title,
             detail: Some(detail),
             tool: firing.tool.clone(),
+            request: None,
             options: vec![
                 option(GUARD_CONTINUE, "Continue", ApprovalKind::AllowOnce),
                 option(GUARD_CHANGE, "Change approach", ApprovalKind::Choice),

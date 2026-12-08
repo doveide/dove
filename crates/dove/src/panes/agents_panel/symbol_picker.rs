@@ -17,6 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::kit::Control as _;
 use crate::{
     lsp::{self, Symbol},
     panes::{
@@ -218,6 +219,8 @@ impl Render for SymbolPicker {
                     };
                     h_flex()
                         .id(("symbol-row", ix))
+                        .control(accesskit::Role::ListItem, format!("{}, {place}", symbol.name), &t)
+                        .aria_selected(selected)
                         .w_full()
                         .h(px(26.))
                         .gap(px(9.))

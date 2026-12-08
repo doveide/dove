@@ -2152,7 +2152,66 @@ fn approvals_follow_the_mode_grants_and_the_critical_override() {
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     let last = h.requests().pop().unwrap();
     let results = results(&last);
-    assert_eq!(results[2], ("bash".to_owned(), crate::agent_loop::DENIED.to_owned(), true));
+    assert_eq!(results[2], ("bash".to_owned(), crate::approval::DENIED.to_owned(), true));
+}
+
+#[test]
+fn every_answer_of_a_request_reaches_the_agent() {
+    use crate::permissions::rules::{self, Effect, Rule, Target};
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let commands = ["npm install left-pad", "cargo bench -p x", "cargo bench -p y", "cargo bench --all", "curl https://docs.rs/x", "wget https://crates.io/y", "make deploy"];
+        let done = results(ctx).len();
+        match commands.get(done) {
+            Some(command) => reply(sink, vec![call(&format!("c{done}"), "bash", json!({ "command": command }))], StopReason::ToolUse),
+            None => reply(sink, vec![text("done")], StopReason::Stop),
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "write" } }));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    let asked = |h: &mut Harness| {
+        let Event::ApprovalRequested(approval) = h.until("a request", |e| matches!(e, Event::ApprovalRequested(_))) else { unreachable!() };
+        approval
+    };
+
+    // Install without scripts: the safer command runs in its place.
+    let install = asked(&mut h);
+    let request = install.request.as_deref().expect("a call asking permission says what it is");
+    assert_eq!(request.kind, dove_agent_model::RequestKind::Install);
+    let safer = request.safer.clone().expect("npm can skip its scripts");
+    h.send(Command::Respond { approval: install.id.clone(), option: crate::approval::allow_with(&safer).into() });
+    // Deny and say why: the agent gets the reason.
+    let bench = asked(&mut h);
+    h.send(Command::Respond { approval: bench.id.clone(), option: crate::approval::deny_saying("Too slow, time a test").into() });
+    // Always allow at a width: the rule lands, then the call runs once and
+    // the next one the rule covers asks no more.
+    let again = asked(&mut h);
+    rules::add(&rules::project_file(&h.cwd), Rule::new(Target::Command, Effect::Allow, vec!["cargo bench *".into()], Some("go".into()))).unwrap();
+    h.send(Command::Respond { approval: again.id.clone(), option: crate::approval::ALLOW_ONCE.into() });
+    // Any website, for this task only: every way of reaching the internet.
+    let site = asked(&mut h);
+    assert_eq!(site.request.as_deref().map(|request| request.kind), Some(dove_agent_model::RequestKind::Internet));
+    h.send(Command::Respond { approval: site.id.clone(), option: crate::approval::ALLOW_ALWAYS.into() });
+    // ... and nothing else: a command still asks.
+    let deploy = asked(&mut h);
+    h.send(Command::Respond { approval: deploy.id.clone(), option: crate::approval::REJECT_ONCE.into() });
+    h.until_status(Status::Done);
+
+    let results = results(&h.requests().pop().unwrap());
+    assert_eq!(results[0].1, format!("ran {safer}"));
+    assert_eq!(results[1].1, crate::approval::denied(Some("Too slow, time a test")));
+    assert_eq!(results[2].1, "ran cargo bench -p y");
+    assert_eq!(results[3].1, "ran cargo bench --all", "the rule allows it without asking");
+    assert_eq!(results[5].1, "ran wget https://crates.io/y", "the task's internet grant covers another command's site");
+    assert_eq!(results[6].1, crate::approval::DENIED, "a website for the task isn't every command");
+    assert_eq!(runs.load(Ordering::SeqCst), 5);
 }
 
 /// An exec-tier tool that is not core (`deploy`): on demand.
@@ -4104,6 +4163,106 @@ fn a_repeated_failing_command_is_nudged_then_escalates_to_a_pause() {
     assert_eq!(nudges(&requests[3]), 1, "a pause answered Continue adds nothing");
 }
 
+/// The task switched from Ask to Always allow while a command waits (the
+/// IDE's task box): the switch alone allows that call, and the guard's
+/// pause later still reaches the UI. Always allow is about permissions:
+/// picked again while the pause shows, it doesn't answer the pause.
+#[test]
+fn always_allow_mid_turn_allows_the_waiting_call_and_the_guard_still_pauses() {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        match n {
+            0..3 => reply(sink, vec![call(&format!("c{n}"), "bash", json!({ "command": "cargo build" }))], StopReason::ToolUse),
+            _ => reply(sink, vec![text("I can't fix it.")], StopReason::Stop),
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "write" } }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(FailingTool) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "build it".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(asked) = h.until("the command's request", |e| matches!(e, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert!(asked.request.is_some(), "a call asking permission");
+    h.until_status(Status::NeedsYou);
+    h.send(Command::SetApprovalMode { mode: Some("yolo".into()) });
+    h.until("the request resolved", |e| matches!(e, Event::ApprovalResolved { id } if *id == asked.id));
+    let Event::ApprovalRequested(pause) =
+        h.until("a guard's pause", |e| matches!(e, Event::ApprovalRequested(a) if a.id.starts_with("guard-")))
+    else {
+        unreachable!()
+    };
+    h.until_status(Status::NeedsYou);
+    assert_eq!(h.requests().len(), 3, "the pause holds the next request");
+    let asked_again = h.seen.iter().filter(|e| matches!(e, Event::ApprovalRequested(a) if a.request.is_some())).count();
+    assert_eq!(asked_again, 1, "the later commands ran unasked");
+
+    h.send(Command::SetApprovalMode { mode: Some("yolo".into()) });
+    std::thread::sleep(Duration::from_millis(300));
+    h.drain();
+    assert!(!h.seen.iter().any(|e| matches!(e, Event::ApprovalResolved { id } if *id == pause.id)), "the pause still waits");
+    assert_eq!(h.requests().len(), 3);
+    // The chat's card answers it with the pause's own option.
+    let go_on = pause.options.iter().find(|option| option.label == "Continue").unwrap().id.clone();
+    h.send(Command::Respond { approval: pause.id.clone(), option: go_on });
+    h.until_status(Status::Done);
+    assert_eq!(h.requests().len(), 4);
+}
+
+/// Back from Always allow to Ask mid-turn: the calls after the switch ask.
+#[test]
+fn ask_mid_turn_asks_for_the_next_call() {
+    let (reached, switched) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (at_second, go) = (reached.clone(), switched.clone());
+    let runs = Arc::new(AtomicUsize::new(0));
+    let tool_runs = runs.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        match results(ctx).len() {
+            0 => reply(sink, vec![call("b0", "bash", json!({ "command": "ls" }))], StopReason::ToolUse),
+            1 => {
+                // The user switches to Ask while the model answers.
+                at_second.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !go.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                reply(sink, vec![call("b1", "bash", json!({ "command": "pwd" }))], StopReason::ToolUse)
+            },
+            _ => reply(sink, vec![text("done")], StopReason::Stop),
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.tools = Some(Box::new(move || vec![Arc::new(RunTool { runs: tool_runs.clone() }) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "run things".into(), attachments: Vec::new() });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reached.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "the second request never came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the first call ran unasked");
+    h.send(Command::SetApprovalMode { mode: Some("write".into()) });
+    switched.store(true, Ordering::SeqCst);
+    let Event::ApprovalRequested(asked) = h.until("the second call's request", |e| matches!(e, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert_eq!(asked.detail.as_deref(), Some("pwd"));
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "it waits for the answer");
+    h.send(Command::Respond { approval: asked.id.clone(), option: crate::approval::ALLOW_ONCE.into() });
+    h.until_status(Status::Done);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+}
+
 /// The same failing `cargo test` three times: on the third step both
 /// `builtin/same-call` (a nudge) and `builtin/same-failure` (a pause) fire.
 /// Only the pause acts; the same-call firing is noted on it and its nudge
@@ -4748,7 +4907,40 @@ fn scratch_writes_need_no_approval() {
     assert_eq!(h.seen.iter().filter(|e| matches!(e, Event::ApprovalRequested(_))).count(), 1, "only the project file asked");
     let results = results(h.requests().last().unwrap());
     assert!(!results[0].2, "{}", results[0].1);
-    assert_eq!(results[1], ("write".to_owned(), crate::agent_loop::DENIED.to_owned(), true));
+    assert_eq!(results[1], ("write".to_owned(), crate::approval::DENIED.to_owned(), true));
+}
+
+/// An edit outside the project asks on its request card (sheet 149755,
+/// "Edit a file outside the project"); the out-of-scope guard leaves it to
+/// you rather than discard it first.
+#[test]
+fn an_edit_outside_the_project_asks_before_any_guard() {
+    use crate::tools::write::WriteTool;
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            let outside = json!({ "path": "../dove-outside-config.toml", "content": "[build]\njobs = 8\n" });
+            reply(sink, vec![call("w1", "write", outside)], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Done.")], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "write" } }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(WriteTool) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(prompt("use the faster linker"));
+    let Event::ApprovalRequested(asked) = h.until("approval", |e| matches!(e, Event::ApprovalRequested(_))) else {
+        unreachable!()
+    };
+    assert_eq!(asked.request.as_deref().map(|request| request.kind), Some(dove_agent_model::RequestKind::EditOutside), "{asked:?}");
+    let deny = asked.options.iter().find(|o| o.kind == ApprovalKind::RejectOnce).unwrap().id.clone();
+    h.send(Command::Respond { approval: asked.id.clone(), option: deny });
+    h.until_status(Status::Done);
+    let results = results(h.requests().last().unwrap());
+    assert_eq!(results[0], ("write".to_owned(), crate::approval::DENIED.to_owned(), true));
 }
 
 /// A tool named `name` whose runs return `outputs` in turn (each failure

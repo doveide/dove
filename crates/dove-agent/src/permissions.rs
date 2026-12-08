@@ -12,6 +12,9 @@
 //! and the internet ask, MCP tools that only read are allowed and the rest
 //! ask.
 
+pub mod request;
+pub mod rules;
+
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},

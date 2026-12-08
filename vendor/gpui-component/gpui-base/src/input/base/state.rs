@@ -618,6 +618,10 @@ pub struct InputBaseState<M: InputModeKind> {
     /// where they fell this frame.
     pub(super) line_gaps: Rc<[crate::input::LineGap]>,
     pub(super) gap_rows: crate::input::GapRows,
+    /// dove patch (line margin): the application's column left of the gutter.
+    pub(super) line_margin: Option<crate::input::LineMargin>,
+    /// dove patch (line notes): where the last frame drew a line note.
+    pub(super) line_note_bounds: Option<Bounds<Pixels>>,
 
     context_menu_handler: Option<
         Rc<dyn Fn(NativeMenu, InputContextMenuCapabilities, Point<Pixels>, &mut Window, &mut App)>,
@@ -884,6 +888,20 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn set_line_gaps(&mut self, gaps: Vec<crate::input::LineGap>, cx: &mut Context<Self>) {
         self.line_gaps = gaps.into();
         cx.notify();
+    }
+
+    /// dove patch (line margin): a column the application draws left of
+    /// the gutter from the visible lines' places (`None` removes it). The
+    /// host leaves room for it in its gutter geometry.
+    pub fn set_line_margin(&mut self, margin: Option<crate::input::LineMargin>, cx: &mut Context<Self>) {
+        self.line_margin = margin;
+        cx.notify();
+    }
+
+    /// dove patch (line notes): where the last frame drew a line note
+    /// ([`crate::input::LineAnnotation::note`]), in window coordinates.
+    pub fn line_note_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.line_note_bounds
     }
 
     /// dove patch (line gaps): place the gaps on this frame's display rows.
@@ -1180,6 +1198,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             host_hover_cards: false, // dove patch (hover cards)
             line_gaps: Rc::from([]), // dove patch (line gaps)
             gap_rows: crate::input::GapRows::default(),
+            line_margin: None,       // dove patch (line margin)
+            line_note_bounds: None,  // dove patch (line notes)
             context_menu_handler: None,
             pending_context_menu: None,
             enable_context_menu: true,
@@ -2645,6 +2665,10 @@ impl<M: InputModeKind> InputBaseState<M> {
                     self.replace_text_in_range_silent(None, &new_line_text, window, cx);
                     self.pause_blink_cursor(cx);
                 }
+                // dove patch (inline hint): Enter inserts silently, so the
+                // typed-text hook never runs; the new line still asks for a
+                // suggestion.
+                M::on_line_break(self, window, cx);
             }
         } else {
             // Single line input or submit-on-enter: just emit the event

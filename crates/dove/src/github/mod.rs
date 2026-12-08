@@ -9,6 +9,7 @@
 //! runs (when it was last seen, unsent review comments) is in [`local`].
 
 pub mod account;
+pub mod conversation;
 pub mod local;
 pub mod parse;
 
@@ -183,7 +184,8 @@ pub struct PrSummary {
     pub draft: bool,
     pub review: ReviewState,
     pub checks: Checks,
-    /// Conversation and review-thread comments.
+    /// Conversation and review-thread comments by others (yours aren't
+    /// counted).
     pub comments: u32,
     /// Comments by others since you last looked at the PR.
     pub unread: u32,

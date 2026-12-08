@@ -21,18 +21,22 @@
 
 pub(crate) mod ai;
 pub mod auto_fetch;
+mod branchwork;
 mod commit;
 mod conflict;
 mod diff;
 mod files;
 mod hunks;
 mod menu;
-mod model;
+pub(crate) mod gitkit;
+pub(crate) mod model;
 mod opened;
+mod pull;
 mod repo;
 mod review;
 mod side;
 mod states;
+mod steps;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -85,6 +89,8 @@ enum Mode {
     Review(review::Review),
     /// A commit or a pull request, in the middle.
     Opened(opened::Opened),
+    /// A pull request's Conversation, Files and Checks.
+    Pull(pull::PullView),
 }
 
 /// A task with changes nobody kept or undone yet.
@@ -152,7 +158,7 @@ pub struct ChangesPage {
     /// kept: when, and the place in what was kept.
     kept_order: HashMap<String, (Instant, usize)>,
     /// The agents your kept files came from, for the commit's trailers.
-    kept_from: HashMap<String, Role>,
+    kept_from: HashMap<String, (Role, String)>,
     undone: Vec<Undone>,
     conflict: conflict::ConflictState,
     /// "Want something different?" while reviewing.
@@ -353,6 +359,8 @@ impl ChangesPage {
         if let Mode::Opened(_) = self.mode {
             self.mode = Mode::Changes;
         }
+        // A narrow window shows the picked file's diff alone.
+        steps::set_on_diff(cx.entity_id(), true, cx);
         cx.notify();
     }
 
@@ -460,7 +468,7 @@ impl ChangesPage {
             let relative = relative.to_string_lossy().replace('\\', "/");
             self.arrived.insert(relative.clone(), now);
             self.kept_order.insert(relative.clone(), (now, ix));
-            self.kept_from.insert(relative, file_role(&group.task.session, file, cx));
+            self.kept_from.insert(relative, (file_role(&group.task.session, file, cx), group.task.title.to_string()));
         }
     }
 
@@ -675,7 +683,7 @@ impl Render for ChangesPage {
             .overflow_hidden()
             // Esc closes a menu or a question before it leaves the view.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && (this.menu.take().is_some() || this.dialog.take().is_some()) {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() && (this.menu.take().is_some() || this.dialog.take().is_some() || this.side.work.ask.take().is_some()) {
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -685,6 +693,8 @@ impl Render for ChangesPage {
         };
         let groups = self.groups(cx);
         let conflict = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.clone());
+        // A narrow window goes one step at a time: the files, then the diff.
+        let stepped = crate::narrow::Fit::of(window).compact_bar && conflict.is_none() && matches!(self.mode, Mode::Changes);
         let columns: [AnyElement; 3] = if let Some(merge) = conflict {
             self.render_conflict(&root, &merge, window, cx)
         } else if let Mode::Review(_) = self.mode {
@@ -699,9 +709,28 @@ impl Render for ChangesPage {
             self.render_changes(&groups, window, cx)
         };
         let [left, middle, right] = columns;
-        page.child(div().flex_none().w(px(FILES_WIDTH)).h_full().child(left))
-            .child(div().flex_1().min_w_0().h_full().child(middle))
-            .child(div().flex_none().w(px(SIDE_WIDTH)).h_full().child(right))
+        let page = if !stepped {
+            page.child(div().flex_none().w(px(FILES_WIDTH)).h_full().child(left))
+                .child(div().flex_1().min_w_0().h_full().child(middle))
+                .child(div().flex_none().w(px(SIDE_WIDTH)).h_full().child(right))
+        } else if steps::on_diff(cx.entity_id(), cx) && self.picked.is_some() {
+            page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(t.panel_bg)
+                    .child(self.render_step_back(cx))
+                    .child(div().flex_1().min_h_0().child(middle)),
+            )
+        } else {
+            page.child(div().flex_1().min_w_0().h_full().child(left))
+                .child(div().flex_none().w(px(SIDE_WIDTH)).h_full().child(right))
+        };
+        page
+            .children(self.render_ask(cx))
             .children(self.render_menu(cx))
             .children(self.render_dialog(cx))
             .into_any_element()
@@ -744,6 +773,7 @@ impl ChangesPage {
         let left = self.render_files(groups, &mine, window, cx);
         let middle = match &self.mode {
             Mode::Opened(_) => self.render_opened(window, cx),
+            Mode::Pull(_) => self.render_pull(window, cx),
             _ => self.render_diff(groups, &mine, window, cx),
         };
         let right = self.render_side(groups, &mine, window, cx);
@@ -793,5 +823,37 @@ pub fn show_agent_change(set: Entity<ChangeSet>, file: crate::changes::FileId, w
     let path = set.read(cx).file(file).and_then(|file| file.new_path.clone().or_else(|| file.old_path.clone()));
     if let Some(path) = path {
         reveal_file(&path, None, window, cx);
+    }
+}
+
+/// Show commit `id` (the blame card's and the file history's See the
+/// change) in the Changes view.
+pub fn show_commit(id: String, window: &mut Window, cx: &mut App) {
+    if let Some(page) = shown_page(window, cx) {
+        page.update(cx, |page, cx| page.open_commit_id(&id, cx));
+    }
+}
+
+/// Show pull request `number`'s Conversation in the Changes view.
+pub fn show_pull_request(number: u64, window: &mut Window, cx: &mut App) {
+    if let Some(page) = shown_page(window, cx) {
+        page.update(cx, |page, cx| page.open_pull(number, cx));
+    }
+}
+
+impl ChangesPage {
+    /// Show commit `id` in the middle, read from the repository.
+    fn open_commit_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(root) = self.root.clone() else { return };
+        let Ok(detail) = dove_git::log::commit_detail(&root, id) else { return };
+        let commit = dove_git::log::CommitInfo {
+            summary: detail.message.lines().next().unwrap_or_default().to_owned(),
+            id: detail.id,
+            parents: detail.parents,
+            author: detail.author,
+            email: detail.email,
+            time: detail.time,
+        };
+        self.open_commit(&commit, cx);
     }
 }

@@ -171,8 +171,16 @@ impl FlowStore {
         let written = write_atomic(&path, crate::to_json(flow).as_bytes());
         if written.is_err() {
             flow.rev = flow.rev.wrapping_sub(1);
+        } else {
+            // Its Versions: a copy of every save that changed something.
+            let _ = crate::saves::record(&self.saves_dir(&flow.id), flow, None, crate::saves::now_ms());
         }
         written
+    }
+
+    /// Where the saves of flow `id` are kept ([`crate::saves`]).
+    pub fn saves_dir(&self, id: &FlowId) -> PathBuf {
+        crate::saves::user_dir(self.dir.parent().unwrap_or(&self.dir), id.as_str())
     }
 
     /// A new flow from `flow` (a template, a copy): a new id, rev 1, its name

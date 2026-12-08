@@ -262,7 +262,8 @@ pub fn key_hints(t: &Tokens) -> AnyElement {
                 .shadow(vec![t.drop_shadow(8., 24., 0x90)])
                 .child(hint(&["↑", "↓", "←", "→"], "Move"))
                 .child(hint(&["Enter"], "Open"))
-                .child(hint(&["Ctrl", "Enter"], "Allow"))
+                .child(hint(&["A"], "Allow"))
+                .child(hint(&["D"], "Deny"))
                 .child(hint(&["Esc"], "Close"))
                 .child(hint(&["/"], "Search")),
         )

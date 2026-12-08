@@ -531,6 +531,105 @@ fn parse_go_module_version(output: &str) -> Option<String> {
     })
 }
 
+/// A language's compiler or runtime that winget installs (Settings ›
+/// Editor › Languages; the old first run's language installs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Package {
+    /// What the button says: "Install LLVM".
+    pub name: &'static str,
+    /// winget's id.
+    pub id: &'static str,
+}
+
+impl Package {
+    /// winget's arguments that install it.
+    pub fn winget_args(self) -> Vec<String> {
+        ["install", "-e", "--accept-package-agreements", "--accept-source-agreements", "--id", self.id].map(str::to_owned).to_vec()
+    }
+}
+
+const LLVM: Package = Package { name: "LLVM", id: "LLVM.LLVM" };
+const RUST: Package = Package { name: "Rust", id: "Rustlang.Rustup" };
+const GO: Package = Package { name: "Go", id: "GoLang.Go" };
+const PYTHON: Package = Package { name: "Python", id: "Python.Python.3.13" };
+const NODE: Package = Package { name: "Node.js", id: "OpenJS.NodeJS.LTS" };
+
+/// The package that brings `language`'s compiler (a language id of the
+/// servers' registry).
+pub fn language_package(language: &str) -> Option<Package> {
+    match language {
+        "c" => Some(LLVM),
+        "rust" => Some(RUST),
+        "go" => Some(GO),
+        "python" => Some(PYTHON),
+        _ => None,
+    }
+}
+
+/// The package of a runtime a language server needs.
+pub fn runtime_package(toolchain: dove_lsp::registry::Toolchain) -> Package {
+    use dove_lsp::registry::Toolchain;
+    match toolchain {
+        Toolchain::Node => NODE,
+        Toolchain::Go => GO,
+        Toolchain::Python => PYTHON,
+    }
+}
+
+/// Each language with a compiler package ([`language_package`]) and its
+/// compiler as found ("clang 19.1.7", "stable 1.91.1 · rustup",
+/// "Python 3.13.1"), `None` when there is none.
+pub async fn compilers() -> Vec<(&'static str, Option<SharedString>)> {
+    let python = smol::unblock(|| {
+        ["python", "python3", "py"]
+            .into_iter()
+            .find_map(|program| probe_program(program, &["--version"]))
+            .map(|(_, version)| SharedString::from(version.map_or_else(|| "Python".to_owned(), |version| format!("Python {version}"))))
+    });
+    let chains = detect().await;
+    let compiler = |name: &str| chains.iter().find(|chain| chain.name == name && chain.detected()).and_then(|chain| chain.headline.clone());
+    vec![("c", compiler("C / C++")), ("rust", compiler("Rust")), ("go", compiler("Go")), ("python", python.await)]
+}
+
+/// Run `program args` in a console window of its own titled `title` and
+/// wait until it closes (winget shows its progress there; dove has no
+/// console to share). `Ok(true)` when it exited with status 0; a failing
+/// command keeps its window open until a key is pressed, so its error can
+/// be read. Blocking: call it off the UI thread.
+#[cfg(windows)]
+pub fn run_in_console(title: &str, program: &Path, args: &[String]) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    fn quote(arg: &str) -> String {
+        if !arg.is_empty() && !arg.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
+            return arg.to_owned();
+        }
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    }
+
+    // The program is always quoted: with `cmd /S` the quotes pair up, so
+    // `||` and `&` below stay inside the outer cmd's quotes and reach the
+    // inner one.
+    let mut line = vec![format!("\"{}\"", program.to_string_lossy())];
+    line.extend(args.iter().map(|arg| quote(arg)));
+    let line = format!("{} || (pause & exit /b 1)", line.join(" "));
+    let title = title.replace('"', "'");
+    let status = Command::new("cmd.exe")
+        .args(["/D", "/S", "/C"])
+        .raw_arg(format!("\"start \"{title}\" /WAIT cmd.exe /D /S /C \"{line}\"\""))
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| format!("couldn't open a console: {error}"))?;
+    Ok(status.success())
+}
+
+#[cfg(not(windows))]
+pub fn run_in_console(_title: &str, _program: &Path, _args: &[String]) -> Result<bool, String> {
+    Err("opening a console isn't supported on this platform".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -684,5 +783,15 @@ mod tests {
             headline(Headline::Rust, &[tool("rustc", Some("1.93.0-nightly"), true)]).as_deref(),
             Some("nightly 1.93.0")
         );
+    }
+
+    #[test]
+    fn missing_compilers_install_with_winget() {
+        assert_eq!(language_package("c").map(|package| package.name), Some("LLVM"));
+        assert_eq!(language_package("rust").map(|package| package.id), Some("Rustlang.Rustup"));
+        assert_eq!(language_package("markdown"), None);
+        // gopls needs Go: the same package as Go's compiler, one install.
+        assert_eq!(runtime_package(dove_lsp::registry::Toolchain::Go), language_package("go").unwrap());
+        assert_eq!(GO.winget_args(), ["install", "-e", "--accept-package-agreements", "--accept-source-agreements", "--id", "GoLang.Go"]);
     }
 }

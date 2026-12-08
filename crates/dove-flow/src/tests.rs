@@ -201,9 +201,11 @@ fn every_kind() -> (Vec<Node>, BTreeMap<SwarmId, Swarm>) {
     let swarm = Swarm {
         name: "S".into(),
         graph: Graph {
-            nodes: vec![Node { id: NodeId::new("o"), at: [0.0, 0.0], kind: NodeKind::SwarmOutput { outputs: vec!["findings".into()] } }],
+            comments: Vec::new(),
+            nodes: vec![Node { name: String::new(), color: None, off: false, id: NodeId::new("o"), at: [0.0, 0.0], kind: NodeKind::SwarmOutput { outputs: vec!["findings".into()] } }],
             wires: Vec::new(),
         },
+        ..Swarm::default()
     };
     let swarms = BTreeMap::from([(SwarmId::new("s"), swarm)]);
     let agent = AgentNode { role: "A".into(), ..AgentNode::default() };
@@ -217,7 +219,7 @@ fn every_kind() -> (Vec<Node>, BTreeMap<SwarmId, Swarm>) {
         NodeKind::Parallel { lanes: 3 },
         NodeKind::WaitForAll { inputs: 2 },
         NodeKind::LoopUntil { condition: Condition::Passed, max_rounds: 3 },
-        NodeKind::AskMeFirst { question: "Go?".into() },
+        NodeKind::ask_me_first("Go?"),
         NodeKind::RunCommand { title: "Run".into(), command: "make".into(), timeout_secs: None },
         NodeKind::RunTests { title: "Tests".into(), filter: None },
         NodeKind::Build { title: "Build".into(), check_only: false },
@@ -228,8 +230,12 @@ fn every_kind() -> (Vec<Node>, BTreeMap<SwarmId, Swarm>) {
         NodeKind::OnFileSave { pattern: "*.rs".into(), debounce_ms: 1000 },
         NodeKind::OnSchedule { schedule: Schedule::Daily { at: "09:00".into() } },
         NodeKind::ReportToYou(ReportNode { chat: true, destinations: Vec::new(), when: ReportWhen::Always }),
+        NodeKind::OpenPullRequest { title: String::new(), draft: false },
+        NodeKind::OnMerge { branch: None },
+        NodeKind::OnIssue { label: Some("bug".into()) },
+        NodeKind::Branch { condition: Condition::Judge { question: "Safe?".into(), model: String::new() } },
     ];
-    let nodes = kinds.into_iter().enumerate().map(|(i, kind)| Node { id: NodeId::new(format!("k{i}")), at: [0.0, 0.0], kind }).collect();
+    let nodes = kinds.into_iter().enumerate().map(|(i, kind)| Node { name: String::new(), color: None, off: false, id: NodeId::new(format!("k{i}")), at: [0.0, 0.0], kind }).collect();
     (nodes, swarms)
 }
 
@@ -249,8 +255,8 @@ fn every_kind_has_the_designed_ports() {
         vec![("start", In), ("again", In), ("value", In), ("body", Out), ("done", Out), ("gaveUp", Out)],
         vec![("ask", In), ("context", In), ("approved", Out), ("declined", Out)],
         vec![("run", In), ("input", In), ("then", Out), ("failed", Out), ("output", Out)],
-        vec![("check", In), ("input", In), ("yes", Out), ("no", Out), ("output", Out)],
-        vec![("check", In), ("input", In), ("yes", Out), ("no", Out), ("output", Out)],
+        vec![("check", In), ("input", In), ("then", Out), ("passed", Out), ("yes", Out), ("no", Out), ("output", Out)],
+        vec![("check", In), ("input", In), ("then", Out), ("passed", Out), ("yes", Out), ("no", Out), ("output", Out)],
         vec![("run", In), ("input", In), ("then", Out), ("failed", Out), ("output", Out)],
         vec![("run", In), ("input", In), ("then", Out), ("failed", Out), ("output", Out)],
         vec![("then", Out), ("task", Out)],
@@ -258,6 +264,10 @@ fn every_kind_has_the_designed_ports() {
         vec![("then", Out), ("task", Out)],
         vec![("then", Out), ("task", Out)],
         vec![("report", In), ("results", In)],
+        vec![("open", In), ("changes", In), ("then", Out), ("failed", Out), ("url", Out)],
+        vec![("then", Out), ("task", Out)],
+        vec![("then", Out), ("task", Out)],
+        vec![("check", In), ("value", In), ("yes", Out), ("no", Out), ("reason", Out)],
     ];
     assert_eq!(nodes.len(), table.len());
     for (node, expected) in nodes.iter().zip(table) {
@@ -284,7 +294,7 @@ fn designed(out: ports::PortType, into: ports::PortType) -> Option<WireKind> {
 fn the_full_connect_matrix() {
     use ports::{PortDir, Refusal};
     let (nodes, swarms) = every_kind();
-    let graph = Graph { nodes: nodes.clone(), wires: Vec::new() };
+    let graph = Graph { comments: Vec::new(), nodes: nodes.clone(), wires: Vec::new() };
     let mut checked = 0;
     for a in &nodes {
         for b in &nodes {
@@ -305,16 +315,16 @@ fn the_full_connect_matrix() {
             }
         }
     }
-    assert_eq!(checked, 1776, "every out × in pair of every kind");
+    assert_eq!(checked, 2542, "every out × in pair of every kind");
 
     // One-wire inputs refuse a second wire; multi inputs, task and exec inputs take more.
     let mut wired = graph.clone();
     let at = |node: &str, port: &str| PortRef { node: NodeId::new(node), port: PortId::new(port) };
-    wired.wires.push(Wire { id: WireId::new("w1"), kind: WireKind::Results, from: at("k0", "result"), to: at("k5", "value"), retry: None });
+    wired.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w1"), kind: WireKind::Results, from: at("k0", "result"), to: at("k5", "value"), retry: None });
     assert_eq!(ports::connect(&wired, &swarms, &at("k1", "result"), &at("k5", "value")), Err(Refusal::Taken { port: "value".into() }));
-    wired.wires.push(Wire { id: WireId::new("w2"), kind: WireKind::Results, from: at("k0", "result"), to: at("k19", "results"), retry: None });
+    wired.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w2"), kind: WireKind::Results, from: at("k0", "result"), to: at("k19", "results"), retry: None });
     assert_eq!(ports::connect(&wired, &swarms, &at("k1", "result"), &at("k19", "results")), Ok(WireKind::Results));
-    wired.wires.push(Wire { id: WireId::new("w3"), kind: WireKind::RunsNext, from: at("k15", "then"), to: at("k0", "start"), retry: None });
+    wired.wires.push(Wire { after_limit: Default::default(), ask: None, via: Vec::new(), id: WireId::new("w3"), kind: WireKind::RunsNext, from: at("k15", "then"), to: at("k0", "start"), retry: None });
     assert_eq!(ports::connect(&wired, &swarms, &at("k16", "then"), &at("k0", "start")), Ok(WireKind::RunsNext));
     assert_eq!(ports::connect(&wired, &swarms, &at("k9", "nope"), &at("k0", "start")), Err(Refusal::MissingPort { node: "k9".into(), port: "nope".into() }));
     assert_eq!(ports::connect(&wired, &swarms, &at("zz", "then"), &at("k0", "start")), Err(Refusal::MissingNode("zz".into())));

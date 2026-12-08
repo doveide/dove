@@ -11,11 +11,18 @@
 //! ([`store`]). No GPUI, no LLM.
 
 pub mod default;
+pub mod diff;
+pub mod gallery;
+pub mod merge;
 pub mod model;
 pub mod ports;
+pub mod project;
+pub mod runs;
+pub mod saves;
 pub mod store;
 pub mod templates;
 pub mod validate;
+pub mod versions;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;

@@ -118,6 +118,9 @@ const BRAND: &[(&str, &[u8])] = &[
     ("icons/brand/github.svg", include_bytes!("../../../assets/icons/brand/github.svg")),
     ("icons/brand/discord.svg", include_bytes!("../../../assets/icons/brand/discord.svg")),
     ("icons/brand/star.svg", include_bytes!("../../../assets/icons/brand/star.svg")),
+    // Lucide's history (the Search tab's recent searches), missing from the
+    // kit's icon set.
+    ("icons/lucide/history.svg", include_bytes!("../../../assets/icons/lucide/history.svg")),
 ];
 
 /// Fonts registered with the text system at startup.

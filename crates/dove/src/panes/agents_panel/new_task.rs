@@ -1,7 +1,8 @@
 //! The new-task box: the chat box under the tasks list ("Describe a new
-//! task, or ask AI"), and the one at the bottom of the Agents tab. Sending
-//! starts a task on the box's Ask / Always allow and model
-//! ([`tasks::start`]) and reports it ([`NewTaskEvent::Started`]).
+//! task, or ask AI"; "Ask AI, or describe a task" under the first chat),
+//! and the one at the bottom of the Agents tab. Sending starts a task on
+//! the box's Ask / Always allow and model ([`tasks::start`]) and reports it
+//! ([`NewTaskEvent::Started`]).
 
 use std::sync::Arc;
 
@@ -23,7 +24,10 @@ use crate::{
     tasks::{self, Permission},
 };
 
+/// The box's words under the tasks list and on the board (5001, 39321).
 const PLACEHOLDER: &str = "Describe a new task, or ask AI";
+/// Under the first chat's greeting (145946), as in a task's own box.
+const FIRST_CHAT_PLACEHOLDER: &str = "Ask AI, or describe a task";
 
 #[derive(Clone, Debug)]
 pub enum NewTaskEvent {
@@ -51,6 +55,8 @@ pub struct NewTask {
     /// from (its brief and a summary), put before the typed prompt when
     /// the task starts.
     carried: Option<String>,
+    /// The words the box shows now.
+    placeholder: &'static str,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -79,6 +85,7 @@ impl NewTask {
             model_menu: None,
             symbol_picker: None,
             carried: None,
+            placeholder: PLACEHOLDER,
             _subscriptions: subscriptions,
         };
         this.sync(cx);
@@ -130,9 +137,9 @@ impl NewTask {
                 this.sync(cx);
             });
         });
-        let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of), true, pick, cx);
+        let mut items = super::flow_pick::flow_items(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), true, pick, cx);
         items.push(MenuItem::separator());
-        items.push(MenuItem::new("Edit flows").on_select(super::flow_pick::open_flows));
+        items.push(MenuItem::new("Edit flows").on_select(crate::pages::flows::open));
         let anchor = self.composer.read(cx).flow_anchor();
         let menu = cx.new(|cx| Menu::new(items, point(anchor.left(), anchor.top() - px(4.)), Anchor::BottomLeft, window, cx));
         let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
@@ -230,7 +237,7 @@ impl NewTask {
                     });
                 });
                 items.push(MenuItem::separator());
-                items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of), true, pick, cx));
+                items.push(super::flow_pick::flow_row(self.flow.as_ref().and_then(super::flow_pick::id_of).as_deref(), true, pick, cx));
                 let anchor = self.composer.read(cx).add_anchor();
                 let menu = cx.new(|cx| Menu::new(items, point(anchor.left() - px(87.), anchor.top() - px(8.)), Anchor::BottomLeft, window, cx));
                 let subscription = cx.subscribe_in(&menu, window, |this, _, event: &MenuEvent, _, cx| {
@@ -277,7 +284,15 @@ impl NewTask {
 }
 
 impl Render for NewTask {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The panel's box (not the board's, which shows the flow chip)
+        // while the first chat greets.
+        let greeting = !self.flow_chip && cx.try_global::<PaneDeps>().is_some_and(|deps| super::first_chat::shown_for(deps.project.read(cx).root(), cx));
+        let placeholder = if greeting { FIRST_CHAT_PLACEHOLDER } else { PLACEHOLDER };
+        if placeholder != self.placeholder {
+            self.placeholder = placeholder;
+            self.composer.update(cx, |composer, cx| composer.set_placeholder(placeholder, window, cx));
+        }
         div()
             .w_full()
             .child(self.composer.clone())

@@ -20,7 +20,7 @@ use gpui_kit::*;
 
 use super::{Chip, ChipSource, Composer, ComposerEvent, TaskLook};
 use crate::{
-    kit::ring,
+    kit::{Control as _, ring},
     tasks::Permission,
     theme::{Tokens, with_alpha},
 };
@@ -95,6 +95,7 @@ impl Composer {
             .child(
                 div()
                     .id("task-composer-reply-close")
+                    .control(gpui_kit::accesskit::Role::Button, "Don't reply to it", t)
                     .flex_none()
                     .cursor_pointer()
                     .text_color(t.text_muted)
@@ -115,6 +116,7 @@ impl Composer {
         let hover = t.veil(0x0d);
         let add = h_flex()
             .id("task-composer-add")
+            .control(gpui_kit::accesskit::Role::Button, "Add context", t)
             .relative()
             .flex_none()
             .gap(px(4.))
@@ -140,6 +142,7 @@ impl Composer {
             let ring_bounds = self.ring_bounds.clone();
             h_flex()
                 .id("task-composer-ring")
+                .control(gpui_kit::accesskit::Role::Button, format!("Context: {}% used", (used * 100.).round() as u32), t)
                 .relative()
                 .flex_none()
                 .gap(px(5.))
@@ -179,6 +182,8 @@ impl Composer {
             let hover = t.veil(0x0d);
             div()
                 .id(option.label())
+                .control(gpui_kit::accesskit::Role::RadioButton, option.label(), t)
+                .aria_toggled(gpui_kit::accesskit::Toggled::from(selected))
                 .flex_none()
                 .py(px(2.))
                 .px(px(8.))
@@ -203,6 +208,8 @@ impl Composer {
         });
         let switch = h_flex()
             .id("task-composer-permission")
+            .role(gpui_kit::accesskit::Role::RadioGroup)
+            .aria_label("Permission")
             .flex_none()
             .gap(px(2.))
             .p(px(2.))
@@ -218,6 +225,7 @@ impl Composer {
             let hover = t.veil(0x0d);
             h_flex()
                 .id("task-composer-model")
+                .control(gpui_kit::accesskit::Role::Button, format!("Model: {name}"), t)
                 .relative()
                 .flex_shrink(1.)
                 .min_w(px(40.))
@@ -243,6 +251,7 @@ impl Composer {
             let hover = t.veil(0x1a);
             h_flex()
                 .id("task-composer-flow")
+                .control(gpui_kit::accesskit::Role::Button, format!("Flow: {name}"), t)
                 .relative()
                 .flex_none()
                 .gap(px(5.))
@@ -268,6 +277,7 @@ impl Composer {
         let (danger, mic_hover) = (t.red, t.veil(0x0d));
         let mic = div()
             .id("task-composer-mic")
+            .control(gpui_kit::accesskit::Role::Button, if listening { "Stop dictating" } else { "Dictate" }, t)
             .flex_none()
             .size(px(22.))
             // The design's bar gives the mic its 14px icon's width; the
@@ -301,6 +311,8 @@ impl Composer {
         let stops = self.busy && !can_send;
         let send = div()
             .id("task-composer-send")
+            .control(gpui_kit::accesskit::Role::Button, if stops { "Stop" } else { "Send" }, t)
+            .aria_disabled(!(stops || can_send))
             .flex_none()
             .size(px(26.))
             .flex()
@@ -369,8 +381,18 @@ fn task_chip(ix: usize, chip: &Chip, t: &Tokens, cx: &mut Context<Composer>) -> 
     };
     let group = chip.group.clone();
     let (behind, tint) = (t.raised_bg, with_alpha(t.blue, 0x24));
+    let name = match &lines {
+        Some(lines) => format!("{} {lines}: in the context, Enter takes it off", chip.name),
+        None => format!("{}: in the context, Enter takes it off", chip.name),
+    };
     h_flex()
         .id(("task-composer-chip", ix))
+        .control(gpui_kit::accesskit::Role::Button, name, t)
+        .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            if event.is_keyboard() {
+                this.remove_chip(source, cx)
+            }
+        }))
         .group(group.clone())
         .relative()
         .flex_none()
@@ -457,7 +479,6 @@ fn render_permission_tip(t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
         .border_color(t.veil(0x1f))
         .shadow(vec![t.drop_shadow(12., 32., 0xb0)])
         .overflow_hidden()
-        .occlude()
         .child(
             v_flex()
                 .w_full()
@@ -475,12 +496,13 @@ fn render_permission_tip(t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
                 .pt(px(7.))
                 .px(px(12.))
                 .pb(px(8.))
-                .bg(gpui_kit::black().opacity(0.15))
+                .bg(t.shade(0x26))
                 .child(div().text_size(px(11.5)).text_color(t.text_muted).child("Applies to this task"))
                 .child(div().flex_1())
                 .child(
                     div()
                         .id("task-composer-change-default")
+                        .control(gpui_kit::accesskit::Role::Link, "Change the default", t)
                         .text_size(px(11.5))
                         .text_color(link)
                         .cursor_pointer()
@@ -494,14 +516,18 @@ fn render_permission_tip(t: &Tokens, cx: &mut Context<Composer>) -> AnyElement {
                 ),
         );
     // Above the box, its left edge on the switch's. The wrapper reaches
-    // down to the switch, so the pointer crosses from one to the other
-    // without leaving both.
+    // down over the switch's top edge, so the pointer crosses from one to
+    // the other without leaving both. The wrapper, not the card, keeps the
+    // pointer from what lies under it: a card that did would hide its
+    // wrapper's hover, close as the pointer entered it and let the click
+    // land on the chat beneath (a guard's Stop).
     div()
         .id("task-composer-permission-tip-area")
         .absolute()
         .left(px(11.))
-        .bottom(px(34.))
-        .pb(px(7.))
+        .bottom(px(28.))
+        .pb(px(13.))
+        .occlude()
         .child(card)
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
             this.permission_tip[1] = *hovered;

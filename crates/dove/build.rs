@@ -96,6 +96,21 @@ fn main() {
     }
     let commit = rev_parse(&["--short", "HEAD"]).unwrap_or_else(|| "unknown commit".into());
     println!("cargo:rustc-env=DOVE_COMMIT={commit}");
+    // When the bundled prices last changed, for Settings › Spending's
+    // "Updated with Dove · Feb 28".
+    println!("cargo:rerun-if-changed=../dove-llm/src/catalog/bundled.json");
+    let prices = Command::new("git")
+        .args(["log", "-1", "--format=%cd", "--date=format:%b %d", "--", "../dove-llm/src/catalog/bundled.json"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|date| !date.is_empty());
+    let prices = match prices {
+        Some(date) => format!("Updated with Dove \u{b7} {}", date.replace(" 0", " ")),
+        None => "Updated with Dove".into(),
+    };
+    println!("cargo:rustc-env=DOVE_PRICES_UPDATED={prices}");
     // `cfg(automation)`: where the automation server runs (src/automation).
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     println!("cargo:rustc-check-cfg=cfg(automation)");

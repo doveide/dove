@@ -1,48 +1,50 @@
-//! Painting the canvas's own layer: the grid, every wire (cream runs next
-//! with arrow ports, clay hands work to, blue results with ring ports,
-//! violet dashed can talk with diamonds), the retry arcs, the ghost wire of
-//! a connect drag, the marquee, and the ports on top of the cards. All in
-//! one `canvas()` paint per layer, from geometry computed in the frame.
+//! Painting the canvas's own layers: the grid, every wire (light "then",
+//! green yes, red no, data in its pin's colour, dashed grey "can ask",
+//! dashed purple for what Build with AI added), reroute dots, the ghost
+//! wire of a drag, the marquee, an AI-added node's dashed outline, and the
+//! pins on top of the cards (the play triangle, a dot, a ring). All in one
+//! `canvas()` paint per layer, from geometry computed in the frame.
 
 use gpui_kit::*;
 
-use dove_flow::ports::PortType;
-
-use super::geometry::{self, Pos, Viewport, WirePath};
+use super::geometry::{self, Pin, Pos, Rect, Viewport, WireLook, WirePath};
+use super::node_card::pin_color;
 use crate::theme::FlowTokens;
 
 /// A wire ready to paint, in world units.
 #[derive(Clone, Debug)]
 pub struct WireShape {
     pub path: WirePath,
-    pub ty: PortType,
-    pub dashed: bool,
-    /// Dotted (a retry back-edge).
-    pub dotted: bool,
+    pub look: WireLook,
+    /// Added by Build with AI and not kept yet: dashed purple.
+    pub ai: bool,
     pub selected: bool,
-    pub problem: bool,
-    /// Faded (a connect drag shows compatible things only; a wire lifted off).
+    /// A problem's halo: red for an error, the warning colour for a warning.
+    pub problem: Option<Hsla>,
+    /// Faded (a drag shows what fits only; a run hasn't got there).
     pub faded: bool,
-    /// A run hasn't reached its end yet: grey.
-    pub pending: bool,
+    /// Lit red (a replay's loop going back).
+    pub alarm: bool,
+    pub dots: Vec<Pos>,
 }
 
-/// A port ready to paint, in world units.
+/// A pin ready to paint, in world units.
 #[derive(Clone, Copy, Debug)]
 pub struct PortShape {
     pub at: Pos,
-    pub ty: PortType,
-    /// Filled in (hovered, or a compatible target under the pointer).
+    pub pin: Pin,
+    /// Hovered, or a target that fits under the pointer.
     pub lit: bool,
     pub dimmed: bool,
 }
 
-pub fn wire_color(ty: PortType, f: &FlowTokens) -> Hsla {
-    match ty {
-        PortType::Exec => f.exec,
-        PortType::Work | PortType::Delegate | PortType::Task => f.delegate,
-        PortType::Data => f.data,
-        PortType::Talk => f.talk,
+pub fn look_color(look: WireLook, f: &FlowTokens) -> Hsla {
+    match look {
+        WireLook::Then => f.exec,
+        WireLook::Yes => f.wire_yes,
+        WireLook::No => f.wire_no,
+        WireLook::Data(ty) => pin_color(ty, f),
+        WireLook::Ask => f.ask,
     }
 }
 
@@ -51,7 +53,7 @@ fn at(origin: Point<Pixels>, view: &Viewport, p: Pos) -> Point<Pixels> {
     point(origin.x + px(s[0]), origin.y + px(s[1]))
 }
 
-/// The grid: a line every 24 world px, stronger every fifth; minor lines
+/// The grid: a line every 40 world px, stronger every fifth; minor lines
 /// drop out when they'd be closer than 8 screen px.
 pub fn paint_grid(bounds: Bounds<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
     let extent = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
@@ -103,96 +105,125 @@ pub fn wire_width(zoom: f32) -> f32 {
     (2. * zoom).max(1.)
 }
 
+fn dash(zoom: f32) -> [f32; 2] {
+    [4. * zoom.max(0.5), 5. * zoom.max(0.5)]
+}
+
 pub fn paint_wire(wire: &WireShape, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, danger: Hsla, window: &mut Window) {
     let z = view.zoom;
     let width = wire_width(z);
-    let mut color = if wire.pending { f.queued } else { wire_color(wire.ty, f) };
-    if wire.dotted {
-        color = color.opacity(0.72);
-    }
+    let mut color = if wire.ai {
+        f.ai
+    } else if wire.alarm {
+        danger
+    } else {
+        look_color(wire.look, f)
+    };
     if wire.faded {
-        color = color.opacity(color.a * 0.25);
+        color = color.opacity(color.a * 0.3);
     }
-    if wire.selected || wire.problem {
-        let halo = if wire.problem { danger } else { f.selection };
+    if wire.selected || wire.problem.is_some() {
+        let halo = wire.problem.unwrap_or(f.selection);
         stroke(&wire.path, origin, view, width + 5. * z.max(0.5), None, halo.opacity(0.35), window);
     }
-    let dash = if wire.dotted {
-        Some([3. * z.max(0.5), 4. * z.max(0.5)])
-    } else if wire.dashed {
-        Some([5. * z.max(0.5), 4. * z.max(0.5)])
-    } else {
-        None
-    };
-    stroke(&wire.path, origin, view, width, dash, color, window);
+    let dashed = (wire.ai || wire.look == WireLook::Ask).then(|| dash(z));
+    stroke(&wire.path, origin, view, width, dashed, color, window);
+    for dot in &wire.dots {
+        let c = at(origin, view, *dot);
+        let r = geometry::DOT_R * z;
+        window.paint_quad(fill(Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r))), color).corner_radii(px(r)));
+    }
 }
 
-/// The ghost wire of a connect drag, `from` an output (or `to` an input when
-/// dragging backwards) to the pointer.
-pub fn paint_ghost(path: &WirePath, ty: PortType, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
-    let color = wire_color(ty, f).opacity(0.85);
-    let dash = (ty == PortType::Talk).then_some([5. * view.zoom, 4. * view.zoom]);
-    stroke(path, origin, view, wire_width(view.zoom), dash, color, window);
+/// The ghost wire of a drag; `dashed` while the search of what takes it is
+/// open (and always for "can ask").
+pub fn paint_ghost(path: &WirePath, look: WireLook, dashed: bool, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
+    let color = look_color(look, f).opacity(0.85);
+    let dashed = (dashed || look == WireLook::Ask).then(|| dash(view.zoom));
+    stroke(path, origin, view, wire_width(view.zoom), dashed, color, window);
 }
 
-pub fn paint_marquee(rect: geometry::Rect, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
+/// A wire the drag would make that doesn't fit: red, dashed.
+pub fn paint_refused(path: &WirePath, origin: Point<Pixels>, view: &Viewport, danger: Hsla, window: &mut Window) {
+    stroke(path, origin, view, wire_width(view.zoom), Some(dash(view.zoom)), danger, window);
+}
+
+pub fn paint_marquee(rect: Rect, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
     let a = at(origin, view, [rect.x, rect.y]);
     let b = at(origin, view, [rect.right(), rect.bottom()]);
     let bounds = Bounds::from_corners(a, b);
-    window.paint_quad(quad(bounds, px(2.), f.marquee_fill, px(1.), f.selection.opacity(0.8), BorderStyle::Solid));
+    window.paint_quad(quad(bounds, px(2.), f.marquee_fill, px(1.), f.selection.opacity(0.8), BorderStyle::Dashed));
 }
 
-/// A port on a card's edge: an arrow for exec, a ring for work and
-/// results, a diamond for can talk.
-pub fn paint_port(port: &PortShape, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, window: &mut Window) {
+/// A dashed rounded outline around a node (what Build with AI added).
+pub fn paint_dashed_outline(rect: Rect, origin: Point<Pixels>, view: &Viewport, color: Hsla, window: &mut Window) {
+    let z = view.zoom;
+    let r = geometry::RADIUS;
+    let corners = [
+        [rect.x, rect.y],
+        [rect.right(), rect.y],
+        [rect.right(), rect.bottom()],
+        [rect.x, rect.bottom()],
+        [rect.x, rect.y],
+    ];
+    let mut points: Vec<Pos> = vec![[rect.x + r, rect.y]];
+    points.extend_from_slice(&corners[1..]);
+    points.push([rect.x + r, rect.y]);
+    let segments = geometry::rounded(&points, r);
+    let path = WirePath { segments, label_at: [0., 0.] };
+    stroke(&path, origin, view, (1.5 * z).max(1.), Some(dash(z)), color, window);
+}
+
+/// A pin: the play triangle for then / yes / no, a dot for data in its
+/// type's colour, a ring for an input that takes anything.
+pub fn paint_port(port: &PortShape, origin: Point<Pixels>, view: &Viewport, f: &FlowTokens, node_bg: Hsla, window: &mut Window) {
     let z = view.zoom;
     let c = at(origin, view, port.at);
-    let mut color = wire_color(port.ty, f);
-    if port.dimmed {
-        color = color.opacity(0.3);
-    }
-    match port.ty {
-        PortType::Exec => {
-            // A filled arrow pointing right, straddling the card edge.
-            let len = geometry::TRIANGLE_LEN * z * if port.lit { 1.25 } else { 1. };
-            let half = geometry::TRIANGLE_HALF * z * if port.lit { 1.25 } else { 1. };
-            let back = c.x - px(len / 2.);
+    let grow = if port.lit { 1.3 } else { 1. };
+    match port.pin {
+        Pin::Exec => {
+            let w = geometry::EXEC_W * z * grow;
+            let h = geometry::EXEC_H * z * grow;
+            let left = c.x - px(w / 2.);
             let mut path = PathBuilder::fill();
-            path.move_to(point(back, c.y - px(half)));
-            path.line_to(point(back + px(len), c.y));
-            path.line_to(point(back, c.y + px(half)));
+            path.move_to(point(left, c.y - px(h / 2.)));
+            path.line_to(point(left + px(w), c.y));
+            path.line_to(point(left, c.y + px(h / 2.)));
             path.close();
             if let Ok(path) = path.build() {
-                window.paint_path(path, color);
+                window.paint_path(path, if port.dimmed { f.exec.opacity(0.3) } else { f.exec });
             }
         }
-        PortType::Talk => {
-            let r = geometry::DIAMOND * z * if port.lit { 1.2 } else { 1. };
-            let corners = [point(c.x, c.y - px(r)), point(c.x + px(r), c.y), point(c.x, c.y + px(r)), point(c.x - px(r), c.y)];
-            let mut inside = PathBuilder::fill();
-            inside.move_to(corners[0]);
-            for corner in &corners[1..] {
-                inside.line_to(*corner);
+        Pin::Dot(ty) | Pin::Ring(ty) => {
+            let mut color = pin_color(ty, f);
+            if port.dimmed {
+                color = color.opacity(0.3);
             }
-            inside.close();
-            if let Ok(path) = inside.build() {
-                window.paint_path(path, if port.lit { color } else { f.port_fill });
-            }
-            let mut outline = PathBuilder::stroke(px((1.5 * z).max(1.)));
-            outline.move_to(corners[0]);
-            for corner in &corners[1..] {
-                outline.line_to(*corner);
-            }
-            outline.close();
-            if let Ok(path) = outline.build() {
-                window.paint_path(path, color);
-            }
-        }
-        _ => {
-            let r = geometry::PORT_R * z * if port.lit { 1.25 } else { 1. };
+            let r = geometry::DOT / 2. * z;
             let bounds = Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r)));
-            let inside = if port.lit { color } else { f.port_fill };
-            window.paint_quad(quad(bounds, px(r), inside, px((1.5 * z).max(1.)), color, BorderStyle::Solid));
+            let ring = matches!(port.pin, Pin::Ring(_)) && !port.lit;
+            let inside = if ring { node_bg } else { color };
+            window.paint_quad(quad(bounds, px(r), inside, px(if ring { (1.5 * z).max(1.) } else { 0. }), color, BorderStyle::Solid));
+            if port.lit {
+                paint_pin_ring(port.at, origin, view, color, window);
+            }
+        }
+        Pin::Ask => {
+            if port.lit {
+                let r = 8. * z;
+                let bounds = Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r)));
+                window.paint_quad(quad(bounds, px(r), f.ask.opacity(0.18), px(1.), f.ask, BorderStyle::Solid));
+            }
         }
     }
+}
+
+/// A ring around a data pin: its own colour when hovered or a drag's target,
+/// red where a drag would make a wire that doesn't fit.
+pub fn paint_pin_ring(pin: Pos, origin: Point<Pixels>, view: &Viewport, color: Hsla, window: &mut Window) {
+    let z = view.zoom;
+    let c = at(origin, view, pin);
+    let r = geometry::DOT / 2. * z + 4.5 * z;
+    let bounds = Bounds::new(point(c.x - px(r), c.y - px(r)), size(px(2. * r), px(2. * r)));
+    window.paint_quad(quad(bounds, px(r), transparent_black(), px((1.5 * z).max(1.)), color, BorderStyle::Solid));
 }

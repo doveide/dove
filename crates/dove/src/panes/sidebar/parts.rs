@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::{
+    kit::Control as _,
     motion::{self, Pace},
     theme::{Tokens, with_alpha},
 };
@@ -65,6 +66,7 @@ pub(crate) fn ask_footer(
     t: &Tokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
+    let label: SharedString = label.into();
     div()
         .flex_none()
         .w_full()
@@ -89,8 +91,10 @@ pub(crate) fn ask_footer(
                 .cursor_pointer()
                 .hover(|this| this.bg(with_alpha(t.purple, 0x14)))
                 .on_click(on_click)
+                .control(accesskit::Role::Button, label.clone(), t)
+                .aria_keyshortcuts(keys)
                 .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(label.into()))
+                .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(label))
                 .child(
                     div()
                         .flex_none()
@@ -127,6 +131,7 @@ pub(crate) fn state_button(
         .cursor_pointer()
         .hover(|this| this.bg(t.veil(0x0d)))
         .on_click(on_click)
+        .control(accesskit::Role::Button, label, t)
         .when_some(icon, |this, icon| this.child(Icon::new(icon).size(px(15.)).text_color(t.text)))
         .child(div().text_size(px(12.)).text_color(t.text).child(label))
 }
@@ -154,6 +159,7 @@ pub(crate) fn primary_button(
         .text_color(t.chrome_bg)
         .child(label)
         .on_click(on_click)
+        .control(accesskit::Role::Button, label, t)
 }
 
 /// The purple AI button of an empty state ("Start with AI", "Search by
@@ -164,6 +170,7 @@ pub(crate) fn ai_button(
     t: &Tokens,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let label: SharedString = label.into();
     div()
         .id(id)
         .flex()
@@ -181,8 +188,9 @@ pub(crate) fn ai_button(
         .cursor_pointer()
         .hover(|this| this.bg(with_alpha(t.purple, 0x33)))
         .on_click(on_click)
+        .control(accesskit::Role::Button, label.clone(), t)
         .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(t.purple))
-        .child(div().text_size(px(12.)).text_color(t.purple).child(label.into()))
+        .child(div().text_size(px(12.)).text_color(t.purple).child(label))
 }
 
 /// A centred state: an icon in a 40px tile, a title, a muted paragraph

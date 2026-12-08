@@ -222,6 +222,13 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
             match wire.kind {
                 WireKind::HandsWorkTo if wire.from.port.as_str() == "hands" => {
                     let (Some(from), Some(to)) = (resolve(&wire.from.node), resolve(&wire.to.node)) else { continue };
+                    // "Both ways": the asked agent may ask back.
+                    if wire.ask.as_ref().is_some_and(|ask| ask.both_ways)
+                        && let Some(asked) = agents.get_mut(&to)
+                        && !asked.children.contains(&from)
+                    {
+                        asked.children.push(from.clone());
+                    }
                     if let Some(parent) = agents.get_mut(&from)
                         && !parent.children.contains(&to)
                     {
@@ -233,6 +240,14 @@ fn build(flow: &Flow, definitions: &[AgentDef], _routing: Routing, verbatim: boo
                     let id: Arc<str> = format!("{prefix}{}", wire.id).into();
                     talk.wires.insert((from.clone(), to.clone()), id.clone());
                     talk.wires.insert((to.clone(), from.clone()), id);
+                    // "At most": per run, the asker's way round (and back when both ways).
+                    if let Some(ask) = &wire.ask {
+                        let max = u32::from(ask.max.max(1));
+                        *talk.asks.entry((from.clone(), to.clone())).or_default() += max;
+                        if ask.both_ways {
+                            *talk.asks.entry((to.clone(), from.clone())).or_default() += max;
+                        }
+                    }
                     talk.pairs.insert((from, to));
                 },
                 _ => {},
@@ -316,6 +331,9 @@ fn entry_of(flow: &Flow) -> (RunMode, Option<NodePath>) {
 
 /// The engine tools every agent has.
 const ALWAYS: [&str; 6] = ["read", "search", "files", "plan", "show_image", "lsp"];
+/// The always-on tools that read the project: dropped when a node has
+/// "Project files, read only" switched off.
+const PROJECT_TOOLS: [&str; 4] = ["read", "search", "files", "lsp"];
 
 /// A grant's engine tools.
 fn engine_tools(grant: Builtin) -> &'static [&'static str] {
@@ -416,15 +434,19 @@ fn compile_agent(
         },
     };
     let mut read_only_lsp = false;
-    let mcp = if unchanged {
+    let mcp = if unchanged && !node.no_project_files {
         if def.mcp { McpAllow::All } else { McpAllow::None }
     } else {
         let grants = &node.tools.builtin;
         let everything = [Builtin::Terminal, Builtin::EditFiles, Builtin::Browser, Builtin::Computer, Builtin::Web]
             .iter()
             .all(|grant| grants.contains(grant));
-        def.tools = (!everything).then(|| {
-            let mut tools: Vec<String> = ALWAYS.iter().map(|tool| (*tool).to_owned()).collect();
+        def.tools = (!everything || node.no_project_files).then(|| {
+            let mut tools: Vec<String> = ALWAYS
+                .iter()
+                .filter(|tool| !node.no_project_files || !PROJECT_TOOLS.contains(tool))
+                .map(|tool| (*tool).to_owned())
+                .collect();
             if is_entry {
                 tools.push("ask".to_owned());
             }

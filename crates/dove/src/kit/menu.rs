@@ -9,6 +9,8 @@
 //! [`menu_overlay`]; it emits [`MenuEvent::Dismissed`] when it closes, by a
 //! choice, Escape or a click outside. Keys: ↑↓ move over the rows that can
 //! be chosen, Enter chooses, → opens a submenu and ← or Escape closes it.
+//! Typing filters the rows ("Keyboard only, and screen readers": "dup  2
+//! of 8"); Backspace takes a letter back and Escape clears it.
 
 use std::{cell::Cell, rc::Rc};
 
@@ -78,6 +80,8 @@ enum Kind {
     Separator,
     Section(SharedString),
     Header { icon: Option<(IconName, f32, Option<Role>)>, label: SharedString, detail: Option<SharedString> },
+    /// What was typed to filter the rows, and how many of all match.
+    Filter { typed: SharedString, found: usize, of: usize },
 }
 
 #[derive(Clone, Default)]
@@ -229,12 +233,40 @@ impl MenuItem {
 
     fn height(&self) -> f32 {
         match self.kind {
-            Kind::Row(_) => ROW,
+            Kind::Row(_) | Kind::Filter { .. } => ROW,
             Kind::Separator => SEPARATOR,
             Kind::Section(_) => SECTION,
             Kind::Header { .. } => HEADER,
         }
     }
+}
+
+/// The rows typing `filter` leaves: those whose label holds it, case
+/// aside, by index (every item while nothing is typed).
+fn matching(items: &[MenuItem], filter: &str) -> Vec<usize> {
+    if filter.is_empty() {
+        return (0..items.len()).collect();
+    }
+    let filter = filter.to_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| matches!(&item.kind, Kind::Row(row) if row.label.to_lowercase().contains(&filter)))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+/// What a menu filtered by `filter` draws: the filter's line, then the rows
+/// it leaves; each with its index among `items` (none for the filter's).
+fn filtered_view(items: &[MenuItem], filter: &str) -> Vec<(Option<usize>, MenuItem)> {
+    if filter.is_empty() {
+        return items.iter().cloned().enumerate().map(|(ix, item)| (Some(ix), item)).collect();
+    }
+    let found = matching(items, filter);
+    let of = items.iter().filter(|item| matches!(item.kind, Kind::Row(_))).count();
+    let mut view = vec![(None, MenuItem { kind: Kind::Filter { typed: filter.to_string().into(), found: found.len(), of } })];
+    view.extend(found.into_iter().map(|ix| (Some(ix), items[ix].clone())));
+    view
 }
 
 /// The top of each item inside a menu card, from the card's top edge.
@@ -317,6 +349,8 @@ pub struct Menu {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A submenu: placed by its parent, not anchored.
     nested: bool,
+    /// What was typed to filter the rows.
+    filter: String,
 }
 
 impl EventEmitter<MenuEvent> for Menu {}
@@ -343,6 +377,7 @@ impl Menu {
             focus_handle,
             bounds: Rc::new(Cell::new(Bounds::default())),
             nested: false,
+            filter: String::new(),
         }
     }
 
@@ -429,7 +464,40 @@ impl Menu {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let step = match event.keystroke.key.as_str() {
+        let keystroke = &event.keystroke;
+        let modifiers = &keystroke.modifiers;
+        let typing = !(modifiers.control || modifiers.alt || modifiers.platform || modifiers.function);
+        // Typing filters the rows; Backspace and Escape undo it.
+        let typed = match keystroke.key.as_str() {
+            "backspace" if typing && !self.filter.is_empty() => {
+                self.filter.pop();
+                true
+            }
+            "escape" if !self.filter.is_empty() => {
+                self.filter.clear();
+                true
+            }
+            "space" if typing && !self.filter.is_empty() => {
+                self.filter.push(' ');
+                true
+            }
+            "up" | "down" | "left" | "right" | "enter" | "space" | "escape" | "tab" | "backspace" => false,
+            _ => match keystroke.key_char.as_deref() {
+                Some(text) if typing && !text.is_empty() && !text.chars().any(char::is_control) => {
+                    self.filter.push_str(text);
+                    true
+                }
+                _ => false,
+            },
+        };
+        if typed {
+            self.submenu = None;
+            self.highlighted = matching(&self.items, &self.filter).into_iter().find(|ix| self.items[*ix].choosable());
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        let step = match keystroke.key.as_str() {
             "up" => -1,
             "down" => 1,
             "enter" | "space" => {
@@ -462,7 +530,19 @@ impl Menu {
             }
             _ => return,
         };
-        self.highlighted = next_choosable(&self.items, self.highlighted, step);
+        self.highlighted = if self.filter.is_empty() {
+            next_choosable(&self.items, self.highlighted, step)
+        } else {
+            // Over the rows the filter leaves, wrapping.
+            let rows: Vec<usize> = matching(&self.items, &self.filter).into_iter().filter(|ix| self.items[*ix].choosable()).collect();
+            let at = self.highlighted.and_then(|ix| rows.iter().position(|row| *row == ix));
+            let next = match at {
+                Some(at) => (at as isize + step).rem_euclid(rows.len().max(1) as isize) as usize,
+                None if step > 0 => 0,
+                None => rows.len().saturating_sub(1),
+            };
+            rows.get(next).copied()
+        };
         cx.stop_propagation();
         cx.notify();
     }
@@ -553,7 +633,9 @@ impl Render for Menu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let bounds_cell = self.bounds.clone();
-        let tops = item_tops(&self.items);
+        let view = filtered_view(&self.items, &self.filter);
+        let view_items: Vec<MenuItem> = view.iter().map(|(_, item)| item.clone()).collect();
+        let tops = item_tops(&view_items);
         let submenu = self.submenu.as_ref().map(|(ix, menu, _)| {
             let bounds = self.bounds.get();
             let width = menu.read(cx).width;
@@ -568,22 +650,22 @@ impl Render for Menu {
             });
             // Moved up as far as it must to end MARGIN above the window's
             // bottom (12875's Git opened from 10402's low menu).
-            let window_top = f32::from(bounds.top()) + tops[*ix] - BORDER - PAD - lead;
+            let row_top = view.iter().position(|(origin, _)| *origin == Some(*ix)).map_or(0., |at| tops[at]);
+            let window_top = f32::from(bounds.top()) + row_top - BORDER - PAD - lead;
             let viewport_height = f32::from(window.viewport_size().height);
             let top = submenu_top(window_top, card_height(&menu.read(cx).items), viewport_height) - f32::from(bounds.top());
             div().absolute().left(px(left)).top(px(top)).child(menu.clone())
         });
         let open_submenu_bounds = self.submenu.as_ref().map(|(_, menu, _)| menu.read(cx).bounds.clone());
         let nested = self.nested;
-        let items = self.items.clone();
-        let icon_column = items.iter().any(|item| matches!(&item.kind, Kind::Row(row) if row.icon.is_some() || row.logo.is_some()));
+        let icon_column = self.items.iter().any(|item| matches!(&item.kind, Kind::Row(row) if row.icon.is_some() || row.logo.is_some()));
         div()
             .id("menu")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key))
             .relative()
             .w(px(self.width))
-            .h(px(card_height(&self.items)))
+            .h(px(card_height(&view_items)))
             .font_family(t.ui_font.clone())
             .text_color(t.text)
             .when(!nested, |this| {
@@ -620,11 +702,23 @@ impl Render for Menu {
                     .border_color(t.veil(0x1f))
                     .rounded(px(10.))
                     .shadow(vec![Tokens::drop_shadow(&t, 14., 36., 0xb0)])
-                    .children(items.iter().enumerate().map(|(ix, item)| {
+                    .children(view.iter().enumerate().map(|(at, (origin, item))| {
                 // At its top inside the padding box.
-                let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[ix] - BORDER));
+                let place = div().absolute().left(px(PAD)).right(px(PAD)).top(px(tops[at] - BORDER));
                 place.child(match &item.kind {
-                Kind::Row(row) => self.render_row(ix, row, icon_column, &t, cx),
+                Kind::Row(row) => self.render_row(origin.unwrap_or(at), row, icon_column, &t, cx),
+                Kind::Filter { typed, found, of } => h_flex_row()
+                    .h(px(ROW))
+                    .px(px(9.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .bg(t.veil(0x0a))
+                    .child(Icon::new(IconName::Search).flex_none().size(px(13.)).text_color(t.text_secondary))
+                    .child(div().flex_none().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(typed.clone()))
+                    .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.blue))
+                    .child(div().flex_1())
+                    .child(div().flex_none().text_size(px(11.)).text_color(t.text_muted).child(format!("{found} of {of}")))
+                    .into_any_element(),
                 Kind::Separator => div()
                     .flex_none()
                     .h(px(SEPARATOR))
@@ -692,7 +786,7 @@ pub fn menu_overlay(menu: &Entity<Menu>, cx: &App) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{MenuItem, card_height, item_tops, next_choosable, submenu_left, submenu_top};
+    use super::{MenuItem, card_height, filtered_view, item_tops, matching, next_choosable, submenu_left, submenu_top};
 
     fn items() -> Vec<MenuItem> {
         vec![
@@ -703,6 +797,22 @@ mod tests {
             MenuItem::section("Rust analyzer"),
             MenuItem::new("Paste"),
         ]
+    }
+
+    #[test]
+    fn typing_leaves_the_rows_that_say_it() {
+        let items = vec![
+            MenuItem::header("Node", None),
+            MenuItem::new("Duplicate").kbd("Ctrl D"),
+            MenuItem::separator(),
+            MenuItem::new("Duplicate 3 nodes as a team"),
+            MenuItem::new("Delete"),
+        ];
+        assert_eq!(matching(&items, "DUP"), [1, 3]);
+        let view = filtered_view(&items, "dup");
+        assert_eq!(view.iter().map(|(origin, _)| *origin).collect::<Vec<_>>(), [None, Some(1), Some(3)], "the filter's line, then the rows");
+        assert_eq!(filtered_view(&items, "").len(), items.len());
+        assert!(matching(&items, "zz").is_empty());
     }
 
     #[test]

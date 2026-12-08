@@ -17,6 +17,7 @@ mod ai;
 mod app_menu;
 mod cli;
 mod agents;
+mod approvals;
 mod assets;
 mod automation;
 mod browser_live;
@@ -31,6 +32,7 @@ mod driving;
 mod elevate;
 mod first_run;
 mod flow_editor;
+mod flow_runs;
 mod flow_triggers;
 mod fuzzy;
 mod github;
@@ -42,6 +44,9 @@ mod lean;
 mod live_share;
 mod lsp;
 pub mod motion;
+mod keys;
+mod narrow;
+mod notify;
 mod palette;
 mod panes;
 mod pr_flock;
@@ -52,6 +57,7 @@ mod settings;
 mod shell;
 #[cfg(target_os = "macos")]
 mod shell_env;
+mod spending;
 mod tasks;
 mod theme;
 mod tool_watch;
@@ -185,7 +191,14 @@ fn main() {
             if !automation && cli::detach(&args, &fallback) {
                 return;
             }
-            (projects::model::OpenSet::new(folder.unwrap_or_else(|| fallback.clone())), false)
+            // The very first launch with no folder given opens none: the
+            // first launch picks one.
+            let set = match folder {
+                Some(folder) => projects::model::OpenSet::new(folder),
+                None if !settings.first_run_done => projects::model::OpenSet::empty(),
+                None => projects::model::OpenSet::new(fallback.clone()),
+            };
+            (set, false)
         }
     };
     // The crash that ended dove last time, said once in the first window.
@@ -232,6 +245,16 @@ fn main() {
             panes::debug::init(cx);
             panes::file::init(cx);
             pages::settings::init(cx);
+            // The bell's notifications (and Windows'), the tray, and what
+            // agents spend.
+            notify::init(cx);
+            spending::init(cx);
+            // "Run #21 failed at Run tests".
+            flow_runs::notices::init(cx);
+            {
+                let fallback = fallback.clone();
+                notify::tray::set_reopen(move |cx| reopen(None, fallback.clone(), cx), cx);
+            }
             // After every key binding: the user's own shortcuts replace
             // them, and the menu items show the result.
             first_run::keymap::install_user_keys(cx);
@@ -240,9 +263,16 @@ fn main() {
             pages::changes::auto_fetch::start(cx);
 
             // A Mac app stays in the Dock with no window open (the main
-            // instance; `reopen` opens one again). Elsewhere dove quits.
+            // instance; `reopen` opens one again). Elsewhere dove quits,
+            // unless agents still work and Settings › Notifications keeps
+            // Dove in the tray then. This handler decides alone: GPUI's own
+            // quit on the last window closing would leave the tray dead.
+            cx.set_quit_mode(QuitMode::Explicit);
             cx.on_window_closed(move |cx, _| {
-                if cx.windows().is_empty() && !(cfg!(target_os = "macos") && main_instance) {
+                if cx.windows().is_empty()
+                    && !(cfg!(target_os = "macos") && main_instance)
+                    && !(notify::tray::may_keep_running(main_instance) && notify::tray::keep_running(cx))
+                {
                     cx.quit();
                 }
             })

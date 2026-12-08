@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     changes::ChangeFile,
-    kit::{role_icon, section_label, skeleton_veiled},
+    kit::{Control as _, role_icon, section_label, skeleton_veiled},
     panes::file_icon,
     tasks::Column,
     theme::{Tokens, tokens, with_alpha},
@@ -84,6 +84,8 @@ impl ChangesPage {
         let lit = self.pushed_hint && count > 0 && !rejected;
         let button = div()
             .id("changes-push")
+            .control(accesskit::Role::Button, label.clone(), t)
+            .aria_disabled(count == 0 || busy.is_some())
             .flex()
             .flex_none()
             .items_center()
@@ -131,7 +133,7 @@ impl ChangesPage {
         let unstaged: Vec<String> = mine.iter().filter(|file| file.staged != Staged::All).map(|file| file.path.clone()).collect();
         // Nothing can be staged while another program holds the index.
         let stage_all = (!unstaged.is_empty() && !dim).then(|| {
-            link("changes-stage-all", "Stage all", t.blue, cx.listener(move |this, _, window, cx| this.stage_all(unstaged.clone(), window, cx)))
+            link("changes-stage-all", "Stage all", t.blue, t, cx.listener(move |this, _, window, cx| this.stage_all(unstaged.clone(), window, cx)))
                 .into_any_element()
         });
         let mut column = div().flex().flex_col().child(section(section_label(label, t.text_muted).pt(px(0.5)), stage_all));
@@ -174,6 +176,12 @@ impl ChangesPage {
         let staged = file.staged;
         let checkbox = checkbox(staged, t)
             .id(SharedString::from(format!("{id}:check")))
+            .control(accesskit::Role::CheckBox, format!("Stage {}", file.path), t)
+            .aria_toggled(match staged {
+                Staged::All => accesskit::Toggled::True,
+                Staged::Partly => accesskit::Toggled::Mixed,
+                Staged::No => accesskit::Toggled::False,
+            })
             .cursor_pointer()
             .on_click(cx.listener({
                 let path = path.clone();
@@ -208,6 +216,8 @@ impl ChangesPage {
         let menu_path = path.clone();
         div()
             .id(id.clone())
+            .control(accesskit::Role::ListItem, file.path.clone(), t)
+            .aria_selected(selected)
             .flex()
             .flex_none()
             .items_center()
@@ -392,6 +402,7 @@ impl ChangesPage {
                             SharedString::from(format!("changes-keep-all-{}", group.task.session.entity_id())),
                             "Keep all",
                             t.blue,
+                            t,
                             cx.listener(move |this, _, _, cx| this.keep_group(&keep, cx)),
                         )),
                 );
@@ -422,6 +433,8 @@ impl ChangesPage {
         let (menu_group, menu_file) = (group.clone(), file.clone());
         div()
             .id(SharedString::from(format!("agent:{session}:{}", file.display)))
+            .control(accesskit::Role::ListItem, file.display.clone(), t)
+            .aria_selected(selected)
             .flex()
             .flex_none()
             .items_center()
@@ -485,6 +498,7 @@ impl ChangesPage {
         let role = group.task.agents.first().map_or(group.role, |agent| agent.role);
         div()
             .id(SharedString::from(format!("ready:{}", session.entity_id())))
+            .control(accesskit::Role::Button, format!("Review {}", group.task.title), t)
             .flex()
             .items_center()
             .gap(px(7.))
@@ -508,7 +522,7 @@ impl ChangesPage {
     fn render_banner(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let banner = self.banner.as_ref()?;
         let row = div().flex().flex_none().items_center().gap(px(7.)).py(px(8.)).px(px(12.)).border_t_1().border_color(t.veil(0x12));
-        let undo = link("changes-banner-undo", "Undo", t.blue, cx.listener(|this, _, window, cx| this.undo_banner(window, cx))).text_size(px(12.));
+        let undo = link("changes-banner-undo", "Undo", t.blue, t, cx.listener(|this, _, window, cx| this.undo_banner(window, cx))).text_size(px(12.));
         Some(match banner {
             Banner::Committed { id } => row
                 .bg(with_alpha(t.green, 0x14))
@@ -592,7 +606,7 @@ impl ChangesPage {
                                 .py(px(5.))
                                 .px(px(8.))
                                 .rounded(px(6.))
-                                .bg(gpui_kit::black().opacity(0.25))
+                                .bg(t.shade(0x40))
                                 .font_family(t.mono_font.clone())
                                 .text_size(px(11.5))
                                 .line_height(px(16.))
@@ -666,7 +680,7 @@ impl ChangesPage {
                             .items_center()
                             .gap(px(6.))
                             .pt(px(2.))
-                            .child(crate::kit::Btn::new("changes-pull-push", "Pull, then push").primary().on_click(cx.listener(|this, _, window, cx| this.pull(true, window, cx))))
+                            .child(crate::kit::Btn::new("changes-pull-push", "Pull, then push").primary().on_click(cx.listener(|this, _, window, cx| this.ask_pull(true, window, cx))))
                             .when(waiting > 0, |this| {
                                 this.child(crate::kit::Btn::new("changes-see-commit", "See the commit").on_click(cx.listener(|this, _, _, cx| {
                                     this.side.tab = super::side::Tab::History;
@@ -684,10 +698,13 @@ pub(super) fn section(label: Div, action: Option<AnyElement>) -> Div {
     div().flex().flex_none().items_center().gap(px(6.)).pt(px(14.)).pb(px(6.)).px(px(14.)).child(label).child(div().flex_1()).children(action)
 }
 
-/// A blue word that does something ("Stage all", "Keep all", "Undo").
-pub(super) fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, color: Hsla, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+/// A blue word that does something ("Stage all", "Keep all", "Undo"): a
+/// Tab stop (Enter and Space click it), ringed while focused.
+pub(super) fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, color: Hsla, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
+        .control(accesskit::Role::Link, label.clone(), t)
         .flex_none()
         .text_size(px(11.5))
         .text_color(color)
@@ -697,7 +714,7 @@ pub(super) fn link(id: impl Into<ElementId>, label: impl Into<SharedString>, col
             cx.stop_propagation();
             on_click(event, window, cx)
         })
-        .child(label.into())
+        .child(label)
 }
 
 /// A 22px icon button on a hovered row (`strong`: the stage button's fill;
@@ -735,6 +752,7 @@ fn icon_button(
             })
             .build(window, cx)
         })
+        .control(accesskit::Role::Button, tip, t)
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             on_click(event, window, cx)
@@ -811,6 +829,7 @@ fn body_text(text: impl Into<SharedString>, t: &Tokens) -> Div {
 pub(super) fn ai_button(id: impl Into<ElementId>, label: &'static str, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
     div()
         .id(id)
+        .control(accesskit::Role::Button, label, t)
         .flex()
         .flex_none()
         .items_center()

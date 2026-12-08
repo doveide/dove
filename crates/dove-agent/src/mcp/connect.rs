@@ -32,8 +32,9 @@ use super::{
 
 /// Characters of a server's instructions kept from `initialize`.
 pub(super) const INSTRUCTIONS_CAP: usize = 4_000;
-/// Lines of a local server's stderr kept for its failure message.
-const STDERR_TAIL: usize = 5;
+/// Lines of a local server's stderr kept: the last one goes in its failure
+/// message, all of them in a run's "See its log".
+const STDERR_TAIL: usize = 200;
 /// Headers the HTTP transports set themselves.
 const TRANSPORT_HEADERS: [&str; 4] = ["accept", "mcp-session-id", "mcp-protocol-version", "last-event-id"];
 

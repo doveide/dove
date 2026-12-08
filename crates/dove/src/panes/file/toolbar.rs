@@ -99,7 +99,9 @@ impl FilePanel {
         }
         let editor = self.editor.read(cx);
         let range = editor.selected_range();
-        if range.is_empty() || !editor.focus_handle(cx).is_focused(window) {
+        // Explain's answer under the selection takes the toolbar's place
+        // (162146 "Explain the selection").
+        if range.is_empty() || !editor.focus_handle(cx).is_focused(window) || self.is_next_edit_selection(&range) || self.ai.explain.is_some() {
             return None;
         }
         let rope = editor.text();

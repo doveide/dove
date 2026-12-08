@@ -6,10 +6,12 @@
 //! or a mapping, after the flow editor saves ([`FlowLibrary::refresh`]), and
 //! every minute.
 //!
-//! [`Triggers`] fires a flow's On PR comment, On file save and On schedule
-//! nodes **only while dove runs with the project open** (no catch-up for
-//! what happened while it was closed): for each open project whose flow
-//! (as `FlowStore::resolve` picks it) has such a node,
+//! [`Triggers`] fires a flow's trigger nodes (On PR comment, On file save,
+//! On schedule, On merge, On issue, On PR) **only while dove runs with the
+//! project open** (no catch-up for what happened while it was closed). The
+//! flows armed for an open project are the one it resolves to
+//! (`FlowStore::resolve`) and every flow of its own (`.dove/flows`, each
+//! firing runs the project's file):
 //!
 //! - **file save**: a saved file of the project whose path (relative, `/`)
 //!   matches the node's glob, after its debounce (saves in between join);
@@ -17,12 +19,17 @@
 //! - **PR comment**: every two minutes, the project's open pull requests
 //!   (yours and those waiting on your review) that changed are read with
 //!   `gh`; review comments written since the trigger was armed that pass its
-//!   filter fire it, one firing per comment.
+//!   filter fire it, one firing per comment;
+//! - **merge, issue, PR**: every two minutes, `gh` lists the pull requests
+//!   merged, the issues opened or the pull requests opened since the
+//!   trigger was armed ([`fresh`]); each one that passes the node's branch
+//!   or label fires it once.
 //!
 //! A firing starts a headless Flock session on that flow (listed in the
 //! agents popover and manager), or reuses the one this trigger started, and
 //! sends `Command::Fire` (the runtime queues it behind a running run). A
-//! toast says so and offers Open.
+//! toast says so and offers Open. A flow someone else made (it has an
+//! `origin`) asks once before its first run (`crate::pages::flows::first_run`).
 
 use std::{
     collections::HashMap,
@@ -84,14 +91,34 @@ struct GlobalLibrary(Entity<FlowLibrary>);
 
 impl Global for GlobalLibrary {}
 
-/// The user's saved flows and their mapping (`flows/`, `flows/index.json`).
+/// The user's saved flows and their mapping (`flows/`, `flows/index.json`),
+/// and each open project's own flows (`.dove/flows`, named by their
+/// `project:<slug>` reference).
 pub struct FlowLibrary {
     flows: Vec<LibraryFlow>,
+    own: HashMap<PathBuf, Vec<LibraryFlow>>,
     index: Index,
     loaded: bool,
     task: Option<Task<()>>,
     /// A refresh was asked for while one ran.
     again: bool,
+}
+
+/// One flow of the library as the picker needs it, from what the store says.
+fn library_flow(id: FlowId, name: String, errors: usize, flow: Option<Arc<Flow>>) -> LibraryFlow {
+    LibraryFlow {
+        name: if name.is_empty() { id.to_string() } else { name },
+        errors,
+        chat: flow.as_ref().is_some_and(|flow| dove_flow::validate::chat_problem(flow).is_none()),
+        flow,
+        id,
+    }
+}
+
+/// Whether two reads of the library differ in what the menus, triggers and
+/// Versions show (a pull can change a flow without bumping its `rev`).
+fn differ(old: &[LibraryFlow], new: &[LibraryFlow]) -> bool {
+    old.len() != new.len() || old.iter().zip(new).any(|(old, new)| old.id != new.id || old.name != new.name || old.errors != new.errors || old.flow != new.flow)
 }
 
 impl FlowLibrary {
@@ -107,11 +134,16 @@ impl FlowLibrary {
     }
 
     fn new() -> Self {
-        Self { flows: Vec::new(), index: Index::default(), loaded: false, task: None, again: false }
+        Self { flows: Vec::new(), own: HashMap::new(), index: Index::default(), loaded: false, task: None, again: false }
     }
 
     pub fn flows(&self) -> &[LibraryFlow] {
         &self.flows
+    }
+
+    /// The project at `root`'s own flows (open projects only).
+    pub fn project_flows(&self, root: &Path) -> &[LibraryFlow] {
+        self.own.get(root).map_or(&[], Vec::as_slice)
     }
 
     pub fn flow(&self, id: &str) -> Option<&LibraryFlow> {
@@ -131,6 +163,7 @@ impl FlowLibrary {
             return;
         }
         let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
+        let roots = crate::projects::open_roots(cx);
         let work = cx.background_executor().spawn(async move {
             let store = FlowStore::open(&agent_dir);
             let flows: Vec<LibraryFlow> = store
@@ -138,30 +171,41 @@ impl FlowLibrary {
                 .into_iter()
                 .map(|summary| {
                     let flow = store.load(&summary.id).ok().map(Arc::new);
-                    LibraryFlow {
-                        name: if summary.name.is_empty() { summary.id.to_string() } else { summary.name },
-                        errors: summary.errors,
-                        chat: flow.as_ref().is_some_and(|flow| dove_flow::validate::chat_problem(flow).is_none()),
-                        flow,
-                        id: summary.id,
-                    }
+                    library_flow(summary.id, summary.name, summary.errors, flow)
                 })
                 .collect();
-            (flows, store.index())
+            let own: HashMap<PathBuf, Vec<LibraryFlow>> = roots
+                .into_iter()
+                .map(|root| {
+                    let flows = dove_flow::project::list(&root)
+                        .into_iter()
+                        .map(|(file, flow)| {
+                            let id = dove_flow::project::reference(&file);
+                            match flow {
+                                Ok(flow) => {
+                                    let errors = dove_flow::validate(&flow).iter().filter(|problem| problem.severity == dove_flow::Severity::Error).count();
+                                    library_flow(id, flow.name.clone(), errors, Some(Arc::new(flow)))
+                                },
+                                Err(_) => library_flow(id, String::new(), 0, None),
+                            }
+                        })
+                        .collect();
+                    (root, flows)
+                })
+                .collect();
+            (flows, own, store.index())
         });
         self.task = Some(cx.spawn(async move |this, cx| {
-            let (flows, index) = work.await;
+            let (flows, own, index) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.task = None;
                 let changed = !this.loaded
                     || this.index != index
-                    || this.flows.len() != flows.len()
-                    || this
-                        .flows
-                        .iter()
-                        .zip(&flows)
-                        .any(|(old, new)| old.id != new.id || old.name != new.name || old.errors != new.errors || old.flow.as_ref().map(|flow| flow.rev) != new.flow.as_ref().map(|flow| flow.rev));
+                    || differ(&this.flows, &flows)
+                    || this.own.len() != own.len()
+                    || own.iter().any(|(root, new)| this.own.get(root).is_none_or(|old| differ(old, new)));
                 this.flows = flows;
+                this.own = own;
                 this.index = index;
                 this.loaded = true;
                 if changed {
@@ -183,6 +227,8 @@ pub fn init(cx: &mut App) {
     let triggers = cx.new(|cx| Triggers::new(library.clone(), cx));
     cx.set_global(GlobalTriggers(triggers));
     library.update(cx, |library, cx| library.refresh(cx));
+    // A teammate's flow change that came in with a pull says so.
+    crate::pages::flows::pulled::init(cx);
 }
 
 /// A file of an open project was saved (the editor's save).
@@ -309,25 +355,8 @@ impl PrComment {
 
 /// The open pull requests of `root` carrying `label` (`gh pr list`).
 fn labelled(root: &Path, label: &str) -> Vec<u64> {
-    let Some(program) = crate::panes::flow::gh::program() else { return Vec::new() };
-    let mut command = std::process::Command::new(program);
-    command
-        .args(["pr", "list", "--state", "open", "--label", label, "--json", "number"])
-        .current_dir(root)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("NO_COLOR", "1")
-        .stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        command.creation_flags(0x0800_0000);
-    }
-    let Ok(out) = command.output() else { return Vec::new() };
-    serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|pr| pr["number"].as_u64())
-        .collect()
+    let Ok(list) = gh_json(root, &["pr", "list", "--state", "open", "--label", label, "--json", "number"]) else { return Vec::new() };
+    list.as_array().into_iter().flatten().filter_map(|pr| pr["number"].as_u64()).collect()
 }
 
 /// One poll of a PR comment trigger: the comments since `since`.
@@ -353,6 +382,153 @@ fn poll_comments(root: &Path, since: DateTime<Utc>, filter: &PrCommentFilter) ->
     }
     found.sort_by_key(|comment| comment.created);
     Ok(found)
+}
+
+// Merges, issues and pull requests.
+
+/// What an On merge, On issue or On PR node watches on GitHub.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Watch {
+    /// Pull requests merged into `branch` (`None`: the default branch).
+    Merge { branch: Option<String> },
+    /// Issues opened (carrying `label`, when set).
+    Issue { label: Option<String> },
+    /// Pull requests opened against `branch` (`None`: any).
+    PullRequest { branch: Option<String> },
+}
+
+impl Watch {
+    fn of(kind: &NodeKind) -> Option<Self> {
+        let named = |text: &Option<String>| text.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+        match kind {
+            NodeKind::OnMerge { branch } => Some(Self::Merge { branch: named(branch) }),
+            NodeKind::OnIssue { label } => Some(Self::Issue { label: named(label) }),
+            NodeKind::OnPullRequest { branch } => Some(Self::PullRequest { branch: named(branch) }),
+            _ => None,
+        }
+    }
+}
+
+/// A merged or opened pull request, or an opened issue.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GhEvent {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub author: String,
+    pub body: String,
+    /// When it merged (On merge) or opened.
+    pub at: DateTime<Utc>,
+    /// A pull request's base branch.
+    pub base: String,
+    pub labels: Vec<String>,
+}
+
+/// `gh`'s JSON list (`--json number,title,…`) as events, `at` read from `at_key`.
+pub fn events(items: &[serde_json::Value], at_key: &str) -> Vec<GhEvent> {
+    let text = |item: &serde_json::Value, key: &str| item[key].as_str().unwrap_or_default().to_owned();
+    items
+        .iter()
+        .filter_map(|item| {
+            let at = DateTime::parse_from_rfc3339(item[at_key].as_str()?).ok()?.with_timezone(&Utc);
+            Some(GhEvent {
+                number: item["number"].as_u64()?,
+                title: text(item, "title"),
+                url: text(item, "url"),
+                author: item["author"]["login"].as_str().unwrap_or_default().to_owned(),
+                body: text(item, "body"),
+                at,
+                base: text(item, "baseRefName"),
+                labels: item["labels"].as_array().into_iter().flatten().filter_map(|label| label["name"].as_str().map(str::to_owned)).collect(),
+            })
+        })
+        .collect()
+}
+
+/// The events after `since` that `watch` fires on, oldest first.
+/// `default_branch`: the repository's, for On merge with no branch.
+pub fn fresh(mut events: Vec<GhEvent>, since: DateTime<Utc>, watch: &Watch, default_branch: Option<&str>) -> Vec<GhEvent> {
+    events.retain(|event| {
+        event.at > since
+            && match watch {
+                Watch::Merge { branch } => branch.as_deref().or(default_branch).is_none_or(|branch| event.base == branch),
+                Watch::PullRequest { branch } => branch.as_deref().is_none_or(|branch| event.base == branch),
+                Watch::Issue { label } => label.as_deref().is_none_or(|label| event.labels.iter().any(|has| has.eq_ignore_ascii_case(label))),
+            }
+    });
+    events.sort_by_key(|event| event.at);
+    events
+}
+
+impl GhEvent {
+    /// What the run gets ({pr} or {issue} for its templates), and the toast's words.
+    pub fn payload(&self, watch: &Watch) -> (TriggerPayload, String) {
+        let (head, data, what) = match watch {
+            Watch::Merge { .. } => (
+                format!("Pull request #{} merged into {}: {}", self.number, self.base, self.title),
+                serde_json::json!({ "pr": self.number, "url": self.url, "branch": self.base }),
+                format!("PR #{} merged", self.number),
+            ),
+            Watch::PullRequest { .. } => (
+                format!("Pull request #{} opened against {} by @{}: {}", self.number, self.base, self.author, self.title),
+                serde_json::json!({ "pr": self.number, "url": self.url, "branch": self.base }),
+                format!("PR #{} opened", self.number),
+            ),
+            Watch::Issue { .. } => (
+                format!("Issue #{} opened by @{}: {}", self.number, self.author, self.title),
+                serde_json::json!({ "issue": self.number, "url": self.url, "labels": self.labels }),
+                format!("issue #{} opened", self.number),
+            ),
+        };
+        let mut text = format!("{head}\n{}", self.url);
+        if !self.body.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(self.body.trim());
+        }
+        (TriggerPayload { text, files: Vec::new(), data: Some(data) }, what)
+    }
+}
+
+/// `gh <args>` in `root`, its JSON.
+fn gh_json(root: &Path, args: &[&str]) -> Result<serde_json::Value, String> {
+    let program = crate::panes::flow::gh::program().ok_or("GitHub's gh isn't installed")?;
+    let mut command = std::process::Command::new(program);
+    command.args(args).current_dir(root).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let out = command.output().map_err(|error| error.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())
+}
+
+/// One poll of an On merge, On issue or On PR trigger: what's new since `since`.
+fn poll_watch(root: &Path, since: DateTime<Utc>, watch: &Watch) -> Result<Vec<GhEvent>, String> {
+    const FIELDS: &str = "number,title,url,author,body,baseRefName,labels,createdAt";
+    let list = |args: &[&str], at_key: &str| -> Result<Vec<GhEvent>, String> {
+        let value = gh_json(root, args)?;
+        Ok(events(value.as_array().map_or(&[][..], Vec::as_slice), at_key))
+    };
+    match watch {
+        Watch::Merge { branch } => {
+            let fields = format!("{FIELDS},mergedAt");
+            let found = list(&["pr", "list", "--state", "merged", "--limit", "30", "--json", &fields], "mergedAt")?;
+            let default = match branch {
+                Some(_) => None,
+                None => gh_json(root, &["repo", "view", "--json", "defaultBranchRef"])?["defaultBranchRef"]["name"].as_str().map(str::to_owned),
+            };
+            Ok(fresh(found, since, watch, default.as_deref()))
+        },
+        Watch::PullRequest { .. } => Ok(fresh(list(&["pr", "list", "--state", "open", "--limit", "30", "--json", FIELDS], "createdAt")?, since, watch, None)),
+        Watch::Issue { .. } => {
+            let found = list(&["issue", "list", "--state", "open", "--limit", "30", "--json", "number,title,url,author,body,labels,createdAt"], "createdAt")?;
+            Ok(fresh(found, since, watch, None))
+        },
+    }
 }
 
 // The armed triggers.
@@ -385,13 +561,22 @@ enum Armed {
         since: DateTime<Utc>,
         poll: Option<Task<()>>,
     },
+    /// On merge, On issue, On PR.
+    Gh {
+        watch: Watch,
+        since: DateTime<Utc>,
+        poll: Option<Task<()>>,
+    },
 }
 
 struct Trigger {
     key: TriggerKey,
-    flow_name: String,
+    /// The flow as armed (its name, its origin for the first-run question).
+    flow: Arc<Flow>,
     /// The node as armed (its JSON), so an edit re-arms it.
     config: String,
+    /// A project flow's file, which a firing runs (`None`: a saved flow).
+    file: Option<PathBuf>,
     armed: Armed,
 }
 
@@ -406,12 +591,31 @@ pub struct Triggers {
     _subscription: Subscription,
 }
 
-/// The trigger nodes of a flow's top level.
+/// An open project's flows that may carry triggers: the saved flow it
+/// resolves to, and its own (`.dove/flows`, those that open with no errors).
+struct Armable {
+    root: PathBuf,
+    resolved: Option<FlowId>,
+    own: Vec<(PathBuf, Arc<Flow>)>,
+}
+
+/// The trigger nodes of a flow's top level (not turned off).
 fn trigger_nodes(flow: &Flow) -> impl Iterator<Item = (&NodeId, &NodeKind)> {
     flow.graph
         .nodes
         .iter()
-        .filter(|node| matches!(node.kind, NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. }))
+        .filter(|node| {
+            !node.off
+                && matches!(
+                    node.kind,
+                    NodeKind::OnPrComment { .. }
+                        | NodeKind::OnFileSave { .. }
+                        | NodeKind::OnSchedule { .. }
+                        | NodeKind::OnMerge { .. }
+                        | NodeKind::OnIssue { .. }
+                        | NodeKind::OnPullRequest { .. }
+                )
+        })
         .map(|node| (&node.id, &node.kind))
 }
 
@@ -450,41 +654,63 @@ impl Triggers {
         Self { library, triggers: Vec::new(), sessions: HashMap::new(), _tick: tick, rearm: None, _subscription: subscription }
     }
 
-    /// Resolve each open project's flow (off the UI thread: git), then arm
-    /// its trigger nodes; keep the ones already armed as they are.
+    /// Resolve each open project's flow and read its own flows (off the UI
+    /// thread: git, files), then arm their trigger nodes; keep the ones
+    /// already armed as they are.
     fn rearm(&mut self, cx: &mut Context<Self>) {
         let roots = crate::projects::open_roots(cx);
         let Some(agent_dir) = dove_agents::native::agent_dir() else { return };
         let work = cx.background_executor().spawn(async move {
             let store = FlowStore::open(&agent_dir);
-            roots.into_iter().map(|root| (store.resolve(&root).0, root)).collect::<Vec<_>>()
+            roots
+                .into_iter()
+                .map(|root| {
+                    let own = dove_flow::project::list(&root)
+                        .into_iter()
+                        .filter_map(|(file, flow)| flow.ok().map(|flow| (file, flow)))
+                        .filter(|(_, flow)| !dove_flow::validate(flow).iter().any(|problem| problem.severity == dove_flow::Severity::Error))
+                        .map(|(file, flow)| (file, Arc::new(flow)))
+                        .collect();
+                    Armable { resolved: store.resolve(&root).0, own, root }
+                })
+                .collect::<Vec<_>>()
         });
         self.rearm = Some(cx.spawn(async move |this, cx| {
-            let resolved = work.await;
+            let armable = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.rearm = None;
-                this.arm(resolved, cx);
+                this.arm(armable, cx);
             });
         }));
     }
 
-    fn arm(&mut self, resolved: Vec<(Option<FlowId>, PathBuf)>, cx: &mut Context<Self>) {
+    fn arm(&mut self, armable: Vec<Armable>, cx: &mut Context<Self>) {
         let library = self.library.read(cx);
-        let mut wanted: Vec<(TriggerKey, String, String, NodeKind)> = Vec::new();
-        for (flow, root) in resolved {
-            let Some(flow) = flow.filter(|flow| flow.as_str() != BUILTIN_ID) else { continue };
-            let Some(entry) = library.flow(flow.as_str()) else { continue };
-            let Some(graph) = entry.flow.as_ref().filter(|_| entry.errors == 0) else { continue };
-            for (node, kind) in trigger_nodes(graph) {
+        let mut wanted: Vec<(TriggerKey, Arc<Flow>, String, NodeKind, Option<PathBuf>)> = Vec::new();
+        let mut want = |root: &Path, id: FlowId, flow: &Arc<Flow>, file: Option<&Path>| {
+            for (node, kind) in trigger_nodes(flow) {
                 let config = serde_json::to_string(kind).unwrap_or_default();
-                let key = TriggerKey { root: root.clone(), flow: flow.clone(), node: node.clone() };
-                wanted.push((key, entry.name.clone(), config, kind.clone()));
+                let key = TriggerKey { root: root.to_path_buf(), flow: id.clone(), node: node.clone() };
+                wanted.push((key, flow.clone(), config, kind.clone(), file.map(Path::to_path_buf)));
             }
+        };
+        for Armable { root, resolved, own } in armable {
+            // The project's own flows, each run from its file.
+            for (file, flow) in &own {
+                want(&root, dove_flow::project::reference(file), flow, Some(file.as_path()));
+            }
+            // The saved flow it resolves to (a project reference is armed above).
+            let Some(id) = resolved.filter(|id| id.as_str() != BUILTIN_ID && dove_flow::project::referenced(id).is_none()) else { continue };
+            let Some(entry) = library.flow(id.as_str()) else { continue };
+            let Some(flow) = entry.flow.as_ref().filter(|_| entry.errors == 0) else { continue };
+            want(&root, id, flow, None);
         }
         // Keep what is armed as wanted; drop the rest (their tasks stop).
-        self.triggers.retain(|trigger| wanted.iter().any(|(key, _, config, _)| *key == trigger.key && *config == trigger.config));
-        for (key, flow_name, config, kind) in wanted {
-            if self.triggers.iter().any(|trigger| trigger.key == key) {
+        self.triggers.retain(|trigger| wanted.iter().any(|(key, _, config, _, file)| *key == trigger.key && *config == trigger.config && *file == trigger.file));
+        for (key, flow, config, kind, file) in wanted {
+            if let Some(armed) = self.triggers.iter_mut().find(|trigger| trigger.key == key) {
+                // Armed as it was; its name or the rest of the flow may have changed.
+                armed.flow = flow;
                 continue;
             }
             let armed = match kind {
@@ -494,10 +720,13 @@ impl Triggers {
                 }
                 NodeKind::OnSchedule { schedule } => Armed::Schedule { schedule, timer: None },
                 NodeKind::OnPrComment { filter } => Armed::PrComment { filter, since: Utc::now(), poll: None },
-                _ => continue,
+                kind => {
+                    let Some(watch) = Watch::of(&kind) else { continue };
+                    Armed::Gh { watch, since: Utc::now(), poll: None }
+                }
             };
-            log::info!("flow trigger armed: {} {} in {}", flow_name, key.node, key.root.display());
-            self.triggers.push(Trigger { key: key.clone(), flow_name, config, armed });
+            log::info!("flow trigger armed: {} {} in {}", flow.name, key.node, key.root.display());
+            self.triggers.push(Trigger { key: key.clone(), flow, config, file, armed });
             self.start(&key, cx);
         }
         self.sessions.retain(|key, _| self.triggers.iter().any(|trigger| trigger.key == *key));
@@ -550,6 +779,32 @@ impl Triggers {
                     });
                 }));
             }
+            Armed::Gh { watch, since, poll } => {
+                let (watch, since) = (watch.clone(), *since);
+                let key = key.clone();
+                *poll = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(pr_poll()).await;
+                    let (root, polled) = (key.root.clone(), watch.clone());
+                    let found = cx.background_executor().spawn(async move { poll_watch(&root, since, &polled) }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match found {
+                            Ok(events) => {
+                                if let Some(newest) = events.last().map(|event| event.at)
+                                    && let Some(Trigger { armed: Armed::Gh { since, .. }, .. }) = this.triggers.iter_mut().find(|trigger| trigger.key == key)
+                                {
+                                    *since = newest;
+                                }
+                                for event in events {
+                                    let (payload, what) = event.payload(&watch);
+                                    this.fire(&key, payload, what, cx);
+                                }
+                            }
+                            Err(err) => log::warn!("flow trigger {}: GitHub not read: {err}", key.node),
+                        }
+                        this.start(&key, cx);
+                    });
+                }));
+            }
         }
     }
 
@@ -596,10 +851,35 @@ impl Triggers {
         }
     }
 
+    /// Fire trigger `key` with `payload`; a flow someone else made asks
+    /// first, the first time ([`crate::pages::flows::first_run`]).
+    fn fire(&mut self, key: &TriggerKey, payload: TriggerPayload, what: String, cx: &mut Context<Self>) {
+        let Some(trigger) = self.triggers.iter().find(|trigger| trigger.key == *key) else { return };
+        if crate::pages::flows::first_run::asks(&trigger.flow) {
+            let at = match &trigger.file {
+                Some(file) => crate::pages::flows::data::FlowRef::Project(file.clone()),
+                None => crate::pages::flows::data::FlowRef::User(key.flow.clone()),
+            };
+            let (flow, key) = (trigger.flow.clone(), key.clone());
+            let triggers = cx.entity().downgrade();
+            let run = Box::new(move |cx: &mut App| {
+                let _ = triggers.update(cx, |triggers, cx| triggers.fire_now(&key, payload, what, cx));
+            });
+            crate::pages::flows::first_run::ask(flow, at, run, None, cx);
+            return;
+        }
+        self.fire_now(key, payload, what, cx);
+    }
+
     /// Fire trigger `key` with `payload`: the session it started before
     /// (the runtime queues the run), or a new headless one; a toast.
-    fn fire(&mut self, key: &TriggerKey, payload: TriggerPayload, what: String, cx: &mut Context<Self>) {
-        let Some(name) = self.triggers.iter().find(|trigger| trigger.key == *key).map(|trigger| trigger.flow_name.clone()) else { return };
+    fn fire_now(&mut self, key: &TriggerKey, payload: TriggerPayload, what: String, cx: &mut Context<Self>) {
+        let Some(trigger) = self.triggers.iter().find(|trigger| trigger.key == *key) else { return };
+        let name = trigger.flow.name.clone();
+        let choice = match &trigger.file {
+            Some(file) => FlowChoice::File(file.clone()),
+            None => FlowChoice::Saved(key.flow.as_str().into()),
+        };
         let store = AgentStore::global(cx);
         let alive = self
             .sessions
@@ -613,7 +893,6 @@ impl Triggers {
                     log::warn!("flow trigger {}: Flock can't start", key.node);
                     return;
                 };
-                let choice = FlowChoice::Saved(key.flow.as_str().into());
                 let session = store.update(cx, |store, cx| store.start_with_flow(&flock, key.root.clone(), choice, cx));
                 self.sessions.insert(key.clone(), session.downgrade());
                 session

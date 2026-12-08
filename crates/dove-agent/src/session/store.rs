@@ -124,6 +124,26 @@ pub struct ChatSummary {
     pub first_prompt: Option<String>,
 }
 
+/// One assistant message's usage, for spending ([`SessionStore::usage_since`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UsageRecord {
+    pub at_ms: i64,
+    /// The task's session id (a subagent's parent's).
+    pub task: String,
+    pub title: Option<String>,
+    pub cwd: String,
+    /// The flow the task ran: its id and name.
+    pub flow: Option<(String, String)>,
+    pub provider: String,
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    /// In USD, as the provider's price list priced it when it was sent.
+    pub cost: f64,
+}
+
 /// The session database. `Send + Sync`: one store is shared by the UI,
 /// every session and its subagents.
 pub struct SessionStore {
@@ -434,6 +454,50 @@ impl SessionStore {
              GROUP BY provider ORDER BY provider",
         )?;
         let rows = statement.query_map([since_ms], |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every assistant message since `since_ms` (Unix ms) with what it
+    /// used and cost, the task it belongs to (a subagent's session counts
+    /// as its parent's), that task's folder and the flow it ran: what
+    /// Settings › Spending sums by day, model, flow and project. A forked
+    /// session's copied messages count once.
+    pub fn usage_since(&self, since_ms: i64) -> anyhow::Result<Vec<UsageRecord>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT e.created_at, COALESCE(s.parent_session_id, s.id), COALESCE(p.title, s.title), COALESCE(p.cwd, s.cwd),
+                    f.flow_id, json_extract(f.flow, '$.name'),
+                    json_extract(e.body, '$.message.provider'), json_extract(e.body, '$.message.model'),
+                    COALESCE(json_extract(e.body, '$.message.usage.input'), 0),
+                    COALESCE(json_extract(e.body, '$.message.usage.output'), 0),
+                    COALESCE(json_extract(e.body, '$.message.usage.cache_read'), 0),
+                    COALESCE(json_extract(e.body, '$.message.usage.cache_write'), 0),
+                    COALESCE(json_extract(e.body, '$.message.usage.cost.total'), 0.0)
+             FROM entries e
+             JOIN sessions s ON s.id = e.session_id
+             LEFT JOIN sessions p ON p.id = s.parent_session_id
+             LEFT JOIN session_flows f ON f.session_id = COALESCE(s.parent_session_id, s.id)
+             WHERE e.rowid IN (SELECT MIN(rowid) FROM entries WHERE kind = 'message' AND created_at >= ?1 GROUP BY body)
+               AND json_extract(e.body, '$.message.role') = 'assistant'
+               AND json_extract(e.body, '$.message.provider') IS NOT NULL
+             ORDER BY e.created_at",
+        )?;
+        let rows = statement.query_map([since_ms], |row| {
+            Ok(UsageRecord {
+                at_ms: row.get(0)?,
+                task: row.get(1)?,
+                title: row.get(2)?,
+                cwd: row.get(3)?,
+                flow: row.get::<_, Option<String>>(4)?.map(|id| (id, row.get::<_, Option<String>>(5).ok().flatten().unwrap_or_default())),
+                provider: row.get(6)?,
+                model: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                input: row.get::<_, i64>(8)?.max(0) as u64,
+                output: row.get::<_, i64>(9)?.max(0) as u64,
+                cache_read: row.get::<_, i64>(10)?.max(0) as u64,
+                cache_write: row.get::<_, i64>(11)?.max(0) as u64,
+                cost: row.get(12)?,
+            })
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -877,6 +941,26 @@ mod tests {
         assert!(store.spend_since(i64::MAX).unwrap().is_empty());
         assert_eq!(store.models_used("anthropic").unwrap(), ["claude-test"]);
         assert!(store.models_used("openrouter").unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_lists_each_answer_once_with_its_task() {
+        use dove_llm::{Content, Cost, StopReason, Usage};
+        let costly = |text: &str, total: f64| {
+            let usage = Usage { input: 1000, output: 200, cost: Cost { total, ..Cost::default() }, ..Usage::default() };
+            assistant_with(vec![Content::Text { text: text.into(), text_signature: None }], StopReason::Stop, usage)
+        };
+        let store = memory();
+        let s = store.create(Path::new("/work/dove")).unwrap().id;
+        store.append(&s, message(user("q"))).unwrap();
+        let last = store.append(&s, message(costly("a", 0.5))).unwrap();
+        store.fork(&s, &last).unwrap();
+        let usage = store.usage_since(0).unwrap();
+        assert_eq!(usage.len(), 1, "a fork's copy counts once; questions don't count");
+        let answer = &usage[0];
+        assert_eq!((answer.task.as_str(), answer.cwd.as_str(), answer.provider.as_str()), (&*s, "/work/dove", "anthropic"));
+        assert_eq!((answer.input, answer.output, answer.cost), (1000, 200, 0.5));
+        assert!(store.usage_since(i64::MAX).unwrap().is_empty());
     }
 
     #[test]

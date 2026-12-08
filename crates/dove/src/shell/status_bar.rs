@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use crate::{
     actions::{ShowAgents, ShowProblems},
-    kit,
+    kit::{self, Control as _},
     shell::popups::{Anchors, Popup, ShellPopups, Slot, probe},
     theme::{Tokens, tokens},
 };
@@ -24,8 +24,8 @@ pub const HEIGHT: Pixels = px(28.);
 pub struct StatusInfo {
     /// The branch, and how many commits are ahead of and behind its upstream.
     pub branch: Option<(SharedString, usize, usize)>,
-    /// Errors and warnings.
-    pub problems: (usize, usize),
+    /// Errors and warnings; `None` with no project open (no item at all).
+    pub problems: Option<(usize, usize)>,
     /// Agents working, and tasks waiting on you.
     pub working: usize,
     pub needs_you: usize,
@@ -52,7 +52,7 @@ impl StatusInfo {
     pub fn empty(popups: WeakEntity<ShellPopups>, anchors: Rc<Anchors>, open: Option<Popup>) -> Self {
         Self {
             branch: None,
-            problems: (0, 0),
+            problems: None,
             working: 0,
             needs_you: 0,
             cursor: None,
@@ -79,6 +79,21 @@ impl StatusBar {
     }
 }
 
+/// What a screen reader calls the item that opens `popup`.
+fn popup_name(popup: Popup) -> &'static str {
+    match popup {
+        Popup::Problems => "Problems",
+        Popup::Agents => "Agents",
+        Popup::StatusBranch => "Branch",
+        Popup::GoToLine => "Go to line",
+        Popup::Indent => "Indentation",
+        Popup::Language => "Language",
+        Popup::Suggestions => "Suggestions as you type",
+        Popup::Spend => "Spent today",
+        _ => "Status",
+    }
+}
+
 /// A clickable item: hover lifts it a little, its popup open presses it.
 /// The 6px either side is the pressed fill's, taken back by the margin so
 /// the text sits where the design puts it.
@@ -100,6 +115,8 @@ fn item(id: &'static str, popup: Popup, info: (&WeakEntity<ShellPopups>, Option<
         .cursor_pointer()
         .when(open, |this| this.bg(t.veil(0x1a)))
         .when(!open, |this| this.hover(move |this| this.bg(hover)))
+        .control(accesskit::Role::Button, popup_name(popup), t)
+        .aria_expanded(open)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             let _ = popups.update(cx, |popups, cx| popups.toggle(popup, window, cx));
@@ -115,12 +132,18 @@ fn plain(
     slot: &Slot,
     t: &Tokens,
 ) -> Stateful<Div> {
-    item(id, popup, info, slot, t).text_color(t.text_muted).child(text)
+    // Named by what it shows: "Language: Rust", "Go to line: Ln 44, Col 17".
+    let name = format!("{}: {text}", popup_name(popup));
+    item(id, popup, info, slot, t).aria_label(name).text_color(t.text_muted).child(text)
 }
 
 impl RenderOnce for StatusBar {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = tokens(cx);
+        // A narrow window (`crate::narrow`) keeps the branch, the agents,
+        // the line and the language; narrower, the branch and what needs
+        // you.
+        let fit = crate::narrow::Fit::of(window);
         let StatusInfo {
             branch,
             problems,
@@ -137,30 +160,53 @@ impl RenderOnce for StatusBar {
             open,
         } = self.info;
         let debug = debug.filter(|_| cursor.is_none());
+        let (indent, encoding) = if fit.compact_bar { (None, None) } else { (indent, encoding) };
+        let cursor = if fit.icon_tabs {
+            None
+        } else if fit.compact_bar {
+            // "Ln 44, Col 17" → "Ln 44".
+            cursor.map(|cursor| cursor.split(',').next().map_or_else(|| cursor.clone(), |line| SharedString::from(line.to_string())))
+        } else {
+            cursor
+        };
+        let language = language.filter(|_| !fit.icon_tabs);
+        let working = if fit.icon_tabs { 0 } else { working };
         let info = (&popups, open);
-        let (errors, warnings) = problems;
-        let problems = item("status-problems", Popup::Problems, info, &anchors.problems, &t)
-            .when(open != Some(Popup::Problems), |this| {
-                this.managed_tooltip(|window, cx| Tooltip::new("Problems").action(&ShowProblems, None).build(window, cx))
-            })
-            .map(|this| {
-                if errors == 0 && warnings == 0 {
-                    this.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
-                        .child(div().text_color(t.text_secondary).child("No problems"))
-                } else {
-                    this.when(errors > 0, |this| {
-                        this.child(Icon::new(IconName::CircleX).size(px(12.)).text_color(t.red))
-                            .child(div().text_color(t.text_secondary).child(errors.to_string()))
-                    })
-                    .when(warnings > 0, |this| {
-                        this.child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
-                            .child(div().text_color(t.text_secondary).child(warnings.to_string()))
-                    })
-                }
-            });
+        let problems = problems.map(|(errors, warnings)| {
+            let name = match (errors, warnings) {
+                (0, 0) => "No problems".to_string(),
+                (errors, warnings) => format!("Problems: {errors} errors, {warnings} warnings"),
+            };
+            item("status-problems", Popup::Problems, info, &anchors.problems, &t)
+                .aria_label(name)
+                .when(open != Some(Popup::Problems), |this| {
+                    this.managed_tooltip(|window, cx| Tooltip::new("Problems").action(&ShowProblems, None).build(window, cx))
+                })
+                .map(|this| {
+                    if errors == 0 && warnings == 0 {
+                        this.child(Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green))
+                            .child(div().text_color(t.text_secondary).child("No problems"))
+                    } else {
+                        this.when(errors > 0, |this| {
+                            this.child(Icon::new(IconName::CircleX).size(px(12.)).text_color(t.red))
+                                .child(div().text_color(t.text_secondary).child(errors.to_string()))
+                        })
+                        .when(warnings > 0, |this| {
+                            this.child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.yellow))
+                                .child(div().text_color(t.text_secondary).child(warnings.to_string()))
+                        })
+                    }
+                })
+        });
         let agents = (working > 0 || needs_you > 0).then(|| {
+            let label = match (working, needs_you) {
+                (0, needs) => format!("{needs} need you"),
+                (working, 0) => format!("{working} working"),
+                (working, needs) => format!("{working} working, {needs} need you"),
+            };
             let hover = t.veil(0x14);
             item("status-agents", Popup::Agents, info, &anchors.agents, &t)
+                .aria_label(label)
                 .when(open != Some(Popup::Agents), |this| {
                     this.managed_tooltip(|window, cx| Tooltip::new("Agents").action(&ShowAgents, None).build(window, cx))
                 })
@@ -170,13 +216,12 @@ impl RenderOnce for StatusBar {
                         .flex_none()
                         .items_center()
                         .gap(px(6.))
-                        .py(px(2.))
-                        .px(px(8.))
-                        .rounded(px(6.))
-                        .bg(t.veil(0x0d))
-                        .hover(move |this| this.bg(hover))
+                        .when(!fit.compact_bar, |this| this.py(px(2.)).px(px(8.)).rounded(px(6.)).bg(t.veil(0x0d)).hover(move |this| this.bg(hover)))
+                        .when(fit.compact_bar, |this| this.gap(px(5.)))
                         .when(working > 0, |this| {
-                            this.child(kit::dot(t.green)).child(div().text_color(t.text_secondary).child(if working == 1 {
+                            this.child(kit::dot(t.green)).child(div().text_color(t.text_secondary).child(if fit.compact_bar {
+                                format!("{working} working")
+                            } else if working == 1 {
                                 "1 agent working".to_string()
                             } else {
                                 format!("{working} agents working")
@@ -193,6 +238,8 @@ impl RenderOnce for StatusBar {
         });
         div()
             .id("status-bar")
+            .role(accesskit::Role::Status)
+            .aria_label("Status bar")
             .flex()
             .flex_none()
             .items_center()
@@ -205,19 +252,23 @@ impl RenderOnce for StatusBar {
             .whitespace_nowrap()
             .when_some(branch, |this, (name, ahead, behind)| {
                 let mut label = name.to_string();
+                let mut spoken = format!("Branch: {name}");
                 if ahead > 0 {
                     label.push_str(&format!(" ↑{ahead}"));
+                    spoken.push_str(&format!(", {ahead} to push"));
                 }
                 if behind > 0 {
                     label.push_str(&format!(" ↓{behind}"));
+                    spoken.push_str(&format!(", {behind} to pull"));
                 }
                 this.child(
                     item("status-branch", Popup::StatusBranch, info, &anchors.status_branch, &t)
+                        .aria_label(spoken)
                         .child(Icon::new(IconName::GitBranch).size(px(14.)).text_color(t.text_secondary))
                         .child(div().text_color(t.text_secondary).child(label)),
                 )
             })
-            .child(problems)
+            .when(!fit.compact_bar, |this| this.children(problems))
             .children(agents)
             .children(extras)
             .child(div().flex_1())
@@ -227,8 +278,39 @@ impl RenderOnce for StatusBar {
             .when_some(debug, |this, (text, paused)| {
                 this.child(div().flex_none().text_color(if paused { t.yellow } else { t.text_muted }).child(text))
             })
+            // Suggestions as you type, while a file is in front (sheet
+            // 162146): lit while they show, else why not.
+            .when(indent.is_some(), |this| {
+                let (words, on) = crate::shell::suggestions::status(cx);
+                this.child(
+                    item("status-suggestions", Popup::Suggestions, info, &anchors.suggestions, &t)
+                        .aria_label(format!("Suggestions as you type: {words}"))
+                        .mx(px(0.))
+                        .pl(px(7.))
+                        .pr(px(8.))
+                        .h(px(18.))
+                        .when(on, |this| this.bg(t.veil(0x1f)))
+                        .child(Icon::new(IconName::Sparkles).size(px(13.)).text_color(if on { t.text } else { t.text_muted }))
+                        .child(div().text_color(if on { t.text } else { t.text_muted }).child(words)),
+                )
+            })
             .when_some(indent, |this, indent| {
                 this.child(plain("status-indent", Popup::Indent, indent, info, &anchors.indent, &t))
+            })
+            // Today's spend (sheet 156515): its popover lists the tasks
+            // that cost the most.
+            .when_some(crate::spending::popover::status_text(cx), |this, spent| {
+                this.child(
+                    item("status-spend", Popup::Spend, info, &anchors.spend, &t)
+                        .aria_label(format!("Spent today: {spent}"))
+                        .mx(px(0.))
+                        .pl(px(7.))
+                        .pr(px(8.))
+                        .h(px(19.))
+                        .bg(t.veil(0x1f))
+                        .child(Icon::new(IconName::Wallet).size(px(15.)).text_color(t.text_secondary))
+                        .child(div().text_color(t.text).child(spent)),
+                )
             })
             .when_some(encoding, |this, encoding| {
                 this.child(div().flex_none().text_color(t.text_muted).child(encoding))

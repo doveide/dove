@@ -1,20 +1,22 @@
 //! Where everything on the flow canvas is, in world units (px at 100 %):
-//! node cards and their rows, port anchors, wire curves and their label
+//! node cards and their pin rows, pin anchors, wire routes and their label
 //! anchors, hit tests, the viewport and the level of detail. Pure, so card
 //! heights are known in the frame they change in (wires never lag a frame
 //! behind their nodes) and everything here is unit-tested.
 //!
-//! A card's height comes from its kind and fields, never from measuring
-//! text: a header, the kind's body lines, then one row per port pair
-//! (inputs on the left edge, outputs on the right). Optional ports (an
-//! agent's `start`, `hands`, `result`, `talk`…) take a row only while wired,
-//! or while revealed (the node is hovered, or a connect drag is going on).
+//! A card is the design's node (135464): a 30px coloured head, a block of
+//! 22px pin rows (inputs at the left, outputs at the right, the pins 12px
+//! in from the edges), a body of lines (the model select, tool chips, a
+//! command, a quoted question), and a 22px footer for "can ask" / "can be
+//! asked". A data input takes one row per wire plugged into it, named after
+//! what the wire carries ("pseudocode"); "+ input" offers a new one while
+//! the node is hovered or selected or a wire is being dragged.
 
 use std::collections::BTreeMap;
 
 use dove_flow::model::{
-    CommitMessage, Condition, Effort, Flow, McpGrants, Node, NodeKind, PortId, PrCommentFilter, Schedule, Swarm, SwarmId,
-    WireKind,
+    Builtin, CommitMessage, Condition, Effort, Flow, Graph, McpGrants, Node, NodeColor, NodeId, NodeKind, PinType, PortId,
+    PortRef, PrCommentFilter, Schedule, Swarm, SwarmId, Wire, WireId, WireKind,
 };
 use dove_flow::ports::{self, Port, PortDir, PortType};
 
@@ -22,24 +24,29 @@ use crate::viewport_math;
 
 pub type Pos = [f32; 2];
 
-pub const NODE_W: f32 = 168.;
-/// A Swarm card (flock-flow-swarms-live.png).
-pub const SWARM_W: f32 = 248.;
-pub const HEADER_H: f32 = 34.;
-pub const ROW_H: f32 = 21.;
-/// A body line holding the mono model chip.
-pub const CHIP_ROW_H: f32 = 22.;
-pub const BODY_PAD: f32 = 6.;
-pub const PORT_R: f32 = 4.5;
-/// Half the diagonal of a can-talk diamond.
-pub const DIAMOND: f32 = 7.;
-/// The exec triangle: its length along the wire and its half height.
-pub const TRIANGLE_LEN: f32 = 9.;
-pub const TRIANGLE_HALF: f32 = 5.5;
-pub const GRID: f32 = 24.;
+pub const HEAD_H: f32 = 30.;
+pub const ROW_H: f32 = 22.;
+/// The pin block's padding above its first row and below its last.
+pub const PINS_TOP: f32 = 4.;
+pub const PINS_BOTTOM: f32 = 2.;
+/// A pin's centre from the card's side.
+pub const PIN_INSET: f32 = 12.;
+/// The label's start from the card's side (pin, then a 5px gap).
+pub const LABEL_INSET: f32 = 24.;
+pub const HELPER_H: f32 = 22.;
+/// The body's padding (top, sides, bottom) and the gap between its lines.
+pub const BODY_TOP: f32 = 4.;
+pub const BODY_X: f32 = 8.;
+pub const BODY_BOTTOM: f32 = 8.;
+pub const BODY_GAP: f32 = 5.;
+pub const RADIUS: f32 = 9.;
+/// A data dot's and a ring's diameter; the exec triangle's size.
+pub const DOT: f32 = 9.;
+pub const EXEC_W: f32 = 10.;
+pub const EXEC_H: f32 = 14.;
+pub const GRID: f32 = 40.;
 /// Every this many grid lines is a stronger one.
 pub const GRID_MAJOR: i32 = 5;
-pub const RADIUS: f32 = 10.;
 /// Moves snap to this; Alt turns it off.
 pub const SNAP: f32 = 8.;
 
@@ -47,25 +54,28 @@ pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 2.;
 /// The stops Ctrl+= / Ctrl+- and the zoom control step through.
 pub const ZOOM_STEPS: [f32; 10] = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1., 1.25, 1.5, 2.];
-/// Below this a card draws its header and ports only; below the second, only its header bar.
+/// Below this a card draws its head and pins only; below the second, only its head.
 pub const LOD_PORTS: f32 = 0.3;
 pub const LOD_HEADER: f32 = 0.2;
 
-/// A port is hit within this many screen px of its anchor; a wire within this.
+/// A pin is hit within this many screen px of its centre; a wire within this.
 pub const PORT_HIT: f32 = 9.;
 pub const WIRE_HIT: f32 = 6.;
 /// Segments a wire is sampled in for hit tests.
 pub const WIRE_SAMPLES: usize = 24;
+/// A reroute dot's radius and how near a press must be to grab it.
+pub const DOT_R: f32 = 5.;
+pub const DOT_HIT: f32 = 8.;
 
 /// How the space around a fitted graph is kept, in screen px.
 pub const FIT_MARGIN: f32 = 48.;
 
-/// The retry arc: how far above the higher of its two nodes it runs, and
-/// its corners' radius.
-pub const RETRY_RISE: f32 = 44.;
-pub const RETRY_RADIUS: f32 = 22.;
-/// How far a retry arc runs out sideways from its two ports.
-pub const RETRY_OUT: f32 = 22.;
+/// A wire going back (or down past its node) runs out this far from its
+/// pins before it turns, and rounds its corners this much.
+pub const ROUTE_OUT: f32 = 16.;
+pub const ROUTE_RADIUS: f32 = 12.;
+/// A loop runs this far above the higher of its two nodes.
+pub const LOOP_RISE: f32 = 34.;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -100,10 +110,19 @@ impl Rect {
         self.x <= other.right() && other.x <= self.right() && self.y <= other.bottom() && other.y <= self.bottom()
     }
 
+    /// `other` lies wholly inside.
+    pub fn encloses(&self, other: &Rect) -> bool {
+        other.x >= self.x && other.y >= self.y && other.right() <= self.right() && other.bottom() <= self.bottom()
+    }
+
     pub fn union(&self, other: &Rect) -> Rect {
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
         Rect { x, y, w: self.right().max(other.right()) - x, h: self.bottom().max(other.bottom()) - y }
+    }
+
+    pub fn inflate(&self, by: f32) -> Rect {
+        Rect { x: self.x - by, y: self.y - by, w: self.w + 2. * by, h: self.h + 2. * by }
     }
 }
 
@@ -176,9 +195,9 @@ impl Viewport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lod {
     Full,
-    /// Header and ports, no body text.
+    /// Head and pins, no body text.
     Ports,
-    /// Only the coloured header bar.
+    /// Only the coloured head.
     Header,
 }
 
@@ -197,133 +216,30 @@ pub fn snap(p: Pos) -> Pos {
     [(p[0] / SNAP).round() * SNAP, (p[1] / SNAP).round() * SNAP]
 }
 
-// Cards.
+// Words.
 
-/// The palette group a kind belongs to: its header tint and glyph colour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Group {
-    Agent,
-    Control,
-    Tool,
-    Trigger,
-    Output,
-}
-
-pub fn group(kind: &NodeKind) -> Group {
-    match kind {
-        NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => Group::Agent,
-        NodeKind::SwarmInput | NodeKind::SwarmOutput { .. } => Group::Trigger,
-        // Checks that answer yes or no read as flow control (the design's
-        // "Tests pass?" card); commands that just run are tools.
-        NodeKind::Branch { .. }
-        | NodeKind::Parallel { .. }
-        | NodeKind::WaitForAll { .. }
-        | NodeKind::LoopUntil { .. }
-        | NodeKind::AskMeFirst { .. }
-        | NodeKind::RunTests { .. }
-        | NodeKind::Build { .. } => Group::Control,
-        NodeKind::RunCommand { .. } | NodeKind::Commit { .. } | NodeKind::McpTool { .. } => Group::Tool,
-        NodeKind::OnPrompt | NodeKind::OnPrComment { .. } | NodeKind::OnFileSave { .. } | NodeKind::OnSchedule { .. } => {
-            Group::Trigger
-        }
-        NodeKind::ReportToYou(_) => Group::Output,
-    }
-}
-
-/// One line of a card's body.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Line {
-    /// The mono model chip ("claude-opus-5-5").
-    Chip(String),
-    /// Secondary text ("high · plans the work").
-    Muted(String),
-    /// Mono text ("ctest", "*.rs").
-    Mono(String),
-    /// Faint mono ("ida · terminal").
-    Dim(String),
-    /// A hint at the card's foot ("Double-click to open").
-    Hint(String),
-    /// The live view's progress bar (done of total).
-    Progress(u32, u32),
-}
-
-/// The progress bar's row.
-pub const PROGRESS_ROW_H: f32 = 12.;
-
-impl Line {
-    pub fn height(&self) -> f32 {
-        match self {
-            Line::Chip(_) => CHIP_ROW_H,
-            Line::Progress(..) => PROGRESS_ROW_H,
-            _ => ROW_H,
-        }
-    }
-}
-
-/// Which way a port faces on its card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Right,
-    /// A can-talk diamond: top and bottom centre.
-    Talk,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PortSlot {
-    pub port: Port,
-    pub side: Side,
-    /// From the card's top left; for a talk port, the top diamond.
-    pub at: Pos,
-}
-
-/// A laid-out card: its size, body lines, port rows (indexes into `ports`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Card {
-    pub size: [f32; 2],
-    pub title: String,
-    pub lines: Vec<Line>,
-    pub rows: Vec<[Option<usize>; 2]>,
-    pub ports: Vec<PortSlot>,
-}
-
-impl Card {
-    pub fn port(&self, id: &PortId) -> Option<&PortSlot> {
-        self.ports.iter().find(|slot| &slot.port.id == id)
-    }
-
-    /// Where a wire meets `id`: on the card edge for a row port; for a
-    /// talk port the top or bottom diamond, whichever faces `toward`.
-    pub fn anchor(&self, origin: Pos, id: &PortId, toward: Option<Pos>) -> Option<Pos> {
-        let slot = self.port(id)?;
-        let top = [origin[0] + slot.at[0], origin[1] + slot.at[1]];
-        if slot.side != Side::Talk {
-            return Some(top);
-        }
-        let bottom = [top[0], origin[1] + self.size[1]];
-        Some(match toward {
-            Some(other) if other[1] > origin[1] + self.size[1] / 2. => bottom,
-            _ => top,
-        })
-    }
-}
-
-/// The model as a card shows it: the id without its provider and effort
-/// suffix ("claude-opus-5-5"), a role selector as is, blank as the parent's.
+/// The model as a card shows it when the catalogue doesn't know it: the id
+/// without its provider and effort suffix ("claude-opus-5-5"), a role
+/// selector as is, blank as the flow's.
 pub fn model_label(selector: &str) -> String {
     let selector = selector.trim();
     if selector.is_empty() {
-        return "parent's model".to_owned();
+        return "The task's model".to_owned();
     }
     let first = selector.split(',').next().unwrap_or(selector);
-    let without_effort = match first.rsplit_once(':') {
-        Some((head, tail)) if effort_from(tail).is_some() || tail == "off" || tail == "minimal" => head,
-        _ => first,
-    };
-    if without_effort.starts_with('@') {
-        return without_effort.to_owned();
+    let without_effort = strip_effort(first);
+    if let Some(role) = without_effort.strip_prefix('@') {
+        return format!("{}'s model", title_case(role));
     }
     without_effort.rsplit_once('/').map_or(without_effort, |(_, id)| id).to_owned()
+}
+
+/// A selector without its `:effort` suffix.
+pub fn strip_effort(selector: &str) -> &str {
+    match selector.rsplit_once(':') {
+        Some((head, tail)) if effort_from(tail).is_some() || tail == "off" || tail == "minimal" => head,
+        _ => selector,
+    }
 }
 
 pub fn effort_from(word: &str) -> Option<Effort> {
@@ -337,53 +253,62 @@ pub fn effort_from(word: &str) -> Option<Effort> {
     })
 }
 
-pub fn effort_word(effort: Effort) -> &'static str {
-    match effort {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::XHigh => "xhigh",
-        Effort::Max => "max",
-    }
-}
-
 /// An agent's effort as set, else its selector's suffix.
 pub fn agent_effort(agent: &dove_flow::model::AgentNode) -> Option<Effort> {
     agent.effort.or_else(|| agent.model.rsplit_once(':').and_then(|(_, suffix)| effort_from(suffix)))
 }
 
-fn lower_first(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_lowercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// The builtin grants' names as cards and chips write them.
-pub fn builtin_word(builtin: dove_flow::model::Builtin) -> &'static str {
-    use dove_flow::model::Builtin::*;
+/// The built-in grants as the node's chips write them.
+pub fn builtin_word(builtin: Builtin) -> &'static str {
     match builtin {
-        Terminal => "terminal",
-        EditFiles => "edit files",
-        Debugger => "debugger",
-        Browser => "browser",
-        Computer => "computer",
-        Web => "web",
+        Builtin::Terminal => "Terminal",
+        Builtin::EditFiles => "Edit files",
+        Builtin::Debugger => "Debugger",
+        Builtin::Browser => "Browser",
+        Builtin::Computer => "Computer",
+        Builtin::Web => "Web",
     }
 }
 
-/// "ida · terminal · web": MCP servers, then built-ins.
-pub fn tools_line(agent: &dove_flow::model::AgentNode) -> Option<String> {
-    let mut words: Vec<String> = match &agent.tools.mcp {
-        McpGrants::All => vec!["all mcp".to_owned()],
-        McpGrants::Some(servers) => servers.keys().map(|server| server.to_lowercase()).collect(),
-    };
-    words.extend(agent.tools.builtin.iter().map(|builtin| builtin_word(*builtin).to_owned()));
-    if words.is_empty() {
-        return agent.definition.as_ref().map(|definition| format!("based on {definition}"));
+/// One chip in a node's tools row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolChip {
+    /// An MCP server and how many of its tools ("IDA · 3"; `None`: all).
+    Server(String, Option<usize>),
+    Builtin(Builtin),
+    /// Inside a team, a member another member can ask ("can ask Analyst",
+    /// 141904): a chip, not a wire.
+    Asks(String),
+}
+
+impl ToolChip {
+    pub fn label(&self) -> String {
+        match self {
+            ToolChip::Server(server, Some(count)) => format!("{} · {count}", title_case(server)),
+            ToolChip::Server(server, None) => title_case(server),
+            ToolChip::Builtin(builtin) => builtin_word(*builtin).to_owned(),
+            ToolChip::Asks(name) => format!("can ask {name}"),
+        }
     }
-    Some(words.join(" · "))
+}
+
+/// An agent's tools as chips: MCP servers first, then built-ins.
+pub fn tool_chips(agent: &dove_flow::model::AgentNode) -> Vec<ToolChip> {
+    let mut chips: Vec<ToolChip> = match &agent.tools.mcp {
+        McpGrants::All => vec![ToolChip::Server("all MCP".to_owned(), None)],
+        McpGrants::Some(servers) => servers
+            .iter()
+            .map(|(server, grant)| {
+                let count = match grant {
+                    dove_flow::model::McpGrant::All => None,
+                    dove_flow::model::McpGrant::Only(tools) => Some(tools.len()),
+                };
+                ToolChip::Server(server.clone(), count)
+            })
+            .collect(),
+    };
+    chips.extend(agent.tools.builtin.iter().map(|builtin| ToolChip::Builtin(*builtin)));
+    chips
 }
 
 pub fn condition_text(condition: &Condition) -> String {
@@ -394,45 +319,123 @@ pub fn condition_text(condition: &Condition) -> String {
             let value = equals.as_str().map_or_else(|| equals.to_string(), str::to_owned);
             format!("{path} = {value}")
         }
-        Condition::Judge { question } => question.clone(),
+        Condition::Judge { question, .. } => question.clone(),
     }
 }
 
 pub fn schedule_text(schedule: &Schedule) -> String {
     match schedule {
-        Schedule::EveryMinutes { minutes } if *minutes == 60 => "every hour".to_owned(),
-        Schedule::EveryMinutes { minutes } => format!("every {minutes} min"),
-        Schedule::Daily { at } => format!("daily at {at}"),
-        Schedule::Weekdays { at } => format!("weekdays at {at}"),
+        Schedule::EveryMinutes { minutes } if *minutes == 60 => "Every hour".to_owned(),
+        Schedule::EveryMinutes { minutes } => format!("Every {minutes} min"),
+        Schedule::Daily { at } => format!("Every day at {at}"),
+        Schedule::Weekdays { at } => format!("Weekdays at {at}"),
     }
 }
 
 pub fn pr_filter_text(filter: &PrCommentFilter) -> String {
     match filter {
-        PrCommentFilter::Mentions => "comments that mention @flock".to_owned(),
-        PrCommentFilter::Any => "every review comment".to_owned(),
-        PrCommentFilter::Label { label } => format!("PRs labelled {label}"),
+        PrCommentFilter::Mentions => "Comments that mention @dove".to_owned(),
+        PrCommentFilter::Any => "Every review comment".to_owned(),
+        PrCommentFilter::Label { label } => format!("Pull requests labelled {label}"),
     }
 }
 
-/// The title a card's header shows.
-pub fn title(flow_swarms: &BTreeMap<SwarmId, Swarm>, kind: &NodeKind) -> String {
+/// `slack` → `Slack`, `github` → `GitHub`, `ida` → `IDA`.
+pub fn title_case(server: &str) -> String {
+    match server.to_lowercase().as_str() {
+        "github" => "GitHub".to_owned(),
+        "gitlab" => "GitLab".to_owned(),
+        "ida" => "IDA".to_owned(),
+        "mcp" => "MCP".to_owned(),
+        _ => {
+            let mut chars = server.chars();
+            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+        }
+    }
+}
+
+/// The name a node shows: its agent's role, its tool's title, a check's
+/// title, else its kind's name in the design's words.
+pub fn title(swarms: &BTreeMap<SwarmId, Swarm>, kind: &NodeKind) -> String {
     match kind {
         NodeKind::Agent(agent) | NodeKind::TeamLead(agent) if !agent.role.trim().is_empty() => agent.role.clone(),
-        NodeKind::Swarm { swarm } => flow_swarms.get(swarm).map_or_else(|| "Swarm".to_owned(), |swarm| swarm.name.clone()),
+        NodeKind::Swarm { swarm } => swarms.get(swarm).map_or_else(|| "Team".to_owned(), |swarm| swarm.name.clone()),
         NodeKind::RunCommand { title, .. }
         | NodeKind::RunTests { title, .. }
         | NodeKind::Build { title, .. }
         | NodeKind::McpTool { title, .. }
-            if !title.trim().is_empty() =>
+        | NodeKind::OpenPullRequest { title, .. }
+            if !title.trim().is_empty() && !matches!(kind, NodeKind::OpenPullRequest { .. }) =>
         {
             title.clone()
         }
-        kind => super::edit::kind_name(kind).to_owned(),
+        kind => kind_name(kind).to_owned(),
     }
 }
 
-/// A swarm's lead: the first agent its input hands work (or runs) to.
+/// The name a node shows on the canvas: its own name, else [`title`].
+pub fn node_title(swarms: &BTreeMap<SwarmId, Swarm>, node: &Node) -> String {
+    if node.name.trim().is_empty() { title(swarms, &node.kind) } else { node.name.trim().to_owned() }
+}
+
+/// A kind's name, as "Add a node" lists it.
+pub fn kind_name(kind: &NodeKind) -> &'static str {
+    match kind {
+        NodeKind::Agent(_) => "Agent",
+        NodeKind::TeamLead(_) => "Lead",
+        NodeKind::Swarm { .. } => "Team",
+        NodeKind::SwarmInput => "From the flow",
+        NodeKind::SwarmOutput { .. } => "Back to the flow",
+        NodeKind::Branch { .. } => "Check",
+        NodeKind::Parallel { .. } => "At the same time",
+        NodeKind::WaitForAll { .. } => "Wait for all",
+        NodeKind::LoopUntil { .. } => "Loop until",
+        NodeKind::AskMeFirst { .. } => "Ask me",
+        NodeKind::RunCommand { .. } => "Command",
+        NodeKind::RunTests { .. } => "Run tests",
+        NodeKind::Build { .. } => "Build",
+        NodeKind::Commit { .. } => "Commit",
+        NodeKind::OpenPullRequest { .. } => "Open a pull request",
+        NodeKind::McpTool { .. } => "MCP tool",
+        NodeKind::OnPrompt => "On task",
+        NodeKind::OnPrComment { .. } => "On PR comment",
+        NodeKind::OnFileSave { .. } => "On file save",
+        NodeKind::OnSchedule { .. } => "On schedule",
+        NodeKind::OnMerge { .. } => "On merge",
+        NodeKind::OnIssue { .. } => "On issue",
+        NodeKind::OnPullRequest { .. } => "On PR",
+        NodeKind::ReportToYou(_) => "Report to you",
+    }
+}
+
+/// The colour a node wears: its own, else its kind's (agents teal, checks
+/// orange, tools grey, triggers green, Report yellow, teams blue).
+pub fn node_color(node: &Node) -> NodeColor {
+    node.color.unwrap_or(match &node.kind {
+        NodeKind::Agent(_) => NodeColor::Teal,
+        NodeKind::TeamLead(_) | NodeKind::Swarm { .. } => NodeColor::Blue,
+        NodeKind::Branch { .. } | NodeKind::LoopUntil { .. } => NodeColor::Orange,
+        NodeKind::AskMeFirst { .. } | NodeKind::ReportToYou(_) | NodeKind::SwarmOutput { .. } => NodeColor::Yellow,
+        NodeKind::OpenPullRequest { .. } => NodeColor::Yellow,
+        NodeKind::OnPrompt
+        | NodeKind::OnPrComment { .. }
+        | NodeKind::OnFileSave { .. }
+        | NodeKind::OnSchedule { .. }
+        | NodeKind::OnMerge { .. }
+        | NodeKind::OnPullRequest { .. }
+        | NodeKind::OnIssue { .. }
+        | NodeKind::SwarmInput => NodeColor::Green,
+        NodeKind::Parallel { .. }
+        | NodeKind::WaitForAll { .. }
+        | NodeKind::RunCommand { .. }
+        | NodeKind::RunTests { .. }
+        | NodeKind::Build { .. }
+        | NodeKind::Commit { .. }
+        | NodeKind::McpTool { .. } => NodeColor::Grey,
+    })
+}
+
+/// A team's lead: the first agent its input hands work (or runs) to.
 pub fn swarm_lead(swarm: &Swarm) -> Option<&Node> {
     let input = swarm.graph.nodes.iter().find(|node| matches!(node.kind, NodeKind::SwarmInput))?;
     let target = swarm
@@ -444,279 +447,814 @@ pub fn swarm_lead(swarm: &Swarm) -> Option<&Node> {
     swarm.graph.node(&target.to.node)
 }
 
-fn body_lines(swarms: &BTreeMap<SwarmId, Swarm>, kind: &NodeKind) -> Vec<Line> {
-    match kind {
-        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
-            let mut lines = vec![Line::Chip(model_label(&agent.model))];
-            let purpose = lower_first(agent.purpose.trim());
-            let effort = agent_effort(agent).map(effort_word);
-            let muted = match (effort, purpose.is_empty()) {
-                (Some(effort), false) => format!("{effort} · {purpose}"),
-                (Some(effort), true) => effort.to_owned(),
-                (None, false) => purpose,
-                (None, true) => "no purpose yet".to_owned(),
-            };
-            lines.push(Line::Muted(muted));
-            if let Some(tools) = tools_line(agent) {
-                lines.push(Line::Dim(tools));
-            }
-            lines
+/// A team's members (every agent but its lead), in order.
+pub fn swarm_members(swarm: &Swarm) -> Vec<&Node> {
+    let lead = swarm_lead(swarm).map(|lead| lead.id.clone());
+    swarm.graph.nodes.iter().filter(|node| node.kind.agent().is_some() && Some(&node.id) != lead.as_ref()).collect()
+}
+
+/// Between two members' cards in a team's row (141904).
+pub const MEMBER_GAP: f32 = 30.;
+
+/// Inside a team with a Lead, the dashed "Add a member" card (141904):
+/// right of the members' row, as tall as its tallest card (below the Lead
+/// while it has none). `rect` gives a node's card on the canvas.
+pub fn member_slot(graph: &Graph, rect: impl Fn(&Node) -> Rect) -> Option<Rect> {
+    let lead = graph.nodes.iter().find(|node| matches!(node.kind, NodeKind::TeamLead(_)))?;
+    let members: Vec<Rect> = graph.nodes.iter().filter(|node| matches!(node.kind, NodeKind::Agent(_))).map(&rect).collect();
+    let w = 195.;
+    if members.is_empty() {
+        let lead = rect(lead);
+        return Some(Rect { x: lead.x - 188., y: lead.bottom() + 168., w, h: 147. });
+    }
+    let y = members.iter().map(|member| member.y).fold(f32::MAX, f32::min);
+    let h = members.iter().map(|member| member.h).fold(0., f32::max).max(120.);
+    // Right of everything in the members' row (a check collapsed in with
+    // them too), so the card never covers one.
+    let x = graph
+        .nodes
+        .iter()
+        .filter(|node| !matches!(node.kind, NodeKind::TeamLead(_) | NodeKind::SwarmInput | NodeKind::SwarmOutput { .. }))
+        .map(&rect)
+        .filter(|card| card.y < y + h && card.bottom() > y)
+        .map(|card| card.right())
+        .fold(f32::MIN, f32::max)
+        + MEMBER_GAP;
+    Some(Rect { x, y, w, h })
+}
+
+// Wires.
+
+/// How a wire looks: its colour and dash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireLook {
+    /// Runs next (light).
+    Then,
+    /// A check's yes (green) or no (red).
+    Yes,
+    No,
+    /// Data of a type (its pin's colour).
+    Data(PinType),
+    /// "Can ask": dashed grey between the footers.
+    Ask,
+}
+
+/// Whether a wire is a "can ask" one: an agent's `hands` into another's
+/// `task`, or can talk.
+pub fn is_ask(wire: &Wire) -> bool {
+    match wire.kind {
+        WireKind::HandsWorkTo => wire.from.port.as_str() == "hands",
+        WireKind::CanTalk => true,
+        _ => false,
+    }
+}
+
+/// Inside a team, a "can ask" between two members (not the Lead's): drawn
+/// as the asker's "can ask Analyst" chip instead of a wire (141904).
+pub fn member_ask(graph: &Graph, wire: &Wire) -> bool {
+    let lead = |id: &NodeId| graph.node(id).is_some_and(|node| matches!(node.kind, NodeKind::TeamLead(_)));
+    is_ask(wire) && graph.nodes.iter().any(|node| matches!(node.kind, NodeKind::TeamLead(_))) && !lead(&wire.from.node) && !lead(&wire.to.node)
+}
+
+/// What `wire` in `graph` looks like.
+pub fn wire_look(graph: &Graph, swarms: &BTreeMap<SwarmId, Swarm>, wire: &Wire) -> WireLook {
+    if is_ask(wire) {
+        return WireLook::Ask;
+    }
+    let from = graph.node(&wire.from.node);
+    match wire.kind {
+        WireKind::RunsNext => match (from.map(|node| &node.kind), wire.from.port.as_str()) {
+            (Some(NodeKind::Branch { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. }), "yes") => WireLook::Yes,
+            (Some(NodeKind::Branch { .. } | NodeKind::RunTests { .. } | NodeKind::Build { .. }), "no") => WireLook::No,
+            (_, "failed" | "declined" | "gaveUp") => WireLook::No,
+            _ => WireLook::Then,
+        },
+        _ => WireLook::Data(source_pin(from, swarms, &wire.from.port)),
+    }
+}
+
+/// The type of what an output gives.
+pub fn source_pin(node: Option<&Node>, swarms: &BTreeMap<SwarmId, Swarm>, port: &PortId) -> PinType {
+    node.and_then(|node| ports::find(&node.kind, swarms, port)).and_then(|port| port.pin).unwrap_or(match node.map(|node| &node.kind) {
+        Some(NodeKind::WaitForAll { .. }) => PinType::List,
+        _ => PinType::Text,
+    })
+}
+
+// Cards.
+
+/// How a pin is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+    /// The play triangle of then / yes / no.
+    Exec,
+    /// A filled dot in its type's colour.
+    Dot(PinType),
+    /// An open ring: an input that takes any type ("+ input").
+    Ring(PinType),
+    /// The reply arrow of "can ask" / "can be asked".
+    Ask,
+}
+
+/// Which side of a card a pin sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    /// The "can ask" footer (or, inside a team, the header's "the Lead can ask").
+    Helper,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PortSlot {
+    pub port: Port,
+    pub side: Side,
+    /// The pin's centre, from the card's top left.
+    pub at: Pos,
+    /// A data input's row for one wire plugged into it.
+    pub wire: Option<WireId>,
+    pub label: String,
+    pub pin: Pin,
+}
+
+impl PortSlot {
+    pub fn port_ref(&self, node: &dove_flow::model::NodeId) -> PortRef {
+        PortRef { node: node.clone(), port: self.port.id.clone() }
+    }
+}
+
+/// One line of a card's body.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Line {
+    /// The model select (its selector; the canvas names it).
+    Model(String),
+    /// "Lead" then the model select (a team node).
+    Lead(String),
+    /// The tools row.
+    Tools(Vec<ToolChip>),
+    /// The members row of a team node (their names and colours).
+    Members(Vec<(String, NodeColor)>),
+    /// Muted text, one line ("When you pick this flow", "no tools").
+    Muted(String),
+    /// A purpose, wrapped (members inside a team, the lead).
+    Text(String),
+    /// A check's quoted question, wrapped.
+    Quote(String),
+    /// A command in its mono field.
+    Mono(String),
+    /// A faint hint ("Double-click to open").
+    Hint(String),
+    /// What's wrong, in red under the head, with its Fix.
+    Problem(String),
+    /// Turned off for a missing MCP server: why, in yellow, then Install
+    /// and the server to use instead ("IDA").
+    TurnedOff { text: String, instead: Option<String> },
+}
+
+/// Approximate widths at 100 % (Inter); cards never measure text.
+const CHAR_10: f32 = 5.6;
+const CHAR_11: f32 = 6.1;
+const TITLE_CHAR: f32 = 7.1;
+
+/// Lines `text` wraps to in `width` px at about `char_w` a character.
+pub fn wrap_lines(text: &str, width: f32, char_w: f32) -> usize {
+    let per_line = (width / char_w).floor().max(1.) as usize;
+    let mut lines = 1;
+    let mut used = 0;
+    for word in text.split_whitespace() {
+        let len = word.chars().count();
+        if used == 0 {
+            used = len;
+        } else if used + 1 + len <= per_line {
+            used += 1 + len;
+        } else {
+            lines += 1;
+            used = len;
         }
-        NodeKind::Swarm { swarm } => {
-            let Some(def) = swarms.get(swarm) else { return vec![Line::Muted("missing swarm".to_owned())] };
-            let lead = swarm_lead(def);
-            let mut chip = vec!["lead".to_owned()];
-            if let Some(agent) = lead.and_then(|lead| lead.kind.agent()) {
-                chip.push(model_label(&agent.model));
-                if let Some(effort) = agent_effort(agent) {
-                    chip.push(effort_word(effort).to_owned());
+        while used > per_line {
+            lines += 1;
+            used -= per_line;
+        }
+    }
+    lines
+}
+
+impl Line {
+    /// Its height in a body `inner` px wide.
+    pub fn height(&self, inner: f32) -> f32 {
+        match self {
+            Line::Model(_) | Line::Lead(_) | Line::Tools(_) => 21.,
+            Line::Members(_) => 17.,
+            Line::Mono(_) => 20.,
+            Line::Muted(_) | Line::Hint(_) => 13.,
+            Line::Text(text) => 15. * wrap_lines(text, inner, CHAR_11) as f32,
+            Line::Quote(text) => 14. * wrap_lines(text, inner, CHAR_10).min(3) as f32,
+            Line::Problem(text) => 12. + 15. * wrap_lines(text, inner - 26., CHAR_11) as f32,
+            // The yellow note, then Install and "Use X instead".
+            Line::TurnedOff { text, .. } => 12. + 15. * wrap_lines(text, inner - 32., CHAR_11) as f32 + BODY_GAP + 23.,
+        }
+    }
+}
+
+/// The footer: "can ask", "can be asked", or a member's "the Lead can ask"
+/// above its head.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Helper {
+    pub label: String,
+    pub top: bool,
+}
+
+/// A laid-out card.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub size: [f32; 2],
+    pub title: String,
+    /// Muted words after the title ("yes / no", "team").
+    pub tag: Option<String>,
+    pub color: NodeColor,
+    /// Pin rows: the left and right slots (indexes into `ports`).
+    pub rows: Vec<[Option<usize>; 2]>,
+    pub lines: Vec<Line>,
+    pub helper: Option<Helper>,
+    pub ports: Vec<PortSlot>,
+}
+
+impl Card {
+    /// The top of the pin block.
+    pub fn pins_top(&self) -> f32 {
+        let above = if self.helper.as_ref().is_some_and(|helper| helper.top) { HELPER_H } else { 0. };
+        above + HEAD_H + 1.
+    }
+
+    /// The top of the body.
+    pub fn body_top(&self) -> f32 {
+        let pins = if self.rows.is_empty() { 0. } else { PINS_TOP + ROW_H * self.rows.len() as f32 + PINS_BOTTOM };
+        self.pins_top() + pins
+    }
+
+    /// The slot a wire's end meets: a data input's own row for `wire`, the
+    /// footer for "can ask" wires, else the port's row.
+    pub fn slot_for(&self, end: &PortId, wire: Option<&Wire>) -> Option<&PortSlot> {
+        if let Some(wire) = wire {
+            if is_ask(wire)
+                && let Some(slot) = self.ports.iter().find(|slot| slot.side == Side::Helper)
+            {
+                return Some(slot);
+            }
+            if let Some(slot) = self.ports.iter().find(|slot| slot.wire.as_ref() == Some(&wire.id)) {
+                return Some(slot);
+            }
+        }
+        self.ports.iter().find(|slot| &slot.port.id == end && slot.wire.is_none() && slot.side != Side::Helper)
+            .or_else(|| self.ports.iter().find(|slot| &slot.port.id == end))
+    }
+
+    /// Where a wire's end meets the card, in world units.
+    pub fn anchor(&self, origin: Pos, end: &PortId, wire: Option<&Wire>) -> Option<Pos> {
+        let slot = self.slot_for(end, wire)?;
+        Some([origin[0] + slot.at[0], origin[1] + slot.at[1]])
+    }
+}
+
+/// What laying out a card needs beside the node.
+pub struct CardCx<'a> {
+    pub flow: &'a Flow,
+    /// The graph the node is in.
+    pub graph: &'a Graph,
+    /// Inside a team: members say what they do and the lead's asks meet them on top.
+    pub in_team: bool,
+    /// Hovered, selected, or a wire is being dragged: "+ input" and "can ask" show.
+    pub reveal: bool,
+    /// A wire is being dragged: an agent's unwired request is offered too.
+    pub connecting: bool,
+    /// A wire lifted off by a drag: left out.
+    pub lifted: Option<&'a WireId>,
+}
+
+/// A card's width by kind (the design's numbers).
+pub fn node_width(kind: &NodeKind, in_team: bool) -> f32 {
+    match kind {
+        _ if kind.is_trigger() => 150.,
+        NodeKind::Agent(_) if in_team => 220.,
+        NodeKind::Agent(_) => 190.,
+        NodeKind::TeamLead(_) => 230.,
+        NodeKind::Swarm { .. } => 220.,
+        NodeKind::SwarmInput => 160.,
+        NodeKind::SwarmOutput { .. } => 180.,
+        NodeKind::Branch { .. } if in_team => 180.,
+        _ => 170.,
+    }
+}
+
+/// The label a data input row shows for a wire: what the wire carries
+/// (the source's output name), with the source's last word when two rows
+/// would read the same ("answer A", "answer B").
+pub fn input_labels(flow: &Flow, graph: &Graph, wires: &[&Wire]) -> Vec<String> {
+    let base: Vec<String> = wires
+        .iter()
+        .map(|wire| {
+            let from = graph.node(&wire.from.node);
+            match from.and_then(|node| ports::find(&node.kind, &flow.swarms, &wire.from.port)) {
+                Some(port) if port.ty == PortType::Work => "request".to_owned(),
+                Some(port) => port.label,
+                None => wire.from.port.as_str().to_owned(),
+            }
+        })
+        .collect();
+    base.iter()
+        .zip(wires)
+        .map(|(label, wire)| {
+            if base.iter().filter(|other| *other == label).count() < 2 {
+                return label.clone();
+            }
+            let source = graph.node(&wire.from.node).map(|node| node_title(&flow.swarms, node)).unwrap_or_default();
+            let last = source.split_whitespace().last().unwrap_or("").to_owned();
+            format!("{label} {last}")
+        })
+        .collect()
+}
+
+/// The label a port's row shows: exec inputs none, a trigger's or an
+/// agent's task "request", a check's value "question".
+pub fn port_label(kind: &NodeKind, port: &Port) -> String {
+    match (port.ty, port.dir, port.id.as_str()) {
+        (PortType::Exec, PortDir::In, _) => String::new(),
+        // A Lead goes on when the team is done, as anything does: "then".
+        (PortType::Exec, PortDir::Out, "then") if matches!(kind, NodeKind::TeamLead(_)) => "then".to_owned(),
+        (PortType::Work | PortType::Task, ..) => "request".to_owned(),
+        (_, _, "value") if matches!(kind, NodeKind::Branch { .. }) => "question".to_owned(),
+        (_, _, "context") if matches!(kind, NodeKind::AskMeFirst { .. }) => "show".to_owned(),
+        _ => port.label.clone(),
+    }
+}
+
+fn pin_of(port: &Port) -> Pin {
+    match port.ty {
+        PortType::Exec => Pin::Exec,
+        PortType::Work | PortType::Task => Pin::Dot(PinType::Text),
+        PortType::Delegate | PortType::Talk => Pin::Ask,
+        PortType::Data => Pin::Dot(port.pin.unwrap_or(PinType::Text)),
+    }
+}
+
+/// Whether a card shows `port` (not counting data inputs, which get a row per wire).
+fn shows(kind: &NodeKind, port: &Port, wired: bool, cx: &CardCx) -> bool {
+    let reveal = cx.reveal;
+    let id = port.id.as_str();
+    match (kind, port.ty) {
+        // Agents and teams: start and then always; the request while wired
+        // (or offered to a dragged wire); the result always (it is what the node gives).
+        (NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. }, PortType::Exec) => true,
+        (NodeKind::Agent(_) | NodeKind::TeamLead(_), PortType::Data) if id == "result" => true,
+        (NodeKind::Agent(_) | NodeKind::TeamLead(_) | NodeKind::Swarm { .. }, PortType::Task) => wired || cx.connecting,
+        (_, PortType::Delegate | PortType::Talk) => false,
+        // Run tests and Build: then and passed the design's way; yes / no
+        // only for flows wired the old way.
+        (NodeKind::RunTests { .. } | NodeKind::Build { .. }, _) if matches!(id, "then" | "passed") => true,
+        (NodeKind::RunTests { .. } | NodeKind::Build { .. }, _) if matches!(id, "yes" | "no") => wired,
+        (NodeKind::Branch { .. }, _) if id == "value" => true,
+        // Optional outputs show on a hovered card (to drag from them, so
+        // also while that drag runs); optional inputs only to a wire being dragged.
+        _ => !port.optional || wired || if port.dir == PortDir::In { cx.connecting } else { reveal },
+    }
+}
+
+/// Lay out `node`'s card.
+pub fn card(cx: &CardCx, node: &Node) -> Card {
+    let kind = &node.kind;
+    let flow = cx.flow;
+    let graph = cx.graph;
+    let width = node_width(kind, cx.in_team);
+    let live = |wire: &&Wire| Some(&wire.id) != cx.lifted;
+    let wires_in: Vec<&Wire> = graph.wires.iter().filter(live).filter(|wire| wire.to.node == node.id).collect();
+    let wires_out: Vec<&Wire> = graph.wires.iter().filter(live).filter(|wire| wire.from.node == node.id).collect();
+    let wired = |port: &PortId| {
+        wires_in.iter().any(|wire| &wire.to.port == port && !is_ask(wire)) || wires_out.iter().any(|wire| &wire.from.port == port && !is_ask(wire))
+    };
+
+    let mut lefts: Vec<PortSlot> = Vec::new();
+    let mut rights: Vec<PortSlot> = Vec::new();
+    for port in ports::ports(kind, &flow.swarms) {
+        match port.dir {
+            PortDir::Side => {}
+            PortDir::In if port.ty == PortType::Data && port.multi => {
+                // A row per wire plugged in, then "+ input" while offered.
+                let plugged: Vec<&Wire> = wires_in.iter().copied().filter(|wire| wire.to.port == port.id).collect();
+                let labels = input_labels(flow, graph, &plugged);
+                for (wire, label) in plugged.iter().zip(labels) {
+                    let pin = Pin::Dot(source_pin(graph.node(&wire.from.node), &flow.swarms, &wire.from.port));
+                    lefts.push(PortSlot { port: port.clone(), side: Side::Left, at: [0., 0.], wire: Some(wire.id.clone()), label, pin });
+                }
+                let named = matches!(kind, NodeKind::SwarmOutput { .. });
+                if cx.connecting || (named && plugged.is_empty()) {
+                    let label = if named { port.label.clone() } else { "+ input".to_owned() };
+                    let pin = if named { Pin::Dot(PinType::Text) } else { Pin::Ring(PinType::Text) };
+                    lefts.push(PortSlot { port: port.clone(), side: Side::Left, at: [0., 0.], wire: None, label, pin });
                 }
             }
-            let members: Vec<String> = def
-                .graph
-                .nodes
-                .iter()
-                .filter(|node| Some(&node.id) != lead.map(|lead| &lead.id))
-                .filter_map(|node| match &node.kind {
-                    NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
-                        let role = lower_first(&agent.role);
-                        let plural = if agent.limits.copies > 1 && !role.ends_with('s') { "s" } else { "" };
-                        Some(format!("×{} {role}{plural}", agent.limits.copies))
-                    }
-                    NodeKind::Swarm { swarm } => swarms.get(swarm).map(|inner| lower_first(&inner.name)),
-                    _ => None,
-                })
-                .collect();
-            let mut lines = vec![Line::Chip(chip.join(" · "))];
-            if !members.is_empty() {
-                lines.push(Line::Muted(members.join(" · ")));
+            PortDir::In => {
+                if shows(kind, &port, wired(&port.id), cx) {
+                    let label = port_label(kind, &port);
+                    let pin = match (port.ty, port.pin) {
+                        (PortType::Data, None) => {
+                            let source = wires_in.iter().find(|wire| wire.to.port == port.id);
+                            source.map_or(Pin::Ring(PinType::Text), |wire| {
+                                Pin::Dot(source_pin(graph.node(&wire.from.node), &flow.swarms, &wire.from.port))
+                            })
+                        }
+                        _ => pin_of(&port),
+                    };
+                    lefts.push(PortSlot { port, side: Side::Left, at: [0., 0.], wire: None, label, pin });
+                }
             }
-            lines.push(Line::Hint("Double-click to open".to_owned()));
-            lines
-        }
-        NodeKind::SwarmInput => vec![Line::Muted("the swarm's task".to_owned())],
-        NodeKind::SwarmOutput { .. } => Vec::new(),
-        NodeKind::Branch { condition } => vec![Line::Muted(condition_text(condition))],
-        NodeKind::Parallel { lanes } => {
-            vec![Line::Muted(if *lanes == 2 { "Both at once".to_owned() } else { format!("All {lanes} at once") })]
-        }
-        NodeKind::WaitForAll { inputs } => vec![Line::Muted(format!("Waits for {inputs}"))],
-        NodeKind::LoopUntil { condition, max_rounds } => {
-            vec![Line::Muted(format!("{} · up to {max_rounds}", condition_text(condition)))]
-        }
-        NodeKind::AskMeFirst { question } => {
-            vec![Line::Muted(if question.trim().is_empty() { "Ask before going on".to_owned() } else { question.clone() })]
-        }
-        NodeKind::RunCommand { command, .. } => {
-            vec![Line::Mono(if command.trim().is_empty() { "no command yet".to_owned() } else { command.clone() })]
-        }
-        NodeKind::RunTests { filter, .. } => {
-            vec![Line::Mono(filter.clone().filter(|filter| !filter.trim().is_empty()).unwrap_or_else(|| "all tests".to_owned()))]
-        }
-        NodeKind::Build { check_only, .. } => vec![Line::Mono(if *check_only { "check" } else { "build" }.to_owned())],
-        NodeKind::Commit { message, push } => {
-            let message = match message {
-                CommitMessage::Written => "message by @runner".to_owned(),
-                CommitMessage::Template { text } => text.clone(),
-            };
-            vec![Line::Muted(if *push { format!("{message} · push") } else { message })]
-        }
-        NodeKind::McpTool { server, tool, .. } => {
-            let label = match (server.is_empty(), tool.is_empty()) {
-                (true, _) => "pick a tool".to_owned(),
-                (false, true) => server.clone(),
-                (false, false) => format!("{server} · {tool}"),
-            };
-            vec![Line::Mono(label)]
-        }
-        NodeKind::OnPrompt => vec![Line::Muted("Your message to Flock".to_owned())],
-        NodeKind::OnPrComment { filter } => vec![Line::Muted(pr_filter_text(filter))],
-        NodeKind::OnFileSave { pattern, .. } => {
-            vec![Line::Mono(if pattern.trim().is_empty() { "no pattern yet".to_owned() } else { pattern.clone() })]
-        }
-        NodeKind::OnSchedule { schedule } => vec![Line::Muted(schedule_text(schedule))],
-        NodeKind::ReportToYou(report) => {
-            let destinations: Vec<String> = report
-                .destinations
-                .iter()
-                .filter(|destination| destination.enabled)
-                .map(|destination| {
-                    let server = title_case(&destination.server);
-                    match destination.args.get("channel").and_then(|channel| channel.as_str()) {
-                        Some(channel) => format!("{server} {channel}"),
-                        None => server,
-                    }
-                })
-                .collect();
-            if destinations.is_empty() {
-                vec![Line::Muted("Summary + diff in chat".to_owned())]
-            } else {
-                vec![Line::Muted(format!("Chat · {}", destinations.join(" · ")))]
+            PortDir::Out => {
+                if shows(kind, &port, wired(&port.id), cx) {
+                    let label = port_label(kind, &port);
+                    let pin = pin_of(&port);
+                    rights.push(PortSlot { port, side: Side::Right, at: [0., 0.], wire: None, label, pin });
+                }
             }
         }
     }
-}
 
-/// `slack` → `Slack`, `github` → `GitHub`.
-pub fn title_case(server: &str) -> String {
-    match server.to_lowercase().as_str() {
-        "github" => "GitHub".to_owned(),
-        "gitlab" => "GitLab".to_owned(),
-        "ida" => "IDA".to_owned(),
-        _ => {
-            let mut chars = server.chars();
-            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        }
-    }
-}
+    // The footer: who may ask whom.
+    let is_agent = kind.agent().is_some() || matches!(kind, NodeKind::Swarm { .. });
+    // A member's asks of another member show as chips, not the footer.
+    let wire_ask = |wire: &Wire| is_ask(wire) && !(cx.in_team && member_ask(graph, wire));
+    let asks = wires_out.iter().any(|wire| wire_ask(wire));
+    let led = wires_in.iter().any(|wire| {
+        is_ask(wire) && graph.node(&wire.from.node).is_some_and(|from| matches!(from.kind, NodeKind::TeamLead(_)))
+    });
+    let asked = wires_in.iter().any(|wire| wire_ask(wire)) || wires_out.iter().any(|wire| wire_ask(wire) && wire.ask.as_ref().is_some_and(|ask| ask.both_ways));
+    let helper = if led {
+        Some(Helper { label: "the Lead can ask".to_owned(), top: true })
+    } else if asks {
+        Some(Helper { label: "can ask".to_owned(), top: false })
+    } else if asked {
+        Some(Helper { label: "can be asked".to_owned(), top: false })
+    } else if is_agent && cx.reveal {
+        Some(Helper { label: "can ask".to_owned(), top: false })
+    } else {
+        None
+    };
 
-/// Outputs in the order a card draws them: an agent's "hands work to"
-/// comes first (as the design draws it), then `then`, then `result`.
-fn output_order(kind: &NodeKind, port: &Port) -> u8 {
-    match (kind, port.id.as_str()) {
-        (NodeKind::Agent(_) | NodeKind::TeamLead(_), "hands") => 0,
-        (NodeKind::Agent(_) | NodeKind::TeamLead(_), "then") => 1,
-        _ => 2,
-    }
-}
-
-/// Whether a card shows `port`: required ports always, optional ones while
-/// wired or revealed. An agent's `then` counts as optional on the card (the
-/// design shows it only when something runs next).
-fn shows(kind: &NodeKind, port: &Port, wired: bool, reveal: bool) -> bool {
-    let optional = port.optional || (kind.agent().is_some() && port.id.as_str() == "then");
-    !optional || wired || reveal
-}
-
-/// A card's width: swarms are wider, for their lead line and members.
-pub fn node_width(kind: &NodeKind) -> f32 {
-    match kind {
-        NodeKind::Swarm { .. } => SWARM_W,
-        _ => NODE_W,
-    }
-}
-
-/// Lay out `node`'s card. `wired(port)` says whether a wire ends at it;
-/// `reveal` shows every optional port (hover, connect drag); `extra` lines
-/// go after the kind's own (the live view's progress).
-pub fn card(swarms: &BTreeMap<SwarmId, Swarm>, node: &Node, wired: &dyn Fn(&PortId) -> bool, reveal: bool, extra: &[Line]) -> Card {
-    let kind = &node.kind;
-    let mut lines = body_lines(swarms, kind);
-    lines.extend(extra.iter().cloned());
-    let all = ports::ports(kind, swarms);
-    let mut inputs: Vec<Port> = Vec::new();
-    let mut outputs: Vec<Port> = Vec::new();
-    let mut talk: Option<Port> = None;
-    // Revealed ports go after the ones shown anyway, so a hover never moves
-    // a port that is already under the pointer.
-    let mut revealed_in: Vec<Port> = Vec::new();
-    let mut revealed_out: Vec<Port> = Vec::new();
-    for port in all {
-        let wired = wired(&port.id);
-        let shown = shows(kind, &port, wired, false);
-        if !shown && !shows(kind, &port, wired, reveal) {
-            continue;
-        }
-        match (port.dir, shown) {
-            (PortDir::Side, _) => talk = Some(port),
-            (PortDir::In, true) => inputs.push(port),
-            (PortDir::Out, true) => outputs.push(port),
-            (PortDir::In, false) => revealed_in.push(port),
-            (PortDir::Out, false) => revealed_out.push(port),
-        }
-    }
-    outputs.sort_by_key(|port| output_order(kind, port));
-    revealed_out.sort_by_key(|port| output_order(kind, port));
-    inputs.extend(revealed_in);
-    outputs.extend(revealed_out);
-    let width = node_width(kind);
-    let rows_n = inputs.len().max(outputs.len());
-    let lines_h: f32 = lines.iter().map(Line::height).sum();
-    let has_body = !lines.is_empty() || rows_n > 0;
-    let height = HEADER_H + if has_body { 2. * BODY_PAD + lines_h + rows_n as f32 * ROW_H } else { 0. };
-    let first_row = HEADER_H + BODY_PAD + lines_h;
-    let mut ports = Vec::new();
-    let mut rows = Vec::with_capacity(rows_n);
+    let lines = body_lines(cx, node);
+    let inner = width - 2. * BODY_X;
+    let rows_n = lefts.len().max(rights.len());
+    let mut card = Card {
+        size: [width, 0.],
+        title: node_title(&flow.swarms, node),
+        tag: tag(kind, graph, node),
+        color: node_color(node),
+        rows: Vec::with_capacity(rows_n),
+        lines,
+        helper,
+        ports: Vec::new(),
+    };
+    let pins_top = card.pins_top();
     for row in 0..rows_n {
-        let y = first_row + row as f32 * ROW_H + ROW_H / 2.;
+        let y = pins_top + PINS_TOP + row as f32 * ROW_H + ROW_H / 2.;
         let mut cells = [None, None];
-        if let Some(port) = inputs.get(row) {
-            cells[0] = Some(ports.len());
-            ports.push(PortSlot { port: port.clone(), side: Side::Left, at: [0., y] });
+        if let Some(mut slot) = lefts.get(row).cloned() {
+            slot.at = [PIN_INSET, y];
+            cells[0] = Some(card.ports.len());
+            card.ports.push(slot);
         }
-        if let Some(port) = outputs.get(row) {
-            cells[1] = Some(ports.len());
-            ports.push(PortSlot { port: port.clone(), side: Side::Right, at: [width, y] });
+        if let Some(mut slot) = rights.get(row).cloned() {
+            slot.at = [width - PIN_INSET, y];
+            cells[1] = Some(card.ports.len());
+            card.ports.push(slot);
         }
-        rows.push(cells);
+        card.rows.push(cells);
     }
-    if let Some(port) = talk {
-        ports.push(PortSlot { port, side: Side::Talk, at: [width / 2., 0.] });
+    let body_top = card.body_top();
+    let body: f32 = if card.lines.is_empty() {
+        0.
+    } else {
+        BODY_TOP + card.lines.iter().map(|line| line.height(inner)).sum::<f32>() + BODY_GAP * (card.lines.len() - 1) as f32 + BODY_BOTTOM
+    };
+    let mut height = body_top + body;
+    if let Some(helper) = &card.helper {
+        let text = helper.label.chars().count() as f32 * CHAR_10;
+        let x = width / 2. - (12. + 5. + text) / 2. + 6.;
+        let (port_id, dir) = if asks || helper.label == "can ask" { ("hands", PortDir::Out) } else { ("task", PortDir::In) };
+        let found = ports::find(kind, &flow.swarms, &PortId::new(port_id));
+        if let Some(port) = found.filter(|port| port.dir == dir) {
+            let y = if helper.top { HELPER_H / 2. } else { height + HELPER_H / 2. };
+            card.ports.push(PortSlot { port, side: Side::Helper, at: [x, y], wire: None, label: helper.label.clone(), pin: Pin::Ask });
+        }
+        if !helper.top {
+            height += HELPER_H;
+        }
     }
-    let title = title(swarms, kind);
-    let badge = kind.agent().filter(|agent| agent.limits.copies > 1).map(|agent| copies_badge_width(agent.limits.copies));
-    let mut card = Card { size: [width, height], title, lines, rows, ports };
-    fit_title(&mut card, badge);
+    card.size = [width, (height + 1.).max(HEAD_H + 2.)];
+    fit_title(&mut card);
     card
 }
 
-/// Approximate widths at 100 % (Inter): a 13px semibold title character,
-/// an 11px chip character. Cards never measure text; these are generous.
-const TITLE_CHAR: f32 = 7.6;
-const CHIP_CHAR: f32 = 6.6;
-/// A card never grows past this to fit its title.
-pub const MAX_NODE_W: f32 = 300.;
-
-/// The copies badge ("● ×12").
-pub fn copies_badge_width(copies: u16) -> f32 {
-    6. + 6. + 3. + (1 + copies.to_string().len()) as f32 * CHIP_CHAR + 6. + 2.
+/// The muted words after a node's title.
+fn tag(kind: &NodeKind, graph: &Graph, node: &Node) -> Option<String> {
+    let waits = graph
+        .wires
+        .iter()
+        .filter(|wire| wire.to.node == node.id && wire.kind == WireKind::RunsNext && wire.retry.is_none())
+        .map(|wire| &wire.to.port)
+        .fold(BTreeMap::<&PortId, usize>::new(), |mut counts, port| {
+            *counts.entry(port).or_default() += 1;
+            counts
+        })
+        .values()
+        .any(|count| *count > 1);
+    if waits {
+        return Some("waits for both".to_owned());
+    }
+    match kind {
+        NodeKind::Branch { .. } => Some("yes / no".to_owned()),
+        NodeKind::Swarm { .. } => Some("team".to_owned()),
+        NodeKind::Agent(agent) if agent.limits.copies > 1 => Some(format!("up to {} at once", agent.limits.copies)),
+        _ => None,
+    }
 }
 
-/// A run-state chip ("● running", "✓ done", "queued").
-pub fn state_chip_width(label: &str) -> f32 {
-    // Padding 7 each side, an 11px check or 6px dot, a 4px gap, the word.
-    7. + 11. + 4. + label.chars().count() as f32 * CHIP_CHAR + 7. + 2.
+fn body_lines(cx: &CardCx, node: &Node) -> Vec<Line> {
+    let swarms = &cx.flow.swarms;
+    let mut lines = Vec::new();
+    match &node.kind {
+        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
+            let lead = matches!(node.kind, NodeKind::TeamLead(_));
+            let purpose = agent.purpose.trim();
+            if cx.in_team && !lead && !purpose.is_empty() {
+                lines.push(Line::Text(purpose.to_owned()));
+            }
+            lines.push(Line::Model(agent.model.clone()));
+            if cx.in_team && lead && !purpose.is_empty() {
+                lines.push(Line::Text(purpose.to_owned()));
+            }
+            let mut chips = tool_chips(agent);
+            if cx.in_team && !lead {
+                chips.extend(
+                    cx.graph
+                        .wires
+                        .iter()
+                        .filter(|wire| wire.from.node == node.id && member_ask(cx.graph, wire))
+                        .filter_map(|wire| cx.graph.node(&wire.to.node))
+                        .map(|other| ToolChip::Asks(node_title(swarms, other))),
+                );
+            }
+            if !chips.is_empty() {
+                lines.push(Line::Tools(chips));
+            } else if !cx.in_team {
+                lines.push(Line::Muted("no tools".to_owned()));
+            }
+        }
+        NodeKind::Swarm { swarm } => match swarms.get(swarm) {
+            Some(def) => {
+                let lead = swarm_lead(def).and_then(|lead| lead.kind.agent()).map(|agent| agent.model.clone()).unwrap_or_default();
+                lines.push(Line::Lead(lead));
+                let members: Vec<(String, NodeColor)> =
+                    swarm_members(def).iter().map(|member| (node_title(swarms, member), node_color(member))).collect();
+                if !members.is_empty() {
+                    lines.push(Line::Members(members));
+                }
+                lines.push(Line::Hint("Double-click to open".to_owned()));
+            }
+            None => lines.push(Line::Muted("This team is missing".to_owned())),
+        },
+        NodeKind::SwarmInput => lines.push(Line::Muted("What the team node gets".to_owned())),
+        NodeKind::SwarmOutput { .. } => lines.push(Line::Muted("What the team node returns".to_owned())),
+        NodeKind::Branch { condition: Condition::Judge { question, model } } => {
+            lines.push(Line::Model(model.clone()));
+            if !question.trim().is_empty() {
+                lines.push(Line::Quote(format!("“{}”", question.trim())));
+            }
+        }
+        NodeKind::Branch { condition } => lines.push(Line::Muted(condition_text(condition))),
+        NodeKind::Parallel { lanes } => lines.push(Line::Muted(format!("{lanes} at once"))),
+        NodeKind::WaitForAll { inputs } => lines.push(Line::Muted(format!("Waits for {inputs}"))),
+        NodeKind::LoopUntil { condition, max_rounds } => {
+            lines.push(Line::Muted(format!("{} · up to {max_rounds}", condition_text(condition))));
+        }
+        NodeKind::AskMeFirst { question, .. } => {
+            let question = question.trim();
+            lines.push(Line::Quote(if question.is_empty() { "Ask before going on".to_owned() } else { format!("“{question}”") }));
+        }
+        NodeKind::RunCommand { command, .. } => {
+            lines.push(Line::Mono(if command.trim().is_empty() { "no command yet".to_owned() } else { command.clone() }));
+        }
+        NodeKind::RunTests { filter, .. } => {
+            let filter = filter.as_deref().map(str::trim).filter(|filter| !filter.is_empty());
+            lines.push(Line::Mono(filter.map_or_else(|| "every test".to_owned(), str::to_owned)));
+        }
+        NodeKind::Build { check_only, .. } => lines.push(Line::Mono(if *check_only { "check" } else { "build" }.to_owned())),
+        NodeKind::Commit { message, push } => {
+            let message = match message {
+                CommitMessage::Written => "Message written from the changes".to_owned(),
+                CommitMessage::Template { text } => text.clone(),
+            };
+            lines.push(Line::Muted(if *push { format!("{message} · push") } else { message }));
+        }
+        NodeKind::OpenPullRequest { title, draft } => {
+            let title = if title.trim().is_empty() { "Title from the changes".to_owned() } else { title.trim().to_owned() };
+            lines.push(Line::Muted(if *draft { format!("Draft · {title}") } else { title }));
+        }
+        NodeKind::McpTool { server, tool, .. } => {
+            lines.push(Line::Mono(match (server.is_empty(), tool.is_empty()) {
+                (true, _) => "pick a tool".to_owned(),
+                (false, true) => server.clone(),
+                (false, false) => format!("{server} · {tool}"),
+            }));
+        }
+        NodeKind::OnPrompt => lines.push(Line::Muted("When you pick this flow".to_owned())),
+        NodeKind::OnPrComment { filter } => lines.push(Line::Muted(pr_filter_text(filter))),
+        NodeKind::OnFileSave { pattern, .. } => {
+            lines.push(Line::Mono(if pattern.trim().is_empty() { "no pattern yet".to_owned() } else { pattern.clone() }));
+        }
+        NodeKind::OnSchedule { schedule } => lines.push(Line::Muted(schedule_text(schedule))),
+        NodeKind::OnMerge { branch } => lines.push(Line::Muted(match branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(branch) => format!("Merged into {branch}"),
+            None => "Merged into the main branch".to_owned(),
+        })),
+        NodeKind::OnIssue { label } => lines.push(Line::Muted(match label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            Some(label) => format!("New issues labelled {label}"),
+            None => "Every new issue".to_owned(),
+        })),
+        NodeKind::OnPullRequest { branch } => lines.push(Line::Muted(match branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+            Some(branch) => format!("A pull request into {branch}"),
+            None => "Every new pull request".to_owned(),
+        })),
+        NodeKind::ReportToYou(report) => {
+            let places: Vec<String> = report.destinations.iter().filter(|d| d.enabled).map(|d| title_case(&d.server)).collect();
+            lines.push(Line::Muted(if places.is_empty() {
+                "In the task's chat".to_owned()
+            } else {
+                format!("In the task's chat · {}", places.join(" · "))
+            }));
+        }
+    }
+    lines
 }
 
-/// Widen `card` (up to [`MAX_NODE_W`]) so its title reads in full beside
-/// a chip of `chip` width; right-hand ports and the talk diamond move with it.
-pub fn fit_title(card: &mut Card, chip: Option<f32>) {
-    let needed = 10. + 18. + 6. + card.title.chars().count() as f32 * TITLE_CHAR + chip.map_or(0., |chip| 6. + chip) + 10.;
-    let width = card.size[0].max(needed.min(MAX_NODE_W)).ceil();
+/// Widen `card` (up to 320) so its title and tag read in full; right-hand
+/// pins move with it.
+pub fn fit_title(card: &mut Card) {
+    let tag = card.tag.as_ref().map_or(0., |tag| 7. + tag.chars().count() as f32 * CHAR_10 + 12.);
+    let needed = 8. + 15. + 7. + card.title.chars().count() as f32 * TITLE_CHAR + tag + 8.;
+    let width = card.size[0].max(needed.min(320.)).ceil();
     if width <= card.size[0] {
         return;
     }
+    let grow = width - card.size[0];
     for slot in &mut card.ports {
         match slot.side {
-            Side::Right => slot.at[0] = width,
-            Side::Talk => slot.at[0] = width / 2.,
+            Side::Right => slot.at[0] = width - PIN_INSET,
+            Side::Helper => slot.at[0] += grow / 2.,
             Side::Left => {}
         }
     }
     card.size[0] = width;
 }
 
-/// A node's card as it sits on the canvas, without wires (for sizes).
-pub fn card_size(flow: &Flow, node: &Node) -> [f32; 2] {
-    let graph_has = |graph: &dove_flow::model::Graph| graph.node(&node.id).is_some_and(|found| found == node);
-    let graph = std::iter::once(&flow.graph)
-        .chain(flow.swarms.values().map(|swarm| &swarm.graph))
-        .find(|graph| graph_has(graph));
-    let wired = |port: &PortId| {
-        graph.is_some_and(|graph| {
-            graph.wires.iter().any(|wire| {
-                (wire.from.node == node.id && &wire.from.port == port) || (wire.to.node == node.id && &wire.to.port == port)
-            })
-        })
+/// Put a problem in red at the top of `card`'s body (the card grows; its
+/// footer moves down with it).
+pub fn add_problem(card: &mut Card, problem: String) {
+    let inner = card.size[0] - 2. * BODY_X;
+    let line = Line::Problem(problem);
+    let grow = line.height(inner) + if card.lines.is_empty() { BODY_TOP + BODY_BOTTOM } else { BODY_GAP };
+    card.lines.insert(0, line);
+    grow_body(card, grow);
+}
+
+/// The card's body grew by `grow` (negative: shrank): so does the card, and
+/// its footer moves with it.
+fn grow_body(card: &mut Card, grow: f32) {
+    card.size[1] += grow;
+    for slot in &mut card.ports {
+        if slot.side == Side::Helper && !card.helper.as_ref().is_some_and(|helper| helper.top) {
+            slot.at[1] += grow;
+        }
+    }
+}
+
+/// The MCP server a node needs that isn't among `installed`: an MCP tool's
+/// server, else the first server an agent is granted.
+pub fn missing_server<'a>(kind: &'a NodeKind, installed: &[String]) -> Option<&'a str> {
+    let missing = |server: &&String| !server.is_empty() && !installed.contains(server);
+    match kind {
+        NodeKind::McpTool { server, .. } => Some(server).filter(missing).map(String::as_str),
+        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => match &agent.tools.mcp {
+            McpGrants::Some(map) => map.keys().find(missing).map(String::as_str),
+            McpGrants::All => None,
+        },
+        _ => None,
+    }
+}
+
+/// An installed server a node can use in place of the missing one. An MCP
+/// tool node: one with a tool of the same name, else one whose tool starts
+/// with the same word (`decompile_function` → `decompile`), and that tool.
+/// An agent (no tool, `""`): one with a tool matching a tool it may use
+/// there, or for "every tool" one whose tool's first word begins a word of
+/// its role or purpose ("Decompiles in IDA" → `decompile`), as 160509's
+/// Decompiler is offered IDA. `tools`: each installed server and its tools.
+pub fn instead(kind: &NodeKind, tools: &[(String, Vec<String>)]) -> Option<(String, String)> {
+    let word = |name: &str| name.split(['_', '-', '.']).next().unwrap_or_default().to_ascii_lowercase();
+    let matching = |missing: &str, tool: &str| -> Option<(String, String)> {
+        let others = || tools.iter().filter(|(name, _)| name != missing);
+        if let Some((name, _)) = others().find(|(_, list)| list.iter().any(|other| other == tool)) {
+            return Some((name.clone(), tool.to_owned()));
+        }
+        let wanted = word(tool);
+        if wanted.is_empty() {
+            return None;
+        }
+        others().find_map(|(name, list)| list.iter().find(|other| word(other) == wanted).map(|other| (name.clone(), other.clone())))
     };
-    card(&flow.swarms, node, &wired, false, &[]).size
+    match kind {
+        NodeKind::McpTool { server, tool, .. } => matching(server, tool),
+        NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => {
+            let installed: Vec<String> = tools.iter().map(|(name, _)| name.clone()).collect();
+            let missing = missing_server(kind, &installed)?;
+            let McpGrants::Some(grants) = &agent.tools.mcp else { return None };
+            let server = match grants.get(missing)? {
+                dove_flow::model::McpGrant::Only(listed) => listed.iter().find_map(|tool| matching(missing, tool))?.0,
+                dove_flow::model::McpGrant::All => {
+                    let words: Vec<String> = format!("{} {}", agent.role, agent.purpose)
+                        .split(|c: char| !c.is_alphanumeric())
+                        .filter(|part| part.len() > 3)
+                        .map(str::to_lowercase)
+                        .collect();
+                    tools
+                        .iter()
+                        .filter(|(name, _)| name != missing && !grants.contains_key(name))
+                        .find(|(_, list)| list.iter().map(|tool| word(tool)).any(|first| first.len() > 3 && words.iter().any(|said| said.starts_with(&first))))?
+                        .0
+                        .clone()
+                }
+            };
+            Some((server, String::new()))
+        }
+        _ => None,
+    }
+}
+
+/// A server's name as a card says it: `ida` → IDA, `ghidra` → Ghidra.
+pub fn server_title(server: &str) -> String {
+    if server.chars().count() <= 3 {
+        return server.to_uppercase();
+    }
+    let mut chars = server.chars();
+    chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// A node turned off because `server` isn't installed (sheet 160509, "A
+/// tool it needs is missing"): its body is only the note, with Install and
+/// the server to use instead.
+pub fn add_turned_off(card: &mut Card, server: &str, instead: Option<&str>) {
+    let inner = card.size[0] - 2. * BODY_X;
+    if !card.lines.is_empty() {
+        let body: f32 = card.lines.iter().map(|line| line.height(inner)).sum::<f32>() + BODY_GAP * (card.lines.len() - 1) as f32;
+        card.lines.clear();
+        grow_body(card, -(body + BODY_TOP + BODY_BOTTOM));
+    }
+    let line = Line::TurnedOff {
+        text: format!("Turned off: the {} MCP server isn't installed.", server_title(server)),
+        instead: instead.map(server_title),
+    };
+    let grow = line.height(inner) + BODY_TOP + BODY_BOTTOM;
+    card.lines.insert(0, line);
+    grow_body(card, grow);
 }
 
 pub fn node_rect(node: &Node, card: &Card) -> Rect {
     Rect { x: node.at[0], y: node.at[1], w: card.size[0], h: card.size[1] }
 }
 
-// Wires.
+/// Every card of `graph`, laid out as it rests (nothing revealed).
+pub fn cards(flow: &Flow, graph: &Graph, in_team: bool) -> Vec<(Node, Card)> {
+    graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let cx = CardCx { flow, graph, in_team, reveal: false, connecting: false, lifted: None };
+            (node.clone(), card(&cx, node))
+        })
+        .collect()
+}
+
+/// The size `node` rests at wherever it is in `flow` (making and opening a
+/// team place its cards by it).
+pub fn card_size(flow: &Flow, node: &Node) -> [f32; 2] {
+    let in_team = flow.graph.node(&node.id).is_none_or(|found| found != node);
+    let graph = std::iter::once(&flow.graph)
+        .chain(flow.swarms.values().map(|swarm| &swarm.graph))
+        .find(|graph| graph.node(&node.id).is_some_and(|found| found == node));
+    match graph {
+        Some(graph) => card(&CardCx { flow, graph, in_team, reveal: false, connecting: false, lifted: None }, node).size,
+        None => [node_width(&node.kind, in_team), HEAD_H + PINS_TOP + PINS_BOTTOM + 2. * ROW_H],
+    }
+}
+
+// Wire paths.
 
 /// One cubic segment: start, two controls, end.
 pub type Cubic = [Pos; 4];
@@ -725,7 +1263,7 @@ pub type Cubic = [Pos; 4];
 #[derive(Clone, Debug, PartialEq)]
 pub struct WirePath {
     pub segments: Vec<Cubic>,
-    /// The label pill's centre (t = 0.5, or the retry arc's apex).
+    /// The label pill's centre.
     pub label_at: Pos,
 }
 
@@ -747,68 +1285,104 @@ pub fn eval(c: &Cubic, t: f32) -> Pos {
     ]
 }
 
-/// A horizontal S-curve from an output to an input: controls at
-/// ±max(40, dx/2), so a wire running backwards loops round.
+/// A horizontal S-curve from an output to an input.
 pub fn s_curve(from: Pos, to: Pos) -> Cubic {
-    let bend = ((to[0] - from[0]).abs() / 2.).max(40.);
+    let bend = ((to[0] - from[0]).abs() / 2.).clamp(24., 120.);
     [from, [from[0] + bend, from[1]], [to[0] - bend, to[1]], to]
 }
 
-/// A can-talk wire between two diamonds: straight when they line up, else
-/// a vertical S.
-pub fn talk_curve(from: Pos, to: Pos) -> Cubic {
-    if (from[0] - to[0]).abs() < 1. {
-        return line(from, to);
+/// A polyline with rounded corners, as cubics.
+pub fn rounded(points: &[Pos], radius: f32) -> Vec<Cubic> {
+    let mut out = Vec::new();
+    if points.len() < 2 {
+        return out;
     }
-    let bend = (to[1] - from[1]) / 2.;
-    [from, [from[0], from[1] + bend], [to[0], to[1] - bend], to]
-}
-
-/// A quarter turn from `a` (moving along `dir_a`) to `b`, as a cubic.
-fn corner(a: Pos, b: Pos, turn_at: Pos) -> Cubic {
-    const K: f32 = 0.5523;
-    [a, lerp(a, turn_at, K), lerp(b, turn_at, K), b]
-}
-
-/// The retry arc: out of `from` to the right, up above `top`, across, and
-/// down into `to` from its left, with rounded corners; label at the apex.
-pub fn retry_path(from: Pos, to: Pos, top: f32) -> WirePath {
-    let y = top - RETRY_RISE;
-    let r = RETRY_RADIUS;
-    let right = from[0].max(to[0]) + RETRY_OUT;
-    let left = to[0].min(from[0]) - RETRY_OUT;
-    let r_down = r.min((from[1] - y).abs() / 2.).max(1.);
-    let r_up = r.min((to[1] - y).abs() / 2.).max(1.);
-    let segments = vec![
-        // Out to the right…
-        line(from, [right - r_down, from[1]]),
-        corner([right - r_down, from[1]], [right, from[1] - r_down], [right, from[1]]),
-        // …up…
-        line([right, from[1] - r_down], [right, y + r]),
-        corner([right, y + r], [right - r, y], [right, y]),
-        // …across…
-        line([right - r, y], [left + r, y]),
-        corner([left + r, y], [left, y + r], [left, y]),
-        // …down, and into the input.
-        line([left, y + r], [left, to[1] - r_up]),
-        corner([left, to[1] - r_up], [left + r_up, to[1]], [left, to[1]]),
-        line([left + r_up, to[1]], to),
-    ];
-    WirePath { segments, label_at: [(left + right) / 2., y] }
-}
-
-pub fn simple_path(c: Cubic) -> WirePath {
-    WirePath { label_at: eval(&c, 0.5), segments: vec![c] }
-}
-
-/// The path of a wire of `kind` from `from` to `to`. `retry_top` is the
-/// top of the higher of the wire's two nodes when it is a retry back-edge.
-pub fn wire_path(kind: WireKind, from: Pos, to: Pos, retry_top: Option<f32>) -> WirePath {
-    match (kind, retry_top) {
-        (WireKind::RunsNext, Some(top)) => retry_path(from, to, top),
-        (WireKind::CanTalk, _) => simple_path(talk_curve(from, to)),
-        _ => simple_path(s_curve(from, to)),
+    let mut start = points[0];
+    for i in 1..points.len() - 1 {
+        let (prev, at, next) = (points[i - 1], points[i], points[i + 1]);
+        let into = ((at[0] - prev[0]).abs() + (at[1] - prev[1]).abs()).max(0.01);
+        let out_len = ((next[0] - at[0]).abs() + (next[1] - at[1]).abs()).max(0.01);
+        let r = radius.min(into / 2.).min(out_len / 2.);
+        let a = lerp(at, prev, r / into);
+        let b = lerp(at, next, r / out_len);
+        out.push(line(start, a));
+        // A quarter turn: both controls pulled toward the corner.
+        out.push([a, lerp(a, at, 0.55), lerp(b, at, 0.55), b]);
+        start = b;
     }
+    out.push(line(start, points[points.len() - 1]));
+    out
+}
+
+/// The midpoint of a path, by its segments' polygon length.
+fn midpoint(segments: &[Cubic]) -> Pos {
+    let lengths: Vec<f32> = segments.iter().map(|c| ((c[3][0] - c[0][0]).powi(2) + (c[3][1] - c[0][1]).powi(2)).sqrt()).collect();
+    let total: f32 = lengths.iter().sum();
+    let mut left = total / 2.;
+    for (segment, length) in segments.iter().zip(&lengths) {
+        if left <= *length && *length > 0. {
+            return eval(segment, left / length);
+        }
+        left -= length;
+    }
+    segments.last().map_or([0., 0.], |c| c[3])
+}
+
+/// The route of a wire from an output pin at `from` (on a card `from_rect`)
+/// to an input pin at `to` (on `to_rect`): an S-curve when it runs forward;
+/// otherwise out to the right, along a lane between (or above) the two
+/// cards, and into the input from its left, with rounded corners. A
+/// `loop_back` (a retry) always takes the lane above both cards.
+pub fn route(from: Pos, to: Pos, from_rect: Rect, to_rect: Rect, loop_back: bool) -> WirePath {
+    if !loop_back && to[0] >= from[0] + 2. * ROUTE_OUT {
+        let curve = s_curve(from, to);
+        return WirePath { label_at: eval(&curve, 0.5), segments: vec![curve] };
+    }
+    let out_x = from_rect.right().max(from[0]) + ROUTE_OUT;
+    let in_x = to_rect.x.min(to[0]) - ROUTE_OUT;
+    let lane = if loop_back {
+        from_rect.y.min(to_rect.y) - LOOP_RISE
+    } else if to_rect.y > from_rect.bottom() + 8. {
+        (from_rect.bottom() + to_rect.y) / 2.
+    } else if to_rect.bottom() < from_rect.y - 8. {
+        (to_rect.bottom() + from_rect.y) / 2.
+    } else {
+        // Back to a node on the same row without being a loop (data going
+        // back): under both, so it never hides a loop drawn over the top.
+        from_rect.bottom().max(to_rect.bottom()) + LOOP_RISE
+    };
+    let points = [from, [out_x, from[1]], [out_x, lane], [in_x, lane], [in_x, to[1]], to];
+    let segments = rounded(&points, ROUTE_RADIUS);
+    WirePath { label_at: [(out_x + in_x) / 2., lane], segments }
+}
+
+/// A wire through its reroute dots: S-curves dot to dot.
+pub fn through(from: Pos, via: &[Pos], to: Pos) -> WirePath {
+    let mut points = vec![from];
+    points.extend_from_slice(via);
+    points.push(to);
+    let segments: Vec<Cubic> = points.windows(2).map(|pair| s_curve(pair[0], pair[1])).collect();
+    WirePath { label_at: midpoint(&segments), segments }
+}
+
+/// A "can ask" wire between two footers: a curve sagging below both (or,
+/// from a lead to a member's top, a vertical S).
+pub fn ask_path(from: Pos, to: Pos, to_top: bool) -> WirePath {
+    let curve = if to_top {
+        let mid = (from[1] + to[1]) / 2.;
+        [from, [from[0], mid], [to[0], mid], to]
+    } else {
+        let sag = 30. + (from[0] - to[0]).abs() * 0.08;
+        let low = from[1].max(to[1]) + sag;
+        [from, [from[0], low], [to[0], low], to]
+    };
+    WirePath { label_at: eval(&curve, 0.5), segments: vec![curve] }
+}
+
+/// The ghost of a wire being dragged from `fixed` to the pointer.
+pub fn ghost(fixed: Pos, loose: Pos, from_input: bool) -> WirePath {
+    let curve = if from_input { s_curve(loose, fixed) } else { s_curve(fixed, loose) };
+    WirePath { label_at: eval(&curve, 0.5), segments: vec![curve] }
 }
 
 /// `WIRE_SAMPLES` points per segment along the path.
@@ -825,26 +1399,37 @@ pub fn sample(path: &WirePath) -> Vec<Pos> {
 
 fn distance_to_segment(p: Pos, a: Pos, b: Pos) -> f32 {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-    let len = dx * dx + dy * dy;
-    let t = if len <= f32::EPSILON { 0. } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len).clamp(0., 1.) };
-    let (x, y) = (a[0] + dx * t, a[1] + dy * t);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 == 0. { 0. } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0., 1.) };
+    let (x, y) = (a[0] + t * dx, a[1] + t * dy);
     ((p[0] - x).powi(2) + (p[1] - y).powi(2)).sqrt()
 }
 
-/// The distance from `p` to the sampled path (world units).
+/// The distance from `p` to the sampled path (world units), and where along
+/// it (0..1 of its samples) the nearest point is.
 pub fn distance(path: &WirePath, p: Pos) -> f32 {
     let points = sample(path);
-    points.windows(2).map(|pair| distance_to_segment(p, pair[0], pair[1])).fold(f32::INFINITY, f32::min)
+    points.windows(2).map(|pair| distance_to_segment(p, pair[0], pair[1])).fold(f32::MAX, f32::min)
 }
 
-/// The port type a wire of `kind` joins (for colour).
-pub fn wire_port_type(kind: WireKind) -> PortType {
-    match kind {
-        WireKind::RunsNext => PortType::Exec,
-        WireKind::HandsWorkTo => PortType::Delegate,
-        WireKind::Results => PortType::Data,
-        WireKind::CanTalk => PortType::Talk,
+// Fitting.
+
+/// Why a data wire can't go from an output of type `given` (`from_label`)
+/// to an input row that takes `taken` (`to_label`), and where it could go
+/// instead (`rows`: the target node's input rows and what they take).
+pub fn refusal(from_label: &str, given: PinType, to_label: &str, taken: PinType, rows: &[(String, PinType)]) -> Option<[String; 2]> {
+    if given == taken {
+        return None;
     }
+    let why = format!("{to_label} takes {}. {from_label} is {}.", taken.word(), given.word());
+    let fits: Vec<&str> = rows.iter().filter(|(label, ty)| *ty == given && label != to_label).map(|(label, _)| label.as_str()).collect();
+    let instead = match (fits.first(), given) {
+        (Some(row), PinType::YesNo) => format!("Plug it into {row}, or use a Check to choose a path."),
+        (Some(row), _) => format!("Plug it into {row}."),
+        (None, PinType::YesNo) => "Use a Check to choose a path.".to_owned(),
+        (None, _) => "Plug it into + input to add it as one more.".to_owned(),
+    };
+    Some([why, instead])
 }
 
 #[cfg(test)]

@@ -280,7 +280,7 @@ impl DiffSurface {
                             cx.notify();
                         }
                         HoverCardEvent::GoToDefinition(offset) => this.go_to_definition_from(id, *offset, window, cx),
-                        HoverCardEvent::FindReferences(_) => {}
+                        HoverCardEvent::FindReferences(_) | HoverCardEvent::FixWithAi { .. } | HoverCardEvent::Explain { .. } => {}
                     });
                     Held::Ready { doc, rope, card, _events: events }
                 }

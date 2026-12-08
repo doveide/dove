@@ -17,4 +17,4 @@ pub use config::{
     set_server_enabled, split_command_line,
 };
 pub use hub::{McpAuth, McpChange, McpHub, McpStatus, McpToolInfo};
-pub use naming::mcp_tool_name;
+pub use naming::{mcp_tool_name, server_title};

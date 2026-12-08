@@ -1,17 +1,19 @@
 //! The flow being edited: the [`Flow`], which level of it is shown (the
-//! swarms entered), the selection, the undo history of [`Edit`]s, the
-//! problems validation finds, and saving through the [`FlowStore`] 400 ms
-//! after the last change ("your flow · saved").
+//! teams entered), the selection, the undo history of [`Edit`]s, the
+//! problems validation finds, what Build with AI changed and you haven't
+//! kept yet, and saving to where the flow lives (your flows, or the
+//! project's `.dove/flows/`) 400 ms after the last change.
 
 use std::{
     collections::BTreeSet,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use dove_flow::{
     Problem, Severity, Target,
-    model::{Flow, Graph, Node, NodeId, NodeKind, SwarmId, Wire, WireId},
+    model::{Comment, Flow, Graph, Node, NodeId, NodeKind, SwarmId, Wire, WireId},
     store::FlowStore,
 };
 use gpui_kit::component::history::UndoHistory;
@@ -19,6 +21,24 @@ use gpui_kit::*;
 
 use super::edit::{self, Edit, FlowMeta, Fragment, Ids, ScopePath};
 use super::geometry;
+
+/// Where a flow is saved.
+#[derive(Clone)]
+pub enum Place {
+    /// Your flows (the agent directory's store).
+    User(Arc<FlowStore>),
+    /// A project's flow file (`.dove/flows/<slug>.json`).
+    Project(PathBuf),
+}
+
+/// What Build with AI changed and you haven't kept yet: drawn dashed
+/// purple, not saved until Keep; Undo puts `before` back.
+#[derive(Clone, Debug)]
+pub struct AiChange {
+    pub before: Flow,
+    pub nodes: BTreeSet<NodeId>,
+    pub wires: BTreeSet<WireId>,
+}
 
 /// Saving waits this long after the last change.
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -47,10 +67,6 @@ impl Selection {
     /// The one node selected, when exactly one thing is.
     pub fn single_node(&self) -> Option<&NodeId> {
         (self.nodes.len() == 1 && self.wires.is_empty()).then(|| self.nodes.iter().next()).flatten()
-    }
-
-    pub fn single_wire(&self) -> Option<&WireId> {
-        (self.wires.len() == 1 && self.nodes.is_empty()).then(|| self.wires.iter().next()).flatten()
     }
 }
 
@@ -95,7 +111,9 @@ pub struct FlowDoc {
     problems: Vec<Problem>,
     /// The environment's (models signed in, MCP servers set up), merged in.
     env_problems: Vec<Problem>,
-    store: Option<Arc<FlowStore>>,
+    place: Option<Place>,
+    /// Build with AI's change, until Keep or Undo.
+    ai: Option<AiChange>,
     /// The rev the last save wrote.
     saved_rev: u32,
     save: SaveState,
@@ -107,9 +125,8 @@ pub struct FlowDoc {
 impl EventEmitter<DocEvent> for FlowDoc {}
 
 impl FlowDoc {
-    /// `store`: where it saves (`None`: a scratch flow that isn't saved, as
-    /// the tests use).
-    pub fn new(flow: Flow, store: Option<Arc<FlowStore>>) -> Self {
+    /// `place`: where it saves (`None`: not saved yet, until Save flow).
+    pub fn new(flow: Flow, place: Option<Place>) -> Self {
         let ids = Ids::for_flow(&flow);
         let saved_rev = flow.rev;
         let mut doc = FlowDoc {
@@ -121,7 +138,8 @@ impl FlowDoc {
             ids,
             problems: Vec::new(),
             env_problems: Vec::new(),
-            store,
+            place,
+            ai: None,
             saved_rev,
             save: SaveState::Saved,
             save_task: None,
@@ -178,18 +196,32 @@ impl FlowDoc {
     // Problems.
 
     /// Every problem, errors first: structural ones and the environment's.
+    /// A node turned off is skipped in runs: what's wrong with it alone
+    /// waits until it's on (its card says why it's off).
     pub fn problems(&self) -> impl Iterator<Item = &Problem> {
-        let errors = self.problems.iter().chain(&self.env_problems).filter(|problem| problem.severity == Severity::Error);
-        let warnings = self.problems.iter().chain(&self.env_problems).filter(|problem| problem.severity == Severity::Warning);
+        let all = move || self.problems.iter().chain(&self.env_problems).filter(move |problem| !self.only_off(problem));
+        let errors = all().filter(|problem| problem.severity == Severity::Error);
+        let warnings = all().filter(|problem| problem.severity == Severity::Warning);
         errors.chain(warnings)
+    }
+
+    /// Whether everything `problem` points at is a node turned off.
+    fn only_off(&self, problem: &Problem) -> bool {
+        !problem.at.is_empty()
+            && problem.at.iter().all(|target| match target {
+                Target::Node { scope, node } => {
+                    let graph = match scope {
+                        None => Some(&self.flow.graph),
+                        Some(swarm) => self.flow.swarms.get(swarm).map(|swarm| &swarm.graph),
+                    };
+                    graph.and_then(|graph| graph.node(node)).is_some_and(|node| node.off)
+                }
+                _ => false,
+            })
     }
 
     pub fn error_count(&self) -> usize {
         self.problems().filter(|problem| problem.severity == Severity::Error).count()
-    }
-
-    pub fn warning_count(&self) -> usize {
-        self.problems().filter(|problem| problem.severity == Severity::Warning).count()
     }
 
     /// The problems that point at `node` in the shown graph.
@@ -209,15 +241,6 @@ impl FlowDoc {
                 problem.at.iter().any(|target| matches!(target, Target::Wire { scope: at, wire: id } if *at == scope && id == wire))
             })
             .collect()
-    }
-
-    /// Agent nodes anywhere in the flow, swarms' included (the pill's "6 agents").
-    pub fn agent_count(&self) -> usize {
-        std::iter::once(&self.flow.graph)
-            .chain(self.flow.swarms.values().map(|swarm| &swarm.graph))
-            .flat_map(|graph| &graph.nodes)
-            .filter(|node| node.kind.agent().is_some())
-            .count()
     }
 
     pub fn set_env_problems(&mut self, problems: Vec<Problem>, cx: &mut Context<Self>) {
@@ -439,7 +462,7 @@ impl FlowDoc {
             .map(|depth| {
                 edit::scope_swarm(&self.flow, &self.scope[..depth])
                     .and_then(|swarm| self.flow.swarms.get(&swarm).map(|swarm| swarm.name.clone()))
-                    .unwrap_or_else(|| "Swarm".to_owned())
+                    .unwrap_or_else(|| "Team".to_owned())
             })
             .collect()
     }
@@ -498,11 +521,70 @@ impl FlowDoc {
         self.select(Selection { nodes: pasted, wires: BTreeSet::new() }, cx);
     }
 
+    /// "Add a member" in the team shown: a new agent (`kind`, or a blank
+    /// "Member") in the members' row that the Lead can ask (141904), else
+    /// right of the team's cards.
+    pub fn add_member(&mut self, kind: Option<NodeKind>, cx: &mut Context<Self>) -> NodeId {
+        let rect = |node: &Node| {
+            let [w, h] = geometry::card_size(&self.flow, node);
+            geometry::Rect { x: node.at[0], y: node.at[1], w, h }
+        };
+        let graph = self.graph();
+        let lead = graph.nodes.iter().find(|node| matches!(node.kind, NodeKind::TeamLead(_))).map(|node| node.id.clone());
+        let at = match geometry::member_slot(graph, rect) {
+            Some(slot) => [slot.x, slot.y],
+            None => {
+                let right = graph.nodes.iter().map(|node| rect(node).right()).fold(0f32, f32::max);
+                let bottom = graph.nodes.iter().map(|node| node.at[1]).fold(0f32, f32::max);
+                [right - 220., bottom]
+            }
+        };
+        let kind = kind.unwrap_or_else(|| {
+            NodeKind::Agent(dove_flow::model::AgentNode {
+                role: "Member".to_owned(),
+                returns: Some(dove_flow::model::Returns { ty: dove_flow::model::PinType::Text, name: "answer".to_owned() }),
+                ..Default::default()
+            })
+        });
+        let asked = lead.map(|lead| {
+            let mut wire = Wire::new(
+                WireId::new(""),
+                dove_flow::model::WireKind::HandsWorkTo,
+                dove_flow::model::PortRef { node: lead, port: dove_flow::model::PortId::new("hands") },
+                dove_flow::model::PortRef { node: NodeId::new(""), port: dove_flow::model::PortId::new("task") },
+            );
+            wire.ask = Some(Default::default());
+            wire
+        });
+        self.add_node(kind, geometry::snap(at), asked.into_iter().collect(), cx)
+    }
+
     /// Add `node` (its id is replaced by a fresh one) and `wires` to it
     /// (`None` ends are the new node), selecting it.
     pub fn add_node(&mut self, kind: NodeKind, at: geometry::Pos, wires: Vec<Wire>, cx: &mut Context<Self>) -> NodeId {
+        // A team: a new one (a Lead in it), or a saved one ("saved:<name>").
+        if let NodeKind::Swarm { swarm } = &kind {
+            if swarm.as_str().is_empty() {
+                let lead = NodeKind::Agent(dove_flow::model::AgentNode {
+                    role: edit::free_role(&self.flow, "Lead"),
+                    purpose: "Splits the job, asks members, writes the answer".to_owned(),
+                    returns: Some(dove_flow::model::Returns { ty: dove_flow::model::PinType::Text, name: "answer".to_owned() }),
+                    ..Default::default()
+                });
+                let id = self.add_node(lead, at, wires, cx);
+                if let Err(why) = self.make_swarm(false, cx) {
+                    log::warn!("a new team couldn't be made: {why}");
+                }
+                return self.selection.single_node().cloned().unwrap_or(id);
+            }
+            if let Some(name) = swarm.as_str().strip_prefix("saved:")
+                && let Some(team) = super::teams::list().into_iter().find(|team| team.name == name)
+            {
+                return self.add_team(team, at, cx);
+            }
+        }
         let id = self.ids.node();
-        let node = Node { id: id.clone(), at, kind };
+        let node = Node { name: String::new(), color: None, off: false, id: id.clone(), at, kind };
         let wires = wires
             .into_iter()
             .map(|mut wire| {
@@ -538,6 +620,33 @@ impl FlowDoc {
         self.apply(if edits.len() == 1 { edits.remove(0) } else { Edit::Batch(edits) }, cx);
     }
 
+    /// A saved team placed at `at`: a copy of its definition and its node,
+    /// as one undo step.
+    pub fn add_team(&mut self, team: dove_flow::model::Swarm, at: geometry::Pos, cx: &mut Context<Self>) -> NodeId {
+        let swarm = edit::swarm_id(&self.flow, &team.name);
+        let id = self.ids.node();
+        let node = Node { name: String::new(), color: None, off: false, id: id.clone(), at, kind: NodeKind::Swarm { swarm: swarm.clone() } };
+        let mut scratch = self.flow.clone();
+        let put = Edit::PutSwarm { id: swarm, before: None, after: Some(team) };
+        put.apply(&mut scratch);
+        let add = Edit::add(&scratch, &self.scope, vec![node], Vec::new());
+        self.apply(Edit::Batch(vec![put, add]), cx);
+        self.ids.see(&self.flow);
+        self.select(Selection::node(id.clone()), cx);
+        id
+    }
+
+    /// Change the team `swarm`'s definition (Members get, Limits) as one step.
+    pub fn put_swarm(&mut self, swarm: &SwarmId, change: impl FnOnce(&mut dove_flow::model::Swarm), cx: &mut Context<Self>) {
+        let Some(before) = self.flow.swarms.get(swarm).cloned() else { return };
+        let mut after = before.clone();
+        change(&mut after);
+        if after == before {
+            return;
+        }
+        self.apply(Edit::PutSwarm { id: swarm.clone(), before: Some(before), after: Some(after) }, cx);
+    }
+
     /// Set a wire's retry count (`None`: not a retry).
     pub fn set_retry(&mut self, wire: &WireId, retry: Option<u8>, cx: &mut Context<Self>) {
         let Some(before) = self.wire(wire).cloned() else { return };
@@ -548,10 +657,11 @@ impl FlowDoc {
         self.apply(Edit::SetWire { scope: self.scope.clone(), before, after }, cx);
     }
 
-    /// Ctrl+G. `Err` says why the selection can't become one.
-    pub fn make_swarm(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    /// Ctrl+G (`new_lead`: a new Lead asks the selected agents; a new team
+    /// already is its Lead). `Err` says why the selection can't become one.
+    pub fn make_swarm(&mut self, new_lead: bool, cx: &mut Context<Self>) -> Result<(), String> {
         let nodes = self.selection.nodes.clone();
-        let (edit, node) = edit::make_swarm(&self.flow, &self.scope, &nodes, &mut self.ids, geometry::card_size)
+        let (edit, node) = edit::make_swarm(&self.flow, &self.scope, &nodes, new_lead, &mut self.ids, geometry::card_size)
             .map_err(|refusal| refusal.0)?;
         self.apply(edit, cx);
         self.select(Selection::node(node), cx);
@@ -561,36 +671,25 @@ impl FlowDoc {
     /// Ctrl+Shift+G on a selected Swarm node.
     pub fn ungroup(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let Some(node) = self.selection.single_node().cloned() else {
-            return Err("Select one swarm to ungroup.".to_owned());
+            return Err("Select one team to ungroup.".to_owned());
         };
         let Some((edit, inner)) = edit::ungroup(&self.flow, &self.scope, &node, &mut self.ids, geometry::card_size) else {
-            return Err("Only a swarm can be ungrouped.".to_owned());
+            return Err("Only a team can be ungrouped.".to_owned());
         };
         self.apply(edit, cx);
         self.select(Selection { nodes: inner, wires: BTreeSet::new() }, cx);
         Ok(())
     }
 
-    /// Replace the whole graph with `template`'s, keeping this flow's id,
-    /// name and rev (Templates in the title bar), as one undo step.
-    pub fn use_template(&mut self, template: Flow, cx: &mut Context<Self>) {
-        let after = Flow {
-            id: self.flow.id.clone(),
-            name: self.flow.name.clone(),
-            rev: self.flow.rev,
-            ..template
-        };
-        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(after) };
-        self.scope.clear();
-        cx.emit(DocEvent::ScopeChanged);
-        self.apply(edit, cx);
-        self.ids.see(&self.flow);
-    }
-
     // Saving.
 
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else { return };
+        // Build with AI's change waits for Keep; an unsaved flow for Save flow.
+        let Some(place) = self.place.clone().filter(|_| self.ai.is_none()) else {
+            self.save = SaveState::Pending;
+            cx.emit(DocEvent::Saved);
+            return;
+        };
         self.save = SaveState::Pending;
         cx.emit(DocEvent::Saved);
         let version = self.version;
@@ -608,13 +707,7 @@ impl FlowDoc {
             else {
                 return;
             };
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = store.save(&mut flow);
-                    result.map(|()| flow.rev)
-                })
-                .await;
+            let result = cx.background_executor().spawn(async move { write(&place, &mut flow, None).map(|()| flow.rev) }).await;
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(rev) => {
@@ -633,22 +726,217 @@ impl FlowDoc {
         }));
     }
 
-    /// Write now (Done), not waiting for the debounce.
-    pub fn flush(&mut self) -> Option<std::io::Result<()>> {
-        let store = self.store.clone()?;
-        if self.save == SaveState::Saved {
+    /// Write now, not waiting for the debounce; `note` says why in the
+    /// project's versions ("Built with AI, kept by you").
+    pub fn flush_noted(&mut self, note: Option<&str>) -> Option<std::io::Result<()>> {
+        let place = self.place.clone()?;
+        if self.ai.is_some() || (self.save == SaveState::Saved && note.is_none()) {
             return None;
         }
         self.save_task = None;
         let mut flow = self.flow.clone();
         flow.rev = self.saved_rev;
-        let result = store.save(&mut flow);
+        let result = write(&place, &mut flow, note);
         if result.is_ok() {
             self.saved_rev = flow.rev;
             self.flow.rev = flow.rev;
             self.save = SaveState::Saved;
         }
         Some(result)
+    }
+
+    /// Write now (leaving the editor), not waiting for the debounce.
+    pub fn flush(&mut self) -> Option<std::io::Result<()>> {
+        self.flush_noted(None)
+    }
+
+    /// Where it saves; `None` until Save flow.
+    pub fn place(&self) -> Option<&Place> {
+        self.place.as_ref()
+    }
+
+    /// Save flow: from now on it saves at `place`, starting now.
+    pub fn set_place(&mut self, place: Place, cx: &mut Context<Self>) -> std::io::Result<()> {
+        self.place = Some(place);
+        self.save = SaveState::Pending;
+        let result = self.flush().unwrap_or(Ok(()));
+        cx.emit(DocEvent::Saved);
+        cx.notify();
+        result
+    }
+
+    /// The flow with its id replaced (a project file keeps its own).
+    pub fn set_id(&mut self, id: dove_flow::model::FlowId) {
+        self.flow.id = id;
+    }
+
+    // Build with AI.
+
+    /// What Build with AI changed and you haven't kept yet.
+    pub fn ai(&self) -> Option<&AiChange> {
+        self.ai.as_ref()
+    }
+
+    /// Build with AI's `after`: shown at once as one undo step, marked as
+    /// AI's (what it added) and not saved until [`Self::keep_ai`].
+    pub fn apply_ai(&mut self, after: Flow, cx: &mut Context<Self>) {
+        let before = self.ai.as_ref().map_or_else(|| self.flow.clone(), |ai| ai.before.clone());
+        let ids = |flow: &Flow| -> (BTreeSet<NodeId>, BTreeSet<WireId>) {
+            let mut nodes = BTreeSet::new();
+            let mut wires = BTreeSet::new();
+            for graph in std::iter::once(&flow.graph).chain(flow.swarms.values().map(|swarm| &swarm.graph)) {
+                nodes.extend(graph.nodes.iter().map(|node| node.id.clone()));
+                wires.extend(graph.wires.iter().map(|wire| wire.id.clone()));
+            }
+            (nodes, wires)
+        };
+        let (old_nodes, old_wires) = ids(&before);
+        let (new_nodes, new_wires) = ids(&after);
+        let change = AiChange {
+            before,
+            nodes: new_nodes.difference(&old_nodes).cloned().collect(),
+            wires: new_wires.difference(&old_wires).cloned().collect(),
+        };
+        self.ai = Some(change);
+        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(after) };
+        if !self.scope.is_empty() {
+            self.scope.clear();
+            cx.emit(DocEvent::ScopeChanged);
+        }
+        self.apply(edit, cx);
+        self.ids.see(&self.flow);
+    }
+
+    /// Keep: AI's change is yours now, and saved.
+    pub fn keep_ai(&mut self, cx: &mut Context<Self>) -> Option<std::io::Result<()>> {
+        self.ai.take()?;
+        let saved = self.flush_noted(Some("Built with AI, kept by you"));
+        cx.emit(DocEvent::Changed);
+        cx.notify();
+        saved
+    }
+
+    /// Undo: the flow as it was before Build with AI's change.
+    pub fn undo_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(ai) = self.ai.take() else { return };
+        let edit = Edit::Replace { before: Box::new(self.flow.clone()), after: Box::new(ai.before) };
+        if !self.scope.is_empty() {
+            self.scope.clear();
+            cx.emit(DocEvent::ScopeChanged);
+        }
+        self.apply(edit, cx);
+        self.ids.see(&self.flow);
+    }
+
+    // Nodes, wires and comments as wholes.
+
+    /// Change a node's name, colour, turned off or kind (one undo step;
+    /// `typing` groups keystrokes).
+    pub fn update_whole(&mut self, node: &NodeId, typing: Option<&'static str>, change: impl FnOnce(&mut Node), cx: &mut Context<Self>) {
+        let Some(before) = self.node(node).cloned() else { return };
+        let mut after = before.clone();
+        change(&mut after);
+        if after == before {
+            return;
+        }
+        let edit = Edit::PutNode { scope: self.scope.clone(), before, after };
+        match typing {
+            Some(field) => self.apply_typing(FieldKey { scope: self.scope.clone(), node: Some(node.clone()), field }, edit, cx),
+            None => self.apply(edit, cx),
+        }
+    }
+
+    /// Replace a wire of the shown graph with `after` (same id).
+    pub fn put_wire(&mut self, after: Wire, cx: &mut Context<Self>) {
+        let Some(before) = self.wire(&after.id).cloned() else { return };
+        if before == after {
+            return;
+        }
+        self.apply(Edit::SetWire { scope: self.scope.clone(), before, after }, cx);
+    }
+
+    /// A wire's reroute dots moved live during a drag, not yet in the history.
+    pub fn preview_wire(&mut self, wire: &Wire, cx: &mut Context<Self>) {
+        let Some(graph) = edit::graph_mut(&mut self.flow, &self.scope) else { return };
+        if let Some(at) = graph.wires.iter_mut().find(|at| at.id == wire.id) {
+            *at = wire.clone();
+        }
+        cx.notify();
+    }
+
+    /// A drag of a wire's dot ended: one undo step from `before`.
+    pub fn commit_wire(&mut self, before: Wire, cx: &mut Context<Self>) {
+        let Some(after) = self.wire(&before.id).cloned() else { return };
+        if after == before {
+            return;
+        }
+        self.typing = None;
+        self.history.push(Edit::SetWire { scope: self.scope.clone(), before, after });
+        self.changed(cx);
+    }
+
+    /// The shown graph's comments, replaced as one undo step.
+    pub fn set_comments(&mut self, after: Vec<Comment>, typing: Option<&'static str>, cx: &mut Context<Self>) {
+        let before = self.graph().comments.clone();
+        if before == after {
+            return;
+        }
+        let edit = Edit::SetComments { scope: self.scope.clone(), before, after };
+        match typing {
+            Some(field) => self.apply_typing(FieldKey { scope: self.scope.clone(), node: None, field }, edit, cx),
+            None => self.apply(edit, cx),
+        }
+    }
+
+    /// Comments moved or resized live during a drag (with the nodes they
+    /// carry), not yet in the history.
+    pub fn preview_comments(&mut self, comments: Vec<Comment>, cx: &mut Context<Self>) {
+        if let Some(graph) = edit::graph_mut(&mut self.flow, &self.scope) {
+            graph.comments = comments;
+        }
+        cx.notify();
+    }
+
+    /// A comment drag ended: its change and the nodes' moves as one step.
+    pub fn commit_comment_drag(
+        &mut self,
+        before: Vec<Comment>,
+        moves: Vec<(NodeId, geometry::Pos, geometry::Pos)>,
+        cx: &mut Context<Self>,
+    ) {
+        let after = self.graph().comments.clone();
+        let moves: Vec<_> = moves.into_iter().filter(|(_, from, to)| from != to).collect();
+        let mut edits = Vec::new();
+        if before != after {
+            edits.push(Edit::SetComments { scope: self.scope.clone(), before, after });
+        }
+        if !moves.is_empty() {
+            edits.push(Edit::Move { scope: self.scope.clone(), moves });
+        }
+        if edits.is_empty() {
+            return;
+        }
+        self.typing = None;
+        self.history.push(if edits.len() == 1 { edits.remove(0) } else { Edit::Batch(edits) });
+        self.changed(cx);
+    }
+
+    /// A fresh comment id for the shown graph (`c3`).
+    pub fn comment_id(&self) -> String {
+        let used: BTreeSet<&str> = self.graph().comments.iter().map(|comment| comment.id.as_str()).collect();
+        (1..).map(|n| format!("c{n}")).find(|id| !used.contains(id.as_str())).unwrap_or_default()
+    }
+}
+
+/// Write `flow` to `place` (your store bumps its rev; a project file is
+/// saved with a version note).
+fn write(place: &Place, flow: &mut Flow, note: Option<&str>) -> std::io::Result<()> {
+    match place {
+        Place::User(store) => store.save(flow),
+        Place::Project(path) => {
+            flow.rev += 1;
+            dove_flow::project::save_noted(path, flow, note)
+        }
     }
 }
 

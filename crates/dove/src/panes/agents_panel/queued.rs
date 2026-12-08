@@ -13,7 +13,7 @@ use gpui_kit::*;
 
 use crate::{
     agents::AgentSession,
-    kit::IconBtn,
+    kit::{Control as _, IconBtn},
     theme::{Tokens, with_alpha},
 };
 
@@ -54,6 +54,7 @@ pub(super) fn queued_rows(session: &Entity<AgentSession>, t: &Tokens, cx: &App) 
             .child(
                 div()
                     .id(("queued-send-now", ix))
+                    .control(accesskit::Role::Button, "Send now", t)
                     .text_size(px(12.))
                     .text_color(t.blue)
                     .cursor_pointer()

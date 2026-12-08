@@ -61,6 +61,9 @@ mod menus;
 mod peek;
 mod gutter;
 mod toolbar;
+mod ai_change;
+mod explain;
+mod typing;
 mod inline_edit;
 mod views;
 mod lightbulb;
@@ -69,8 +72,11 @@ mod caret;
 mod editorconfig;
 pub(crate) mod prefs;
 mod minimap;
+mod blame;
 
 pub(crate) use ask::Ask;
+pub(crate) use explain::{cost_text, model_and_cost};
+pub(crate) use agent_changes::agent_editing_line;
 use agent_changes::AgentChanges;
 
 actions!(
@@ -106,7 +112,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-alt-f12", PeekReferences, editor),
         KeyBinding::new("ctrl-shift-f12", PeekImplementations, editor),
         KeyBinding::new("ctrl-f2", ChangeAllOccurrences, editor),
-        KeyBinding::new("ctrl-/", ToggleLineComment, editor),
+        // Ctrl / shows the keys (`actions::ShowKeys`); the line comment is
+        // Ctrl K Ctrl C (`palette::CHORDS`).
         KeyBinding::new("ctrl-shift-[", FoldHere, editor),
         // Ctrl Y keeps the agent's change the caret is in. On the editor it
         // sits at the input's own depth, where the input's Redo would win;
@@ -240,7 +247,7 @@ pub struct FilePanel {
     /// `spawn`); made on the first menu.
     menu_mark: Option<input::RangeDecorationCollection>,
     /// Ctrl+I: its prompt, and the change waiting for Keep or Undo.
-    ai: inline_edit::AiEdits,
+    ai: ai_change::AiEdits,
     /// The open peek window.
     peek: Option<peek::PeekView>,
     /// Where the pane was drawn, for placing what floats over the code.
@@ -262,6 +269,9 @@ pub struct FilePanel {
     /// The small overview of the file by the scrollbar (Settings › Editor ›
     /// Minimap).
     minimap: minimap::Minimap,
+    /// Who changed each line: the blame column, the current line's note,
+    /// the commit card and the histories.
+    blame: blame::BlameView,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -323,7 +333,7 @@ impl FilePanel {
         let debug = EditorDebug::new(&path, &editor, cx.weak_entity().into(), cx);
         gutter::install(&editor, cx);
         let agent_changes = AgentChanges::new(&editor, cx);
-        let ai = inline_edit::AiEdits::new(&editor, cx);
+        let ai = ai_change::AiEdits::new(&editor, cx);
         let disk = disk::DiskWatch::new(&editor, &path, cx);
         let is_markdown = language == "markdown";
         let rendered_view = is_markdown.then(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
@@ -340,8 +350,9 @@ impl FilePanel {
         let open_quick_fix: Rc<dyn Fn(usize, &mut Window, &mut App)> =
             Rc::new(|_, window, cx| window.dispatch_action(Box::new(QuickFix), cx));
         editor.update(cx, |editor, _| editor.set_line_annotation_click(Some(open_quick_fix)));
-        // The AI suggestion: faint ghost text, then "Tab accept".
-        let hint = {
+        // The AI suggestion: faint ghost text, then "Tab accept all  Ctrl →
+        // one word  Esc dismiss · the model".
+        let hint = move |tail: SharedString, cx: &App| {
             let t = tokens(cx);
             input::InlineCompletionHint {
                 ghost: t.text_faint,
@@ -349,12 +360,30 @@ impl FilePanel {
                 key_font: t.mono_font.clone(),
                 key_text: t.text_secondary,
                 key_background: t.veil(0x14),
-                label: "accept".into(),
+                label: "accept all".into(),
                 label_font: t.ui_font.clone(),
                 label_text: t.text_muted,
+                more: vec![("Ctrl →".into(), "one word".into()), ("Esc".into(), "dismiss".into())],
+                tail,
             }
         };
-        editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
+        let first = hint(SharedString::default(), cx);
+        editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(first)));
+        // The model that suggests, once its name is read off the UI thread.
+        {
+            let editor = editor.downgrade();
+            cx.spawn(async move |_, cx| {
+                let tail = cx.background_executor().spawn(async { crate::lsp::suggest::model_label() }).await;
+                let Some(tail) = tail else {
+                    return;
+                };
+                cx.update(|cx| {
+                    let hint = hint(format!("· {tail}").into(), cx);
+                    let _ = editor.update(cx, |editor, _| editor.set_inline_completion_hint(Some(hint)));
+                });
+            })
+            .detach();
+        }
         let hover_card = cx.new(|cx| {
             let place = deps
                 .project
@@ -394,9 +423,13 @@ impl FilePanel {
 
         let mut subscriptions = vec![
             cx.subscribe_in(&hover_card, window, |this, _, event: &HoverCardEvent, window, cx| {
-                // The others are a placed card's, which a file pane's is not.
-                if let HoverCardEvent::FindReferences(offset) = event {
-                    this.open_references(*offset, window, cx);
+                // Dismissed and GoToDefinition are a placed card's, which a
+                // file pane's is not.
+                match event {
+                    HoverCardEvent::FindReferences(offset) => this.open_references(*offset, window, cx),
+                    HoverCardEvent::FixWithAi { lines, instruction } => this.fix_with_ai(lines.clone(), instruction.clone(), window, cx),
+                    HoverCardEvent::Explain { lines, question } => this.explain_lines(lines.clone(), question.clone(), cx),
+                    HoverCardEvent::Dismissed | HoverCardEvent::GoToDefinition(_) => {}
                 }
             }),
             cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| {
@@ -408,6 +441,8 @@ impl FilePanel {
             }),
             cx.observe(&editor, |this, _, cx| {
                 this.sync_selection_mark(cx);
+                this.sync_blame_note(cx);
+                this.sync_typing(cx);
                 cx.notify();
             }),
             cx.subscribe(&deps.project, |this, project, event: &ProjectEvent, cx| {
@@ -426,6 +461,7 @@ impl FilePanel {
                 if matches!(event, ProjectEvent::Tick | ProjectEvent::GitChanged) {
                     this.check_disk(window, cx);
                     this.check_waiting(window, cx);
+                    this.run_waiting_ai_change(window, cx);
                     this.follow_agent(cx);
                 }
             }),
@@ -505,6 +541,7 @@ impl FilePanel {
             caret: caret::AgentCaret::default(),
             prefs: None,
             minimap: minimap::Minimap::default(),
+            blame: blame::BlameView::default(),
             _subscriptions: subscriptions,
         };
         this.apply_settings(window, cx);
@@ -782,6 +819,7 @@ impl FilePanel {
         self.debug.edited(&self.path, &self.editor, cx);
         self.agent_changes.schedule(cx);
         self.check_ai_change(cx);
+        self.track_next_edit(cx);
         self.refresh_find(false, cx);
         cx.notify();
     }
@@ -870,6 +908,7 @@ impl FilePanel {
         }
         self.gutter.set(marks, cx);
         self.ruler.set(ruler, cx);
+        self.refresh_blame(cx);
         if self.hunks != hunks {
             if self.hunks.len() != hunks.len() {
                 self.diff_label = format!("{} vs index", hunks.len()).into();
@@ -1138,7 +1177,7 @@ impl FilePanel {
     /// change the key goes on to the editor's Redo.
     fn keep_change_at_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let line = self.editor.read(cx).cursor_position().line as usize;
-        if self.ai_change_at(line) {
+        if self.ai_change_at(line, cx) {
             self.keep_ai_change(cx);
         } else if let Some(ix) = self.agent_changes.at_line(line) {
             self.keep_agent_hunk(ix, window, cx);
@@ -1663,6 +1702,11 @@ impl Panel for FilePanel {
 
 impl Render for FilePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // An agent started or stopped working on its lines here: the note
+        // under them and the suggestions follow.
+        if self.sync_editing_lines(cx) {
+            self.sync_typing(cx);
+        }
         let t = tokens(cx);
         // The bar offering to install the file's missing language server.
         let missing = (self.lsp_missing && !self.rendered && self.load_error.is_none())
@@ -1675,7 +1719,12 @@ impl Render for FilePanel {
                 None
             }
         };
-        let body = if self.rendered
+        // The Search tab's Replace preview takes the code's place in the
+        // front file.
+        let replace_preview = crate::panes::sidebar::replace::preview_in(&self.deps.workspace, cx.entity_id(), cx);
+        let body = if let Some(preview) = replace_preview {
+            preview.into_any_element()
+        } else if self.rendered
             && let Some(image) = &self.image
         {
             image.clone().into_any_element()
@@ -1735,6 +1784,7 @@ impl Render for FilePanel {
                 .child(
                     Editor::new(&self.editor)
                         .bordered(false)
+                        .aria_label(self.file_name())
                         .readonly(self.view_only)
                         .xsmall()
                         .line_height(t.editor_line_height)
@@ -1771,6 +1821,9 @@ impl Render for FilePanel {
             // Keeps the gutter's square fill off the pane's rounded bottom
             // corner.
             .pb(px(4.))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| this.blame_pointer_moved(event.position, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ToggleBlame, _, cx| this.toggle_blame(cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::ShowFileHistory, _, cx| this.open_file_history(cx)))
             .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save(window, cx)))
             .on_action(cx.listener(|this, _: &CloseFile, window, cx| this.close(window, cx)))
             .on_action(cx.listener(|this, _: &CopyPath, _, cx| this.copy_path(false, cx)))
@@ -1801,7 +1854,14 @@ impl Render for FilePanel {
             // the editor.
             .capture_action(cx.listener(|this, _: &input::Escape, _, cx| {
                 this.signature_help.update(cx, |help, cx| help.dismiss(cx));
-                if this.close_peek(cx) {
+                if this.close_peek(cx) || this.close_blame_popovers(cx) || this.close_explain(cx) || this.dismiss_next_edit(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            // Tab jumps to the next edit, or makes it, ahead of the editor's
+            // indent; a suggestion or the completion menu keeps Tab.
+            .capture_action(cx.listener(|this, _: &input::IndentInline, window, cx| {
+                if this.tab_next_edit(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -1845,8 +1905,10 @@ impl Render for FilePanel {
             .when(!self.is_loading() && (self.load_error.is_none() || self.image.is_some()), |this| {
                 this.child(self.render_breadcrumb(cx))
             })
+            .children(self.render_blame_bar(cx))
             .children(self.render_disk_banner(cx))
             .children(crate::pages::settings::json::banner(&self.path, cx))
+            .children(crate::pages::flows::file_banner(&self.path, cx))
             .children(server_bar)
             // The code starts 2px under the breadcrumb.
             .child(div().flex_1().min_h_0().pt(px(2.)).child(body))
@@ -1854,6 +1916,8 @@ impl Render for FilePanel {
             .children(self.render_menu_line_dot(cx))
             // The Worker's caret is part of the code: popovers cover it.
             .children(self.render_agent_caret(cx))
+            .children(self.render_ai_chips(cx))
+            .children(self.render_next_place(cx))
             .when_some(self.quick_fix.as_ref(), |this, (popover, _)| this.child(quick_fix::overlay(popover, cx)))
             .when_some(self.references.as_ref(), |this, (popover, _)| this.child(references::overlay(popover, cx)))
             .when_some(self.rename.as_ref(), |this, (popover, _)| this.child(rename::overlay(popover, cx)))
@@ -1863,6 +1927,9 @@ impl Render for FilePanel {
             .children(toolbar)
             .children(self.render_lightbulb(cx))
             .children(self.render_find(window, cx))
+            .children(crate::panes::sidebar::replace::card_in(&self.deps.workspace, cx.entity_id(), cx))
+            .children(crate::panes::sidebar::replace::after_in(&self.deps.workspace, cx.entity_id(), cx))
+            .children(self.render_blame_overlays(cx))
             .when_some(self.menu.as_ref(), |this, (menu, _)| this.child(crate::kit::menu_overlay(menu, cx)))
             .when(!self.rendered && self.load_error.is_none(), |this| {
                 // No hover card over an open right-click menu.

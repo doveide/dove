@@ -19,7 +19,7 @@ use super::{
     side::report,
 };
 use crate::{
-    kit::{Btn, section_label},
+    kit::{Btn, Control as _, section_label},
     panes::{diff_surface::compute::Highlights, file_icon, language_for},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -107,7 +107,7 @@ impl ChangesPage {
                 } else {
                     format!("{} changed the same lines as you in {first}. Pick what to keep, then finish the pull.", theirs.trim_end_matches("'s"))
                 }))
-                .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", "Cancel the pull", t.text_secondary, cx.listener(|this, _, window, cx| {
+                .child(div().flex().child(div().flex_1()).child(link("changes-cancel-pull", "Cancel the pull", t.text_secondary, &t, cx.listener(|this, _, window, cx| {
                     this.run_git("Cancelling the pull", |root| dove_git::sync::abort_merge(&root), report, window, cx)
                 })).text_size(px(12.)))),
         );
@@ -121,6 +121,8 @@ impl ChangesPage {
                 div().px(px(6.)).child(
                     div()
                         .id(SharedString::from(format!("conflict:{path}")))
+                        .control(accesskit::Role::ListItem, if open { format!("{path}, conflicts left") } else { format!("{path}, resolved") }, &t)
+                        .aria_selected(selected)
                         .flex()
                         .items_center()
                         .gap(px(7.))
@@ -232,12 +234,13 @@ impl ChangesPage {
                     .flex_col()
                     .py(px(6.))
                     .child(step(1, if total == 1 { format!("Resolve the conflict in {first}") } else { format!("Resolve the conflicts in {total} files") }, &format!("{} of {total} done", total - left_count), !resolved, &t))
-                    .child(div().id("changes-check-builds").cursor_pointer().on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::actions::CheckProject), cx))).child(step(2, "Check it builds".into(), "Runs cargo check. Optional.", false, &t)))
+                    .child(div().id("changes-check-builds").control(accesskit::Role::Button, "Check it builds", &t).cursor_pointer().on_click(cx.listener(|_, _, window, cx| window.dispatch_action(Box::new(crate::actions::CheckProject), cx))).child(step(2, "Check it builds".into(), "Runs cargo check. Optional.", false, &t)))
                     .child(step(3, finish.into(), finish_note, resolved, &t)),
             )
             .child(
                 div()
                     .id("changes-let-worker")
+                    .control(accesskit::Role::Button, "Let Worker resolve it", &t)
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -304,7 +307,7 @@ impl ChangesPage {
             .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
             .child(div().text_size(px(12.)).text_color(t.red).child(if left == 1 { "1 conflict left".to_string() } else { format!("{left} conflicts left") }))
             .child(div().flex_1())
-            .child(link("changes-open-conflict", "Open in editor", t.text_secondary, cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))).text_size(px(12.)));
+            .child(link("changes-open-conflict", "Open in editor", t.text_secondary, t, cx.listener(move |this, _, window, cx| this.open_in_editor(open.clone(), 0, window, cx))).text_size(px(12.)));
         let code = |range: Range<usize>, bg: Option<Hsla>| {
             div().flex().flex_col().children(range.filter_map(|ix| {
                 let line = shown.lines.get(ix)?.as_ref()?;

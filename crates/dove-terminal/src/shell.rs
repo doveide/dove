@@ -1,5 +1,4 @@
 use std::env;
-#[cfg(windows)]
 use std::path::PathBuf;
 
 /// The user's default shell and its arguments.
@@ -32,7 +31,6 @@ pub fn default_shell() -> (String, Vec<String>) {
 }
 
 /// Look `program` up on `PATH`.
-#[cfg(windows)]
 pub fn find_in_path(program: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)

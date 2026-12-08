@@ -1,0 +1,653 @@
+//! A call that asks permission, read for its card (sheet "Agent asks
+//! permission · every kind of request"): what kind of action it is, what it
+//! names, what it would do ("Only reads your files", "Doesn't use the
+//! internet", "Runs code from the internet when it installs"), what it
+//! would change (an edit's lines, the files a delete removes, what a push
+//! sends) and a safer way to run it when there is one.
+
+use std::path::{Component, Path};
+
+use dove_agent_model::{FactMark, PermissionRequest, PushInfo, RequestFact, RequestKind};
+use serde_json::Value;
+
+use super::{Category, command_category, deletes_a_file, is_local_url, program, rules, segments, words};
+use crate::tools::Tier;
+
+/// The most lines of an edit a card shows.
+const DIFF_LINES: usize = 8;
+/// The most files of a delete a card lists.
+const FILES: usize = 12;
+
+/// Describe a call of `tool` with `args` (tier `tier`) working in `cwd`;
+/// `why` is what the agent wrote just before it.
+pub fn describe(tool: &str, args: &Value, tier: Tier, cwd: Option<&Path>, why: Option<String>) -> PermissionRequest {
+    let project = cwd.and_then(|cwd| cwd.file_name()).map(|name| name.to_string_lossy().into_owned());
+    let mut request = if let Some(line) = args.get("command").and_then(Value::as_str) {
+        command(line, cwd)
+    } else if tool.starts_with("mcp__") {
+        mcp(tool, args, tier)
+    } else {
+        match tool {
+            "edit" | "write" => edit(tool, args, cwd, project.as_deref()),
+            "web" => web(args),
+            "browser" => browser(args),
+            "computer" => computer(args),
+            _ => PermissionRequest { kind: RequestKind::Other, subject: tool.to_owned(), ..Default::default() },
+        }
+    };
+    request.why = why.map(|why| why.trim().to_owned()).filter(|why| !why.is_empty());
+    request.project = project;
+    request
+}
+
+fn fact(mark: FactMark, text: impl Into<String>) -> RequestFact {
+    RequestFact { mark, text: text.into() }
+}
+
+/// What the agent wrote before its call, made a card's quote: its last
+/// paragraph, at most two sentences.
+pub fn why_from(text: &str) -> Option<String> {
+    let paragraph = text.trim().rsplit("\n\n").next()?.trim();
+    let paragraph = paragraph.trim_start_matches(['-', '*', '#', ' ']).replace('\n', " ");
+    if paragraph.is_empty() {
+        return None;
+    }
+    let mut end = paragraph.len();
+    let mut sentences = 0;
+    for (at, c) in paragraph.char_indices() {
+        if matches!(c, '.' | '!' | '?') && paragraph[at + 1..].starts_with(' ') {
+            sentences += 1;
+            if sentences == 2 {
+                end = at + 1;
+                break;
+            }
+        }
+    }
+    let mut why = paragraph[..end].trim().to_owned();
+    if why.chars().count() > 240 {
+        why = why.chars().take(239).collect::<String>() + "…";
+    }
+    Some(why)
+}
+
+/// How sure an action is to ask: the one a line's card is about.
+fn weight(category: Category) -> u8 {
+    match category {
+        Category::Publish => 5,
+        Category::Delete => 4,
+        Category::Internet => 3,
+        Category::Edit => 2,
+        Category::McpChange | Category::McpRead | Category::Run => 1,
+    }
+}
+
+fn command(line: &str, cwd: Option<&Path>) -> PermissionRequest {
+    let parts: Vec<(Vec<String>, Category)> = segments(line)
+        .iter()
+        .filter_map(|segment| {
+            let words = words(segment);
+            let category = command_category(&words)?;
+            Some((words, category))
+        })
+        .collect();
+    let subject = line.trim().to_owned();
+    let main = parts.iter().max_by_key(|(_, category)| weight(*category));
+    let online = parts.iter().any(|(_, category)| matches!(category, Category::Internet | Category::Publish));
+    let Some((words, category)) = main else {
+        return PermissionRequest { kind: RequestKind::Run, subject, ..Default::default() };
+    };
+    match category {
+        Category::Publish => push(line, &parts, cwd),
+        Category::Delete => {
+            let files: Vec<String> = operands(words).into_iter().take(FILES).collect();
+            PermissionRequest {
+                kind: RequestKind::Delete,
+                subject,
+                facts: vec![fact(FactMark::Warn, "Deleted for good: a command doesn't use the Recycle Bin")],
+                files,
+                ..Default::default()
+            }
+        },
+        Category::Internet if installs(words) => install(line, words, subject),
+        Category::Internet => {
+            let urls = rules::urls(words);
+            match urls.first() {
+                Some(url) if rules::only_reads(words) => PermissionRequest {
+                    kind: RequestKind::Internet,
+                    subject: format!("GET {url}"),
+                    facts: vec![fact(FactMark::Check, "Only reads the page"), fact(FactMark::Lock, "Sends the address, nothing from your code")],
+                    ..Default::default()
+                },
+                Some(url) => PermissionRequest {
+                    kind: RequestKind::Internet,
+                    subject,
+                    facts: vec![fact(FactMark::Warn, format!("Sends data to {}", rules::host(url).unwrap_or_else(|| url.clone())))],
+                    ..Default::default()
+                },
+                None => PermissionRequest { kind: RequestKind::Internet, subject, facts: vec![fact(FactMark::Online, "Uses the internet")], ..Default::default() },
+            }
+        },
+        _ => {
+            let mut facts = Vec::new();
+            if parts.iter().all(|(words, category)| *category == Category::Run && only_builds(words)) {
+                facts.push(fact(FactMark::Check, "Only reads your files"));
+            }
+            if parts.iter().any(|(words, _)| release(words)) {
+                facts.push(fact(FactMark::Clock, "Builds in release mode"));
+            }
+            if !online {
+                facts.push(fact(FactMark::Offline, "Doesn't use the internet"));
+            }
+            PermissionRequest { kind: RequestKind::Run, subject, facts, ..Default::default() }
+        },
+    }
+}
+
+/// The program's name and its words after options that wrap it
+/// (`sudo`, `env X=1`).
+fn command_words(words: &[String]) -> (String, Vec<String>) {
+    let at = words
+        .iter()
+        .position(|word| {
+            let wrapper = matches!(program(word).as_str(), "sudo" | "env" | "time" | "nohup" | "command" | "exec" | "doas");
+            !(wrapper || (word.contains('=') && !word.starts_with('-')))
+        })
+        .unwrap_or(0);
+    let name = words.get(at).map(|word| program(word)).unwrap_or_default();
+    (name, words.iter().skip(at + 1).map(|word| word.to_lowercase()).collect())
+}
+
+/// The words of a command that aren't options.
+fn operands(words: &[String]) -> Vec<String> {
+    let at = words.iter().position(|word| !(word.contains('=') && !word.starts_with('-'))).unwrap_or(0);
+    words.iter().skip(at + 1).filter(|word| !word.starts_with('-')).cloned().collect()
+}
+
+/// Whether a command installs packages.
+fn installs(words: &[String]) -> bool {
+    let (name, args) = command_words(words);
+    let first = args.iter().find(|arg| !arg.starts_with('-')).map(String::as_str);
+    match name.as_str() {
+        "npm" | "pnpm" | "bun" | "yarn" => matches!(first, Some("install" | "i" | "add" | "ci")) || (name == "yarn" && first.is_none()),
+        "pip" | "pip3" | "cargo" | "gem" | "go" | "brew" | "winget" | "choco" | "scoop" | "apt" | "apt-get" | "dnf" | "yum" => {
+            first == Some("install")
+        },
+        "python" | "python3" | "py" => args.windows(2).any(|pair| pair[0] == "-m" && pair[1] == "pip") && args.iter().any(|arg| arg == "install"),
+        "uv" | "poetry" => matches!(first, Some("add" | "pip")),
+        _ => false,
+    }
+}
+
+/// An install: in red, what it runs and fetches, and the same install
+/// without its scripts where the tool can.
+fn install(line: &str, words: &[String], subject: String) -> PermissionRequest {
+    let (name, args) = command_words(words);
+    let packages: Vec<&String> = args.iter().filter(|arg| !arg.starts_with('-')).skip(1).collect();
+    let mut facts = Vec::new();
+    let node = matches!(name.as_str(), "npm" | "pnpm" | "bun" | "yarn");
+    let scripts = match name.as_str() {
+        _ if node => !args.iter().any(|arg| arg == "--ignore-scripts"),
+        "pip" | "pip3" | "python" | "python3" | "py" | "uv" | "poetry" => !args.iter().any(|arg| arg.starts_with("--only-binary")),
+        "cargo" | "gem" | "go" => true,
+        _ => false,
+    };
+    if scripts {
+        facts.push(fact(FactMark::Warn, "Runs code from the internet when it installs"));
+    }
+    facts.push(fact(
+        FactMark::Download,
+        match packages.as_slice() {
+            [] => "Downloads what the project lists, from the internet".to_owned(),
+            [one] => format!("Downloads {one} and what it needs"),
+            more => format!("Downloads {} packages and what they need", more.len()),
+        },
+    ));
+    let safer = (node && scripts).then(|| with_flag(line, words, "--ignore-scripts"));
+    PermissionRequest { kind: RequestKind::Install, subject, facts, safer, ..Default::default() }
+}
+
+/// `line` with `flag` added to the simple command `words` came from.
+fn with_flag(line: &str, words: &[String], flag: &str) -> String {
+    let segment = segments(line).into_iter().find(|segment| super::words(segment) == words);
+    match segment {
+        Some(segment) if line.contains(&segment) => line.replacen(&segment, &format!("{segment} {flag}"), 1),
+        _ => format!("{} {flag}", line.trim()),
+    }
+}
+
+/// Builds, tests and checks that only write their own output.
+fn only_builds(words: &[String]) -> bool {
+    let (name, args) = command_words(words);
+    let first = args.iter().find(|arg| !arg.starts_with('-')).map(String::as_str);
+    match name.as_str() {
+        "cargo" => matches!(first, Some("check" | "build" | "b" | "test" | "t" | "bench" | "clippy" | "doc" | "tree" | "metadata" | "nextest")),
+        "git" => matches!(first, Some("status" | "diff" | "log" | "show" | "blame" | "branch" | "rev-parse")),
+        "go" => matches!(first, Some("build" | "test" | "vet")),
+        "dotnet" => matches!(first, Some("build" | "test")),
+        "npm" | "pnpm" | "yarn" | "bun" => matches!(first, Some("test" | "t")) || (first == Some("run") && args.iter().any(|arg| matches!(arg.as_str(), "test" | "lint" | "build" | "check" | "typecheck"))),
+        "pytest" | "tsc" | "eslint" | "mypy" | "ruff" | "ls" | "dir" | "cat" | "type" | "head" | "tail" | "wc" | "grep" | "rg" | "tree" => true,
+        _ => false,
+    }
+}
+
+/// A release build (`cargo bench`, `--release`).
+fn release(words: &[String]) -> bool {
+    let (name, args) = command_words(words);
+    (name == "cargo" && args.iter().find(|arg| !arg.starts_with('-')).is_some_and(|first| first == "bench"))
+        || args.iter().any(|arg| arg == "--release" || arg == "-r" && name == "cargo")
+}
+
+/// A push or publish: what it sends, as git tells it.
+fn push(line: &str, parts: &[(Vec<String>, Category)], cwd: Option<&Path>) -> PermissionRequest {
+    let mut facts = vec![fact(FactMark::Lock, "Pushing always asks. This can't be turned off.")];
+    let git_push = parts.iter().find(|(words, _)| {
+        let (name, args) = command_words(words);
+        name == "git" && args.iter().any(|arg| arg == "push")
+    });
+    let pull_request = parts.iter().find_map(|(words, _)| {
+        let (name, args) = command_words(words);
+        (name == "gh" && args.first().is_some_and(|arg| arg == "pr") && args.get(1).is_some_and(|arg| arg == "create")).then(|| {
+            words.windows(2).find(|pair| pair[0] == "--title" || pair[0] == "-t").map(|pair| pair[1].clone()).unwrap_or_else(|| "A new pull request".to_owned())
+        })
+    });
+    let info = match (git_push, cwd) {
+        (Some((words, _)), Some(cwd)) => Some(git_push_info(words, cwd)),
+        _ => None,
+    };
+    if git_push.is_none() && pull_request.is_none() {
+        facts[0] = fact(FactMark::Lock, "Publishing always asks. This can't be turned off.");
+    }
+    let push = match (info, pull_request) {
+        (None, None) => None,
+        (info, pull_request) => {
+            let mut info = info.unwrap_or_default();
+            info.pull_request = pull_request;
+            Some(info)
+        },
+    };
+    PermissionRequest { kind: RequestKind::Push, subject: line.trim().to_owned(), facts, push, ..Default::default() }
+}
+
+/// Git's empty tree: what a branch's first commit is diffed from.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// `feat/x → origin` and `3 commits · 4 files · +38 −11` for a `git push`.
+fn git_push_info(words: &[String], cwd: &Path) -> PushInfo {
+    let git = |args: &[&str]| crate::subagent::isolation::git(cwd, args).ok().map(|out| out.trim().to_owned()).filter(|out| !out.is_empty());
+    let after: Vec<&String> = words.iter().skip_while(|word| word.as_str() != "push").skip(1).filter(|word| !word.starts_with('-')).collect();
+    let branch = after
+        .get(1)
+        .map(|refspec| refspec.split(':').next().unwrap_or(refspec).to_owned())
+        .or_else(|| git(&["rev-parse", "--abbrev-ref", "HEAD"]))
+        .unwrap_or_else(|| "HEAD".to_owned());
+    let remote = after.first().map(|remote| (*remote).clone()).unwrap_or_else(|| "origin".to_owned());
+    let base = format!("{remote}/{branch}");
+    let range = if git(&["rev-parse", "--verify", "--quiet", &base]).is_some() { format!("{base}..{branch}") } else { String::new() };
+    let commits = if range.is_empty() {
+        git(&["rev-list", "--count", &branch, "--not", "--remotes"])
+    } else {
+        git(&["rev-list", "--count", &range])
+    };
+    // Nothing of the branch on the remote: what it sends is its commits
+    // no remote has, from the parent of the oldest (or from nothing, when
+    // the branch's first commit is among them).
+    let diff_base = if range.is_empty() {
+        git(&["merge-base", &branch, &format!("{remote}/HEAD")])
+            .or_else(|| {
+                let oldest = git(&["rev-list", "--reverse", &branch, "--not", "--remotes"])?.lines().next()?.to_owned();
+                Some(git(&["rev-parse", "--verify", "--quiet", &format!("{oldest}^")]).unwrap_or_else(|| EMPTY_TREE.to_owned()))
+            })
+            .map(|base| format!("{base}..{branch}"))
+    } else {
+        Some(range.clone())
+    };
+    let shortstat = diff_base.and_then(|range| git(&["diff", "--shortstat", &range]));
+    let stats = commits.and_then(|count| count.parse::<usize>().ok()).map(|count| {
+        let mut text = format!("{count} {}", if count == 1 { "commit" } else { "commits" });
+        if let Some((files, added, removed)) = shortstat.as_deref().map(parse_shortstat) {
+            text.push_str(&format!(" · {files} {} · +{added} −{removed}", if files == 1 { "file" } else { "files" }));
+        }
+        text
+    });
+    PushInfo { target: format!("{branch} → {remote}"), stats, pull_request: None }
+}
+
+/// Files, lines added and removed from `git diff --shortstat`.
+fn parse_shortstat(text: &str) -> (usize, usize, usize) {
+    let mut out = (0, 0, 0);
+    for part in text.split(',') {
+        let mut words = part.split_whitespace();
+        let Some(n) = words.next().and_then(|n| n.parse().ok()) else { continue };
+        match words.next() {
+            Some(word) if word.starts_with("file") => out.0 = n,
+            Some(word) if word.starts_with("insertion") => out.1 = n,
+            Some(word) if word.starts_with("deletion") => out.2 = n,
+            _ => {},
+        }
+    }
+    out
+}
+
+fn edit(tool: &str, args: &Value, cwd: Option<&Path>, project: Option<&str>) -> PermissionRequest {
+    let entries: Vec<&Value> = match args.get("files").and_then(Value::as_array) {
+        Some(files) if !files.is_empty() => files.iter().collect(),
+        _ => vec![args],
+    };
+    let path_of = |entry: &Value| entry.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty()).map(str::to_owned);
+    let paths: Vec<String> = entries.iter().filter_map(|entry| path_of(entry)).collect();
+    if deletes_a_file(args) {
+        let files: Vec<String> = entries
+            .iter()
+            .filter(|entry| deletes_a_file(entry))
+            .filter_map(|entry| path_of(entry))
+            .map(|path| shown_path(&path, cwd))
+            .take(FILES)
+            .collect();
+        return PermissionRequest {
+            kind: RequestKind::Delete,
+            subject: files.first().cloned().unwrap_or_default(),
+            facts: vec![fact(FactMark::Undo, "Go to the Recycle Bin. Undo works from the task.")],
+            files,
+            ..Default::default()
+        };
+    }
+    let diff = entries.iter().flat_map(|entry| diff_lines(tool, entry)).take(DIFF_LINES).collect();
+    let outside = cwd.and_then(|cwd| paths.iter().find(|path| is_outside(path, cwd)).cloned());
+    match outside {
+        Some(path) => {
+            let full = cwd.map_or_else(|| path.clone(), |cwd| crate::tools::util::resolve_path(cwd, &path).display().to_string());
+            PermissionRequest {
+                kind: RequestKind::EditOutside,
+                facts: vec![fact(FactMark::Warn, reach(&full, project))],
+                subject: full,
+                diff,
+                ..Default::default()
+            }
+        },
+        None => {
+            let mut subject = paths.first().map(|path| shown_path(path, cwd)).unwrap_or_default();
+            if paths.len() > 1 {
+                subject.push_str(&format!(" and {} more", paths.len() - 1));
+            }
+            PermissionRequest {
+                kind: RequestKind::Edit,
+                subject,
+                facts: vec![fact(FactMark::Check, "Changes still wait for you to Keep them")],
+                diff,
+                ..Default::default()
+            }
+        },
+    }
+}
+
+/// The files an `edit` or `write` call names (where a move goes too).
+pub fn paths(args: &Value) -> Vec<&str> {
+    let entries: Vec<&Value> = match args.get("files").and_then(Value::as_array) {
+        Some(files) if !files.is_empty() => files.iter().collect(),
+        _ => vec![args],
+    };
+    entries
+        .into_iter()
+        .flat_map(|entry| ["path", "to"].into_iter().filter_map(move |key| entry.get(key).and_then(Value::as_str)))
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+/// Whether an `edit` or `write` call changes a file outside `cwd`.
+pub fn reaches_outside(tool: &str, args: &Value, cwd: &Path) -> bool {
+    matches!(tool, "edit" | "write") && paths(args).into_iter().any(|path| is_outside(path, cwd))
+}
+
+/// Whether an `edit` or `write` call changes what agents may do: the
+/// project's or the user's permission rules, or the project's settings.
+pub fn changes_rules(tool: &str, args: &Value, cwd: &Path, agent_dir: Option<&Path>) -> bool {
+    if !matches!(tool, "edit" | "write") {
+        return false;
+    }
+    let key = |path: &Path| crate::tools::util::lexical_normalize(path).to_string_lossy().replace('\\', "/").to_lowercase();
+    let guarded: Vec<String> = [Some(rules::project_file(cwd)), Some(cwd.join(".dove").join("settings.json")), agent_dir.map(rules::user_file), agent_dir.map(|dir| dir.join("config.json"))]
+        .into_iter()
+        .flatten()
+        .map(|path| key(&path))
+        .collect();
+    paths(args).into_iter().any(|path| guarded.contains(&key(&crate::tools::util::resolve_path(cwd, path))))
+}
+
+/// Whether `path` (as the call names it) is outside `cwd`.
+pub fn is_outside(path: &str, cwd: &Path) -> bool {
+    let full = crate::tools::util::lexical_normalize(&crate::tools::util::resolve_path(cwd, path));
+    let root = crate::tools::util::lexical_normalize(cwd);
+    let key = |path: &Path| path.components().filter(|part| !matches!(part, Component::CurDir)).map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
+    !key(&full).starts_with(&key(&root))
+}
+
+/// What an edit outside the project reaches.
+fn reach(path: &str, project: Option<&str>) -> String {
+    let lower = path.replace('\\', "/").to_lowercase();
+    if lower.contains("/.cargo/") {
+        "Affects every Rust project on this computer".to_owned()
+    } else if lower.ends_with("/.gitconfig") || lower.contains("/.config/git/") {
+        "Affects every git repository on this computer".to_owned()
+    } else if lower.ends_with("/.npmrc") {
+        "Affects every npm project on this computer".to_owned()
+    } else if lower.contains("/.ssh/") {
+        "Changes how this computer signs in to servers".to_owned()
+    } else {
+        format!("Outside {}", project.unwrap_or("the project"))
+    }
+}
+
+/// `path` as the project names it (relative inside it), with `/`.
+fn shown_path(path: &str, cwd: Option<&Path>) -> String {
+    match cwd {
+        Some(cwd) => crate::tools::util::display_path(cwd, &crate::tools::util::resolve_path(cwd, path)),
+        None => path.replace('\\', "/"),
+    }
+}
+
+/// The lines an edit or a write adds and removes.
+fn diff_lines(tool: &str, entry: &Value) -> Vec<String> {
+    let lines = |prefix: &str, text: &str| text.lines().map(|line| format!("{prefix} {line}")).collect::<Vec<_>>();
+    let text = |key: &str| entry.get(key).and_then(Value::as_str);
+    if tool == "write" {
+        return text("content").map(|content| lines("+", content)).unwrap_or_default();
+    }
+    if let Some(diff) = text("diff") {
+        return diff
+            .lines()
+            .filter(|line| (line.starts_with('+') || line.starts_with('-')) && !line.starts_with("+++") && !line.starts_with("---"))
+            .map(|line| format!("{} {}", &line[..1], &line[1..]))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for edit in entry.get("edits").and_then(Value::as_array).into_iter().flatten() {
+        out.extend(edit.get("old").and_then(Value::as_str).map(|old| lines("-", old)).unwrap_or_default());
+        out.extend(edit.get("new").and_then(Value::as_str).map(|new| lines("+", new)).unwrap_or_default());
+    }
+    for change in entry.get("changes").and_then(Value::as_array).into_iter().flatten() {
+        out.extend(change.get("text").and_then(Value::as_str).map(|text| lines("+", text)).unwrap_or_default());
+    }
+    if let Some(new) = text("text") {
+        out.extend(lines("+", new));
+    }
+    out
+}
+
+fn web(args: &Value) -> PermissionRequest {
+    let url = args.get("url").and_then(Value::as_str).or_else(|| args.get("query").and_then(Value::as_str)).unwrap_or_default();
+    let searches = args.get("url").is_none() && args.get("query").is_some();
+    PermissionRequest {
+        kind: RequestKind::Internet,
+        subject: if searches { format!("Search: {url}") } else { format!("GET {url}") },
+        facts: vec![
+            fact(FactMark::Check, if searches { "Only reads the results" } else { "Only reads the page" }),
+            fact(FactMark::Lock, if searches { "Sends the search, nothing from your code" } else { "Sends the address, nothing from your code" }),
+        ],
+        ..Default::default()
+    }
+}
+
+fn browser(args: &Value) -> PermissionRequest {
+    let url = args.get("url").and_then(Value::as_str).unwrap_or_default();
+    let mut facts = vec![fact(FactMark::Eye, "Opens the page in a browser it drives")];
+    if !is_local_url(url) {
+        facts.push(fact(FactMark::Warn, "Can click and fill in forms on the site"));
+    }
+    PermissionRequest { kind: RequestKind::Internet, subject: format!("Open {url}"), facts, ..Default::default() }
+}
+
+fn computer(args: &Value) -> PermissionRequest {
+    let action = args.get("action").and_then(Value::as_str).unwrap_or("use");
+    PermissionRequest {
+        kind: RequestKind::Computer,
+        subject: action.replace('_', " "),
+        facts: vec![fact(FactMark::Warn, "Moves the mouse and types in your other apps"), fact(FactMark::Eye, "Sees what's on your screen")],
+        ..Default::default()
+    }
+}
+
+fn mcp(tool: &str, args: &Value, tier: Tier) -> PermissionRequest {
+    let name = tool.trim_start_matches("mcp__");
+    let detail = match args {
+        Value::Object(object) if !object.is_empty() => {
+            let shown: Vec<String> = object
+                .iter()
+                .take(3)
+                .map(|(key, value)| match value {
+                    Value::String(text) => format!("{key}: {}", text.chars().take(60).collect::<String>()),
+                    other => format!("{key}: {}", other.to_string().chars().take(60).collect::<String>()),
+                })
+                .collect();
+            format!("{name}  {}", shown.join(", "))
+        },
+        _ => name.to_owned(),
+    };
+    let facts = vec![if tier == Tier::Read { fact(FactMark::Check, "Only reads") } else { fact(FactMark::Warn, "Can change things through this tool") }];
+    PermissionRequest { kind: RequestKind::Mcp, subject: detail, facts, ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::prelude::v1::test;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn run(line: &str) -> PermissionRequest {
+        describe("bash", &json!({ "command": line }), Tier::Exec, None, None)
+    }
+
+    fn marks(request: &PermissionRequest) -> Vec<(FactMark, &str)> {
+        request.facts.iter().map(|fact| (fact.mark, fact.text.as_str())).collect()
+    }
+
+    #[test]
+    fn a_bench_only_reads_builds_in_release_and_stays_offline() {
+        let request = run("cargo bench -p dove-git gutter");
+        assert_eq!(request.kind, RequestKind::Run);
+        assert_eq!(
+            marks(&request),
+            [
+                (FactMark::Check, "Only reads your files"),
+                (FactMark::Clock, "Builds in release mode"),
+                (FactMark::Offline, "Doesn't use the internet")
+            ]
+        );
+        assert_eq!(marks(&run("python make_report.py")), [(FactMark::Offline, "Doesn't use the internet")], "nothing claimed for a script");
+    }
+
+    #[test]
+    fn an_install_warns_and_offers_no_scripts() {
+        let request = run("npm install csv-writer-pro");
+        assert_eq!(request.kind, RequestKind::Install);
+        assert_eq!(request.facts[0].text, "Runs code from the internet when it installs");
+        assert_eq!(request.facts[1].text, "Downloads csv-writer-pro and what it needs");
+        assert_eq!(request.safer.as_deref(), Some("npm install csv-writer-pro --ignore-scripts"));
+        assert_eq!(run("cd web && npm i csv --ignore-scripts").safer, None, "already without scripts");
+        assert_eq!(run("cd web && npm i csv").safer.as_deref(), Some("cd web && npm i csv --ignore-scripts"));
+        assert_eq!(run("pip install requests").safer, None, "pip has no such switch");
+    }
+
+    #[test]
+    fn a_download_reads_and_an_upload_sends() {
+        let get = run("curl -sL https://docs.rs/notify/7.0/notify/struct.Debouncer.html");
+        assert_eq!(get.subject, "GET https://docs.rs/notify/7.0/notify/struct.Debouncer.html");
+        assert_eq!(get.facts[0].text, "Only reads the page");
+        let post = run("curl -d @notes.txt https://paste.example.com");
+        assert_eq!(post.facts[0], fact(FactMark::Warn, "Sends data to paste.example.com"));
+        let web = describe("web", &json!({ "url": "https://docs.rs/x" }), Tier::Exec, None, None);
+        assert_eq!(web.subject, "GET https://docs.rs/x");
+    }
+
+    #[test]
+    fn a_push_says_it_always_asks_and_names_the_pull_request() {
+        let request = run("git push origin feat/x && gh pr create --title \"Make the gutter debounce configurable\"");
+        assert_eq!(request.kind, RequestKind::Push);
+        assert_eq!(request.facts[0].text, "Pushing always asks. This can't be turned off.");
+        assert_eq!(request.push.and_then(|push| push.pull_request).as_deref(), Some("Make the gutter debounce configurable"));
+        assert_eq!(parse_shortstat(" 4 files changed, 38 insertions(+), 11 deletions(-)"), (4, 38, 11));
+        assert_eq!(parse_shortstat(" 1 file changed, 2 deletions(-)"), (1, 0, 2));
+    }
+
+    #[test]
+    fn a_push_of_a_branch_no_remote_has_counts_all_it_sends() {
+        let dir = std::env::temp_dir().join(format!("dove-push-info-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "feat/x"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "a"]);
+        std::fs::write(dir.join("b.txt"), "three\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "b"]);
+        let words: Vec<String> = ["git", "push", "-u", "origin", "feat/x"].map(String::from).to_vec();
+        let info = git_push_info(&words, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(info.target, "feat/x → origin");
+        assert_eq!(info.stats.as_deref(), Some("2 commits · 2 files · +3 −0"));
+    }
+
+    #[test]
+    fn deletes_list_their_files() {
+        let cwd = Path::new("C:/code/dove");
+        let args = json!({ "files": [
+            { "path": "crates/dove/src/settings_v1/mod.rs", "kind": "file", "op": "delete" },
+            { "path": "crates/dove/src/settings_v1/load.rs", "kind": "file", "op": "delete" }
+        ]});
+        let request = describe("edit", &args, Tier::Write, Some(cwd), None);
+        assert_eq!(request.kind, RequestKind::Delete);
+        assert_eq!(request.files, ["crates/dove/src/settings_v1/mod.rs", "crates/dove/src/settings_v1/load.rs"]);
+        assert_eq!(request.facts[0].mark, FactMark::Undo);
+        let rm = run("rm -rf target/ old.txt");
+        assert_eq!(rm.files, ["target/", "old.txt"]);
+        assert_eq!(rm.facts[0].mark, FactMark::Warn, "a command deletes for good");
+    }
+
+    #[test]
+    fn an_edit_outside_the_project_shows_its_lines_and_reach() {
+        let cwd = Path::new("C:/code/dove");
+        let args = json!({ "path": "C:/Users/you/.cargo/config.toml", "content": "[target.x86_64-pc-windows-msvc]\nlinker = \"rust-lld\"" });
+        let request = describe("write", &args, Tier::Write, Some(cwd), Some("Use the mold linker.".into()));
+        assert_eq!(request.kind, RequestKind::EditOutside);
+        assert_eq!(request.facts[0].text, "Affects every Rust project on this computer");
+        assert_eq!(request.diff, ["+ [target.x86_64-pc-windows-msvc]", "+ linker = \"rust-lld\""]);
+        assert_eq!(request.project.as_deref(), Some("dove"));
+        assert!(!is_outside("src/../src/a.rs", cwd));
+        assert!(is_outside("../other/a.rs", cwd));
+        let inside = describe("edit", &json!({ "path": "src/a.rs", "edits": [{ "old": "a", "new": "b" }] }), Tier::Write, Some(cwd), None);
+        assert_eq!((inside.kind, inside.diff), (RequestKind::Edit, vec!["- a".to_owned(), "+ b".to_owned()]));
+    }
+
+    #[test]
+    fn the_why_is_the_last_paragraph_at_most_two_sentences() {
+        assert_eq!(why_from("Looked around.\n\nTo check the wait. It matters. More."), Some("To check the wait. It matters.".into()));
+        assert_eq!(why_from("   "), None);
+    }
+}

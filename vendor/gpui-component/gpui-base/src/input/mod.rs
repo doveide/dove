@@ -26,6 +26,10 @@ mod decorations;
 mod line_gaps;
 pub use line_gaps::LineGap;
 pub(crate) use line_gaps::{GapRow, GapRows};
+// dove patch (line margin)
+#[path = "editor/line_margin.rs"]
+mod line_margin;
+pub use line_margin::{LineMargin, MarginLine};
 // dove patch (editor gutter)
 #[path = "editor/gutter_geometry.rs"]
 mod gutter_geometry;

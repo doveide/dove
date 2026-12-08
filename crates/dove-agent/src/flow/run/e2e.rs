@@ -784,7 +784,7 @@ fn ask_me_first_takes_approved_and_declined() {
         h.prompt("v2");
         let Event::ApprovalRequested(approval) = h.until("Ask me first", |event| matches!(event, Event::ApprovalRequested(_))) else { unreachable!() };
         assert_eq!(approval.title, "Deploy to staging?");
-        assert_eq!(approval.options.iter().map(|option| &*option.id).collect::<Vec<_>>(), ["approve", "decline"]);
+        assert_eq!(approval.options.iter().map(|option| &*option.id).collect::<Vec<_>>(), ["approve", "change", "decline"]);
         assert!(h.flow().iter().any(|event| matches!(event, FlowEvent::Node { node, state: NodeState::NeedsYou, .. } if &**node == "a")));
         h.send(Command::Respond { approval: approval.id.clone(), option: option.into() });
         assert_eq!(h.until_finished(n), RunOutcome::Success);
@@ -832,6 +832,67 @@ fn loop_until_gives_up_after_max_rounds() {
         })
         .collect();
     assert_eq!(details, ["round 1 of 3", "round 2 of 3", "round 3 of 3", "gave up after 3 rounds"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// 139811 "At the same time": On prompt's `then` straight into two agents,
+/// no Parallel node; a Judge gets both `then`s and both answers, and runs
+/// once, after both are done ("waits for both").
+#[test]
+fn one_then_into_two_agents_runs_both_and_the_judge_waits_for_both() {
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        if is_summary(ctx) {
+            return answer("Summary: Beta's is the better one.");
+        }
+        // Each copy is named after its role ("Alpha1").
+        let name = me(ctx);
+        let result = match name.trim_end_matches(|c: char| c.is_ascii_digit()) {
+            "Alpha" => "ALPHA: use a ring buffer".to_owned(),
+            "Beta" => "BETA: use a linked list".to_owned(),
+            "Judge" => format!("PICK from\n{}", user_texts(ctx).first().cloned().unwrap_or_default()),
+            _ => panic!("who is this? {name}\n{}", system(ctx)),
+        };
+        tool("yield", json!({ "result": result }))
+    };
+    let agent = |id: &str, role: &str, returns: &str| {
+        json!({ "id": id, "at": [0, 0], "kind": "agent", "role": role, "model": "anthropic/claude-opus-5-5", "returns": { "ty": "text", "name": returns } })
+    };
+    let flow = small_flow(
+        "Two answers",
+        json!([{ "id": "p", "at": [0, 0], "kind": "onPrompt" }, agent("a", "Alpha", "answer"), agent("b", "Beta", "answer"), agent("j", "Judge", "pick")]),
+        json!([
+            wire("w1", "runsNext", ("p", "then"), ("a", "start")),
+            wire("w2", "runsNext", ("p", "then"), ("b", "start")),
+            wire("w3", "handsWorkTo", ("p", "task"), ("a", "task")),
+            wire("w4", "handsWorkTo", ("p", "task"), ("b", "task")),
+            wire("w5", "runsNext", ("a", "then"), ("j", "start")),
+            wire("w6", "runsNext", ("b", "then"), ("j", "start")),
+            wire("w7", "results", ("a", "result"), ("j", "inputs")),
+            wire("w8", "results", ("b", "result"), ("j", "inputs")),
+        ]),
+    );
+    assert!(dove_flow::validate(&flow).iter().all(|problem| problem.severity != dove_flow::Severity::Error), "{:#?}", dove_flow::validate(&flow));
+    let dir = flows_dir();
+    let mut setup = Setup::new(FlowChoice::File(write_flow(&dir, &flow)), script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Which structure for the undo stack?");
+    assert_eq!(h.until_finished(1), RunOutcome::Success, "{:#?}", h.flow());
+    let flow_events = h.flow();
+    let running = |id: &str| {
+        flow_events.iter().filter(|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == id)).count()
+    };
+    assert_eq!((running("a"), running("b"), running("j")), (1, 1, 1), "both ran, the Judge once: {flow_events:#?}");
+    let at = |what: &str, matches: &dyn Fn(&FlowEvent) -> bool| h.at(what, matches);
+    let done = |id: &'static str| move |event: &FlowEvent| matches!(event, FlowEvent::Node { node, state: NodeState::Done, .. } if &**node == id);
+    let waited = at("one of two arrived", &|event| {
+        matches!(event, FlowEvent::Node { node, state: NodeState::Waiting, detail: Some(detail), .. } if &**node == "j" && detail == "1 of 2 arrived")
+    });
+    let judged = at("Judge running", &|event| matches!(event, FlowEvent::Copy { node, state: NodeState::Running, .. } if &**node == "j"));
+    assert!(at("Alpha done", &done("a")) < judged && at("Beta done", &done("b")) < judged && waited < judged, "{flow_events:#?}");
+    // The Judge's task holds both answers.
+    let judge = h.requests().into_iter().find(|ctx| me(ctx).starts_with("Judge")).and_then(|ctx| user_texts(&ctx).first().cloned()).unwrap();
+    assert!(judge.contains("ALPHA: use a ring buffer") && judge.contains("BETA: use a linked list"), "{judge}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -927,7 +988,7 @@ fn reports_follow_when_and_test_runs_preview() {
 
     // A Test run previews instead of posting.
     let saved = flow("Ship test", true);
-    let mut setup = Setup::new(FlowChoice::TestRun { flow: saved.id.as_str().into(), post: false }, summary);
+    let mut setup = Setup::new(FlowChoice::TestRun { flow: saved.id.as_str().into(), post: false, file: None }, summary);
     setup.bash = bash;
     setup.saved = Some(saved);
     let mut h = Harness::start(setup);

@@ -35,26 +35,6 @@ pub(super) fn enter(
         .into_any_element()
 }
 
-/// A card row's small bordered button (Edit, Reveal file); callers add the
-/// click.
-pub(super) fn row_button(id: impl Into<ElementId>, label: impl Into<SharedString>, t: &Tokens) -> Stateful<Div> {
-    let hover = t.hover_bg;
-    div()
-        .id(id)
-        .flex_none()
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(7.))
-        .bg(t.panel_bg)
-        .border_1()
-        .border_color(t.border_strong)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover))
-        .text_size(px(12.))
-        .text_color(t.text)
-        .child(label.into())
-}
-
 /// The accent button that commits an expanded row; dimmed and inert unless
 /// `enabled`.
 pub(super) fn accent_button(

@@ -54,6 +54,52 @@ impl ThemeId {
     }
 }
 
+/// The little window Settings › Appearance draws for a theme (frame 97254's
+/// "themes" cell): a side bar of three lines and a code area of four. A
+/// fixed picture of the theme, the same whichever theme draws it.
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePreview {
+    pub side: Hsla,
+    pub code: Hsla,
+    pub side_line: Hsla,
+    pub code_line: Hsla,
+    /// The side bar's selected line.
+    pub accent: Hsla,
+    pub keyword: Hsla,
+    pub function: Hsla,
+}
+
+impl ThemeId {
+    pub fn preview(self) -> ThemePreview {
+        match self {
+            ThemeId::Dark => ThemePreview {
+                side: hex(0x1c1c1e),
+                code: hex(0x232326),
+                side_line: hex(0x48484a),
+                code_line: hex(0x636366),
+                accent: hex(0x409cff),
+                keyword: hex(0xa3b5ff),
+                function: hex(0xf0cf8e),
+            },
+            ThemeId::Light => ThemePreview {
+                side: hex(0xe5e5ea),
+                code: hex(0xffffff),
+                side_line: hex(0xc7c7cc),
+                code_line: hex(0xc7c7cc),
+                accent: hex(0x0a84ff),
+                keyword: hex(0x5e5ce6),
+                function: hex(0xff9f0a),
+            },
+        }
+    }
+
+    /// The "Match the system" card's halves: the dark code area beside the
+    /// light window's grey.
+    pub fn system_preview() -> (Hsla, Hsla) {
+        (hex(0x232326), hex(0xf2f2f7))
+    }
+}
+
 /// Syntax colours for the editor and markdown code blocks.
 #[derive(Clone, Debug)]
 pub struct SyntaxTokens {
@@ -86,6 +132,10 @@ pub struct FlameTokens {
 /// Flock flows' node editor and live view (design/app/flock-flow-*.png):
 /// the canvas, node cards, the wire kinds and the run states.
 #[derive(Clone, Debug)]
+// Some fields are read only by the rebuilt flow editor (FlowEditor,
+// landing); remove this, and the old group fields it no longer reads, when
+// it does.
+#[allow(dead_code)]
 pub struct FlowTokens {
     /// The canvas under the grid.
     pub canvas_bg: Hsla,
@@ -95,10 +145,14 @@ pub struct FlowTokens {
     pub grid_minor: Hsla,
     pub grid_major: Hsla,
     pub node_bg: Hsla,
+    /// The selected node's card.
+    pub node_bg_selected: Hsla,
     pub node_border: Hsla,
     pub node_shadow: BoxShadow,
-    /// A node card's mono model chip.
+    /// A node card's model select.
     pub chip_bg: Hsla,
+    /// A node card's tool chips.
+    pub tool_chip_bg: Hsla,
     /// Header tints per palette group: agents (clay), flow control
     /// (violet), tools (slate), triggers (moss), output (amber).
     pub head_agent: Hsla,
@@ -117,6 +171,20 @@ pub struct FlowTokens {
     pub delegate: Hsla,
     pub data: Hsla,
     pub talk: Hsla,
+    /// Pins by what they carry: text, files, yes / no, a list.
+    pub pin_text: Hsla,
+    pub pin_files: Hsla,
+    pub pin_yesno: Hsla,
+    pub pin_list: Hsla,
+    /// The dashed "can ask" wire.
+    pub ask: Hsla,
+    /// A yes / no node's two outgoing wires.
+    pub wire_yes: Hsla,
+    pub wire_no: Hsla,
+    /// Nodes and wires Build with AI added (dashed).
+    pub ai: Hsla,
+    /// The grey node head hue (commands, tests, builds).
+    pub grey: Hsla,
     /// Inside a ring port.
     pub port_fill: Hsla,
     /// The selected node's or wire's ring.
@@ -125,6 +193,9 @@ pub struct FlowTokens {
     /// Wire label pills.
     pub pill_bg: Hsla,
     pub pill_border: Hsla,
+    /// The canvas's legend and zoom cards.
+    pub legend_bg: Hsla,
+    pub legend_border: Hsla,
     /// The copies badge in a header ("● ×3").
     pub badge_bg: Hsla,
     // Run states: rings and chips.
@@ -426,6 +497,17 @@ pub struct Tokens {
     pub code_text: Hsla,
     /// The text of a removed line in a diff: code ink washed toward red.
     pub removed_text: Hsla,
+    /// A removed line's code shown in place in the editor (Ask AI's change
+    /// to keep or undo), not struck through: a soft red ink.
+    pub removed_code: Hsla,
+    /// New text shown beside what it replaces (find and replace's
+    /// "debounce → debounce_ms"): a soft green ink.
+    pub added_ink: Hsla,
+    /// The cards Settings groups its rows in: a faint lift off the page on
+    /// the dark theme, white on the light one.
+    pub card_bg: Hsla,
+    /// A plan's done step in its step bar.
+    pub step_done: Hsla,
     /// Light red ink for error text set in code: a failed assertion, a
     /// path that is in the way. Reads on dark fills where `red` is too hot.
     pub error_text: Hsla,
@@ -453,6 +535,8 @@ pub struct Tokens {
     pub teal: Hsla,
     pub indigo: Hsla,
     pub purple: Hsla,
+    /// Conflicts, and the yes / no of a flow's branches.
+    pub orange: Hsla,
     /// What [`Tokens::veil`] tints with: white on a dark theme, black on a
     /// light one.
     pub veil_base: Hsla,
@@ -471,27 +555,77 @@ impl Tokens {
     /// One of the design's translucent overlays, `#ffffffNN` on the dark
     /// theme (black on the light one): hovers, fields, chips, tracks.
     pub fn veil(&self, alpha: u8) -> Hsla {
-        with_alpha(self.veil_base, alpha)
+        with_alpha(self.veil_base, if self.dark { alpha } else { light_veil(alpha) })
     }
 
-    /// A drop shadow `0 y blur` in black at `alpha` (`#000000NN`), a third
-    /// as dark on the light theme.
+    /// A drop shadow `0 y blur` in black at `alpha` (`#000000NN`); the light
+    /// frames draw it at about 0.3 of that (`#00000080` → `#00000027`).
     pub fn drop_shadow(&self, y: f32, blur: f32, alpha: u8) -> BoxShadow {
-        let alpha = if self.dark { alpha } else { alpha / 3 };
+        let alpha = if self.dark { alpha } else { scale_alpha(alpha, 0.305) };
         shadow(0., y, blur, with_alpha(hex(0x000000), alpha))
     }
 
     /// A sunken fill in black at `alpha` (`#000000NN`): fields on a card,
-    /// a popup's footer. Half as dark on the light theme.
+    /// a popup's footer. The light frames draw it at a fifth
+    /// (`#00000040` → `#0000000d`).
     pub fn shade(&self, alpha: u8) -> Hsla {
-        with_alpha(hex(0x000000), if self.dark { alpha } else { alpha / 2 })
+        with_alpha(hex(0x000000), if self.dark { alpha } else { scale_alpha(alpha, 0.2) })
+    }
+}
+
+fn scale_alpha(alpha: u8, factor: f32) -> u8 {
+    (f32::from(alpha) * factor).round() as u8
+}
+
+/// The black alpha the light frames use where the dark ones draw white at
+/// `alpha`. Faint fills come out at about 0.7 (`#ffffff0d` → `#00000009`);
+/// from `0x0f` up, where the same alphas serve as fills and as 1px lines
+/// (the frames draw lines a little darker than fills), at 0.8.
+fn light_veil(alpha: u8) -> u8 {
+    scale_alpha(alpha, if alpha < 0x0f { 0.7 } else { 0.8 })
+}
+
+/// The light theme's ink hues and the design's vivid hue each one deepens.
+/// The light frames draw text and icons in the ink, but tints (a hue at an
+/// alpha) and a few solid marks (gutter bars, toggles, swatches) in the
+/// vivid hue, as the dark frames do.
+const LIGHT_INKS: [(u32, u32); 12] = [
+    (0xd70015, 0xff453a),
+    (0xa05a00, 0xffd60a),
+    (0x1e8e3e, 0x30d158),
+    (0x0a6cdb, 0x409cff),
+    (0xd42a55, 0xff6482),
+    (0x0f8c88, 0x63e6e2),
+    (0x5856d6, 0x7d7aff),
+    (0x8e3cc4, 0xbf5af2),
+    (0xc46a00, 0xff9f0a),
+    (0x0a84c6, 0x64d2ff),
+    (0x4c8c0e, 0xa8db5a),
+    (0x6e56cf, 0xb4a1ff),
+];
+
+/// `color` as a solid mark or a tint draws it: a light theme's ink hue
+/// becomes the vivid hue it deepens ([`LIGHT_INKS`]); anything else stays.
+/// The dark theme's hues are vivid already.
+pub fn vivid(color: Hsla) -> Hsla {
+    // Greys (the veils, ink, surfaces) are never a hue: skip the lookup.
+    if color.s == 0. {
+        return color;
+    }
+    let rgba = color.to_rgb();
+    let channel = |v: f32| u32::from((v.clamp(0., 1.) * 255.).round() as u8);
+    let value = (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b);
+    match LIGHT_INKS.iter().find(|(ink, _)| *ink == value) {
+        Some((_, bright)) => Hsla { a: color.a, ..hex(*bright) },
+        None => color,
     }
 }
 
 /// `color` at the design's alpha byte: `#30d15814` is
-/// `with_alpha(t.green, 0x14)`.
+/// `with_alpha(t.green, 0x14)`. A light theme's ink hue tints with its
+/// vivid hue, as the light frames do ([`vivid`]).
 pub fn with_alpha(color: Hsla, alpha: u8) -> Hsla {
-    Hsla { a: f32::from(alpha) / 255., ..color }
+    Hsla { a: f32::from(alpha) / 255., ..vivid(color) }
 }
 
 fn hex(value: u32) -> Hsla {
@@ -643,14 +777,17 @@ impl Tokens {
                 text: chrome_bg,
             },
             flow: FlowTokens {
-                canvas_bg: chrome_bg,
+                // The node editor's design (135464).
+                canvas_bg: panel_bg,
                 chrome_bg,
-                grid_minor: hexa(0xffffff07),
-                grid_major: hexa(0xffffff0e),
-                node_bg: raised_bg,
+                grid_minor: hexa(0xffffff06),
+                grid_major: hexa(0xffffff0d),
+                node_bg: hex(0x2a2a2d),
+                node_bg_selected: hex(0x30323a),
                 node_border: hexa(0xffffff1f),
-                node_shadow: shadow(0., 6., 18., hexa(0x00000066)),
-                chip_bg: hexa(0xffffff12),
+                node_shadow: shadow(0., 6., 16., hexa(0x00000070)),
+                chip_bg: hexa(0x00000040),
+                tool_chip_bg: hexa(0xffffff0f),
                 head_agent: hexa(0xff648229),
                 head_control: hexa(0xbf5af229),
                 head_tool: hexa(0x409cff29),
@@ -660,15 +797,26 @@ impl Tokens {
                 icon_tool: blue,
                 icon_trigger: green,
                 icon_output: yellow,
-                exec: text,
+                exec: hex(0xd6d6db),
                 delegate: pink,
                 data: blue,
                 talk: purple,
+                pin_text: hex(0x64d2ff),
+                pin_files: hex(0xa8db5a),
+                pin_yesno: hex(0xff9f0a),
+                pin_list: hex(0xb4a1ff),
+                ask: hex(0xaeaeb2),
+                wire_yes: green,
+                wire_no: red,
+                ai: purple,
+                grey: hex(0x8e8e93),
                 port_fill: chrome_bg,
                 selection: blue,
                 marquee_fill: hexa(0x409cff1a),
-                pill_bg: raised_bg,
-                pill_border: hexa(0xffffff1f),
+                pill_bg: panel_bg,
+                pill_border: hexa(0xaeaeb280),
+                legend_bg: hexa(0x1c1c1eeb),
+                legend_border: hexa(0xffffff14),
                 badge_bg: hexa(0xffffff1a),
                 running: blue,
                 done: green,
@@ -755,6 +903,10 @@ impl Tokens {
             text_faint: hex(0x636366),
             code_text: hex(0xd6d6db),
             removed_text: hex(0xc99a96),
+            removed_code: hex(0xe08a85),
+            added_ink: hex(0x9be9a8),
+            card_bg: hexa(0xffffff07),
+            step_done: hex(0xaeaeb2),
             error_text: hex(0xffb4ae),
             struck_text: hex(0x9a6a6a),
             warning_surface: hex(0x2f2a1a),
@@ -768,6 +920,7 @@ impl Tokens {
             teal,
             indigo,
             purple,
+            orange: hex(0xff9f0a),
             veil_base: hex(0xffffff),
             control_height: px(26.),
             control_icon_size: px(14.),
@@ -776,85 +929,79 @@ impl Tokens {
         }
     }
 
-    /// The dark palette's light counterpart: the same roles and hues, dark
-    /// enough to read on white.
+    /// The light palette of the design's light frames (169979 Code view,
+    /// 170655 Agents tab, 171813 Settings › Appearance, 171155 Flow
+    /// editor): white panes on a pale grey chrome, ink hues deep enough to
+    /// read on white. Tints and solid marks keep the vivid hues ([`vivid`]).
     pub fn light() -> Self {
-        let red = hex(0xe5332a);
-        let yellow = hex(0xb88700);
-        let green = hex(0x1f9d48);
-        let blue = hex(0x0a6cff);
-        let pink = hex(0xe5385a);
-        let teal = hex(0x15a3a0);
+        let red = hex(0xd70015);
+        let yellow = hex(0xa05a00);
+        let green = hex(0x1e8e3e);
+        let blue = hex(0x0a6cdb);
+        let pink = hex(0xd42a55);
+        let teal = hex(0x0f8c88);
         let indigo = hex(0x5856d6);
-        let purple = hex(0xa13fd4);
-        let text = hex(0x1c1c1e);
-        let chrome_bg = hex(0xf2f2f4);
+        let purple = hex(0x8e3cc4);
+        let orange = hex(0xc46a00);
+        let text = hex(0x1d1d1f);
+        let chrome_bg = hex(0xf3f3f5);
         let panel_bg = hex(0xffffff);
         let raised_bg = hex(0xffffff);
+        let dark = Self::dark();
         Self {
             id: ThemeId::Light,
             dark: false,
             window_bg: chrome_bg,
             panel_bg,
             raised_bg,
-            hover_bg: hexa(0x0000000d),
-            border: hexa(0x00000014),
-            border_strong: hexa(0x0000001f),
+            hover_bg: hexa(0x00000009),
+            border: hexa(0x00000012),
+            border_strong: hexa(0x0000001c),
             glass_bg: raised_bg,
-            glass_border: hexa(0x0000001f),
-            shadow: hexa(0x00000033),
+            glass_border: hexa(0x0000001c),
+            shadow: hexa(0x00000027),
             scrim: hexa(0x00000033),
             popover_bg: raised_bg,
             sheet_bg: panel_bg,
-            bar_shadow: shadow(0., 8., 20., hexa(0x0000002a)),
-            popover_shadow: shadow(0., 14., 36., hexa(0x0000003a)),
-            sheet_shadow: shadow(0., 24., 60., hexa(0x0000002a)),
+            bar_shadow: shadow(0., 8., 20., hexa(0x00000027)),
+            popover_shadow: shadow(0., 14., 36., hexa(0x00000036)),
+            sheet_shadow: shadow(0., 24., 60., hexa(0x00000027)),
             nest_card_shadow: shadow(0., 6., 16., hexa(0x00000022)),
-            agent_stack_bg: hexa(0x0000000d),
+            agent_stack_bg: hexa(0x00000009),
             agent_stack_ring: chrome_bg,
             text,
-            text_secondary: hex(0x48484a),
+            text_secondary: hex(0x48484d),
             text_muted: hex(0x6e6e73),
-            line_number: hex(0xaeaeb2),
+            line_number: hex(0xa1a1a6),
             accent: blue,
-            accent_tint: hexa(0x0a6cff1f),
-            accent_border: hexa(0x0a6cff80),
+            accent_tint: hexa(0x409cff24),
+            accent_border: hexa(0x409cff80),
             link: blue,
             primary: text,
             on_primary: hex(0xffffff),
             danger: red,
             warning: yellow,
             status_done: green,
-            well_bg: hexa(0x0000000a),
-            pill_bg: hexa(0x00000012),
+            well_bg: hexa(0x0000000f),
+            pill_bg: hexa(0x0000000e),
             git_added: green,
-            git_modified: hex(0xa8741a),
+            // The frames keep the dark theme's "M" amber.
+            git_modified: hex(0xe5c07b),
             git_deleted: red,
-            git_conflict: hex(0xc4620a),
-            filetype: FileTypeColors {
-                rust: hex(0xc4562a),
-                toml: hex(0x9a5a2f),
-                markdown: hex(0x2f6fc4),
-                git: hex(0xd8432a),
-                c: hex(0x55627a),
-                cpp: hex(0x2f6da8),
-                go: hex(0x0a8baa),
-                cmake: hex(0x2c5e9e),
-                python: hex(0x3776ab),
-                typescript: hex(0x3178c6),
-                zig: hex(0xd08a26),
-            },
+            git_conflict: orange,
+            // Brand colours stay; only Markdown's blue deepens.
+            filetype: FileTypeColors { markdown: blue, ..dark.filetype.clone() },
             syntax: SyntaxTokens {
-                keyword: hex(0x3d4fd1),
+                keyword: hex(0x3f51d6),
                 number: hex(0xb8541f),
                 string: hex(0x2f7a2e),
-                comment: hex(0x7a8590),
-                type_: hex(0x0f7f78),
-                function: hex(0x8a5a00),
+                comment: hex(0x6e7781),
+                type_: hex(0x0e8a7e),
+                function: hex(0x9a6700),
                 constant: hex(0xb8541f),
-                punctuation: hex(0x3a3a3c),
-                tag: hex(0x3d4fd1),
-                attribute: hex(0x0f7f78),
+                punctuation: text,
+                tag: hex(0x3f51d6),
+                attribute: hex(0x0e8a7e),
                 title: text,
             },
             flame: FlameTokens {
@@ -864,19 +1011,21 @@ impl Tokens {
                 text,
             },
             flow: FlowTokens {
-                canvas_bg: chrome_bg,
-                chrome_bg: panel_bg,
-                grid_minor: hexa(0x0000000a),
-                grid_major: hexa(0x00000014),
+                canvas_bg: panel_bg,
+                chrome_bg,
+                grid_minor: hexa(0x00000005),
+                grid_major: hexa(0x00000009),
                 node_bg: panel_bg,
-                node_border: hexa(0x0000001f),
-                node_shadow: shadow(0., 6., 18., hexa(0x00000022)),
-                chip_bg: hexa(0x00000012),
-                head_agent: hexa(0xe5385a1f),
-                head_control: hexa(0xa13fd41f),
-                head_tool: hexa(0x0a6cff1f),
-                head_trigger: hexa(0x1f9d481f),
-                head_output: hexa(0xb887001f),
+                node_bg_selected: hex(0xeef4ff),
+                node_border: hexa(0x0000001c),
+                node_shadow: shadow(0., 6., 16., hexa(0x00000022)),
+                chip_bg: hexa(0x0000000d),
+                tool_chip_bg: hexa(0x0000000b),
+                head_agent: hexa(0xff648229),
+                head_control: hexa(0xbf5af229),
+                head_tool: hexa(0x409cff29),
+                head_trigger: hexa(0x30d15829),
+                head_output: hexa(0xffd60a29),
                 icon_control: purple,
                 icon_tool: blue,
                 icon_trigger: green,
@@ -885,12 +1034,23 @@ impl Tokens {
                 delegate: pink,
                 data: blue,
                 talk: purple,
+                pin_text: hex(0x0a84c6),
+                pin_files: hex(0x4c8c0e),
+                pin_yesno: orange,
+                pin_list: hex(0x6e56cf),
+                ask: hex(0x8e8e93),
+                wire_yes: green,
+                wire_no: red,
+                ai: purple,
+                grey: hex(0xaeaeb2),
                 port_fill: panel_bg,
                 selection: blue,
-                marquee_fill: hexa(0x0a6cff17),
+                marquee_fill: hexa(0x409cff1a),
                 pill_bg: panel_bg,
-                pill_border: hexa(0x0000001f),
-                badge_bg: hexa(0x00000014),
+                pill_border: hexa(0x8e8e9380),
+                legend_bg: hexa(0xf3f3f5eb),
+                legend_border: hexa(0x00000012),
+                badge_bg: hexa(0x00000012),
                 running: blue,
                 done: green,
                 failed: red,
@@ -914,24 +1074,29 @@ impl Tokens {
                 hex(0x1fbab6),
                 text,
             ],
-            terminal_selection: hexa(0x0a6cff33),
+            terminal_selection: hexa(0x409cff40),
             brand_mark: "brand/dove-mark-ink.png",
             brand_logo: "brand/dove-logo-ink.png",
             flock_tile: text,
             flock_mark: chrome_bg,
             chrome_bg,
-            hairline: hex(0xd8d8dc),
+            hairline: hex(0xd9d9de),
             input_bg: hex(0xffffff),
             tooltip_bg: hex(0x3a3a3c),
-            mark_bg: text,
-            text_faint: hex(0xaeaeb2),
-            code_text: hex(0x2c2c2e),
+            mark_bg: hex(0xf2f2f2),
+            text_faint: hex(0xa1a1a6),
+            code_text: text,
             removed_text: hex(0x8a3b35),
+            removed_code: hex(0xb3443c),
+            added_ink: hex(0x1a7f37),
+            card_bg: panel_bg,
+            step_done: hex(0x8e8e93),
             error_text: hex(0xb3261e),
-            struck_text: hex(0xb07a76),
+            struck_text: hex(0x9a6a6a),
             warning_surface: hex(0xfbf1cf),
             error_surface: hex(0xfce8e6),
-            flag_ink: hex(0xffffff),
+            // The frames keep the dark wine on the vivid pink flag.
+            flag_ink: hex(0x3a0a1a),
             red,
             yellow,
             green,
@@ -940,8 +1105,9 @@ impl Tokens {
             teal,
             indigo,
             purple,
+            orange,
             veil_base: hex(0x000000),
-            ..Self::dark()
+            ..dark
         }
     }
 
@@ -1258,22 +1424,32 @@ impl Accent {
         Self::ALL.into_iter().find(|accent| accent.id() == id).unwrap_or(Accent::Blue)
     }
 
-    /// Its colour in a dark or a light theme (the light one a step deeper,
-    /// as the light theme's own blue is).
+    /// Its colour in a dark or a light theme: the light one is the light
+    /// theme's ink of the same hue, so its tints come out vivid ([`vivid`]).
     pub fn color(self, dark: bool) -> Hsla {
         hex(match (self, dark) {
             (Accent::Blue, true) => 0x409cff,
-            (Accent::Blue, false) => 0x0a6cff,
+            (Accent::Blue, false) => 0x0a6cdb,
             (Accent::Purple, true) => 0xbf5af2,
-            (Accent::Purple, false) => 0xaf52de,
+            (Accent::Purple, false) => 0x8e3cc4,
             (Accent::Pink, true) => 0xff6482,
-            (Accent::Pink, false) => 0xff2d55,
+            (Accent::Pink, false) => 0xd42a55,
             (Accent::Yellow, true) => 0xffd60a,
-            (Accent::Yellow, false) => 0xd9a400,
+            (Accent::Yellow, false) => 0xa05a00,
             (Accent::Green, true) => 0x30d158,
-            (Accent::Green, false) => 0x248a3d,
-            (Accent::Graphite, _) => 0x8e8e93,
+            (Accent::Green, false) => 0x1e8e3e,
+            (Accent::Graphite, true) => 0x8e8e93,
+            (Accent::Graphite, false) => 0x6e6e73,
         })
+    }
+
+    /// Its swatch in Settings › Appearance: the vivid hue in both themes
+    /// (the light frame's graphite is a lighter grey).
+    pub fn swatch(self, dark: bool) -> Hsla {
+        match (self, dark) {
+            (Accent::Graphite, false) => hex(0xaeaeb2),
+            _ => vivid(self.color(dark)),
+        }
     }
 }
 
@@ -1312,7 +1488,7 @@ impl Look {
         if self.accent != Accent::Blue {
             let color = self.accent.color(tokens.dark);
             tokens.accent = color;
-            tokens.accent_tint = with_alpha(color, if tokens.dark { 0x24 } else { 0x1f });
+            tokens.accent_tint = with_alpha(color, 0x24);
             tokens.accent_border = with_alpha(color, 0x80);
             tokens.link = color;
             tokens.blue = color;
@@ -1425,4 +1601,95 @@ pub fn apply(id: ThemeId, cx: &mut App) {
     tokens.popup_style().install(cx);
     crate::panes::file::install_completion_look(&tokens, cx);
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::rust_2024::test;
+
+    fn rgba_hex(color: Hsla) -> u32 {
+        let rgba = color.to_rgb();
+        let channel = |v: f32| u32::from((v.clamp(0., 1.) * 255.).round() as u8);
+        (channel(rgba.r) << 24) | (channel(rgba.g) << 16) | (channel(rgba.b) << 8) | channel(rgba.a)
+    }
+
+    #[test]
+    fn every_light_hue_tints_with_its_vivid_hue() {
+        let light = Tokens::light();
+        let dark = Tokens::dark();
+        let pairs = [
+            (light.red, dark.red),
+            (light.yellow, dark.yellow),
+            (light.green, dark.green),
+            (light.blue, dark.blue),
+            (light.pink, dark.pink),
+            (light.teal, dark.teal),
+            (light.indigo, dark.indigo),
+            (light.purple, dark.purple),
+            (light.orange, dark.orange),
+            (light.flow.pin_text, dark.flow.pin_text),
+            (light.flow.pin_files, dark.flow.pin_files),
+            (light.flow.pin_list, dark.flow.pin_list),
+        ];
+        for (ink, bright) in pairs {
+            assert_ne!(rgba_hex(ink), rgba_hex(bright), "the light ink is deeper than the vivid hue");
+            assert_eq!(rgba_hex(with_alpha(ink, 0x14)), rgba_hex(with_alpha(bright, 0x14)));
+            assert_eq!(rgba_hex(vivid(ink)), rgba_hex(bright));
+        }
+        // The design's added-line tint on the light theme (169979, L41).
+        assert_eq!(rgba_hex(with_alpha(light.green, 0x14)), 0x30d15814);
+    }
+
+    #[test]
+    fn vivid_leaves_dark_hues_and_greys_alone() {
+        let dark = Tokens::dark();
+        for color in [dark.blue, dark.pink, dark.text, dark.panel_bg, hex(0x000000), hex(0xffffff)] {
+            assert_eq!(rgba_hex(vivid(color)), rgba_hex(color));
+        }
+        assert_eq!(rgba_hex(with_alpha(dark.blue, 0x29)), 0x409cff29);
+    }
+
+    #[test]
+    fn light_veils_fall_between_the_frames_fills_and_lines() {
+        // White at the dark alpha → black at the light frames' fill and
+        // line alphas (169979, 170655, 171813, 171155).
+        let pairs: [(u8, u8, u8); 6] =
+            [(0x0f, 0x0b, 0x0e), (0x12, 0x0c, 0x10), (0x14, 0x0e, 0x12), (0x1a, 0x12, 0x17), (0x1f, 0x15, 0x1c), (0x24, 0x19, 0x20)];
+        let light = Tokens::light();
+        for (dark, fill, line) in pairs {
+            let alpha = (light.veil(dark).a * 255.).round() as u8;
+            assert!((fill..=line).contains(&alpha), "veil({dark:#x}) = {alpha:#x}, not within {fill:#x}..={line:#x}");
+        }
+        for (dark, fill) in [(0x0a, 0x07), (0x0d, 0x09)] {
+            assert_eq!((light.veil(dark).a * 255.).round() as u8, fill);
+        }
+        assert_eq!(rgba_hex(light.veil(0x14)) >> 8, 0x000000);
+    }
+
+    #[test]
+    fn dark_veils_shades_and_shadows_are_the_design_values() {
+        let dark = Tokens::dark();
+        assert_eq!(rgba_hex(dark.veil(0x14)), 0xffffff14);
+        assert_eq!(rgba_hex(dark.shade(0x4d)), 0x0000004d);
+        assert_eq!(rgba_hex(dark.drop_shadow(24., 60., 0x80).color), 0x00000080);
+    }
+
+    #[test]
+    fn light_shades_and_shadows_follow_the_frames() {
+        let light = Tokens::light();
+        assert_eq!(rgba_hex(light.drop_shadow(24., 60., 0x80).color), 0x00000027);
+        assert_eq!(rgba_hex(light.drop_shadow(6., 16., 0x70).color), 0x00000022);
+        assert_eq!(rgba_hex(light.shade(0x40)), 0x0000000d);
+        assert_eq!(rgba_hex(light.shade(0x4d)), 0x0000000f);
+    }
+
+    #[test]
+    fn accent_swatches_are_vivid_in_both_themes() {
+        for accent in Accent::ALL {
+            assert_eq!(rgba_hex(accent.swatch(false)) == rgba_hex(accent.swatch(true)), accent != Accent::Graphite);
+        }
+        // A light accent's selection tint is the vivid hue's.
+        assert_eq!(rgba_hex(with_alpha(Accent::Blue.color(false), 0x24)), 0x409cff24);
+    }
 }

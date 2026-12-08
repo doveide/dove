@@ -1,9 +1,13 @@
 //! Settings › Editor › Languages: every language dove has a server for,
 //! with the server found (its version and where), whether it runs, and
-//! Install, Update and Remove for the ones in dove's own folder. Each
-//! language can be switched off, or given a program and arguments of the
-//! user's. Node.js, which the npm-installed servers run on, has its own
-//! row. The rows sit in the Languages card, styled as the page's rows.
+//! Install, Update and Remove for the ones in dove's own folder. A language
+//! whose compiler is missing (C / C++, Rust, Go, Python), or whose server
+//! needs a runtime dove doesn't install, offers to install it with winget
+//! in a console window (the old first run's language installs); without
+//! winget a server's runtime links to its site. Each language can be switched
+//! off, or given a program and arguments of the user's. Node.js, which the
+//! npm-installed servers run on, has its own row. The rows sit in the
+//! Languages card, styled as the page's rows.
 //!
 //! The list looks everything up again ([`installs::survey`]) when it opens
 //! and when an install, update or removal ends; whether a server runs comes
@@ -16,6 +20,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Icon, h_flex,
     input::{Input, InputEvent, InputState},
+    tooltip::{ManagedTooltipExt as _, Tooltip},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -29,6 +34,7 @@ use crate::{
     panes::{file_icon, home_relative},
     settings::Settings,
     theme::{Tokens, tokens},
+    toolchains::{self, Package},
 };
 
 const ROW_HEIGHT: f32 = 58.;
@@ -49,6 +55,15 @@ pub struct LanguageServersPage {
     path_field: Entity<InputState>,
     args_field: Entity<InputState>,
     installs: Entity<Installs>,
+    /// winget, when this machine has it: compilers and runtimes install
+    /// with it.
+    winget: Option<PathBuf>,
+    /// Each language with a compiler package and its compiler as found
+    /// ([`toolchains::compilers`]).
+    compilers: Vec<(&'static str, Option<SharedString>)>,
+    /// The package installing in its console, and the last that failed.
+    package: Option<(Package, Task<()>)>,
+    package_failed: Option<Package>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,22 +98,58 @@ impl LanguageServersPage {
             path_field,
             args_field,
             installs,
+            winget: None,
+            compilers: Vec::new(),
+            package: None,
+            package_failed: None,
             _subscriptions: subscriptions,
         }
     }
 
     /// Look every server up again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let work = cx.background_executor().spawn(async { installs::survey() });
+        let work = cx.background_executor().spawn(async { (installs::survey(), toolchains::find_program("winget"), toolchains::compilers().await) });
         self.scan = Some(cx.spawn(async move |this, cx| {
-            let (rows, node) = work.await;
+            let ((rows, node), winget, compilers) = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.rows = Some(rows);
                 this.node = Some(node);
+                this.winget = winget;
+                this.compilers = compilers;
                 this.scan = None;
                 cx.notify();
             });
         }));
+    }
+
+    /// Install `package` with winget in a console window, then look
+    /// everything up again.
+    fn install_package(&mut self, package: Package, cx: &mut Context<Self>) {
+        let Some(winget) = self.winget.clone() else { return };
+        if self.package.is_some() {
+            return;
+        }
+        let title = format!("Installing {}", package.name);
+        let run = cx.background_executor().spawn(async move { toolchains::run_in_console(&title, &winget, &package.winget_args()) });
+        let task = cx.spawn(async move |this, cx| {
+            let result = run.await;
+            let _ = this.update(cx, |this, cx| {
+                this.package = None;
+                this.package_failed = match result {
+                    Ok(true) => None,
+                    Ok(false) => Some(package),
+                    Err(error) => {
+                        log::warn!("installing {}: {error}", package.name);
+                        Some(package)
+                    }
+                };
+                this.reload(cx);
+                cx.notify();
+            });
+        });
+        self.package = Some((package, task));
+        self.package_failed = None;
+        cx.notify();
     }
 
     /// Switch `language`'s server on or off.
@@ -225,6 +276,15 @@ impl LanguageServersPage {
                 Some((server, Err(blocked))) => (server.id.clone(), format!("not installed · {blocked}")),
                 None => (String::new(), "not installed".to_owned()),
             },
+        };
+        // The language's compiler as found, or that it is missing.
+        let location = match self.compilers.iter().find(|(language, _)| *language == id) {
+            Some((_, Some(compiler))) => format!("{location} · {compiler}"),
+            Some((_, None)) => match toolchains::language_package(id) {
+                Some(package) => format!("{location} · {} not installed", package.name),
+                None => location,
+            },
+            None => location,
         };
         let job = row
             .offer
@@ -372,14 +432,34 @@ impl LanguageServersPage {
                             .into_any_element(),
                     );
                 }
-                if let Some((_, Err(dove_lsp::install::Blocked::Needs(toolchain)))) = &row.offer {
-                    let url = toolchain.url();
-                    actions.push(
-                        row_button(("language-server-get", index), format!("Get {}", toolchain.name()), t)
-                            .on_click(move |_, _, cx| cx.open_url(url))
-                            .into_any_element(),
-                    );
-                }
+            }
+        }
+        let needs = match (&row.found, &row.offer) {
+            (None, Some((_, Err(dove_lsp::install::Blocked::Needs(toolchain))))) => Some(*toolchain),
+            _ => None,
+        };
+        let id = row.language.id.as_str();
+        let compiler_missing = self.compilers.iter().any(|(language, found)| *language == id && found.is_none());
+        let compiler = if compiler_missing { toolchains::language_package(id) } else { None };
+        let package = compiler.or_else(|| needs.map(toolchains::runtime_package));
+        if let Some(package) = package {
+            let installing = self.package.as_ref().map(|(running, _)| *running);
+            if installing == Some(package) {
+                actions.push(accent_button(("language-package-installing", index), format!("Installing {}…", package.name), false, t).into_any_element());
+            } else if self.winget.is_some() && self.package_failed != Some(package) {
+                actions.push(
+                    accent_button(("language-package-install", index), format!("Install {}", package.name), installing.is_none(), t)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.install_package(package, cx)))
+                        .managed_tooltip(move |window, cx| Tooltip::new(format!("Installs {} with winget in a console window", package.name)).build(window, cx))
+                        .into_any_element(),
+                );
+            } else if let Some(toolchain) = needs {
+                let url = toolchain.url();
+                actions.push(
+                    row_button(("language-server-get", index), format!("Get {}", toolchain.name()), t)
+                        .on_click(move |_, _, cx| cx.open_url(url))
+                        .into_any_element(),
+                );
             }
         }
         actions
@@ -567,6 +647,10 @@ impl Render for LanguageServersPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let (Some(rows), Some(node)) = (self.rows.clone(), self.node.clone()) else {
+            // Opened: look everything up (once; an answer fills the rows).
+            if self.scan.is_none() {
+                self.reload(cx);
+            }
             return div()
                 .flex()
                 .items_center()

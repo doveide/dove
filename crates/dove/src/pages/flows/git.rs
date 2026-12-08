@@ -1,0 +1,181 @@
+//! What the Flows pages ask git about a flow file: its commits, the file at
+//! one of them, who the user is, the three sides of a conflict, the
+//! project's page on GitHub. All blocking: call off the UI thread.
+
+use std::path::{Path, PathBuf};
+
+use dove_flow::versions::{Commit, Me};
+
+fn git(root: &Path, args: &[&str]) -> Option<String> {
+    let mut full = vec!["--no-optional-locks", "-c", "core.quotepath=false"];
+    full.extend_from_slice(args);
+    crate::panes::flow::run::output("git", &full, Some(root)).ok()
+}
+
+/// The repository root holding `path` (`None` outside git).
+pub fn toplevel(path: &Path) -> Option<PathBuf> {
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    git(dir, &["rev-parse", "--show-toplevel"]).map(|text| PathBuf::from(text.trim())).filter(|root| !root.as_os_str().is_empty())
+}
+
+/// `path` relative to `root`, with `/`.
+pub fn relative(root: &Path, path: &Path) -> String {
+    let root = dunce(root);
+    let path = dunce(path);
+    path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/")
+}
+
+/// Without Windows' `\\?\` and with one case for the drive, so prefixes compare.
+fn dunce(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let text = text.strip_prefix("//?/").unwrap_or(&text);
+    let mut text = text.to_owned();
+    if text.as_bytes().get(1) == Some(&b':') {
+        text[..1].make_ascii_lowercase();
+    }
+    PathBuf::from(text)
+}
+
+/// Fields of `git log --format` apart.
+const SEP: char = '\u{1f}';
+
+/// One `git log` line (`%h␟%an␟%ae␟%at␟%s`) as a commit (no file yet).
+pub fn parse_log_line(line: &str) -> Option<Commit> {
+    let mut parts = line.split(SEP);
+    let hash = parts.next()?.trim().to_owned();
+    let author = parts.next()?.to_owned();
+    let email = parts.next()?.to_owned();
+    let at = parts.next()?.trim().parse().ok()?;
+    let subject = parts.next().unwrap_or_default().to_owned();
+    (!hash.is_empty()).then_some(Commit { hash, author, email, at, subject, flow: None })
+}
+
+/// The commits that changed `rel`, newest first, each with the file as it
+/// was then (at most `limit`).
+pub fn log(root: &Path, rel: &str, limit: usize) -> Vec<Commit> {
+    let format = format!("--format=%h{SEP}%an{SEP}%ae{SEP}%at{SEP}%s");
+    let count = format!("-n{limit}");
+    let Some(text) = git(root, &["log", &count, &format, "--", rel]) else { return Vec::new() };
+    text.lines()
+        .filter_map(parse_log_line)
+        .map(|mut commit| {
+            commit.flow = show(root, &commit.hash, rel).and_then(|text| dove_flow::parse(&text).ok());
+            commit
+        })
+        .collect()
+}
+
+/// The file `rel` at `rev` (`HEAD`, a hash, `:2` for a conflict's side).
+pub fn show(root: &Path, rev: &str, rel: &str) -> Option<String> {
+    let spec = format!("{rev}:{rel}");
+    git(root, &["show", &spec])
+}
+
+/// Who the user is to git.
+pub fn me(root: &Path) -> Me {
+    let config = |key: &str| git(root, &["config", key]).map(|text| text.trim().to_owned()).unwrap_or_default();
+    Me { name: config("user.name"), email: config("user.email") }
+}
+
+/// The current branch (`None` when detached).
+pub fn branch(root: &Path) -> Option<String> {
+    git(root, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|text| text.trim().to_owned()).filter(|branch| !branch.is_empty() && branch != "HEAD")
+}
+
+/// `origin`'s page on GitHub: `https://github.com/owner/repo`.
+pub fn github_page(root: &Path) -> Option<String> {
+    web_url(git(root, &["remote", "get-url", "origin"])?.trim())
+}
+
+/// A GitHub remote as its web page: `git@github.com:o/r.git` and
+/// `https://github.com/o/r(.git)` → `https://github.com/o/r`.
+pub fn web_url(remote: &str) -> Option<String> {
+    let rest = remote
+        .strip_prefix("git@github.com:")
+        .or_else(|| remote.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| remote.strip_prefix("https://github.com/"))
+        .or_else(|| remote.strip_prefix("http://github.com/"))?;
+    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
+    (rest.split('/').count() == 2).then(|| format!("https://github.com/{rest}"))
+}
+
+/// Marks `rel` solved (after a merge was saved).
+pub fn add(root: &Path, rel: &str) -> bool {
+    git(root, &["add", "--", rel]).is_some()
+}
+
+/// Who wrote the other side of a merge in progress (`MERGE_HEAD`, a
+/// rebase's or a cherry-pick's), if any.
+pub fn their_author(root: &Path) -> Option<String> {
+    ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"]
+        .iter()
+        .find_map(|head| git(root, &["log", "-1", "--format=%an", head]))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// The commit HEAD is on.
+pub fn head(root: &Path) -> Option<String> {
+    git(root, &["rev-parse", "HEAD"]).map(|text| text.trim().to_owned()).filter(|sha| !sha.is_empty())
+}
+
+/// Whether `old` is an ancestor of `new` (HEAD moved forward: a pull, not a
+/// switch to another branch).
+pub fn moved_forward(root: &Path, old: &str, new: &str) -> bool {
+    git(root, &["merge-base", "--is-ancestor", old, new]).is_some()
+}
+
+/// The project flow files (`.dove/flows/*.json`, relative) that the commits
+/// from `old` to `new` changed.
+pub fn flows_changed(root: &Path, old: &str, new: &str) -> Vec<String> {
+    let Some(text) = git(root, &["diff", "--name-only", old, new, "--", dove_flow::project::DIR]) else { return Vec::new() };
+    text.lines().map(str::trim).filter(|rel| rel.ends_with(".json")).map(str::to_owned).collect()
+}
+
+/// The newest commit of `range` (`old..new`) that changed `rel`: hash,
+/// author, email, subject.
+pub fn last_change(root: &Path, range: &str, rel: &str) -> Option<Commit> {
+    let format = format!("--format=%h{SEP}%an{SEP}%ae{SEP}%at{SEP}%s");
+    git(root, &["log", "-1", &format, range, "--", rel]).and_then(|text| parse_log_line(text.trim()))
+}
+
+/// A unified diff of two texts (git's own, on temporary files).
+pub fn diff_texts(old: &str, new: &str, old_name: &str, new_name: &str) -> Option<String> {
+    let dir = std::env::temp_dir().join(format!("dove-flow-diff-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let (a, b) = (dir.join(old_name), dir.join(new_name));
+    std::fs::write(&a, old).ok()?;
+    std::fs::write(&b, new).ok()?;
+    // `--no-index` exits 1 when the files differ: read its output either way.
+    let mut command = std::process::Command::new("git");
+    command.args(["diff", "--no-index", "--no-color", "-U4"]).arg(&a).arg(&b).current_dir(&dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = command.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn log_lines_and_remotes_read() {
+        let commit = parse_log_line("4f2a91c\u{1f}Sam Ortiz\u{1f}sam@x.dev\u{1f}1765131600\u{1f}Coder gets the explanation").unwrap();
+        assert_eq!((commit.hash.as_str(), commit.author.as_str(), commit.at), ("4f2a91c", "Sam Ortiz", 1_765_131_600));
+        assert_eq!(commit.subject, "Coder gets the explanation");
+        assert_eq!(parse_log_line("garbage"), None);
+        assert_eq!(web_url("git@github.com:doveide/dove.git").as_deref(), Some("https://github.com/doveide/dove"));
+        assert_eq!(web_url("https://github.com/doveide/dove").as_deref(), Some("https://github.com/doveide/dove"));
+        assert_eq!(web_url("https://gitlab.com/a/b"), None);
+        assert_eq!(relative(Path::new("C:\\dev\\dove"), Path::new("C:\\dev\\dove\\.dove\\flows\\x.json")), ".dove/flows/x.json");
+    }
+}

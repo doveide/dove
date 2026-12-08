@@ -18,11 +18,16 @@ struct Budget {
     /// The tasks the budget holds.
     held: HashSet<EntityId>,
     /// Tasks the user let go on past the budget (they picked a model for
-    /// them on the banner), until the budget is no longer reached.
+    /// them on the banner, or "Let it go on"), until the budget is no
+    /// longer reached.
     let_go: HashSet<EntityId>,
-    /// Each watched task's last (working, model): a turn that ends
-    /// refreshes the spend, a model switch may lift the hold.
-    seen: HashMap<EntityId, (bool, Option<std::sync::Arc<str>>)>,
+    /// Tasks let go on past the per-task limit (Settings › Spending): for
+    /// good.
+    past_task_limit: HashSet<EntityId>,
+    /// Each watched task's last (working, model, cost so far): a turn that
+    /// ends refreshes the spend, a model switch may lift the hold, a new
+    /// cost mid-turn may reach today's limit.
+    seen: HashMap<EntityId, (bool, Option<std::sync::Arc<str>>, f64)>,
     watching: Vec<Subscription>,
 }
 
@@ -55,7 +60,7 @@ pub fn pausing(cx: &App) -> bool {
 
 /// Whether `session` runs on a model that costs money (not one on this
 /// machine).
-fn paid(session: &AgentSession) -> bool {
+pub fn paid(session: &AgentSession) -> bool {
     let (current, models) = session.models();
     let Some(current) = current else { return true };
     let provider = models
@@ -74,7 +79,9 @@ pub fn holds(session: &Entity<AgentSession>, cx: &App) -> bool {
 /// Let `session`'s task go on past the budget (the user picked a model
 /// for it on the banner).
 pub fn go_on(session: &Entity<AgentSession>, cx: &mut App) {
-    cx.default_global::<Budget>().let_go.insert(session.entity_id());
+    let budget = cx.default_global::<Budget>();
+    budget.let_go.insert(session.entity_id());
+    budget.past_task_limit.insert(session.entity_id());
     enforce(cx);
 }
 
@@ -133,7 +140,7 @@ fn watch_sessions(cx: &mut App) {
         if cx.default_global::<Budget>().seen.contains_key(&id) {
             continue;
         }
-        let state = |session: &AgentSession| (session.is_working(), session.models().0.clone());
+        let state = |session: &AgentSession| (session.is_working(), session.models().0.clone(), crate::spending::live_cost(session));
         let now = state(session.read(cx));
         let watch = cx.observe(&session, move |session, cx| {
             let now = state(session.read(cx));
@@ -141,8 +148,16 @@ fn watch_sessions(cx: &mut App) {
             if before.0 && !now.0 {
                 crate::ai::refresh_spend(cx);
             }
-            if before.1 != now.1 {
+            // Spent more mid-turn: today's limit may be reached (a long
+            // run's spend is read only when its turn ends).
+            if before.2 != now.2 {
+                crate::spending::check(cx);
                 enforce(cx);
+            }
+            // Over its own limit mid-turn: held before its next step.
+            if before.1 != now.1 || crate::spending::task_over(id, session.read(cx).usage().cost_usd, cx) {
+                enforce(cx);
+                crate::spending::check_tasks(cx);
             }
         });
         let budget = cx.default_global::<Budget>();
@@ -160,7 +175,11 @@ fn enforce(cx: &mut App) {
         let id = session.entity_id();
         let budget = cx.default_global::<Budget>();
         let (let_go, held) = (budget.let_go.contains(&id), budget.held.contains(&id));
-        match act(pausing, paid(session.read(cx)), let_go, held) {
+        let past_limit = budget.past_task_limit.contains(&id);
+        // Over the per-task limit, when reaching one pauses: as if the
+        // daily one were reached, for this task.
+        let over = !past_limit && crate::spending::pauses(cx) && crate::spending::task_over(id, session.read(cx).usage().cost_usd, cx);
+        match act(pausing || over, paid(session.read(cx)), let_go && !over, held) {
             Act::Hold => {
                 session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: None, held: true }, cx));
                 cx.default_global::<Budget>().held.insert(id);

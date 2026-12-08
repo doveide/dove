@@ -1440,6 +1440,11 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     }
 
     /// Set the selected state for this element.
+    ///
+    /// dove patch (a11y press): only reported for the roles with a selection
+    /// (list box options, list items, tabs, tree items and grid cells), where
+    /// UI Automation's Select presses it; a button, menu item or link said
+    /// selected loses its Invoke without gaining a Select.
     fn aria_selected(mut self, selected: bool) -> Self {
         self.interactivity().aria.selected = Some(selected);
         self
@@ -1541,6 +1546,22 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     /// Set the column count for this element.
     fn aria_column_count(mut self, count: usize) -> Self {
         self.interactivity().aria.column_count = Some(count);
+        self
+    }
+
+    // dove patch (a11y disabled and live regions): a control that can't be
+    // used now says so, and an element can be a live region whose label a
+    // screen reader reads out when it changes (agents' progress).
+    /// Report this element as disabled to assistive technology.
+    fn aria_disabled(mut self, disabled: bool) -> Self {
+        self.interactivity().aria.disabled = disabled;
+        self
+    }
+
+    /// Make this element a live region: assistive technology announces
+    /// changes to its label or text with `live`'s politeness.
+    fn aria_live(mut self, live: accesskit::Live) -> Self {
+        self.interactivity().aria.live = Some(live);
         self
     }
 
@@ -2177,6 +2198,9 @@ pub(crate) struct AriaProperties {
     pub(crate) column_index: Option<usize>,
     pub(crate) row_count: Option<usize>,
     pub(crate) column_count: Option<usize>,
+    // dove patch (a11y disabled and live regions)
+    pub(crate) disabled: bool,
+    pub(crate) live: Option<accesskit::Live>,
 }
 
 /// The interactivity struct. Powers all of the general-purpose
@@ -3662,7 +3686,18 @@ impl Interactivity {
         if let Some(keyshortcuts) = &self.aria.keyshortcuts {
             node.set_keyboard_shortcut(keyshortcuts.to_string());
         }
-        if let Some(selected) = self.aria.selected {
+        // dove patch (a11y press)
+        if let Some(selected) = self.aria.selected
+            && matches!(
+                node.role(),
+                accesskit::Role::ListBoxOption
+                    | accesskit::Role::ListItem
+                    | accesskit::Role::MenuListOption
+                    | accesskit::Role::Tab
+                    | accesskit::Role::TreeItem
+                    | accesskit::Role::GridCell
+            )
+        {
             node.set_selected(selected);
         }
         if let Some(expanded) = self.aria.expanded {
@@ -3713,8 +3748,23 @@ impl Interactivity {
         if let Some(count) = self.aria.column_count {
             node.set_column_count(count);
         }
+        // dove patch (a11y disabled and live regions)
+        if self.aria.disabled {
+            node.set_disabled();
+        }
+        if let Some(live) = self.aria.live {
+            node.set_live(live);
+        }
         if !self.click_listeners.is_empty() {
             node.add_action(accesskit::Action::Click);
+            // dove patch (a11y press): a click toggles what reports an
+            // expanded state, so it does the one it isn't in
+            // (`Window::handle_a11y_action` clicks for either).
+            match self.aria.expanded {
+                Some(true) => node.add_action(accesskit::Action::Collapse),
+                Some(false) => node.add_action(accesskit::Action::Expand),
+                None => {}
+            }
         }
         if self.tracked_focus_handle.is_some() || self.focusable {
             node.add_action(accesskit::Action::Focus);

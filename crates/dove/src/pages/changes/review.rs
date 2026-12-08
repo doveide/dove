@@ -26,7 +26,7 @@ use super::{
 use crate::{
     agents::AgentSession,
     changes::{ChangeSet, FileId, edits},
-    kit::{Btn, Role, role_icon, section_label},
+    kit::{Btn, Control as _, Role, role_icon, section_label},
     panes::file_icon,
     tasks,
     theme::{Tokens, tokens, with_alpha},
@@ -94,6 +94,8 @@ impl ChangesPage {
             list = list.child(
                 div()
                     .id(SharedString::from(format!("review:{}", row.display)))
+                    .control(accesskit::Role::ListItem, row.display.clone(), &t)
+                    .aria_selected(selected)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -255,12 +257,12 @@ impl ChangesPage {
                         // Not in the design: opening a pull request described
                         // from this task's run, kept in the design's words.
                         let session = session.clone();
-                        link("changes-open-pr", "Open PR", t.blue, move |_, window, cx| crate::pr_flock::describe::open_for_task(&session, window, cx))
+                        link("changes-open-pr", "Open PR", t.blue, t, move |_, window, cx| crate::pr_flock::describe::open_for_task(&session, window, cx))
                             .text_size(px(12.))
                             .managed_tooltip_at(gpui_kit::component::Placement::Bottom, |window, cx| Tooltip::new("Open a pull request, described from this task's run").build(window, cx))
                     })
                     .child(div().w(px(12.)))
-                    .child(link("changes-open-chat", "Open chat", t.blue, cx.listener(move |this, _, window, cx| this.open_chat(chat.clone(), window, cx))).text_size(px(12.))),
+                    .child(link("changes-open-chat", "Open chat", t.blue, t, cx.listener(move |this, _, window, cx| this.open_chat(chat.clone(), window, cx))).text_size(px(12.))),
             );
         let mut scroll = div().id("changes-about").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
         if let Some(asked) = asked {

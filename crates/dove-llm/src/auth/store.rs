@@ -323,14 +323,19 @@ impl AuthStore {
     /// the login key resolution would use, else any stored one. `None` when
     /// no key is stored.
     pub fn key_hint(&self, provider: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.api_key(provider)?.map(|key| mask_key(&key)))
+    }
+
+    /// `provider`'s stored API key in full (Show, where it is listed): the
+    /// one [`Self::key_hint`] masks.
+    pub fn api_key(&self, provider: &str) -> anyhow::Result<Option<String>> {
         let rows = self.rows(provider, Some(CredentialType::ApiKey), true)?;
         let key_of = |row: &Row| row.data.get("key").and_then(Json::as_str).map(str::to_owned);
-        let key = rows
+        Ok(rows
             .iter()
             .filter(|row| row.data.get("source").and_then(Json::as_str) == Some("login"))
             .find_map(key_of)
-            .or_else(|| rows.iter().find_map(key_of));
-        Ok(key.map(|key| mask_key(&key)))
+            .or_else(|| rows.iter().find_map(key_of)))
     }
 
     /// Sign in to `provider` with its sign-in method `method` (an index into

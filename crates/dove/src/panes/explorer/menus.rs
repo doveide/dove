@@ -119,7 +119,7 @@ impl FileTree {
         }
         let search = path.clone();
         items.push(
-            item(this, "Search in folder", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).kbd("Shift Alt F"),
+            item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd("Shift Alt F"),
         );
         items.push(item(this, "Collapse all", |this, _, cx| this.collapse_all(cx)));
         if !read_only {
@@ -166,7 +166,7 @@ impl FileTree {
             ]);
         }
         let search = root.clone();
-        items.push(item(this, "Search in folder", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).kbd("Shift Alt F"));
+        items.push(item(this, "Find in folder…", move |_, _, cx| cx.emit(TreeEvent::SearchIn(search.clone()))).icon(IconName::Search).kbd("Shift Alt F"));
         items.push(item(this, "Collapse all", |this, _, cx| this.collapse_all(cx)));
         let copy = root.clone();
         items.push(item(this, "Copy path", move |this, _, cx| this.copy_paths(std::slice::from_ref(&copy), false, cx)));

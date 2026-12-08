@@ -590,6 +590,7 @@ mod tests {
             title: title.into(),
             detail: None,
             tool: None,
+            request: None,
             options: vec![ApprovalOption { id: "allow".into(), label: "Allow once".into(), kind: ApprovalKind::AllowOnce }],
         }
     }

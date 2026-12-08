@@ -22,7 +22,7 @@ use gpui_kit::*;
 use super::menus::{self, MenuSlot, with_keys};
 use crate::{
     actions::{BuildProject, CheckProject, MaximizeBottomPanel, NewTerminal, RunProject, TestProject, ToggleTerminalDock},
-    kit::{self, Btn, MenuItem, Role},
+    kit::{self, Btn, Control as _, MenuItem, Role},
     palette::keys_for,
     panes::{
         problems::{self, ProblemsPanel},
@@ -219,6 +219,23 @@ fn render_tab(
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(|tab| tab.text_color(t.text))
+        .map(|tab| {
+            let label = match look {
+                Look::Shell { label, state: ShellState::Starting } => format!("{label}, starting"),
+                Look::Shell { label, state: ShellState::Exited(code) } if *code != 0 => format!("{label}, exited with {code}"),
+                Look::Shell { label, .. } | Look::Other(label) => label.to_string(),
+                Look::Agent { name, status, .. } => match status {
+                    RunStatus::Waiting => format!("{name}, waiting for you"),
+                    RunStatus::Failed => format!("{name}, failed"),
+                    RunStatus::Finished => format!("{name}, finished"),
+                    RunStatus::Running => format!("{name}, working"),
+                },
+                Look::Problems(count) => format!("Problems, {count}"),
+            };
+            // The shown tab is the bar's Tab stop.
+            if selected { tab.control(accesskit::Role::Tab, label, &t) } else { tab.role(accesskit::Role::Tab).aria_label(label) }
+        })
+        .aria_selected(selected)
         .map(|tab| match look {
             Look::Shell { label, state } => tab
                 .when_some(state_icon(*state, &t), |tab, icon| tab.child(icon))
@@ -294,6 +311,8 @@ fn placeholder_tab(cover: &Entity<Cover>, selected: bool, cx: &App) -> AnyElemen
         .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
         .text_color(if selected { t.text } else { t.text_secondary })
         .cursor_pointer()
+        .control(accesskit::Role::Tab, "Terminal", &t)
+        .aria_selected(selected)
         .child("Terminal")
         .when(selected, |tab| tab.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(t.text)))
         .on_click(move |_, _, cx| {
@@ -325,6 +344,8 @@ fn new_button(key: usize, workspace: &WeakEntity<Workspace>, menu: &Entity<MenuS
         .size(px(28.))
         .rounded(px(6.))
         .cursor_pointer()
+        .control(accesskit::Role::Button, "New terminal or task", &t)
+        .aria_expanded(pressed)
         .map(|button| if pressed { button.bg(t.veil(0x14)) } else { button.hover(|style| style.bg(t.veil(0x0f))) })
         .child(menus::probe(menu, MENU_NEW, cx))
         .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.text_secondary))
@@ -398,6 +419,7 @@ fn maximize_button(key: usize, maximized: bool, workspace: &WeakEntity<Workspace
                 ),
         )
         .cursor_pointer()
+        .control(accesskit::Role::Button, if maximized { "Restore size" } else { "Maximize" }, &t)
         // Under the button, its right edge on the button's (it sits at the
         // panel's right edge), with Ctrl Shift J.
         .managed_tooltip_aligned(gpui_kit::component::Placement::Bottom, gpui_kit::base::Align::End, move |window, cx| {
@@ -466,6 +488,7 @@ pub(super) fn render_cover(
                             .bg(t.veil(0x0f))
                             .hover(|chip| chip.bg(t.veil(0x1a)))
                             .cursor_pointer()
+                            .control(accesskit::Role::Button, format!("Run again: {command}"), &t)
                             .font_family(t.mono_font.clone())
                             .text_size(px(11.5))
                             .text_color(t.text_secondary)

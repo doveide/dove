@@ -8,7 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::ChangesPage;
-use crate::theme::{Tokens, tokens};
+use crate::{kit::Control as _, theme::{Tokens, tokens}};
 
 type Run = Box<dyn Fn(&mut ChangesPage, Point<Pixels>, &mut Window, &mut Context<ChangesPage>)>;
 
@@ -115,6 +115,7 @@ impl ChangesPage {
                     let color = item.color.map_or(t.text, |color| color(&t));
                     div()
                         .id(("changes-menu-item", ix))
+                        .control(accesskit::Role::MenuItem, item.label.clone(), &t)
                         .flex()
                         .flex_none()
                         .items_center()

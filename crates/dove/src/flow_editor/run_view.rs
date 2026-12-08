@@ -95,8 +95,9 @@ pub fn status(run: &RunView, now: Instant) -> Status {
 
 /// The canvas's overlay from the run: node states, copies, progress, spend
 /// and the pills still showing at `now`. While the run goes, the top
-/// level's agents and swarms it hasn't reached (in `graph`) read "queued",
-/// as the design's Synthesizer does.
+/// level's nodes it hasn't reached (in `graph`, triggers and comments
+/// aside) read "queued" and dim, as 138643's Enough?, Coder, Run tests and
+/// Report to you do.
 pub fn overlay(run: &RunView, graph: Option<&dove_flow::model::Graph>, now: Instant) -> RunOverlay {
     let mut nodes: std::collections::HashMap<Arc<str>, NodeRun> = run
         .nodes
@@ -110,6 +111,7 @@ pub fn overlay(run: &RunView, graph: Option<&dove_flow::model::Graph>, now: Inst
                     copies: node.copies.clone(),
                     progress: node.progress,
                     spend: (node.spend_usd > 0.).then_some(node.spend_usd),
+                    ..NodeRun::default()
                 },
             )
         })
@@ -118,11 +120,11 @@ pub fn overlay(run: &RunView, graph: Option<&dove_flow::model::Graph>, now: Inst
         && let Some(graph) = graph
     {
         for node in &graph.nodes {
-            let agentish = node.kind.agent().is_some() || matches!(node.kind, dove_flow::model::NodeKind::Swarm { .. });
-            if agentish && !nodes.contains_key(node.id.as_str()) {
+            let waits = !node.kind.is_trigger();
+            if waits && !nodes.contains_key(node.id.as_str()) {
                 nodes.insert(
                     node.id.as_str().into(),
-                    NodeRun { state: NodeState::Queued, detail: None, copies: Vec::new(), progress: None, spend: None },
+                    NodeRun { state: NodeState::Queued, ..NodeRun::default() },
                 );
             }
         }
@@ -131,8 +133,9 @@ pub fn overlay(run: &RunView, graph: Option<&dove_flow::model::Graph>, now: Inst
         nodes,
         pulses: run
             .live_pulses(now)
-            .map(|pulse| WirePulse { wire: pulse.wire.clone(), label: pulse.label.clone(), pulse: pulse.pulse, since: pulse.at })
+            .map(|pulse| WirePulse { wire: pulse.wire.clone(), label: pulse.label.clone(), since: pulse.at })
             .collect(),
+        ..RunOverlay::default()
     }
 }
 

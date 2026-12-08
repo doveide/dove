@@ -1,57 +1,18 @@
-//! Import VS Code's settings: its light or dark theme (or following the
-//! system), smooth scrolling, the smooth caret, and its keys (Vim's when
-//! the Vim extension is configured).
+//! Read VS Code's settings: its light or dark theme (or following the
+//! system) and its keys (Vim's when the Vim extension is configured), for
+//! Settings' import and the first launch's "Bring my settings".
 //!
-//! Reads the user `settings.json` (`%APPDATA%\Code\User` on Windows), which
-//! is JSON with comments and trailing commas. Nothing else is read.
-
-use std::path::PathBuf;
+//! VS Code's `settings.json` is JSON with comments and trailing commas.
 
 use serde_json::Value;
 
 use super::{keymap::Keymap, theme_choice::ThemeChoice};
-use crate::settings::Settings;
-
-/// VS Code's user `settings.json`, when VS Code has one.
-pub fn settings_path() -> Option<PathBuf> {
-    let path = dove_home::config_dir()?.join("Code").join("User").join("settings.json");
-    path.is_file().then_some(path)
-}
 
 /// What dove takes from VS Code's settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Imported {
     pub theme: Option<ThemeChoice>,
-    pub smooth_scroll: Option<bool>,
-    pub smooth_caret: Option<bool>,
     pub keymap: Keymap,
-}
-
-impl Imported {
-    /// Write what was imported into `settings`; returns what it covered, for
-    /// the confirmation ("theme, smooth scrolling and VS Code keys").
-    pub fn apply_to(&self, settings: &mut Settings) -> String {
-        let mut parts = Vec::new();
-        if let Some(theme) = self.theme {
-            settings.theme = Some(theme.setting().to_string());
-            parts.push("theme");
-        }
-        if let Some(smooth) = self.smooth_scroll {
-            settings.smooth_scroll = smooth;
-            parts.push("smooth scrolling");
-        }
-        if let Some(smooth) = self.smooth_caret {
-            settings.smooth_caret = smooth;
-            parts.push("caret");
-        }
-        settings.keymap = self.keymap;
-        let keys = format!("{} keys", self.keymap.label());
-        match parts.split_last() {
-            None => keys,
-            Some((last, [])) => format!("{last} and {keys}"),
-            Some(_) => format!("{}, and {keys}", parts.join(", ")),
-        }
-    }
 }
 
 /// Parse JSON with comments and trailing commas (VS Code's files).
@@ -82,20 +43,8 @@ pub fn parse(text: &str) -> Option<Imported> {
             }
         })
     };
-    let smooth_caret = settings
-        .get("editor.cursorSmoothCaretAnimation")
-        .and_then(|value| match value {
-            Value::String(mode) => Some(mode != "off"),
-            Value::Bool(on) => Some(*on),
-            _ => None,
-        });
     let vim = settings.keys().any(|key| key.starts_with("vim."));
-    Some(Imported {
-        theme,
-        smooth_scroll: settings.get("editor.smoothScrolling").and_then(Value::as_bool),
-        smooth_caret,
-        keymap: if vim { Keymap::Vim } else { Keymap::VsCode },
-    })
+    Some(Imported { theme, keymap: if vim { Keymap::Vim } else { Keymap::VsCode } })
 }
 
 /// Drop `//` and `/* */` comments and trailing commas outside strings.
@@ -164,6 +113,97 @@ fn strip_leading_comments(mut text: &str) -> &str {
     }
 }
 
+/// VS Code's commands with an action of dove's that does the same.
+const COMMANDS: &[(&str, &str)] = &[
+    ("workbench.action.showCommands", "dove::CommandList"),
+    ("workbench.action.quickOpen", "dove::FileFinder"),
+    ("workbench.action.openSettings", "dove::OpenSettings"),
+    ("workbench.action.zoomIn", "dove::IncreaseTextSize"),
+    ("editor.action.fontZoomIn", "dove::IncreaseTextSize"),
+    ("workbench.action.zoomOut", "dove::DecreaseTextSize"),
+    ("editor.action.fontZoomOut", "dove::DecreaseTextSize"),
+    ("workbench.action.zoomReset", "dove::ResetTextSize"),
+    ("workbench.action.findInFiles", "dove::FindInFiles"),
+    ("workbench.view.search", "dove::FindInFiles"),
+    ("workbench.action.terminal.new", "dove::NewTerminal"),
+    ("workbench.action.terminal.toggleTerminal", "dove::ToggleTerminalDock"),
+    ("workbench.action.splitEditor", "dove::SplitRight"),
+    ("workbench.action.splitEditorRight", "dove::SplitRight"),
+    ("workbench.action.splitEditorDown", "dove::SplitDown"),
+    ("workbench.action.toggleSidebarVisibility", "dove::ToggleSidebar"),
+    ("workbench.view.explorer", "dove::ToggleExplorer"),
+    ("workbench.action.togglePanel", "dove::ToggleBottomPanel"),
+    ("workbench.action.toggleMaximizedPanel", "dove::MaximizeBottomPanel"),
+    ("workbench.action.navigateBack", "dove::GoBack"),
+    ("workbench.action.navigateForward", "dove::GoForward"),
+    ("workbench.view.scm", "dove::ToggleGitPanel"),
+    ("workbench.action.files.openFolder", "dove::OpenFolder"),
+    ("workbench.action.files.save", "dove::SaveFile"),
+    ("markdown.showPreview", "dove::OpenMarkdownPreview"),
+    ("copyRelativeFilePath", "dove::CopyRelativePath"),
+    ("editor.action.quickFix", "dove::QuickFix"),
+    ("editor.action.rename", "dove::RenameSymbol"),
+    ("editor.action.goToReferences", "dove::FindReferences"),
+    ("editor.action.marker.nextInFiles", "dove::NextProblem"),
+    ("editor.action.marker.prevInFiles", "dove::PreviousProblem"),
+    ("workbench.action.gotoSymbol", "dove::GoToSymbol"),
+    ("workbench.action.showAllSymbols", "dove::GoToProjectSymbol"),
+    ("workbench.action.gotoLine", "dove::GoToLine"),
+    ("workbench.actions.view.problems", "dove::ShowProblems"),
+    ("workbench.action.tasks.build", "dove::BuildProject"),
+    ("workbench.action.debug.run", "dove::RunProject"),
+    ("testing.runAll", "dove::TestProject"),
+    ("git.commit", "dove::CommitStaged"),
+    ("git.branch", "dove::NewBranch"),
+    ("workbench.action.newWindow", "dove::NewWindow"),
+    ("workbench.action.closeWindow", "dove::CloseWindow"),
+    ("workbench.action.closeActiveEditor", "dock::ClosePanel"),
+];
+
+/// VS Code's keys ("ctrl+k ctrl+s") as dove writes them ("ctrl-k
+/// ctrl-s"); `None` for keys named by scan code or on the number pad,
+/// which dove's keys don't name.
+fn keys_of(keys: &str) -> Option<String> {
+    let strokes: Option<Vec<String>> = keys
+        .split_whitespace()
+        .map(|stroke| {
+            let parts: Option<Vec<&str>> = stroke
+                .split('+')
+                .map(|part| match part.to_lowercase().as_str() {
+                    "meta" | "cmd" => Some("cmd"),
+                    "win" => Some("win"),
+                    _ if part.len() > 1 && (part.starts_with('[') || part.starts_with("oem") || part.starts_with("numpad")) => None,
+                    _ => Some(part),
+                })
+                .collect();
+            Some(parts?.join("-").to_lowercase())
+        })
+        .collect();
+    strokes.filter(|strokes| !strokes.is_empty()).map(|strokes| strokes.join(" "))
+}
+
+/// VS Code's own shortcuts (`keybindings.json`): those dove can take (its
+/// action, the keys), and how many there are in all. Entries that only
+/// take a VS Code key away ("-command") aren't counted.
+pub fn custom_keys(text: &str) -> (Vec<(String, String)>, usize) {
+    let Some(Value::Array(entries)) = parse_value(text) else { return (Vec::new(), 0) };
+    let mut total = 0;
+    let mut taken: Vec<(String, String)> = Vec::new();
+    for entry in &entries {
+        let (Some(command), Some(keys)) = (entry.get("command").and_then(Value::as_str), entry.get("key").and_then(Value::as_str)) else { continue };
+        if command.starts_with('-') {
+            continue;
+        }
+        total += 1;
+        let Some(action) = COMMANDS.iter().find(|(known, _)| *known == command).map(|(_, action)| *action) else { continue };
+        let Some(keys) = keys_of(keys) else { continue };
+        // The last binding of an action wins, as in VS Code.
+        taken.retain(|(known, _)| known != action);
+        taken.push((action.to_string(), keys));
+    }
+    (taken, total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,15 +221,7 @@ mod tests {
             "url": "https://example.com//not-a-comment",
         }"#;
         let imported = parse(text).unwrap();
-        assert_eq!(
-            imported,
-            Imported {
-                theme: Some(ThemeChoice::Light),
-                smooth_scroll: Some(true),
-                smooth_caret: Some(true),
-                keymap: Keymap::VsCode,
-            }
-        );
+        assert_eq!(imported, Imported { theme: Some(ThemeChoice::Light), keymap: Keymap::VsCode });
     }
 
     #[test]
@@ -198,28 +230,25 @@ mod tests {
         assert_eq!((dark.theme, dark.keymap), (Some(ThemeChoice::Dark), Keymap::Vim));
         let system = parse(r#"{"window.autoDetectColorScheme": true, "workbench.colorTheme": "Dark+"}"#).unwrap();
         assert_eq!(system.theme, Some(ThemeChoice::System));
-        let off = parse(r#"{"editor.cursorSmoothCaretAnimation": "off"}"#).unwrap();
-        assert_eq!((off.theme, off.smooth_caret, off.smooth_scroll), (None, Some(false), None));
+        assert!(parse(r#"{"editor.cursorSmoothCaretAnimation": "off"}"#).unwrap().theme.is_none());
         assert!(parse("[1, 2]").is_none());
         assert!(parse("not json").is_none());
     }
 
     #[test]
-    fn applying_says_what_it_covered() {
-        let mut settings = Settings::default();
-        let imported = Imported {
-            theme: Some(ThemeChoice::System),
-            smooth_scroll: Some(false),
-            smooth_caret: None,
-            keymap: Keymap::VsCode,
-        };
-        assert_eq!(imported.apply_to(&mut settings), "theme, smooth scrolling, and VS Code keys");
-        assert_eq!(settings.theme.as_deref(), Some("System"));
-        assert!(!settings.smooth_scroll);
-        assert_eq!(settings.keymap, Keymap::VsCode);
-        let keys_only = Imported { keymap: Keymap::Vim, ..Imported::default() };
-        assert_eq!(keys_only.apply_to(&mut settings), "Vim keys");
-        let one = Imported { smooth_caret: Some(true), ..Imported::default() };
-        assert_eq!(one.apply_to(&mut settings), "caret and Dove keys");
+    fn custom_keys_with_a_match_come_over() {
+        let text = r#"[
+            // mine
+            { "key": "ctrl+shift+p", "command": "workbench.action.quickOpen" },
+            { "key": "ctrl+k ctrl+t", "command": "workbench.action.terminal.new", "when": "editorFocus" },
+            { "key": "ctrl+[Backquote]", "command": "workbench.action.terminal.toggleTerminal" },
+            { "key": "ctrl+e", "command": "some.extension.command" },
+            { "key": "ctrl+p", "command": "-workbench.action.quickOpen" },
+            { "key": "alt+p", "command": "workbench.action.quickOpen" },
+        ]"#;
+        let (taken, total) = custom_keys(text);
+        assert_eq!(total, 5);
+        assert_eq!(taken, vec![("dove::NewTerminal".to_string(), "ctrl-k ctrl-t".to_string()), ("dove::FileFinder".to_string(), "alt-p".to_string())]);
+        assert_eq!(custom_keys("{}"), (Vec::new(), 0));
     }
 }

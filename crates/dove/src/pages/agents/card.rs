@@ -13,7 +13,7 @@ use super::{
     history::Past,
 };
 use crate::{
-    kit::{Btn, Role, StepState, ring, role_icon, skeleton, steps},
+    kit::{Btn, Control as _, Role, StepState, ring, role_icon, skeleton, steps},
     tasks::{AgentLine, Column, Outcome, TaskSummary},
     theme::{Tokens, with_alpha},
 };
@@ -103,7 +103,13 @@ impl AgentsPage {
             _ => None,
         };
         let section = self.render_section(card, &t, cx);
-        let ready = task.column == Column::ReadyToReview && section.is_none();
+        // A flow task: its flow and step, what the flow asks you or why it
+        // paused, drawn by flow_runs (frames 150201, 151255).
+        let flow_line = crate::flow_runs::task::card_flow_line(&session, cx);
+        let paused = crate::flow_runs::paused::card_line(&session, cx);
+        let flow_section = crate::flow_runs::task::card_ask(&session, cx).or_else(|| crate::flow_runs::paused::card_foot(&session, cx));
+        let section = if paused.is_some() || flow_section.is_some() { None } else { section };
+        let ready = task.column == Column::ReadyToReview && section.is_none() && flow_section.is_none();
         let mut body = div()
             .id(("task-card", id.as_u64()))
             .flex()
@@ -116,6 +122,10 @@ impl AgentsPage {
             .px(px(12.))
             .rounded(px(10.))
             .cursor_pointer()
+            // Screen readers hear the task; the keys' card is the chosen one.
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(format!("Task: {}", task.title))
+            .aria_selected(matches!(mark, Mark::Selected | Mark::Open))
             .map(|this| match mark {
                 Mark::Open => this.bg(with_alpha(t.blue, 0x12)).border(px(1.5)).border_color(t.blue),
                 Mark::Selected => this
@@ -149,6 +159,16 @@ impl AgentsPage {
                         .child(div().text_size(px(11.5)).text_color(color).child(label)),
                 )
             })
+            .when_some(paused, |this, line| {
+                this.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
+                        .child(div().text_size(px(11.5)).text_color(t.red).child(line)),
+                )
+            })
             .child(self.render_top(card, hovered, &t, cx));
         match card.phase {
             Phase::Queued => {
@@ -175,6 +195,9 @@ impl AgentsPage {
                         .child(skeleton(("plan-b", id.as_u64()), px(160.).into(), 8., &t, cx)),
                 );
             }
+            _ if flow_line.is_some() => {
+                body = body.children(flow_line);
+            }
             _ => {
                 body = body.children(card.agents.iter().map(|(agent, lit)| self.render_agent(card, agent, *lit, &t, cx)));
             }
@@ -183,7 +206,10 @@ impl AgentsPage {
             body = body.child(self.render_ready(card, &t, cx));
         } else {
             body = body.children(section);
-            body = body.child(render_foot(card, &t));
+            match flow_section {
+                Some(flow_section) => body = body.child(flow_section),
+                None => body = body.child(render_foot(card, &t)),
+            }
         }
         body.into_any_element()
     }
@@ -197,9 +223,13 @@ impl AgentsPage {
                 .min_w_0()
                 .child(Input::new(input).appearance(false).px_0().py_0().text_size(px(13.)))
                 .into_any_element(),
+            // One line: hovering swaps the age for wider buttons, and a title
+            // that wrapped then would move the whole card (and a menu open
+            // on it) under the mouse.
             None => div()
                 .flex_1()
                 .min_w_0()
+                .truncate()
                 .text_size(px(13.))
                 .line_height(px(18.))
                 .font_weight(FontWeight::MEDIUM)
@@ -217,6 +247,7 @@ impl AgentsPage {
                 .child(
                     div()
                         .id("open-in-code")
+                        .control(gpui_kit::accesskit::Role::Button, "Open in Code", t)
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -263,6 +294,8 @@ impl AgentsPage {
         let size = if agent.role == Role::Worker { 13. } else { 15. };
         div()
             .id(SharedString::from(format!("agent-{}-{}", card.id.as_u64(), agent.name)))
+            .control(gpui_kit::accesskit::Role::Button, format!("Agent {}", agent.name), t)
+            .aria_expanded(open)
             .flex()
             .w_full()
             .items_center()
@@ -362,6 +395,12 @@ impl AgentsPage {
             );
         }
         if let Some(pending) = &card.pending {
+            // A call asking permission: the card every request has (149755),
+            // at the card's width; clicks on it stay off the task's card.
+            let approval = session.read(cx).approvals().find(|approval| approval.id == pending.id && crate::approvals::has_card(approval)).cloned();
+            if let Some(request) = approval.and_then(|approval| crate::approvals::card(&session, &approval, crate::approvals::At::Board, cx)) {
+                return Some(section(7., 9.).child(div().id("request-card").w_full().on_click(|_, _, cx| cx.stop_propagation()).child(request)).into_any_element());
+            }
             let request = pending.id.clone();
             let who = pending.who.clone();
             let mut actions = div().flex().w_full().items_center().gap(px(6.));
@@ -441,6 +480,7 @@ impl AgentsPage {
                     .child(
                         div()
                             .id("see-what-happened")
+                            .control(gpui_kit::accesskit::Role::Button, "See what happened", t)
                             .text_size(px(12.))
                             .text_color(t.blue)
                             .cursor_pointer()
@@ -572,6 +612,8 @@ impl AgentsPage {
         let menu = session.clone();
         div()
             .id(("done-card", id.as_u64()))
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(format!("Task: {}, done", card.task.title))
             .flex()
             .flex_none()
             .w_full()
@@ -644,6 +686,8 @@ impl AgentsPage {
         let hover = id.clone();
         div()
             .id(SharedString::from(format!("past-{id}")))
+            .role(gpui_kit::accesskit::Role::Button)
+            .aria_label(format!("Task: {}, {}", past.title, past.outcome.label()))
             .flex()
             .flex_none()
             .w_full()
@@ -687,6 +731,7 @@ impl AgentsPage {
             .child(if hovered {
                 div()
                     .id(SharedString::from(format!("past-more-{id}")))
+                    .control(gpui_kit::accesskit::Role::Button, "More", &t)
                     .flex()
                     .flex_none()
                     .items_center()
@@ -766,6 +811,8 @@ fn age(text: String, color: Hsla) -> Div {
 fn more_button(id: EntityId, open: bool, t: &Tokens, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Stateful<Div> {
     div()
         .id(("more", id.as_u64()))
+        .control(gpui_kit::accesskit::Role::Button, "More", t)
+        .aria_expanded(open)
         .flex()
         .flex_none()
         .items_center()

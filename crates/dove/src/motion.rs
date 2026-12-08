@@ -51,10 +51,20 @@ pub fn apply_pace(cx: &mut App) {
 /// Install the caret, scroll and typing motion switches Settings ›
 /// Appearance › Motion stores, as the globals inputs, editors and
 /// scrollables read, and redraw every window. Under the lean look
-/// (`crate::lean`) all of them are off.
+/// (`crate::lean`) all of them are off, and so is every animation under
+/// Accessibility › Less motion (no sliding panels or moving wires), as
+/// when the system asks for less motion.
 pub fn apply_motion(cx: &mut App) {
     use crate::settings::store::get;
-    let moving = !crate::lean::is_on(cx);
+    // What the system (or the lean look) asked for before any setting.
+    if !cx.has_global::<SystemMotion>() {
+        let reduced = cx.reduce_motion();
+        cx.set_global(SystemMotion { reduced });
+    }
+    let less = get::<bool>("appearance.less_motion", None);
+    let reduced = cx.global::<SystemMotion>().reduced || crate::lean::is_on(cx) || less;
+    cx.set_reduce_motion(reduced);
+    let moving = !crate::lean::is_on(cx) && !less;
     let smooth_scroll = moving && get::<bool>("appearance.smooth_scroll", None);
     cx.set_global(gpui_kit::base::input::InputMotion {
         smooth_caret: moving && get::<bool>("appearance.smooth_caret", None),
@@ -64,6 +74,13 @@ pub fn apply_motion(cx: &mut App) {
     cx.set_global(ScrollMotion { smooth: smooth_scroll });
     cx.refresh_windows();
 }
+
+/// Whether motion was reduced at launch, before Less motion applied.
+struct SystemMotion {
+    reduced: bool,
+}
+
+impl Global for SystemMotion {}
 
 /// Upper bound of every duration at [`Pace::Fast`].
 const FAST_CAP: Duration = Duration::from_millis(80);

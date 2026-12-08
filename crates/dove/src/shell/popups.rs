@@ -73,6 +73,11 @@ pub struct Anchors {
     pub cursor: Slot,
     pub indent: Slot,
     pub language: Slot,
+    /// The top bar's bell, and the status bar's "$3.12 today".
+    pub bell: Slot,
+    pub spend: Slot,
+    /// The status bar's "✦ Suggestions".
+    pub suggestions: Slot,
 }
 
 /// The popups.
@@ -87,6 +92,12 @@ pub enum Popup {
     GoToLine,
     Indent,
     Language,
+    /// The bell's notifications ([`crate::notify::centre`]).
+    Notifications,
+    /// The status bar's spend today ([`crate::spending::popover`]).
+    Spend,
+    /// The status bar's suggestions as you type ([`crate::shell::suggestions`]).
+    Suggestions,
 }
 
 impl Popup {
@@ -457,8 +468,12 @@ impl ShellPopups {
 
     /// Close whatever is open and give focus back.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.take().is_none() {
+        let Some(was) = self.open.take() else {
             return;
+        };
+        crate::notify::centre::closed(cx);
+        if was == Popup::Suggestions {
+            crate::shell::suggestions::closed(cx);
         }
         self.sub = None;
         self.naming = false;
@@ -538,7 +553,9 @@ impl ShellPopups {
             Some(Popup::StatusBranch) => {
                 [Remote::Pull, Remote::Sync, Remote::Push].into_iter().map(Target::Remote).collect()
             }
-            Some(Popup::GoToLine) | None => Vec::new(),
+            // The bell's and the spend chip's popovers are drawn by their own
+            // modules and handle their own clicks.
+            Some(Popup::GoToLine | Popup::Notifications | Popup::Spend | Popup::Suggestions) | None => Vec::new(),
         }
     }
 
@@ -883,13 +900,6 @@ impl ShellPopups {
                 self.input.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
-            Target::Pick(picker::Pick::CloneRepository) => {
-                self.input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                    input.set_placeholder("Paste a repository's URL", window, cx);
-                });
-                cx.notify();
-            }
             Target::Switch(branch) => {
                 if self.branches.as_ref().and_then(|branches| branches.current.as_ref()).is_some_and(|current| current.name == branch) {
                     return self.close(window, cx);
@@ -1027,6 +1037,17 @@ impl ShellPopups {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let plain = !event.keystroke.modifiers.modified();
+        // The suggestions popover's model picker takes its own keys; Esc
+        // closes it first.
+        if self.open == Some(Popup::Suggestions) {
+            if key == "escape" {
+                if !crate::ai::ui::close_open_picker(cx) {
+                    self.close(window, cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
         match key {
             "up" if plain => self.select_by(-1, window, cx),
             "down" if plain => self.select_by(1, window, cx),
@@ -1288,6 +1309,10 @@ impl ShellPopups {
                 let text = if row.faint { t.text_faint } else { t.text };
                 div()
                     .id(("shell-menu-row", ix + if sub { 1000 } else { 0 }))
+                    .role(accesskit::Role::MenuItem)
+                    .aria_label(row.label.clone())
+                    .aria_selected(selected)
+                    .when(row.faint, |this| this.aria_disabled(true))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -1404,6 +1429,8 @@ impl ShellPopups {
                 block = block.child(
                     div()
                         .id(("agents-popup-need", ix))
+                        .role(accesskit::Role::ListItem)
+                        .aria_label(format!("{}, needs you", need.title))
                         .flex()
                         .items_center()
                         .gap(px(7.))
@@ -1417,6 +1444,9 @@ impl ShellPopups {
                         .child(
                             div()
                                 .id(("agents-popup-allow", ix))
+                                .role(accesskit::Role::Button)
+                                .aria_label("Allow")
+                                .aria_selected(selected == ix)
                                 .flex_none()
                                 .py(px(3.))
                                 .px(px(9.))
@@ -1450,6 +1480,9 @@ impl ShellPopups {
             list = list.child(
                 div()
                     .id(("agents-popup-agent", ix))
+                    .role(accesskit::Role::ListItem)
+                    .aria_label(format!("{}, {}, {}", line.name, line.activity, line.task))
+                    .aria_selected(selected == ix)
                     .flex()
                     .items_center()
                     .gap(px(7.))
@@ -1474,6 +1507,9 @@ impl ShellPopups {
             .child(
                 div()
                     .id("agents-popup-pause")
+                    .role(accesskit::Role::Button)
+                    .aria_label("Pause all")
+                    .aria_selected(selected == slot)
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -1517,6 +1553,9 @@ impl ShellPopups {
             list = list.child(
                 div()
                     .id(("problems-popup-row", ix))
+                    .role(accesskit::Role::ListItem)
+                    .aria_label(format!("{}, {}", row.message, row.place))
+                    .aria_selected(selected == ix)
                     .flex()
                     .flex_col()
                     .gap(px(5.))
@@ -1567,6 +1606,10 @@ impl ShellPopups {
             .child(
                 div()
                     .id("problems-popup-fix")
+                    .role(accesskit::Role::Button)
+                    .aria_label("Fix all with AI")
+                    .aria_selected(selected == count)
+                    .when(total == 0, |this| this.aria_disabled(true))
                     .flex()
                     .items_center()
                     .gap(px(5.))
@@ -1613,6 +1656,9 @@ impl ShellPopups {
             let primary = op == Remote::Push;
             div()
                 .id(("status-branch-button", ix))
+                .role(accesskit::Role::Button)
+                .aria_label(op.label())
+                .aria_selected(selected == ix)
                 .flex_none()
                 .py(px(3.))
                 .px(px(9.))
@@ -1839,6 +1885,16 @@ impl ShellPopups {
                 let left = anchor(slot).map_or(14., |bounds| f32::from(bounds.left()) + inset);
                 place.bottom(px(bottom)).left(px(clamp_left(left)))
             }
+            Popup::Notifications => {
+                // Under the bell, its right edge on the bell's.
+                let right = anchor(&self.anchors.bell).map_or(f32::from(size.width) - 200., |bounds| f32::from(bounds.right()));
+                place.top(px(f32::from(top_bar::HEIGHT) - 1.)).left(px(clamp_left(right - width)))
+            }
+            Popup::Spend | Popup::Suggestions => {
+                let slot = if popup == Popup::Spend { &self.anchors.spend } else { &self.anchors.suggestions };
+                let right = anchor(slot).map_or(f32::from(size.width) - EDGE, |bounds| f32::from(bounds.right()) - inset);
+                place.bottom(px(bottom)).left(px(clamp_left(right - width)))
+            }
             Popup::GoToLine | Popup::Indent | Popup::Language => {
                 let slot = match popup {
                     Popup::GoToLine => &self.anchors.cursor,
@@ -1868,6 +1924,9 @@ impl ShellPopups {
             Popup::GoToLine => &self.anchors.cursor,
             Popup::Indent => &self.anchors.indent,
             Popup::Language => &self.anchors.language,
+            Popup::Notifications => &self.anchors.bell,
+            Popup::Spend => &self.anchors.spend,
+            Popup::Suggestions => &self.anchors.suggestions,
         };
         slot.get()
     }
@@ -1928,6 +1987,9 @@ fn link(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .role(accesskit::Role::Link)
+        .aria_label(label)
+        .aria_selected(selected)
         .flex_none()
         .text_size(px(12.))
         .text_color(color)
@@ -1965,9 +2027,17 @@ impl Render for ShellPopups {
             Popup::Indent => (240., self.menu("indent-menu", &self.indent_lines(cx), 240., Some(self.selected), false, &t).into_any_element()),
             Popup::StatusBranch => (320., self.render_status_branch(cx)),
             Popup::Problems => (400., self.render_problems(cx)),
-            Popup::Agents => (340., self.render_agents(cx)),
+            // Requests waiting gather here, to answer from anywhere (sheet
+            // 149755 "Several requests waiting"): a row for each the status
+            // bar counts.
+            Popup::Agents => {
+                if tasks::counts(cx).1 == 0 { (340., self.render_agents(cx)) } else { (380., crate::approvals::render_needs(cx)) }
+            },
             Popup::GoToLine => (300., self.render_go_to_line(cx)),
             Popup::Language => (280., self.render_language(cx)),
+            Popup::Notifications => (crate::notify::centre::WIDTH, crate::notify::centre::render(self.this.clone(), window, cx)),
+            Popup::Spend => (crate::spending::popover::WIDTH, crate::spending::popover::render_today(self.this.clone(), cx)),
+            Popup::Suggestions => (crate::shell::suggestions::WIDTH, crate::shell::suggestions::render(self.this.clone(), window, cx)),
         };
         let anchor = self.anchor_of(popup);
         let this = self.this.clone();
@@ -1980,8 +2050,13 @@ impl Render for ShellPopups {
             .when(!popup.has_field() && !self.naming, |this| this.track_focus(&self.focus))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
             .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
-                // A press on the popup's own item: its click toggles it.
-                if anchor.is_some_and(|anchor| anchor.contains(&event.position)) {
+                // A press on the popup's own item: its click toggles it. A
+                // press in a menu the bell's list opened is the menu's, and
+                // one in the suggestions' model picker the picker's.
+                if anchor.is_some_and(|anchor| anchor.contains(&event.position))
+                    || crate::notify::centre::menu_open(cx)
+                    || (popup == Popup::Suggestions && crate::ai::ui::picker_open(cx))
+                {
                     return;
                 }
                 let _ = this.update(cx, |this, cx| this.close(window, cx));

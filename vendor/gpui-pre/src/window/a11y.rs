@@ -149,6 +149,13 @@ pub(crate) struct A11y {
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
     pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// dove patch (a11y of cached views): the listeners of the frame before,
+    /// handed on to the nodes a reused (cached) view replays, whose paint
+    /// doesn't run again to register them.
+    previous_action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    /// dove patch (a11y of cached views): every `set_focusable` this frame, in
+    /// order, so a view's share can be recorded.
+    focusable_log: Vec<(NodeId, FocusId)>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
@@ -161,6 +168,30 @@ pub(crate) struct A11y {
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
     pub(crate) view_type_names: FxHashMap<EntityId, &'static str>,
+}
+
+/// dove patch (a11y of cached views): where the tree stood before a view
+/// prepainted.
+pub(crate) struct A11yMark {
+    children: usize,
+    nodes: usize,
+    focusable: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
+/// dove patch (a11y of cached views): what a cached view's prepaint added to
+/// the tree, replayed when the view's prepaint is reused.
+pub(crate) struct A11yRecord {
+    /// The nodes it added under its parent node.
+    children: Vec<NodeId>,
+    /// Every node it added, those children's descendants too.
+    nodes: Vec<(NodeId, accesskit::Node)>,
+    bounds: Vec<(NodeId, Bounds<Pixels>)>,
+    focusable: Vec<(NodeId, FocusId)>,
+    /// The node it reported focused, and its active descendant.
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
 }
 
 impl A11y {
@@ -177,6 +208,8 @@ impl A11y {
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
             action_listeners: FxHashMap::default(),
+            previous_action_listeners: FxHashMap::default(),
+            focusable_log: Vec::new(),
             window_title,
             last_focus_without_node: None,
             debug: debug::A11yDebug::default(),
@@ -221,8 +254,86 @@ impl A11y {
         self.active_this_frame
     }
 
+    /// dove patch (a11y press): tests act as if a screen reader were on.
+    #[cfg(test)]
+    pub(crate) fn activate_for_test(&self) {
+        self.active_flag.store(true, Ordering::SeqCst);
+    }
+
+    /// dove patch (a11y press): the tree the last frame sent.
+    #[cfg(test)]
+    pub(crate) fn last_tree_update(&self) -> Option<&TreeUpdate> {
+        self.debug.last_tree_update()
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
+        self.focusable_log.push((node_id, focus_id));
+    }
+
+    /// dove patch (a11y of cached views): where the tree stands before a
+    /// cached view prepaints, for [`Self::record_since`].
+    pub(crate) fn mark(&self) -> A11yMark {
+        A11yMark {
+            children: self.nodes.nodes_stack.last().map_or(0, |parent| parent.children().len()),
+            nodes: self.nodes.all_nodes.len(),
+            focusable: self.focusable_log.len(),
+            focus: self.nodes.focus,
+            active_descendant: self.nodes.active_descendant,
+        }
+    }
+
+    /// dove patch (a11y of cached views): what the prepaint since `mark`
+    /// added to the tree, kept with the cached view.
+    pub(crate) fn record_since(&self, mark: A11yMark) -> A11yRecord {
+        let children = self.nodes.nodes_stack.last().map_or(&[][..], |parent| parent.children());
+        let nodes = self.nodes.all_nodes[mark.nodes..].to_vec();
+        let bounds = nodes.iter().filter_map(|(id, _)| self.node_bounds.get(id).map(|bounds| (*id, *bounds))).collect();
+        A11yRecord {
+            children: children.get(mark.children..).unwrap_or_default().to_vec(),
+            nodes,
+            bounds,
+            focusable: self.focusable_log[mark.focusable..].to_vec(),
+            focus: self.nodes.focus.filter(|_| self.nodes.focus != mark.focus),
+            active_descendant: self.nodes.active_descendant.filter(|_| self.nodes.active_descendant != mark.active_descendant),
+        }
+    }
+
+    /// dove patch (a11y of cached views): add again what a cached view's
+    /// prepaint added when it last ran, as its reused prepaint adds nothing.
+    /// `focused`: what has keyboard focus now.
+    pub(crate) fn replay(&mut self, record: &A11yRecord, focused: Option<FocusId>) {
+        let mut skipped = FxHashSet::default();
+        for (id, node) in &record.nodes {
+            if self.nodes.seen_ids.insert(*id) {
+                self.nodes.all_nodes.push((*id, node.clone()));
+                if let Some(listeners) = self.previous_action_listeners.remove(id) {
+                    self.action_listeners.insert(*id, listeners);
+                }
+            } else {
+                skipped.insert(*id);
+            }
+        }
+        if let Some(parent) = self.nodes.nodes_stack.last_mut() {
+            for id in record.children.iter().filter(|id| !skipped.contains(*id)) {
+                parent.push_child(*id);
+            }
+        }
+        self.node_bounds.extend(record.bounds.iter().copied());
+        for &(node_id, focus_id) in &record.focusable {
+            self.set_focusable(node_id, focus_id);
+        }
+        let focus = focused.and_then(|focused| record.focusable.iter().find(|(_, focus_id)| *focus_id == focused)).map(|(node_id, _)| *node_id);
+        if let Some(node_id) = focus {
+            self.set_focus(node_id);
+        }
+        // The active descendant counts only under the same focused node.
+        if let Some(node_id) = record.active_descendant
+            && self.nodes.has_node(node_id)
+            && record.focus.map_or(self.nodes.focus.is_some_and(|focus| self.nodes.ids_stack.contains(&focus)), |was| focus == Some(was))
+        {
+            self.nodes.set_active_descendant(node_id);
+        }
     }
 
     /// Report `node_id` as the currently-focused node, if it is present in the
@@ -275,7 +386,9 @@ impl A11y {
     pub(crate) fn begin_frame(&mut self) {
         self.focus_ids.clear();
         self.node_bounds.clear();
-        self.action_listeners.clear();
+        // dove patch (a11y of cached views): kept a frame for replayed nodes.
+        self.previous_action_listeners = std::mem::take(&mut self.action_listeners);
+        self.focusable_log.clear();
         self.nodes.begin_frame(self.window_title.as_ref());
     }
 
