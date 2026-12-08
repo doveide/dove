@@ -33,6 +33,35 @@
 	<true/>
 	<!-- Push-to-talk (dove-voice). Without it macOS ends dove when the microphone opens. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>dove listens while you hold push-to-talk and turns your speech into text on this Mac.</string>
+	<string>dove listens while you hold push-to-talk and turns your speech into text on this Mac. Programs running in dove can ask for it too.</string>
+	<!-- macOS asks dove on behalf of what runs in its terminal and agents' shells: without a
+	     key, the request is refused without a prompt (Apple Events fail with -1743) or the
+	     program is ended. Same set as Ghostty's. -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>A program running in dove would like to control another app with AppleScript.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>A program running in dove would like to record your system's audio.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>A program running in dove would like to use Bluetooth.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>A program running in dove would like to access your Calendar.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>A program running in dove would like to use the camera.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>A program running in dove would like to access your Contacts.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>dove and the programs running in it connect to devices on your local network: Live Share, remote hosts, and servers you start.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>A program running in dove would like to know your location.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>A program running in dove would like to access motion data.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>A program running in dove would like to access your Photos library.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>A program running in dove would like to access your Reminders.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>A program running in dove would like to use speech recognition.</string>
+	<key>NSSystemAdministrationUsageDescription</key>
+	<string>A program running in dove needs administrator rights.</string>
 </dict>
 </plist>
