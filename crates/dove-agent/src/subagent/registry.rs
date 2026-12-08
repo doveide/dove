@@ -3,8 +3,9 @@
 //! batches through: in the background by default (the call returns at once
 //! and each result reaches the parent as a Flock bus message), or blocking.
 //! A background item can start while its call still streams
-//! ([`Spawner::start_early`]); the finished call adopts it, and one whose
-//! call never runs leaves without a trace ([`Spawner::settle`]).
+//! ([`Spawner::start_early`]); the finished call adopts it (what it finished
+//! with meanwhile reaches its parent then), and one whose call never runs
+//! leaves without a trace ([`Spawner::settle`]).
 //!
 //! Each subagent is an in-memory [`Agent`] on its own thread. Its
 //! definition, the batch `context` and Flock's subagent preamble frame it;
@@ -528,19 +529,24 @@ impl SubagentSpawner for Spawner {
 
     fn adopt(&self, call: &str, context: &str, tasks: &[TaskSpec]) -> Vec<Option<Started>> {
         let mut adopted = vec![None; tasks.len()];
-        let dropped = {
+        let (seats, dropped) = {
             let mut calls = self.calls.lock();
             let Some(entry) = calls.get_mut(call) else { return adopted };
             let early = std::mem::take(&mut entry.early);
             let (kept, dropped): (Vec<Early>, Vec<Early>) = early
                 .into_iter()
                 .partition(|early| entry.context == context && tasks.get(early.index) == Some(&early.spec));
+            let mut seats = Vec::new();
             for early in kept {
                 entry.editing += usize::from(early.edits);
                 adopted[early.index] = Some(early.started);
+                seats.extend(early.seat);
             }
-            dropped
+            (seats, dropped)
         };
+        for seat in seats {
+            seat.adopt();
+        }
         // Before the rest start: their names are free again.
         self.drop_early(dropped);
         adopted
@@ -571,6 +577,7 @@ impl Spawner {
     /// Start `spec`, item `index` of `call`, while the call still streams:
     /// as the finished call would start it, but on its own, so that it can
     /// be dropped ([`Self::settle`]) or adopted ([`SubagentSpawner::adopt`]).
+    /// Until then, however it ends, it tells nobody ([`Member::hold`]).
     /// Whether another agent of the call will edit the lead's tree too
     /// isn't known yet, so one that edits it is told it shares it.
     pub fn start_early(&self, call: &str, context: &str, index: usize, spec: TaskSpec) {
@@ -581,6 +588,9 @@ impl Spawner {
         }
         let Some(job) = self.prepare(vec![spec.clone()]).pop() else { return };
         let (started, edits, id, seat) = (started_of(&job), edits_lead_tree(&job), job.id.clone(), job.seat.clone());
+        if let Some(seat) = &seat {
+            seat.hold();
+        }
         let slots = {
             let mut calls = self.calls.lock();
             let entry = calls.entry(call.to_owned()).or_default();
