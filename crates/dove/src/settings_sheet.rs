@@ -215,6 +215,7 @@ enum Setting {
     OpenProblemsOnFailure,
     FormatOnSave,
     ResumeInterrupted,
+    GuardAutoContinue,
     ShareNetwork,
     TeamAskFirst,
 }
@@ -251,9 +252,14 @@ const PACE_LABELS: &[&str] = &["Calm", "Balanced", "Fast"];
 const SHARE_NETWORKS: [ShareNetwork; 2] = [ShareNetwork::Public, ShareNetwork::Local];
 const SHARE_NETWORK_LABELS: &[&str] = &["Public", "Local"];
 const TEAM_CONFLICT_LABELS: &[&str] = &["Coordinate", "Ask me first"];
+/// How long an unanswered guard pause waits before it goes on (`None`:
+/// until answered).
+const AUTO_CONTINUES: [Option<Duration>; 4] =
+    [Some(Duration::from_secs(30)), Some(Duration::from_secs(120)), Some(Duration::from_secs(600)), None];
+const AUTO_CONTINUE_LABELS: &[&str] = &["30 s", "2 min", "10 min", "Wait"];
 
 /// Every row, grouped: rows of one page and group are consecutive.
-static ROWS: [RowSpec; 18] = [
+static ROWS: [RowSpec; 19] = [
     RowSpec {
         setting: Setting::Theme,
         page: SettingsPage::Appearance,
@@ -389,6 +395,17 @@ static ROWS: [RowSpec; 18] = [
         description: "Agents that were working when dove closed or crashed go on from where they stopped as soon \
             as their chat reopens. Off: they show as interrupted and wait for you to press Resume.",
         control: Control::Switch,
+    },
+    // Under the guard list (`render_content`).
+    RowSpec {
+        setting: Setting::GuardAutoContinue,
+        page: SettingsPage::Guards,
+        group: "When nobody answers",
+        title: "Paused guards continue after",
+        description: "A guard that pauses an agent and gets no answer lets it go on, as if you clicked Continue, \
+            so an unattended run doesn't wait forever; the chat notes that nobody answered. Wait: the agent waits \
+            until you answer.",
+        control: Control::Choice(AUTO_CONTINUE_LABELS),
     },
     RowSpec {
         setting: Setting::ShareNetwork,
@@ -722,6 +739,8 @@ pub struct SettingsSheet {
     share_name: Entity<InputState>,
     /// `guards.teamAskFirst` in Flock's config, as of the last show or change.
     team_ask_first: bool,
+    /// `guards.autoContinue` in Flock's config, likewise.
+    guard_auto_continue: Option<Duration>,
 
     /// Flock's view of the MCP servers: remote servers' sign-in and status.
     mcp_auth: Vec<McpServerAuth>,
@@ -867,6 +886,7 @@ impl SettingsSheet {
             language_servers,
             share_name,
             team_ask_first: team_ask_first(),
+            guard_auto_continue: guard_auto_continue(),
             mcp_auth: Vec::new(),
             mcp_auth_task: None,
             mcp_action: None,
@@ -882,6 +902,7 @@ impl SettingsSheet {
     pub fn show(&mut self, page: SettingsPage, window: &mut Window, cx: &mut Context<Self>) {
         self.settings = Settings::load();
         self.team_ask_first = team_ask_first();
+        self.guard_auto_continue = guard_auto_continue();
         if self.visibility != Visibility::Open {
             if self.visibility == Visibility::Hidden {
                 self.restore_focus = window.focused(cx);
@@ -1338,6 +1359,19 @@ impl SettingsSheet {
             cx.notify();
             return;
         }
+        if setting == Setting::GuardAutoContinue {
+            // Flock's guard settings, not dove's.
+            let wait = AUTO_CONTINUES[index];
+            match dove_agents::native::agent_dir() {
+                Some(dir) => match dove_agent::guards::set_auto_continue(&dir, wait) {
+                    Ok(()) => self.guard_auto_continue = wait,
+                    Err(err) => log::warn!("could not save the paused guards setting: {err:#}"),
+                },
+                None => log::warn!("Flock has no configuration folder for the paused guards setting"),
+            }
+            cx.notify();
+            return;
+        }
         self.update_settings(cx, |stored, cx| match setting {
             Setting::Theme => {
                 let choice = ThemeChoice::ALL[index];
@@ -1369,6 +1403,7 @@ impl SettingsSheet {
             | Setting::OpenProblemsOnFailure
             | Setting::FormatOnSave
             | Setting::ResumeInterrupted
+            | Setting::GuardAutoContinue
             | Setting::TeamAskFirst => {}
         });
     }
@@ -1392,6 +1427,7 @@ impl SettingsSheet {
             | Setting::Pace
             | Setting::ShareNetwork
             | Setting::Keymap
+            | Setting::GuardAutoContinue
             | Setting::TeamAskFirst => {}
         });
     }
@@ -1409,6 +1445,7 @@ impl SettingsSheet {
             Setting::Pace => PACES.iter().position(|p| *p == motion::pace(cx)),
             Setting::ShareNetwork => SHARE_NETWORKS.iter().position(|n| *n == s.live_share.network),
             Setting::TeamAskFirst => Some(usize::from(self.team_ask_first)),
+            Setting::GuardAutoContinue => AUTO_CONTINUES.iter().position(|wait| *wait == self.guard_auto_continue),
             Setting::Keymap => Keymap::ALL.iter().position(|k| *k == s.keymap),
             Setting::NestEnabled
             | Setting::FilesDrawerPinned
@@ -1444,6 +1481,7 @@ impl SettingsSheet {
             | Setting::Pace
             | Setting::ShareNetwork
             | Setting::Keymap
+            | Setting::GuardAutoContinue
             | Setting::TeamAskFirst => false,
         }
     }
@@ -1769,6 +1807,9 @@ impl SettingsSheet {
             content = content.child(self.desktop_dock.clone());
         } else if self.page == SettingsPage::Guards {
             content = content.child(self.guards.clone());
+            // What an unanswered pause does, after the guards that pause.
+            let rows = self.page_rows();
+            content = content.children(self.render_groups(&rows, false, &mut index, t, cx));
         } else if self.page == SettingsPage::Mcp {
             content = if !self.mcp_servers.is_empty() {
                 content
@@ -2569,6 +2610,15 @@ fn row_shown(setting: Setting, cx: &App) -> bool {
 /// the user (Flock's `guards.teamAskFirst`).
 fn team_ask_first() -> bool {
     dove_agents::native::agent_dir().is_some_and(|dir| dove_agent::guards::team_ask_first(&dir))
+}
+
+/// How long an unanswered guard pause waits before it goes on (Flock's
+/// `guards.autoContinue`; `None`: until answered).
+fn guard_auto_continue() -> Option<Duration> {
+    match dove_agents::native::agent_dir() {
+        Some(dir) => dove_agent::guards::auto_continue(&dir),
+        None => Some(dove_agent::guards::AUTO_CONTINUE),
+    }
 }
 
 /// What a row says when the system holds its setting: Material is Solid on

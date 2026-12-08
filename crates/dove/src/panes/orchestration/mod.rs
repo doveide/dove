@@ -138,7 +138,8 @@ impl Orchestration {
                     if due && this.refreshing.is_none() {
                         this.refresh(cx);
                     }
-                    if this.any_running(cx) {
+                    // Running clocks, and guard pauses counting down.
+                    if this.any_running(cx) || this.session.read(cx).approvals().any(|approval| approval.expires_at.is_some()) {
                         cx.notify();
                     }
                 });

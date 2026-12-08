@@ -4059,6 +4059,116 @@ fn a_repeated_failing_command_is_nudged_then_escalates_to_a_pause() {
     assert_eq!(nudges(&requests[3]), 1, "a pause answered Continue adds nothing");
 }
 
+/// [`a_repeated_failing_command_is_nudged_then_escalates_to_a_pause`]'s
+/// run with `guards` in the config, up to the pause: three failing
+/// commands, then a reply that ends the turn.
+fn paused_by_a_guard(guards: Option<Json>) -> (Harness, dove_agent_model::Approval) {
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        let commands = ["cargo test", "cargo test --all", "cargo test -q"];
+        match commands.get(n) {
+            Some(command) => reply(sink, vec![call(&format!("c{n}"), "bash", json!({ "command": command }))], StopReason::ToolUse),
+            None => reply(sink, vec![text("I can't fix it: `x` is undefined.")], StopReason::Stop),
+        }
+    });
+    setup.config = guards.map(|guards| json!({ "guards": guards }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(FailingTool) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "make the tests pass".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(approval) =
+        h.until("a guard's pause", |event| matches!(event, Event::ApprovalRequested(a) if a.id.starts_with("guard-")))
+    else {
+        unreachable!()
+    };
+    (h, approval)
+}
+
+/// The last answer given to a guard's pause, and how long it waited when
+/// nobody answered.
+fn pause_answer(h: &Harness) -> (Option<dove_agent_model::GuardAnswer>, Option<u64>) {
+    h.seen
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Guard(firing) if firing.answer.is_some() => Some((firing.answer.clone(), firing.continued_after_ms)),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Nobody answers the pause: once its time is up the agent goes on as if
+/// Continue was clicked, and the firing says nobody answered.
+#[test]
+fn an_unanswered_guard_pause_continues_on_its_own() {
+    let (mut h, approval) = paused_by_a_guard(Some(json!({ "autoContinue": 0.2 })));
+    assert!(approval.expires_at.is_some(), "the UI is told when it goes on");
+    h.until_status(Status::Done);
+    assert_eq!(h.requests().len(), 4, "the step after the pause runs");
+    assert!(h.seen.iter().any(|event| matches!(event, Event::ApprovalResolved { id } if *id == approval.id)));
+    assert_eq!(pause_answer(&h), (Some(dove_agent_model::GuardAnswer::Continue), Some(200)));
+    let stats = crate::guards::stats(&h.dir.join("agent"));
+    let same_failure = stats.iter().find(|stats| &*stats.guard == "builtin/same-failure").expect("recorded");
+    assert_eq!(same_failure.auto_continues, 1, "counted apart from the user's answers");
+}
+
+/// By default the pause waits 30 s; Stop before then stops the turn.
+#[test]
+fn stop_before_a_paused_guard_continues_stops_it() {
+    let (mut h, approval) = paused_by_a_guard(None);
+    let left = approval.expires_at.expect("counts down by default") - crate::agent_loop::now_ms();
+    assert!((25_000..=30_000).contains(&left), "about 30 s: {left} ms");
+    h.send(Command::GuardAnswer { approval: approval.id.clone(), answer: dove_agent_model::GuardAnswer::Stop });
+    h.until_status(Status::Idle);
+    assert_eq!(h.requests().len(), 3);
+    assert_eq!(pause_answer(&h), (Some(dove_agent_model::GuardAnswer::Stop), None));
+}
+
+/// A steer before the time is up is the user's change of approach.
+#[test]
+fn a_steer_before_a_paused_guard_continues_changes_its_approach() {
+    let (mut h, _) = paused_by_a_guard(Some(json!({ "autoContinue": 5 })));
+    h.send(Command::Steer { text: "define x first".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let requests = h.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(user_texts(&requests[3]).iter().any(|text| text.contains("define x first")), "the steer is delivered");
+    let (answer, waited) = pause_answer(&h);
+    assert!(matches!(answer, Some(dove_agent_model::GuardAnswer::ChangeApproach(_))), "{answer:?}");
+    assert_eq!(waited, None);
+}
+
+/// Set to wait, the pause waits for an answer however long it takes.
+#[test]
+fn a_guard_pause_set_to_wait_waits_for_an_answer() {
+    let (mut h, approval) = paused_by_a_guard(Some(json!({ "autoContinue": false })));
+    assert_eq!(approval.expires_at, None);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(h.requests().len(), 3, "still paused");
+    h.send(Command::GuardAnswer { approval: approval.id.clone(), answer: dove_agent_model::GuardAnswer::Continue });
+    h.until_status(Status::Done);
+    assert_eq!(h.requests().len(), 4);
+    assert_eq!(pause_answer(&h), (Some(dove_agent_model::GuardAnswer::Continue), None));
+}
+
+/// The user opened Change approach: the pause stops counting down and
+/// waits for the answer.
+#[test]
+fn a_guard_pause_the_user_is_answering_stops_counting_down() {
+    let (mut h, approval) = paused_by_a_guard(Some(json!({ "autoContinue": 0.3 })));
+    h.send(Command::HoldGuard { approval: approval.id.clone() });
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(h.requests().len(), 3, "still paused");
+    h.send(Command::GuardAnswer { approval: approval.id.clone(), answer: dove_agent_model::GuardAnswer::Stop });
+    h.until_status(Status::Idle);
+    assert_eq!(h.requests().len(), 3);
+}
+
 /// The same failing `cargo test` three times: on the third step both
 /// `builtin/same-call` (a nudge) and `builtin/same-failure` (a pause) fire.
 /// Only the pause acts; the same-call firing is noted on it and its nudge

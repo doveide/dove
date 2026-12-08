@@ -40,7 +40,10 @@ pub mod flock;
 mod guards;
 #[cfg(automation)]
 pub(crate) use guards::automation_targets as guard_targets;
-pub(crate) use guards::{outcome as guard_outcome, probe as guard_probe, subject as guard_subject};
+pub(crate) use guards::{
+    countdown_change as guard_countdown_change, countdown_text as guard_countdown, now_ms, outcome as guard_outcome,
+    probe as guard_probe, subject as guard_subject,
+};
 mod history;
 mod prose;
 mod prompt_card;
@@ -1340,6 +1343,12 @@ impl AgentPanel {
                     session.update(cx, |session, cx| session.answer_guard(approval, answer, cx));
                 }
             }
+            ComposerEvent::GuardHold { approval } => {
+                if let Some(session) = &self.session {
+                    let approval = approval.clone();
+                    session.update(cx, |session, cx| session.hold_guard(approval, cx));
+                }
+            }
             ComposerEvent::ApprovalChosen { approval, option } => {
                 if let Some(session) = &self.session {
                     let (approval, option) = (approval.clone(), option.clone());
@@ -2424,6 +2433,7 @@ fn approval_view(approval: dove_agents::Approval, guard: Option<SharedString>) -
         detail: approval.detail.map(SharedString::from),
         options: approval.options,
         guard,
+        expires_at: approval.expires_at,
     }
 }
 
@@ -2688,6 +2698,7 @@ mod tests {
             detail: None,
             tool: None,
             options: Vec::new(),
+            expires_at: None,
         };
         let view = approval_view(approval("[Worker] cargo test --workspace"), None);
         assert_eq!(view.agent.as_ref().map(|agent| agent.as_ref()), Some("Worker"));

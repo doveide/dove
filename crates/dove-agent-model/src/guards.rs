@@ -188,6 +188,11 @@ pub struct GuardFiring {
     pub pause: Option<Arc<str>>,
     /// A pause, once answered.
     pub answer: Option<GuardAnswer>,
+    /// A pause nobody answered: it went on by itself (`answer` is Continue)
+    /// after this many ms; 0 when there was no one to ask. `None`: the
+    /// user answered (or it is still open).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_after_ms: Option<u64>,
     /// The worker it fired for (`None`: the session's own agent).
     pub agent: Option<Arc<str>>,
     /// Estimated tokens it saved (a rewound edit's retry instead of a fix-up
@@ -242,6 +247,10 @@ pub struct GuardStats {
     pub nudges: u64,
     pub rewinds: u64,
     pub pauses: u64,
+    /// Pauses nobody answered, which went on by themselves: not the user's
+    /// choice, so not counted as "this was fine".
+    #[serde(default)]
+    pub auto_continues: u64,
     pub false_alarms: u64,
     pub tokens_saved: u64,
     pub tokens_wasted: u64,

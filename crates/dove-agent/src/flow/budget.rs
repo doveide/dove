@@ -341,6 +341,7 @@ impl Budget {
                 option(TASK_RAISE, format!("Raise it for every {role} copy in this run"), ApprovalKind::Choice),
                 option(TASK_STOP, "Stop this copy".to_owned(), ApprovalKind::RejectOnce),
             ],
+            expires_at: None,
         };
         let (reply, answers) = mpsc::channel();
         desk.request(approval, reply);
@@ -402,6 +403,7 @@ impl Meter {
                 option(CONTINUE_MORE, format!("Continue up to {}", usd(more)), ApprovalKind::Choice),
                 option(STOP_RUN, "Stop the run".to_owned(), ApprovalKind::RejectOnce),
             ],
+            expires_at: None,
         };
         let (reply, answers) = mpsc::channel();
         desk.request(approval, reply);

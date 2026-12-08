@@ -12,7 +12,8 @@
 //!   "judgeModel": "@smol",
 //!   "learn": true,
 //!   "learnModel": "@smol",
-//!   "teamAskFirst": false
+//!   "teamAskFirst": false,
+//!   "autoContinue": 30
 //! }
 //! ```
 
@@ -21,6 +22,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{Context as _, bail};
@@ -53,7 +55,13 @@ pub(crate) struct GuardSettings {
     /// pauses for the user instead of sending the agent to coordinate
     /// (`teamAskFirst`, off unless `true`).
     pub team_ask_first: bool,
+    /// How long a paused guard waits for an answer before it continues on
+    /// its own (`autoContinue`, seconds; `false` or 0 waits for an answer).
+    pub auto_continue: Option<Duration>,
 }
+
+/// How long a paused guard waits for an answer unless set otherwise.
+pub const AUTO_CONTINUE: Duration = Duration::from_secs(30);
 
 impl Default for GuardSettings {
     fn default() -> Self {
@@ -67,6 +75,7 @@ impl Default for GuardSettings {
             learn: true,
             learn_model: None,
             team_ask_first: false,
+            auto_continue: Some(AUTO_CONTINUE),
         }
     }
 }
@@ -102,6 +111,14 @@ impl GuardSettings {
         }
         settings.learn_model = guards.get("learnModel").and_then(Value::as_str).map(str::to_owned);
         settings.team_ask_first = guards.get("teamAskFirst").and_then(Value::as_bool).unwrap_or(false);
+        match guards.get("autoContinue") {
+            Some(Value::Bool(false)) => settings.auto_continue = None,
+            Some(Value::Number(secs)) => {
+                settings.auto_continue =
+                    secs.as_f64().and_then(|secs| Duration::try_from_secs_f64(secs).ok()).filter(|wait| !wait.is_zero());
+            },
+            _ => {},
+        }
         settings
     }
 
@@ -372,6 +389,24 @@ pub fn set_team_ask_first(agent_dir: &Path, on: bool) -> anyhow::Result<()> {
 /// the user (`guards.teamAskFirst`).
 pub fn team_ask_first(agent_dir: &Path) -> bool {
     GuardSettings::load(agent_dir).team_ask_first
+}
+
+/// How long a paused guard waits for an answer before it continues on its
+/// own (`guards.autoContinue`); `None` waits for an answer.
+pub fn set_auto_continue(agent_dir: &Path, wait: Option<Duration>) -> anyhow::Result<()> {
+    update_guards(agent_dir, |guards| {
+        let value = match wait {
+            Some(wait) => Value::from(wait.as_secs().max(1)),
+            None => Value::Bool(false),
+        };
+        guards.insert("autoContinue".to_owned(), value);
+    })
+}
+
+/// How long a paused guard waits for an answer (`guards.autoContinue`);
+/// `None`: until it gets one.
+pub fn auto_continue(agent_dir: &Path) -> Option<Duration> {
+    GuardSettings::load(agent_dir).auto_continue
 }
 
 fn update_guards(agent_dir: &Path, change: impl FnOnce(&mut Map<String, Value>)) -> anyhow::Result<()> {

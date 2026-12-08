@@ -186,6 +186,27 @@ fn the_team_guard_rewinds_unless_the_user_asked_to_be_asked_first() {
 }
 
 #[test]
+fn an_unanswered_pause_continues_after_30_s_unless_set_to_wait() {
+    use std::time::Duration;
+    let tmp = Tmp::new("auto-continue");
+    assert_eq!(super::auto_continue(&tmp.0), Some(Duration::from_secs(30)), "the default");
+    super::set_auto_continue(&tmp.0, Some(Duration::from_secs(120))).unwrap();
+    assert_eq!(super::auto_continue(&tmp.0), Some(Duration::from_secs(120)));
+    super::set_auto_continue(&tmp.0, None).unwrap();
+    assert_eq!(super::auto_continue(&tmp.0), None);
+    let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(tmp.0.join("config.json")).unwrap()).unwrap();
+    assert_eq!(config["guards"]["autoContinue"], false);
+    let write = |value: serde_json::Value| {
+        std::fs::write(tmp.0.join("config.json"), json!({ "guards": { "autoContinue": value } }).to_string()).unwrap();
+        super::auto_continue(&tmp.0)
+    };
+    assert_eq!(write(json!(0)), None, "0 waits too");
+    assert_eq!(write(json!(0.5)), Some(Duration::from_millis(500)));
+    assert_eq!(write(json!(-3)), None);
+    assert_eq!(write(json!("soon")), Some(Duration::from_secs(30)), "not a number: the default");
+}
+
+#[test]
 fn a_flow_turns_guards_on_by_id_or_inline() {
     let tmp = Tmp::new("flow");
     let found = catalog(&tmp.0, &tmp.0);
@@ -813,6 +834,7 @@ fn a_resumed_conversation_remembers_what_fired() {
         dropped: None,
         pause: None,
         answer: None,
+        continued_after_ms: None,
         agent: None,
         tokens_saved: None,
         tokens_wasted: 0,
@@ -1060,6 +1082,7 @@ fn stats_sum_firings_and_mark_false_alarms() {
         dropped: None,
         pause: None,
         answer: None,
+        continued_after_ms: None,
         agent: None,
         tokens_saved: Some(100),
         tokens_wasted: 10,
@@ -1078,6 +1101,10 @@ fn stats_sum_firings_and_mark_false_alarms() {
     super::stats::record(&tmp.0, Some("s"), &paused).unwrap();
     // The same firing again (its pause answered) replaces it.
     super::stats::record(&tmp.0, Some("s"), &firing("b", GuardResponse::Pause)).unwrap();
+    // A pause nobody answered went on by itself: counted apart.
+    let mut unanswered = firing("d", GuardResponse::Pause);
+    unanswered.continued_after_ms = Some(30_000);
+    super::stats::record(&tmp.0, Some("s"), &unanswered).unwrap();
     super::mark_false_alarm(&tmp.0, "a", true).unwrap();
     assert!(super::is_false_alarm(&tmp.0, "a") && !super::is_false_alarm(&tmp.0, "b"));
     assert!(super::mark_false_alarm(&tmp.0, "ghost", true).is_err());
@@ -1087,6 +1114,7 @@ fn stats_sum_firings_and_mark_false_alarms() {
     assert_eq!((other.fires, other.nudges), (1, 0), "acted for: a fire, not a nudge");
     let stats: Vec<_> = stats.into_iter().filter(|stats| &*stats.guard == "g").collect();
     let g = &stats[0];
-    assert_eq!((g.fires, g.rewinds, g.pauses, g.nudges, g.false_alarms), (2, 1, 1, 0, 1));
-    assert_eq!((g.tokens_saved, g.tokens_wasted, g.last_at), (200, 20, Some(5)));
+    assert_eq!((g.fires, g.rewinds, g.pauses, g.nudges, g.false_alarms), (3, 1, 2, 0, 1));
+    assert_eq!(g.auto_continues, 1);
+    assert_eq!((g.tokens_saved, g.tokens_wasted, g.last_at), (300, 30, Some(5)));
 }

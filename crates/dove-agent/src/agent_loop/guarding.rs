@@ -2,7 +2,7 @@
 //! they say (`guards::engine`). A session where nothing fires sends and
 //! saves exactly what it would without guards.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use dove_agent_model::{
     Approval, ApprovalKind, ApprovalOption, Event, GUARD_CHANGE, GUARD_CONTINUE, GUARD_STOP, GuardAnswer, GuardFiring,
@@ -474,8 +474,10 @@ impl Agent {
     }
 
     /// Hold everything and ask the user: Continue / Change approach / Stop.
-    /// Returns the answer; for a change, the correction to add.
+    /// Returns the answer; for a change, the correction to add. Unanswered
+    /// for `guards.autoContinue` (30 s unless set), it continues on its own.
     fn guard_pause(&mut self, mut firing: GuardFiring, sighting: Option<Sighting>) -> GuardAnswer {
+        let wait = self.shared.guards().settings.auto_continue;
         self.approvals_requested += 1;
         let id: Arc<str> = match &self.agent_name {
             Some(name) => format!("{name}-guard-{}", self.approvals_requested).into(),
@@ -494,6 +496,7 @@ impl Agent {
                 option(GUARD_CHANGE, "Change approach", ApprovalKind::Choice),
                 option(GUARD_STOP, "Stop", ApprovalKind::RejectOnce),
             ],
+            expires_at: wait.map(|wait| super::now_ms().saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX))),
         };
         self.guard_emit(&firing);
         let relayed = match (&self.desk, self.headless) {
@@ -503,7 +506,16 @@ impl Agent {
                 true
             },
             (None, true) => {
-                // Nobody can answer: never spend on silently.
+                // Nobody can answer: go on as the setting says for an
+                // unanswered pause; one that waits for an answer stops.
+                if wait.is_some() {
+                    self.notice(
+                        NoticeLevel::Warning,
+                        format!("Continued past guard “{}”: {} (no one to ask).", firing.name, firing.summary),
+                    );
+                    firing.continued_after_ms = Some(0);
+                    return self.guard_answered(firing, sighting, GuardAnswer::Continue);
+                }
                 self.notice(NoticeLevel::Warning, format!("Stopped by guard “{}”: {} (no one to ask).", firing.name, firing.summary));
                 return self.guard_answered(firing, sighting, GuardAnswer::Stop);
             },
@@ -513,6 +525,7 @@ impl Agent {
             },
         };
         self.set_status(Status::NeedsYou);
+        let mut deadline = wait.map(|wait| Instant::now() + wait);
         let answer = loop {
             if self.abort.is_aborted() || self.closed {
                 break GuardAnswer::Stop;
@@ -532,7 +545,18 @@ impl Agent {
             if !self.steering.is_empty() {
                 break GuardAnswer::ChangeApproach(String::new());
             }
-            if let Some(message) = self.next(None) {
+            // The user started answering: wait for it.
+            if let Some(at) = self.guard_holds.iter().position(|held| *held == id) {
+                self.guard_holds.remove(at);
+                deadline = None;
+            }
+            // Nobody answered in time: Continue, marked as not the user's.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                let waited = wait.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+                firing.continued_after_ms = Some(waited);
+                break GuardAnswer::Continue;
+            }
+            if let Some(message) = self.next(deadline) {
                 self.background(message);
             }
         };

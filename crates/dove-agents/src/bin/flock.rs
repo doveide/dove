@@ -1401,6 +1401,7 @@ mod tests {
                 .iter()
                 .map(|(id, kind)| dove_agents::model::ApprovalOption { id: (*id).into(), label: format!("{id} label"), kind: *kind })
                 .collect(),
+            expires_at: None,
         }
     }
 

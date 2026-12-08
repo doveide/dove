@@ -321,6 +321,10 @@ pub struct Approval {
     /// The tool call this approval is about, when there is one.
     pub tool: Option<ItemId>,
     pub options: Vec<ApprovalOption>,
+    /// Unix ms: when the agent stops waiting and goes on by itself (a
+    /// guard's pause continues, as if Continue was chosen). `None`: it
+    /// waits for an answer.
+    pub expires_at: Option<i64>,
 }
 
 impl Approval {
@@ -498,6 +502,10 @@ pub enum Command {
     /// The user's answer to a guard's pause ([`GuardFiring::pause`] is the
     /// approval id). `Respond` with a `guard-*` option works too.
     GuardAnswer { approval: Arc<str>, answer: GuardAnswer },
+    /// The user started answering a guard's pause (opened Change approach):
+    /// it stops counting down ([`Approval::expires_at`]) and waits for the
+    /// answer.
+    HoldGuard { approval: Arc<str> },
     /// Take up what dove's closing cut off ([`Status::Interrupted`]): the
     /// agents that were running go on from their saved transcripts, and so
     /// does the session's own turn. One command for the session and every

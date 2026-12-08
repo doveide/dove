@@ -1454,6 +1454,10 @@ fn stats_text(stats: Option<&GuardStats>) -> String {
     }
     parts.push(plural(stats.rewinds, "rewind", "rewinds"));
     parts.push(plural(stats.pauses, "pause", "pauses"));
+    // Pauses nobody answered, which went on by themselves.
+    if stats.auto_continues > 0 {
+        parts.push(format!("{} continued unanswered", stats.auto_continues));
+    }
     parts.push(plural(stats.false_alarms, "false alarm", "false alarms"));
     parts.extend(marked);
     parts.join(" · ")
@@ -1563,6 +1567,8 @@ mod tests {
         let stats = GuardStats { guard: "g".into(), fires: 7, rewinds: 2, pauses: 1, false_alarms: 1, ..Default::default() };
         assert_eq!(stats_text(Some(&stats)), "7 fires · 2 rewinds · 1 pause · 1 false alarm");
         assert_eq!(stats_text(None), "hasn't fired");
+        let unanswered = GuardStats { pauses: 3, auto_continues: 2, ..stats };
+        assert_eq!(stats_text(Some(&unanswered)), "7 fires · 2 rewinds · 3 pauses · 2 continued unanswered · 1 false alarm");
         assert!(ago(0).ends_with("d ago"));
     }
 }

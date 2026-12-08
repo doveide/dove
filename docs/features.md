@@ -8,7 +8,13 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   progress, spend spikes, weakened tests, edits out of scope; DeepSeek's pack adds a nudge, at
   most every 30 steps, when the work left a plan item still `doing`) and judge guards (a light
   model checks a candidate call). Each climbs a ladder for the same thing seen again: nudge,
-  rewind before the call runs, pause and ask. Sources: built-in packs, `.dove/guards/*.md` and your
+  rewind before the call runs, pause and ask. A pause nobody answers goes on by itself after
+  30 s, as if you clicked Continue, so an unattended run doesn't wait forever: the pause card
+  (and Flock's Needs you row) counts down "Continuing in 12 s", opening Change approach stops
+  the countdown, the chip then reads "continued after 30 s (no answer)" and the guard's stats
+  count these apart from your answers; a run with no one to ask (headless) continues at once.
+  Settings › Guards › When nobody answers picks 30 s / 2 min / 10 min / Wait
+  (`guards.autoContinue`: seconds, or `false` to wait). Sources: built-in packs, `.dove/guards/*.md` and your
   personal folder; a guard saved meanwhile applies from the next
   prompt. Chips in the chat, Settings › Guards (packs, files, editor with live test, stats,
   latest firings with "This was wrong"), flow-node Guards sections. **Backtest**: the guard
