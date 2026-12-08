@@ -3,9 +3,9 @@
 # and dove.pdb once the setup made from them has passed the smoke test. A tag vX.Y.Z (matching the
 # workspace version) on such a commit publishes it: the tag's run waits for main's run of that
 # commit, signs the macOS app and the Windows setup made from its artifacts, smoke-tests the signed
-# setup and publishes, with no build of its own (#185). Pull requests that touch the release
-# tooling, or what its smoke tests depend on, build and smoke-test the Linux x86-64 and the Windows
-# packages; they publish nothing. Secrets and the signing setup: tools/release/README.md.
+# setup and publishes, with no build of its own (#185). Pull requests that change the packaging
+# build and smoke-test the Linux x86-64 and the Windows packages; they publish nothing. Secrets and
+# the signing setup: tools/release/README.md.
 name: Release
 
 on:
@@ -13,27 +13,15 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+    # What changes how dove is built and packed: the release tooling and the build settings
+    # (static C runtime, dove.pdb, the exe's resources). Changes to the parts of dove the smoke
+    # tests talk to (--version, the automation pipe, the crash log, the Restart Manager) are
+    # smoke-tested by main's run, and a tag publishes only a commit whose run passed (#188).
     paths:
       - '.github/workflows/release.yml'
       - 'tools/release/**'
-      # A tag publishes nothing unless every job passes, and by then a fix needs
-      # a new tag. So a change to what the smoke tests lean on runs them here:
-      # the build settings and dependencies (static C runtime, dove.pdb, the
-      # version), and the parts of dove the Windows test talks to (--version in
-      # a terminal, the automation pipe, the crash log, the exe's name).
       - '.cargo/config.toml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
       - 'crates/dove/build.rs'
-      - 'crates/dove/src/main.rs'
-      - 'crates/dove/src/cli.rs'
-      - 'crates/dove/src/crash.rs'
-      - 'crates/dove/src/automation/**'
-      - 'crates/dove/src/projects/instance.rs'
-      - 'crates/dove-home/**'
-      # How dove answers the Restart Manager, which the setup and the uninstaller
-      # close it with: GPUI's WM_QUERYENDSESSION / WM_ENDSESSION handling.
-      - 'vendor/gpui-pre-windows/**'
 
 permissions:
   contents: read
