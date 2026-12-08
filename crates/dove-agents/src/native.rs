@@ -213,6 +213,10 @@ impl McpAuth for StoreMcpAuth {
             log::warn!("MCP login for {server_url}: {error:#}");
         }
     }
+
+    fn signed_in(&self, server_url: &str) -> bool {
+        self.auth.mcp_signed_in(server_url)
+    }
 }
 
 /// A configured MCP server as Settings → MCP shows it.
@@ -272,6 +276,17 @@ pub fn mcp_log(server: &str) -> anyhow::Result<Vec<String>> {
 pub fn mcp_retry(server: &str) -> anyhow::Result<()> {
     reconnect_everywhere(&*runtime()?, server);
     Ok(())
+}
+
+/// `server`'s status in the newest running session that runs it.
+pub fn mcp_status(server: &str) -> anyhow::Result<Option<McpStatus>> {
+    let runtime = runtime()?;
+    let hubs = runtime.hubs.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(hubs
+        .iter()
+        .rev()
+        .filter_map(Weak::upgrade)
+        .find_map(|hub| hub.statuses().into_iter().find(|(name, _)| name == server).map(|(_, status)| status)))
 }
 
 /// Allow the project's local server `server` (configured for `cwd`) to run

@@ -41,6 +41,7 @@ mod drift;
 mod guarding;
 pub(crate) mod pausing;
 mod learning;
+mod live_edit;
 mod paths;
 pub(crate) mod resuming;
 mod settled;
@@ -50,6 +51,7 @@ mod waiting;
 use crate::flow::{EntryOutcome, EntryWait, Payload, RunCx};
 use crate::guards::{engine::Guards, matcher::StreamScan};
 use guarding::{Guarded, RanCall};
+use live_edit::LiveEdit;
 use paths::PathScan;
 use crate::{
     approval::{ALLOW_ONCE, ApprovalMode, ApprovalPolicy, Decision, REJECT_ONCE, approval_request},
@@ -304,8 +306,9 @@ impl ToolUi for HeadlessUi {
 enum Block {
     Text { item: ItemId, text: String },
     Thinking { item: ItemId, text: String },
-    /// `paths`: an edit's, following the files it names as they stream.
-    Tool { item: ItemId, id: String, name: String, json: String, paths: Option<PathScan> },
+    /// `paths`: an edit's, following the files it names as they stream;
+    /// `live`: an `edit`'s, reading its change as it streams.
+    Tool { item: ItemId, id: String, name: String, json: String, paths: Option<PathScan>, live: Option<LiveEdit> },
 }
 
 enum Streamed {
@@ -555,6 +558,8 @@ pub(crate) struct Agent {
     /// `Command::Resume` came in while a provider error is waited out:
     /// retry now rather than at the end of the wait.
     retry_now: bool,
+    /// MCP servers said to have stopped answering, until they connect again.
+    mcp_down: HashSet<String>,
     /// Images the running batch showed, saved after its results.
     shown: Vec<ShownImage>,
     /// Cards the running batch's calls ended with, by call id, saved after
@@ -767,6 +772,7 @@ impl Agent {
             follow_ups: VecDeque::new(),
             compact_requested: false,
             retry_now: false,
+            mcp_down: HashSet::new(),
             shown: Vec::new(),
             cards: Vec::new(),
             answers: VecDeque::new(),
@@ -934,6 +940,7 @@ impl Agent {
             follow_ups: VecDeque::new(),
             compact_requested: false,
             retry_now: false,
+            mcp_down: HashSet::new(),
             shown: Vec::new(),
             cards: Vec::new(),
             answers: VecDeque::new(),
@@ -1227,7 +1234,7 @@ impl Agent {
                                     },
                                     None => item.status = ToolStatus::Failed,
                                 }
-                                item.card = card_of(&cards, id, name, arguments);
+                                item.card = card_of(&cards, id, name, arguments).or(item.card.take());
                                 times.push((item.id.clone(), entry.created_at));
                                 (self.emit)(Event::ItemAdded(Item::Tool(item)));
                             },
@@ -1859,6 +1866,9 @@ impl Agent {
             },
             Command::Resume => self.resume(),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
+            Command::StopCall { agent, item } => {
+                self.shared.stops.stop(agent.as_deref(), &item);
+            },
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             // A worker's relayed approval, or an answer to a dialog that is gone.
             Command::Respond { approval, option } => {
@@ -1915,6 +1925,9 @@ impl Agent {
             Command::SetWake { wake } => self.set_wake(wake),
             Command::SetApprovalMode { mode } => self.set_approval_mode(mode.as_deref()),
             Command::StopWorker { name, reason } => self.stop_worker(&name, reason),
+            Command::StopCall { agent, item } => {
+                self.shared.stops.stop(agent.as_deref(), &item);
+            },
             Command::Hold { agent, held } => self.shared.hold.set(agent.as_deref(), held),
             command @ (Command::Answer { .. } | Command::Message { .. }) => self.speak(command),
             Command::Close => {
@@ -1961,7 +1974,18 @@ impl Agent {
             // The prefix stays frozen; late tools are announced instead.
             Inbox::Mcp(McpChange::ToolsChanged { server }) => self.note_late_mcp_tools(&server),
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::Failed(error) }) => {
+                self.mcp_down.insert(server.clone());
                 self.notice(NoticeLevel::Warning, format!("MCP server `{server}` failed: {error}"))
+            },
+            // Dropped mid-session: said once (each try to reach it again
+            // drops it anew) until it answers again.
+            Inbox::Mcp(McpChange::Status { server, status: McpStatus::Disconnected(why) }) => {
+                if self.mcp_down.insert(server.clone()) {
+                    self.notice(NoticeLevel::Warning, format!("MCP server `{server}` stopped answering: {why}"));
+                }
+            },
+            Inbox::Mcp(McpChange::Status { server, status: McpStatus::Connected }) => {
+                self.mcp_down.remove(&server);
             },
             Inbox::Mcp(McpChange::Status { server, status: McpStatus::NeedsSignIn }) => {
                 self.notice(NoticeLevel::Info, format!("{server} needs sign-in — Settings → MCP"))
@@ -3173,8 +3197,9 @@ impl Agent {
                             let mut call = self.tool_item(&name, &Json::Null);
                             call.id = item.clone();
                             let paths = (call.kind == ToolKind::Edit).then(PathScan::default);
+                            let live = (name == edit::NAME).then(LiveEdit::default);
                             (self.emit)(Event::ItemAdded(Item::Tool(call)));
-                            blocks.insert(index, Block::Tool { item, id, name, json: String::new(), paths });
+                            blocks.insert(index, Block::Tool { item, id, name, json: String::new(), paths, live });
                         }
                     },
                     StreamEvent::ToolCallDelta { index, partial_json } => {
@@ -3182,8 +3207,8 @@ impl Agent {
                             stream.push(&partial_json);
                             self.start_early(call, stream, looked);
                         }
-                        let mut named = None;
-                        if let Some(Block::Tool { item, name, json, paths, .. }) = blocks.get_mut(&index) {
+                        let (mut named, mut changing) = (None, None);
+                        if let Some(Block::Tool { item, name, json, paths, live, .. }) = blocks.get_mut(&index) {
                             json.push_str(&partial_json);
                             // The file it writes shows once its path has
                             // streamed ("Writing main.cpp"), not once all
@@ -3191,8 +3216,17 @@ impl Agent {
                             if let Some(path) = paths.as_mut().and_then(|paths| paths.scan(json)) {
                                 named = Some((item.clone(), name.clone(), path));
                             }
+                            // An edit's change shows as it streams, line by line.
+                            if let Some(args) = live.as_mut().and_then(|live| live.args(json, &partial_json)) {
+                                changing = Some((item.clone(), name.clone(), args));
+                            }
                         }
-                        if let Some((item, name, path)) = named {
+                        if let Some((item, name, args)) = changing {
+                            let mut call = self.tool_item(&name, &args);
+                            call.id = item;
+                            call.card = edit::card_from_args(&args);
+                            (self.emit)(Event::ItemUpdated(Item::Tool(call)));
+                        } else if let Some((item, name, path)) = named {
                             let mut call = self.tool_item(&name, &serde_json::json!({ "path": path }));
                             call.id = item;
                             (self.emit)(Event::ItemUpdated(Item::Tool(call)));
@@ -4068,14 +4102,20 @@ impl Agent {
                 },
                 Decision::Prompt { reason } => {
                     self.approvals_requested += 1;
-                    let request = Box::new(crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), batch.why.clone()));
+                    let mut request = crate::permissions::request::describe(&target, &target_args, tier.tier, Some(&self.cwd), batch.why.clone());
+                    if let Some(ToolCard::Mcp(card)) = &batch.calls[at].item.card {
+                        crate::permissions::request::of_mcp_server(&mut request, card);
+                    }
+                    let request = Box::new(request);
                     let call = &batch.calls[at];
                     let detail = approval_detail(&target, &target_args);
+                    // "GitHub · create issue in doveide/dove", not the tool's code name.
+                    let asked = request.server.as_ref().map_or_else(|| call.item.title.clone(), |server| format!("{server} · {}", request.subject));
                     match (&self.desk, &self.agent_name) {
                         // A subagent: the session's UI answers, in turn.
                         (Some(desk), Some(name)) if self.headless => {
                             let id: Arc<str> = format!("{name}-approval-{}", self.approvals_requested).into();
-                            let title = format!("[{name}] {}", call.item.title);
+                            let title = format!("[{name}] {asked}");
                             let mut approval = approval_request(&id, &target, &title, detail, reason.as_deref(), None);
                             approval.request = Some(request);
                             // Its own transcript shows it too (its watch
@@ -4091,7 +4131,7 @@ impl Agent {
                             let mut approval = approval_request(
                                 &id,
                                 &target,
-                                &call.item.title,
+                                &asked,
                                 detail,
                                 reason.as_deref(),
                                 Some(call.item.id.clone()),
@@ -4163,8 +4203,9 @@ impl Agent {
         call.started = Some(Instant::now());
         call.item.status = ToolStatus::Running;
         (self.emit)(Event::ItemUpdated(Item::Tool(call.item.clone())));
-        let (tx, run_ctx, abort, spawner) =
-            (self.tx.clone(), self.run_ctx.clone(), self.abort.clone(), batch.spawner.clone());
+        // Its own abort, linked to the turn's: the user can stop it alone.
+        let abort = self.shared.stops.start(self.agent_name.as_deref(), &call.item.id, &self.abort);
+        let (tx, run_ctx, spawner) = (self.tx.clone(), self.run_ctx.clone(), batch.spawner.clone());
         let (id, item_id, name, batch_id) = (call.id.clone(), call.item.id.clone(), call.name.clone(), batch.id);
         let agent = self.agent_name.clone();
         let turn = Arc::new(Turn::default());
@@ -4216,6 +4257,10 @@ impl Agent {
     }
 
     fn finish_call(&mut self, call: &mut Call, mut output: ToolOutput) {
+        if self.shared.stops.end(self.agent_name.as_deref(), &call.item.id) {
+            let text = crate::stops::stopped_text(&call.name, &text_of(&output.content));
+            output = ToolOutput { details: output.details, ..error_output(text) };
+        }
         if let Some(note) = call.note.take() {
             match output.content.iter_mut().find_map(|block| match block {
                 Content::Text { text, .. } => Some(text),
@@ -5015,6 +5060,7 @@ impl Agent {
 
     /// The transcript item of a call, titled after the tool it really runs.
     fn tool_item(&mut self, name: &str, args: &Json) -> ToolCall {
+        let card = self.find_tool(name).and_then(|tool| tool.card(args));
         let (name, args) = self.effective_call(name, args);
         let (name, args) = (name.as_str(), &args);
         ToolCall {
@@ -5026,7 +5072,7 @@ impl Agent {
             locations: arg_locations(&self.cwd, name, args),
             diff: None,
             duration: None,
-            card: None,
+            card,
             input: (!args.is_null()).then(|| args.clone()),
             exit: None,
         }

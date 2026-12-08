@@ -129,6 +129,13 @@ pub trait DebugBackend: Send + Sync {
     /// after an evaluation, its values again.
     fn show(&self, _thread: i64, _frame: usize) {}
 
+    /// Call `item_id` of agent `agent` (`None`: the session's own) is about
+    /// to run `op`: whose the session is, for the debugger to show. `Err`
+    /// refuses the op (the user took the session over).
+    fn drive(&self, _op: &str, _item_id: &str, _agent: Option<&str>) -> Result<(), String> {
+        Ok(())
+    }
+
     /// End the session (killing what it launched).
     fn stop(&self);
 }

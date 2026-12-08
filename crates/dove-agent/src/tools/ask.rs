@@ -34,6 +34,7 @@ find instead of asking it, and put everything you need into one call.\n\n\
 Each question appears in dove's Needs you list:\n\
 - `id`: a short key; its answer comes back under it.\n\
 - `text`: the question itself.\n\
+- `detail`: optionally, one or two sentences of what the user needs to know to answer (what is true now).\n\
 - `options`: the choices, each a `label` and optionally a `detail` (one line on what it implies).\n\
 - `multiple`: the user may take several options.\n\
 - `other`: the user may write an answer of their own instead (default true). A question without \
@@ -60,6 +61,8 @@ pub struct AskQuestion {
     /// The key its answer comes back under.
     pub id: String,
     pub text: String,
+    /// What the user needs to know to answer, under the question.
+    pub detail: Option<String>,
     pub options: Vec<AskOption>,
     /// Several options may be taken together.
     pub multiple: bool,
@@ -83,8 +86,8 @@ pub struct AskAnswer {
 impl AskQuestion {
     /// The question as a dialog with id `id`: one option per choice (the
     /// recommended one first, ids are the choices' indices), then "Other…"
-    /// when the user may write, then Dismiss. The choices' details go in
-    /// the dialog's detail, a line each.
+    /// when the user may write, then Dismiss. The dialog's detail is the
+    /// question's, then the choices' details, a line each.
     pub fn approval(&self, id: Arc<str>) -> Approval {
         let kind = if self.multiple { ApprovalKind::Pick } else { ApprovalKind::Choice };
         let mut order: Vec<usize> = (0..self.options.len()).collect();
@@ -105,12 +108,14 @@ impl AskQuestion {
             options.push(ApprovalOption { id: TYPED_OPTION.into(), label: label.into(), kind: ApprovalKind::Typed });
         }
         options.push(ApprovalOption { id: DISMISS_OPTION.into(), label: "Dismiss".into(), kind: ApprovalKind::RejectOnce });
-        let details: Vec<String> = order
+        let details: Vec<String> = self
+            .detail
             .iter()
-            .filter_map(|&at| {
+            .cloned()
+            .chain(order.iter().filter_map(|&at| {
                 let option = &self.options[at];
                 option.detail.as_ref().map(|detail| format!("{}: {detail}", option.label))
-            })
+            }))
             .collect();
         Approval {
             id,
@@ -207,7 +212,8 @@ fn parse_question(at: usize, question: &Json) -> Result<AskQuestion, String> {
                 .ok_or(format!("questions[{at}] (`{id}`): `recommended` must be one of the option labels, not `{label}`."))?,
         ),
     };
-    Ok(AskQuestion { id: id.to_owned(), text: text.to_owned(), options, multiple, other, recommended })
+    let detail = field("detail").map(str::to_owned);
+    Ok(AskQuestion { id: id.to_owned(), text: text.to_owned(), detail, options, multiple, other, recommended })
 }
 
 fn parse_questions(args: &Json) -> Result<Vec<AskQuestion>, String> {
@@ -244,6 +250,7 @@ impl Tool for AskTool {
                             "properties": {
                                 "id": { "type": "string" },
                                 "text": { "type": "string" },
+                                "detail": { "type": "string" },
                                 "options": {
                                     "type": "array",
                                     "items": {
@@ -340,11 +347,11 @@ mod tests {
 
     #[test]
     fn a_question_becomes_a_dialog_with_the_recommended_choice_first() {
-        let q = question(json!({ "id": "db", "text": "Which store?", "recommended": "Redis",
+        let q = question(json!({ "id": "db", "text": "Which store?", "detail": "Nothing is stored yet.", "recommended": "Redis",
             "options": [{ "label": "SQLite", "detail": "one file" }, { "label": "Redis", "detail": "a server" }] }));
         let dialog = q.approval("ask-1-0".into());
         assert_eq!(dialog.title, "Which store?");
-        assert_eq!(dialog.detail.as_deref(), Some("Redis: a server\nSQLite: one file"));
+        assert_eq!(dialog.detail.as_deref(), Some("Nothing is stored yet.\nRedis: a server\nSQLite: one file"));
         let options: Vec<(&str, &str, ApprovalKind)> = dialog.options.iter().map(|o| (&*o.id, o.label.as_str(), o.kind)).collect();
         assert_eq!(options, [
             ("1", "Redis (recommended)", ApprovalKind::Choice),

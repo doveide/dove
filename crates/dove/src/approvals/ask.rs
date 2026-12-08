@@ -347,7 +347,7 @@ mod tests {
     /// The dialog the runtime makes of a question (`ask-1-0`).
     fn question(options: &[&str], multiple: bool, recommended: Option<usize>) -> Approval {
         let options = options.iter().map(|label| AskOption { label: (*label).to_owned(), detail: None }).collect();
-        AskQuestion { id: "q".into(), text: "Which?".into(), options, multiple, other: true, recommended }.approval("ask-1-0".into())
+        AskQuestion { id: "q".into(), text: "Which?".into(), detail: None, options, multiple, other: true, recommended }.approval("ask-1-0".into())
     }
 
     #[test]

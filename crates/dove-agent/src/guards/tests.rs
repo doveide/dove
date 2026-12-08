@@ -771,6 +771,23 @@ fn a_retry_that_trips_the_same_guard_climbs_the_ladder() {
 }
 
 #[test]
+fn a_pause_on_a_command_sits_on_its_call() {
+    let guard = parse_guard("push", "---\ncondition: 'git push'\nscope: tool:bash\nladder: [pause]\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
+    let mut guards = engine(vec![guard]);
+    guards.new_turn();
+    let mut scan = guards.scan("fake/m1").expect("a scan");
+    scan.tool_start(1, "bash");
+    let hit = scan.tool_delta(1, r#"{"command":"git push origin main"}"#).or_else(|| scan.finish().into_iter().next()).expect("a hit");
+    guards.on_hit(&scan, hit);
+    guards.place(|block| (block == 1).then(|| "toolu_1".to_string()));
+    let item = |id: &str| -> Option<Arc<str>> { (id == "toolu_1").then(|| Arc::from("tool-7")) };
+    match guards.decide(true, &item) {
+        Act::Pause { firing, .. } => assert_eq!(firing.tool.as_deref(), Some("tool-7")),
+        other => panic!("it pauses: {other:?}"),
+    }
+}
+
+#[test]
 fn repeat_once_is_spent_after_its_turn_and_turn_starts_over() {
     let once = parse_guard("once", "---\ncondition: bad\nrepeat: once\nladder: nudge\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();
     let turn = parse_guard("turn", "---\ncondition: worse\nladder: [nudge, pause]\n---\nNo.\n", source(GuardOrigin::Project)).unwrap();

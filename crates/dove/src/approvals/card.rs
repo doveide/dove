@@ -2,6 +2,8 @@
 //! 147773): who asks (outside a plan step), what it wants and since when,
 //! what it names, why, what it would do and change, and its answers.
 
+use std::{cell::Cell, rc::Rc};
+
 use dove_agents::{Approval, FactMark, PermissionRequest, RequestKind};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Textarea;
@@ -87,6 +89,8 @@ fn fact_row(mark: FactMark, text: &str, warn: Hsla, t: &Tokens) -> Div {
         FactMark::Download => (IconName::Download, 15., t.text_muted),
         FactMark::Undo => (IconName::RotateCcw, 13., t.text_muted),
         FactMark::Eye => (IconName::Eye, 15., t.text_muted),
+        FactMark::Outside => (IconName::ExternalLink, 13., t.text_muted),
+        FactMark::Key => (IconName::Key, 15., t.text_muted),
     };
     h_flex()
         .w_full()
@@ -186,10 +190,57 @@ fn key_chip(keys: SharedString, on_primary: Option<Hsla>, t: &Tokens) -> Div {
         .child(keys)
 }
 
-/// `button` with its key after its words, padded as 174566 draws it.
-fn keyed(button: Stateful<Div>, keys: Option<SharedString>, on_primary: Option<Hsla>, t: &Tokens) -> Stateful<Div> {
+/// How the answers show their keys once you use the keyboard: on chips
+/// after their words (174566), or, on a card too narrow for the chips to
+/// keep the answers on one row, as the underlined letter Alt takes (as
+/// Windows marks access keys).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hints {
+    Off,
+    Chips,
+    Letters,
+}
+
+/// How wide a panel card's answers are, and how wide they were with their
+/// key chips: whether the chips fit on one row.
+#[derive(Default)]
+pub(super) struct Fit {
+    room: Pixels,
+    need: Option<Pixels>,
+}
+
+impl Fit {
+    fn chips(&self) -> bool {
+        self.need.is_none_or(|need| need <= self.room)
+    }
+}
+
+/// The letter of `label` that `keys` ("Alt D") presses, to underline.
+fn access_letter(label: &str, keys: &str) -> Option<std::ops::Range<usize>> {
+    let mut letter = keys.strip_prefix("Alt ")?.chars();
+    let (Some(letter), None) = (letter.next(), letter.next()) else { return None };
+    label.char_indices().find(|(_, c)| c.eq_ignore_ascii_case(&letter)).map(|(at, c)| at..at + c.len_utf8())
+}
+
+/// An answer's words, its key's letter underlined when the hints are
+/// letters.
+fn words(label: &SharedString, keys: Option<&SharedString>, hints: Hints) -> AnyElement {
+    let letter = keys.filter(|_| hints == Hints::Letters).and_then(|keys| access_letter(label, keys));
+    match letter {
+        Some(letter) => {
+            let underline = HighlightStyle { underline: Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }), ..Default::default() };
+            StyledText::new(label.clone()).with_highlights([(letter, underline)]).into_any_element()
+        },
+        None => label.clone().into_any_element(),
+    }
+}
+
+/// `button` answering to `keys`, with its key chip after its words, padded
+/// as 174566 draws it, when the hints are chips.
+fn keyed(button: Stateful<Div>, keys: Option<SharedString>, hints: Hints, on_primary: Option<Hsla>, t: &Tokens) -> Stateful<Div> {
     match keys {
-        Some(keys) => button.gap(px(6.)).pl(px(10.)).pr(px(8.)).aria_keyshortcuts(keys.clone()).child(key_chip(keys, on_primary, t)),
+        Some(keys) if hints == Hints::Chips => button.gap(px(6.)).pl(px(10.)).pr(px(8.)).aria_keyshortcuts(keys.clone()).child(key_chip(keys, on_primary, t)),
+        Some(keys) => button.aria_keyshortcuts(keys),
         None => button,
     }
 }
@@ -197,10 +248,15 @@ fn keyed(button: Stateful<Div>, keys: Option<SharedString>, on_primary: Option<H
 /// An answer drawn as the design's outline button.
 pub(super) fn outline(id: SharedString, label: impl Into<SharedString>, lit: bool, t: &Tokens) -> Stateful<Div> {
     let label = label.into();
+    outline_of(id, label.clone(), label, lit, t)
+}
+
+/// [`outline`] named `label`, showing `words`.
+fn outline_of(id: SharedString, label: SharedString, words: impl IntoElement, lit: bool, t: &Tokens) -> Stateful<Div> {
     let hover = t.veil(0x0d);
     div()
         .id(id)
-        .control(accesskit::Role::Button, label.clone(), t)
+        .control(accesskit::Role::Button, label, t)
         .flex()
         .flex_none()
         .items_center()
@@ -216,15 +272,20 @@ pub(super) fn outline(id: SharedString, label: impl Into<SharedString>, lit: boo
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |this| this.bg(hover))
-        .child(label)
+        .child(words)
 }
 
 /// The answer that goes ahead: light, or blue for a push.
 pub(super) fn primary(id: SharedString, label: impl Into<SharedString>, blue: bool, t: &Tokens) -> Stateful<Div> {
     let label = label.into();
+    primary_of(id, label.clone(), label, blue, t)
+}
+
+/// [`primary`] named `label`, showing `words`.
+fn primary_of(id: SharedString, label: SharedString, words: impl IntoElement, blue: bool, t: &Tokens) -> Stateful<Div> {
     div()
         .id(id)
-        .control(accesskit::Role::Button, label.clone(), t)
+        .control(accesskit::Role::Button, label, t)
         .flex()
         .flex_none()
         .items_center()
@@ -239,7 +300,7 @@ pub(super) fn primary(id: SharedString, label: impl Into<SharedString>, blue: bo
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(|this| this.opacity(0.88))
-        .child(label)
+        .child(words)
 }
 
 /// The card of `approval` from `session`'s task, drawn `at` a place, or
@@ -273,6 +334,11 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
     let ui = cx.default_global::<Ui>();
     let why_open = ui.why.as_ref().filter(|(open, on, _)| *open == this && *on == board).map(|(_, _, input)| input.clone());
     let menu_open = ui.menu.as_ref().is_some_and(|(open, on)| *open == this && *on == board);
+    let hints = match keys {
+        false => Hints::Off,
+        true if ui.fit.get(&this).is_none_or(Fit::chips) => Hints::Chips,
+        true => Hints::Letters,
+    };
     // Requests' ids repeat across tasks (a model's call ids): the task's
     // session makes the buttons' ids unique on a board of them.
     let id = format!("{}-{}", session.entity_id(), approval.id);
@@ -288,13 +354,17 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
     let why = request.why.clone().map(|why| {
         div().w_full().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(format!("\u{201c}{why}\u{201d}"))
     });
-    let facts = (!request.facts.is_empty()).then(|| {
+    // A command in the chat says why in the agent's words alone (cell
+    // 200026); what it does shows in a plan step (147773), or when it gave
+    // no why.
+    let quiet = standalone && request.kind == RequestKind::Run && why.is_some();
+    let facts = (!request.facts.is_empty() && !quiet).then(|| {
         let warn = if request.kind == RequestKind::Install { t.red } else { t.yellow };
         v_flex().w_full().gap(px(4.)).children(request.facts.iter().map(|fact| fact_row(fact.mark, &fact.text, warn, &t)))
     });
     let answers = match why_open {
         Some(input) => why_answers(session, approval, &input, &name, &t),
-        None => answers(session, approval, &request, Shown { menu_open, keys, board }, &t, cx),
+        None => answers(session, approval, &request, Shown { menu_open, hints, board }, &t, cx),
     };
     let body = v_flex()
         .w_full()
@@ -320,8 +390,9 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
             spot.child(deferred(anchored().anchor(anchor).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2))
         }));
     // Who asks, above a card no plan step holds (a plan step and a board
-    // card's agent line name it themselves).
-    let who = standalone.then(|| {
+    // card's agent line name it themselves); the task's own agent is the
+    // chat it is in (cell 200026), so it goes unnamed.
+    let who = (standalone && role != crate::kit::Role::Ai).then(|| {
         h_flex()
             .gap(px(7.))
             .px(px(2.))
@@ -332,12 +403,12 @@ pub fn card(session: &Entity<AgentSession>, approval: &Approval, at: At, cx: &mu
     Some(v_flex().id(SharedString::from(format!("request-{id}"))).w_full().gap(px(8.)).children(who).child(body).into_any_element())
 }
 
-/// How a card's answers show: Always allow's menu open, with the keys
-/// that answer them, on a board card.
+/// How a card's answers show: Always allow's menu open, the keys that
+/// answer them, on a board card.
 #[derive(Clone, Copy)]
 struct Shown {
     menu_open: bool,
-    keys: bool,
+    hints: Hints,
     board: bool,
 }
 
@@ -345,12 +416,14 @@ struct Shown {
 /// scripts, See the changes) and the one that goes ahead.
 fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &PermissionRequest, shown: Shown, t: &Tokens, cx: &mut App) -> AnyElement {
     use crate::actions::{AllowRequest, AlwaysAllowRequest, DenyRequest};
-    let shortcut = |action: &dyn Action| shown.keys.then(|| crate::palette::keys_for(action, cx)).flatten();
+    let shortcut = |action: &dyn Action| (shown.hints != Hints::Off).then(|| crate::palette::keys_for(action, cx)).flatten();
     let (deny_keys, always_keys, allow_keys) = (shortcut(&DenyRequest), shortcut(&AlwaysAllowRequest), shortcut(&AllowRequest));
     let id = format!("{}-{}", session.entity_id(), approval.id);
     let deny = {
         let (session, approval) = (session.clone(), approval.clone());
-        keyed(outline(format!("deny-{id}").into(), "Deny", false, t), deny_keys, None, t).on_click(move |_, window, cx| {
+        let label = SharedString::from("Deny");
+        let words = words(&label, deny_keys.as_ref(), shown.hints);
+        keyed(outline_of(format!("deny-{id}").into(), label, words, false, t), deny_keys, shown.hints, None, t).on_click(move |_, window, cx| {
             cx.stop_propagation();
             super::ask_why(&session, &approval, shown.board, window, cx);
         })
@@ -394,20 +467,61 @@ fn answers(session: &Entity<AgentSession>, approval: &Approval, request: &Permis
         let (session, approval) = (session.clone(), approval.clone());
         let blue = request.kind == RequestKind::Push;
         let ink = if blue { gpui_kit::white() } else { t.on_primary };
-        keyed(primary(format!("allow-{id}").into(), go, blue, t), allow_keys, Some(ink), t).on_click(move |_, _, cx| {
+        let label = SharedString::from(go);
+        let words = words(&label, allow_keys.as_ref(), shown.hints);
+        keyed(primary_of(format!("allow-{id}").into(), label, words, blue, t), allow_keys, shown.hints, Some(ink), t).on_click(move |_, _, cx| {
             cx.stop_propagation();
             super::allow(&session, &approval, cx);
         })
     };
-    // Deny on the left, the rest on the right; on a card too narrow for one
-    // line (a board column squeezed by the open task) the right ones wrap
-    // under, still on the right.
+    if shown.hints == Hints::Off {
+        // Deny on the left, the rest on the right; on a card too narrow
+        // for one line (a board column squeezed by the open task) the
+        // right ones wrap under, still on the right.
+        return h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(deny)
+            .child(h_flex().ml_auto().flex_wrap().justify_end().gap(px(6.)).children(middle).child(allow))
+            .into_any_element();
+    }
+    // With their keys the answers keep one row: chips while they fit,
+    // underlined letters on a narrower card. The row's width and its
+    // answers' with chips are measured as they are laid out (Deny's and
+    // the rest's before the row's own, which decides the next frame).
+    let width = |cell: &Rc<Cell<Pixels>>| {
+        let cell = cell.clone();
+        canvas(move |bounds, _, _| cell.set(bounds.size.width), |_, _, _, _| {}).absolute().size_full()
+    };
+    let (deny_width, rest_width) = (Rc::new(Cell::new(px(0.))), Rc::new(Cell::new(px(0.))));
+    let this = key(session, approval);
+    let chips = shown.hints == Hints::Chips;
+    let room = {
+        let (deny_width, rest_width) = (deny_width.clone(), rest_width.clone());
+        canvas(
+            move |bounds, window, cx| {
+                let fit = cx.default_global::<Ui>().fit.entry(this).or_default();
+                let before = fit.chips();
+                fit.room = bounds.size.width;
+                if chips {
+                    fit.need = Some(deny_width.get() + px(6.) + rest_width.get());
+                }
+                if fit.chips() != before {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    };
     h_flex()
         .w_full()
-        .flex_wrap()
         .gap(px(6.))
-        .child(deny)
-        .child(h_flex().ml_auto().flex_wrap().justify_end().gap(px(6.)).children(middle).child(allow))
+        .child(deny.child(width(&deny_width)))
+        .child(h_flex().flex_none().ml_auto().gap(px(6.)).children(middle).child(allow).child(width(&rest_width)))
+        .child(room)
         .into_any_element()
 }
 
@@ -463,7 +577,9 @@ fn why_answers(session: &Entity<AgentSession>, approval: &Approval, input: &Enti
 fn always_button(session: &Entity<AgentSession>, approval: &Approval, shown: Shown, keys: Option<SharedString>, t: &Tokens) -> Stateful<Div> {
     let id = format!("{}-{}", session.entity_id(), approval.id);
     let this = (key(session, approval), shown.board);
-    keyed(outline(format!("always-{id}").into(), "Always allow", shown.menu_open, t), keys, None, t).on_click(move |_, _, cx| {
+    let label = SharedString::from("Always allow");
+    let words = words(&label, keys.as_ref(), shown.hints);
+    keyed(outline_of(format!("always-{id}").into(), label, words, shown.menu_open, t), keys, shown.hints, None, t).on_click(move |_, _, cx| {
         cx.stop_propagation();
         let ui = cx.default_global::<Ui>();
         // The press that lands here already closed it (a press outside the
@@ -574,5 +690,14 @@ mod tests {
         assert_eq!(common_folder(&files).as_deref(), Some("crates/dove/src/settings_v1"));
         assert_eq!(common_folder(&["a/x.rs".to_owned(), "b/y.rs".to_owned()]), None);
         assert_eq!(common_folder(&["x.rs".to_owned()]), None);
+    }
+
+    #[test]
+    fn an_alt_letter_underlines_its_first_match_in_the_words() {
+        assert_eq!(access_letter("Always allow", "Alt W"), Some(2..3));
+        assert_eq!(access_letter("Deny", "Alt D"), Some(0..1));
+        assert_eq!(access_letter("Push", "Alt A"), None);
+        assert_eq!(access_letter("Deny", "Ctrl D"), None);
+        assert_eq!(access_letter("Deny", "Alt Enter"), None);
     }
 }

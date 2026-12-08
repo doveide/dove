@@ -57,7 +57,7 @@ use crate::{
         problems::{self, ProblemsPanel},
         pull_requests::PullRequestsPanel,
         terminal::TerminalPanel,
-        tool_output::ToolOutputPanel,
+        tool_output::{self, ToolOutputPanel},
         tests::{self as test_panes, detail::TestDetailPanel, explorer::TestsPanel, store::Request as TestRequest},
         watch::{self, WatchPanel},
         welcome::WelcomePanel,
@@ -2583,6 +2583,40 @@ impl Workspace {
         }
     }
 
+    /// The terminal tab of an agent's command ("Open in Terminal →" under
+    /// it in the chat) in the code view's bottom dock, focused: the tab
+    /// showing it already, else a new one.
+    pub(crate) fn show_agent_command(&mut self, feed: crate::panes::terminal::CommandFeed, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        let shown = self.panels_of::<TerminalPanel>(cx).into_iter().find(|terminal| terminal.read(cx).command_item() == Some(feed.item()));
+        let terminal = match shown {
+            Some(terminal) => terminal,
+            None => {
+                let terminal = cx.new(|cx| TerminalPanel::command(self.deps(), feed, cx));
+                self.add_to_code_bottom(panel_handle(terminal.clone()), window, cx);
+                terminal
+            }
+        };
+        self.focus_panel(PanelId::from(terminal.entity_id()), window, cx);
+    }
+
+    /// The terminal tab of an agent's service ("Logs" on its card in the
+    /// chat) in the code view's bottom dock, focused: the tab showing it
+    /// already, else a new one.
+    pub(crate) fn show_service(&mut self, feed: dove_agent::tools::service::ServiceFeed, window: &mut Window, cx: &mut Context<Self>) {
+        self.enter_code(window, cx);
+        let shown = self.panels_of::<TerminalPanel>(cx).into_iter().find(|terminal| terminal.read(cx).service_pid() == Some(feed.pid()));
+        let terminal = match shown {
+            Some(terminal) => terminal,
+            None => {
+                let terminal = cx.new(|cx| TerminalPanel::service(self.deps(), feed, cx));
+                self.add_to_code_bottom(panel_handle(terminal.clone()), window, cx);
+                terminal
+            }
+        };
+        self.focus_panel(PanelId::from(terminal.entity_id()), window, cx);
+    }
+
     /// Split the focused pane: a file opens again beside its group, another
     /// editor tab splits off its group; anything else gets a new terminal
     /// beside it. The side panels (Files, Agents) are never split: from
@@ -2961,6 +2995,15 @@ impl Workspace {
         }
     }
 
+    /// Type `command` into a new terminal tab in `cwd` without running it: a
+    /// chat step's Run in terminal.
+    pub(crate) fn type_unrun_in_new_terminal(&mut self, cwd: PathBuf, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.new_terminal_in(cwd, window, cx);
+        if let Some(view) = terminal.read(cx).terminal().cloned() {
+            view.read(cx).write(tool_output::typed_command(command).into_bytes());
+        }
+    }
+
     /// Focus the problems block, adding it on the right first.
     fn show_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
@@ -2980,7 +3023,7 @@ impl Workspace {
 
     /// Focus the test explorer, adding it on the left first (keeping focus
     /// where it was when `keep_focus`), in the code view.
-    fn show_tests(&mut self, keep_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_tests(&mut self, keep_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.enter_code(window, cx);
         match self.panels_of::<TestsPanel>(cx).into_iter().next() {
             Some(tests) if !keep_focus => self.focus_panel(PanelId::from(tests.entity_id()), window, cx),

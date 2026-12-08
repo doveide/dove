@@ -7,11 +7,14 @@
 
 use std::path::{Component, Path};
 
-use dove_agent_model::{FactMark, PermissionRequest, PushInfo, RequestFact, RequestKind};
+use dove_agent_model::{FactMark, McpCard, PermissionRequest, PushInfo, RequestFact, RequestKind};
 use serde_json::Value;
 
 use super::{Category, command_category, deletes_a_file, is_local_url, program, rules, segments, words};
-use crate::tools::Tier;
+use crate::{
+    mcp::{server_title, tool_words},
+    tools::Tier,
+};
 
 /// The most lines of an edit a card shows.
 const DIFF_LINES: usize = 8;
@@ -527,6 +530,36 @@ fn mcp(tool: &str, args: &Value, tier: Tier) -> PermissionRequest {
     PermissionRequest { kind: RequestKind::Mcp, subject: detail, facts, ..Default::default() }
 }
 
+/// Arguments that say where an MCP tool acts ("create issue in
+/// doveide/dove").
+const MCP_PLACES: &[&str] = &["repo", "repository", "project", "channel", "team", "workspace", "space", "board", "database"];
+/// The longest argument a request's subject quotes.
+const MCP_QUOTE: usize = 48;
+
+/// A request for a call of an MCP server's tool, as the call's card names
+/// them: "Wants to use GitHub", "create issue in doveide/dove", whether it
+/// only reads or acts there, and the login it uses.
+pub fn of_mcp_server(request: &mut PermissionRequest, card: &McpCard) {
+    let McpCard::Call { server, mcp_name, arguments, signed_in } = card else { return };
+    let title = server_title(server);
+    let words = tool_words(mcp_name);
+    let place = arguments.iter().find(|argument| MCP_PLACES.contains(&argument.name.as_str()));
+    let quote = arguments.iter().find(|argument| !argument.value.is_empty() && argument.value.chars().count() <= MCP_QUOTE && !argument.value.contains('\n'));
+    request.subject = match (place, quote) {
+        (Some(place), _) => format!("{words} in {}", place.value),
+        (None, Some(quote)) => format!("{words} \"{}\"", quote.value),
+        (None, None) => words,
+    };
+    let reads = request.facts.iter().any(|fact| fact.mark == FactMark::Check);
+    request.facts = vec![if reads { fact(FactMark::Check, format!("Only reads from {title}")) } else { fact(FactMark::Outside, format!("Can change things in {title}")) }];
+    if *signed_in {
+        request.facts.push(fact(FactMark::Key, format!("Uses your {title} sign-in")));
+    }
+    // Whatever its arguments look like (a `command` reads as a shell's).
+    request.kind = RequestKind::Mcp;
+    request.server = Some(title);
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -654,5 +687,24 @@ mod tests {
     fn the_why_is_the_last_paragraph_at_most_two_sentences() {
         assert_eq!(why_from("Looked around.\n\nTo check the wait. It matters. More."), Some("To check the wait. It matters.".into()));
         assert_eq!(why_from("   "), None);
+    }
+
+    #[test]
+    fn an_mcp_request_names_its_server_what_it_does_and_where() {
+        use dove_agent_model::McpArgument;
+        let argument = |name: &str, value: &str| McpArgument { name: name.into(), value: value.into() };
+        let card = |arguments: Vec<McpArgument>, signed_in: bool| McpCard::Call { server: "github".into(), mcp_name: "create_issue".into(), arguments, signed_in };
+        let asked = |card: &McpCard, tier: Tier| {
+            let mut request = describe("mcp__github_create_issue", &json!({}), tier, None, None);
+            of_mcp_server(&mut request, card);
+            request
+        };
+        let request = asked(&card(vec![argument("title", "Gutter flickers"), argument("repo", "doveide/dove")], true), Tier::Write);
+        assert_eq!((request.server.as_deref(), request.subject.as_str()), (Some("GitHub"), "create issue in doveide/dove"));
+        assert_eq!(marks(&request), [(FactMark::Outside, "Can change things in GitHub"), (FactMark::Key, "Uses your GitHub sign-in")]);
+        let request = asked(&card(vec![argument("body", &"long ".repeat(20)), argument("title", "Gutter flickers")], false), Tier::Read);
+        assert_eq!(request.subject, "create issue \"Gutter flickers\"", "the first short argument, quoted");
+        assert_eq!(marks(&request), [(FactMark::Check, "Only reads from GitHub")]);
+        assert_eq!(asked(&card(Vec::new(), false), Tier::Write).subject, "create issue");
     }
 }

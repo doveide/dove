@@ -101,6 +101,9 @@ pub struct TaskResult {
     /// The model it ran on, `provider/id`.
     pub model: Option<String>,
     pub exit_code: i32,
+    /// The user stopped it before it finished (`output` says why): not a
+    /// failure; its parent may set it going again.
+    pub stopped: bool,
     /// Text output (the yielded data rendered, or the last assistant turn).
     pub output: String,
     pub structured_output: Option<Json>,

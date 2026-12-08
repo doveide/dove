@@ -11,6 +11,7 @@
 pub mod agent;
 pub mod condition;
 pub mod console;
+pub mod driver;
 pub mod editor;
 pub mod inline;
 pub mod model;

@@ -60,6 +60,9 @@ impl Composer {
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     if this.dictation.is_none() {
                         this.input.focus_handle(cx).focus(window, cx);
+                        // Else the chat around it, which tracks focus, takes
+                        // it back as the press bubbles up.
+                        window.prevent_default();
                     }
                 }),
             )

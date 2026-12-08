@@ -1,4 +1,4 @@
-//! What the debug, service, build, lsp, web and edit tools found or did,
+//! What the debug, service, build, lsp, web, edit and MCP tools found or did,
 //! structured for the chat's tool cards. A card rides on its
 //! [`crate::ToolCall`] to the UI only: the model reads the tool's text, which
 //! says the same in words. It is saved with the session, so a reopened chat
@@ -20,6 +20,7 @@ pub enum ToolCard {
     Lsp(LspCard),
     Web(WebCard),
     Edit(EditCard),
+    Mcp(McpCard),
 }
 
 impl ToolCard {
@@ -38,6 +39,12 @@ impl ToolCard {
             ToolCard::Lsp(LspCard::Diagnostics { .. }) => "lsp:diagnostics".to_owned(),
             ToolCard::Web(WebCard::Search { .. }) => "web:search".to_owned(),
             ToolCard::Web(WebCard::Fetch { .. }) => "web:fetch".to_owned(),
+            // Each call and lookup is its own word, as an edit is.
+            ToolCard::Mcp(card) => {
+                let mut hasher = DefaultHasher::new();
+                card.hash(&mut hasher);
+                format!("mcp:{:016x}", hasher.finish())
+            }
             ToolCard::Edit(card) => {
                 // Hashed so the key stays short; the lineage is never saved.
                 let mut hasher = DefaultHasher::new();
@@ -81,7 +88,7 @@ impl ToolCard {
                     place(&mut row.location, &mut f);
                 }
             }
-            ToolCard::Web(_) => {}
+            ToolCard::Web(_) | ToolCard::Mcp(_) => {}
             // As the model wrote them; only a path inside the worker's copy
             // changes, so a relative one stays as it was.
             ToolCard::Edit(card) => {
@@ -372,6 +379,43 @@ pub struct WebSource {
     pub url: String,
 }
 
+// ---------------------------------------------------------------- mcp
+
+/// A tool of an MCP server: a call of it, or a lookup of the servers' tools.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum McpCard {
+    /// A call: the server as configured (`github`), the tool as the server
+    /// names it (`create_issue`) and the arguments it was sent.
+    Call {
+        server: String,
+        mcp_name: String,
+        arguments: Vec<McpArgument>,
+        /// A remote server dove has a login for: the call uses it.
+        #[serde(default)]
+        signed_in: bool,
+    },
+    /// A lookup (`mcp_search`): what it looked for and what it found, best
+    /// first.
+    Search { query: String, hits: Vec<McpHit> },
+}
+
+/// One argument of a call: a string as it is, anything else as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct McpArgument {
+    pub name: String,
+    pub value: String,
+}
+
+/// A tool a lookup found: its server, its name there and in dove
+/// (`mcp__github_create_issue`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct McpHit {
+    pub server: String,
+    pub mcp_name: String,
+    pub name: String,
+}
+
 // ---------------------------------------------------------------- edit
 
 /// What an edit call changed, file by file, as its arguments say.
@@ -444,6 +488,24 @@ mod tests {
         });
         let json = serde_json::to_string(&web).unwrap();
         assert_eq!(serde_json::from_str::<ToolCard>(&json).unwrap(), web);
+    }
+
+    #[test]
+    fn mcp_cards_round_trip() {
+        let call = ToolCard::Mcp(McpCard::Call {
+            server: "github".into(),
+            mcp_name: "create_issue".into(),
+            arguments: vec![McpArgument { name: "repo".into(), value: "doveide/dove".into() }],
+            signed_in: true,
+        });
+        let json = serde_json::to_value(&call).unwrap();
+        assert_eq!((json["tool"].as_str(), json["op"].as_str()), (Some("mcp"), Some("call")));
+        assert_eq!(serde_json::from_value::<ToolCard>(json).unwrap(), call);
+        let search = ToolCard::Mcp(McpCard::Search {
+            query: "create issue".into(),
+            hits: vec![McpHit { server: "github".into(), mcp_name: "create_issue".into(), name: "mcp__github_create_issue".into() }],
+        });
+        assert_eq!(serde_json::from_str::<ToolCard>(&serde_json::to_string(&search).unwrap()).unwrap(), search);
     }
 
     fn edit(path: &str, old: &str, new: &str) -> ToolCard {

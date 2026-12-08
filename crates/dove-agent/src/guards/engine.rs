@@ -137,6 +137,9 @@ struct Pending {
     /// A stream hit: whether a rewind may cut its stream.
     interruptible: bool,
     sighting: Option<Sighting>,
+    /// A hit in a call's arguments: the response's content block it
+    /// matched in, for [`Guards::place`] to name its call.
+    block: Option<usize>,
 }
 
 impl Pending {
@@ -322,12 +325,22 @@ impl Guards {
             tool: None,
             interruptible,
             sighting: None,
+            block: (hit.stream == GuardStream::Tool).then_some(hit.block),
         });
         cut
     }
 
     fn index_of(&self, compiled: &Arc<Compiled>) -> usize {
         self.guards.iter().position(|known| known.guard.id == compiled.guard.id).unwrap_or(0)
+    }
+
+    /// Name the calls the hits held so far matched in: `call_at`, the call
+    /// id of a response's content block, so a firing sits on the step it
+    /// stopped.
+    pub fn place(&mut self, call_at: impl Fn(usize) -> Option<String>) {
+        for pending in self.held.iter_mut().filter(|pending| pending.tool.is_none()) {
+            pending.tool = pending.block.and_then(&call_at);
+        }
     }
 
     /// Judge guards' questions about `calls`: those in scope whose
@@ -377,6 +390,7 @@ impl Guards {
             tool: Some(ask.call.clone()),
             interruptible: true,
             sighting: None,
+            block: None,
         });
     }
 
@@ -429,6 +443,7 @@ impl Guards {
                     tool: sighting.call.clone(),
                     interruptible: true,
                     sighting: Some(sighting.clone()),
+                    block: None,
                 });
             }
         }

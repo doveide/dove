@@ -34,7 +34,11 @@ impl Kind for Read {
                 step.detail = lines_read(call).into_iter().next().and_then(|(_, lines)| lines).filter(|lines| lines.starts_with("line")).map(SharedString::from);
                 step.object = Object::Files(files);
             }
-            2 => step.object = Object::Files(files),
+            // Opened, the files are listed under it: "Read 2 files".
+            2 => {
+                step.opened = Some(Object::Note("2 files".into()));
+                step.object = Object::Files(files);
+            }
             many => step.object = Object::Note(format!("{many} files").into()),
         }
         step

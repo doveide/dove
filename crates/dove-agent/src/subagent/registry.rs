@@ -57,8 +57,6 @@ pub(crate) const MAX_CONCURRENCY: usize = 32;
 /// How often an agent waiting for a slot, or started early, looks at its
 /// abort signals.
 const POLL: Duration = Duration::from_millis(50);
-/// The status of an agent the user stopped ([`Command::StopWorker`]).
-const STOPPED_BY_USER: &str = "Stopped by the user";
 
 /// Subagents' approval requests, relayed to the session's UI (the IDE's
 /// approval card, the CLI's prompt) one at a time, first come first
@@ -1032,6 +1030,7 @@ impl Spawner {
                     agent: agent_name,
                     model: None,
                     exit_code: 1,
+                    stopped: false,
                     output: error.clone(),
                     structured_output: None,
                     usage: Usage::default(),
@@ -1054,6 +1053,7 @@ impl Spawner {
                 agent: agent_name,
                 model: Some(model_id(&plan.model).to_string()),
                 exit_code: 1,
+                stopped: false,
                 output: "Aborted.".to_owned(),
                 structured_output: None,
                 usage: Usage::default(),
@@ -1098,6 +1098,7 @@ impl Spawner {
                         agent: agent_name,
                         model: Some(model_id(&plan.model).to_string()),
                         exit_code: 1,
+                        stopped: false,
                         output: format!("{failure}: {error}"),
                         structured_output: None,
                         usage: Usage::default(),
@@ -1271,6 +1272,7 @@ impl Spawner {
             agent: agent_name.clone(),
             model: Some(model_id(&plan.model).to_string()),
             exit_code: outcome.exit_code,
+            stopped: outcome.stopped_by_user,
             output: outcome.output.clone(),
             structured_output: outcome.structured.clone(),
             usage: outcome.usage.clone(),
@@ -1305,7 +1307,9 @@ impl Spawner {
         let stopped_by_user = stopped_by_user.get();
         let status = match result.exit_code {
             0 => Status::Done,
-            _ if stopped_by_user => Status::Failed(STOPPED_BY_USER.into()),
+            // Stopped by the user: it waits, for its parent to set it going
+            // again or not; nothing of it failed.
+            _ if stopped_by_user => Status::Idle,
             _ => Status::Failed(result.output.as_str().into()),
         };
         watch.event(Event::Status(status.clone()));

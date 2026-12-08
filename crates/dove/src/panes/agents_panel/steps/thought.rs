@@ -34,18 +34,21 @@ pub(super) fn step(item: usize, text: &str, facts: &Facts) -> Step {
         end: if thinking { End::Running } else { End::Took(spent(item, facts)) },
         opens: !thinking,
         shows_body: thinking,
+        // Opened, its text is under it: the line is the verb alone.
+        opened: Some(Object::Nothing),
+        time: None,
     }
 }
 
-/// How long thinking item `item` took to stream, to the whole second: to
-/// its last words, else the item after it. A transcript read back has one
-/// time for a whole answer: `None`.
+/// How long thinking item `item` took to stream, to the whole second (under
+/// half a second as it was, "0.4s"): to its last words, else the item after
+/// it. A transcript read back has one time for a whole answer: `None`.
 fn spent(item: usize, facts: &Facts) -> Option<Duration> {
     let Some(Item::Thinking { id, .. }) = facts.items.get(item) else { return None };
     let end = (facts.ended)(id).or_else(|| facts.times.get(item + 1).copied())?;
     let took = end.duration_since(*facts.times.get(item)?).ok()?;
     let secs = (took.as_millis() + 500) / 1000;
-    (secs > 0).then_some(Duration::from_secs(secs as u64))
+    Some(if secs > 0 { Duration::from_secs(secs as u64) } else { took })
 }
 
 /// "Thought 6 times".

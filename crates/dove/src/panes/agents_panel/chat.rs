@@ -39,7 +39,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    steps::{changes_files, hands_in, hands_out, is_work},
+    steps::{changes_files, hands_in, hands_out, is_work, shows_image, stands_alone},
     task_view::{TaskView, turn_runs},
 };
 use crate::{
@@ -97,6 +97,9 @@ pub(super) enum Row {
     /// What an agent handed back (its `yield`), in its own chat: item
     /// `item`, the call.
     Result { item: usize },
+    /// A call that shows as a card of its own between the logs (a web
+    /// search, a test run): item `item` of `from`'s transcript.
+    Card { from: From, item: usize },
 }
 
 /// What the rows are built from, read off the sessions.
@@ -140,7 +143,7 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     let mut live = false;
     for (turn_ix, turn) in parts.iter().enumerate() {
         let last_turn = turn_ix + 1 == turn_count;
-        for part in &logs_of(&turn.parts, &shapes) {
+        for part in &logs_of(&turn.parts, &shapes, items) {
             match part {
                 Part::User(ix) => {
                     // An agent's first message is its assignment, which the
@@ -239,12 +242,17 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
                             live = true;
                             rows.push((time(*ix), Row::Retrying(*ix)));
                         }
-                    } else {
+                    } else if !super::steps::pause_said_again(items, *ix) {
                         live = false;
                         rows.push((time(*ix), Row::Notice(*ix)));
                     }
                 }
-                Part::Card(_) => {}
+                // A card of its own; the other cards `logs_of` joined to
+                // the work around them.
+                Part::Card(ix) => {
+                    live |= last_turn && inputs.working && *ix + 1 == end;
+                    rows.push((time(*ix), Row::Card { from: From::Shown, item: *ix }));
+                }
             }
             if let Some((at, _)) = rows.last() {
                 last_time = Some(*at);
@@ -268,7 +276,17 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
     // row of its own.
     for (agent, (agent_items, agent_times, agent_working)) in inputs.agents.iter().enumerate() {
         let shapes = turns::shapes(agent_items);
-        let parts: Vec<Part> = turns::turns(&shapes).into_iter().flat_map(|turn| logs_of(&turn.parts, &shapes)).collect();
+        let parts: Vec<Part> = turns::turns(&shapes).into_iter().flat_map(|turn| logs_of(&turn.parts, &shapes, agent_items)).collect();
+        // Its cards of their own, each where it happened.
+        for part in &parts {
+            if let Part::Card(item) = part {
+                let at = agent_times.get(*item).copied().unwrap_or(inputs.now);
+                if cut.is_none_or(|cut| at < cut) {
+                    let place = rows.partition_point(|(time, _)| *time <= at);
+                    rows.insert(place, (at, Row::Card { from: From::Agent(agent), item: *item }));
+                }
+            }
+        }
         let runs: Vec<Range<usize>> = parts
             .into_iter()
             .filter_map(|part| match part {
@@ -329,11 +347,26 @@ pub(super) fn build(inputs: &Inputs) -> Vec<Row> {
 
 /// A turn's parts with each tool card joined to the work around it: a
 /// stretch of work is one log, a card's call (and the further files it
-/// covers) a step of it.
-fn logs_of(parts: &[Part], shapes: &[Shape]) -> Vec<Part> {
+/// covers) a step of it. A card its kind draws on its own
+/// ([`stands_alone`]) stays a part of its own, between the logs; a
+/// screenshot a step shows ([`shows_image`]) is the log's.
+fn logs_of(parts: &[Part], shapes: &[Shape], items: &[Item]) -> Vec<Part> {
+    let joins = |at: usize| matches!(shapes[at], Shape::Blank | Shape::Covered) || (shapes[at] == Shape::Image && shows_image(items, at));
     let mut merged: Vec<Part> = Vec::new();
     for part in parts {
         let range = match part {
+            Part::Card(ix) if matches!(items.get(*ix), Some(Item::Tool(call)) if stands_alone(call)) => {
+                merged.push(part.clone());
+                continue;
+            }
+            Part::Image(ix) if shows_image(items, *ix) => {
+                if let Some(Part::Work(last)) = merged.last_mut()
+                    && (last.end..*ix).all(joins)
+                {
+                    last.end = ix + 1;
+                }
+                continue;
+            }
             Part::Work(range) => range.clone(),
             Part::Card(ix) => *ix..(*ix + 1..shapes.len()).find(|at| shapes[*at] != Shape::Covered).unwrap_or(shapes.len()),
             other => {
@@ -343,7 +376,7 @@ fn logs_of(parts: &[Part], shapes: &[Shape]) -> Vec<Part> {
         };
         if let Some(Part::Work(last)) = merged.last_mut()
             && last.end <= range.start
-            && shapes[last.end..range.start].iter().all(|shape| matches!(shape, Shape::Blank | Shape::Covered))
+            && (last.end..range.start).all(joins)
         {
             last.end = range.end;
             continue;
@@ -723,13 +756,16 @@ impl TaskView {
                     .into_any_element()
             }
             Row::Brief(text) => self.render_brief(text, &t, cx),
-            Row::Notice(item) => self.render_notice(item, &t, cx),
-            Row::Retrying(item) => self.render_retrying(item, &t, cx),
+            Row::Notice(item) => super::steps::mcp::notice(self, ix, item, &t, cx)
+                .or_else(|| self.failed_card(item, &t, cx))
+                .unwrap_or_else(|| self.render_notice(item, &t, cx)),
+            Row::Retrying(item) => self.retry_card(item, &t, cx),
             Row::Image(item) => self.render_image(item, &t, cx),
             Row::Context => self.render_context_card(&t, cx),
             Row::Rewound => self.render_rewound(&t, cx),
             Row::Outcome { from, item } => self.render_outcome(from, item, cx),
             Row::Result { item } => self.render_result(item, &t, cx),
+            Row::Card { from, item } => self.render_card(from, item, &t, cx),
         };
         // Rows are 12px apart, inside the chat's 14px sides.
         div()
@@ -772,6 +808,7 @@ impl TaskView {
         let hovered = self.hovered == Some(ix);
         let confirming = self.rewind.as_ref().is_some_and(|rewind| rewind.item == item);
         let failed = self.unsent == Some(item);
+        let images = self.user_images(item, t, cx);
         let width = if self.agent.is_some() { 240. } else { 250. };
         let bubble = v_flex()
             .w(px(width))
@@ -797,7 +834,8 @@ impl TaskView {
             })
             .when(!quotes.is_empty(), |this| {
                 this.child(h_flex().flex_wrap().gap(px(4.)).pt(px(2.)).children(quotes.iter().map(|quote| sent_chip(quote, t))))
-            });
+            })
+            .children(images);
         let mut column = v_flex().w_full().items_end().gap(px(12.)).child(bubble);
         if failed {
             column = column.child(self.render_unsent(item, &text, t, cx));
@@ -809,6 +847,46 @@ impl TaskView {
             column = column.child(self.render_rewind_confirm(t, window, cx));
         }
         self.hover_wrapper(ix, column, cx)
+    }
+
+    /// The images you pasted or attached to message `item`, in its bubble:
+    /// one across it, more as a row of squares. A click (or Enter) opens
+    /// one big in the image viewer, which steps through the message's.
+    fn user_images(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Item::User { attachments, .. }) = self.shown_items(cx).get(item) else {
+            return None;
+        };
+        let images: Vec<crate::chrome::image_viewer::ViewedImage> = attachments
+            .iter()
+            .filter(|attachment| attachment.is_image())
+            .map(|attachment| crate::chrome::image_viewer::ViewedImage { path: attachment.path.clone(), caption: None })
+            .collect();
+        if images.is_empty() {
+            return None;
+        }
+        let one = images.len() == 1;
+        let hover = vec![BoxShadow { color: t.veil(0x40), offset: point(px(0.), px(0.)), blur_radius: px(0.), spread_radius: px(1.), inset: false }];
+        let thumbs = images.iter().enumerate().map(|(index, image)| {
+            let name = image.path.file_name().map_or_else(|| image.path.to_string_lossy(), |name| name.to_string_lossy()).into_owned();
+            let (all, hover) = (images.clone(), hover.clone());
+            div()
+                .id(SharedString::from(format!("chat-user-image-{item}-{index}")))
+                .control(accesskit::Role::Button, SharedString::from(format!("Open image: {name}")), t)
+                .flex_none()
+                .map(|this| if one { this.w_full().h(px(120.)) } else { this.size(px(56.)) })
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(t.shade(0x40))
+                .cursor_pointer()
+                .hover(move |this| this.shadow(hover))
+                // The picture is drawn with its own corners (a box's don't clip it).
+                .child(img(image.path.clone()).size_full().rounded(px(6.)).object_fit(ObjectFit::Cover))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    crate::chrome::image_viewer::open(all.clone(), index, window, cx);
+                })
+        });
+        Some(h_flex().w_full().flex_wrap().gap(px(4.)).pt(px(2.)).children(thumbs).into_any_element())
     }
 
     /// The bar under your hovered message: "10:44  Copy  Edit  Rewind".
@@ -1113,81 +1191,6 @@ impl TaskView {
                     .child(Icon::new(if level == NoticeLevel::Info { IconName::Info } else { IconName::TriangleAlert }).size(px(12.)).text_color(color)),
             )
             .child(div().flex_1().min_w_0().text_size(px(12.)).line_height(px(17.)).text_color(t.text_secondary).child(SharedString::from(text)))
-            .into_any_element()
-    }
-
-    /// "Can't reach Anthropic": the retry's countdown, who is paused, Retry
-    /// now, Switch model and the provider's status page.
-    fn render_retrying(&self, item: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        self.redraw_in(Duration::from_secs(1), cx);
-        let session = self.shown().read(cx);
-        let Some(Item::Notice { text, .. }) = session.items().get(item) else {
-            return div().into_any_element();
-        };
-        let delay = retry_delay(text).unwrap_or_default();
-        let since = session.times().get(item).and_then(|at| at.elapsed().ok()).unwrap_or_default();
-        let left = delay.saturating_sub(since).as_secs();
-        let (provider, status_page) = provider_of(session.models().0.as_deref());
-        let paused: Vec<&str> = session
-            .subagents()
-            .iter()
-            .filter(|agent| matches!(agent.status, Status::Working | Status::NeedsYou))
-            .map(|agent| agent.name.as_str())
-            .collect();
-        let who = match paused.as_slice() {
-            [] => "The agents are".to_string(),
-            [one] => format!("{one} is"),
-            [rest @ .., last] => format!("{} and {last} are", rest.join(", ")),
-        };
-        let retry = if left > 0 { format!("Retrying in {left} s.") } else { "Retrying now.".to_string() };
-        v_flex()
-            .w_full()
-            .gap(px(7.))
-            .py(px(10.))
-            .px(px(12.))
-            .rounded(px(9.))
-            .bg(with_alpha(t.yellow, 0x14))
-            .border_1()
-            .border_color(with_alpha(t.yellow, 0x59))
-            .child(
-                h_flex()
-                    .gap(px(7.))
-                    .child(Icon::new(IconName::Globe).size(px(15.)).text_color(t.yellow))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .line_height(px(17.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text)
-                            .child(SharedString::from(format!("Can't reach {provider}"))),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .line_height(px(17.))
-                    .text_color(t.text_secondary)
-                    .child(SharedString::from(format!("{retry} {who} paused and will pick up where they left off."))),
-            )
-            .child(
-                h_flex()
-                    .pt(px(2.))
-                    .gap(px(6.))
-                    .child(Btn::new("chat-retry-now", "Retry now").on_click(cx.listener(|this, _, window, cx| this.retry_now(window, cx))))
-                    .child(Btn::new("chat-switch-model", "Switch model").on_click(cx.listener(|this, _, window, cx| this.open_model_menu(window, cx))))
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("chat-status-page")
-                            .control(accesskit::Role::Link, "Status page", t)
-                            .text_size(px(12.))
-                            .text_color(t.text_muted)
-                            .cursor_pointer()
-                            .hover(|this| this.underline())
-                            .child("Status page")
-                            .on_click(move |_, _, cx| cx.open_url(status_page)),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -1545,7 +1548,7 @@ fn sent_chip(quote: &Quote, t: &Tokens) -> AnyElement {
 
 /// The provider a model id names, for "Can't reach Anthropic", and its
 /// status page.
-fn provider_of(model: Option<&str>) -> (&'static str, &'static str) {
+pub(super) fn provider_of(model: Option<&str>) -> (&'static str, &'static str) {
     let provider = model.and_then(|model| model.split_once('/')).map_or("", |(provider, _)| provider);
     match provider {
         "anthropic" | "anthropic-api" => ("Anthropic", "https://status.anthropic.com"),
@@ -1565,8 +1568,9 @@ mod tests {
     use gpui_kit::assets::IconName;
 
     use super::super::steps::{
-        self, Badge, End, Facts, LONG, Object, Step, Tone, clock, edit::diff_rows, group_line, groups, header, is_intent, read::lines_read, search, tallies,
-        took_label,
+        self, Badge, End, Facts, LONG, Object, Step, Tone, clock,
+        edit::{DiffRow, dedent, diff_rows},
+        group_line, groups, header, is_intent, read::lines_read, search, tallies, took_label,
     };
     use super::{Diagram, From, Inputs, Row, Span, block_label, build, fence_label, format_tokens, retry_delay, said_in, spans, split_quote, without_selection};
 
@@ -1577,7 +1581,7 @@ mod tests {
     /// The steps of all of `items`, at `times`.
     fn steps_of(items: &[Item], times: &[SystemTime], working: bool, waiting: &[ItemId]) -> Vec<Step> {
         let ended = |_: &ItemId| None;
-        steps::steps(0..items.len(), &Facts { items, times, working, waiting, ended: &ended })
+        steps::steps(0..items.len(), &Facts { items, times, working, waiting, ended: &ended, began: &ended })
     }
 
     fn call(kind: ToolKind, title: &str, path: Option<&str>, status: ToolStatus) -> ToolCall {
@@ -1641,6 +1645,68 @@ mod tests {
         // At work, the log is live; done (its answer streaming), it isn't.
         assert_eq!(rows(&items[..7], true), [you.clone(), Row::Log { from: From::Shown, range: 1..7, live: true }]);
         assert_eq!(rows(&items, true), [you, Row::Log { from: From::Shown, range: 1..7, live: false }, Row::Reply { item: 7 }]);
+    }
+
+    #[test]
+    fn a_card_its_kind_draws_stands_alone_between_the_logs() {
+        let user = Item::User { id: "u".into(), text: "go".into(), attachments: Vec::new() };
+        let read = |path: &str| Item::Tool(call(ToolKind::Read, &format!("read: {path}"), Some(path), ToolStatus::Done));
+        let mut searched = call(ToolKind::Fetch, "web: notify debouncer", None, ToolStatus::Done);
+        searched.card = Some(ToolCard::Web(dove_agents::WebCard::Search {
+            query: "notify debouncer".into(),
+            answer: "It groups events.".into(),
+            sources: Vec::new(),
+            model: "claude-haiku-4-5".into(),
+            cost: 0.01,
+        }));
+        // An edit's card is a step of the log around it.
+        let mut edited = call(ToolKind::Edit, "edit: src/a.rs", Some("src/a.rs"), ToolStatus::Done);
+        edited.card = Some(ToolCard::Edit(EditCard { files: Vec::new(), legacy: false }));
+        let items = [user, read("a.rs"), Item::Tool(searched.clone()), read("b.rs"), Item::Tool(edited), Item::Assistant { id: "a".into(), text: "Done".into() }];
+        let times: Vec<SystemTime> = (0..items.len() as u64).map(at).collect();
+        let rows = |items: &[Item], working: bool| {
+            build(&Inputs {
+                items,
+                times: &times[..items.len()],
+                working,
+                task: true,
+                agents: Vec::new(),
+                context: 0.1,
+                rewound_from: None,
+                brief: None,
+                said: &[],
+                now: at(20),
+            })
+        };
+        let you = Row::User { item: 0, user: 0 };
+        assert_eq!(
+            rows(&items, false),
+            [
+                you.clone(),
+                Row::Log { from: From::Shown, range: 1..2, live: false },
+                Row::Card { from: From::Shown, item: 2 },
+                Row::Log { from: From::Shown, range: 3..5, live: false },
+                Row::Reply { item: 5 },
+            ]
+        );
+        // At work on the card's call: no log at work after it.
+        assert_eq!(rows(&items[..3], true), [you.clone(), Row::Log { from: From::Shown, range: 1..2, live: false }, Row::Card { from: From::Shown, item: 2 }]);
+        // An agent's card shows in the task chat, where it happened.
+        let worker = [read("c.rs"), Item::Tool(searched)];
+        let worker_times = [at(30), at(31)];
+        let task = build(&Inputs {
+            items: &items[..1],
+            times: &times[..1],
+            working: false,
+            task: true,
+            agents: vec![(&worker, &worker_times, false)],
+            context: 0.1,
+            rewound_from: None,
+            brief: None,
+            said: &[],
+            now: at(25),
+        });
+        assert_eq!(task, [you, Row::Plan, Row::Log { from: From::Agent(0), range: 0..1, live: false }, Row::Card { from: From::Agent(0), item: 1 }]);
     }
 
     #[test]
@@ -1757,6 +1823,10 @@ mod tests {
         );
         // A call left running when the session stopped was stopped.
         assert_eq!(steps_of(&items[2..3], &times[2..3], false, &[])[0].end, End::Stopped);
+        // A command you stopped while it ran says "[Cancelled]" itself.
+        let mut cancelled = call(ToolKind::Execute, "$ sleep 60", None, ToolStatus::Failed);
+        cancelled.output = "partial output\n\n[Cancelled]\n".into();
+        assert_eq!(steps_of(&[Item::Tool(cancelled)], &[at(0)], false, &[])[0].end, End::Stopped);
         // A command: what it ran in mono and "passed"; running, the command
         // shows under it instead.
         let steps = steps_of(&items, &times, true, &waiting);
@@ -1836,8 +1906,12 @@ mod tests {
         assert_eq!((steps[0].end.clone(), took_label(Duration::from_secs(4))), (End::Took(Some(Duration::from_secs(4))), "4s".to_string()));
         // Its last words came at 2.6 s, before what followed: 3 s.
         let ended = |id: &ItemId| (id.as_ref() == "a").then(|| at(0) + Duration::from_millis(2600));
-        let facts = Facts { items: &items, times: &times, working: false, waiting: &[], ended: &ended };
+        let facts = Facts { items: &items, times: &times, working: false, waiting: &[], ended: &ended, began: &|_| None };
         assert_eq!(steps::steps(0..1, &facts)[0].end, End::Took(Some(Duration::from_secs(3))));
+        // A short one keeps its tenths rather than showing no time.
+        let ended = |id: &ItemId| (id.as_ref() == "a").then(|| at(0) + Duration::from_millis(400));
+        let facts = Facts { items: &items, times: &times, working: false, waiting: &[], ended: &ended, began: &|_| None };
+        assert_eq!(steps::steps(0..1, &facts)[0].end, End::Took(Some(Duration::from_millis(400))));
     }
 
     #[test]
@@ -1865,10 +1939,48 @@ mod tests {
         assert_eq!(tallies(&steps[6..], &items), Vec::<String>::new());
         assert_eq!(tallies(&steps[5..], &items), ["2 steps"]);
         assert_eq!(clock(Duration::from_secs(372)), "6m 12s");
+        // A step too fast to read as tenths says so, rather than "0.0s".
+        assert_eq!(took_label(Duration::from_millis(3)), "<0.1s");
+        assert_eq!(took_label(Duration::from_millis(60)), "0.1s");
         assert_eq!(took_label(Duration::from_millis(300)), "0.3s");
         assert_eq!(took_label(Duration::from_millis(1140)), "1.1s");
         assert_eq!(took_label(Duration::from_millis(12_400)), "12s");
         assert_eq!(took_label(Duration::from_secs(100)), "1m 40s");
+    }
+
+    #[test]
+    fn a_call_behind_one_asking_you_waits_on_you_too() {
+        let asking = call(ToolKind::Execute, "$ git push", None, ToolStatus::Pending);
+        let queued = call(ToolKind::Execute, "$ cargo test", None, ToolStatus::Pending);
+        let items: Vec<Item> = [asking, queued].into_iter().map(Item::Tool).collect();
+        let times = [at(0), at(1)];
+        let steps = steps_of(&items, &times, true, &[ItemId::from("$ git push")]);
+        assert_eq!(steps.iter().map(|step| step.end.clone()).collect::<Vec<_>>(), [End::NeedsYou, End::NeedsYou]);
+        // No timer: it hasn't started.
+        assert_eq!(steps[1].time, None);
+        // Answered, it starts; one in front of the question runs as before.
+        assert_eq!(steps_of(&items, &times, true, &[])[1].end, End::Running);
+        let reversed: Vec<Item> = items.iter().rev().cloned().collect();
+        assert_eq!(steps_of(&reversed, &times, true, &[ItemId::from("$ git push")])[0].end, End::Running);
+    }
+
+    #[test]
+    fn a_log_reads_stopped_only_when_you_stopped_its_turn() {
+        let mut alone = call(ToolKind::Execute, "$ sleep 60", None, ToolStatus::Failed);
+        alone.output = "Interrupted: the user stopped this command while it was running; your turn goes on. It may have done part of its work: check the state before you rely on it or run it again.".into();
+        let mut ran = call(ToolKind::Execute, "$ cargo check", None, ToolStatus::Done);
+        ran.duration = Some(Duration::from_secs(2));
+        let items: Vec<Item> = [alone.clone(), ran].into_iter().map(Item::Tool).collect();
+        let times = [at(0), at(1)];
+        let steps = steps_of(&items, &times, false, &[]);
+        assert_eq!(steps[0].end, End::Stopped, "the call itself still reads stopped");
+        assert_eq!(header(&steps, &items, false, false, Duration::from_secs(7)).0, "Worked 7s");
+        // The turn stopped while a call ran.
+        let mut cut = alone;
+        cut.output = "Interrupted: the user stopped this step while the call was running. It may have done part of its work.".into();
+        let items = [Item::Tool(cut)];
+        let steps = steps_of(&items, &times[..1], false, &[]);
+        assert_eq!(header(&steps, &items, false, false, Duration::from_secs(7)).0, "Stopped after 7s");
     }
 
     #[test]
@@ -1932,11 +2044,19 @@ mod tests {
         several.output = "== src/gutter.rs ==\n 30 | a\nlines 30–88 of 1,204\n\n== Cargo.toml ==\n  1 | [package]\nlines 1–9 of 9".into();
         let lines: Vec<Option<String>> = lines_read(&several).into_iter().map(|(_, lines)| lines).collect();
         assert_eq!(lines, [Some("lines 30–88".to_string()), Some("whole file".to_string())]);
+        // Opened, a read of two files lists them under a line that counts them.
+        let opened = steps_of(&[Item::Tool(several)], &[at(0)], false, &[]).remove(0).opened;
+        assert_eq!(opened, Some(Object::Note("2 files".into())));
         let found = search::found("gutter.rs — 2 matches\n  47 : before\n  48 | refresh_gutter(cx));\n\nwatcher.rs — 1 match\n  27 | refresh_gutter(cx);\n\n3 matches in 2 files · showing 1–3");
         assert_eq!(found.total.as_deref(), Some("3 matches in 2 files"));
         assert_eq!(found.hits.iter().map(|hit| (hit.path.as_str(), hit.line)).collect::<Vec<_>>(), [("gutter.rs", 48), ("watcher.rs", 27)]);
         assert_eq!(search::query("search: \"say \\\"hi\\\"\" in src").as_deref(), Some("\"say \\\"hi\\\"\""));
         assert_eq!(search::query("grep: fn main in src").as_deref(), Some("\"fn main\""));
+        // A hit far into its line shows from its match; one near its start whole.
+        assert_eq!(search::around("        cx.update(|cx| refresh_gutter(cx));", "refresh_gutter"), "…refresh_gutter(cx));");
+        assert_eq!(search::around("fn refresh_gutter(cx: &mut App) {}", "refresh_gutter"), "fn refresh_gutter(cx: &mut App) {}");
+        assert_eq!(search::around("let x = Ünïcode_padding_here; REFRESH_gutter()", "refresh_gutter"), "…REFRESH_gutter()");
+        assert_eq!(search::around("no match in this rather long line", "fn\\s+main"), "no match in this rather long line");
         assert!(!is_intent("search: \"fn main\" in src"));
         assert!(is_intent("Recorded a baseline profile"));
     }
@@ -1947,6 +2067,11 @@ mod tests {
         edit.diff = Some(Diff { path: "src/gutter.rs".into(), old_text: Some("a\nold\nc\n".into()), new_text: "a\nnew\nmore\nc\n".into() });
         let rows: Vec<(bool, String, Option<u32>)> = diff_rows(&edit).into_iter().map(|row| (row.added, row.text, row.line)).collect();
         assert_eq!(rows, [(false, "old".to_string(), None), (true, "new".to_string(), Some(2)), (true, "more".to_string(), Some(3))]);
+        // Shown, the rows lose the indent they share (blank rows don't count).
+        let row = |added: bool, text: &str| DiffRow { added, text: text.into(), line: None };
+        let mut rows = [row(false, "        let a = 1;"), row(true, ""), row(true, "        if b {"), row(true, "            c();")];
+        dedent(&mut rows);
+        assert_eq!(rows.map(|row| row.text), ["let a = 1;", "", "if b {", "    c();"]);
         // Read back: its card's hunks; a file it replaced has none to show,
         // and no counts (not "+0 −0").
         edit.diff = None;
