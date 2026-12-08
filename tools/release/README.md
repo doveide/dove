@@ -100,16 +100,15 @@ its failed jobs, then the tag's run.
 
 **Nothing is published unless every job passes**, the Windows smoke test included: a release
 without its Windows files is not wanted. That test starts the built dove and talks to it (its
-`--version`, the automation pipe, the crash log), so a change to those could pass CI and then
-fail at the tag, where a fix needs a new tag. The workflow's pull-request `paths` therefore list
-those parts of dove along with the build settings: a pull request that touches them runs the
-packaging and the smoke tests before it merges. When a smoke test comes to depend on something
-new, add its path there.
+`--version`, the automation pipe, the crash log), so a change to those can pass CI and still break
+it. Main's run smoke-tests every commit, and a tag publishes only a commit whose run passed: such a
+change fails on main, where the next commit fixes it, not at a tag.
 
-Pull requests that change release tooling, or those paths, build and smoke-test the x86-64
-packages on Ubuntu 22.04 and the Windows packages on Windows Server 2022. The packages are
-workflow artifacts only (`release-linux-x86_64`, `release-windows`), there to download and try
-before a tag; pull requests do not publish releases and are never signed.
+Pull requests that change the packaging (`release.yml`, `tools/release`, `.cargo/config.toml`,
+`crates/dove/build.rs`) build and smoke-test the x86-64 packages on Ubuntu 22.04 and the Windows
+packages on Windows Server 2022. The packages are workflow artifacts only (`release-linux-x86_64`,
+`release-windows`), there to download and try; pull requests do not publish releases and are
+never signed.
 
 ## Secrets
 
