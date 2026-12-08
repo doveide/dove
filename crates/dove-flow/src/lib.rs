@@ -10,6 +10,7 @@
 //! default flow ([`default`]), the templates ([`templates`]) and the files
 //! ([`store`]). No GPUI, no LLM.
 
+pub mod answer;
 pub mod default;
 pub mod diff;
 pub mod gallery;

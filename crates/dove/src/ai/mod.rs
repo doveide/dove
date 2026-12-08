@@ -218,27 +218,36 @@ pub fn init(cx: &mut App) {
 /// Each synced setting's `on_change`. A setting the user never set in dove
 /// leaves the config alone while it holds nothing, or a value the page has
 /// no choice for (`"thinking": "xhigh"`): only a reset writes the default
-/// over a value the page could show. Unchanged values aren't written.
+/// over a value the page could show. Unchanged values aren't written. Once
+/// a model's role or the routing is written, the roles are read again, so
+/// what names them (the suggestion hint's model) follows.
 pub fn sync_agent_config(cx: &mut App) {
     let Some(dir) = dove_agents::native::agent_dir() else { return };
     let values: Vec<(&'static Synced, bool, Option<Value>)> = SYNCED
         .iter()
         .map(|synced| (synced, store::own(synced.id, &Scope::User).is_some(), (synced.to_config)(&store::value(synced.id, None))))
         .collect();
-    cx.background_executor()
-        .spawn(async move {
-            let config = read_config(&dir);
-            for (synced, own, value) in values {
-                let held = pointer(&config, synced.path);
-                if held == value.as_ref() || (!own && held.and_then(synced.from_config).is_none()) {
-                    continue;
-                }
-                if let Err(error) = dove_agent::save_config_value(&dir, synced.path, value) {
-                    log::warn!("writing {} to the agent config: {error:#}", synced.path.join("."));
-                }
+    let write = cx.background_executor().spawn(async move {
+        let config = read_config(&dir);
+        let mut roles_changed = false;
+        for (synced, own, value) in values {
+            let held = pointer(&config, synced.path);
+            if held == value.as_ref() || (!own && held.and_then(synced.from_config).is_none()) {
+                continue;
             }
-        })
-        .detach();
+            match dove_agent::save_config_value(&dir, synced.path, value) {
+                Ok(()) => roles_changed |= matches!(synced.path, ["roles", ..] | ["routing"]),
+                Err(error) => log::warn!("writing {} to the agent config: {error:#}", synced.path.join(".")),
+            }
+        }
+        roles_changed
+    });
+    cx.spawn(async move |cx| {
+        if write.await {
+            cx.update(models::reload_roles);
+        }
+    })
+    .detach();
     tasks::reload_default_permission(cx);
 }
 

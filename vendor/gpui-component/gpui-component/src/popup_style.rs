@@ -16,13 +16,11 @@ use gpui::{
 /// Colours, geometry and motion of popup menus and tooltips.
 #[derive(Clone, Debug)]
 pub struct PopupStyle {
-    // The glass surface shared by menus and tooltips.
-    /// Fill, drawn over the backdrop blur.
+    // The surface shared by menus and tooltips.
+    /// Fill.
     pub background: Hsla,
     /// The 1px hairline around the surface.
     pub border: Hsla,
-    /// Standard deviation of the blur behind the surface; zero draws none.
-    pub backdrop_blur: Pixels,
     /// Drop shadows of the surface.
     pub shadows: Vec<BoxShadow>,
     pub font_family: SharedString,

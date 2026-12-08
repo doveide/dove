@@ -40,11 +40,6 @@ mod shader_compilation {
             "monochrome_sprite",
             "subpixel_sprite",
             "polychrome_sprite",
-            // dove patch (backdrop blur)
-            "kawase_down",
-            "kawase_up",
-            "gaussian",
-            "backdrop",
         ];
 
         let rust_binding_path = format!("{}/shaders_bytes.rs", out_dir);

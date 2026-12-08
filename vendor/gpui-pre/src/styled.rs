@@ -748,16 +748,6 @@ pub trait Styled: Sized {
         self
     }
 
-    /// dove patch (backdrop blur): blurs what is painted behind this element
-    /// inside its rounded bounds, like CSS `backdrop-filter: blur(radius)`.
-    /// The element's translucent background is drawn over the blur. `radius`
-    /// is the gaussian's standard deviation, as in CSS. Implemented by the
-    /// DirectX renderer; other renderers draw the element without the blur.
-    fn backdrop_blur(mut self, radius: impl Into<AbsoluteLength>) -> Self {
-        self.style().backdrop_blur = Some(radius.into());
-        self
-    }
-
     /// Sets the grid columns of this element.
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(GridTemplate {

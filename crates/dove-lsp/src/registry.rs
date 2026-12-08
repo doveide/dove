@@ -86,7 +86,8 @@ pub struct Server {
     /// Files that mark a project root, for files outside the open project.
     #[serde(default)]
     pub root_markers: Vec<String>,
-    /// Pass the folder of the build's `compile_commands.json` (clangd).
+    /// Pass the folder of the build's `compile_commands.json`, else of the
+    /// one [`crate::compile_db`] makes (clangd).
     #[serde(default)]
     pub compile_commands: bool,
     #[serde(default)]

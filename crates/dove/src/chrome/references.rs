@@ -1,5 +1,5 @@
 //! The references popover: every place the language server says a symbol
-//! is used, as a glass list under it (the quick-fix menu's look). The
+//! is used, as a card under it (the quick-fix menu's look). The
 //! same list shows a symbol's implementations or type definitions when
 //! there is more than one to go to.
 //!
@@ -9,6 +9,7 @@
 
 use std::{
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -23,7 +24,7 @@ use gpui_kit::*;
 
 use crate::{
     chrome::floating::{self, Afloat},
-    lsp::Reference,
+    lsp::{LspDocument, Reference, ServerNow},
     motion,
     theme::{Tokens, tokens},
     workspace::Workspace,
@@ -50,6 +51,9 @@ pub struct ReferencesRequest {
     /// The project folder, for showing paths relative to it.
     pub root: PathBuf,
     pub workspace: WeakEntity<Workspace>,
+    /// The file's language server, to say when it is still indexing: its
+    /// answer then misses places in the files it hasn't read yet.
+    pub server: Option<Rc<LspDocument>>,
 }
 
 pub enum ReferencesEvent {
@@ -72,6 +76,9 @@ pub struct ReferencesPopover {
     /// The symbol, for the header.
     symbol: SharedString,
     load: Load,
+    server: Option<Rc<LspDocument>>,
+    /// Under the list: the server was still indexing when it answered.
+    note: Option<SharedString>,
     highlight: usize,
     scroll: ScrollHandle,
     /// Window coordinates of the popover's top left.
@@ -110,6 +117,7 @@ impl ReferencesPopover {
                     Ok(references) => Load::Loaded(references),
                     Err(err) => Load::Failed(crate::lsp::error_text(&err).into()),
                 };
+                this.note = this.server.as_ref().and_then(|server| server.server_now(cx)).as_ref().and_then(indexing_note).map(Into::into);
                 this.highlight = 0;
                 cx.notify();
             });
@@ -124,6 +132,8 @@ impl ReferencesPopover {
             workspace: request.workspace,
             symbol: word.into(),
             load: Load::Loading,
+            server: request.server,
+            note: None,
             highlight: 0,
             scroll: ScrollHandle::new(),
             anchor,
@@ -317,7 +327,6 @@ impl Render for ReferencesPopover {
             .p(px(6.))
             .gap(px(1.))
             .rounded(t.radius_popover)
-            .backdrop_blur(t.popover_blur)
             .bg(t.popover_bg)
             .border_1()
             .border_color(t.glass_border)
@@ -329,6 +338,17 @@ impl Render for ReferencesPopover {
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.dismiss(true, cx)))
             .child(header)
             .child(body)
+            .when_some(self.note.clone(), |popover, note| {
+                popover.child(
+                    div()
+                        .w_full()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(note),
+                )
+            })
             .with_animation("references-in", Animation::new(fade), |popover, t| popover.opacity(t))
     }
 }
@@ -345,8 +365,54 @@ fn message(text: impl Into<SharedString>, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+/// What the popover says under the list while `server` still reads the
+/// project ("clangd is still indexing (40/117 34%)…"), else nothing.
+fn indexing_note(server: &ServerNow) -> Option<String> {
+    if server.loading {
+        return Some(format!("{} is still loading the project: places may be missing", server.name));
+    }
+    let work = server.work.iter().find(|work| work.to_lowercase().contains("index"))?;
+    // "indexing: 40/117 34%" (title, message, percentage) or "indexing 34%".
+    let detail = work.split_once(": ").or_else(|| work.split_once(' ')).map(|(_, detail)| detail.trim());
+    Some(match detail.filter(|detail| !detail.is_empty()) {
+        Some(detail) => format!("{} is still indexing ({detail}): places may be missing", server.name),
+        None => format!("{} is still indexing: places may be missing", server.name),
+    })
+}
+
 /// The popover anchored where it belongs, above the pane's content.
 pub fn overlay(popover: &Entity<ReferencesPopover>, cx: &App) -> impl IntoElement + use<> {
     let list = popover.read(cx);
     floating::layer(&list.afloat, list.anchor(), popover.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::ServerStatus;
+    // `super::*` brings in `gpui::test` (through `gpui_kit::*`); these are plain tests.
+    use std::prelude::rust_2024::test;
+
+    fn server(work: &[&str], loading: bool) -> ServerNow {
+        ServerNow { name: "clangd", status: ServerStatus::Running, work: work.iter().map(|work| (*work).to_owned()).collect(), loading }
+    }
+
+    #[test]
+    fn the_note_says_how_far_indexing_got() {
+        assert_eq!(
+            indexing_note(&server(&["indexing: 40/117 34%"], false)).as_deref(),
+            Some("clangd is still indexing (40/117 34%): places may be missing")
+        );
+        assert_eq!(indexing_note(&server(&["Indexing"], false)).as_deref(), Some("clangd is still indexing: places may be missing"));
+        assert_eq!(
+            indexing_note(&server(&[], true)).as_deref(),
+            Some("clangd is still loading the project: places may be missing")
+        );
+    }
+
+    #[test]
+    fn other_work_makes_no_note() {
+        assert_eq!(indexing_note(&server(&[], false)), None);
+        assert_eq!(indexing_note(&server(&["cargo check 50%"], false)), None);
+    }
 }

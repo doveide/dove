@@ -851,10 +851,11 @@ A reference of what dove does, block by block. The [README](../README.md) has th
     file type icons, which agent touched a file, and the motion, pace, panes overview and
     graphics settings.
   - **Editor:** tab size and spaces (a project's `.editorconfig` wins), close brackets, wrap long
-    lines, line numbers (on, relative, off), minimap (drag it to scroll), indent guides, spaces
-    and tabs (never, in selections, always), change markers and how often they refresh, format
-    when saving, suggestions (as you type, AI suggestions and their wait), and Languages (each
-    language's server with Install and Update, and showing problems when a build fails).
+    lines, line numbers (on, relative, off), minimap (the code shrunk down in its syntax colours;
+    drag it to scroll), indent guides, spaces and tabs (never, in selections, always), change
+    markers and how often they refresh, format when saving, suggestions (as you type, AI
+    suggestions and their wait), and Languages (each language's server with Install and Update,
+    and showing problems when a build fails).
   - **Terminal:** shell (the shells found on this PC), where new terminals start, extra
     environment variables (also given to agents' commands), font, cursor, lines to keep, copy
     when selecting, Ctrl+click opens links, ask before closing a terminal that is still running a
@@ -1006,7 +1007,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   selection (Go to definition, type definition and implementation, code actions, Rename
   symbol and Format document only when a language server provides them).
 - **Language servers** (`crates/dove-lsp`) — for C/C++ (clangd, given the build's
-  `compile_commands.json` folder, with clang-tidy), Rust (rust-analyzer), Go (gopls),
+  `compile_commands.json` folder, else one dove makes from the project's sources and its
+  Visual Studio projects, so References and the index span the whole project; with
+  clang-tidy), Rust (rust-analyzer), Go (gopls),
   TypeScript/JavaScript (typescript-language-server), Python (pyright, else pylsp), JSON,
   CSS/SCSS/LESS and HTML (the vscode-langservers-extracted servers), YAML
   (yaml-language-server), TOML (taplo), Markdown (marksman), Shell (bash-language-server),
@@ -1445,8 +1448,7 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   has an Image/Source toggle. Nothing draws at rest; a GIF plays only while it is shown.
 - **Themes and motion** — Dark (neutral grey, default) and Light (white panes on a pale grey
   window, deeper hues for text and icons, the vivid hues for tints and marks), or Match the
-  system; an accent colour; Glass, Clear or Solid window material (Solid only on Windows 10, where a blurred
-  window lags behind the mouse while it is dragged); every state change animates with springs
+  system; an accent colour; every state change animates with springs
   and eases scaled by the Pace setting (Calm / Balanced / Fast). The taskbar icon follows the
   Windows light/dark theme.
 - **Desktop dock** (Windows, and Linux under X11; not macOS, whose windows can't take the
@@ -1619,7 +1621,7 @@ and keys that belong to the terminal or to Vim's Ctrl+W. The palette and the men
 - Keyboard on the canvas: Tab goes through the selected node's pins (Shift+Tab back; with no node selected Tab moves on to the next control), C on a focused pin lists the inputs already there that take it ("Connect pseudocode to…"), Enter opens details, arrows move the node, Del deletes; a bar at the bottom shows these keys while a pin has focus.
 - Try it runs the flow as it is on screen, including a Build with AI change you haven't kept, and never posts to Slack or other destinations (it says what it would post).
 - The right panel shows the selection. An agent: its model and effort, instructions, what it gets (each input, Add an input, the task's conversation, project files), whom it can ask, its tools and what it returns. A check: its model and question. Inside a team, or with a team selected: how it works, its members, what members get, its limits (questions to members, spend per run), and Save as a team you can reuse. Nothing selected: the models the flow runs on with what each costs a run, and who can ask whom.
-- Build with AI: say what the flow should do or what to change (select nodes first to talk about them). A model makes the change, it shows on the canvas dashed purple, and the answer lists what changed and what a run costs more or less. Keep saves it, and Undo puts the flow back.
+- Build with AI: say what the flow should do or what to change (select nodes first to talk about them). A model makes the change, it shows on the canvas dashed purple, and the answer lists what changed and what a run costs more or less. Keep saves it, and Undo puts the flow back. The model is told the models you have and your MCP servers with their tools, so it picks from those instead of guessing; a model written by its name ("Opus 5.5") is taken as that model. When its flow doesn't read, or uses a model or MCP server you don't have, or breaks a rule, it's asked to fix it (twice at most). If it still can't, the answer says why ("Its flow didn't read: ‘Coder’ has no role."), or puts the flow on the canvas with what's still to fix.
 - Try it runs the flow on a sample request in a copy of your project (a git worktree), with each node's state live on the canvas. The left panel lists each node with its time and cost, what the try has cost so far, and earlier tries. Select a node to see what it got, whom it asked and what it's doing, then what it handed in as soon as it hands it in. Stop ends the try. When it's done, keep its changes (applied to your project) or throw them away.
 - In a narrow window the panels become drawers: a rail on the left opens Build with AI, Nodes or Flow over the canvas, and a selection's details slide in from the right.
 

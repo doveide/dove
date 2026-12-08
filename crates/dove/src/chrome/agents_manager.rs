@@ -1329,7 +1329,6 @@ impl Render for AgentsManager {
             .w(px(width))
             .h(px(height))
             .rounded(t.radius_sheet)
-            .backdrop_blur(t.sheet_blur)
             .bg(t.sheet_bg)
             .border_1()
             .border_color(t.glass_border)
@@ -1392,10 +1391,6 @@ impl Render for AgentsManager {
                     .id("agents-manager-scrim")
                     .absolute()
                     .inset_0()
-                    // Blurs the workspace; fades with the overlay, so a
-                    // closed sheet (opacity 0) draws no blur. The design's
-                    // `blur(4px)` (none for the Solid material).
-                    .backdrop_blur(t.scrim_blur.min(px(4.)))
                     .bg(t.scrim)
                     .when(open, |scrim| {
                         scrim.occlude().on_mouse_down(

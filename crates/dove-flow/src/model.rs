@@ -440,6 +440,22 @@ pub enum Builtin {
     Web,
 }
 
+impl Builtin {
+    pub const ALL: [Builtin; 6] = [Builtin::Terminal, Builtin::EditFiles, Builtin::Debugger, Builtin::Browser, Builtin::Computer, Builtin::Web];
+
+    /// What it gives an agent, in a few words (Build with AI's model reads them).
+    pub fn gives(self) -> &'static str {
+        match self {
+            Builtin::Terminal => "a terminal: bash, services, builds",
+            Builtin::EditFiles => "writing and editing the project's files",
+            Builtin::Debugger => "dove's debugger",
+            Builtin::Browser => "a web browser it drives",
+            Builtin::Computer => "the computer's screen, mouse and keys",
+            Builtin::Web => "web search and fetching pages",
+        }
+    }
+}
+
 /// Which MCP servers an agent gets: `"all"` (every server, including ones
 /// added later) or per server.
 #[derive(Clone, Debug, PartialEq)]

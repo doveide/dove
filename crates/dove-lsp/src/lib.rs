@@ -24,8 +24,11 @@
 //!
 //! No UI and no editor types here: positions are converted with
 //! [`PositionEncoding`], paths with [`path_to_uri`] / [`uri_to_path`].
+//! [`compile_db`] makes clangd a compilation database for a C/C++ project
+//! that has none.
 
 mod client;
+pub mod compile_db;
 pub mod install;
 pub mod locate;
 mod position;

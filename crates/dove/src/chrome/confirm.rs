@@ -445,7 +445,6 @@ impl Render for ConfirmLayer {
             .pb(px(16.))
             .gap(px(6.))
             .rounded(px(RADIUS))
-            .backdrop_blur(t.popover_blur)
             .bg(glass)
             .border_1()
             .border_color(t.glass_border)

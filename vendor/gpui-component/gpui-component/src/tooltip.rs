@@ -111,7 +111,7 @@ impl Render for Tooltip {
             }
         };
 
-        // dove patch (popup style): a small glass card, its keys as one mono label.
+        // dove patch (popup style): a small card, its keys as one mono label.
         if let Some(style) = PopupStyle::global(cx) {
             return div()
                 .child(
@@ -123,7 +123,6 @@ impl Render for Tooltip {
                         .px(style.tooltip_padding_x)
                         .py(style.tooltip_padding_y)
                         .rounded(style.tooltip_radius)
-                        .backdrop_blur(style.backdrop_blur)
                         .bg(style.tooltip_background)
                         .border_1()
                         .border_color(style.tooltip_border)

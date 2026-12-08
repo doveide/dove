@@ -49,12 +49,14 @@ pub fn caps(text: &'static str, t: &Tokens) -> Div {
     div().text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_muted).child(text)
 }
 
-/// The select button: a value and a chevron (25 tall).
+/// The select button: a value and a chevron (25 tall). Narrower than its
+/// value (the inspector's Model row beside the effort), the value ends
+/// in "…".
 pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Option<AnyElement>, t: &Tokens) -> Stateful<Div> {
     let hover = t.veil(0x17);
     h_flex()
         .id(id)
-        .flex_none()
+        .min_w_0()
         .h(px(25.))
         .pl(px(10.))
         .pr(px(8.))
@@ -65,9 +67,9 @@ pub fn select(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Op
         .border_color(t.veil(0x1a))
         .cursor_pointer()
         .hover(move |style| style.bg(hover))
-        .children(icon)
-        .child(div().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(label.into()))
-        .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_secondary))
+        .children(icon.map(|icon| h_flex().flex_none().child(icon)))
+        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(label.into()))
+        .child(div().flex_none().child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_secondary)))
 }
 
 /// The outline button (23 tall, 12px words).

@@ -190,9 +190,9 @@ trash = { version = "5.2", default-features = false, features = ["chrono", "free
 gpui-base = { path = "vendor/gpui-component/gpui-base" }
 gpui-component = { path = "vendor/gpui-component/gpui-component" }
 
-# gpui-pre and gpui-pre-windows 0.3.12 patched with backdrop blur (see
-# vendor/README.md). Everything depending on gpui-pre, gpui-kit and
-# gpui-component included, builds against these copies.
+# gpui-pre and gpui-pre-windows 0.3.12 with dove's patches (see
+# vendor/README.md and vendor/shadow-clip.patch). Everything depending on
+# gpui-pre, gpui-kit and gpui-component included, builds against these copies.
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
