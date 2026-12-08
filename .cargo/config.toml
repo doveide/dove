@@ -9,6 +9,13 @@ RUST_MIN_STACK = "268435456"
 # instead (ignored by compilers other than MSVC's).
 CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
 CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+# whisper.cpp for any CPU of the target architecture, not just the build
+# machine's: ggml's default (GGML_NATIVE=ON) compiles with -march=native /
+# -mcpu=native, so a binary built on a newer CPU can crash with an illegal
+# instruction on an older one, and Linux arm64 with GCC fails to build at
+# all. whisper-rs-sys passes GGML_* variables to its CMake. Set
+# GGML_NATIVE=ON in your environment to tune a build for your own machine.
+GGML_NATIVE = "OFF"
 
 # dove.exe ships alone, in the installer and in the zip (tools/release):
 # link the C runtime and the C++ standard library statically, so it starts
