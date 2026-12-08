@@ -10,8 +10,6 @@ tools/release/bundle-mac.sh        # target/macos: dove.app, .dmg, .zip, .dSYM.z
 `macos/dove.entitlements`, an icon made from `assets/brand/app-icon-macos-1024.png`), signs it and
 packs the downloads. Without `MACOS_SIGNING_IDENTITY` the signature is ad-hoc; with it the app is
 signed with the hardened runtime, notarized and stapled (see the script's header for the variables).
-To pack an existing build without rebuilding, pass `--binary path/to/dove`; its `dove.dSYM` must be
-beside it (`CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed`).
 
 ## Linux
 
@@ -72,31 +70,24 @@ the `metadata.json`. To set it up for releases:
    publisher, and create a Public Trust certificate profile.
 2. Register an app in Microsoft Entra ID, create a client secret for it, and give it the
    **Artifact Signing Certificate Profile Signer** role on the certificate profile.
-3. Add the six `AZURE_*` secrets below. The next tag's Windows signing job then fetches the
-   signing client, signs, and fails if signing fails. Only that job sees the secrets, and only
-   its two steps that sign; it builds nothing.
+3. Add the six `AZURE_*` secrets below. The next tag's Windows job then fetches the signing
+   client, signs, and fails if signing fails. Only the two steps that sign see the secrets,
+   after the build.
 
 ## Cutting a release
 
 1. Set `version` in the workspace `Cargo.toml` and run `cargo check`, so `Cargo.lock` carries the
-   new version too (every build here uses `--locked`). Commit both and merge them into main.
-2. Tag that commit of main: `git tag v0.2.0 <commit> && git push origin v0.2.0`.
+   new version too (every build here uses `--locked`). Commit both.
+2. `git tag v0.2.0 && git push origin v0.2.0`.
 
-Every push to main runs the [release workflow](../../.github/workflows/release.yml): it builds on
-macOS (Apple Silicon), Ubuntu 22.04 (x86-64), Ubuntu 24.04 (ARM64) and Windows Server 2022 (x64),
-smoke-tests the unsigned Windows setup, and keeps what a tag needs as artifacts for 90 days. A tag
-builds nothing: it checks itself against the workspace version, waits for main's run of its commit
-(which may still be going), signs the macOS app and the Windows exe, uninstaller and setup made
-from that run's builds, smoke-tests the signed setup, and publishes all packages and their
-checksums in one GitHub Release: the macOS `.dmg`, `.zip` and `.dSYM.zip`, the Linux tarballs and
-AppImages as main built them, and the Windows setup, `.zip` and `.pdb.zip`. For a stable tag, it
-also writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
+The [release workflow](../../.github/workflows/release.yml) checks the tag against the workspace
+version, builds on macOS (Apple Silicon), Ubuntu 22.04 (x86-64), Ubuntu 24.04 (ARM64) and Windows
+Server 2022 (x64), then publishes all packages and their checksums in one GitHub Release: the
+macOS `.dmg`, `.zip` and `.dSYM.zip`, the Linux tarballs and AppImages, and the Windows setup,
+`.zip` and `.pdb.zip`. For a stable tag, it also
+writes `Casks/dove.rb` (from `homebrew-cask.sh`) to
 [doveide/homebrew-tap](https://github.com/doveide/homebrew-tap). A tag with a `-` (`v0.2.0-beta.1`)
 is a pre-release and leaves the cask alone.
-
-A tag on a commit main's workflow never built, or whose artifacts have expired, fails with that
-error; tag a commit of main that has a Release run. When main's run of the commit failed, re-run
-its failed jobs, then the tag's run.
 
 **Nothing is published unless every job passes**, the Windows smoke test included: a release
 without its Windows files is not wanted. That test starts the built dove and talks to it (its

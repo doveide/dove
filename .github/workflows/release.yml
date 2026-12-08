@@ -1,16 +1,12 @@
-# Every push to main builds dove's packages, unsigned, and keeps them as artifacts: the Linux
-# tarballs and AppImages as they are published, macOS dove and dove.dSYM, and Windows dove.exe
-# and dove.pdb once the setup made from them has passed the smoke test. A tag vX.Y.Z (matching the
-# workspace version) on such a commit publishes it: the tag's run waits for main's run of that
-# commit, signs the macOS app and the Windows setup made from its artifacts, smoke-tests the signed
-# setup and publishes, with no build of its own (#185). Pull requests that touch the release
-# tooling, or what its smoke tests depend on, build and smoke-test the Linux x86-64 and the Windows
-# packages; they publish nothing. Secrets and the signing setup: tools/release/README.md.
+# Push a tag vX.Y.Z (matching the workspace version) to publish dove for Apple
+# Silicon, Linux and Windows x64. Pull requests that touch the release tooling,
+# or what its smoke tests depend on, build and smoke-test the Linux x86-64 and
+# the Windows packages; they publish nothing. Secrets and the signing setup:
+# tools/release/README.md.
 name: Release
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   pull_request:
     paths:
@@ -38,10 +34,9 @@ on:
 permissions:
   contents: read
 
-# A newer push to a pull request supersedes its run. Every run on main finishes, one per commit:
-# a tag publishes what main's run of its commit built.
+# A newer push to a pull request supersedes its run; a tag's run always finishes.
 concurrency:
-  group: release-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: release-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -65,13 +60,18 @@ jobs:
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
 
-  # ── Builds: main and pull requests ──────────────────────────────────────────────────────────
-
   macos:
-    name: macOS arm64, unsigned
-    if: github.event_name == 'push' && github.ref_type == 'branch'
+    if: github.event_name == 'push'
     needs: version
     runs-on: macos-15
+    outputs:
+      signing: ${{ steps.bundle.outputs.signing }}
+    env:
+      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
     steps:
       - uses: actions/checkout@v4
 
@@ -80,23 +80,46 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
-      # Packed and signed ad-hoc like a tag's, so a change that breaks packing fails here.
-      - name: Build and bundle
-        run: tools/release/bundle-mac.sh
+      - name: Import the Developer ID certificate and notary key
+        if: env.MACOS_CERTIFICATE != ''
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$MACOS_CERTIFICATE" | base64 --decode >"$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::no Developer ID Application identity in MACOS_CERTIFICATE"
+            exit 1
+          fi
+          echo "$APPLE_NOTARY_KEY" | base64 --decode >"$RUNNER_TEMP/notary.p8"
+          echo "MACOS_SIGNING_IDENTITY=$identity" >>"$GITHUB_ENV"
+          echo "APPLE_NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >>"$GITHUB_ENV"
 
-      # A tar, because an artifact drops dove's executable bit.
-      - name: Keep dove and dove.dSYM for the tag
-        run: tar -cf "$RUNNER_TEMP/dove-macos.tar" -C target/release dove dove.dSYM
+      - name: Build and bundle
+        id: bundle
+        run: |
+          tools/release/bundle-mac.sh
+          signing=ad-hoc
+          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then signing=notarized; fi
+          echo "signing=$signing" >>"$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: build-macos
-          path: ${{ runner.temp }}/dove-macos.tar
+          name: release-macos
+          path: |
+            target/macos/dove-*.dmg
+            target/macos/dove-*.zip
           if-no-files-found: error
 
   linux:
     name: Linux ${{ matrix.arch }}
-    if: github.ref_type != 'tag'
     needs: version
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04' }}
     env:
@@ -138,19 +161,23 @@ jobs:
             target/linux/dove-*-linux-${{ matrix.arch }}.AppImage
           compression-level: 0
           if-no-files-found: error
-          # A pull request's packages are kept a week; main's, the repository's default (0),
-          # because a tag publishes them.
+          # A pull request's packages are kept a week; a tag's, the repository's default (0).
           retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
 
   windows:
     name: Windows x64
-    if: github.ref_type != 'tag'
     needs: version
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      # Only a tag signs, and only with the secrets set. The secrets themselves go
+      # to the two steps that need them, after the build.
+      SIGNING: ${{ github.event_name == 'push' && secrets.AZURE_CLIENT_ID != '' }}
     steps:
       - uses: actions/checkout@v4
 
+      # rustup, which the runner image has, rather than an action: this job holds
+      # the signing secrets, so it runs no third-party code at a moving tag.
       - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -161,185 +188,6 @@ jobs:
           # whisper.cpp for any x64 CPU (#59), as bundle-windows.ps1 builds it.
           GGML_NATIVE: "OFF"
         run: cargo build --release --locked -p dove
-
-      - name: Pack the setup and the zips
-        run: tools/release/bundle-windows.ps1 -Binary target/release/dove.exe
-
-      - name: Smoke-test them - install, upgrade, uninstall
-        # It takes about a minute. Every wait in it has its own limit; this one is for
-        # the machine: a stuck step ends with its log instead of holding the job.
-        timeout-minutes: 15
-        run: tools/release/windows/smoke-test.ps1
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-windows
-          path: |
-            target/windows/dove-*-x64-setup.exe
-            target/windows/dove-*-x64.zip
-            target/windows/dove-*-x64.pdb.zip
-          compression-level: 0
-          if-no-files-found: error
-          # Unsigned packages to try: a pull request's are kept a week, main's the default (0).
-          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
-
-      # What a tag signs and packs again; kept only once its unsigned setup passed the smoke test.
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push'
-        with:
-          name: build-windows
-          path: |
-            target/release/dove.exe
-            target/release/dove.pdb
-          if-no-files-found: error
-
-  # ── A tag: sign and publish what main built ─────────────────────────────────────────────────
-
-  main-run:
-    name: Main's build of the tagged commit
-    if: github.ref_type == 'tag'
-    needs: version
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    permissions:
-      actions: read
-    outputs:
-      run: ${{ steps.find.outputs.run }}
-    steps:
-      - name: Find main's Release run of this commit and wait for it
-        id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          # A tag pushed together with its commit starts alongside main's run: give that time to show.
-          for _ in $(seq 30); do
-            run="$(gh run list --workflow release.yml --branch main --event push --commit "$GITHUB_SHA" \
-              --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
-            [[ -n "$run" ]] && break
-            sleep 10
-          done
-          if [[ -z "$run" ]]; then
-            echo "::error::main has no Release run of $GITHUB_SHA. A tag publishes what main built: tag a commit of main."
-            exit 1
-          fi
-          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-          echo "Main's run of $GITHUB_SHA: $url"
-          if ! gh run watch "$run" --interval 30 --exit-status >/dev/null; then
-            echo "::error::main's Release run of $GITHUB_SHA failed ($url). Re-run its failed jobs (gh run rerun $run --failed), then this run."
-            exit 1
-          fi
-          kept="$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" --jq '[.artifacts[] | select(.expired | not) | .name]')"
-          for name in build-macos build-windows release-linux-x86_64 release-linux-aarch64; do
-            if ! jq -e --arg name "$name" 'index($name)' <<<"$kept" >/dev/null; then
-              echo "::error::main's run $url no longer has $name (artifacts expire after 90 days). Tag a newer commit of main."
-              exit 1
-            fi
-          done
-          echo "run=$run" >>"$GITHUB_OUTPUT"
-
-  sign-macos:
-    name: macOS arm64, signed
-    needs: [version, main-run]
-    runs-on: macos-15
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      signing: ${{ steps.bundle.outputs.signing }}
-    env:
-      MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
-      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
-      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-      APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-    steps:
-      - uses: actions/checkout@v4
-
-      # bundle-mac.sh reads the version with cargo.
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-macos
-          run-id: ${{ needs.main-run.outputs.run }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}
-
-      - name: Unpack main's dove and dove.dSYM
-        run: |
-          mkdir -p target/release
-          tar -xf "$RUNNER_TEMP/dove-macos.tar" -C target/release
-
-      - name: Import the Developer ID certificate and notary key
-        if: env.MACOS_CERTIFICATE != ''
-        run: |
-          keychain="$RUNNER_TEMP/signing.keychain-db"
-          password="$(uuidgen)"
-          security create-keychain -p "$password" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$password" "$keychain"
-          echo "$MACOS_CERTIFICATE" | base64 --decode >"$RUNNER_TEMP/certificate.p12"
-          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/certificate.p12"
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          identity="$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | head -1 | tr -d '"')"
-          if [[ -z "$identity" ]]; then
-            echo "::error::no Developer ID Application identity in MACOS_CERTIFICATE"
-            exit 1
-          fi
-          echo "$APPLE_NOTARY_KEY" | base64 --decode >"$RUNNER_TEMP/notary.p8"
-          echo "MACOS_SIGNING_IDENTITY=$identity" >>"$GITHUB_ENV"
-          echo "APPLE_NOTARY_KEY_PATH=$RUNNER_TEMP/notary.p8" >>"$GITHUB_ENV"
-
-      - name: Bundle and sign
-        id: bundle
-        run: |
-          tools/release/bundle-mac.sh --binary target/release/dove
-          signing=ad-hoc
-          if [[ -n "${MACOS_SIGNING_IDENTITY:-}" ]]; then signing=notarized; fi
-          echo "signing=$signing" >>"$GITHUB_OUTPUT"
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: release-macos
-          path: |
-            target/macos/dove-*.dmg
-            target/macos/dove-*.zip
-          if-no-files-found: error
-
-  sign-windows:
-    name: Windows x64, signed
-    needs: [version, main-run]
-    runs-on: windows-2022
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: read
-    env:
-      # Signs only with the secrets set. The secrets themselves go to the two steps that need them.
-      SIGNING: ${{ secrets.AZURE_CLIENT_ID != '' }}
-    steps:
-      - uses: actions/checkout@v4
-
-      # rustup, which the runner image has, rather than an action: this job holds the signing
-      # secrets, so it runs no third-party code at a moving tag. bundle-windows.ps1 checks the
-      # toolchain and reads the version with cargo.
-      - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-windows
-          run-id: ${{ needs.main-run.outputs.run }}
-          github-token: ${{ github.token }}
-          path: target/release
 
       - name: Fetch the Azure Trusted Signing client
         if: env.SIGNING == 'true'
@@ -374,29 +222,21 @@ jobs:
             target/windows/dove-*-x64.pdb.zip
           compression-level: 0
           if-no-files-found: error
+          # A pull request's packages are kept a week; a tag's, the repository's default (0).
+          retention-days: ${{ github.event_name == 'pull_request' && 7 || 0 }}
 
   publish:
-    needs: [version, main-run, sign-macos, sign-windows]
+    if: github.event_name == 'push'
+    needs: [version, macos, linux, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      actions: read
     env:
       VERSION: ${{ needs.version.outputs.version }}
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
-      # The Linux packages as main built them; they are not signed.
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: release-linux-*
-          run-id: ${{ needs.main-run.outputs.run }}
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: release-assets
-
-      # The signed macOS and Windows packages of this run.
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -419,7 +259,7 @@ jobs:
         # Stable releases only; a pre-release stays off `brew install`.
         if: env.HOMEBREW_TAP_TOKEN != '' && !contains(env.VERSION, '-')
         env:
-          SIGNING: ${{ needs.sign-macos.outputs.signing }}
+          SIGNING: ${{ needs.macos.outputs.signing }}
         run: |
           sha256="$(sha256sum "release-assets/dove-$VERSION-arm64.dmg" | cut -d' ' -f1)"
           tap="$RUNNER_TEMP/homebrew-tap"

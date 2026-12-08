@@ -4,9 +4,6 @@
 #   dove-<version>-arm64.zip        the bare app (ditto, keeps the signature)
 #   dove-<version>-arm64.dSYM.zip   debug symbols, for symbolicating crash logs
 #
-# To pack an existing build without rebuilding, pass --binary path/to/dove; its dove.dSYM
-# must be beside it (the release workflow signs main's build this way).
-#
 # Signing:
 #   MACOS_SIGNING_IDENTITY unset  ad-hoc signature (Gatekeeper asks users to approve it)
 #   MACOS_SIGNING_IDENTITY set    Developer ID signature with the hardened runtime,
@@ -14,13 +11,6 @@
 #                                 (.p8), APPLE_NOTARY_KEY_ID and APPLE_NOTARY_ISSUER_ID,
 #                                 and the identity's certificate in a keychain.
 set -euo pipefail
-
-binary=""
-case "$#:${1:-}" in
-    0:) ;;
-    2:--binary) binary="$(realpath "$2")" ;;
-    *) echo "usage: $0 [--binary PATH]" >&2; exit 2 ;;
-esac
 
 cd "$(dirname "$0")/../.."
 
@@ -45,24 +35,16 @@ name="dove-$version-arm64"
 out="target/macos"
 app="$out/dove.app"
 
-if [[ -z "$binary" ]]; then
-    echo "Building dove $version"
-    # whisper.cpp (CMake) and the Rust code target the same macOS as LSMinimumSystemVersion.
-    export MACOSX_DEPLOYMENT_TARGET=11.0
-    # Packed: rustc runs dsymutil before stripping, leaving target/release/dove.dSYM.
-    CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed cargo build --release --locked -p dove
-    binary="$PWD/target/release/dove"
-fi
-dsym="$binary.dSYM"
-if [[ ! -d "$dsym" ]]; then
-    echo "No dove.dSYM beside $binary; build with CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed" >&2
-    exit 1
-fi
+echo "Building dove $version"
+# whisper.cpp (CMake) and the Rust code target the same macOS as LSMinimumSystemVersion.
+export MACOSX_DEPLOYMENT_TARGET=11.0
+# Packed: rustc runs dsymutil before stripping, leaving target/release/dove.dSYM.
+CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed cargo build --release --locked -p dove
 
 echo "Assembling $app"
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$binary" "$app/Contents/MacOS/dove"
+cp target/release/dove "$app/Contents/MacOS/dove"
 sed "s/@VERSION@/$version/g" tools/release/macos/Info.plist >"$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
@@ -109,7 +91,7 @@ if [[ -n "$identity" ]]; then
 fi
 
 ditto -c -k --keepParent "$app" "$out/$name.zip"
-ditto -c -k --keepParent "$dsym" "$out/$name.dSYM.zip"
+ditto -c -k --keepParent target/release/dove.dSYM "$out/$name.dSYM.zip"
 
 (cd "$out" && shasum -a 256 "$name.dmg" "$name.zip" "$name.dSYM.zip" >SHA256SUMS)
 echo "Done:"
