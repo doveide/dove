@@ -20,6 +20,7 @@ on:
     paths:
       - '.github/workflows/release.yml'
       - 'tools/release/**'
+      - 'tools/ci/date-by-cache.sh'
       - '.cargo/config.toml'
       - 'crates/dove/build.rs'
 
@@ -68,6 +69,23 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
+      # Main's cache (#186): the dependencies, the vendored GPUI crates and those of dove's crates
+      # that didn't change. rust-cache keeps workspace members (cache-workspace-crates) and crates
+      # outside the root it is given, and drops every other path crate. vendor/ is excluded from the
+      # workspace, so the root given is crates/dove: vendor/ is then outside it and kept, and target/
+      # is the same directory. Only main saves; a pull request restores main's. Pinned to a commit,
+      # because what it restores ends up in the packages a tag signs.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-release
+          workspaces: crates/dove -> ../../target
+          cache-workspace-crates: true
+          cache-directories: ~/.dove-ci-cache
+
+      - name: Date files by what the cache was built from
+        run: tools/ci/date-by-cache.sh
+
       # Packed and signed ad-hoc like a tag's, so a change that breaks packing fails here.
       - name: Build and bundle
         run: tools/release/bundle-mac.sh
@@ -108,6 +126,18 @@ jobs:
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libvulkan-dev \
             binutils imagemagick desktop-file-utils appstream curl
 
+      # Main's cache, as in the macOS job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-release
+          workspaces: crates/dove -> ../../target
+          cache-workspace-crates: true
+          cache-directories: ~/.dove-ci-cache
+
+      - name: Date files by what the cache was built from
+        run: tools/ci/date-by-cache.sh
+
       - name: Build the tarball and AppImage
         run: |
           tools/release/bundle-linux.sh
@@ -143,6 +173,19 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+
+      # Main's cache, as in the macOS job.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-release
+          workspaces: crates/dove -> ../../target
+          cache-workspace-crates: true
+          cache-directories: ~/.dove-ci-cache
+
+      - name: Date files by what the cache was built from
+        shell: bash
+        run: tools/ci/date-by-cache.sh
 
       - name: Build dove.exe
         env:
