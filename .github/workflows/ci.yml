@@ -32,7 +32,9 @@ jobs:
           - { name: Windows arm64, os: windows-11-arm }
           - { name: Linux x64, os: ubuntu-24.04 }
           - { name: Linux arm64, os: ubuntu-24.04-arm }
-          - { name: macOS x64, os: macos-15-intel }
+          # Built for x86-64 on Apple Silicon and tested under Rosetta 2: about twice as fast
+          # as an Intel runner (#177).
+          - { name: macOS x64, os: macos-15, target: x86_64-apple-darwin }
           - { name: macOS arm64, os: macos-15 }
     steps:
       - uses: actions/checkout@v5
@@ -40,6 +42,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      # Cargo reads the target from CARGO_BUILD_TARGET. Set before rust-cache, whose key hashes
+      # CARGO_* variables, so this job's cache stays apart from macOS arm64's.
+      - name: Target ${{ matrix.target }}
+        if: matrix.target
+        shell: bash
+        run: |
+          rustup target add "${{ matrix.target }}"
+          echo "CARGO_BUILD_TARGET=${{ matrix.target }}" >> "$GITHUB_ENV"
+
+      - name: Rosetta 2
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: arch -x86_64 /usr/bin/true || sudo softwareupdate --install-rosetta --agree-to-license
 
       # ggml (whisper.cpp, for voice) refuses MSVC on ARM: build it with clang-cl through Ninja. clang-cl
       # finds Visual Studio and the SDK itself; -EHsc because it doesn't get MSVC's default exception flag.
