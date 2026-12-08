@@ -35,8 +35,9 @@ tools/release/bundle-appimage.sh target/linux/dove-0.1.0-linux-x86_64.tar.gz  # 
 
 The script downloads and verifies the AppImage builder and runtime, then writes
 `dove-<version>-linux-<arch>.AppImage` next to the tarball. The tarball remains the source of the
-matching `dove.debug` symbols. See [Install on Linux](../../README.md#install-on-linux) for
-launch and desktop integration instructions.
+matching `dove.debug` symbols. Users install the tarball with `install.sh` at the repository root
+(see [Install on Linux](../../README.md#install-on-linux)), which reads its name and layout:
+`bin/dove`, `bin/dove.debug` and `share/`. A change to either needs a change to the script.
 
 ## Windows
 
