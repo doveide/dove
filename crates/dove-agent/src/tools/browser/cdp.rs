@@ -104,9 +104,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Cdp {
-    pub fn connect(port: u16, path: &str) -> Result<Self, String> {
-        let (mut reader, writer) = ws::connect(port, path, Duration::from_secs(10))
-            .map_err(|error| format!("Cannot connect to the browser's DevTools: {error}"))?;
+    /// Connect within `timeout`, the WebSocket handshake included.
+    pub fn connect(port: u16, path: &str, timeout: Duration) -> std::io::Result<Self> {
+        let (mut reader, writer) = ws::connect(port, path, timeout)?;
         let inner = Arc::new(Inner {
             writer: Mutex::new(writer),
             next_id: AtomicU64::new(1),
@@ -117,10 +117,7 @@ impl Cdp {
             observer: Mutex::new(None),
         });
         let shared = inner.clone();
-        thread::Builder::new()
-            .name("dove-browser-devtools".into())
-            .spawn(move || shared.read_loop(&mut reader))
-            .map_err(|error| format!("Cannot start the DevTools reader: {error}"))?;
+        thread::Builder::new().name("dove-browser-devtools".into()).spawn(move || shared.read_loop(&mut reader))?;
         Ok(Self { inner })
     }
 

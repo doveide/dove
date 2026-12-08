@@ -3,7 +3,7 @@
 //! spawns live in one process tree that dies with the tool.
 
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -27,7 +27,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const VIEWPORT: (u32, u32) = (1280, 800);
 
 /// No first-run UI, sync, extensions or background traffic: a clean,
-/// quiet browser that only loads what the agent asks for.
+/// quiet browser that only loads what the agent asks for. Without
+/// TcpPortRandomizationWin: on Windows 11 a connection from a randomized
+/// local port fails now and then with ERR_NO_BUFFER_SPACE, so a local dev
+/// server's page or script would read as failed (crbug.com/572515601).
 const FLAGS: &[&str] = &[
     "--remote-debugging-port=0",
     "--no-first-run",
@@ -38,7 +41,7 @@ const FLAGS: &[&str] = &[
     "--disable-background-networking",
     "--disable-component-update",
     "--disable-client-side-phishing-detection",
-    "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
+    "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,TcpPortRandomizationWin",
     "--disable-popup-blocking",
     "--metrics-recording-only",
     "--password-store=basic",
@@ -309,7 +312,16 @@ fn start(exe: &Path, profile: PathBuf, headed: bool, abort: &AbortSignal) -> Res
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let cdp = Cdp::connect(port, &path)?;
+    // Answering on the endpoint is part of the start: a busy machine can
+    // take a while after the port file is written.
+    let left = START_TIMEOUT.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+    let cdp = Cdp::connect(port, &path, left).map_err(|error| match error.kind() {
+        // The handshake's read ran out of time: `WouldBlock` on Unix.
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            format!("{} did not answer on its DevTools endpoint within {}s.", exe.display(), START_TIMEOUT.as_secs())
+        }
+        _ => format!("Cannot connect to the browser's DevTools: {error}"),
+    })?;
     let version = cdp.call("Browser.getVersion", json!({}), None, CALL_TIMEOUT, abort)?;
     cdp.call("Target.setDiscoverTargets", json!({ "discover": true }), None, CALL_TIMEOUT, abort)?;
     let targets = cdp.call("Target.getTargets", json!({}), None, CALL_TIMEOUT, abort)?;
