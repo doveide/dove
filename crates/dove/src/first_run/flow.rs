@@ -1,7 +1,8 @@
 //! The first run's steps and how it ends, as a plain state machine the view
 //! drives (no GPUI here, so it is tested on its own).
 //!
-//! The page shows five numbered steps at once. Each starts as a proposal
+//! The page shows five numbered steps at once (six on macOS, with
+//! Permissions). Each starts as a proposal
 //! (what dove found, or the default); answering it (picking a theme,
 //! signing Flock in, installing a language) confirms it and its number
 //! turns into a check. The actions row at the bottom chooses how the run
@@ -18,10 +19,12 @@ pub enum Step {
     Theme,
     Pace,
     Keys,
+    /// macOS only, so it comes last and the others keep their numbers.
+    Permissions,
 }
 
 impl Step {
-    pub const ALL: [Step; 5] = [Step::Agents, Step::Languages, Step::Theme, Step::Pace, Step::Keys];
+    pub const ALL: [Step; 6] = [Step::Agents, Step::Languages, Step::Theme, Step::Pace, Step::Keys, Step::Permissions];
 
     /// The number its badge shows, from 1.
     pub fn number(self) -> usize {
@@ -158,7 +161,7 @@ mod tests {
     fn steps_start_unconfirmed_and_confirm_one_at_a_time() {
         let mut flow = Flow::new();
         assert!(Step::ALL.iter().all(|step| !flow.is_confirmed(*step)));
-        assert_eq!(Step::ALL.map(Step::number), [1, 2, 3, 4, 5]);
+        assert_eq!(Step::ALL.map(Step::number), [1, 2, 3, 4, 5, 6]);
         flow.confirm(Step::Theme);
         flow.confirm(Step::Theme);
         assert!(flow.is_confirmed(Step::Theme));
@@ -166,6 +169,9 @@ mod tests {
         assert_eq!(flow.confirmed_count(), 1);
         flow.confirm(Step::Keys);
         assert_eq!(flow.confirmed_count(), 2);
+        flow.confirm(Step::Permissions);
+        assert!(flow.is_confirmed(Step::Permissions));
+        assert_eq!(flow.confirmed_count(), 3);
     }
 
     #[test]

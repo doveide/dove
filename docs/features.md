@@ -854,8 +854,9 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   MCP servers other tools have that Flock lacks, added to it in one click), the languages (compilers and
   tools found; a missing one installs with winget
   or npm), the theme (Dusk, Ivory or matching Windows), the pace and the keys (Dove, VS Code,
-  JetBrains, or Vim's window keys). Then open a folder, clone a repository or connect to a
-  host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
+  JetBrains, or Vim's window keys), and on macOS the permissions dove may use (each with its
+  status and its Allow or Open Settings button, as in Settings → Permissions). Then open a
+  folder, clone a repository or connect to a host (the host switcher); VS Code's theme, scrolling, caret and keys import in one click. Every choice
   is saved as it is made, and the keys can be changed later in Settings (Navigation, Keys);
   settings from before the first run existed count as done.
 - **Files** (the explorer) — lazy tree of the folder with git colours and status dots, fuzzy

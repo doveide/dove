@@ -7,7 +7,10 @@ use std::time::Duration;
 use gpui_kit::component::v_flex;
 use gpui_kit::*;
 
-use super::{Permissions, view::row};
+use super::{
+    Permissions,
+    view::{Layout, row},
+};
 use crate::{motion, theme::tokens};
 
 const ROW_IN: Duration = Duration::from_millis(200);
@@ -48,7 +51,7 @@ impl Render for PermissionsPage {
                 statuses
                     .iter()
                     .enumerate()
-                    .map(|(ix, (permission, status))| row(*permission, *status, ix == last, &t)),
+                    .map(|(ix, (permission, status))| row(*permission, *status, Layout::Page, ix == last, &t)),
             );
         let delay = motion::stagger(0, cx);
         let total = (delay + motion::duration(ROW_IN, cx)).max(Duration::from_millis(1));

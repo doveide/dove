@@ -39,10 +39,13 @@ mod platform {
     pub async fn ask(_: Permission) {}
 }
 
+use std::collections::HashSet;
+
 use gpui_kit::*;
 
 pub use model::{Permission, Status};
 pub use page::PermissionsPage;
+pub use view::{Layout, row};
 
 use model::{Action, Row};
 
@@ -64,6 +67,8 @@ pub struct Permissions {
     refreshing: Option<Task<()>>,
     /// macOS's prompt, while it is up.
     asking: Option<Task<()>>,
+    /// The permissions whose button was clicked since launch.
+    acted: HashSet<Permission>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -78,6 +83,7 @@ impl Permissions {
                 bundle_id: platform::bundle_id(),
                 refreshing: None,
                 asking: None,
+                acted: HashSet::new(),
                 _subscriptions: Vec::new(),
             };
             permissions.refresh(cx);
@@ -108,6 +114,12 @@ impl Permissions {
     /// Every listed permission and its status, in the rows' order.
     pub fn statuses(&self) -> &[(Permission, Status)] {
         &self.statuses
+    }
+
+    /// Whether the first run's Permissions step is answered
+    /// ([`model::answered`]).
+    pub fn answered(&self) -> bool {
+        model::answered(&self.statuses, &self.acted)
     }
 
     fn status_of(&self, permission: Permission) -> Status {
@@ -152,17 +164,22 @@ impl Permissions {
         let Some(permissions) = Self::global(cx) else {
             return;
         };
-        permissions.update(cx, |permissions, cx| match Row::new(permission, permissions.status_of(permission)).action {
-            Some(Action::Ask) => {
-                permissions.asking = Some(cx.spawn(async move |this, cx| {
-                    platform::ask(permission).await;
-                    let _ = this.update(cx, |this, cx| this.refresh(cx));
-                }));
+        permissions.update(cx, |permissions, cx| {
+            match Row::new(permission, permissions.status_of(permission)).action {
+                Some(Action::Ask) => {
+                    permissions.asking = Some(cx.spawn(async move |this, cx| {
+                        platform::ask(permission).await;
+                        let _ = this.update(cx, |this, cx| this.refresh(cx));
+                    }));
+                }
+                Some(Action::OpenSettings) => {
+                    crate::automation::open_url(&permission.settings_url(permissions.bundle_id.as_deref()), cx);
+                }
+                None => return,
             }
-            Some(Action::OpenSettings) => {
-                crate::automation::open_url(&permission.settings_url(permissions.bundle_id.as_deref()), cx);
+            if permissions.acted.insert(permission) {
+                cx.notify();
             }
-            None => {}
         });
     }
 }

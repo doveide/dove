@@ -20,8 +20,17 @@ const BUTTON_TEXT: f32 = 12.5;
 const BUTTON_ICON: f32 = 13.;
 const BUTTON_RADIUS: f32 = 8.;
 
+/// How a row is laid out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Settings › Permissions: the title over the reason and the note.
+    Page,
+    /// The first run: the title and the reason on one line.
+    Compact,
+}
+
 /// `permission`'s row at `status`; `last` has no rule under it.
-pub fn row(permission: Permission, status: Status, last: bool, t: &Tokens) -> AnyElement {
+pub fn row(permission: Permission, status: Status, layout: Layout, last: bool, t: &Tokens) -> AnyElement {
     let shown = Row::new(permission, status);
     let title = h_flex()
         .flex_none()
@@ -35,18 +44,30 @@ pub fn row(permission: Permission, status: Status, last: bool, t: &Tokens) -> An
         )
         .when(permission.optional(), |title| title.child(optional_tag(t)));
     let reason = div().text_size(t.row_size).line_height(px(18.)).text_color(t.text_muted);
-    let text = v_flex()
-        .flex_1()
-        .min_w_0()
-        .gap(px(3.))
-        .child(title)
-        .child(reason.child(permission.reason()))
-        .children(shown.note.map(|note| div().text_size(t.chip_size).text_color(t.text_secondary).child(note)));
+    let text = match layout {
+        Layout::Page => v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.))
+            .child(title)
+            .child(reason.child(permission.reason()))
+            .children(shown.note.map(|note| div().text_size(t.chip_size).text_color(t.text_secondary).child(note))),
+        Layout::Compact => h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(10.))
+            .child(title)
+            .child(reason.min_w_0().truncate().child(permission.reason())),
+    };
+    let (pad_x, pad_y) = match layout {
+        Layout::Page => (16., 12.),
+        Layout::Compact => (0., 7.),
+    };
     h_flex()
         .w_full()
         .gap(px(20.))
-        .py(px(12.))
-        .px(px(16.))
+        .py(px(pad_y))
+        .px(px(pad_x))
         .items_center()
         .when(!last, |row| row.border_b_1().border_color(t.border))
         .child(text)

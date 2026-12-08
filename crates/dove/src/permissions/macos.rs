@@ -133,17 +133,33 @@ fn microphone() -> Status {
     }
 }
 
-/// Full Disk Access has no API: whether the user's TCC database, which
-/// only an app with it may open, opens for reading. Nothing is read.
+/// Full Disk Access has no API: whether files only an app with it may open
+/// open for reading. Nothing is read. Not every Mac has every file (the
+/// per-user TCC database is gone on recent macOS, Safari may never have
+/// run), so several are tried: one that opens means on, one that is
+/// refused with none opening means off, and none found means unknown.
 fn full_disk_access() -> Status {
-    let Some(home) = std::env::var_os("HOME") else { return Status::Unknown };
-    let database = PathBuf::from(home).join("Library/Application Support/com.apple.TCC/TCC.db");
-    match File::open(database) {
-        Ok(_) => Status::Granted,
-        // EPERM and EACCES; not switched on can't be told from switched off.
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => Status::NotAsked,
-        Err(_) => Status::Unknown,
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut files = vec![PathBuf::from("/Library/Application Support/com.apple.TCC/TCC.db")];
+    let mut folders = Vec::new();
+    if let Some(home) = home {
+        files.push(home.join("Library/Safari/Bookmarks.plist"));
+        folders.push(home.join("Library/Containers/com.apple.stocks"));
     }
+    let opened = files
+        .iter()
+        .map(|file| File::open(file).map(drop))
+        .chain(folders.iter().map(|folder| std::fs::read_dir(folder).map(drop)));
+    let mut refused = false;
+    for result in opened {
+        match result {
+            Ok(()) => return Status::Granted,
+            // EPERM and EACCES; not switched on can't be told from switched off.
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => refused = true,
+            Err(_) => {}
+        }
+    }
+    if refused { Status::NotAsked } else { Status::Unknown }
 }
 
 /// A permission macOS answers with yes or no: no can't be told from never

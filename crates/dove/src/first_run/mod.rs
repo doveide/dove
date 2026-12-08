@@ -1,7 +1,8 @@
 //! The first run: "Welcome to Dove" (design frame 17555,
 //! `design/dove-first-run-ivory.png`).
 //!
-//! One card over the window, five numbered steps and the ways in:
+//! One card over the window, five numbered steps (six on macOS) and the
+//! ways in:
 //!
 //! 1. **Agents**: Flock, dove's agent, with where it stands. A click signs
 //!    it in to a provider, in place; the user-wide MCP servers other tools
@@ -10,6 +11,9 @@
 //!    installs in a console.
 //! 3. **Theme**: Dusk, Ivory or the system's, applied as it is picked.
 //! 4. **Pace** and 5. **Keys**: motion speed and the shortcut preset.
+//! 6. **Permissions** (macOS): what dove may use, each with its status and
+//!    the button that asks for it ([`crate::permissions`]). Answered once
+//!    the ones dove needs are on, or every row was clicked.
 //!
 //! Then Open a folder, Clone a repository or Connect to a host, or Import
 //! VS Code settings. Every choice is saved to `settings.json` the moment it
@@ -60,6 +64,7 @@ use crate::{
     chrome::agent_stack::flock_logo,
     motion,
     panes::{file_icon, home_relative},
+    permissions::{self, Permissions},
     settings::{Pace, Settings},
     settings_sheet::{
         SettingsPage,
@@ -255,7 +260,7 @@ impl FirstRun {
         let url_field =
             cx.new(|cx| InputState::new(window, cx).placeholder("Repository URL, e.g. https://github.com/owner/repo.git"));
         let store = AgentStore::global(cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&store, |this, _, event: &AgentStoreEvent, cx| {
                 if matches!(event, AgentStoreEvent::Changed) && this.visibility == Visibility::Open {
                     this.rebuild_card(cx);
@@ -275,6 +280,14 @@ impl FirstRun {
                 _ => {}
             }),
         ];
+        if let Some(permissions) = Permissions::global(cx) {
+            subscriptions.push(cx.observe(&permissions, |this, _, cx| {
+                if this.visibility == Visibility::Open {
+                    this.check_permissions(cx);
+                    cx.notify();
+                }
+            }));
+        }
         Self {
             focus_handle: cx.focus_handle(),
             visibility: Visibility::Hidden,
@@ -321,6 +334,8 @@ impl FirstRun {
         self.restore_pending = false;
         self.close_task = None;
         self.flow = Flow::new();
+        self.check_permissions(cx);
+        Permissions::refresh_global(cx);
         self.settings = Settings::load();
         self.share_note = None;
         self.lang_error = None;
@@ -805,7 +820,25 @@ impl FirstRun {
         }
     }
 
+    /// Confirm Permissions once it is answered ([`Permissions::answered`]).
+    fn check_permissions(&mut self, cx: &App) {
+        if Permissions::global(cx).is_some_and(|permissions| permissions.read(cx).answered()) {
+            self.flow.confirm(Step::Permissions);
+        }
+    }
+
     // Drawing.
+
+    /// The Permissions step's rows, one line each; none off macOS.
+    fn render_permissions(&self, t: &Tokens, cx: &App) -> Option<Div> {
+        let statuses = Permissions::global(cx)?.read(cx).statuses().to_vec();
+        let last = statuses.len().checked_sub(1)?;
+        let rows = statuses
+            .iter()
+            .enumerate()
+            .map(|(ix, (permission, status))| permissions::row(*permission, *status, permissions::Layout::Compact, ix == last, t));
+        Some(v_flex().w_full().children(rows))
+    }
 
     /// `element` fading and lifting in as the `index`th section of the card.
     fn enter(&self, element: impl IntoElement, index: usize, cx: &App) -> AnyElement {
@@ -1507,6 +1540,16 @@ impl Render for FirstRun {
             cx,
         );
         let keys = self.step(Step::Keys, "Keys", Some("Start from shortcuts you know.".into()), h_flex().child(keys), &t, cx);
+        let permissions = self.render_permissions(&t, cx).map(|rows| {
+            self.step(
+                Step::Permissions,
+                "Permissions",
+                Some("macOS asks before dove may use these. Change them later in Settings › Permissions.".into()),
+                rows,
+                &t,
+                cx,
+            )
+        });
 
         // The steps scroll when they don't fit (an open sign-in strip, a
         // short window); the header and the ways in stay put.
@@ -1527,6 +1570,7 @@ impl Render for FirstRun {
                 3,
                 cx,
             ))
+            .when_some(permissions, |steps, permissions| steps.child(self.enter(permissions, 4, cx)))
             .overflow_y_scrollbar();
         let body = div()
             .relative()
@@ -1556,7 +1600,7 @@ impl Render for FirstRun {
             .when(open, |card| card.occlude())
             .child(self.render_header(&t, cx))
             .child(body)
-            .child(self.enter(self.render_actions(&t, cx), 4, cx));
+            .child(self.enter(self.render_actions(&t, cx), 5, cx));
 
         let (rise, rise_from, spring) = if open {
             (px(0.), px(RISE_FROM), motion::spring_pop())

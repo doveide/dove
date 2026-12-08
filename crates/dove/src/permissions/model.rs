@@ -2,6 +2,8 @@
 //! plain data (no GPUI and no system calls here, so it is tested on every
 //! OS).
 
+use std::collections::HashSet;
+
 /// A system permission a feature of dove needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Permission {
@@ -203,9 +205,42 @@ impl Row {
     }
 }
 
+/// Whether the first run's Permissions step is answered: every listed
+/// permission dove needs (not the optional ones) is on, or every row is on
+/// or had its button clicked (`acted`). Never with nothing listed.
+pub fn answered(statuses: &[(Permission, Status)], acted: &HashSet<Permission>) -> bool {
+    let granted = |status: Status| status == Status::Granted;
+    !statuses.is_empty()
+        && (statuses.iter().all(|(permission, status)| permission.optional() || granted(*status))
+            || statuses.iter().all(|(permission, status)| granted(*status) || acted.contains(permission)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_run_step_is_answered_once_each_row_is_on_or_clicked() {
+        let listed = |statuses: [Status; 4]| -> Vec<(Permission, Status)> {
+            [Permission::Notifications, Permission::Microphone, Permission::FullDiskAccess, Permission::DeveloperTools]
+                .into_iter()
+                .zip(statuses)
+                .collect()
+        };
+        let none = HashSet::new();
+        // Nothing listed (off macOS): never answered.
+        assert!(!answered(&[], &none));
+        // The two dove needs are on; the optional ones don't count.
+        let needed_on = listed([Status::Granted, Status::Granted, Status::NotAsked, Status::Unknown]);
+        assert!(answered(&needed_on, &none));
+        let mic_off = listed([Status::Granted, Status::Denied, Status::NotAsked, Status::Unknown]);
+        assert!(!answered(&mic_off, &none));
+        // Or every row without a check had its button clicked.
+        let some = HashSet::from([Permission::Microphone, Permission::FullDiskAccess]);
+        assert!(!answered(&mic_off, &some));
+        let all = HashSet::from([Permission::Microphone, Permission::FullDiskAccess, Permission::DeveloperTools]);
+        assert!(answered(&mic_off, &all));
+    }
 
     #[test]
     fn a_promptable_permission_asks_until_macos_has_an_answer() {
