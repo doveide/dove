@@ -1,22 +1,31 @@
 # Vendored crates
 
-## gpui-pre, gpui-pre-windows: backdrop blur
+## gpui-pre, gpui-pre-windows: drop shadows outside their element
 
 `gpui-pre/` and `gpui-pre-windows/` are `gpui-pre` and `gpui-pre-windows`
 0.3.12 from crates.io (snapshots of zed@d2a4fb6; Apache-2.0, see each crate's
-`LICENSE-APACHE`), patched with **backdrop blur** and **drop shadows clipped to
-outside their element**. The workspace `Cargo.toml` points `[patch.crates-io]`
-at these copies, so everything that depends on `gpui-pre` (dove, gpui-kit,
-gpui-component) builds against them. `vendor/` is excluded from the
-workspace, so they are not members.
+`LICENSE-APACHE`), patched with the changes this file describes. The
+workspace `Cargo.toml` points `[patch.crates-io]` at these copies, so
+everything that depends on `gpui-pre` (dove, gpui-kit, gpui-component) builds
+against them. `vendor/` is excluded from the workspace, so they are not
+members.
 
 Every change is marked with a `dove patch` comment (`grep -rn "dove patch"`).
-`backdrop-blur.patch` is the whole diff against the crates.io sources.
+
+Drop shadows (`box_shadow` without `inset`) are clipped to outside their
+element, as in CSS, so a glow or focus ring around a translucent element does
+not show through its fill: `shadow_fragment` in
+`gpui-pre-windows/src/shaders.hlsl` fades a drop shadow out inside the
+element's rounded rect. DirectX only; Metal and wgpu still draw the shadow
+under the element. `shadow-clip.patch` is this change as a diff against the
+crates.io sources.
 
 ### Attribution
 
-The blur is ported from **sonorahq/gpui** (https://github.com/sonorahq/gpui,
-commit 6f271bf), Sonora's fork of GPUI, licensed Apache-2.0. Its NOTICE:
+The shadow clip is taken from **sonorahq/gpui**
+(https://github.com/sonorahq/gpui, commit 6f271bf, `shadow_fragment` in
+`crates/gpui_windows/src/shaders.hlsl`), Sonora's fork of GPUI, licensed
+Apache-2.0. Its NOTICE:
 
 > Copyright 2022 - 2025 Zed Industries, Inc.
 >
@@ -34,144 +43,6 @@ commit 6f271bf), Sonora's fork of GPUI, licensed Apache-2.0. Its NOTICE:
 > (https://github.com/zed-industries/zed). Sonora contributors have modified
 > the files since the fork.
 
-Taken from it, with header comments in each file:
-
-- `gpui-pre/src/scene.rs`: `GAUSSIAN_SIGMA`, `GAUSSIAN_REACH`,
-  `KAWASE_LEVELS`, `KAWASE_SPREAD`, `BlurPasses`, `Kawase` (how a radius
-  becomes passes: a full-resolution separable gaussian up to 4 device px,
-  else a dual Kawase blur of 2 to 6 down passes, one up pass and a bilinear
-  stretch, calibrated by measurement to spread like the gaussian), unchanged.
-- `gpui-pre-windows/src/shaders.hlsl`: the `kawase_down`, `kawase_up` and
-  `gaussian` kernels (same taps and weights), and the drop-shadow clip in
-  `shadow_fragment`.
-- `gpui-pre-windows/src/directx_renderer/backdrop_blur.rs`: targets created
-  on first use and released after 2 s unused; `GPUI_FILTERS=0` turns blurs
-  off (sonorahq/gpui has that switch in its Metal renderer).
-
-Not taken: their `Styled::blur` / `layer_scale` / `layer_translate` layers,
-squircle corners (`corner_smoothing`), and how their DirectX renderer reaches
-the frame. Theirs draws every frame that has a backdrop offscreen and blits it
-to the swap chain at the end (an extra full-size target, plus a full-frame
-copy per frame), and blurs each batch of backdrops once with the widest
-radius over the union of their bounds. Here the swap chain buffers are
-created shader-readable, so a frame without blurs is drawn exactly as before,
-and each blur run reads only the regions it needs, per radius.
-
-### API
-
-```rust
-div()
-    .rounded(px(16.))
-    .bg(hsla(0., 0., 1., 0.12)) // translucent, drawn over the blur
-    .backdrop_blur(px(30.))     // like CSS `backdrop-filter: blur(30px)`
-```
-
-`Styled::backdrop_blur(radius)` (any `AbsoluteLength`) sets
-`Style::backdrop_blur`. When the element paints, its rounded rect (corner
-radii included, clipped by the content mask) takes what was painted before
-it in the frame, blurs it with standard deviation `radius` (as CSS does), and
-puts the result under the element's shadows, background, children and
-border. The element's opacity fades the blur too. Lower level,
-`Window::paint_backdrop_blur(bounds, corner_radii, radius)` inserts the scene
-primitive `BackdropBlur { order, radius, bounds, content_mask, corner_radii,
-opacity }` (sonorahq/gpui calls it `Backdrop` with `blur` for `radius`).
-
-Only the DirectX renderer (Windows) draws it. Renderers that call
-`Scene::batches()` (Metal, wgpu) never receive the primitive and draw the
-element unblurred; their code is unchanged and still compiles, because
-`PrimitiveBatch` keeps its variants. A renderer opts in by iterating
-`Scene::batches_with_backdrop_blurs()`, which yields
-`RenderStep::Batch(PrimitiveBatch)` and `RenderStep::BackdropBlurs(range)` in
-paint order.
-
-Drop shadows (`box_shadow` without `inset`) are now clipped to outside their
-element, as in CSS, so a glow or focus ring around a translucent element
-does not show through its fill. DirectX only; Metal and wgpu still draw the
-shadow under the element.
-
-### What changed
-
-`gpui-pre`:
-
-- `src/scene.rs`: `BackdropBlur`, `Scene::backdrop_blurs`, `RenderStep`,
-  `Scene::batches_with_backdrop_blurs`, and the ported `BlurPasses`/`Kawase`.
-  A blur is ordered against everything within three radii of it (what it
-  samples), and a run of blurs with nothing between them comes out as one
-  step. `batches()` is built with no blurs, so its output is as before.
-- `src/style.rs`: `Style::backdrop_blur`; `Style::paint` paints the blur
-  first, before the drop shadows.
-- `src/styled.rs`: `Styled::backdrop_blur`.
-- `src/window.rs`: `Window::paint_backdrop_blur`.
-
-`gpui-pre-windows`:
-
-- `src/directx_renderer/backdrop_blur.rs` (new): the blur renderer.
-- `src/directx_renderer.rs`: swap chain buffers get
-  `DXGI_USAGE_SHADER_INPUT`; the render loop uses
-  `batches_with_backdrop_blurs`; the blur renderer is created by the first
-  blur, releases idle targets every frame, drops its targets on resize and
-  is dropped on device loss; four shader modules.
-- `src/shaders.hlsl`: the blur shaders (appended at the end) and the
-  drop-shadow clip.
-- `build.rs`: compiles the four modules in release builds.
-
-### How the DirectX renderer draws it
-
-A run of blurs (blurs painted with nothing between them) interrupts the
-frame between two primitive batches:
-
-1. Each blur's region (bounds clipped to the content mask, plus the kernel's
-   reach, at most three radii, aligned to the deepest Kawase level) is read
-   straight from the back buffer by the first pass. Only when the regions of
-   two blurs of one run overlap are they first copied to the path
-   intermediate texture (unused between path batches) and read from there,
-   so both see the backdrop as it was.
-2. The passes of `BlurPasses::for_sigma(radius)` run over that region only:
-   two full-size gaussian passes, or Kawase down passes into 1/2 ... 1/64
-   size targets and one up pass. Taps are clamped to the texels the level
-   before holds.
-3. The result is drawn straight into the render target with one bilinear
-   sample per pixel, instanced per blur, clipped to the rounded rect with the
-   quad shader's SDF and antialiasing and to the content mask.
-   Dual-source blending lerps the target toward the blur by the coverage, so
-   transparent windows keep their alpha (sonorahq/gpui does the same mix as
-   two draws).
-
-Blurs with the same passes whose regions overlap enough are blurred once over
-their union.
-
-`GPUI_BACKDROP_BLUR_TIMING=1` times each run with D3D11 timestamp queries
-and prints median, p90, max and mean to stderr every 120 runs.
-
-### Cost
-
-GPU time of one blur run, D3D11 timestamp queries, NVIDIA RTX A3000 Laptop,
-blur demo at 3200x2000 device px (250 % scale), median of 120 frames:
-
-| What is blurred                                    | GPU time |
-| -------------------------------------------------- | -------: |
-| 900x56 px bar, radius 30 px (75 device px)         | 0.05 ms  |
-| 520x340 px panel, radius 30 px                     | 0.07 ms  |
-| that panel plus a 360x72 px pill at 12 px          | 0.09 ms  |
-| 1100x520 px panel (3.6 Mpx), radius 30 px          | 0.16 ms  |
-| 1100x520 px panel, radius 1.5 px (gaussian path)   | 0.50 ms  |
-
-The gaussian path (radii up to 4 device px) works at full resolution, so it
-costs more than a wide blur on large areas.
-
-### Demo
-
-```
-cargo run --release --example blur_demo
-GPUI_BACKDROP_BLUR_TIMING=1 cargo run --release --example blur_demo -- --no-pill
-```
-
-`crates/dove/examples/blur_demo.rs`: moving coloured stripes and text under
-a draggable glass panel and a pill. Keys: `b` toggles the blur, up/down
-change the radius, `[`/`]` resize the panel, `a` pauses the animation.
-Options: `--radius <px>`, `--panel <w>x<h>`, `--no-pill`, `--still`,
-`--maximized`.
-
 ### Updating GPUI
 
 1. Copy the new `gpui-pre-X` and `gpui-pre-windows-X` from
@@ -179,10 +50,13 @@ Options: `--radius <px>`, `--panel <w>x<h>`, `--no-pill`, `--still`,
    `gpui-pre-windows/` (delete `.cargo-ok`), and bump the versions in the
    workspace `Cargo.toml` together with gpui-kit.
 2. From the repository root: `git apply --directory=vendor
-   vendor/backdrop-blur.patch`, or by hand where it no longer applies (the
-   hunks are small and commented).
-3. Regenerate `backdrop-blur.patch` (instructions at its top) and build the
-   demo.
+   vendor/shadow-clip.patch`, or by hand where it no longer applies (one
+   small, commented hunk).
+3. Put back every other `dove patch` change: `git diff -- vendor/gpui-pre
+   vendor/gpui-pre-windows` shows what the copy dropped, and the sections
+   below describe each change. Files dove added (`damage.rs`,
+   `scroll_motion.rs`, ...) are not in the crates and stay as they are.
+4. Regenerate `shadow-clip.patch` (instructions at its top) and build dove.
 
 ## gpui-pre: eased mouse-wheel scrolling
 
@@ -209,13 +83,13 @@ A redraw marks every view up to the window's root dirty. A tool card's 12px spin
 
 ## gpui-component: popup style (menus and tooltips)
 
-- `gpui-component/src/popup_style.rs` (new, `gpui_component::popup_style::PopupStyle`): a global the host installs (`PopupStyle::install`, dove does it in `theme::apply`) with the look of drawn popup menus and tooltips: glass fill, hairline, backdrop blur, shadows, row geometry, colours, the mono shortcut label, the entrance and highlight springs, and `draw_native_menus`. Unset, everything below keeps the stock look.
-- `menu/popup_menu.rs`: with a style, `PopupMenu` renders through `render_styled`/`render_styled_item` (so dropdown, tab and context menus all do): a blurred card (radius, padding), 30px rows at radius 8 with a 15px icon slot, nowrap labels (ending in "…" when wider than the menu's widest), the shortcut as one mono label (its parts resolved once per item into `key_chips`, joined with spaces), section labels, inset hairline separators, a spring-eased highlight for the hovered or selected row, disabled rows at reduced opacity, and a spring entrance (fade, 6px drop, widening from 94% of the width it measured on its first frame, `natural_width`). `rebuild` resets that state. The hover handler and the submenu layer are factored out (`hover_listener`, `render_submenu_layer`) and shared with the stock path; `render_key_binding` looks bindings up through `find_key_binding`.
+- `gpui-component/src/popup_style.rs` (new, `gpui_component::popup_style::PopupStyle`): a global the host installs (`PopupStyle::install`, dove does it in `theme::apply`) with the look of drawn popup menus and tooltips: fill, hairline, shadows, row geometry, colours, the mono shortcut label, the entrance and highlight springs, and `draw_native_menus`. Unset, everything below keeps the stock look.
+- `menu/popup_menu.rs`: with a style, `PopupMenu` renders through `render_styled`/`render_styled_item` (so dropdown, tab and context menus all do): a card (radius, padding), 30px rows at radius 8 with a 15px icon slot, nowrap labels (ending in "…" when wider than the menu's widest), the shortcut as one mono label (its parts resolved once per item into `key_chips`, joined with spaces), section labels, inset hairline separators, a spring-eased highlight for the hovered or selected row, disabled rows at reduced opacity, and a spring entrance (fade, 6px drop, widening from 94% of the width it measured on its first frame, `natural_width`). `rebuild` resets that state. The hover handler and the submenu layer are factored out (`hover_listener`, `render_submenu_layer`) and shared with the stock path; `render_key_binding` looks bindings up through `find_key_binding`.
 - `menu/menu_item.rs`: `MenuItemElement::bare()` skips its own hover, selected and disabled colours.
 - `kbd.rs`: `Kbd::parts` returns a keystroke's modifiers and key one per entry; `Kbd::format` joins them (same output as before).
 - `native_menu/mod.rs`, `native_menu/fallback.rs`: with `draw_native_menus`, `NativeMenu::show` draws the menu with the fallback `PopupMenu` overlay on every platform instead of the OS menu, and the focused input keeps its selection drawn while the menu has focus (`set_selection_focus`). The fallback's `dead_code` allowances are gone (it is reachable everywhere now).
 - `input/input.rs`: the default input context menu lists Go to Definition and Show Code Actions only when a language server provides them, and gives every item a Lucide icon (`gpui_kit_assets::IconName`).
-- `tooltip.rs`: with a style, `Tooltip` is a small glass card (radius, 5×9 padding, 12px text, hairline, shadow, its keys as one mono label, a margin that is the gap to its anchor) and `render_tooltip` uses its fade-and-rise duration and distance. `ManagedTooltipExt` is public, so the host can give any stateful element the trigger-anchored tooltip with `TooltipDefaults`' delay and grace-period switching (`.managed_tooltip(...)`).
+- `tooltip.rs`: with a style, `Tooltip` is a small card (radius, 5×9 padding, 12px text, hairline, shadow, its keys as one mono label, a margin that is the gap to its anchor) and `render_tooltip` uses its fade-and-rise duration and distance. `ManagedTooltipExt` is public, so the host can give any stateful element the trigger-anchored tooltip with `TooltipDefaults`' delay and grace-period switching (`.managed_tooltip(...)`).
 - `gpui-base/src/tooltip.rs`: `TooltipOverlay` keeps the view it built for the shown request (`view`) instead of building a new one on every frame of the enter animation.
 
 All marked `// dove patch (popup style)` (or `// dove patch` in `gpui-base/src/tooltip.rs`).
@@ -256,6 +130,13 @@ dove's file panes feed it the build's problems (`panes/problems.rs`, `EditorProb
 - `gpui-component/src/highlighter/input_adapter.rs`: the tree-sitter highlighter answers it from its tree: the innermost function, method or type definition around the offset (C, C++, Rust, Go, TypeScript/JavaScript, Python node kinds), qualified by the enclosing types (`Queue::submit`; `.` outside C, C++ and Rust), or the enclosing namespaces/modules when there is neither. The last answer is cached by offset, tree root and text length.
 
 dove's file pane breadcrumb shows it as `{} Name`. Marked `// dove patch (breadcrumb symbols)`.
+
+## gpui-base, gpui-component: minimap
+
+- `gpui-component/gpui-base/src/input/editor/highlighting.rs`: `InputHighlighter::revision()` (default `None`); `input/editor/mod.rs`: `EditorState::syntax_revision()` and `EditorState::syntax_styles(range)` (the highlighter's styles through the editor's own style resolver, as the editor paints them before semantic tokens, diagnostics and decorations).
+- `gpui-component/src/highlighter/highlighter.rs`: `SyntaxHighlighter::revision()`, a number taken from one global counter whenever the text, the tree or the injection layers change (`edit_tree`, `update_edits`, `apply_background_tree`) and when the highlighter is built, so no two highlighters share one; `input_adapter.rs` answers `InputHighlighter::revision` with it.
+
+dove's minimap colours its code with these styles and keeps them per line until the revision changes. Marked `// dove patch (minimap)`.
 
 ## gpui-base, gpui-component: debug gutter
 
@@ -511,7 +392,7 @@ Marked `// dove patch (software GPU)`.
 On a virtual desktop, or in a remote desktop session on a machine without a GPU, Windows gives dove the software adapter (Microsoft Basic Render Driver): every pixel is computed on the processor. Drawing the whole window for every frame, as GPUI does, then costs about half a second of processor time a frame at 1888x1200 and two seconds at 3533x2208, whatever the frame changed. (Zed, on the same GPUI, is unusable there: zed-industries/zed#42632.) Two things make dove usable:
 
 - Partial repaint (the next section): only what a frame changed is drawn and presented.
-- The lean look (`crates/dove/src/lean.rs`): when the adapter the first window's renderer reports (`Window::gpu_specs`) is a software one, dove draws an opaque window (the Solid material whatever the Material setting says: no blurred desktop behind the window, no backdrop blurs), turns motion off (`App::set_reduce_motion(true)`, and the caret, scroll and typing motion of inputs) and keeps the caret from blinking, so a window at rest draws nothing. It is decided as the first window opens, before its first frame, and holds for the session. The saved Material and motion settings are not changed. Settings > Appearance > Graphics names the adapter dove draws on and, on a software one, says that the lean look is on and why, with a switch (`lean_look` in `settings.json`, read at launch, as Material is); while it is on, the Material and Motion rows say that it holds them.
+- The lean look (`crates/dove/src/lean.rs`): when the adapter the first window's renderer reports (`Window::gpu_specs`) is a software one, dove draws an opaque window (the Solid material whatever the Material setting says: no blurred desktop behind the window), turns motion off (`App::set_reduce_motion(true)`, and the caret, scroll and typing motion of inputs) and keeps the caret from blinking, so a window at rest draws nothing. It is decided as the first window opens, before its first frame, and holds for the session. The saved Material and motion settings are not changed. Settings > Appearance > Graphics names the adapter dove draws on and, on a software one, says that the lean look is on and why, with a switch (`lean_look` in `settings.json`, read at launch, as Material is); while it is on, the Material and Motion rows say that it holds them.
 
 Motion is off as well, with any adapter, when Windows has "Animation effects" switched off (`SPI_GETCLIENTAREAANIMATION`): `gpui_kit::init` reads that into `App::reduce_motion` at launch (`gpui-base/src/reduce_motion.rs`).
 
@@ -528,7 +409,7 @@ What the two do, measured with `target/vdi/vdi.mjs` (not tracked) on the softwar
 | Command sheet opened and closed 8 times | 79, 48.4 s, 0.612 | 16, 9.8 s, 0.613 | 100 % |
 | 5 s at rest | 11, 5.2 s | 0, 0.5 s | – |
 
-Scrolling stays at about 7 frames a second either way, now with about one core busy instead of four. Starting a rect's drawing at the opaque quad that hides everything under it (step 5 of "How it works" below) takes about a quarter off scrolling: without it, 0.183 CPU s a frame in the diff view, 0.222 in the editor and 0.066 moving the caret.
+Scrolling stays at about 7 frames a second either way, now with about one core busy instead of four. Starting a rect's drawing at the opaque quad that hides everything under it (step 4 of "How it works" below) takes about a quarter off scrolling: without it, 0.183 CPU s a frame in the diff view, 0.222 in the editor and 0.066 moving the caret.
 
 ## gpui-pre, gpui-pre-windows: partial repaint
 
@@ -550,7 +431,6 @@ Without `DOVE_REPAINT` it is on where a software adapter draws (`RepaintMode::of
 
 - `src/directx_renderer/damage.rs` (new): what a frame changed. `Marks` (one `Mark` per primitive: a hash of everything the renderer reads of it but its `order`, the pixels it can touch, its place in the drawing order), `Differ::diff` (the pixels that can differ between two frames), `Rects` (damage as at most six rects that do not overlap), `Damage` and `stale` (what a buffer some presents old lacks of the frame presented last), `covers`, `stretches` (the primitives of a batch that reach into a rect), `Cover` and `Marks::covered_from` (the opaque quad under which nothing of a rect shows). Unit tests in the file.
 - `src/directx_renderer.rs`: `Repaint` (what the renderer knows of the frames in the swap chain's buffers), `RepaintMode` and `RepaintMode::of` (the mode for the adapter, or `DOVE_REPAINT`), `draw_changed`, `copy_last_frame`, `render_rects`, `present_dirty`, `check_against_whole`, `read_render_target`; `DirectXRenderer::draw` goes through `draw_changed` in the partial and check modes; `pre_draw` clears only when given a colour; `draw_paths_to_intermediate` takes the rect a frame painted in part is clipped to; `DirectXResources` keeps two rasterizer states, without and with the scissor test (`create_rasterizer_state`, was `set_rasterizer_state`); `DirectXRendererDevices::device_context1` (for `ClearView`); `resize`, a lost device and `render_to_image` make the next frame a whole one.
-- `src/directx_renderer/backdrop_blur.rs`: `reads` (the pixels a run of blurs reads); the blur passes set the scissor rect to their own target and the composite sets it back to the frame's (`draw` and `draw_backdrop_blurs` take it).
 - `src/directx_atlas.rs`: `DirectXAtlas::rewrites()`, which goes up when texels an earlier frame's sprite may still name can have changed (a tile removed, a tile put into a kind of texture that has lost one, a lost device).
 - `src/window.rs`: `presented_last_draw`.
 
@@ -558,12 +438,11 @@ Marked `// dove patch (partial repaint)`.
 
 ### How it works
 
-1. What changed. The scene just painted is compared with the one on screen by their marks, kind by kind (shadows, quads, underlines, the three kinds of sprite, batches of paths, runs of backdrop blurs). Marks are matched by hash whatever their position in the list, so a primitive inserted early costs only itself. A mark without a match is damage: where the primitive was, and where it is. A shadow reaches three blur radii past its bounds, a sprite with a transformation covers the box around its four transformed corners, and everything is cut to its content mask. A batch of paths is one mark (the paths are rasterised together and copied to the frame as one rect when their orders differ, so what shares a batch is part of what is drawn), and so is a run of blurs.
+1. What changed. The scene just painted is compared with the one on screen by their marks, kind by kind (shadows, quads, underlines, the three kinds of sprite, batches of paths). Marks are matched by hash whatever their position in the list, so a primitive inserted early costs only itself. A mark without a match is damage: where the primitive was, and where it is. A shadow reaches three blur radii past its bounds, a sprite with a transformation covers the box around its four transformed corners, and everything is cut to its content mask. A batch of paths is one mark (the paths are rasterised together and copied to the frame as one rect when their orders differ, so what shares a batch is part of what is drawn).
 2. Order. A primitive's `order` is left out of its hash, because it is not stable: it is one more than the deepest primitive painted before it under the same bounds, and an element's border is painted after its children, so one glyph typed into a line can lift the order of the border of every container around it. What `order` decides is the drawing order of primitives that overlap, and that is compared directly: every mark carries its rank in the frame's drawing order, the matched marks are checked to come in the same order in both frames, and when some do not, the longest run that does is kept and every other one (a mover) is compared with all of them: two that swapped are damage where they overlap. A pixel outside all damage is then covered by the same primitives, drawn in the same order, in both frames.
 3. Which buffer. The swap chain is flip-sequential with three buffers, so the back buffer holds the frame of three presents ago: it lacks what the two frames before the last one changed. Those rects are copied (`CopySubresourceRegion`) from the buffer of the frame presented last, which is the last of the chain's buffers (`GetBuffer(2)`, read-only). What this frame changed is then painted over that, and presented as dirty (`Present1` with `DXGI_PRESENT_PARAMETERS`). After a whole frame the copy is of the whole buffer, so the frame after it can be painted in part again.
-4. Blurs. A backdrop blur reads the frame as it was before the blur drew, up to three radii around it. A rect that touches what a run of blurs reads is grown to hold all of it, so the blur finds its whole backdrop repainted in the same pass.
-5. Painting. For each rect: the scissor rect is set (a second rasterizer state has the scissor test on), the rect is cleared (`ID3D11DeviceContext1::ClearView`), and the frame's batches are drawn in order, of each only the stretches of primitives whose mark reaches into the rect. A batch of paths that reaches into the rect is drawn whole: its rect of the multisampled texture, a pixel wider, is cleared and drawn, and the texture resolved. When a quad of one fully opaque colour holds the whole rect clear of its border, corners and edge (a pane's background under a line of text), nothing drawn before it shows there: the rect is not cleared, and drawing starts with that quad.
-6. Nothing changed: no draw, no present. The same scene handed over again (GPUI presents again for a second after input) is known by its generation and costs nothing; another scene with the same marks costs the comparison.
+4. Painting. For each rect: the scissor rect is set (a second rasterizer state has the scissor test on), the rect is cleared (`ID3D11DeviceContext1::ClearView`), and the frame's batches are drawn in order, of each only the stretches of primitives whose mark reaches into the rect. A batch of paths that reaches into the rect is drawn whole: its rect of the multisampled texture, a pixel wider, is cleared and drawn, and the texture resolved. When a quad of one fully opaque colour holds the whole rect clear of its border, corners and edge (a pane's background under a line of text), nothing drawn before it shows there: the rect is not cleared, and drawing starts with that quad.
+5. Nothing changed: no draw, no present. The same scene handed over again (GPUI presents again for a second after input) is known by its generation and costs nothing; another scene with the same marks costs the comparison.
 
 The whole frame is painted, as before the patch, when the marks can't tell the pixels or there is no last frame to start from:
 
@@ -579,7 +458,7 @@ A present with dirty rects that Windows refuses is presented whole, and so are t
 
 ### Tests
 
-`cargo test -p gpui-pre-windows --lib damage` from the repository root: an inserted primitive damages only itself (also when it lifts the order of a border around it), a moved one both places, an identical scene nothing, a shadow its reach, a clipped primitive what its mask leaves, two swapped overlapping primitives their overlap; what a buffer lacks is the union over the frames since, and everything while one of them changed everything; rects joining and staying within six; a rect growing over a blur it touches; an opaque quad hiding what is under its inside but not at its rounded corners or across its edge, and a translucent one hiding nothing; the stretches of a batch that reach into a rect, without what a cover hides.
+`cargo test -p gpui-pre-windows --lib damage` from the repository root: an inserted primitive damages only itself (also when it lifts the order of a border around it), a moved one both places, an identical scene nothing, a shadow its reach, a clipped primitive what its mask leaves, two swapped overlapping primitives their overlap; what a buffer lacks is the union over the frames since, and everything while one of them changed everything; rects joining and staying within six; an opaque quad hiding what is under its inside but not at its rounded corners or across its edge, and a translucent one hiding nothing; the stretches of a batch that reach into a rect, without what a cover hides.
 
 `target/vdi/equal.mjs` (not tracked) drives a session through the automation pipe (typing, caret moves, a selection, hover, scrolling an editor and the diff view, the command sheet and a context menu opening and closing, switching tabs, a pane and a window resize) and takes a screenshot after every step; run once with `DOVE_REPAINT=partial` and once with `DOVE_REPAINT=full`, on a graphics card and with `DOVE_GPU=software`, and `node equal.mjs compare` checks each pair byte for byte.
 

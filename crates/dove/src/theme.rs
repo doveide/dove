@@ -332,16 +332,6 @@ pub struct Tokens {
     pub popover_bg: Hsla,
     /// The settings sheet's body.
     pub sheet_bg: Hsla,
-    /// Backdrop blur (CSS `blur()` radius) under [`Tokens::glass_bg`]: the
-    /// flight bar, the flight sheet and the nest hint bar. Zero: the window
-    /// is opaque, so no blur is drawn at all.
-    pub glass_blur: Pixels,
-    /// Backdrop blur under [`Tokens::popover_bg`]: popovers and the dock menu.
-    pub popover_blur: Pixels,
-    /// Backdrop blur under [`Tokens::sheet_bg`]: the settings sheet.
-    pub sheet_blur: Pixels,
-    /// Backdrop blur of the workspace behind the settings and nest scrims.
-    pub scrim_blur: Pixels,
     /// Floating dock bar: `0 14 36` in [`Tokens::shadow`].
     pub bar_shadow: BoxShadow,
     /// Popovers and drawers: a soft drop plus a 1px ring.
@@ -712,10 +702,6 @@ impl Tokens {
             scrim: hexa(0x00000066),
             popover_bg: raised_bg,
             sheet_bg: panel_bg,
-            glass_blur: px(0.),
-            popover_blur: px(0.),
-            sheet_blur: px(0.),
-            scrim_blur: px(0.),
             bar_shadow: shadow(0., 8., 20., hexa(0x00000080)),
             popover_shadow: shadow(0., 14., 36., hexa(0x000000b0)),
             popover_ring: ring(hexa(0x00000000)),
@@ -1150,7 +1136,6 @@ impl Tokens {
         PopupStyle {
             background: self.raised_bg,
             border: self.veil(0x1f),
-            backdrop_blur: px(0.),
             shadows: vec![self.drop_shadow(14., 36., 0xb0)],
             font_family: self.ui_font.clone(),
             menu_radius: px(10.),
@@ -1364,20 +1349,13 @@ pub fn active_theme(cx: &App) -> ThemeId {
 }
 
 /// `id`'s tokens, with the user's look (Settings › Appearance) on them. The
-/// window is opaque, with no blurred desktop behind it: panes are opaque,
-/// glass draws no backdrop blur (so it costs nothing) and keeps a
-/// near-opaque fill instead.
+/// window is opaque, and so is everything on it: panes, and the floating
+/// surfaces (popovers, bars, sheets), which are opaque cards in this design.
 fn tokens_for(id: ThemeId) -> Tokens {
     let mut tokens = id.tokens();
-    tokens.window_bg.a = 1.;
-    tokens.panel_bg.a = 1.;
-    tokens.glass_bg.a = 0.95;
-    tokens.popover_bg.a = 0.96;
-    tokens.sheet_bg.a = 0.97;
-    tokens.glass_blur = px(0.);
-    tokens.popover_blur = px(0.);
-    tokens.sheet_blur = px(0.);
-    tokens.scrim_blur = px(0.);
+    for fill in [&mut tokens.window_bg, &mut tokens.panel_bg, &mut tokens.glass_bg, &mut tokens.popover_bg, &mut tokens.sheet_bg] {
+        fill.a = 1.;
+    }
     Look::read().apply(&mut tokens);
     tokens
 }

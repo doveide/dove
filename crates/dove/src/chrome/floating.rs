@@ -325,6 +325,7 @@ mod tests {
                             offset: 12,
                             root: PathBuf::from("."),
                             workspace: WeakEntity::new_invalid(),
+                            server: None,
                         };
                         let popover = cx.new(|cx| ReferencesPopover::new(request, window, cx));
                         Some(Box::new(move |cx: &App| references::overlay(&popover, cx).into_any_element()) as Drawn)

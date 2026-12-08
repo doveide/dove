@@ -289,6 +289,9 @@ pub struct ShellPopups {
     selected: usize,
     /// The open submenu and its selection.
     sub: Option<(Sub, usize)>,
+    /// Where the open submenu was laid out: it hangs outside the popup's
+    /// own bounds, and a press there is the submenu's, not one outside.
+    sub_bounds: Slot,
     /// The field of the picker, go to line, the language picker and the
     /// shortcuts sheet.
     input: Entity<InputState>,
@@ -336,6 +339,7 @@ impl ShellPopups {
             restore: None,
             selected: 0,
             sub: None,
+            sub_bounds: Rc::default(),
             input,
             branches: None,
             branches_task: Task::ready(()),
@@ -2054,6 +2058,7 @@ impl Render for ShellPopups {
         };
         let anchor = self.anchor_of(popup);
         let this = self.this.clone();
+        let submenu = self.sub.map(|_| self.sub_bounds.clone());
         let placed = self.place(popup, width, window);
         let content = div()
             .id("shell-popup")
@@ -2064,9 +2069,12 @@ impl Render for ShellPopups {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.on_key(event, window, cx)))
             .on_mouse_down_out(move |event: &MouseDownEvent, window, cx| {
                 // A press on the popup's own item: its click toggles it. A
-                // press in a menu the bell's list opened is the menu's, and
-                // one in the suggestions' model picker the picker's.
+                // press in the gear's submenu (drawn beside the popover,
+                // outside its bounds) is the submenu's; one in a menu the
+                // bell's list opened is the menu's, and one in the
+                // suggestions' model picker the picker's.
                 if anchor.is_some_and(|anchor| anchor.contains(&event.position))
+                    || submenu.as_ref().and_then(|slot| slot.get()).is_some_and(|bounds| bounds.contains(&event.position))
                     || crate::notify::centre::menu_open(cx)
                     || (popup == Popup::Suggestions && crate::ai::ui::picker_open(cx))
                 {

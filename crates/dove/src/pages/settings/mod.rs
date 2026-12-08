@@ -412,7 +412,7 @@ impl SettingsView {
                 .when(selected, |this| this.bg(with_alpha(t.blue, 0x2e)))
                 .when(!selected, |this| this.hover(|this| this.bg(t.veil(0x0a))))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(id, window, cx)))
-                .child(Icon::new(page.icon).size(px(nav_icon_size(id))).text_color(if dim { t.text_faint } else { t.text_secondary }))
+                .child(nav_icon(id, page.icon, if dim { t.text_faint } else { t.text_secondary }))
                 .child(
                     div()
                         .text_size(px(13.))
@@ -755,6 +755,18 @@ fn nav_icon_size(page: Page) -> f32 {
         Page::Terminal | Page::Ai => 13.,
         Page::Editor => 12.,
     }
+}
+
+/// A page's icon in the navigation, centred in a slot as wide as the
+/// largest, so every page's name starts at the same place.
+fn nav_icon(page: Page, icon: IconName, color: Hsla) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(19.))
+        .child(Icon::new(icon).size(px(nav_icon_size(page))).text_color(color))
 }
 
 /// The right column of a two-column page (Notifications, Spending).

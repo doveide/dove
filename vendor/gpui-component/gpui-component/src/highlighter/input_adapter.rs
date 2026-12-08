@@ -244,6 +244,11 @@ impl InputHighlighter for TreeSitterInputHighlighter {
         *self.symbol.borrow_mut() = Some((key, symbol.clone()));
         symbol
     }
+
+    // dove patch (minimap)
+    fn revision(&self) -> Option<u64> {
+        Some(self.inner.borrow().revision())
+    }
 }
 
 fn to_tree_sitter_edit(edit: BaseInputEdit) -> InputEdit {

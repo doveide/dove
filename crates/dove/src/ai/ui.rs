@@ -296,7 +296,9 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
     let face = div()
         .id(ElementId::Name(format!("model-{key}").into()))
         .flex()
-        .flex_none()
+        // Narrower than its words (a popover's row): the provider gives way
+        // first, then the name, both ending in "…".
+        .min_w_0()
         .items_center()
         .gap(px(6.))
         .pl(px(10.))
@@ -310,21 +312,31 @@ pub fn model_select(key: impl Into<SharedString>, job: Job, window: &mut Window,
         .hover(|this| this.bg(t.veil(0x14)))
         .map(|this| match &choice {
             Some(choice) => this
-                .child(model_brand(choice, &t))
-                .child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(choice.name.clone()))
+                .child(div().flex_none().child(model_brand(choice, &t)))
+                .child(div().min_w_0().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text).child(choice.name.clone()))
                 .when(shows_provider(choice), |this| {
-                    this.child(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(choice.group.clone()))
+                    this.child(
+                        div()
+                            .min_w_0()
+                            .flex_shrink(1000.)
+                            .truncate()
+                            .text_size(px(11.5))
+                            .line_height(px(14.))
+                            .text_color(t.text_muted)
+                            .child(choice.group.clone()),
+                    )
                 }),
-            None => this.child(div().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(match current {
+            None => this.child(div().min_w_0().truncate().text_size(px(12.5)).line_height(px(15.)).text_color(t.text_muted).child(match current {
                 Some(selector) => SharedString::from(selector.to_string()),
                 None => "Choose a model".into(),
             })),
         })
-        .child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted))
+        .child(div().flex_none().child(Icon::new(IconName::ChevronDown).size(px(14.)).text_color(t.text_muted)))
         .on_click(move |_, window, cx| open_picker(face_key.clone(), job.clone(), window, cx));
     div()
         .relative()
-        .flex_none()
+        .flex()
+        .min_w_0()
         .child(face)
         .when_some(open, |this, picker| this.child(crate::pages::settings::kit::drop_down(picker)))
         .into_any_element()

@@ -249,6 +249,7 @@ fn main() {
             live_share::init(cx);
             panes::debug::init(cx);
             panes::file::init(cx);
+            lsp::suggest::init(cx);
             pages::settings::init(cx);
             // The bell's notifications (and Windows'), the tray, and what
             // agents spend.

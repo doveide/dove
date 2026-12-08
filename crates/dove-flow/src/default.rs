@@ -189,7 +189,7 @@ fn delegates(definition: &Definition) -> bool {
 }
 
 fn every_builtin() -> BTreeSet<Builtin> {
-    [Builtin::Terminal, Builtin::EditFiles, Builtin::Debugger, Builtin::Browser, Builtin::Computer, Builtin::Web].into()
+    Builtin::ALL.into()
 }
 
 /// How the inspector shows a definition's tools: its allow-list as built-in

@@ -50,8 +50,6 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
-    // dove patch (backdrop blur): see vendor/README.md.
-    pub backdrop_blurs: Vec<BackdropBlur>,
     /// dove patch (partial repaint): see [`Scene::generation`].
     generation: u64,
 }
@@ -70,7 +68,6 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
-        self.backdrop_blurs.clear(); // dove patch (backdrop blur)
     }
 
     pub fn len(&self) -> usize {
@@ -99,19 +96,11 @@ impl Scene {
             return;
         }
 
-        // dove patch (backdrop blur): a blur samples up to about 3 * radius
-        // beyond its bounds, so it is ordered against everything under that
-        // margin. Earlier primitives there are then drawn before it (and are
-        // part of the blurred backdrop); later ones are drawn after it.
-        let order_bounds = match &primitive {
-            Primitive::BackdropBlur(blur) => clipped_bounds.dilate(blur.radius * 3.),
-            _ => clipped_bounds,
-        };
         let order = self
             .layer_stack
             .last()
             .copied()
-            .unwrap_or_else(|| self.primitive_bounds.insert(order_bounds));
+            .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds));
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
@@ -146,11 +135,6 @@ impl Scene {
                 surface.order = order;
                 self.surfaces.push(surface.clone());
             }
-            // dove patch (backdrop blur)
-            Primitive::BackdropBlur(blur) => {
-                blur.order = order;
-                self.backdrop_blurs.push(*blur);
-            }
         }
         self.paint_operations
             .push(PaintOperation::Primitive(primitive));
@@ -178,7 +162,6 @@ impl Scene {
         self.polychrome_sprites
             .sort_by_key(|sprite| (sprite.order, sprite.tile.texture_id.index));
         self.surfaces.sort_by_key(|surface| surface.order);
-        self.backdrop_blurs.sort_by_key(|blur| blur.order); // dove patch (backdrop blur)
         // dove patch (partial repaint)
         static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -200,24 +183,6 @@ impl Scene {
         allow(dead_code)
     )]
     pub fn batches(&self) -> impl Iterator<Item = PrimitiveBatch> + '_ {
-        // dove patch (backdrop blur): renderers that call `batches` never see
-        // backdrop blurs (they are skipped, so the element is just not
-        // blurred). The blur iterator is left empty here so the batches are
-        // exactly what they were before the patch.
-        self.render_steps(&[]).filter_map(|step| match step {
-            RenderStep::Batch(batch) => Some(batch),
-            RenderStep::BackdropBlurs(_) => None,
-        })
-    }
-
-    /// dove patch (backdrop blur): like [`Scene::batches`], but backdrop blurs
-    /// come out in paint order as [`RenderStep::BackdropBlurs`]. Used by
-    /// renderers that implement backdrop blur (DirectX).
-    pub fn batches_with_backdrop_blurs(&self) -> impl Iterator<Item = RenderStep> + '_ {
-        self.render_steps(&self.backdrop_blurs)
-    }
-
-    fn render_steps<'a>(&'a self, backdrop_blurs: &'a [BackdropBlur]) -> BatchIterator<'a> {
         BatchIterator {
             shadows_start: 0,
             shadows_iter: self.shadows.iter().peekable(),
@@ -235,8 +200,6 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
-            backdrop_blurs_start: 0,
-            backdrop_blurs_iter: backdrop_blurs.iter().peekable(),
         }
     }
 }
@@ -250,9 +213,6 @@ impl Scene {
     allow(dead_code)
 )]
 pub(crate) enum PrimitiveKind {
-    // dove patch (backdrop blur): first, so a blur runs before any other
-    // primitive of the same order (those never overlap it anyway).
-    BackdropBlur,
     Shadow,
     #[default]
     Quad,
@@ -281,7 +241,6 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
-    BackdropBlur(BackdropBlur), // dove patch (backdrop blur)
 }
 
 #[expect(missing_docs)]
@@ -296,7 +255,6 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
-            Primitive::BackdropBlur(blur) => &blur.bounds, // dove patch (backdrop blur)
         }
     }
 
@@ -310,7 +268,6 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
-            Primitive::BackdropBlur(blur) => &blur.content_mask, // dove patch (backdrop blur)
         }
     }
 }
@@ -339,13 +296,10 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
-    // dove patch (backdrop blur)
-    backdrop_blurs_start: usize,
-    backdrop_blurs_iter: Peekable<slice::Iter<'a, BackdropBlur>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
-    type Item = RenderStep; // dove patch (backdrop blur): was `PrimitiveBatch`
+    type Item = PrimitiveBatch;
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut orders_and_kinds = [
@@ -375,11 +329,6 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
             ),
-            // dove patch (backdrop blur)
-            (
-                self.backdrop_blurs_iter.peek().map(|b| b.order),
-                PrimitiveKind::BackdropBlur,
-            ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
 
@@ -391,25 +340,7 @@ impl<'a> Iterator for BatchIterator<'a> {
             return None;
         };
 
-        // dove patch (backdrop blur): a run of blurs with nothing between them.
-        if batch_kind == PrimitiveKind::BackdropBlur {
-            let blurs_start = self.backdrop_blurs_start;
-            let mut blurs_end = blurs_start + 1;
-            self.backdrop_blurs_iter.next();
-            while self
-                .backdrop_blurs_iter
-                .next_if(|blur| (blur.order, batch_kind) < max_order_and_kind)
-                .is_some()
-            {
-                blurs_end += 1;
-            }
-            self.backdrop_blurs_start = blurs_end;
-            return Some(RenderStep::BackdropBlurs(blurs_start..blurs_end));
-        }
-
-        // dove patch (backdrop blur): wraps the unchanged batch match.
-        Some(RenderStep::Batch(match batch_kind {
-            PrimitiveKind::BackdropBlur => unreachable!(),
+        match batch_kind {
             PrimitiveKind::Shadow => {
                 let shadows_start = self.shadows_start;
                 let mut shadows_end = shadows_start + 1;
@@ -543,175 +474,7 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
-        }?))
-    }
-}
-
-/// dove patch (backdrop blur): one step of
-/// [`Scene::batches_with_backdrop_blurs`]. A separate type so that
-/// [`PrimitiveBatch`] keeps its variants and the renderers that match on it
-/// exhaustively (Metal, wgpu) compile unchanged.
-#[derive(Debug)]
-pub enum RenderStep {
-    /// A batch of ordinary primitives.
-    Batch(PrimitiveBatch),
-    /// A run of [`BackdropBlur`]s (indices into [`Scene::backdrop_blurs`])
-    /// with nothing painted between them, so they all sample the same
-    /// backdrop.
-    BackdropBlurs(Range<usize>),
-}
-
-/// dove patch (backdrop blur): blurs what was drawn before it inside a
-/// rounded rect, like CSS `backdrop-filter: blur(radius)`. Painted by
-/// [`crate::Window::paint_backdrop_blur`], right before an element's own
-/// shadows and background. Laid out for GPU instance buffers.
-#[derive(Debug, Copy, Clone)]
-#[repr(C)]
-pub struct BackdropBlur {
-    /// Draw order, assigned by [`Scene::insert_primitive`].
-    pub order: DrawOrder,
-    /// Standard deviation of the gaussian, in device pixels (CSS `blur()`).
-    pub radius: ScaledPixels,
-    /// The element's bounds.
-    pub bounds: Bounds<ScaledPixels>,
-    /// The clip in effect when the element painted.
-    pub content_mask: ContentMask<ScaledPixels>,
-    /// The element's corner radii.
-    pub corner_radii: Corners<ScaledPixels>,
-    /// How strongly the blur replaces the backdrop, 0 to 1 (element opacity).
-    pub opacity: f32,
-    /// Padding to a multiple of 8 bytes.
-    pub pad: u32,
-}
-
-impl From<BackdropBlur> for Primitive {
-    fn from(blur: BackdropBlur) -> Self {
-        Primitive::BackdropBlur(blur)
-    }
-}
-
-// dove patch (backdrop blur): `GAUSSIAN_SIGMA` through `Kawase::reach` are
-// ported unchanged from the sonorahq/gpui fork of GPUI
-// (https://github.com/sonorahq/gpui, crates/gpui/src/scene.rs at 6f271bf,
-// Apache-2.0, "Sonora contributors have modified the files since the fork").
-// See vendor/README.md.
-
-/// The widest blur, as a standard deviation in scaled pixels, that runs as a gaussian at full
-/// resolution. A Kawase blur this narrow would pass through half resolution with too little
-/// spread to hide it, and a thin line comes back from there visibly stepped.
-pub const GAUSSIAN_SIGMA: f32 = 4.;
-
-/// How far a gaussian pass reads to either side, in texels, before its weights stop mattering.
-pub const GAUSSIAN_REACH: f32 = 3.;
-
-/// How many times a dual Kawase blur can halve the image. Every level doubles the radius, so six
-/// reach close to a hundred scaled pixels.
-pub const KAWASE_LEVELS: usize = 6;
-
-/// The fewest levels a Kawase blur uses, since the gaussian covers everything narrower.
-const KAWASE_SHALLOWEST: usize = 2;
-
-/// The distance between the offsets [`KAWASE_SPREAD`] was measured at.
-const KAWASE_STEP: f32 = 0.25;
-
-/// The standard deviation a dual Kawase blur spreads a point to, divided by `2^levels`, measured
-/// at offsets of `0, 0.25, 0.5, ...` with the one up pass and the bilinear stretch the blur ends
-/// on. Rows are the level counts `2` and `3`, and the last row serves every deeper count, since
-/// the ratio stops moving by then. Each row ends where its kernel would go hollow in the middle
-/// and show the blurred shape twice.
-const KAWASE_SPREAD: [&[f32]; 3] = [
-    &[
-        0.484, 0.484, 0.484, 0.505, 0.525, 0.651, 0.741, 0.825, 0.896, 0.958, 1.015, 1.077, 1.136,
-        1.242, 1.335, 1.423, 1.502,
-    ],
-    &[
-        0.48, 0.48, 0.48, 0.501, 0.522, 0.659, 0.749, 0.831, 0.9, 0.962, 1.02, 1.085, 1.145, 1.251,
-        1.343, 1.434, 1.516,
-    ],
-    &[
-        0.479, 0.479, 0.479, 0.5, 0.521, 0.667, 0.756, 0.835, 0.901, 0.962, 1.02, 1.085, 1.148,
-        1.253, 1.346, 1.437, 1.52,
-    ],
-];
-
-/// How a renderer blurs by a given standard deviation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BlurPasses {
-    /// Two separable gaussian passes at full resolution, across and then down, with this
-    /// standard deviation in scaled pixels.
-    Gaussian(f32),
-    /// A dual Kawase blur.
-    Kawase(Kawase),
-}
-
-impl BlurPasses {
-    /// The blur that spreads a point as far as a gaussian of standard deviation `sigma`, in
-    /// scaled pixels.
-    pub fn for_sigma(sigma: f32) -> Self {
-        match sigma <= GAUSSIAN_SIGMA {
-            true => Self::Gaussian(sigma.max(0.)),
-            false => Self::Kawase(Kawase::for_sigma(sigma)),
         }
-    }
-}
-
-/// The passes of a dual Kawase blur. It halves the image `levels` times with a five tap filter and
-/// grows it back one level with an eight tap one, leaving the rest of the way to the bilinear
-/// sample that composites it, so its cost barely grows with the radius.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Kawase {
-    /// How many times the image is halved, at least two.
-    pub levels: usize,
-    /// How far the taps spread. A down pass puts its corner taps this many half texels out in
-    /// the texture it reads, and an up pass this many quarter texels out, which keeps its ring of
-    /// taps from going hollow.
-    pub offset: f32,
-    /// The level the blur ends on, one above the deepest, which the caller samples it from.
-    pub settled: usize,
-}
-
-impl Kawase {
-    /// The passes that spread a point as far as a gaussian of standard deviation `sigma`, in
-    /// scaled pixels. It takes the fewest levels that reach, since every level costs a pass, and a
-    /// radius past the deepest level is capped there. Anything under [`GAUSSIAN_SIGMA`] comes out
-    /// wider than asked, so go through [`BlurPasses::for_sigma`].
-    pub fn for_sigma(sigma: f32) -> Self {
-        let sigma = sigma.max(0.);
-        let mut levels = KAWASE_SHALLOWEST;
-        loop {
-            let spread = KAWASE_SPREAD[(levels - KAWASE_SHALLOWEST).min(KAWASE_SPREAD.len() - 1)];
-            let scale = (1u32 << levels) as f32;
-            let widest = spread[spread.len() - 1] * scale;
-            if sigma <= widest || levels == KAWASE_LEVELS {
-                let target = sigma / scale;
-                let above = spread.partition_point(|&spread| spread < target);
-                let step = match above {
-                    0 => 0.,
-                    above if above == spread.len() => (spread.len() - 1) as f32,
-                    above => {
-                        let (low, high) = (spread[above - 1], spread[above]);
-                        (above - 1) as f32 + (target - low) / (high - low)
-                    }
-                };
-                return Self {
-                    levels,
-                    offset: step * KAWASE_STEP,
-                    settled: levels - 1,
-                };
-            }
-            levels += 1;
-        }
-    }
-
-    /// How far the passes read past a texel, in scaled pixels of the frame, so a caller can grow
-    /// the region it blurs by this much and still have every tap land on written texels.
-    pub fn reach(&self) -> f32 {
-        // Every pass reaches half an offset and a bilinear texel out, in the texels it reads. The
-        // down passes read levels `0` to `levels - 1` and the up pass the deepest one, and a texel
-        // is `2^level` scaled pixels wide.
-        let tap = self.offset * 0.5 + 1.;
-        let deepest = (1u32 << self.levels) as f32;
-        tap * (deepest * 2. - 1.)
     }
 }
 

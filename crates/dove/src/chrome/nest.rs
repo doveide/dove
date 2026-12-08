@@ -43,9 +43,6 @@ const TOP_MARGIN: f32 = 176.;
 const BOTTOM_MARGIN: f32 = 108.;
 const HINT_BAR_BOTTOM: f32 = 26.;
 const HINT_BAR_WIDTH: f32 = 500.;
-/// The hint bar's glass is at least 80% opaque (`glass_bg` is 70%; Solid
-/// keeps its higher alpha).
-const HINT_BAR_ALPHA: f32 = 0.80;
 /// The design's `auto` line height (Inter's own metrics), not GPUI's 1.618.
 const LINE_HEIGHT: f32 = 1.21;
 
@@ -849,19 +846,12 @@ impl Render for NestView {
         } else {
             Animation::new(self.exit_total(cx))
         };
-        // Glass blurs the workspace behind the scrim's tint; Solid, with no
-        // blur, covers it with the window background instead. The blur fades
-        // with the backdrop's opacity and stops once the nest has closed.
+        // The window background covers the workspace under the scrim's tint;
+        // it fades with the backdrop's opacity.
         let backdrop = div()
             .absolute()
             .inset_0()
-            .map(|backdrop| {
-                if t.scrim_blur > px(0.) {
-                    backdrop.backdrop_blur(t.scrim_blur)
-                } else {
-                    backdrop.bg(t.window_bg)
-                }
-            })
+            .bg(t.window_bg)
             .child(div().size_full().bg(t.scrim))
             .with_animation(
                 if open { "nest-backdrop-in" } else { "nest-backdrop-out" },
@@ -1130,12 +1120,7 @@ fn render_hint_bar(t: &Tokens) -> Div {
         .justify_center()
         .gap(px(8.))
         .rounded(t.radius_popover)
-        .backdrop_blur(t.glass_blur)
-        .bg({
-            let mut glass = t.glass_bg;
-            glass.a = glass.a.max(HINT_BAR_ALPHA);
-            glass
-        })
+        .bg(t.glass_bg)
         .border_1()
         .border_color(t.glass_border)
         // `0 10 30` black at 40%: the theme's shadow colour (50% in Dusk).

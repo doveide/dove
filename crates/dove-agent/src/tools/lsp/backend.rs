@@ -458,8 +458,9 @@ impl Standalone {
             return Err(format!("No language server for {} is installed ({} not found on PATH).", language.name(), names.join(" or ")));
         };
         let mut args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        // Without the build's database clangd indexes only the open files.
         if language == Language::C
-            && let Some(dir) = compile_commands_dir(root)
+            && let Some(dir) = compile_commands_dir(root).or_else(|| dove_lsp::compile_db::synthesize(root))
         {
             args.push(format!("--compile-commands-dir={}", dir.display()));
         }

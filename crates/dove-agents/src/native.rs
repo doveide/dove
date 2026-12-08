@@ -463,26 +463,30 @@ pub struct Priced {
     pub cost: Option<f64>,
 }
 
-/// [`complete_streaming`], with the answer's cost: what Explain and
-/// Replace with AI show beside the model's name ("Haiku 5 · $0.001").
-pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMut(Streamed<'_>) -> bool) -> anyhow::Result<Priced> {
-    use dove_llm::CredentialSource as _;
-    let runtime = runtime()?;
+/// The model [`complete`] asks for `role` (the same candidates in the same
+/// order): what the app names before an answer comes, such as the
+/// suggestion hint's "· DeepSeek V4.1 Flash". Blocking.
+pub fn model_for(role: &str) -> anyhow::Result<dove_llm::Model> {
+    resolve_model(&*runtime()?, role)
+}
+
+fn resolve_model(runtime: &Runtime, role: &str) -> anyhow::Result<dove_llm::Model> {
     let roles = dove_agent::resolve_roles(&runtime.catalog, &*runtime.auth, &runtime.agent_dir);
-    let model = role
-        .split(',')
+    role.split(',')
         .map(str::trim)
         .find_map(|role| {
             dove_agent::assigned_model(&runtime.catalog, &*runtime.auth, &runtime.agent_dir, role)
                 .or_else(|| roles.iter().find(|info| info.role == role).and_then(|info| info.model.clone()))
         })
         .or_else(|| pick_model(&roles, "lead"))
-        .context("No model is set up. Sign in or add an API key in Settings.")?;
-    let auth = runtime
-        .auth
-        .resolve(&model.provider)?
-        .with_context(|| format!("Not signed in to {}.", model.provider))?;
-    let provider = runtime.providers.get(model.api).with_context(|| format!("dove can't talk to {}'s API.", model.provider))?;
+        .context("No model is set up. Sign in or add an API key in Settings.")
+}
+
+/// [`complete_streaming`], with the answer's cost: what Explain and
+/// Replace with AI show beside the model's name ("Haiku 5 · $0.001").
+pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMut(Streamed<'_>) -> bool) -> anyhow::Result<Priced> {
+    let runtime = runtime()?;
+    let (model, auth, provider) = connect(&runtime, role)?;
     let context = dove_llm::Context {
         system: vec![system.to_owned()],
         messages: vec![dove_llm::Message::User(dove_llm::UserMessage {
@@ -520,6 +524,66 @@ pub fn complete_priced(role: &str, system: &str, prompt: &str, mut on: impl FnMu
     let reply = reply.context("The model sent no answer.")?;
     let cost = Some(reply.usage.cost.total);
     Ok(Priced { text: reply_text(reply)?, provider, cost })
+}
+
+/// `role`'s model, its sign-in and the API that talks to it.
+fn connect<'a>(runtime: &'a Runtime, role: &str) -> anyhow::Result<(dove_llm::Model, dove_llm::ResolvedAuth, &'a dyn dove_llm::Provider)> {
+    use dove_llm::CredentialSource as _;
+    let model = resolve_model(runtime, role)?;
+    let auth = runtime
+        .auth
+        .resolve(&model.provider)?
+        .with_context(|| format!("Not signed in to {}.", model.provider))?;
+    let provider = runtime.providers.get(model.api).with_context(|| format!("dove can't talk to {}'s API.", model.provider))?;
+    Ok((model, auth, provider))
+}
+
+/// A [`converse`] answer, and whether it ran out of room before its end.
+pub struct Reply {
+    pub text: String,
+    pub cut_off: bool,
+}
+
+/// Ask `role`'s model (as [`complete`] picks it) with a conversation:
+/// `turns` alternate what is asked and what the model answered, starting
+/// and ending with what is asked (Build with AI sends a flow's problems
+/// back). The answer may run to `max_tokens` (the model's own ceiling at
+/// most), long enough for a whole flow. Blocking.
+pub fn converse(role: &str, system: &str, turns: &[String], max_tokens: u32) -> anyhow::Result<Reply> {
+    let runtime = runtime()?;
+    let (model, auth, provider) = connect(&runtime, role)?;
+    let text = |text: &String| vec![dove_llm::Content::Text { text: text.clone(), text_signature: None }];
+    let messages = turns
+        .iter()
+        .enumerate()
+        .map(|(index, said)| match index % 2 {
+            0 => dove_llm::Message::User(dove_llm::UserMessage { content: text(said), timestamp: 0 }),
+            _ => dove_llm::Message::Assistant(dove_llm::AssistantMessage {
+                content: text(said),
+                api: model.api,
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                usage: dove_llm::Usage::default(),
+                stop_reason: dove_llm::StopReason::Stop,
+                error_message: None,
+                response_id: None,
+                timestamp: 0,
+            }),
+        })
+        .collect();
+    let context = dove_llm::Context { system: vec![system.to_owned()], messages, tools: Vec::new() };
+    let max_tokens = if model.max_tokens > 0 { max_tokens.min(model.max_tokens) } else { max_tokens };
+    let options = dove_llm::StreamOptions { max_tokens: Some(max_tokens), ..dove_llm::StreamOptions::default() };
+    let mut reply = None;
+    provider.stream(&model, &context, &options, &auth, &mut |event| {
+        if let dove_llm::StreamEvent::Done(message) = event {
+            reply = Some(message);
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    let reply = reply.context("The model sent no answer.")?;
+    let cut_off = reply.stop_reason == dove_llm::StopReason::Length;
+    Ok(Reply { text: reply_text(reply)?, cut_off })
 }
 
 /// The model `role` runs on, else the lead's.

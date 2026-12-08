@@ -332,7 +332,6 @@ impl RenderOnce for FlightBar {
             .gap(px(4.))
             .rounded(t.radius_bar)
             .shadow(vec![t.bar_shadow.clone()])
-            .backdrop_blur(t.glass_blur)
             .bg(t.glass_bg)
             .border_1()
             .border_color(t.glass_border)

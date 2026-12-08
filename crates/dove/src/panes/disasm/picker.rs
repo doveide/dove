@@ -157,7 +157,6 @@ impl Render for FunctionPicker {
             .p(px(6.))
             .gap(px(4.))
             .rounded(t.radius_popover)
-            .backdrop_blur(t.popover_blur)
             .bg(t.popover_bg)
             .border_1()
             .border_color(t.glass_border)

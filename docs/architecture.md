@@ -107,8 +107,7 @@ assets/            brand images and .ico, bundled Inter + JetBrains Mono, file-t
 
 Views read only `theme::tokens(cx)` and animate through `motion`; chrome is separate from
 panes; all icons are SVG (Lucide via gpui-component, Simple Icons for file types). The window
-uses `WindowBackgroundAppearance::Blurred` for the Glass and Clear materials (never on Windows 10:
-`Material::on_this_system` makes it Solid there and Settings holds the row), and every overlay
+is opaque and nothing in it blurs what is behind it, and every overlay
 (flight sheet, dock menu, path popover, agents popover, nest, settings, agents manager) is an
 absolutely positioned layer in `Workspace::render`, because the dock has no floating panes.
 
