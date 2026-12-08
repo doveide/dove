@@ -90,9 +90,10 @@ jobs:
       - name: Build and bundle
         run: tools/release/bundle-mac.sh
 
-      # A tar, because an artifact drops dove's executable bit.
+      # A tar, because an artifact drops dove's executable bit. -h: cargo leaves dove.dSYM as a
+      # link into its build folder, and the tag needs the folder, not the link.
       - name: Keep dove and dove.dSYM for the tag
-        run: tar -cf "$RUNNER_TEMP/dove-macos.tar" -C target/release dove dove.dSYM
+        run: tar -chf "$RUNNER_TEMP/dove-macos.tar" -C target/release dove dove.dSYM
 
       - uses: actions/upload-artifact@v4
         with:
