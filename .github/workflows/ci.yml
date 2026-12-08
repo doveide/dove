@@ -78,7 +78,7 @@ jobs:
       # every commit; v2 because older entries hold no vendor/ crates.
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.head_ref == 'feat/176-ci-cache-workspace-crates' }}
           prefix-key: v2-rust
           workspaces: crates/dove -> ../../target
           cache-workspace-crates: true
