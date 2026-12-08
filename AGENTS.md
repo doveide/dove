@@ -1,6 +1,6 @@
 # Rules for agents working on dove
 
-Every AI agent (Claude Code, Codex, Cursor, Copilot, omp, …) and every person sending a change
+Every AI agent (Claude Code, Codex, Cursor, Copilot, …) and every person sending a change
 follows this file. [CONTRIBUTING.md](CONTRIBUTING.md) also applies in full: how to build, where
 code goes, what a test must do. This file covers branches, commits, pushes and pull requests.
 
