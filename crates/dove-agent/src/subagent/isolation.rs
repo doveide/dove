@@ -839,6 +839,10 @@ fn create_worktree(root: &Path, copy: &Path) -> Result<String, String> {
     let identity = ["-c", "user.name=Flock", "-c", "user.email=flock@dove.invalid", "-c", "commit.gpgsign=false"];
     let mut commit: Vec<&str> = NO_HOOKS.to_vec();
     commit.extend(identity);
+    // A commit starts `git maintenance run --auto`, which (git 2.54's default)
+    // prunes every `.git/worktrees` entry without a `gitdir` file yet: a
+    // sibling's `worktree add` in progress, which then fails.
+    commit.extend(["-c", "maintenance.auto=false"]);
     commit.extend(["commit", "-q", "--no-verify", "--allow-empty", "-m", "Flock: the lead's tree"]);
     git(copy, &commit)?;
     git(copy, &["rev-parse", "HEAD"]).map(|base| base.trim().to_owned())
