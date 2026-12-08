@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-58A6FF?style=flat&colorA=222222" alt="License: Apache-2.0"></a>
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="https://www.gpui.rs"><img src="https://img.shields.io/badge/UI-GPUI-D97757?style=flat&colorA=222222" alt="GPUI"></a>
-  <img src="https://img.shields.io/badge/platform-Windows-0078D4?style=flat&colorA=222222" alt="Platform: Windows">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4?style=flat&colorA=222222" alt="Platforms: Windows, macOS, and Linux">
   <a href="https://discord.gg/doveai"><img src="https://img.shields.io/badge/Discord-5865F2?style=flat&colorA=222222&logo=discord&logoColor=white" alt="Discord"></a>
 </p>
 
@@ -32,17 +32,33 @@ provider. Free and open source.
 
 **90+** providers · **15+** languages with language servers · **8** test runners · **6** debug adapters · **0** accounts
 
+## Platform support
+
+| OS | x86-64 (Intel/AMD) | ARM64 |
+| --- | --- | --- |
+| Windows | Release package or source build | Source build only |
+| macOS | Source build only | Release package or source build (Apple Silicon) |
+| Linux | Release package or source build | Release package or source build |
+
+Release packages are not available for every version. The [v0.1.0 release](https://github.com/doveide/dove/releases/tag/v0.1.0)
+only has Apple Silicon downloads. Check [Releases](https://github.com/doveide/dove/releases)
+for your platform, or [build from source](#build-and-run).
+
 > [!NOTE]
-> dove runs on Windows 10 and 11, Apple Silicon Macs, and Linux (x86-64 and ARM64).
 > **dove v2**, a rebuild on our own GPU renderer with a new design, is in the works
 > and will land in this repository when it's ready.
 
 ## Contents
 
+- [Platform support](#platform-support)
 - [Install on macOS](#install-on-macos)
 - [Install on Windows](#install-on-windows)
 - [Install on Linux](#install-on-linux)
 - [Build and run](#build-and-run)
+  - [Build on macOS](#build-on-macos)
+  - [Build on Windows](#build-on-windows)
+  - [Build on Linux](#build-on-linux)
+- [First launch](#first-launch)
 - [What it does](#what-it-does)
   - [01 · A team, not a chat box](#01--a-team-not-a-chat-box)
   - [02 · Design your own team as a graph](#02--design-your-own-team-as-a-graph)
@@ -80,10 +96,10 @@ Then open a folder from a terminal with `dove .`.
 
 ## Install on Windows
 
-Windows 10 (1703 or newer) and 11, x64. Download `dove-<version>-x64-setup.exe` from
-[Releases](https://github.com/doveide/dove/releases) and run it. It installs dove for all users,
-puts `dove` on the PATH, and upgrades an older install in place. Uninstall it under **Settings ›
-Apps › Installed apps**.
+Windows 10 (1703 or newer) and 11, x64. If your chosen [release](https://github.com/doveide/dove/releases)
+has `dove-<version>-x64-setup.exe`, download and run it. Otherwise, [build from source](#build-on-windows).
+The installer installs dove for all users, adds `dove` to the PATH, and upgrades an older install
+in place. Uninstall it under **Settings › Apps › Installed apps**.
 
 - **Save your work first.** The setup and the uninstaller close a running dove without asking it
   to save.
@@ -97,7 +113,8 @@ terminal with `dove .`.
 
 ## Install on Linux
 
-x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer):
+x86-64 (Ubuntu 22.04 or newer) and ARM64 (Ubuntu 24.04 or newer). If there is no package for your
+architecture on [Releases](https://github.com/doveide/dove/releases), [build from source](#build-on-linux).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/doveide/dove/main/install.sh | sh
@@ -115,26 +132,50 @@ Then open a folder with `dove .`. dove uses the system's Vulkan driver and audio
 
 ## Build and run
 
-Use the current stable Rust toolchain. On Windows, use MSVC and install the Windows SDK (for
-`fxc.exe` and `rc.exe`; it comes with Visual Studio's C++ workload). For Linux build dependencies,
-see [the release instructions](tools/release/README.md#linux).
+Use the current stable Rust toolchain and clone the repository:
 
 ```sh
 git clone https://github.com/doveide/dove
 cd dove
-cargo build --release
-target/release/dove.exe C:/path/to/project
 ```
 
-`dove.exe` needs no runtime: copy it (and `dove.pdb`, for readable crash reports) anywhere, or
-pack it into the installer with [`tools/release/bundle-windows.ps1`](tools/release/README.md#windows).
+### Build on macOS
+
+Install the Xcode Command Line Tools (`xcode-select --install`) and CMake.
+
+```sh
+cargo run --release --locked -p dove -- .
+```
+
+The [macOS Cargo runner](tools/dev/macos-run.sh) launches `target/release/dove-dev.app`, a dev
+app bundle that lets macOS grant notification and microphone permissions.
+
+### Build on Windows
+
+Install Visual Studio's C++ workload (MSVC and the Windows SDK, for `fxc.exe` and `rc.exe`) and
+CMake. On ARM64, also install LLVM and Ninja and follow the
+[ARM64 setup](CONTRIBUTING.md#build) before running Cargo in the same shell.
+
+```powershell
+cargo run --release --locked -p dove -- .
+```
+
+On x64, `target\release\dove.exe` needs no extra runtime. Copy it (and `dove.pdb`, for readable
+crash reports) anywhere, or [package it as an installer](tools/release/README.md#windows).
+
+### Build on Linux
+
+Install the [Linux build dependencies](CONTRIBUTING.md#build) listed for Debian and Ubuntu.
+
+```sh
+cargo run --release --locked -p dove -- .
+```
+
+## First launch
+
 On first launch dove shows what it found on your machine; pick a provider under
 **Settings › Providers** (Ctrl+,) to give Flock a model. Environment variables such as
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` work too.
-
-On macOS, `cargo run -p dove -- path/to/project` starts dove from a dev app bundle
-(`target/<profile>/dove-dev.app`, named "dove dev"), because macOS only gives system notifications
-and the microphone to a bundled app. Allow "dove dev" to send notifications the first time it asks.
 
 ## What it does
 
