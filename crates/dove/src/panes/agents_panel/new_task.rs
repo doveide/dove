@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use super::{
     CodeRef,
-    model_menu::{ModelMenu, ModelMenuEvent},
+    model_menu::chat_picker,
     symbol_picker::{SymbolPicker, SymbolPickerEvent},
     task_view::{add_code, context_items},
 };
@@ -49,7 +49,6 @@ pub struct NewTask {
     /// Shows the flow as a chip in the box's bar (the Agents tab's box).
     flow_chip: bool,
     menu: Option<(Entity<Menu>, Subscription)>,
-    model_menu: Option<(Entity<ModelMenu>, Subscription)>,
     symbol_picker: Option<(Entity<SymbolPicker>, Subscription)>,
     /// What a follow-up or branched task carries from the task it came
     /// from (its brief and a summary), put before the typed prompt when
@@ -82,7 +81,6 @@ impl NewTask {
             flow: None,
             flow_chip: false,
             menu: None,
-            model_menu: None,
             symbol_picker: None,
             carried: None,
             placeholder: PLACEHOLDER,
@@ -250,29 +248,23 @@ impl NewTask {
                 cx.notify();
             }
             ComposerEvent::ModelPicker => {
-                if self.model_menu.take().is_some() {
-                    cx.notify();
-                    return;
-                }
                 let current = self.model.clone().or_else(|| tasks::default_model(cx));
                 let anchor = self.composer.read(cx).model_anchor();
-                let effort = self.effort.clone();
-                let menu = cx.new(|cx| ModelMenu::new(current, effort, anchor, window, cx));
-                let subscription = cx.subscribe_in(&menu, window, |this, _, event: &ModelMenuEvent, window, cx| {
-                    match event {
-                        ModelMenuEvent::Picked(id) => {
-                            this.model = Some(id.clone());
-                            this.model_menu = None;
-                            this.sync(cx);
-                        }
-                        ModelMenuEvent::Effort(level) => this.effort = level.clone(),
-                        ModelMenuEvent::Dismissed => this.model_menu = None,
-                    }
-                    this.composer.update(cx, |composer, cx| composer.focus(window, cx));
-                    cx.notify();
+                let (this, effort_of) = (cx.weak_entity(), cx.weak_entity());
+                let set_effort = move |level, _: &mut Window, cx: &mut App| {
+                    let _ = effort_of.update(cx, |this, cx| {
+                        this.effort = Some(level);
+                        cx.notify();
+                    });
+                };
+                chat_picker(format!("new-task-model-{}", cx.entity_id()), current, self.effort.clone(), anchor, set_effort).open(window, cx, move |model, _, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.model = Some(model);
+                        this.sync(cx);
+                        this.composer.update(cx, |composer, cx| composer.focus(window, cx));
+                        cx.notify();
+                    });
                 });
-                self.model_menu = Some((menu, subscription));
-                cx.notify();
             }
             ComposerEvent::ChangeDefaultPermission => window.dispatch_action(Box::new(crate::actions::OpenProvidersSettings), cx),
             ComposerEvent::Resume(query) => cx.emit(NewTaskEvent::Resume(query.clone())),
@@ -297,7 +289,6 @@ impl Render for NewTask {
             .w_full()
             .child(self.composer.clone())
             .children(self.menu.as_ref().map(|(menu, _)| menu_overlay(menu, cx)))
-            .children(self.model_menu.as_ref().map(|(menu, _)| deferred(menu.clone()).with_priority(2)))
             .children(self.symbol_picker.as_ref().map(|(picker, _)| deferred(picker.clone()).with_priority(2)))
     }
 }

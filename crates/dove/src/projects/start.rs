@@ -23,6 +23,7 @@ use gpui_kit::*;
 use super::{model, ui};
 use crate::{
     kit::{self, Menu, MenuEvent, MenuItem},
+    settings::registry::Page,
     theme::{Tokens, tokens, with_alpha},
 };
 
@@ -38,6 +39,8 @@ pub enum StartEvent {
     Clone,
     NewProject,
     Bring,
+    /// Settings, at this page (Settings, AI and models).
+    Settings(Page),
 }
 
 /// What the screen knows of a recent project's folder.
@@ -265,7 +268,7 @@ impl StartScreen {
             .child(also("start-bring", IconName::ArrowDown, 12., "Bring settings from VS Code or Cursor", None).on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Bring))))
             .child(
                 also("start-settings", IconName::Settings, 19., "Settings", Some(ui::kbd(concat!(crate::actions::secondary_name!(), " ,"), &t).into_any_element()))
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenSettings), cx)),
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Settings(Page::General)))),
             )
             .child(
                 also(
@@ -275,7 +278,7 @@ impl StartScreen {
                     "AI and models",
                     Some(div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(format!("{connected} connected")).into_any_element()),
                 )
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::actions::OpenProvidersSettings), cx)),
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(StartEvent::Settings(Page::Ai)))),
             )
             .child(div().flex_1())
             .child(
@@ -285,7 +288,17 @@ impl StartScreen {
                     .gap(px(16.))
                     .child(link("start-github", ui::GITHUB_MARK, "GitHub", crate::pages::settings::about::GITHUB))
                     .child(link("start-discord", ui::DISCORD_MARK, "Discord", crate::pages::settings::about::DISCORD))
-                    .child(div().text_size(px(12.)).line_height(px(15.)).text_color(t.text_faint).child("MIT license")),
+                    .child(
+                        div()
+                            .id("start-license")
+                            .cursor_pointer()
+                            .hover(|this| this.opacity(0.8))
+                            .on_click(|_, _, cx| cx.open_url(crate::pages::settings::about::LICENSE))
+                            .text_size(px(12.))
+                            .line_height(px(15.))
+                            .text_color(t.text_faint)
+                            .child("Apache-2.0 license"),
+                    ),
             )
     }
 

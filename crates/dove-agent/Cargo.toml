@@ -23,6 +23,8 @@ dove-dap.workspace = true
 dove-lsp.workspace = true
 # Line mapping across a write, to tell new diagnostics from old ones.
 dove-diff.workspace = true
+# The worktrees of isolated agents, made and removed as dove's other copies are.
+dove-git.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde = { workspace = true, features = ["rc"] }

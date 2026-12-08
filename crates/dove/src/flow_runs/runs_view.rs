@@ -33,6 +33,7 @@ use gpui_kit::*;
 
 use super::{node_hue, replay::Replay, when};
 use crate::{
+    ai::picker,
     kit::{Btn, Menu, MenuEvent, MenuItem, Segmented, menu_overlay},
     theme::{Tokens, tokens, with_alpha},
 };
@@ -92,13 +93,12 @@ pub fn wants_runs(flow: &FlowId, cx: &App) -> bool {
     cx.try_global::<OpenRequest>().and_then(|request| request.0.as_ref()).is_some_and(|(wanted, _, _)| wanted == flow)
 }
 
-/// Show run `run` of `flow` in its Runs tab: selected, or replaying.
+/// Show run `run` of `flow` in its Runs tab: selected, or replaying. The
+/// flow opens where it is now, else as the run kept it ([`super::open_flow`]).
 pub fn open_run(flow: FlowId, run: String, replay: bool, window: &mut Window, cx: &mut App) {
+    let ran = super::record(&run, cx).and_then(|record| record.flow());
     cx.default_global::<OpenRequest>().0 = Some((flow.clone(), run, replay));
-    let Some(workspace) = cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()) else { return };
-    window.defer(cx, move |window, cx| {
-        workspace.update(cx, |workspace, cx| workspace.open_flow_editor(flow, window, cx));
-    });
+    super::open_flow(flow, ran, window, cx);
 }
 
 impl RunsView {
@@ -607,7 +607,7 @@ impl RunsView {
                     } else if step.mark == Mark::Done {
                         Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element()
                     } else {
-                        Icon::new(IconName::LoaderCircle).size(px(14.)).text_color(t.blue).into_any_element()
+                        crate::kit::spinner(14., t.blue).into_any_element()
                     })
                     .child(crate::kit::dot(node_hue(flow.as_ref(), &step.node, t)).size(px(7.)))
                     .child(div().text_size(px(12.5)).text_color(t.text).child(step.name.clone()))
@@ -822,6 +822,8 @@ impl RunsView {
         let cost = run.steps().into_iter().find(|step| step.node == again.node).map(|step| step.cost).filter(|cost| *cost > 0.);
         let is_agent = super::find(flow.as_ref(), &again.node).is_some_and(|node| node.kind.agent().is_some());
         let model_label = picked.clone().unwrap_or_else(|| super::model_name(&current));
+        let in_use: Option<Arc<str>> =
+            again.model.clone().or_else(|| (!current.is_empty()).then(|| crate::flow_editor::geometry::strip_effort(current.trim()).into()));
         let card = v_flex()
             .w(px(316.))
             .gap(px(10.))
@@ -874,17 +876,31 @@ impl RunsView {
                         .child(
                             h_flex()
                                 .id("again-model")
+                                .role(accesskit::Role::ComboBox)
+                                .aria_label(format!("{name} uses {model_label}: change"))
+                                .relative()
                                 .gap(px(5.))
                                 .py(px(3.))
                                 .px(px(7.))
                                 .rounded(px(6.))
                                 .bg(t.veil(0x0f))
                                 .border_1()
-                                .border_color(t.veil(0x1a))
+                                .border_color(if picker::is_open("again-model", cx) { t.blue } else { t.veil(0x1a) })
                                 .cursor_pointer()
                                 .child(div().text_size(px(11.5)).text_color(t.text).child(model_label.clone()))
                                 .child(Icon::new(IconName::ChevronDown).size(px(12.)).text_color(t.text_muted))
-                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| this.open_models(event.position(), window, cx))),
+                                .child(picker::anchor("again-model"))
+                                .on_click(cx.listener(move |_, _, window, cx| {
+                                    let this = cx.weak_entity();
+                                    picker::Request::new("again-model", in_use.clone()).tools().open(window, cx, move |model, _, _, cx| {
+                                        let _ = this.update(cx, |view, cx| {
+                                            if let Some(again) = &mut view.again {
+                                                again.model = Some(model);
+                                            }
+                                            cx.notify();
+                                        });
+                                    });
+                                })),
                         )
                         .when(picked.is_some() && !current.is_empty(), |this| this.child(div().text_size(px(11.)).text_color(t.text_muted).child(format!("was {}", super::model_name(&current)))))
                         .child(div().flex_1())
@@ -938,33 +954,6 @@ impl RunsView {
                     }))),
             );
         overlay(card, t)
-    }
-
-    fn open_models(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let this = cx.weak_entity();
-        let items: Vec<MenuItem> = crate::tasks::model_choices(cx)
-            .into_iter()
-            .map(|choice| {
-                let (this, id) = (this.clone(), choice.id.clone());
-                MenuItem::new(choice.name.clone()).detail(choice.group.clone()).on_select(move |_, cx| {
-                    let _ = this.update(cx, |view, cx| {
-                        if let Some(again) = &mut view.again {
-                            again.model = Some(id.clone());
-                        }
-                        cx.notify();
-                    });
-                })
-            })
-            .collect();
-        let menu = cx.new(|cx| Menu::new(items, at, Anchor::TopLeft, window, cx).width(240.));
-        let subscription = cx.subscribe(&menu, |this: &mut Self, _, event: &MenuEvent, cx| {
-            if matches!(event, MenuEvent::Dismissed) {
-                this.menu = None;
-                cx.notify();
-            }
-        });
-        self.menu = Some((menu, subscription));
-        cx.notify();
     }
 }
 
@@ -1106,7 +1095,7 @@ pub fn status_icon(status: Status, t: &Tokens) -> AnyElement {
         Status::Stopped => Icon::new(IconName::Square).size(px(13.)).text_color(t.text_muted).into_any_element(),
         Status::Finished => Icon::new(IconName::CircleCheck).size(px(12.)).text_color(t.green).into_any_element(),
         Status::Failed | Status::Paused => Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red).into_any_element(),
-        Status::Running => Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.blue).into_any_element(),
+        Status::Running => crate::kit::spinner(13., t.blue).into_any_element(),
     }
 }
 
@@ -1123,16 +1112,11 @@ fn tone_color(tone: Tone, status: Status, t: &Tokens) -> Hsla {
 /// How a run of `flow` is started: a saved flow by id, else the project's
 /// `.dove/flows` file that has it.
 fn flow_choice(flow: &FlowId, cx: &App) -> FlowChoice {
-    let saved = super::agent_dir().is_some_and(|dir| dove_flow::FlowStore::open(&dir).path(flow).is_some());
-    if !saved
-        && let Some(root) = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf())
-        && let Ok(entries) = std::fs::read_dir(root.join(".dove").join("flows"))
+    let root = cx.try_global::<crate::panes::PaneDeps>().map(|deps| deps.project.read(cx).root().to_path_buf());
+    if let Some(dir) = super::agent_dir()
+        && let dove_flow::store::Whereabouts::Project(path) = dove_flow::FlowStore::open(&dir).locate(root.as_deref(), flow)
     {
-        for entry in entries.flatten() {
-            if std::fs::read_to_string(entry.path()).ok().and_then(|text| dove_flow::parse(&text).ok()).is_some_and(|found| found.id == *flow) {
-                return FlowChoice::File(entry.path());
-            }
-        }
+        return FlowChoice::File(path);
     }
     FlowChoice::Saved(flow.as_str().into())
 }

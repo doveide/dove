@@ -134,6 +134,15 @@ impl Wire {
         }
     }
 
+    /// The same wire, holding at most `control` and `bulk` bytes for the
+    /// peer instead of [`CONTROL_QUEUE_CAP`] and [`BULK_QUEUE_CAP`].
+    #[cfg(test)]
+    pub(crate) fn capped(mut self, control: usize, bulk: usize) -> Wire {
+        self.control = Budget::new(control);
+        self.bulk = Budget::new(bulk);
+        self
+    }
+
     /// Queues a frame on the control stream; `false` when it was dropped
     /// because too much is already waiting for the peer.
     pub(crate) fn send(&self, bytes: Bytes) -> bool {

@@ -285,11 +285,11 @@ fn render_tab(
 
 /// The spinner of a shell that is starting, the warning of one that
 /// exited badly.
-fn state_icon(state: ShellState, t: &crate::theme::Tokens) -> Option<Icon> {
+fn state_icon(state: ShellState, t: &crate::theme::Tokens) -> Option<AnyElement> {
     match state {
-        ShellState::Starting => Some(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary)),
+        ShellState::Starting => Some(kit::spinner(13., t.text_secondary).into_any_element()),
         ShellState::Exited(code) if code != 0 => {
-            Some(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red))
+            Some(Icon::new(IconName::TriangleAlert).size(px(12.)).text_color(t.red).into_any_element())
         }
         _ => None,
     }

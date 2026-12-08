@@ -299,6 +299,27 @@ impl A11y {
         }
     }
 
+    /// dove patch (a11y transact): forget what the prepaint since `mark`
+    /// added, for a prepaint [`crate::Window::transact`] throws away (a list
+    /// laying its items out again after an autoscroll), so the next try can
+    /// add the same nodes without counting them twice.
+    pub(crate) fn rollback(&mut self, mark: A11yMark) {
+        for (id, _) in self.nodes.all_nodes.drain(mark.nodes..) {
+            self.nodes.seen_ids.remove(&id);
+            #[cfg(debug_assertions)]
+            self.nodes.node_info.remove(&id);
+        }
+        if let Some(parent) = self.nodes.nodes_stack.last_mut() {
+            let kept: Vec<NodeId> = parent.children().iter().take(mark.children).copied().collect();
+            parent.set_children(kept);
+        }
+        for (id, _) in self.focusable_log.drain(mark.focusable..) {
+            self.focus_ids.remove(&id);
+        }
+        self.nodes.focus = mark.focus;
+        self.nodes.active_descendant = mark.active_descendant;
+    }
+
     /// dove patch (a11y of cached views): add again what a cached view's
     /// prepaint added when it last ran, as its reused prepaint adds nothing.
     /// `focused`: what has keyboard focus now.
@@ -459,16 +480,19 @@ impl<'a> A11ySubtreeBuilder<'a> {
     pub fn push_child(&mut self, id: NodeId, node: accesskit::Node) -> bool {
         let pushed = self.nodes.push_leaf(id, node);
         #[cfg(debug_assertions)]
-        if pushed {
-            self.nodes.record_node_info(
-                id,
-                debug::NodeDebugInfo {
-                    synthetic: true,
-                    view: self.creator.view,
-                    element_id: self.creator.element_id.clone(),
-                    source_location: self.creator.source_location,
-                },
-            );
+        {
+            let info = debug::NodeDebugInfo {
+                synthetic: true,
+                view: self.creator.view,
+                element_id: self.creator.element_id.clone(),
+                source_location: self.creator.source_location,
+            };
+            if pushed {
+                self.nodes.record_node_info(id, info);
+            } else {
+                // dove patch (a11y duplicates logged)
+                self.nodes.report_duplicate(id, info);
+            }
         }
         pushed
     }
@@ -498,6 +522,10 @@ pub(crate) struct A11yNodeBuilder {
     active_descendant: Option<NodeId>,
     #[cfg(debug_assertions)]
     node_info: FxHashMap<NodeId, debug::NodeDebugInfo>,
+    // dove patch (a11y duplicates logged): the duplicate ids already
+    // reported, kept across frames so each is logged once.
+    #[cfg(debug_assertions)]
+    reported_duplicates: FxHashSet<NodeId>,
 }
 
 impl A11yNodeBuilder {
@@ -511,6 +539,8 @@ impl A11yNodeBuilder {
             active_descendant: None,
             #[cfg(debug_assertions)]
             node_info: FxHashMap::default(),
+            #[cfg(debug_assertions)]
+            reported_duplicates: FxHashSet::default(),
         }
     }
 
@@ -520,19 +550,37 @@ impl A11yNodeBuilder {
         self.node_info.insert(id, info);
     }
 
+    /// Logs (once per id) that `second` was dropped from the tree because
+    /// its id was already pushed this frame, naming both elements.
+    // dove patch (a11y duplicates logged): upstream panics on a duplicate
+    // in debug builds (`debug_assert!` in `can_push`), which closed dove
+    // for an a11y bookkeeping mistake. The node is dropped as in a release
+    // build, and the error says which elements share the id.
+    #[cfg(debug_assertions)]
+    pub(crate) fn report_duplicate(&mut self, id: NodeId, second: debug::NodeDebugInfo) {
+        if !self.reported_duplicates.insert(id) {
+            return;
+        }
+        let describe = |info: &debug::NodeDebugInfo| {
+            let location = info.source_location.map(|at| format!("{}:{}", at.file(), at.line())).unwrap_or_else(|| "unknown place".into());
+            format!(
+                "{}element {} in {} at {location}",
+                if info.synthetic { "synthetic child of " } else { "" },
+                info.element_id.as_deref().unwrap_or("(no id)"),
+                info.view.unwrap_or("(no view)"),
+            )
+        };
+        let first = self.node_info.get(&id).map(describe).unwrap_or_else(|| "an element".into());
+        log::error!(
+            "Duplicate a11y node id {id:?}: {} pushed it after {first}; the second is left out of the a11y tree",
+            describe(&second)
+        );
+    }
+
     #[must_use]
     fn can_push(&mut self, id: NodeId) -> bool {
         debug_assert!(!self.ids_stack.is_empty(), "node pushed before push_root");
-
-        if !self.seen_ids.insert(id) {
-            debug_assert!(
-                false,
-                "Duplicate a11y node id: {id:?}. In a release build, this node would be silently discarded from the a11y tree."
-            );
-            return false;
-        }
-
-        true
+        self.seen_ids.insert(id)
     }
 
     /// Push a new node onto the stack. It becomes a child of the current

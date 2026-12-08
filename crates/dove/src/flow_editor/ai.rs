@@ -470,7 +470,7 @@ impl Render for AiPanel {
             chat = chat.child(
                 h_flex()
                     .gap(px(6.))
-                    .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.purple))
+                    .child(crate::kit::spinner(13., t.purple))
                     .child(div().text_size(px(12.5)).text_color(t.text_muted).child("Building…")),
             );
         }

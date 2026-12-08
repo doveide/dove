@@ -1,6 +1,6 @@
-//! The board's popovers: the ⋯ menus of a card and of a done card, the
-//! models to change to, what an agent did (on hover), the files a request
-//! touches, what compacting keeps, and Clear's question.
+//! The board's popovers: the ⋯ menus of a card and of a done card, what an
+//! agent did (on hover), the files a request touches, what compacting
+//! keeps, and Clear's question. Change model opens the model picker.
 
 use std::sync::Arc;
 
@@ -78,7 +78,6 @@ impl AgentsPage {
                 (anchor, 240., self.done_menu(card, &t, cx))
             }
             Popup::PastMenu { past, anchor } => (anchor, 240., self.past_menu(&past, &t, cx)),
-            Popup::Models { session, anchor } => (anchor, 240., self.models_menu(&session, &t, cx)?),
             Popup::Agent { session, agent, anchor } => (anchor, 310., self.agent_popover(&session, &agent, &t, cx)?),
             Popup::Files { session, request, files, anchor } => {
                 let card = card_of(&session)?;
@@ -143,10 +142,7 @@ impl AgentsPage {
         if !session.read(cx).models().1.is_empty() {
             let s = session.clone();
             rows.push(Row::Item(
-                Item::new(IconName::Bot, "Change model", move |this, at, _, cx| {
-                    this.popup = Some(Popup::Models { session: s.clone(), anchor: at });
-                    cx.notify();
-                })
+                Item::new(IconName::Bot, "Change model", move |this, at, window, cx| this.pick_model(s.clone(), at, window, cx))
                 .submenu(),
             ));
         }
@@ -228,32 +224,6 @@ impl AgentsPage {
             cx.notify();
         })));
         menu(rows, t, cx)
-    }
-
-    /// The models the task can change to.
-    fn models_menu(&self, session: &Entity<AgentSession>, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (current, models) = session.read(cx).models();
-        if models.is_empty() {
-            return None;
-        }
-        let current = current.clone();
-        let rows = models
-            .iter()
-            .map(|model| {
-                let s = session.clone();
-                let id = model.id.clone();
-                let mut item = Item::new(
-                    if current.as_ref() == Some(&model.id) { IconName::Check } else { IconName::Bot },
-                    model.name.clone(),
-                    move |this, _, _, cx| this.set_model(&s, id.clone(), cx),
-                );
-                if let Some(provider) = &model.provider {
-                    item = item.note(board::provider_name(&format!("{provider}/{}", model.id)));
-                }
-                Row::Item(item)
-            })
-            .collect();
-        Some(menu(rows, t, cx))
     }
 
     /// What an agent is doing, its last steps, and a way into its chat.
@@ -345,9 +315,9 @@ impl AgentsPage {
                                     .items_center()
                                     .gap(px(7.))
                                     .child(if running {
-                                        Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_secondary)
+                                        crate::kit::spinner(13., t.text_secondary).into_any_element()
                                     } else {
-                                        Icon::new(IconName::Check).size(px(14.)).text_color(t.green)
+                                        Icon::new(IconName::Check).size(px(14.)).text_color(t.green).into_any_element()
                                     })
                                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(if running { t.text } else { t.text_secondary }).child(title))
                                     .child(div().text_size(px(11.5)).text_color(t.text_faint).child(ago))

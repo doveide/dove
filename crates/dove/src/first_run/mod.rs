@@ -441,7 +441,7 @@ impl FirstRun {
                     .pb(px(18.))
                     .child(link("welcome-github", ui::GITHUB_MARK, "GitHub", about::GITHUB, &t))
                     .child(link("welcome-discord", ui::DISCORD_MARK, "Discord", about::DISCORD, &t))
-                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(concat!("MIT license · ", env!("CARGO_PKG_VERSION"))))
+                    .child(div().text_size(px(12.)).text_color(t.text_faint).child(concat!("Apache-2.0 license · ", env!("CARGO_PKG_VERSION"))))
                     .child(div().flex_1())
                     .child(
                         div()

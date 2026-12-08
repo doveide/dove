@@ -821,7 +821,7 @@ fn render_bar(change: &AiChange, panel: WeakEntity<FilePanel>, t: &Tokens) -> St
     let (one, two) = (panel.clone(), panel);
     match &change.phase {
         Phase::Writing { .. } => bar
-            .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(color).flex_none())
+            .child(crate::kit::spinner(13., color))
             .child(div().flex_shrink(1.).min_w_0().truncate().child(format!("Writing: {}", change.instruction)))
             .child(div().flex_1())
             .child(Btn::new("ai-stop", "Stop").small().icon(IconName::Square).on_click(move |_, _, cx| {

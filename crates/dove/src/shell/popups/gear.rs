@@ -3,14 +3,12 @@
 //! branch and settings"): quick controls for what people change most
 //! (theme, text size, layout, the model and permission new tasks start
 //! with, this month's spend) and every way into settings and help. Its
-//! Layout › and Model for new tasks › submenus open left of it, beside
-//! their rows.
+//! Layout › submenu opens left of it, beside its row, and Model for new
+//! tasks › opens the model picker there.
 //!
 //! The values are the settings the Settings pages edit: the theme
 //! preference, `appearance.ui_text_size`, the lead role's model, the
-//! approval mode new tasks start in, the starred models.
-
-use std::sync::Arc;
+//! approval mode new tasks start in.
 
 use gpui_kit::{
     base::Align,
@@ -23,10 +21,10 @@ use gpui_kit::{
 use super::*;
 use crate::{
     actions::{OpenKeyboardShortcuts, OpenSettings},
-    ai,
+    ai::{self, picker},
     chrome::provider_logo,
-    panes::agents_panel::model_menu::{price_label, quick_models, short_name},
-    settings::{CodeLayout, Settings},
+    panes::agents_panel::model_menu::short_name,
+    settings::CodeLayout,
     shell::text_size,
     tasks::{ModelChoice, Permission},
     theme::{self, ThemePreference},
@@ -34,11 +32,11 @@ use crate::{
 
 /// The popover's width.
 pub(super) const WIDTH: f32 = 330.;
-const MODEL_PICKER_WIDTH: f32 = 226.;
 const LAYOUT_MENU_WIDTH: f32 = 236.;
-/// Where the Layout and Model rows start, from the popover's top edge.
+/// Where the Layout row starts, from the popover's top edge.
 const LAYOUT_ROW_TOP: f32 = 99.;
-const MODEL_ROW_TOP: f32 = 166.;
+/// What the Model for new tasks row opens the model picker as.
+pub(super) const MODEL_KEY: &str = "gear-model";
 /// A submenu starts this far above its row, this far left of the popover.
 const SUB_RISE: f32 = 8.;
 const SUB_GAP: f32 = 2.;
@@ -47,9 +45,6 @@ const GITHUB_URL: &str = "https://github.com/doveide/dove";
 const DISCORD_URL: &str = "https://discord.gg/doveai";
 const GITHUB_LOGO: &str = "icons/brand/github.svg";
 const DISCORD_LOGO: &str = "icons/brand/discord.svg";
-const STAR: &str = "icons/brand/star.svg";
-/// The recent models the picker remembers.
-const RECENT_KEPT: usize = 8;
 
 /// "Follows Windows": what Auto follows, by platform.
 fn system_name() -> &'static str {
@@ -79,19 +74,6 @@ fn spend_label(spent: f64, budget: Option<f64>) -> (String, Option<f32>) {
     }
 }
 
-/// Put `id` first among the recent models (the chat's picker keeps the
-/// same list).
-fn remember(id: &str) -> Vec<String> {
-    let mut stored = Settings::load();
-    stored.recent_models.retain(|recent| recent != id);
-    stored.recent_models.insert(0, id.to_string());
-    stored.recent_models.truncate(RECENT_KEPT);
-    if let Err(err) = stored.save() {
-        log::warn!("could not save settings: {err:#}");
-    }
-    stored.recent_models
-}
-
 /// A model's mark: its provider's logo, a robot on this machine.
 fn model_glyph(choice: &ModelChoice) -> Glyph {
     match provider_logo::logo(&choice.id, Some(&choice.provider)) {
@@ -110,7 +92,7 @@ impl ShellPopups {
         let layout = self.workspace.upgrade().map(|workspace| workspace.read(cx).code_layout()).unwrap_or_default();
         vec![
             Line::Row(Row::new(Glyph::None, "Layout", Target::Sub(Sub::Layout)).detail(layout_name(layout)).sub()),
-            Line::Row(Row::new(Glyph::None, "Model for new tasks", Target::Sub(Sub::Model)).sub()),
+            Line::Row(Row::new(Glyph::None, "Model for new tasks", Target::PickModel).sub()),
             Line::Row(Row::new(Glyph::Icon(IconName::Settings, 19.), "All settings", Target::action(OpenSettings)).keys(keys(&OpenSettings))),
             Line::Row(
                 Row::new(Glyph::Icon(IconName::Keyboard, 15.), "Keyboard shortcuts", Target::action(OpenKeyboardShortcuts))
@@ -128,89 +110,35 @@ impl ShellPopups {
         ]
     }
 
-    /// The model picker's lines: starred, recent, or what a search found
-    /// by provider; then "All models and providers".
-    pub(super) fn model_lines(&self, cx: &App) -> Vec<Line> {
-        let choices = tasks::model_choices(cx);
-        let current = tasks::default_model(cx);
-        let starred = ai::starred(cx);
-        let quick = quick_models(&choices, &starred, &self.recent_models, current.as_deref(), &self.query(cx));
-        // One model served by two providers (Claude Pro/Max and the
-        // Anthropic API both serve Opus): its rows name the provider.
-        let listed: Vec<&ModelChoice> = quick.starred.iter().chain(&quick.recent).chain(&quick.found).collect();
-        let twin = |choice: &ModelChoice| {
-            listed.iter().any(|other| other.id != choice.id && short_name(&other.name) == short_name(&choice.name))
-        };
-        let row = |choice: &ModelChoice| {
-            let mut row = Row::new(model_glyph(choice), short_name(&choice.name).to_string(), Target::Model(choice.id.clone()))
-                .checked(current.as_deref() == Some(&*choice.id), Check::Icon);
-            if twin(choice) {
-                row = row.detail(
-                    dove_llm::catalog::spec::provider(&choice.provider)
-                        .map_or_else(|| choice.group.clone(), |spec| SharedString::from(spec.name.clone())),
-                );
-            }
-            row.trailing = Some((price_label(choice.price).into(), choice.price.is_none_or(|price| price <= 0.)));
-            row.star = Some(starred.iter().any(|star| **star == *choice.id));
-            Line::Row(row)
-        };
-        let mut lines = Vec::new();
-        if !quick.starred.is_empty() {
-            lines.push(Line::Section("Starred".into()));
-            lines.extend(quick.starred.iter().map(&row));
-        }
-        if !quick.recent.is_empty() {
-            lines.push(Line::Section("Recent".into()));
-            lines.extend(quick.recent.iter().map(&row));
-        }
-        let mut group: Option<&SharedString> = None;
-        for choice in &quick.found {
-            if group != Some(&choice.group) {
-                group = Some(&choice.group);
-                lines.push(Line::Section(choice.group.clone()));
-            }
-            lines.push(row(choice));
-        }
-        if lines.is_empty() {
-            lines.push(Line::Section(if choices.is_empty() { "No models connected" } else { "No model matches" }.into()));
-        }
-        lines.push(Line::Row(Row::new(Glyph::None, "All models and providers", Target::AllModels)));
-        lines
-    }
-
-    /// Open `sub` (None: close the one open). The model picker's search
-    /// takes the keys while it is open.
-    pub(super) fn set_sub(&mut self, sub: Option<Sub>, selected: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let was = self.sub.map(|(sub, _)| sub);
-        if was == sub {
+    /// Open `sub` (None: close the one open).
+    pub(super) fn set_sub(&mut self, sub: Option<Sub>, selected: usize, _: &mut Window, cx: &mut Context<Self>) {
+        if self.sub.map(|(sub, _)| sub) == sub {
             return;
         }
         self.sub = sub.map(|sub| (sub, selected));
-        if sub == Some(Sub::Model) {
-            let count = tasks::model_choices(cx).len();
-            self.input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.set_placeholder(format!("Search {count} models"), window, cx);
-            });
-            self.input.read(cx).focus_handle(cx).focus(window, cx);
-        } else if was == Some(Sub::Model) {
-            self.focus.focus(window, cx);
-        }
         cx.notify();
     }
 
     /// The popover opened: read what it shows that isn't kept in memory.
     pub(super) fn gear_opened(&mut self, cx: &mut Context<Self>) {
         self.selected = NONE;
-        self.recent_models = Settings::load().recent_models;
         ai::refresh_spend(cx);
     }
 
-    /// Pick `model` for new tasks.
-    pub(super) fn pick_model(&mut self, model: Arc<str>, window: &mut Window, cx: &mut Context<Self>) {
-        self.recent_models = remember(&model);
-        tasks::use_model(model, cx);
-        self.close(window, cx);
+    /// Model for new tasks ›: the model picker beside its row; a pick is
+    /// the model new tasks start with, and closes the popover.
+    pub(super) fn pick_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_sub(None, NONE, window, cx);
+        let this = self.this.clone();
+        picker::Request::new(MODEL_KEY, tasks::default_model(cx)).tools().side(picker::Side::Left).open(window, cx, move |model, _, window, cx| {
+            tasks::use_model(model, cx);
+            // After the picker gave the focus back to the popover, which
+            // then gives it back to what had it.
+            let this = this.clone();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.close(window, cx));
+            });
+        });
     }
 
     // Drawing.
@@ -253,25 +181,20 @@ impl ShellPopups {
             .child(gear_separator(&t))
             .child(item(9));
         let submenu = self.sub.map(|(sub, selected)| match sub {
-            Sub::Layout => (
-                LAYOUT_ROW_TOP,
-                LAYOUT_MENU_WIDTH,
-                self.menu("gear-layout-menu", &self.sub_lines(sub, cx), LAYOUT_MENU_WIDTH, Some(selected), true, &t).into_any_element(),
-            ),
-            Sub::Model => (MODEL_ROW_TOP, MODEL_PICKER_WIDTH, self.render_model_picker(selected, cx)),
+            Sub::Layout => self.menu("gear-layout-menu", &self.sub_lines(sub, cx), LAYOUT_MENU_WIDTH, Some(selected), true, &t).into_any_element(),
         });
         div()
             .relative()
             .child(popover)
-            .when_some(submenu, |this, (top, width, menu)| {
+            .when_some(submenu, |this, menu| {
                 // The submenu hangs outside the popover: it records where,
                 // for a press in it not to count as one outside, and keeps
                 // the press from what lies under it.
                 this.child(
                     div()
                         .absolute()
-                        .top(px(top - SUB_RISE))
-                        .left(px(-width - SUB_GAP))
+                        .top(px(LAYOUT_ROW_TOP - SUB_RISE))
+                        .left(px(-LAYOUT_MENU_WIDTH - SUB_GAP))
                         .occlude()
                         .child(probe(self.sub_bounds.clone()))
                         .child(menu),
@@ -436,22 +359,32 @@ impl ShellPopups {
 
     /// The Layout › and Model for new tasks › rows: a value and a chevron.
     fn gear_control(&self, slot: usize, row: Row, t: &Tokens, cx: &App) -> AnyElement {
-        let Some(Target::Sub(sub)) = row.target.clone() else {
-            return div().into_any_element();
-        };
-        let open = self.sub.is_some_and(|(open, _)| open == sub);
-        let selected = open || self.selected == slot;
         let this = self.this.clone();
-        let label = if sub == Sub::Layout { "Layout" } else { "Model for new tasks" };
-        let value = match sub {
-            Sub::Layout => div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .child(div().text_size(px(12.)).text_color(t.text_muted).children(row.detail.clone()))
-                .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
-            Sub::Model => {
+        match row.target.clone() {
+            Some(Target::Sub(sub)) => {
+                let selected = self.sub.is_some_and(|(open, _)| open == sub) || self.selected == slot;
+                self.control_row("gear-layout", "Layout", selected, t)
+                    .cursor_pointer()
+                    .role(accesskit::Role::Button)
+                    .aria_label("Layout")
+                    .aria_selected(selected)
+                    .on_mouse_move(self.hover_row(Some(slot), Some(sub)))
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_sub(Some(sub), NONE, window, cx));
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().text_size(px(12.)).text_color(t.text_muted).children(row.detail.clone()))
+                            .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
+                    )
+                    .into_any_element()
+            }
+            Some(Target::PickModel) => {
+                let selected = picker::is_open(MODEL_KEY, cx) || self.selected == slot;
                 let current = tasks::default_model(cx);
                 let choice = current.as_ref().and_then(|id| tasks::model_choices(cx).into_iter().find(|choice| choice.id == *id));
                 let name: SharedString = match (&choice, &current) {
@@ -459,27 +392,31 @@ impl ShellPopups {
                     (None, Some(id)) => id.rsplit('/').next().unwrap_or_default().to_string().into(),
                     (None, None) => "None".into(),
                 };
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .when_some(choice.as_ref().map(model_glyph), |this, glyph| this.child(glyph_element(glyph, t)))
-                    .child(div().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(name))
-                    .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
+                self.control_row("gear-model", "Model for new tasks", selected, t)
+                    .relative()
+                    .cursor_pointer()
+                    .role(accesskit::Role::Button)
+                    .aria_label(format!("Model for new tasks: {name}"))
+                    .aria_selected(selected)
+                    .on_mouse_move(self.hover_row(Some(slot), None))
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |this, cx| this.pick_model(window, cx));
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .when_some(choice.as_ref().map(model_glyph), |this, glyph| this.child(glyph_element(glyph, t)))
+                            .child(div().text_size(px(12.5)).text_color(t.text).whitespace_nowrap().child(name))
+                            .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted)),
+                    )
+                    .child(picker::anchor(MODEL_KEY))
+                    .into_any_element()
             }
-        };
-        self.control_row(if sub == Sub::Layout { "gear-layout" } else { "gear-model" }, label, selected, t)
-            .cursor_pointer()
-            .role(accesskit::Role::Button)
-            .aria_label(label)
-            .aria_selected(selected)
-            .on_mouse_move(self.hover_row(Some(slot), Some(sub)))
-            .on_click(move |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.set_sub(Some(sub), NONE, window, cx));
-            })
-            .child(value)
-            .into_any_element()
+            _ => div().into_any_element(),
+        }
     }
 
     /// One of the popover's 28px items.
@@ -518,207 +455,6 @@ impl ShellPopups {
                 this.child(div().flex_none().font_family(t.mono_font.clone()).text_size(px(11.)).text_color(t.text_muted).child(keys))
             })
             .when(row.external, |this| this.child(Icon::new(IconName::ExternalLink).size(px(13.)).text_color(t.text_muted)))
-            .into_any_element()
-    }
-
-    fn render_model_picker(&self, selected: usize, cx: &App) -> AnyElement {
-        let t = tokens(cx);
-        let lines = self.model_lines(cx);
-        let slots = selectable(&lines);
-        let selected_line = slots.get(selected).copied();
-        let (foot, body) = lines.split_last().expect("the picker always ends on All models and providers");
-        let foot_slot = slots.len() - 1;
-        let row_of = |ix: usize, line: &Line| -> AnyElement {
-            match line {
-                Line::Section(label) => div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h(px(24.))
-                    .pt(px(8.))
-                    .pb(px(3.))
-                    .px(px(9.))
-                    .child(kit::section_label(label.clone(), t.text_muted))
-                    .into_any_element(),
-                Line::Separator => gear_separator(&t).into_any_element(),
-                Line::Row(row) => self.model_row(ix, row.clone(), selected_line == Some(ix), slots.iter().position(|slot| *slot == ix), &t),
-            }
-        };
-        let foot_ix = lines.len() - 1;
-        let this = self.this.clone();
-        let hover = self.this.clone();
-        let Line::Row(foot) = foot else {
-            unreachable!("the foot is a row");
-        };
-        let foot_target = foot.target.clone();
-        div()
-            .id("gear-model-picker")
-            .flex()
-            .flex_col()
-            .w(px(MODEL_PICKER_WIDTH))
-            .p(px(6.))
-            .gap(px(1.))
-            .bg(t.raised_bg)
-            .border_1()
-            .border_color(t.veil(0x1f))
-            .rounded(px(12.))
-            .shadow(vec![t.drop_shadow(16., 40., 0xb0)])
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(7.))
-                    .h(px(30.))
-                    .px(px(9.))
-                    .rounded(px(7.))
-                    .bg(t.veil(0x0f))
-                    .border_1()
-                    .border_color(t.veil(0x14))
-                    .child(Icon::new(IconName::Search).size(px(14.)).text_color(t.text_muted))
-                    .child(self.field(12.5, cx)),
-            )
-            .child(
-                div()
-                    .id("gear-model-rows")
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .max_h(px(420.))
-                    .overflow_y_scroll()
-                    .children(body.iter().enumerate().map(|(ix, line)| row_of(ix, line))),
-            )
-            .child(
-                div()
-                    .id("gear-all-models")
-                    .role(accesskit::Role::Link)
-                    .aria_label(foot.label.clone())
-                    .aria_selected(selected_line == Some(foot_ix))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .pt(px(6.))
-                    .pb(px(3.))
-                    .px(px(9.))
-                    .border_t_1()
-                    .border_color(t.veil(0x12))
-                    .cursor_pointer()
-                    .when(selected_line == Some(foot_ix), |this| this.bg(t.veil(0x17)))
-                    .on_mouse_move(move |_, _, cx| {
-                        let _ = hover.update(cx, |this, cx| {
-                            if let Some((_, selected)) = &mut this.sub
-                                && *selected != foot_slot
-                            {
-                                *selected = foot_slot;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .when_some(foot_target, |this_row, target| {
-                        this_row.on_click(move |_, window, cx| {
-                            let target = target.clone();
-                            let _ = this.update(cx, |this, cx| this.run(target, window, cx));
-                        })
-                    })
-                    .child(div().text_size(px(12.)).text_color(t.blue).child(foot.label.clone())),
-            )
-            .into_any_element()
-    }
-
-    /// A model of the picker: its mark, name, price, a check on the one in
-    /// use and its star (a click stars or unstars it).
-    fn model_row(&self, ix: usize, row: Row, selected: bool, slot: Option<usize>, t: &Tokens) -> AnyElement {
-        let (this, hover, star_this) = (self.this.clone(), self.this.clone(), self.this.clone());
-        let target = row.target.clone();
-        let starred = row.star.unwrap_or(false);
-        let star_id = match &row.target {
-            Some(Target::Model(id)) => Some(id.clone()),
-            _ => None,
-        };
-        div()
-            .id(("gear-model", ix))
-            .role(accesskit::Role::MenuItem)
-            .aria_label(match &row.detail {
-                Some(detail) => SharedString::from(format!("{}, {detail}", row.label)),
-                None => row.label.clone(),
-            })
-            .aria_selected(selected)
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(7.))
-            .h(px(28.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .when(selected, |this| this.bg(t.veil(0x17)))
-            .when_some(slot, |this_row, slot| {
-                this_row.on_mouse_move(move |_, _, cx| {
-                    let _ = hover.update(cx, |this, cx| {
-                        if let Some((_, selected)) = &mut this.sub
-                            && *selected != slot
-                        {
-                            *selected = slot;
-                            cx.notify();
-                        }
-                    });
-                })
-            })
-            .when_some(target, |this_row, target| {
-                this_row.on_click(move |_, window, cx| {
-                    let target = target.clone();
-                    let _ = this.update(cx, |this, cx| this.run(target, window, cx));
-                })
-            })
-            .child(glyph_element(row.glyph, t))
-            // A provider after the name gives way first.
-            .child(
-                div()
-                    .min_w_0()
-                    .when(row.detail.is_some(), |this| this.flex_shrink_0().max_w(px(90.)))
-                    .truncate()
-                    .text_size(px(12.5))
-                    .text_color(t.text)
-                    .child(row.label.clone()),
-            )
-            // The provider, cut short when the row is full: its tooltip
-            // names it whole.
-            .when_some(row.detail.clone(), |this, detail| {
-                this.child(
-                    div()
-                        .id(("gear-model-provider", ix))
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.5))
-                        .text_color(t.text_muted)
-                        .managed_tooltip({
-                            let tip: SharedString = format!("Through {detail}").into();
-                            move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
-                        })
-                        .child(detail),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(row.trailing.clone(), |this, (price, free)| {
-                this.child(div().flex_none().text_size(px(11.5)).text_color(if free { t.green } else { t.text_muted }).child(price))
-            })
-            .when(row.check == Check::Icon, |this| this.child(Icon::new(IconName::Check).size(px(14.)).text_color(t.blue)))
-            .when_some(star_id, |this, id| {
-                this.child(
-                    div()
-                        .id(("gear-model-star", ix))
-                        .role(accesskit::Role::Button)
-                        .aria_label(if starred { "Unstar" } else { "Star" })
-                        .flex_none()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            ai::toggle_star(&id, cx);
-                            let _ = star_this.update(cx, |_, cx| cx.notify());
-                        })
-                        .child(Icon::default().path(STAR).size(px(14.)).text_color(if starred { t.yellow } else { t.text_faint })),
-                )
-            })
             .into_any_element()
     }
 }

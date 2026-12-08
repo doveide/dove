@@ -254,7 +254,7 @@ impl ChangeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changes::git::tests::{commit_all, git, scratch, shown};
+    use crate::changes::git::tests::{commit_all, scratch, shown};
     use core::prelude::v1::test;
 
     #[test]
@@ -268,7 +268,7 @@ mod tests {
         // uncommitted tree committed on top as the base.
         let copy = main.with_file_name(format!("{}-copy", main.file_name().unwrap().to_string_lossy()));
         let _ = fs::remove_dir_all(&copy);
-        git(&main, &["worktree", "add", "-q", "--detach", &copy.to_string_lossy(), "HEAD"]);
+        dove_git::worktree::add_detached(&main, &copy, "HEAD", true).unwrap();
         fs::write(copy.join("lead.rs"), "the lead's uncommitted file\n").unwrap();
         let base = commit_all(&copy, "Flock: the lead's tree");
         let sidecar = copy.with_extension("json");
@@ -310,7 +310,7 @@ mod tests {
         let loaded = load(&worker, &main, &copy_root, &sidecar, &[]).unwrap();
         assert_eq!(shown(&loaded).len(), 1);
 
-        git(&main, &["worktree", "remove", "--force", &copy.to_string_lossy()]);
+        dove_git::worktree::remove(&main, &copy);
         let _ = fs::remove_file(&sidecar);
         let _ = fs::remove_dir_all(&main);
     }

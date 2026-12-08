@@ -281,7 +281,9 @@ pub fn render(popups: WeakEntity<ShellPopups>, window: &mut Window, cx: &mut App
 /// The popover closed: "Add" folds back, and its model picker closes.
 pub fn closed(cx: &mut App) {
     cx.default_global::<Adding>().0 = false;
-    crate::ai::ui::close_open_picker(cx);
+    if crate::ai::picker::is_open("model-suggestions-popover", cx) {
+        crate::ai::picker::close(false, cx);
+    }
 }
 
 #[cfg(test)]

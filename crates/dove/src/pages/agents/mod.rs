@@ -61,8 +61,6 @@ const TASK_WIDTH: f32 = 344.;
 enum Popup {
     /// ⋯ on a card that is not done.
     CardMenu { session: Entity<AgentSession>, anchor: Point<Pixels> },
-    /// Change model ›, beside the card menu.
-    Models { session: Entity<AgentSession>, anchor: Point<Pixels> },
     /// ⋯ on a done card.
     DoneMenu { session: Entity<AgentSession>, anchor: Point<Pixels> },
     /// ⋯ on a task that ran before (its chat, not open).
@@ -743,6 +741,20 @@ impl AgentsPage {
         let past = self.past_tasks(cx);
         self.cleared_past.extend(past.into_iter().filter(|(_, day)| *day == Day::Today).map(|(ix, _)| self.past[ix].id.clone()));
         cx.notify();
+    }
+
+    /// Change model: the task's model, from the model picker at `at`.
+    fn pick_model(&mut self, session: Entity<AgentSession>, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.popup = None;
+        cx.notify();
+        let current = session.read(cx).models().0.clone();
+        let this = cx.weak_entity();
+        crate::ai::picker::Request::new(format!("agents-model-{}", session.entity_id()), current)
+            .tools()
+            .at(Bounds::new(at, size(px(1.), px(1.))))
+            .open(window, cx, move |model, _, _, cx| {
+                let _ = this.update(cx, |this, cx| this.set_model(&session, model, cx));
+            });
     }
 
     fn set_model(&mut self, session: &Entity<AgentSession>, model: Arc<str>, cx: &mut Context<Self>) {

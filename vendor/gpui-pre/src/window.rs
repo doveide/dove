@@ -4637,8 +4637,13 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        // dove patch (a11y transact): the a11y nodes are rolled back too.
+        let a11y_mark = self.a11y.is_active().then(|| self.a11y.mark());
         let result = f(self);
         if result.is_err() {
+            if let Some(mark) = a11y_mark {
+                self.a11y.rollback(mark);
+            }
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -6029,6 +6034,13 @@ impl Window {
         self.last_input_modality = match &event {
             PlatformInput::KeyDown(_) => InputModality::Keyboard,
             PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
+            // dove patch (file drop modality): a drag from the file manager is
+            // the pointer's, though no mouse event comes while it lasts
+            // (Windows' OLE drag): after a key press the drop must still find
+            // the element under it, which keyboard modality would hide.
+            PlatformInput::FileDrop(FileDropEvent::Entered { .. } | FileDropEvent::Pending { .. } | FileDropEvent::Submit { .. }) => {
+                InputModality::Mouse
+            }
             PlatformInput::Touch(_) => InputModality::Touch,
             _ => self.last_input_modality,
         };

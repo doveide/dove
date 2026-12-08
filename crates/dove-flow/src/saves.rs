@@ -53,10 +53,15 @@ pub fn now_ms() -> u64 {
 /// else next to the flows in `.saves`.
 pub fn project_dir(path: &Path) -> PathBuf {
     let slug = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-    let flows = path.parent().unwrap_or(Path::new("."));
+    project_saves(path.parent().unwrap_or(Path::new("."))).join(slug)
+}
+
+/// Where the saves of the project flows in `flows` (a `.dove/flows`) go,
+/// a folder per file ([`project_dir`]).
+pub fn project_saves(flows: &Path) -> PathBuf {
     match flows.ancestors().find_map(git_dir) {
-        Some(git) => git.join("dove").join("flow-saves").join(slug),
-        None => flows.join(".saves").join(slug),
+        Some(git) => git.join("dove").join("flow-saves"),
+        None => flows.join(".saves"),
     }
 }
 
@@ -105,13 +110,23 @@ pub fn list(dir: &Path) -> Vec<Save> {
         .filter_map(|entry| {
             let path = entry.path();
             path.file_stem()?.to_str()?.parse::<u64>().ok()?;
-            let stored: Stored = serde_json::from_str(&fs::read_to_string(&path).ok()?).ok()?;
-            let flow = crate::parse(&serde_json::to_string(&stored.flow).ok()?).ok()?;
-            Some(Save { at_ms: stored.at, note: stored.note, flow })
+            read(&path)
         })
         .collect();
     saves.sort_by_key(|save| std::cmp::Reverse(save.at_ms));
     saves
+}
+
+/// The newest save in `dir`, reading only that one.
+pub fn newest(dir: &Path) -> Option<Save> {
+    let at = fs::read_dir(dir).ok()?.filter_map(Result::ok).filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u64>().ok()).max()?;
+    read(&dir.join(format!("{at}.json")))
+}
+
+fn read(path: &Path) -> Option<Save> {
+    let stored: Stored = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let flow = crate::parse(&serde_json::to_string(&stored.flow).ok()?).ok()?;
+    Some(Save { at_ms: stored.at, note: stored.note, flow })
 }
 
 #[cfg(test)]

@@ -455,7 +455,7 @@ fn cloning_row(name: SharedString, phase: SharedString, t: &Tokens) -> Div {
                 .size(px(22.))
                 .rounded(px(6.))
                 .bg(t.veil(0x14))
-                .child(Icon::new(IconName::LoaderCircle).size(px(13.)).text_color(t.text_muted)),
+                .child(kit::spinner(13., t.text_muted)),
         )
         .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(name))
         .child(div().flex_none().text_size(px(12.)).text_color(t.text_muted).child(phase))

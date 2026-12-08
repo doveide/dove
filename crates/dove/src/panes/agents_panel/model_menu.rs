@@ -1,8 +1,8 @@
 //! The chat box's popovers ("Agents panel · interactions" › Model picker,
 //! 122167 "The Agents panel's model picker", and "Agents panel · a long
-//! task" › the context card): the model picker over the chat box
-//! ([`crate::ai::picker::ModelPicker`] with its effort row); and what fills
-//! the task's context.
+//! task" › the context card): the model picker over the chat box (the
+//! shared [`picker`], compact, with its effort row); and what fills the
+//! task's context.
 
 use std::sync::Arc;
 
@@ -11,116 +11,30 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use super::chat::format_tokens;
-use crate::{
-    ai::{
-        dialog::{self, Dialog},
-        picker::{ModelPicker, ModelPickerEvent},
-    },
-    tasks::{self, ModelChoice},
-    theme::Tokens,
-};
+use crate::{ai::picker, theme::Tokens};
 
-#[derive(Clone, Debug)]
-pub enum ModelMenuEvent {
-    /// A model was picked (`provider/id`).
-    Picked(Arc<str>),
-    /// The effort was set (`None`: thinking off).
-    Effort(Option<Arc<str>>),
-    Dismissed,
-}
-
-pub struct ModelMenu {
+/// The model picker as the chat box opens it: over its model pill
+/// (`anchor`), its left edge 143px left of the pill's (33355 "Model
+/// picker"), with the effort row (`set_effort` gets a new level).
+pub(super) fn chat_picker(
+    key: String,
+    current: Option<Arc<str>>,
+    effort: Option<Arc<str>>,
     anchor: Bounds<Pixels>,
-    picker: Entity<ModelPicker>,
-    _subscription: Subscription,
-}
-
-impl EventEmitter<ModelMenuEvent> for ModelMenu {}
-
-impl ModelMenu {
-    pub fn new(current: Option<Arc<str>>, effort: Option<Arc<str>>, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let effort = effort.unwrap_or_else(|| "medium".into());
-        let picker = cx.new(|cx| ModelPicker::new(current, Some(effort), window, cx));
-        let subscription = cx.subscribe_in(&picker, window, |_, _, event: &ModelPickerEvent, window, cx| match event {
-            ModelPickerEvent::Picked(id) => cx.emit(ModelMenuEvent::Picked(id.clone())),
-            ModelPickerEvent::Effort(level) => cx.emit(ModelMenuEvent::Effort(Some(level.clone()))),
-            ModelPickerEvent::AddProvider => open_providers(Dialog::catalog(), window, cx),
-            ModelPickerEvent::Connect(provider) => open_providers(Dialog::connect(provider.clone()), window, cx),
-            ModelPickerEvent::Dismissed => cx.emit(ModelMenuEvent::Dismissed),
-        });
-        Self { anchor, picker, _subscription: subscription }
-    }
-}
-
-/// Close the menu and open Add a provider on `step` over the window. The
-/// dialog opens after the dismissal is handled (the composer takes focus
-/// back there), so the dialog's field ends up focused and the composer is
-/// where focus returns when it closes.
-fn open_providers(step: Dialog, window: &mut Window, cx: &mut Context<ModelMenu>) {
-    cx.emit(ModelMenuEvent::Dismissed);
-    window.defer(cx, move |window, cx| dialog::open(step, window, cx));
-}
-
-impl Render for ModelMenu {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        // Above the model pill, 7.5px up, its left edge 143px left of the
-        // pill's, where the design has it (33355 "Model picker").
-        anchored()
-            .position(point(self.anchor.left() - px(143.), self.anchor.top() - px(7.5)))
-            .anchor(Anchor::BottomLeft)
-            .snap_to_window_with_margin(px(8.))
-            .child(self.picker.clone())
-    }
+    set_effort: impl Fn(Arc<str>, &mut Window, &mut App) + 'static,
+) -> picker::Request {
+    picker::Request::new(key, current)
+        .tools()
+        .at(anchor)
+        .side(picker::Side::Above)
+        .shift(px(-143.))
+        .effort(effort.unwrap_or_else(|| "medium".into()), set_effort)
 }
 
 /// A model as the picker names it, under its provider's heading: "Opus
 /// 5.5", not "Claude Opus 5.5".
 pub(crate) fn short_name(name: &str) -> &str {
     name.strip_prefix("Claude ").unwrap_or(name)
-}
-
-/// How many recent models the gear's picker lists.
-const QUICK_RECENT: usize = 3;
-
-/// The gear popover's model picker ("Settings · the gear popover" ›
-/// Model for new tasks): the starred models, then the recent ones (the one
-/// in use first, none twice); a search, or nothing starred or recent, lists
-/// the models as the chat's picker does, grouped by provider.
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct QuickModels {
-    pub starred: Vec<ModelChoice>,
-    pub recent: Vec<ModelChoice>,
-    pub found: Vec<ModelChoice>,
-}
-
-pub(crate) fn quick_models(choices: &[ModelChoice], starred: &[String], recent: &[String], current: Option<&str>, query: &str) -> QuickModels {
-    if !query.trim().is_empty() {
-        return QuickModels { found: tasks::menu_models(choices, current, query), ..QuickModels::default() };
-    }
-    let find = |id: &str| choices.iter().find(|choice| &*choice.id == id).cloned();
-    let starred_models: Vec<ModelChoice> = starred.iter().filter_map(|id| find(id)).collect();
-    let mut ids: Vec<&str> = current.into_iter().collect();
-    for id in recent {
-        if !ids.contains(&id.as_str()) {
-            ids.push(id);
-        }
-    }
-    let recent_models: Vec<ModelChoice> =
-        ids.into_iter().filter(|id| !starred.iter().any(|star| star == id)).filter_map(find).take(QUICK_RECENT).collect();
-    if starred_models.is_empty() && recent_models.is_empty() {
-        return QuickModels { found: tasks::menu_models(choices, current, ""), ..QuickModels::default() };
-    }
-    QuickModels { starred: starred_models, recent: recent_models, found: Vec::new() }
-}
-
-/// What a model costs, as the picker prints it: USD per million input
-/// tokens ("$15", "$2.50", "$0.30"), "free" on this machine.
-pub(crate) fn price_label(price: Option<f64>) -> String {
-    match price {
-        Some(price) if price >= 1. && price.fract() < 0.005 => format!("${price:.0}"),
-        Some(price) if price > 0. => format!("${price:.2}"),
-        _ => "free".to_string(),
-    }
 }
 
 /// What fills a task's context, as the card lists it: tool output and
@@ -237,49 +151,7 @@ impl<'a> ContextCard<'a> {
 mod tests {
     use dove_agents::{ContextBreakdown, Item, Usage};
 
-    use super::{Filling, filling, price_label, quick_models};
-    use crate::tasks::ModelChoice;
-
-    fn choice(id: &str, name: &str) -> ModelChoice {
-        ModelChoice {
-            id: id.into(),
-            name: name.to_string().into(),
-            provider: "p".into(),
-            note: Default::default(),
-            group: "Anthropic".into(),
-            price: Some(3.),
-            context: 200_000,
-            images: false,
-        }
-    }
-
-    #[test]
-    fn the_gear_lists_stars_then_recent_with_the_one_in_use_first() {
-        let choices = [choice("a/opus", "Claude Opus 5.5"), choice("a/sonnet", "Claude Sonnet 5"), choice("o/gpt", "GPT-5")];
-        let ids = |models: &[ModelChoice]| models.iter().map(|model| model.id.to_string()).collect::<Vec<_>>();
-        let starred = ["a/opus".to_string(), "gone/model".to_string()];
-        let recent = ["o/gpt".to_string(), "a/opus".to_string()];
-        let quick = quick_models(&choices, &starred, &recent, Some("a/sonnet"), "");
-        // A starred model that no longer exists is left out; a starred one
-        // isn't listed again as recent.
-        assert_eq!(ids(&quick.starred), ["a/opus"]);
-        assert_eq!(ids(&quick.recent), ["a/sonnet", "o/gpt"]);
-        assert!(quick.found.is_empty());
-        // A search looks through every model instead.
-        let found = quick_models(&choices, &starred, &recent, None, "gpt");
-        assert_eq!((found.starred.len(), ids(&found.found)), (0, vec!["o/gpt".to_string()]));
-        // Nothing starred or recent: the models, as the chat's picker lists them.
-        assert_eq!(quick_models(&choices, &[], &[], None, "").found.len(), 3);
-    }
-
-    #[test]
-    fn prices_read_as_dollars_per_million_and_local_is_free() {
-        assert_eq!(price_label(Some(15.)), "$15");
-        assert_eq!(price_label(Some(2.5)), "$2.50");
-        assert_eq!(price_label(Some(0.3)), "$0.30");
-        assert_eq!(price_label(Some(0.)), "free");
-        assert_eq!(price_label(None), "free");
-    }
+    use super::{Filling, filling};
 
     #[test]
     fn the_context_splits_into_tools_conversation_and_files() {

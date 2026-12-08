@@ -153,8 +153,8 @@ fn main() {
         .as_deref()
         .map(workspace::dunce_canonical)
         .unwrap_or_else(|| PathBuf::from("."));
-    // dove runs as administrator on Windows (the profiler's recorder needs
-    // it): a launch without the rights relaunches through UAC and exits here.
+    // With Settings › General › Run Dove as administrator on (Windows; off by
+    // default), a launch without the rights relaunches through UAC and exits.
     elevate::ensure(&args, &fallback, automation);
     let mut settings = Settings::load();
     // One dove per user: a launch while dove runs hands its folder over and

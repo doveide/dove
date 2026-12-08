@@ -25,6 +25,9 @@ pub const PAGE: PageDef = PageDef {
 pub const ON_OPEN: &str = "general.on_open";
 /// Whether dove looks for a newer release when it starts.
 pub const CHECK_UPDATES: &str = "general.check_updates";
+/// Whether dove relaunches itself as administrator at startup on Windows
+/// (`crate::elevate`).
+pub const RUN_AS_ADMIN: &str = "general.run_as_admin";
 /// Milliseconds without typing before a changed file saves itself; 0: never.
 pub const AUTO_SAVE: &str = "files.auto_save";
 pub const TRIM_TRAILING: &str = "files.trim_trailing_spaces";
@@ -69,6 +72,13 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(CHECK_UPDATES, Page::General, "Starting up", "Check for updates", Def::Bool(true), Control::Toggle)
         .desc("Looks for a newer Dove when it starts and tells you. Nothing is downloaded or installed.")
         .words("version release upgrade"),
+    Setting::new(RUN_AS_ADMIN, Page::General, "Starting up", "Run Dove as administrator", Def::Bool(false), Control::Toggle)
+        .desc(
+            "The profiler records without asking Windows each time. Windows then blocks dragging files and folders \
+             in from File Explorer. Applies the next time Dove starts.",
+        )
+        .words("admin administrator elevated elevation uac profiler profiling record drag drop explorer")
+        .when(on_windows),
     Setting::new(AUTO_SAVE, Page::General, "Files", "Save automatically", Def::Int(0), Control::Select(AUTO_SAVE_CHOICES))
         .desc("Saved files are what agents and the terminal see.")
         .words("autosave delay")
@@ -99,6 +109,11 @@ pub const SETTINGS: &[Setting] = &[
         .desc("When an agent's edit would change the same lines as a teammate's.")
         .words("live share agents coordinate"),
 ];
+
+/// Running as administrator is a Windows matter.
+fn on_windows(_: &App) -> bool {
+    cfg!(windows)
+}
 
 /// Live Share's conflicting-edits choice, kept with the agents' guards.
 fn conflicts(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {

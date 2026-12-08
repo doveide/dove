@@ -331,12 +331,12 @@ impl Failure {
     pub fn guidance(&self) -> String {
         match self {
             Failure::NeedsElevation => "Windows samples CPUs through ETW, which only administrators may start. \
-                Record again and choose Yes when Windows asks whether samply may make changes, or run dove \
-                as administrator."
+                Record again and choose Yes when Windows asks whether samply may make changes, or turn on \
+                Settings › General › Run Dove as administrator and start dove again."
                 .into(),
             Failure::XperfMissing => "dove samples CPUs on Windows with xperf, from the Windows Performance \
-                Toolkit. Run dove as administrator and record again to have dove download it from Microsoft, \
-                or install the Windows Performance Toolkit yourself."
+                Toolkit. Turn on Settings › General › Run Dove as administrator, start dove again and record to \
+                have dove download it from Microsoft, or install the Windows Performance Toolkit yourself."
                 .into(),
             Failure::KernelLoggerBusy => "Windows runs one kernel trace at a time, and another one is running \
                 (Process Monitor, WPR or a recording that never stopped). Stop it, for example with `xperf -stop` \
@@ -348,8 +348,8 @@ impl Failure {
             ),
             Failure::NoTrace { old_xperf: Some(version) } => format!(
                 "samply's elevated helper ran xperf {version}, an old one that comes first on the system PATH, \
-                 and it did not start the trace. Run dove as administrator so dove records with its own, \
-                 current xperf."
+                 and it did not start the trace. Turn on Settings › General › Run Dove as administrator and start \
+                 dove again, so dove records with its own, current xperf."
             ),
             Failure::NoTrace { old_xperf: None } => "xperf did not start the kernel trace, so there was nothing \
                 to read. Close other profilers that may be tracing, then record again."
@@ -866,7 +866,7 @@ Processing ETL trace...
         };
         assert_eq!(old.title(), "The trace was never written");
         assert!(old.guidance().contains("xperf 6.3.9600"));
-        assert!(old.guidance().contains("Run dove as administrator"));
+        assert!(old.guidance().contains("Run Dove as administrator"));
         assert!(old.help().is_some());
         assert!(Failure::NoTrace { old_xperf: None }.help().is_none());
     }

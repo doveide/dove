@@ -225,14 +225,33 @@ fn shell_showing(workspace: EntityId, cx: &App) -> Option<Entity<ProjectShell>> 
 
 /// What the window shows in `workspace`'s place, when not its views: the
 /// first launch, or with no project open (or All projects picked) the
-/// start screen.
-pub fn canvas(workspace: EntityId, cx: &App) -> Option<AnyElement> {
+/// start screen. With no project open, Settings (`settings`: the empty
+/// workspace shows it) takes the start screen's place until it is left.
+pub fn canvas(workspace: EntityId, settings: bool, cx: &App) -> Option<AnyElement> {
     let shell = shell_showing(workspace, cx)?;
     let shell = shell.read(cx);
     if let Some((first_run, _)) = &shell.first_run {
         return Some(first_run.clone().into_any_element());
     }
-    (shell.projects.is_empty() || shell.start_shown).then(|| shell.start.clone().into_any_element())
+    ((shell.projects.is_empty() && !settings) || shell.start_shown).then(|| shell.start.clone().into_any_element())
+}
+
+/// `workspace` opened Settings: All projects' start screen, when it shows
+/// over it, gives way (with no project open, [`canvas`] already does).
+pub fn settings_opened(workspace: EntityId, cx: &mut App) {
+    // Later: the shell may be the one that asked the workspace, and can't
+    // be read while it does.
+    cx.defer(move |cx| {
+        let Some(shell) = shell_showing(workspace, cx) else {
+            return;
+        };
+        shell.update(cx, |shell, cx| {
+            if shell.start_shown {
+                shell.start_shown = false;
+                shell.redraw_bars(cx);
+            }
+        })
+    });
 }
 
 /// What the bars show over `workspace` while the first launch or the start
@@ -1257,6 +1276,10 @@ impl ProjectShell {
             StartEvent::Clone => self.show_clone(None, window, cx),
             StartEvent::NewProject => self.show_new_project(window, cx),
             StartEvent::Bring => self.show_bring(window, cx),
+            StartEvent::Settings(page) => {
+                let page = *page;
+                self.shown_workspace().clone().update(cx, |workspace, cx| workspace.open_settings_page(page, window, cx));
+            }
         }
     }
 

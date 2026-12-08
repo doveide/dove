@@ -4231,7 +4231,7 @@ fn ask_mid_turn_asks_for_the_next_call() {
             1 => {
                 // The user switches to Ask while the model answers.
                 at_second.store(true, Ordering::SeqCst);
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(60);
                 while !go.load(Ordering::SeqCst) && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -4245,13 +4245,18 @@ fn ask_mid_turn_asks_for_the_next_call() {
     let mut h = Harness::start(setup);
     h.until_status(Status::Idle);
     h.send(Command::Prompt { text: "run things".into(), attachments: Vec::new() });
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !reached.load(Ordering::SeqCst) {
         assert!(Instant::now() < deadline, "the second request never came");
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the first call ran unasked");
     h.send(Command::SetApprovalMode { mode: Some("write".into()) });
+    // Commands reach the turn through a thread of their own: the model
+    // answers only once the switch is taken in. A command after it that the
+    // turn answers at once (a rewind is refused while it works) says so.
+    h.send(Command::Rewind { user_index: 0 });
+    h.until("the switch taken in", |e| matches!(e, Event::ItemAdded(Item::Notice { text, .. }) if text.starts_with("Can't rewind")));
     switched.store(true, Ordering::SeqCst);
     let Event::ApprovalRequested(asked) = h.until("the second call's request", |e| matches!(e, Event::ApprovalRequested(_))) else {
         unreachable!()

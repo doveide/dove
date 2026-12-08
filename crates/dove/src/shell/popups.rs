@@ -36,7 +36,7 @@ use super::{
 use crate::{
     actions::{
         self, AgentsPanelLeft, AgentsPanelRight, BottomPanelBelow, BottomPanelRight, OpenDocs, OpenMcpSettings,
-        OpenProvidersSettings, ResetLayout, ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel,
+        ResetLayout, ShowAgentsView, ShowProblems, ToggleAgentsPanel, ToggleBottomPanel,
         ToggleSidebar, ToggleStatusBar,
     },
     agents::AgentSession,
@@ -111,7 +111,6 @@ impl Popup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sub {
     Layout,
-    Model,
 }
 
 /// What a row runs.
@@ -119,10 +118,8 @@ enum Sub {
 enum Target {
     Action(Rc<dyn Action>),
     Sub(Sub),
-    /// Pick a model for new tasks (`provider/id`).
-    Model(Arc<str>),
-    /// Settings › AI and models.
-    AllModels,
+    /// Open the model picker for new tasks' model.
+    PickModel,
     Url(&'static str),
     CheckUpdates,
     Switch(String),
@@ -193,8 +190,6 @@ struct Row {
     target: Option<Target>,
     /// An external link's arrow at the right.
     external: bool,
-    /// A model's star: Some(starred).
-    star: Option<bool>,
 }
 
 impl Row {
@@ -210,7 +205,6 @@ impl Row {
             trailing: None,
             target: Some(target),
             external: false,
-            star: None,
         }
     }
 
@@ -309,8 +303,6 @@ pub struct ShellPopups {
     /// The problems, and when they last changed.
     problems: Entity<problems::Problems>,
     problems_changed: Instant,
-    /// The recent models, read when the gear popover opens.
-    recent_models: Vec<String>,
     /// Redraws the picker's ages and the agents' activity while open.
     _tick: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -349,7 +341,6 @@ impl ShellPopups {
             git_task: Task::ready(()),
             problems: store,
             problems_changed: Instant::now(),
-            recent_models: Vec::new(),
             _tick: None,
             _subscriptions: subscriptions,
         }
@@ -479,6 +470,9 @@ impl ShellPopups {
         if was == Popup::Suggestions {
             crate::shell::suggestions::closed(cx);
         }
+        if crate::ai::picker::is_open(gear::MODEL_KEY, cx) {
+            crate::ai::picker::close(false, cx);
+        }
         self.sub = None;
         self.naming = false;
         self._tick = None;
@@ -565,7 +559,6 @@ impl ShellPopups {
 
     fn sub_lines(&self, sub: Sub, cx: &App) -> Vec<Line> {
         match sub {
-            Sub::Model => self.model_lines(cx),
             Sub::Layout => {
                 let layout = self
                     .workspace
@@ -885,7 +878,7 @@ impl ShellPopups {
         let workspace = self.workspace.clone();
         match target {
             Target::Sub(sub) => self.set_sub(Some(sub), 0, window, cx),
-            Target::Model(model) => self.pick_model(model, window, cx),
+            Target::PickModel => self.pick_model(window, cx),
             // The row says what the check found; the popover stays. Once a
             // newer release is found, the row opens the releases page.
             Target::CheckUpdates => {
@@ -1046,7 +1039,7 @@ impl ShellPopups {
         // closes it first.
         if self.open == Some(Popup::Suggestions) {
             if key == "escape" {
-                if !crate::ai::ui::close_open_picker(cx) {
+                if !crate::ai::picker::close(true, cx) {
                     self.close(window, cx);
                 }
                 cx.stop_propagation();
@@ -1058,13 +1051,12 @@ impl ShellPopups {
             "down" if plain => self.select_by(1, window, cx),
             "enter" => self.confirm({ let m = &event.keystroke.modifiers; m.control || m.platform }, window, cx),
             "escape" => self.back(window, cx),
-            "right" if plain && self.open == Some(Popup::Settings) && self.sub.is_none() => {
-                if let Some(Target::Sub(sub)) = self.targets(window, cx).get(self.selected).cloned() {
-                    self.set_sub(Some(sub), 0, window, cx);
-                }
-            }
-            // In the model picker ← moves in its search.
-            "left" if plain && self.sub.is_some_and(|(sub, _)| sub != Sub::Model) => self.set_sub(None, NONE, window, cx),
+            "right" if plain && self.open == Some(Popup::Settings) && self.sub.is_none() => match self.targets(window, cx).get(self.selected).cloned() {
+                Some(Target::Sub(sub)) => self.set_sub(Some(sub), 0, window, cx),
+                Some(Target::PickModel) => self.pick_model(window, cx),
+                _ => {}
+            },
+            "left" if plain && self.sub.is_some() => self.set_sub(None, NONE, window, cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -1212,7 +1204,6 @@ fn run_closed(target: Target, workspace: WeakEntity<Workspace>, window: &mut Win
     let file = || workspace.upgrade().and_then(|workspace| workspace.read(cx).active_file());
     match target {
         Target::Action(action) => window.dispatch_action(action.boxed_clone(), cx),
-        Target::AllModels => window.dispatch_action(Box::new(OpenProvidersSettings), cx),
         Target::Url(url) => cx.open_url(url),
         Target::Worktree(tree) => crate::projects::open_project(tree, window, cx),
         Target::Indent(indent) => {
@@ -1253,7 +1244,7 @@ fn run_closed(target: Target, workspace: WeakEntity<Workspace>, window: &mut Win
         }
         Target::OpenProblems => window.dispatch_action(Box::new(ShowProblems), cx),
         Target::Sub(_)
-        | Target::Model(_)
+        | Target::PickModel
         | Target::CheckUpdates
         | Target::NameBranch
         | Target::Switch(_)
@@ -2076,7 +2067,7 @@ impl Render for ShellPopups {
                 if anchor.is_some_and(|anchor| anchor.contains(&event.position))
                     || submenu.as_ref().and_then(|slot| slot.get()).is_some_and(|bounds| bounds.contains(&event.position))
                     || crate::notify::centre::menu_open(cx)
-                    || (popup == Popup::Suggestions && crate::ai::ui::picker_open(cx))
+                    || crate::ai::picker::holds(event.position, cx)
                 {
                     return;
                 }

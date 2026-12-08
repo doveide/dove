@@ -47,7 +47,17 @@ fn finish(program: &str, args: &[&str], output: Output) -> Result<Vec<u8>> {
         .take(6)
         .collect::<Vec<_>>()
         .join("\n");
-    let verb = args.iter().find(|arg| !arg.starts_with('-')).copied().unwrap_or("");
+    // The subcommand: past options, and the values of `-c` and `-C`.
+    let mut words = args.iter().copied();
+    let verb = loop {
+        match words.next() {
+            Some("-c" | "-C") => {
+                words.next();
+            }
+            Some(arg) if arg.starts_with('-') => {}
+            other => break other.unwrap_or(""),
+        }
+    };
     Err(anyhow!("{program} {verb}: {message}"))
 }
 
