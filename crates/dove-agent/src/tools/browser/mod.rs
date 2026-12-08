@@ -814,10 +814,16 @@ impl Call<'_> {
     /// An action's result: what it did, the page as [`Self::after`] says,
     /// then what changed since `before` (the address, the page's lines, the
     /// errors it logged), so the next step needs no snapshot to see. It
-    /// first lets the requests the action started finish (a form's fetch,
-    /// briefly).
+    /// first lets the page run what the action queued for right after (a
+    /// handler's zero-delay timer, its promises) and the requests it
+    /// started finish (a form's fetch, briefly).
     fn acted(&self, browser: &Browser, tab: &Tab, what: String, before: Look) -> String {
         let session = tab.session_id.as_str();
+        // A zero-delay timer runs after those the page set before it; what
+        // they throw reaches the reader before this answer does. A busy
+        // machine can take longer than the settle's grace to run them.
+        let flush = json!({ "expression": "new Promise((resolve) => setTimeout(resolve, 0))", "awaitPromise": true });
+        let _ = browser.call(Some(tab), "Runtime.evaluate", flush, PROBE_TIMEOUT, self.abort);
         let _ = browser.cdp.wait_for(QUIET, self.abort, |events| {
             let tab = events.tabs.get(session)?;
             (tab.gone || (!tab.loading() && tab.busy(Instant::now()) == 0)).then_some(())
@@ -1431,6 +1437,8 @@ impl Call<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use super::*;
 
     #[test]
@@ -1551,6 +1559,19 @@ mod tests {
         assert!(text.contains("Steps 2–2 did not run."), "{text}");
     }
 
+    /// A real Chrome or Edge for one test at a time; `None` (skipped) when
+    /// none is installed. The tests start together, and several browsers
+    /// starting cold on a small CI runner take longer than a start may, and
+    /// slow every page they show.
+    fn real_browser() -> Option<MutexGuard<'static, ()>> {
+        if chrome::find_browser().is_none() {
+            eprintln!("no Chrome or Edge installed; skipped");
+            return None;
+        }
+        static ONE: Mutex<()> = Mutex::new(());
+        Some(ONE.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// A one-page HTTP server on localhost: `/` is `page`, `/api` answers
     /// 500, anything else 404. Its port. Each connection is served on its
     /// own thread: the browser opens connections it sends nothing on for a
@@ -1608,10 +1629,7 @@ document.getElementById('f').addEventListener('submit', (event) => {
     /// The whole loop against a real Chrome or Edge, when one is installed.
     #[test]
     fn drives_a_real_browser_through_a_form() {
-        if chrome::find_browser().is_none() {
-            eprintln!("no Chrome or Edge installed; skipped");
-            return;
-        }
+        let Some(_browser) = real_browser() else { return };
         let harness = crate::tools::testing::Harness::new();
         harness.write_file("site/index.html", SIGNUP);
         let tool = BrowserTool::new();
@@ -1688,10 +1706,7 @@ document.getElementById('f').addEventListener('submit', (event) => {
     /// step stops the rest and shows the page as it was.
     #[test]
     fn steps_check_a_page_in_one_call() {
-        if chrome::find_browser().is_none() {
-            eprintln!("no Chrome or Edge installed; skipped");
-            return;
-        }
+        let Some(_browser) = real_browser() else { return };
         let harness = crate::tools::testing::Harness::new();
         harness.write_file("site/index.html", SIGNUP);
         let tool = BrowserTool::new();
@@ -1770,10 +1785,7 @@ document.getElementById('f').addEventListener('submit', (event) => {
     #[test]
     fn what_went_wrong_on_a_page_comes_with_the_next_result_once() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        if chrome::find_browser().is_none() {
-            eprintln!("no Chrome or Edge installed; skipped");
-            return;
-        }
+        let Some(_browser) = real_browser() else { return };
         const WENT_WRONG: &str = "Went wrong on this page since the last result:";
         let fixed = Arc::new(AtomicBool::new(false));
         let overlay = serde_json::to_string(include_str!("recorded/vite-overlay.html")).unwrap();
@@ -1910,10 +1922,7 @@ setTimeout(() => {{
     /// the answer given, in order, once.
     #[test]
     fn dialogs_answered_for_the_page_are_told_with_the_next_result_once() {
-        if chrome::find_browser().is_none() {
-            eprintln!("no Chrome or Edge installed; skipped");
-            return;
-        }
+        let Some(_browser) = real_browser() else { return };
         const DIALOGS: &str = "Dialogs the page opened since the last result, answered for it:";
         let harness = crate::tools::testing::Harness::new();
         harness.write_file("site/index.html", "<!doctype html><title>Shop</title><p>Corner Shop</p>");
@@ -1952,39 +1961,41 @@ setTimeout(() => {{
         run(json!({ "op": "close" }));
     }
 
-    /// Go shows a text 700 ms after the click and reveals a hidden one
-    /// 1400 ms after, noting when each showed (Unix ms).
-    const LATER: &str = r#"<!doctype html><title>Later</title>
+    /// Go then shows "Saved at last" and the hidden "Ready now" every 300 ms,
+    /// each time only for a moment: the next task hides them again.
+    const FLASHES: &str = r#"<!doctype html><title>Later</title>
 <button id="go">Go</button><p id="out"></p><p id="hidden" style="display: none">Ready now</p>
 <script>
 document.getElementById('go').addEventListener('click', () => {
-  setTimeout(() => { document.getElementById('out').textContent = 'Saved at last'; window.shownAt = Date.now(); }, 700);
-  setTimeout(() => { document.getElementById('hidden').style.display = 'block'; window.revealedAt = Date.now(); }, 1400);
+  const out = document.getElementById('out'), hidden = document.getElementById('hidden');
+  setInterval(() => {
+    out.textContent = 'Saved at last';
+    hidden.style.display = 'block';
+    setTimeout(() => { out.textContent = ''; hidden.style.display = 'none'; }, 0);
+  }, 300);
 });
 </script>"#;
 
     /// Calls made together (click, then two waits) take the browser in the
     /// order they were made, though the later ones arrive first, and each
-    /// wait returns as soon as its text shows.
+    /// wait ends when its text shows: it sees the page change, so it finds
+    /// a text that shows only for a moment, which a wait that looks now and
+    /// then misses, however fast or slow the machine.
     #[test]
     fn calls_made_together_keep_their_order_and_waits_end_when_the_text_shows() {
-        if chrome::find_browser().is_none() {
-            eprintln!("no Chrome or Edge installed; skipped");
-            return;
-        }
+        let Some(_browser) = real_browser() else { return };
         let harness = crate::tools::testing::Harness::new();
-        harness.write_file("site/later.html", LATER);
+        harness.write_file("site/later.html", FLASHES);
         let tool = BrowserTool::new();
         let opened = harness.run(&tool, json!({ "op": "open", "url": "site/later.html" }));
         assert!(!opened.is_error, "{}", harness.text(&opened));
-        let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() * 1000.;
         let calls = [
             json!({ "op": "click", "selector": "#go" }),
             json!({ "op": "wait", "text": "Saved at last" }),
             json!({ "op": "wait", "text": "Ready now" }),
         ];
         let turns: [super::super::Turn; 3] = Default::default();
-        let ended: Vec<(String, f64)> = thread::scope(|scope| {
+        let results: Vec<String> = thread::scope(|scope| {
             let runs: Vec<_> = (0..calls.len())
                 .rev()
                 .map(|at| {
@@ -1992,10 +2003,9 @@ document.getElementById('go').addEventListener('click', () => {
                     let run = scope.spawn(move || {
                         let cx = ToolCx { after: at.checked_sub(1).map(|before| &turns[before]), ..harness.cx() };
                         let output = tool.run(calls[at].clone(), &cx);
-                        let ended = now_ms();
                         turns[at].finish();
                         assert!(!output.is_error, "{}: {}", calls[at], harness.text(&output));
-                        (harness.text(&output), ended)
+                        harness.text(&output)
                     });
                     // The later calls reach the browser first.
                     thread::sleep(Duration::from_millis(100));
@@ -2004,15 +2014,9 @@ document.getElementById('go').addEventListener('click', () => {
                 .collect();
             runs.into_iter().rev().map(|run| run.join().unwrap()).collect()
         });
-        assert!(ended[0].0.contains("Clicked"), "{}", ended[0].0);
-        for (at, key) in [(1, "shownAt"), (2, "revealedAt")] {
-            let shown = harness.run(&tool, json!({ "op": "eval", "js": format!("window.{key}") }));
-            let shown: f64 = harness.text(&shown).trim().parse().unwrap_or_else(|_| panic!("{}", harness.text(&shown)));
-            let (text, ended) = &ended[at];
-            assert!(text.contains("Found"), "{text}");
-            let lag = ended - shown;
-            assert!((0.0..150.0).contains(&lag), "{key}: the wait ended {lag:.0} ms after the text showed");
-        }
+        assert!(results[0].contains("Clicked"), "{}", results[0]);
+        assert!(results[1].contains("Found the text \"Saved at last\""), "{}", results[1]);
+        assert!(results[2].contains("Found the text \"Ready now\""), "{}", results[2]);
         harness.run(&tool, json!({ "op": "close" }));
     }
 
@@ -2047,10 +2051,7 @@ document.getElementById('go').addEventListener('click', () => {
     /// profile, and Stop.
     #[test]
     fn a_watched_session_streams_its_page_and_answers_the_user() {
-        if chrome::find_browser().is_none() {
-            eprintln!("no Chrome or Edge installed; skipped");
-            return;
-        }
+        let Some(_browser) = real_browser() else { return };
         // Take over opens a real window: parked where no one sees it.
         // SAFETY: no other test reads these.
         unsafe {

@@ -225,4 +225,15 @@ mod tests {
         assert_eq!((frame.fin, frame.opcode, frame.payload.as_slice()), (true, CONTINUATION, &b"lo"[..]));
         assert!(read_frame(&mut [0x81u8, 127, 0xFF, 0, 0, 0, 0, 0, 0, 0].as_slice()).is_err(), "oversized frame");
     }
+
+    /// A browser still starting takes the connection but answers the
+    /// handshake late: past the timeout that is a timeout, which the start
+    /// says in words.
+    #[test]
+    fn an_unanswered_handshake_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let error = connect(port, "/devtools/browser/x", Duration::from_millis(200)).err().expect("no answer");
+        assert!(matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "{error:?}");
+    }
 }
