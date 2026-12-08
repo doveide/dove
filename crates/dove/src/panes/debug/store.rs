@@ -403,6 +403,8 @@ pub struct DebugStore {
     configuring: Option<Configuring>,
     /// What the top strip and flight bar last showed (see [`super::activity`]).
     last_activity: Option<SharedString>,
+    /// The agent driving the session, when one started or moved it.
+    driver: Option<super::driver::Driver>,
     _activity: Option<Subscription>,
 }
 
@@ -421,11 +423,6 @@ impl EventEmitter<DebugEvent> for DebugStore {}
 struct StoreGlobal(Entity<DebugStore>);
 
 impl Global for StoreGlobal {}
-
-/// The app's debugger, when anything has used it yet.
-pub fn try_store(cx: &App) -> Option<Entity<DebugStore>> {
-    cx.try_global::<StoreGlobal>().map(|store| store.0.clone())
-}
 
 /// The app's debugger (created on first use).
 pub fn store(cx: &mut App) -> Entity<DebugStore> {
@@ -469,6 +466,7 @@ pub fn store(cx: &mut App) -> Entity<DebugStore> {
             _builds_changed: Some(builds_changed),
             configuring: None,
             last_activity: None,
+            driver: None,
             _activity: Some(activity),
         }
     });
@@ -561,6 +559,18 @@ impl DebugStore {
             self.phase,
             Phase::Preparing | Phase::Building { .. } | Phase::Starting { .. } | Phase::Live(_)
         )
+    }
+
+    /// The agent driving the session (see [`super::driver`]).
+    pub fn driver(&self) -> Option<&super::driver::Driver> {
+        self.driver.as_ref()
+    }
+
+    pub fn set_driver(&mut self, driver: Option<super::driver::Driver>, cx: &mut Context<Self>) {
+        if self.driver != driver {
+            self.driver = driver;
+            cx.notify();
+        }
     }
 
     pub fn revision(&self) -> u64 {
@@ -910,6 +920,7 @@ impl DebugStore {
         self.window = window.or(self.window);
         // A new session: the last one's messages are history.
         self.clear_console(cx);
+        self.driver = None;
         self.prepare(root, active_file, true, cx);
     }
 
@@ -992,6 +1003,7 @@ impl DebugStore {
         }
         self.ensure_current_root(cx);
         self.clear_console(cx);
+        self.driver = None;
         self.window = window.or(self.window).or_else(|| cx.active_window());
         self.phase = Phase::Preparing;
         cx.notify();

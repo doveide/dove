@@ -212,6 +212,8 @@ struct Setup {
     models: Vec<Model>,
     overrides: Overrides,
     mcp: Option<Arc<crate::mcp::McpHub>>,
+    /// Pause on a trouble that can be waited out, as the app does.
+    pause_on_trouble: bool,
 }
 
 impl Setup {
@@ -227,6 +229,7 @@ impl Setup {
             models: vec![model()],
             overrides: Overrides::default(),
             mcp: None,
+            pause_on_trouble: false,
         }
     }
 }
@@ -275,6 +278,7 @@ impl Harness {
         if let Some(after) = setup.keep_warm_after {
             hooks.keep_warm_after = after;
         }
+        hooks.pause_on_trouble = setup.pause_on_trouble;
         let refreshes = Arc::new(Mutex::new(Vec::new()));
         let sent = refreshes.clone();
         hooks.refreshing = Arc::new(move |ctx: &Context, idle| sent.lock().unwrap().push((ctx.clone(), idle)));
@@ -1214,6 +1218,40 @@ fn a_wait_the_provider_states_is_kept_before_the_retry() {
     assert!(sent.elapsed() >= Duration::from_millis(400), "retried after {:?}", sent.elapsed());
     let warnings = h.notices(NoticeLevel::Warning);
     assert!(warnings[0].ends_with("Retrying in 400ms (attempt 1 of 10)."), "{warnings:?}");
+}
+
+#[test]
+fn try_again_on_an_outage_pause_sends_the_request_again_at_once() {
+    let up = Arc::new(AtomicBool::new(false));
+    let answers = up.clone();
+    let mut setup = Setup::new(move |ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if answers.load(Ordering::SeqCst) {
+            reply(sink, vec![text("Back.")], StopReason::Stop);
+        } else {
+            let _ = sink(StreamEvent::Done(message(Vec::new(), StopReason::Error, Some("HTTP 503: service unavailable"))));
+        }
+    });
+    setup.retry_delay = Some(Arc::new(|_| Duration::from_millis(1)));
+    setup.pause_on_trouble = true;
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "hello".into(), attachments: Vec::new() });
+    let Event::ApprovalRequested(paused) = h.until("the pause", |e| matches!(e, Event::ApprovalRequested(asked) if asked.id.contains("pause-"))) else {
+        unreachable!()
+    };
+    let said = h.notices(NoticeLevel::Warning);
+    assert!(said.last().is_some_and(|last| last.starts_with("Paused: can't reach ")), "{said:?}");
+    // The provider answers again; Try again (Resume) doesn't wait for the
+    // pause's next look a minute later.
+    up.store(true, Ordering::SeqCst);
+    let sent = Instant::now();
+    h.send(Command::Resume);
+    h.until_status(Status::Done);
+    assert!(sent.elapsed() < Duration::from_secs(10), "went on after {:?}", sent.elapsed());
+    assert!(h.seen.iter().any(|e| matches!(e, Event::ApprovalResolved { id } if *id == paused.id)));
 }
 
 #[test]
@@ -2768,6 +2806,45 @@ fn approval_rules_for_mcp_tools_apply_through_the_gateway() {
     drop(h);
     hub.shutdown(Duration::from_secs(3));
     drop(alpha);
+}
+
+#[test]
+fn a_server_that_stops_answering_is_said_once_until_it_answers_again() {
+    use crate::mcp::{
+        McpHub, McpStatus,
+        tests::{Scratch, stdio},
+    };
+    // It lists its tools and exits; started again, it dies at start.
+    let scratch = Scratch::new("dropped");
+    let hub = McpHub::start(vec![stdio("test", &scratch, "fragile")], vec![], None);
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        reply(sink, vec![text("ok")], StopReason::Stop);
+    });
+    setup.mcp = Some(hub.clone());
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    let down = |hub: &McpHub| hub.statuses().iter().any(|(name, status)| name == "test" && matches!(status, McpStatus::Disconnected(_)));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !down(&hub) {
+        assert!(Instant::now() < deadline, "it never dropped: {:?}", hub.statuses());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Trying it again fails anew: still the one notice.
+    hub.reconnect("test");
+    while scratch.spawns() < 2 || !down(&hub) {
+        assert!(Instant::now() < deadline, "it never dropped again: {:?}", hub.statuses());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    h.send(Command::Prompt { text: "go".into(), attachments: Vec::new() });
+    h.until_status(Status::Done);
+    let said: Vec<String> = h.notices(NoticeLevel::Warning).into_iter().filter(|text| text.starts_with("MCP server `test` stopped answering: ")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    drop(h);
+    hub.shutdown(Duration::from_secs(3));
 }
 
 #[test]
@@ -5310,3 +5387,50 @@ mod resume_tests;
 
 #[path = "team_tests.rs"]
 mod team_tests;
+
+/// Stop under a running command kills it (its whole process tree: the call
+/// returns long before its `sleep` would end), the model reads that the
+/// user stopped it with what it printed, and the turn goes on.
+#[test]
+fn stopping_one_command_kills_it_and_the_turn_goes_on() {
+    use crate::tools::bash::{BashTool, ShellKind, shell};
+    if shell().kind != ShellKind::Bash {
+        return;
+    }
+    let mut setup = Setup::new(|ctx, _opts, sink| {
+        if title_reply(ctx, sink) {
+            return;
+        }
+        if results(ctx).is_empty() {
+            let command = json!({ "command": "echo started; sleep 60; echo never" });
+            reply(sink, vec![call("b1", "bash", command)], StopReason::ToolUse);
+        } else {
+            reply(sink, vec![text("Went on.")], StopReason::Stop);
+        }
+    });
+    setup.config = Some(json!({ "approvals": { "mode": "yolo" } }));
+    setup.tools = Some(Box::new(|| vec![Arc::new(BashTool) as Arc<dyn Tool>]));
+    let mut h = Harness::start(setup);
+    h.until_status(Status::Idle);
+    h.send(Command::Prompt { text: "run it".into(), attachments: Vec::new() });
+    let Event::ItemUpdated(Item::Tool(running)) = h.until("its first output", |event| {
+        matches!(event, Event::ItemUpdated(Item::Tool(call)) if call.status == ToolStatus::Running && call.output.contains("started"))
+    }) else {
+        unreachable!()
+    };
+    let stopped_at = Instant::now();
+    h.send(Command::StopCall { agent: None, item: running.id.clone() });
+    h.until_status(Status::Done);
+    assert!(stopped_at.elapsed() < Duration::from_secs(20), "the command was killed, not waited out");
+    let requests = h.requests();
+    let (tool, shown, failed) = results(requests.last().unwrap()).remove(0);
+    assert_eq!(tool, "bash");
+    assert!(failed);
+    assert!(shown.starts_with("Interrupted: the user stopped this command while it was running; your turn goes on."), "{shown}");
+    assert!(shown.contains("started") && !shown.contains("never") && !shown.contains("[Cancelled]"), "{shown}");
+    // The item reads as stopped by the user, and the turn answered after it.
+    let last = h.tool_items().into_iter().rev().find(|call| call.id == running.id).unwrap();
+    assert_eq!(last.status, ToolStatus::Failed);
+    assert!(last.output.starts_with("Interrupted: the user stopped"), "{}", last.output);
+    assert_eq!(requests.iter().filter(|ctx| !is_title(ctx)).count(), 2, "the model was asked again after the stop");
+}

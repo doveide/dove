@@ -46,12 +46,14 @@ impl Kind for Edit {
 
     fn body(&self, call: &ToolCall, step: &Step, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
         let t = body.t;
-        let rows = diff_rows(call);
+        let mut rows = diff_rows(call);
         if rows.is_empty() {
             return None;
         }
         let first_line = rows.iter().find_map(|row| row.line).unwrap_or(1);
-        let lines = rows.into_iter().take(ROWS).map(|row| {
+        rows.truncate(ROWS);
+        dedent(&mut rows);
+        let lines = rows.into_iter().map(|row| {
             let (sign, color, text) = if row.added { ("+", t.green, t.text) } else { ("−", t.red, t.removed_text) };
             h_flex()
                 .w_full()
@@ -122,6 +124,21 @@ pub(in crate::panes::agents_panel) fn diff_rows(call: &ToolCall) -> Vec<DiffRow>
     rows
 }
 
+/// Take the indent every non-blank row shares off them all, so a change deep
+/// in a function reads from its own margin in a narrow panel.
+pub(in crate::panes::agents_panel) fn dedent(rows: &mut [DiffRow]) {
+    let indent = |text: &str| text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+    let Some(common) = rows.iter().filter(|row| !row.text.trim().is_empty()).map(|row| indent(&row.text)).min() else { return };
+    if common == 0 {
+        return;
+    }
+    for row in rows {
+        // Each leading character is one byte (a space or a tab).
+        let cut = indent(&row.text).min(common);
+        row.text.replace_range(..cut, "");
+    }
+}
+
 /// "Show full", and Undo and Keep while the change waits for you.
 fn actions(path: PathBuf, line: u32, body: &Body, cx: &mut Context<TaskView>) -> AnyElement {
     let t = body.t;
@@ -147,8 +164,8 @@ fn actions(path: PathBuf, line: u32, body: &Body, cx: &mut Context<TaskView>) ->
     if let Some((set, file)) = pending {
         let keep = set.clone();
         row = row
-            .child(Btn::new(body.at.id("edit-undo"), "Undo").small().on_click(move |_, window, cx| undo(&set, file, window, cx)))
-            .child(Btn::new(body.at.id("edit-keep"), "Keep").small().primary().on_click(move |_, _, cx| {
+            .child(Btn::new(body.at.id("edit-undo"), "Undo").on_click(move |_, window, cx| undo(&set, file, window, cx)))
+            .child(Btn::new(body.at.id("edit-keep"), "Keep").primary().on_click(move |_, _, cx| {
                 keep.update(cx, |set, cx| set.keep(Some(file), cx)).detach();
             }));
     }

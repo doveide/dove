@@ -157,7 +157,11 @@ impl RunPage {
         if !self.closed_sections.contains(&Section::Breakpoints) {
             content = content.child(self.render_breakpoints(t, cx));
         }
-        let give = self.render_give_footer("Give this state to an agent", false, t, cx);
+        // An agent's session: its chat, where each move shows.
+        let give = match debugger::driver::agent(self.debug.read(cx), cx).filter(|agent| !agent.taken) {
+            Some(agent) => chat_footer(agent, t),
+            None => self.render_give_footer("Give this state to an agent", false, t, cx),
+        };
         v_flex()
             .size_full()
             .child(header)
@@ -1157,6 +1161,32 @@ impl RunPage {
         })
         .detach();
     }
+}
+
+/// "Open Tester's chat", in place of the give footer while an agent drives
+/// the session.
+fn chat_footer(agent: debugger::driver::Agent, t: &Tokens) -> AnyElement {
+    let label = format!("Open {}'s chat", agent.name);
+    let hover = t.veil(0x08);
+    h_flex()
+        .id("inspector-agent-chat")
+        .control(accesskit::Role::Link, label.clone(), t)
+        .flex_none()
+        .w_full()
+        .pt(px(10.))
+        .px(px(14.))
+        .pb(px(12.))
+        .gap(px(8.))
+        .border_t_1()
+        .border_color(t.veil(0x0f))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .child(Icon::new(IconName::Bot).size(px(19.)).text_color(t.text_secondary))
+        .child(div().text_size(px(12.5)).text_color(t.text).child(label))
+        .child(div().flex_1())
+        .child(Icon::new(IconName::ChevronRight).size(px(12.)).text_color(t.text_muted))
+        .on_click(move |_, window, cx| debugger::driver::open_chat(&agent.who, window, cx))
+        .into_any_element()
 }
 
 /// The live tasks, newest first, each with the role it would be handed to.

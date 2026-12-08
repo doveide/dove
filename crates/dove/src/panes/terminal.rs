@@ -12,8 +12,11 @@
 //! badly, the code and the line that failed, with Restart and Explain.
 //! Right-click copies, pastes, clears and asks AI about the output.
 
+mod command;
 pub(crate) mod prefs;
 mod shells;
+
+pub(crate) use command::CommandFeed;
 
 use std::{
     cell::RefCell,
@@ -134,6 +137,9 @@ pub struct TerminalPanel {
     focus_handle: FocusHandle,
     /// The agent service the pane shows.
     service: Option<ServiceFeed>,
+    /// The agent command the pane shows ("Open in Terminal" under a
+    /// running command in the chat).
+    command: Option<CommandFeed>,
     /// Whose service it is, once found.
     owner: RefCell<Option<Owner>>,
     watch: Watch,
@@ -209,6 +215,19 @@ impl TerminalPanel {
         panel
     }
 
+    /// A pane showing one command of an agent's `bash` tool: its output so
+    /// far and as it comes. It reads no input: the pane is watched, and its
+    /// strip stops the command.
+    pub(crate) fn command(deps: PaneDeps, feed: CommandFeed, cx: &mut Context<Self>) -> Self {
+        let group = deps.project.read(cx).root().to_path_buf();
+        let cwd = feed.cwd().to_path_buf();
+        let (view, feeding) = command::view(&feed, cx);
+        let mut panel = Self::with_view(deps, cwd, group, view, None, None, cx);
+        panel._subscriptions.push(feeding);
+        panel.command = Some(feed);
+        panel
+    }
+
     /// A pane showing an agent's service: its output so far and as it
     /// comes, and once taken over, a line typed here (Enter) goes to its
     /// stdin. The service belongs to the agent's session; closing the pane
@@ -276,6 +295,7 @@ impl TerminalPanel {
             group,
             focus_handle: cx.focus_handle(),
             service: None,
+            command: None,
             owner: RefCell::new(None),
             watch: Watch::Watching,
             request_shown: None,
@@ -306,7 +326,7 @@ impl TerminalPanel {
                 TerminalEvent::TitleChanged => cx.notify(),
                 TerminalEvent::Exited => {
                     this.mark_failures(cx);
-                    if this.service.is_some() {
+                    if this.is_agent() {
                         this.close_later(cx);
                     }
                     cx.notify();
@@ -316,7 +336,7 @@ impl TerminalPanel {
                     cx.notify();
                 }
                 TerminalEvent::InputRefused => {
-                    if this.watch == Watch::Watching && this.is_running(cx) {
+                    if this.watch == Watch::Watching && this.command.is_none() && this.is_running(cx) {
                         this.watch = Watch::Asking;
                         cx.notify();
                     }
@@ -369,9 +389,32 @@ impl TerminalPanel {
         self.service.as_ref().map(ServiceFeed::pid)
     }
 
-    /// The agent service's name ("cargo check"), else "Terminal".
+    /// The agent command the pane shows, if it shows one.
+    pub(crate) fn command_item(&self) -> Option<&dove_agents::ItemId> {
+        self.command.as_ref().map(CommandFeed::item)
+    }
+
+    /// It shows an agent's service or command, not a shell.
+    fn is_agent(&self) -> bool {
+        self.service.is_some() || self.command.is_some()
+    }
+
+    /// Where the agent's service or command is.
+    fn agent_status(&self, cx: &App) -> Option<FeedStatus> {
+        match (&self.service, &self.command) {
+            (Some(feed), _) => Some(feed.status()),
+            (None, Some(command)) => Some(command.status(cx)),
+            (None, None) => None,
+        }
+    }
+
+    /// The agent service's name ("cargo check") or command, else "Terminal".
     pub(crate) fn service_label(&self) -> SharedString {
-        self.service.as_ref().map_or_else(|| "Terminal".into(), |feed| feed.name().to_string().into())
+        match (&self.service, &self.command) {
+            (Some(feed), _) => feed.name().to_string().into(),
+            (None, Some(command)) => command.label(),
+            (None, None) => "Terminal".into(),
+        }
     }
 
     /// The shell's name as the + menu shows it ("Command Prompt", "zsh").
@@ -402,8 +445,8 @@ impl TerminalPanel {
     }
 
     fn is_running(&self, cx: &App) -> bool {
-        match &self.service {
-            Some(feed) => matches!(feed.status(), FeedStatus::Running { .. }),
+        match self.agent_status(cx) {
+            Some(status) => matches!(status, FeedStatus::Running { .. }),
             None => !matches!(self.shell_state(cx), ShellState::Exited(_)),
         }
     }
@@ -411,12 +454,12 @@ impl TerminalPanel {
     /// An agent's run that failed shows its failing lines in red and the
     /// rest in the secondary ink ("An agent's run failed").
     fn mark_failures(&self, cx: &mut Context<Self>) {
-        let (Some(feed), Ok(view)) = (&self.service, &self.view) else {
+        let (Some(status), Ok(view)) = (self.agent_status(cx), &self.view) else {
             return;
         };
         // A run the agent stopped did not fail; the view has the exit code
         // as soon as it says the run ended.
-        let failed = !matches!(feed.status(), FeedStatus::Stopped { .. })
+        let failed = !matches!(status, FeedStatus::Stopped { .. })
             && view.read(cx).exit_status().is_some_and(|code| code != 0);
         let t = tokens(cx);
         let colors = failed.then(|| dove_terminal::FailureColors { failure: t.red, rest: t.text_secondary });
@@ -425,6 +468,9 @@ impl TerminalPanel {
 
     /// The task whose agent started the service, found in its transcript.
     fn owner(&self, cx: &App) -> Option<Owner> {
+        if let Some(command) = &self.command {
+            return Some(Owner { session: command.session().clone(), role: Role::Worker });
+        }
         let pid = self.service_pid()?;
         if let Some(owner) = self.owner.borrow().clone() {
             return Some(owner);
@@ -441,12 +487,13 @@ impl TerminalPanel {
 
     /// The agent's run this pane shows, if it shows one.
     pub(crate) fn agent_run(&self, cx: &App) -> Option<AgentRun> {
-        let feed = self.service.as_ref()?;
+        let status = self.agent_status(cx)?;
         let owner = self.owner(cx);
         let role = owner.as_ref().map_or(Role::Worker, |owner| owner.role);
-        let status = match feed.status() {
+        let status = match status {
             FeedStatus::Running { .. } => {
-                let waits = feed.waits().is_some() || owner.is_some_and(|owner| owner.session.read(cx).needs_you());
+                let waits = self.service.as_ref().is_some_and(|feed| feed.waits().is_some())
+                    || owner.is_some_and(|owner| owner.session.read(cx).needs_you());
                 if waits { RunStatus::Waiting } else { RunStatus::Running }
             }
             FeedStatus::Exited { code: Some(0), .. } | FeedStatus::Stopped { .. } => RunStatus::Finished,
@@ -515,7 +562,7 @@ impl TerminalPanel {
     /// terminal view's own render, where the view can't be read.
     fn sync_exited(&mut self, view: &Entity<TerminalView>, cx: &mut Context<Self>) {
         let code = match self.shell_state(cx) {
-            ShellState::Exited(code) if self.service.is_none() => Some(code),
+            ShellState::Exited(code) if !self.is_agent() => Some(code),
             _ => None,
         };
         if code.is_some() == self.exit_shown {
@@ -549,7 +596,7 @@ impl TerminalPanel {
     /// selected output, else what is on screen.
     pub(crate) fn chat_output(&self, cx: &App) -> Option<(SharedString, String)> {
         let text = self.output_text(cx)?;
-        let source = self.service.as_ref().map_or_else(|| self.shell_name(cx).unwrap_or_else(|| "terminal".into()), |feed| feed.name().to_string().into());
+        let source = if self.is_agent() { self.service_label() } else { self.shell_name(cx).unwrap_or_else(|| "terminal".into()) };
         Some((source, text))
     }
 
@@ -567,7 +614,7 @@ impl TerminalPanel {
 
     fn clear(&mut self, _: &ClearTerminal, _: &mut Window, cx: &mut Context<Self>) {
         // A service reads its stdin: only a shell is asked to redraw.
-        let redraw = self.service.is_none();
+        let redraw = !self.is_agent();
         if let Some(view) = self.terminal() {
             view.update(cx, |view, cx| view.clear(redraw, cx));
         }
@@ -682,7 +729,7 @@ impl TerminalPanel {
     /// Terminal › Ask before closing a terminal that is still running);
     /// `true`: close now.
     fn ask_to_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.service.is_some() || !prefs::ask_before_close() || !self.is_running(cx) {
+        if self.is_agent() || !prefs::ask_before_close() || !self.is_running(cx) {
             return true;
         }
         // A command the shell started, else a built-in keeping the shell
@@ -711,17 +758,19 @@ impl TerminalPanel {
         false
     }
 
-    /// The strip over an agent's terminal: whose it is, and Take over; once
-    /// taken, Hand back; once the run ends, how it ended.
+    /// The strip over an agent's terminal: whose it is, and Take over (a
+    /// command, which reads no input, has Stop); once taken, Hand back;
+    /// once the run ends, how it ended.
     fn render_owner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let feed = self.service.as_ref()?;
+        let status = self.agent_status(cx)?;
+        let cwd = self.service.as_ref().map(ServiceFeed::cwd).or_else(|| self.command.as_ref().map(CommandFeed::cwd))?;
         let t = tokens(cx);
         let run = self.agent_run(cx)?;
         let role = run.role;
         let who = role.label();
-        let in_worktree = !(feed.cwd().starts_with(&self.group) && self.group.starts_with(feed.cwd()));
+        let in_worktree = !(cwd.starts_with(&self.group) && self.group.starts_with(cwd));
         let entity = cx.entity();
-        let (tint, title, detail, button): (Hsla, String, String, AnyElement) = match (feed.status(), self.watch) {
+        let (tint, title, detail, button): (Hsla, String, String, AnyElement) = match (status, self.watch) {
             (FeedStatus::Running { .. }, Watch::Taken { .. }) => (
                 with_alpha(t.blue, 0x1a),
                 format!("You have {who}'s terminal"),
@@ -738,15 +787,25 @@ impl TerminalPanel {
                     "you're watching \u{b7} it runs in {}",
                     if in_worktree { "the task's worktree" } else { "the project folder" }
                 ),
-                Btn::new("dove-terminal-take-over", "Take over")
-                    .small()
-                    .on_click(move |_, _, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.watch = Watch::Asking;
-                            cx.notify();
+                match &self.command {
+                    Some(command) => {
+                        let command = command.clone();
+                        Btn::new("dove-terminal-stop-command", "Stop")
+                            .small()
+                            .tooltip("Stop this command; the agent goes on")
+                            .on_click(move |_, _, cx| command.stop(cx))
+                            .into_any_element()
+                    }
+                    None => Btn::new("dove-terminal-take-over", "Take over")
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.watch = Watch::Asking;
+                                cx.notify();
+                            })
                         })
-                    })
-                    .into_any_element(),
+                        .into_any_element(),
+                },
             ),
             (FeedStatus::Exited { code: Some(0), after }, _) => (
                 with_alpha(t.green, 0x14),
@@ -902,7 +961,7 @@ impl TerminalPanel {
     /// While the shell starts: what it is starting, and after a while why
     /// that might be slow.
     fn render_starting(&self, cx: &App) -> Option<AnyElement> {
-        if self.service.is_some() || self.shell_state(cx) != ShellState::Starting {
+        if self.is_agent() || self.shell_state(cx) != ShellState::Starting {
             return None;
         }
         let t = tokens(cx);
@@ -1308,10 +1367,10 @@ impl BasePanel for TerminalPanel {
 
 impl Panel for TerminalPanel {
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        match &self.service {
-            Some(feed) => Some(feed.name().to_string().into()),
-            None => self.shell_name(cx),
+        if self.is_agent() {
+            return Some(self.service_label());
         }
+        self.shell_name(cx)
     }
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

@@ -800,15 +800,18 @@ fn the_user_stops_one_workers_turn_its_lead_reads_why_and_can_resume_it() {
     h.send(Command::StopWorker { name: "Driver".into(), reason: WHY.into() });
     h.until("Driver's result", |e| matches!(e, Event::AgentMessage { kind: MessageKind::Result, from, .. } if &**from == "Driver"));
     assert!(started.elapsed() < Duration::from_secs(10), "its 60s wait was cut short");
-    let stopped = subagent_lists(&h).into_iter().flatten().find(|s| &*s.id == "Driver" && matches!(s.status, Status::Failed(_)));
-    assert!(matches!(stopped.map(|s| s.status), Some(Status::Failed(why)) if &*why == "Stopped by the user"));
+    // Stopped, it waits: nothing of it failed (the task goes on).
+    let driver: Vec<Status> = subagent_lists(&h).into_iter().flatten().filter(|s| &*s.id == "Driver").map(|s| s.status).collect();
+    let worked = driver.iter().position(|status| *status == Status::Working).expect("Driver worked");
+    assert!(driver[worked..].contains(&Status::Idle), "{driver:?}");
+    assert!(!driver.iter().any(|status| matches!(status, Status::Failed(_))), "{driver:?}");
     // The lead wakes for it, reads why and resumes it; the other worker goes on.
     h.until("the resumed result", |e| {
         matches!(e, Event::AgentMessage { kind: MessageKind::Result, from, body, .. } if &**from == "Driver" && body.contains("picked up"))
     });
     let leads: Vec<Context> = h.requests().into_iter().filter(|ctx| me(ctx).starts_with("Flock")).collect();
     let woke = leads.iter().find(|ctx| seen_text(ctx).contains(WHY)).expect("the lead read why Driver stopped");
-    assert!(seen_text(woke).contains(&format!("from @Driver: failed: {WHY}")), "{}", seen_text(woke));
+    assert!(seen_text(woke).contains(&format!("from @Driver: stopped: {WHY}")), "{}", seen_text(woke));
     assert_eq!(h.requests_of("Driver").len(), 2, "its turn ended at the stop; one more when resumed");
     assert_eq!(h.requests_of("Other").len(), 1);
     let last = subagent_lists(&h).pop().unwrap();

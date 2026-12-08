@@ -953,15 +953,25 @@ pub fn reveal(workspace: &Workspace, path: &Path, line: u32, col: u32, reload: b
 }
 
 /// The status bar's word on a live debug session: "Debugging dove ·
-/// paused", and whether it is paused (the design shows that in yellow,
-/// in the caret's place).
+/// paused" ("Tester is debugging · paused" while an agent drives it), and
+/// whether it is paused (the design shows that in yellow, in the caret's
+/// place).
 pub fn debug_status(cx: &App) -> Option<(SharedString, bool)> {
-    let store = debugger::store::try_store(cx)?;
-    let paused = store.read(cx).live()?.is_paused();
+    let store = debugger::store::read(cx)?;
+    let paused = store.live()?.is_paused();
+    let agent = debugger::driver::agent(store, cx).filter(|agent| !agent.taken).map(|agent| agent.name);
     let label = program::run_label(cx);
     let name = label.as_deref().and_then(|label| label.split(" · ").next()).unwrap_or("the program");
-    let text = if paused { format!("Debugging {name} · paused") } else { format!("Debugging {name}") };
-    Some((text.into(), paused))
+    Some((debug_words(agent.as_deref(), name, paused).into(), paused))
+}
+
+/// "Debugging dove", "Tester is debugging", and " · paused" after either.
+fn debug_words(agent: Option<&str>, program: &str, paused: bool) -> String {
+    let words = match agent {
+        Some(agent) => format!("{agent} is debugging"),
+        None => format!("Debugging {program}"),
+    };
+    if paused { format!("{words} \u{b7} paused") } else { words }
 }
 
 /// Run (Ctrl+F5) from anywhere: the Run view shows the program.
@@ -1055,6 +1065,13 @@ impl Render for RunPage {
 mod tests {
     use super::*;
     use std::prelude::rust_2024::test;
+
+    #[test]
+    fn the_status_bar_says_who_debugs() {
+        assert_eq!(debug_words(Some("Tester"), "dove", true), "Tester is debugging \u{b7} paused");
+        assert_eq!(debug_words(Some("Tester"), "dove", false), "Tester is debugging");
+        assert_eq!(debug_words(None, "dove", true), "Debugging dove \u{b7} paused");
+    }
 
     #[test]
     fn a_stop_shows_with_lines_under_it() {

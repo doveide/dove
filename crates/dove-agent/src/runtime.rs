@@ -133,6 +133,8 @@ pub(crate) struct Shared {
     pub providers: Arc<Providers>,
     /// Which of the session's agents the user paused ([`Command::Hold`](dove_agent_model::Command)).
     pub hold: crate::hold::Hold,
+    /// The tool calls running, each stoppable alone ([`Command::StopCall`](dove_agent_model::Command)).
+    pub(crate) stops: crate::stops::Stops,
     pub catalog: Arc<Catalog>,
     pub creds: Arc<dyn CredentialSource>,
     pub sessions: Arc<SessionStore>,
@@ -843,6 +845,7 @@ fn prepare(deps: RuntimeDeps, options: &StartOptions, hooks: Hooks) -> anyhow::R
         warm: Arc::default(),
         rate_holds: Mutex::default(),
         hold: Default::default(),
+        stops: Default::default(),
     });
     Ok((shared, resume, warning))
 }

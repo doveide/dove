@@ -488,6 +488,7 @@ impl Agent {
         self.set_status(Status::NeedsYou);
         let every = if trouble == Trouble::Key { LOOK_EVERY } else { TRY_EVERY };
         let mut looked = Instant::now();
+        self.retry_now = false;
         let outcome = loop {
             if self.abort.is_aborted() || self.closed {
                 break (Paused::Stop, None);
@@ -522,6 +523,14 @@ impl Agent {
                     },
                     _ => {},
                 }
+            }
+            // Try again on the chat's card: the request goes again now.
+            if std::mem::take(&mut self.retry_now) {
+                break (Paused::Again, None);
+            }
+            // Another model picked in the chat's menu: the request goes on it.
+            if let Some(now) = self.model.as_ref().filter(|now| now.provider != model.provider || now.id != model.id) {
+                break (Paused::Again, Some(format!("You switched {for_whom} to {}", now.name)));
             }
             if looked.elapsed() >= every {
                 looked = Instant::now();

@@ -222,6 +222,8 @@ impl Render for ConsolePanel {
             .gap(px(1.))
             .font_family(t.mono_font.clone())
             .text_size(px(12.5))
+            // An agent's session: whose it is, and Take over (as in the Run tab).
+            .children(super::driver::strip("debug-console", &t, cx).map(|strip| div().flex_none().w_full().pb(px(8.)).font_family(t.ui_font.clone()).child(strip)))
             .child(
                 uniform_list(
                     "debug-console-lines",

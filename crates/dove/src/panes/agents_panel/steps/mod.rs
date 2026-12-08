@@ -19,8 +19,9 @@
 //!
 //! - [`Kind::step`]: the line: icon, verb, object, detail, counts, badge
 //!   (a "passed" pill, an "MCP" tag), its end (a "exit 101" failure),
-//!   whether it opens and whether its body shows without opening (a
-//!   running command's line, an edit's diff as it is written).
+//!   whether it opens (and what its object reads then, [`Step::opened`])
+//!   and whether its body shows without opening (a running command's
+//!   line, an edit's diff as it is written).
 //! - [`Kind::body`]: what an opened step shows, drawn at [`Body::indent`];
 //!   its controls take their ids from [`At::id`] so they stay unique.
 //! - [`Kind::group_key`] and [`Kind::group`]: a long log ([`LONG`] steps
@@ -29,22 +30,33 @@
 //! - [`Kind::tally`]: what a folded log says of the kind ("read 2 files",
 //!   "1 search"); `None` leaves it to the step count. Changed files and
 //!   the last command show as chips under the folded line instead.
+//! - [`Kind::is_card`] and [`Kind::card`]: a call with a [`ToolCard`] its
+//!   kind draws as a card of its own ("Searched the web", "Tests") is no
+//!   step but its own row between the logs ([`stands_alone`]); the other
+//!   card calls are steps of the log around them.
+//! - [`Kind::merge`]: steps of one kind in a row fold into one line
+//!   ("Stepped over 3 times").
+//! - [`Kind::timed`]: its steps show how long they have run beside the
+//!   spinner, or took beside what failed ([`Step::time`]).
 //!
-//! Thoughts aren't tool calls: [`thought`] builds and draws them. The
-//! kinds that keep the core's line for now (stubs for the modules that
-//! draw them next): [`testing`], [`servers`], [`debugger`],
-//! [`language_server`], [`web`], [`mcp`], [`agents`] and [`asks`].
+//! Thoughts aren't tool calls: [`thought`] builds and draws them. Guards
+//! aren't either: [`guard`] places each firing's line after the call it
+//! acted on. The kinds that keep the core's line for now (stubs for the
+//! modules that draw them next): [`mcp`].
 //! Calls that aren't steps at all ([`is_work`]: handing work out, an
 //! agent's result, a call you said no to) are other rows' to show.
 
+mod after_log;
 mod agents;
 mod asks;
+mod card;
 mod console;
 mod debugger;
 pub(super) mod edit;
+mod guard;
 mod language_server;
 mod log;
-mod mcp;
+pub(super) mod mcp;
 mod other;
 pub(super) mod read;
 pub(super) mod search;
@@ -81,6 +93,9 @@ pub(super) struct Facts<'a> {
     /// When a thinking item streamed its last words (live; read back, the
     /// item after it says).
     pub ended: &'a dyn Fn(&ItemId) -> Option<SystemTime>,
+    /// When a call that waited started running (live): its time counts
+    /// from there, not from when it came.
+    pub began: &'a dyn Fn(&ItemId) -> Option<SystemTime>,
 }
 
 /// How a step ended, or that it hasn't: what the right side shows.
@@ -110,6 +125,16 @@ pub(super) enum Object {
     Code(SharedString),
     /// Muted text: a thought's first line, "3 files".
     Note(SharedString),
+    /// An agent: its role's mark and its name ("Reviewer"); `None`, a
+    /// teammate's agent (a laptop): "Alice's agent".
+    Agent { name: SharedString, role: Option<crate::kit::Role> },
+    /// What never ran, struck through, in mono ("git push origin main").
+    Struck(SharedString),
+    /// A name as the app shows it, in full colour: a button's “Save
+    /// changes”, a window's title.
+    Name(SharedString),
+    /// A place in a file, in blue mono ("gutter.rs:47").
+    Place(SharedString),
 }
 
 /// A pill's colour.
@@ -156,6 +181,13 @@ pub(super) struct Step {
     pub opens: bool,
     /// Its body shows without opening it.
     pub shows_body: bool,
+    /// What the object reads while the step is open, when its body lists
+    /// what the line said: "3 files" over the files read, nothing over a
+    /// thought's text. `None`: the line stays as it is.
+    pub opened: Option<Object>,
+    /// A time beside its end, for a [`Kind::timed`] kind: how long it has
+    /// run so far (beside the spinner), or took (beside what failed).
+    pub time: Option<Duration>,
 }
 
 /// Where a step is drawn: its transcript and item, for unique ids.
@@ -235,13 +267,50 @@ pub(super) trait Kind: Sync {
         let _ = calls;
         None
     }
+
+    /// What shows under a log at work after its steps, from the calls of
+    /// this kind in it (the browser's Show browser); its ids from
+    /// [`At::id`] (`at`: the log's first item).
+    fn after_log(&self, calls: &[&ToolCall], at: At, t: &Tokens, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+        let _ = (calls, at, t, cx);
+        None
+    }
+
+    /// Whether `call` (one with a [`ToolCard`]) shows as a card of its own
+    /// between the logs rather than a step of one.
+    fn is_card(&self, call: &ToolCall) -> bool {
+        let _ = call;
+        false
+    }
+
+    /// Its running steps show how long they have run beside the spinner,
+    /// and its failed ones how long they took beside what failed
+    /// ([`Step::time`]): a command's "12s ◌", "exit 101 14s".
+    fn timed(&self) -> bool {
+        false
+    }
+
+    /// The card of a call [`Kind::is_card`] stands alone, the chat's width
+    /// ([`Body::indent`] 0); its controls take their ids from [`At::id`].
+    fn card(&self, call: &ToolCall, body: &Body, cx: &mut Context<TaskView>) -> Option<AnyElement> {
+        let _ = (call, body, cx);
+        None
+    }
+
+    /// Fold step `next` into `last`, the step just before it and of this
+    /// kind ("Stepped over 3 times"): `true` once `last` stands for both.
+    fn merge(&self, last: &mut Step, next: &Step) -> bool {
+        let _ = (last, next);
+        false
+    }
 }
 
 /// Every kind but the catch-all, in the order they are asked.
 static KINDS: &[&dyn Kind] = &[
+    // Before edits: a rename writes files, and is the language server's.
+    &language_server::LanguageServer,
     &edit::Edit,
     &read::Read,
-    &language_server::LanguageServer,
     &search::Search,
     &debugger::Debugger,
     &servers::Servers,
@@ -251,12 +320,22 @@ static KINDS: &[&dyn Kind] = &[
     &mcp::Mcp,
     &agents::Agents,
     &asks::Asks,
+    &guard::Guard,
 ];
 
 /// The kind that draws `call`.
 fn kind_of(call: &ToolCall) -> &'static dyn Kind {
     KINDS.iter().copied().find(|kind| kind.claims(call)).unwrap_or(&other::Other)
 }
+
+/// Whether `call` is a card of its own between the logs ([`Kind::is_card`]),
+/// not a step.
+pub(super) fn stands_alone(call: &ToolCall) -> bool {
+    call.card.is_some() && kind_of(call).is_card(call)
+}
+
+pub(super) use web::shows_image;
+pub(super) use asks::pause_said_again;
 
 /// The kind named `id`.
 fn kind(id: &str) -> &'static dyn Kind {
@@ -296,7 +375,11 @@ pub(super) fn steps(range: Range<usize>, facts: &Facts) -> Vec<Step> {
             Some(Item::Thinking { text, .. }) if !text.trim().is_empty() => steps.push(thought::step(ix, text, facts)),
             Some(Item::Tool(call)) if is_work(call) => {
                 let kind = kind_of(call);
-                steps.push(kind.step(call, base(ix, call, kind.id(), facts)));
+                let step = kind.step(call, base(ix, call, kind, facts));
+                let merged = steps.last_mut().is_some_and(|last| last.kind == step.kind && kind.merge(last, &step));
+                if !merged {
+                    steps.push(step);
+                }
             }
             _ => {}
         }
@@ -305,10 +388,18 @@ pub(super) fn steps(range: Range<usize>, facts: &Facts) -> Vec<Step> {
 }
 
 /// The step's line as the core words it, for its kind to change.
-fn base(item: usize, call: &ToolCall, kind: &'static str, facts: &Facts) -> Step {
+fn base(item: usize, call: &ToolCall, kind: &dyn Kind, facts: &Facts) -> Step {
     let end = end_of(call, facts);
     let (verb, object) = line(call, end == End::Running);
-    Step { item, kind, icon: icon_of(call), verb, object, detail: None, counts: None, badge: None, end, opens: false, shows_body: false }
+    let time = match end {
+        End::Running if kind.timed() => (facts.began)(&call.id)
+            .or_else(|| facts.times.get(item).copied())
+            .and_then(|started| SystemTime::now().duration_since(started).ok()),
+        End::Failed(_) if kind.timed() => call.duration,
+        _ => None,
+    };
+    let kind = kind.id();
+    Step { item, kind, icon: icon_of(call), verb, object, detail: None, counts: None, badge: None, end, opens: false, shows_body: false, opened: None, time }
 }
 
 /// How a call ended, from its status, its output and the questions open.
@@ -317,20 +408,34 @@ pub(super) fn end_of(call: &ToolCall, facts: &Facts) -> End {
         return End::NeedsYou;
     }
     match call.status {
+        ToolStatus::Pending if facts.working && behind_a_question(call, facts) => End::NeedsYou,
         ToolStatus::Pending | ToolStatus::Running if facts.working => End::Running,
         ToolStatus::Pending | ToolStatus::Running => End::Stopped,
         ToolStatus::Done => End::Took(call.duration),
         ToolStatus::Failed => {
             let output = call.output.trim_start();
-            if output.starts_with("Not run: the user stopped") || output.starts_with("Interrupted: the user stopped") {
+            // A command you stopped mid-run ends "[Cancelled]" in its own words.
+            if output.starts_with("Not run: the user stopped") || output.starts_with("Interrupted: the user stopped") || output.trim_end().ends_with("[Cancelled]") {
                 End::Stopped
-            } else if output.starts_with("Not run:") || output.starts_with("Stopped by a guard") {
+            } else if output.starts_with("Not run:") || output.starts_with("Stopped by a guard") || output.starts_with("Dropped by a guard") {
                 End::NeverRan
             } else {
                 End::Failed(None)
             }
         }
     }
+}
+
+/// Whether `call`, not started, waits behind a call asking you: a turn's
+/// calls start in order, so it starts once you answer (until then it
+/// doesn't run, and there is nothing of it to stop).
+fn behind_a_question(call: &ToolCall, facts: &Facts) -> bool {
+    !facts.waiting.is_empty()
+        && facts
+            .items
+            .iter()
+            .take_while(|item| !matches!(item, Item::Tool(this) if this.id == call.id))
+            .any(|item| matches!(item, Item::Tool(earlier) if facts.waiting.contains(&earlier.id)))
 }
 
 /// The icon of a call by its tool's kind.
@@ -350,6 +455,10 @@ fn icon_of(call: &ToolCall) -> IconName {
 pub(super) fn icon_size(icon: IconName) -> f32 {
     match icon {
         IconName::FileCode | IconName::Bug | IconName::Plug => 15.,
+        // An agent's message or wait, a guard, a team.
+        IconName::MessageCircle | IconName::Clock | IconName::ShieldQuestionMark | IconName::Users => 15.,
+        // What a guard dropped.
+        IconName::Undo2 => 11.,
         IconName::Search => 14.,
         IconName::SquareTerminal => 12.,
         _ => 13.,
@@ -571,7 +680,8 @@ pub(super) fn count(n: usize, one: &str, many: &str) -> String {
 /// (`None` when one of its changes doesn't say).
 pub(super) fn changed_files(steps: &[Step], items: &[Item]) -> Vec<(PathBuf, Option<(usize, usize)>)> {
     let mut files: Vec<(PathBuf, Option<(usize, usize)>)> = Vec::new();
-    for call in steps.iter().filter_map(|step| call_at(items, step.item)).filter(|call| changes_files(call)) {
+    // A guard's line names the call it acted on: the call counts once.
+    for call in steps.iter().filter(|step| step.kind != guard::ID).filter_map(|step| call_at(items, step.item)).filter(|call| changes_files(call)) {
         let counts = call_counts(call);
         for path in paths_of(call) {
             match files.iter_mut().find(|(known, _)| *known == path) {
@@ -583,18 +693,44 @@ pub(super) fn changed_files(steps: &[Step], items: &[Item]) -> Vec<(PathBuf, Opt
     files
 }
 
+/// Whether a step waits on you: its request, or a guard's pause.
+pub(super) fn waits_on_you(step: &Step) -> bool {
+    step.end == End::NeedsYou || step.badge.as_ref().is_some_and(|badge| badge.tone == Tone::Needs && !badge.tag)
+}
+
+/// Whether you stopped the turn of `steps`: a step ended stopped that
+/// wasn't a call you stopped alone with its own Stop (its turn went on).
+pub(super) fn turn_stopped(steps: &[Step], items: &[Item]) -> bool {
+    steps.iter().any(|step| step.end == End::Stopped && !call_at(items, step.item).is_some_and(stopped_alone))
+}
+
+/// Whether the user stopped `call` alone: its result says the turn goes on.
+fn stopped_alone(call: &ToolCall) -> bool {
+    call.output.trim_start().lines().next().is_some_and(|first| first.starts_with("Interrupted: the user stopped") && first.contains("your turn goes on"))
+}
+
 /// The line over a log: "Working 24s" / "Worked 38s" ("Thought 4s" when
-/// it only thought), and after it, opened or at work, "5 steps · 1 file
-/// changed"; folded, what it did ("read 2 files · 1 search").
+/// it only thought; "Waiting for you" while a step waits on you;
+/// "Stopped after 21s" when you stopped its turn), and after it, opened, at work
+/// or stopped, "5 steps · 1 file changed"; folded, what it did ("read 2
+/// files · 1 search").
 pub(super) fn header(steps: &[Step], items: &[Item], live: bool, open: bool, took: Duration) -> (String, String) {
     let only_thought = !steps.is_empty() && steps.iter().all(|step| step.kind == thought::ID);
+    let waiting = steps.iter().any(waits_on_you);
+    let stopped = !live && !waiting && turn_stopped(steps, items);
     let verb = match (live, only_thought) {
         (true, _) => "Working",
         (false, true) => "Thought",
         (false, false) => "Worked",
     };
-    let title = format!("{verb} {}", clock(took));
-    let rest: Vec<String> = if live || open {
+    let title = if waiting {
+        "Waiting for you".to_string()
+    } else if stopped {
+        format!("Stopped after {}", clock(took))
+    } else {
+        format!("{verb} {}", clock(took))
+    };
+    let rest: Vec<String> = if live || open || stopped || waiting {
         let changed = changed_files(steps, items).len();
         [(steps.len() > 1).then(|| count(steps.len(), "step", "steps")), (changed > 0).then(|| format!("{} changed", count(changed, "file", "files")))]
             .into_iter()
@@ -643,11 +779,13 @@ pub(super) fn clock(took: Duration) -> String {
     }
 }
 
-/// A step's time: "0.3s", "1.1s", "4s" (a thought's, whole seconds), "12s",
-/// "1m 40s".
+/// A step's time: "<0.1s" (what would read "0.0s"), "0.3s", "1.1s", "4s" (a
+/// thought's, whole seconds), "12s", "1m 40s".
 pub(super) fn took_label(took: Duration) -> String {
     let secs = took.as_secs_f64();
-    if secs < 9.95 && took.subsec_nanos() != 0 {
+    if took < Duration::from_millis(50) {
+        "<0.1s".to_string()
+    } else if secs < 9.95 && took.subsec_nanos() != 0 {
         format!("{secs:.1}s")
     } else if secs < 59.5 {
         format!("{}s", secs.round() as u64)

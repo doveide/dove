@@ -40,6 +40,7 @@ impl Kind for Search {
         let t = body.t;
         let found = found(&call.output);
         let cwd = body.view.source(body.at.from, cx).map(|source| source.read(cx).cwd().to_path_buf()).unwrap_or_default();
+        let needle = query(&call.title).map(|query| literal(&query)).unwrap_or_default();
         let hits = found.hits.into_iter().take(HITS).enumerate().map(|(ix, hit)| {
             let place = SharedString::from(format!("{}:{}", hit.file_name(), hit.line));
             let path = cwd.join(&hit.path);
@@ -57,7 +58,7 @@ impl Kind for Search {
                 .font_family(t.mono_font.clone())
                 .text_size(px(11.))
                 .child(div().flex_none().text_color(t.blue).child(place))
-                .child(div().min_w_0().truncate().text_color(t.text_secondary).child(SharedString::from(hit.text)))
+                .child(div().min_w_0().truncate().text_color(t.text_secondary).child(SharedString::from(around(&hit.text, &needle))))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.open_file_at(path.clone(), line, window, cx)))
         });
         Some(
@@ -104,6 +105,28 @@ pub(in crate::panes::agents_panel) fn query(title: &str) -> Option<String> {
     }
     let what = rest.split(" in ").next().unwrap_or(rest).trim();
     Some(if tool == "grep" { format!("\"{what}\"") } else { what.to_string() })
+}
+
+/// The text a query looks for: its quotes and escapes gone.
+fn literal(query: &str) -> String {
+    let inner = query.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(query);
+    inner.replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+/// A hit's text, from its match when the match starts far into the line
+/// ("…refresh_gutter(cx));"), so the match shows in a narrow panel.
+pub(in crate::panes::agents_panel) fn around(text: &str, needle: &str) -> String {
+    /// The characters before a match a hit keeps whole.
+    const LEAD: usize = 10;
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    // ASCII lowercasing keeps byte offsets, so `at` is one in `text` too.
+    let at = text.find(needle).or_else(|| text.to_ascii_lowercase().find(&needle.to_ascii_lowercase()));
+    match at {
+        Some(at) if text[..at].chars().count() > LEAD => format!("…{}", &text[at..]),
+        _ => text.to_string(),
+    }
 }
 
 /// A hit: the file as the search names it, the line, its text.

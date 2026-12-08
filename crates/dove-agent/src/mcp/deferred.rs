@@ -14,6 +14,7 @@
 
 use std::{collections::HashSet, fmt::Write as _, sync::Arc};
 
+use dove_agent_model::{McpCard, McpHit, ToolCard};
 use dove_llm::{Json, ToolSpec};
 use serde_json::json;
 
@@ -344,11 +345,11 @@ impl Tool for McpSearch {
     }
 
     fn run(&self, args: Json, _cx: &ToolCx) -> ToolOutput {
-        let query = words(util::str_arg(&args, "query").unwrap_or_default());
+        let asked = util::str_arg(&args, "query").unwrap_or_default();
+        let query = words(asked);
         let server = util::str_arg(&args, "server").map(str::trim).filter(|server| !server.is_empty());
-        let mut scored: Vec<(usize, ToolSpec)> = self
-            .hub
-            .mcp_tools()
+        let tools = self.hub.mcp_tools();
+        let mut scored: Vec<(usize, ToolSpec, &McpTool)> = tools
             .iter()
             .filter(|tool| server.is_none_or(|server| tool.server.eq_ignore_ascii_case(server)))
             .filter(|tool| self.allow.as_ref().is_none_or(|allow| allow.allows(&tool.server, &tool.mcp_name)))
@@ -364,19 +365,30 @@ impl Tool for McpSearch {
                         4 * usize::from(has(&name)) + 2 * usize::from(has(&description)) + usize::from(has(&server))
                     })
                     .sum();
-                (query.is_empty() || score > 0).then_some((score, spec))
+                (query.is_empty() || score > 0).then_some((score, spec, tool.as_ref()))
             })
             .collect();
-        scored.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
+        scored.sort_by(|(a, x, _), (b, y, _)| b.cmp(a).then_with(|| x.name.cmp(&y.name)));
+        // What the chat shows of it: the tools it found, best first.
+        let hits = scored
+            .iter()
+            .take(SEARCH_RESULTS)
+            .map(|(_, _, tool)| McpHit { server: tool.server.clone(), mcp_name: tool.mcp_name.clone(), name: tool.name.clone() })
+            .collect();
+        let card = ToolCard::Mcp(McpCard::Search { query: asked.trim().to_owned(), hits });
         if scored.is_empty() {
-            return util::ok("No MCP tool matches that. Try other or fewer keywords, or search without `server`.");
+            let mut output = util::ok("No MCP tool matches that. Try other or fewer keywords, or search without `server`.");
+            output.details.card = Some(card);
+            return output;
         }
         let more = scored.len().saturating_sub(SEARCH_RESULTS);
-        let mut text: String = scored.iter().take(SEARCH_RESULTS).map(|(_, spec)| hit_line(spec) + "\n").collect();
+        let mut text: String = scored.iter().take(SEARCH_RESULTS).map(|(_, spec, _)| hit_line(spec) + "\n").collect();
         if more > 0 {
             let _ = write!(text, "{more} more match; add keywords to narrow the search.");
         }
-        util::ok(text.trim_end().to_owned())
+        let mut output = util::ok(text.trim_end().to_owned());
+        output.details.card = Some(card);
+        output
     }
 }
 
@@ -473,6 +485,12 @@ impl Tool for McpCall {
     fn delegate(&self, args: &Json) -> Option<(String, Json)> {
         let tool = name_arg(args).and_then(|name| find(&self.hub, self.allow.as_deref(), name)).ok()?;
         Some((tool.name.clone(), call_arguments(args).unwrap_or_else(|_| json!({}))))
+    }
+
+    /// The target's card: its server and what it is sent.
+    fn card(&self, args: &Json) -> Option<ToolCard> {
+        let tool = name_arg(args).and_then(|name| find(&self.hub, self.allow.as_deref(), name)).ok()?;
+        tool.card(&call_arguments(args).unwrap_or_else(|_| json!({})))
     }
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {

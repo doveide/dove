@@ -25,6 +25,7 @@ use dove_dap::{LaunchConfig, launch, process, protocol::ExceptionBreakpointsFilt
 use gpui_kit::*;
 
 use super::{
+    driver::{self, Driver},
     model::BreakpointSpec,
     store::{self, DebugStore, LineKind, Phase, Status, StepKind},
 };
@@ -48,6 +49,7 @@ pub fn agent_tool(cx: &mut App) -> Arc<dyn HostTool> {
                 jobs,
                 changed: Arc::default(),
                 observing: AtomicBool::new(false),
+                starting: Mutex::default(),
             });
             cx.set_global(BackendGlobal(backend.clone()));
             backend
@@ -79,6 +81,8 @@ struct StoreBackend {
     changed: Arc<Changed>,
     /// Whether the store's notifications reach `changed` yet.
     observing: AtomicBool,
+    /// The agent whose `start` runs: it drives the new session.
+    starting: Mutex<Option<Driver>>,
 }
 
 impl StoreBackend {
@@ -134,6 +138,10 @@ fn resolve(target: Target, cwd: &Path) -> Result<Option<LaunchConfig>, String> {
 }
 
 fn snapshot_of(store: &DebugStore) -> Snapshot {
+    // You took it over: to the agent waiting on it, the session is over.
+    if store.driver().is_some_and(|driver| driver.taken) && store.is_active() {
+        return Snapshot { state: State::Ended(driver::TAKEN_STATE.to_owned()), stops: store.stops(), session: None };
+    }
     let state = match store.phase() {
         Phase::Idle => State::Idle,
         Phase::Preparing => State::Starting("finding what to debug".to_owned()),
@@ -164,6 +172,7 @@ fn snapshot_of(store: &DebugStore) -> Snapshot {
 impl DebugBackend for StoreBackend {
     fn start(&self, target: Target, cwd: &Path) -> Result<(), String> {
         let config = resolve(target, cwd)?;
+        let driver = self.starting.lock().unwrap_or_else(PoisonError::into_inner).take();
         self.with_store(move |store, cx| {
             if store.is_active() {
                 store.stop(cx);
@@ -177,6 +186,7 @@ impl DebugBackend for StoreBackend {
                     }
                 }
             }
+            store.set_driver(driver, cx);
             Ok(())
         })?
     }
@@ -333,5 +343,13 @@ impl DebugBackend for StoreBackend {
 
     fn stop(&self) {
         let _ = self.with_store(|store, cx| store.stop(cx));
+    }
+
+    fn drive(&self, op: &str, item_id: &str, agent: Option<&str>) -> Result<(), String> {
+        let op = op.to_owned();
+        let driver = Driver { item_id: item_id.to_owned(), agent: agent.map(str::to_owned), taken: false };
+        let starting = self.with_store(move |store, cx| driver::drive(store, &op, driver, cx))??;
+        *self.starting.lock().unwrap_or_else(PoisonError::into_inner) = starting;
+        Ok(())
     }
 }

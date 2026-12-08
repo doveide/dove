@@ -701,6 +701,9 @@ pub struct AgentSession {
     /// When each thinking item got its last words: its thought ends there,
     /// not when the next item comes (after a stop that is your next message).
     thought_ends: HashMap<ItemId, SystemTime>,
+    /// When each call that waited (for your answer, or behind one asking
+    /// you) started running: its live time counts from there.
+    ran_from: HashMap<ItemId, SystemTime>,
     /// A rewound message's text, for the composer to take.
     pending_composer_text: Option<String>,
     /// What the tool calls did to files, and the activity feed, kept in
@@ -848,6 +851,7 @@ impl AgentSession {
             outbox: Vec::new(),
             times: Vec::new(),
             thought_ends: HashMap::new(),
+            ran_from: HashMap::new(),
             pending_composer_text: None,
             work: SessionWork::default(),
             flow: None,
@@ -1180,6 +1184,11 @@ impl AgentSession {
     /// When thinking item `id` streamed its last words, live.
     pub fn thought_end(&self, id: &ItemId) -> Option<SystemTime> {
         self.thought_ends.get(id).copied()
+    }
+
+    /// When call `id` started running after it waited, live.
+    pub fn ran_from(&self, id: &ItemId) -> Option<SystemTime> {
+        self.ran_from.get(id).copied()
     }
 
     /// The files the agent changed and read, where it is editing and what
@@ -1633,6 +1642,7 @@ impl AgentSession {
         self.index.retain(|_, item| *item < ix);
         let index = &self.index;
         self.tool_started.retain(|id, _| index.contains_key(id));
+        self.ran_from.retain(|id, _| index.contains_key(id));
         self.deliveries.retain(|sent| index.contains_key(&sent.item));
         // Compactions and workers' edits of the dropped turns go with them.
         self.compactions.retain(|compaction| compaction.at < ix);
@@ -2104,6 +2114,9 @@ impl AgentSession {
         if let (Item::Tool(old), Item::Tool(new)) = (&self.items[ix], &item) {
             let running = |status| matches!(status, ToolStatus::Pending | ToolStatus::Running);
             activity = old.status != new.status && (new.status == ToolStatus::Running || !running(new.status));
+            if old.status == ToolStatus::Pending && new.status == ToolStatus::Running {
+                self.ran_from.insert(new.id.clone(), SystemTime::now());
+            }
             if !running(new.status) {
                 self.tool_started.remove(&new.id);
             }
@@ -2864,6 +2877,16 @@ pub(crate) mod tests {
         let events = apply(&mut session, vec![Event::ItemUpdated(tool("t", ToolStatus::Done))]);
         assert!(events.contains(&AgentSessionEvent::Activity));
         assert!(session.tool_started.is_empty());
+    }
+
+    #[test]
+    fn a_call_that_waited_runs_from_when_it_started() {
+        let mut session = session();
+        apply(&mut session, vec![Event::ItemAdded(tool("t", ToolStatus::Pending))]);
+        assert!(session.ran_from(&"t".into()).is_none());
+        let before = SystemTime::now();
+        apply(&mut session, vec![Event::ItemUpdated(tool("t", ToolStatus::Running))]);
+        assert!(session.ran_from(&"t".into()).is_some_and(|ran| ran >= before));
     }
 
     #[test]

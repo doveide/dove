@@ -75,6 +75,8 @@ struct Ui {
     /// The requests whose cards showed their keys: they keep them until
     /// answered, so a click never re-lays a card out.
     keyed: HashSet<Key>,
+    /// How wide each panel card's answers are, and were with key chips.
+    fit: HashMap<Key, card::Fit>,
 }
 
 impl Global for Ui {}
@@ -134,7 +136,7 @@ pub fn title(request: &PermissionRequest) -> String {
             Some((true, false)) => "Wants to push".to_owned(),
             _ => "Wants to publish".to_owned(),
         },
-        RequestKind::Mcp => "Wants to use a tool".to_owned(),
+        RequestKind::Mcp => request.server.as_ref().map_or_else(|| "Wants to use a tool".to_owned(), |server| format!("Wants to use {server}")),
         RequestKind::Computer => "Wants to use your computer".to_owned(),
         RequestKind::Other => format!("Wants to use {}", request.subject),
     }
@@ -166,7 +168,10 @@ pub fn short(request: &PermissionRequest) -> (String, Option<String>) {
 fn respond(session: &Entity<AgentSession>, approval: &Approval, option: String, cx: &mut App) {
     let id = approval.id.clone();
     clear(session, approval, cx);
-    cx.default_global::<Ui>().keyed.remove(&key(session, approval));
+    let ui = cx.default_global::<Ui>();
+    let key = key(session, approval);
+    ui.keyed.remove(&key);
+    ui.fit.remove(&key);
     session.update(cx, |session, cx| session.respond(id, option.into(), cx));
 }
 

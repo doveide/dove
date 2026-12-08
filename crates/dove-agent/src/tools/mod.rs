@@ -157,6 +157,12 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// The card a call of it shows from the start, before it runs (an MCP
+    /// tool's server and arguments); `None`: only what it finds, if any.
+    fn card(&self, _args: &Json) -> Option<ToolCard> {
+        None
+    }
+
     /// This tool as it should be for an agent on the model `model_id` (the
     /// edit tool's description leads with the format that model handles
     /// best); `None`: the same for every model.

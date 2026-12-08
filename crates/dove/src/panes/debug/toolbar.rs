@@ -12,6 +12,7 @@ use super::{
     store::{DebugStore, Phase, Status},
 };
 use crate::{
+    kit::Btn,
     theme::{Tokens, tokens},
     workspace::Workspace,
 };
@@ -34,7 +35,7 @@ pub fn for_file_pane(path: &std::path::Path, pane: EntityId, workspace: &WeakEnt
     if !hosts {
         return None;
     }
-    let bar = toolbar(store, &tokens(cx))?;
+    let bar = toolbar(store, &tokens(cx), cx)?;
     Some(
         div()
             .absolute()
@@ -52,8 +53,10 @@ pub fn for_file_pane(path: &std::path::Path, pane: EntityId, workspace: &WeakEnt
 /// "Continue F5", "Step over F10").
 const BUTTON_ICON: f32 = 13.;
 
-/// The toolbar for the store's session, or `None` when nothing runs.
-pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
+/// The toolbar for the store's session, or `None` when nothing runs. While
+/// an agent drives it, it says whose it is ("Paused by Tester"), its
+/// controls are the agent's (Stop stays yours) and Take over makes it yours.
+pub fn toolbar(store: &DebugStore, t: &Tokens, cx: &App) -> Option<AnyElement> {
     let (tone, label, paused) = match store.phase() {
         Phase::Live(live) => match &live.status {
             Status::Paused { .. } => (t.yellow, "Paused", true),
@@ -64,6 +67,14 @@ pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
         _ => return None,
     };
     let live = matches!(store.phase(), Phase::Live(_));
+    let agent = super::driver::agent(store, cx).filter(|agent| !agent.taken);
+    let label: SharedString = match &agent {
+        Some(agent) => format!("{label} by {}", agent.name).into(),
+        None => label.into(),
+    };
+    // The agent's session: the controls are its own until you take over.
+    let yours = agent.is_none();
+    let (paused, live) = (paused && yours, live && yours);
     let button = |id: &'static str,
                   icon: IconName,
                   icon_size: f32,
@@ -168,6 +179,11 @@ pub fn toolbar(store: &DebugStore, t: &Tokens) -> Option<AnyElement> {
                 Box::new(RestartDebugging),
             ))
             .child(button("dbg-stop", IconName::Square, BUTTON_ICON, "Stop", None, t.red, "Stop (Shift+F5)", true, Box::new(StopDebugging)))
+            .when(!yours, |this| {
+                this.child(div().flex_none().w(px(1.)).h(px(16.)).bg(t.veil(0x1f))).child(
+                    Btn::new("dbg-take-over", "Take over").small().on_click(|_, _, cx| super::driver::set_taken(true, cx)),
+                )
+            })
             .into_any_element(),
     )
 }

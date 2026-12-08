@@ -149,6 +149,18 @@ fn label_of(call: &ToolCall) -> SharedString {
     }
 }
 
+/// What a terminal is sent to have `command` typed in but not run: one line
+/// as it is, several as one bracketed paste, so their line breaks don't run
+/// them.
+pub(crate) fn typed_command(command: &str) -> String {
+    let command = command.trim_end_matches(['\n', '\r']);
+    if command.contains('\n') {
+        format!("\u{1b}[200~{command}\u{1b}[201~")
+    } else {
+        command.to_owned()
+    }
+}
+
 impl EventEmitter<PanelEvent> for ToolOutputPanel {}
 
 impl Focusable for ToolOutputPanel {
@@ -213,5 +225,17 @@ impl Render for ToolOutputPanel {
                     .line_height(t.editor_line_height)
                     .h_full(),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn a_command_is_typed_in_but_not_run() {
+        assert_eq!(typed_command("cargo test\n"), "cargo test");
+        assert_eq!(typed_command("cd web &&\nnpm test"), "\u{1b}[200~cd web &&\nnpm test\u{1b}[201~");
     }
 }

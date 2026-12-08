@@ -20,8 +20,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{
-    At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, console, groups, group_line, header, icon_size, kind, span,
-    steps, thought, took_label,
+    At, Badge, Body, End, Facts, GroupLine, LONG, Object, Step, Tone, agents, console, groups, group_line, guard, header, icon_size, kind,
+    span, steps, thought, took_label,
 };
 use crate::{
     kit::{Control as _, role_icon},
@@ -58,20 +58,29 @@ impl TaskView {
     pub(in crate::panes::agents_panel) fn render_log(&mut self, from: From, range: Range<usize>, live: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(source) = self.source(from, cx) else { return div().into_any_element() };
         let key = (from, range.start);
-        let open = self.logs_toggled.get(&key).copied().unwrap_or(live);
+        let toggled = self.logs_toggled.get(&key).copied();
         let all = self.all_steps.contains(&key);
-        let model = {
+        let (model, open, stopped, waiting) = {
             let session = source.read(cx);
             let items = session.items();
             let waiting: Vec<ItemId> = session.approvals().filter_map(|approval| approval.tool.clone()).collect();
             let ended = |id: &ItemId| session.thought_end(id);
-            let facts = Facts { items, times: session.times(), working: live || turn_runs(session), waiting: &waiting, ended: &ended };
-            let steps = steps(range.clone(), &facts);
+            let began = |id: &ItemId| session.ran_from(id);
+            let facts = Facts { items, times: session.times(), working: live || turn_runs(session), waiting: &waiting, ended: &ended, began: &began };
+            let mut steps = guard::with_guards(steps(range.clone(), &facts), items, session.guards());
+            agents::name_agents(&mut steps, self.session.read(cx).subagents());
+            // A log waiting on you, or one you stopped, stays open on where
+            // it is.
+            let waiting = steps.iter().any(super::waits_on_you);
+            let stopped = !live && !waiting && super::turn_stopped(&steps, items);
+            let open = toggled.unwrap_or(live || stopped || waiting);
             let took = span(items, session.times(), range.clone(), live, SystemTime::now());
             let (title, rest) = header(&steps, items, live, open, took);
             let folded = (open && steps.len() >= LONG && !all).then(|| {
+                // By kind, thoughts stay out (frame cell 33): "Show all" has them.
                 groups(&steps, items)
                     .into_iter()
+                    .filter(|group| &*group.key != thought::ID)
                     .map(|group| {
                         let line = group_line(&group, &steps, items);
                         (group.key, group.steps, line)
@@ -94,8 +103,9 @@ impl TaskView {
             };
             let shown = |step: &Step| step.shows_body || (step.opens && self.open_steps.contains(&(from, step.item)));
             let bodies = steps.iter().filter(|step| shown(step)).filter_map(|step| Some((step.item, items.get(step.item)?.clone()))).collect();
-            Model { steps, title, rest, groups: folded, chips, bodies }
+            (Model { steps, title, rest, groups: folded, chips, bodies }, open, stopped, waiting)
         };
+        let stop_card = if stopped { self.stopped_card(from, range.clone(), t, cx) } else { None };
         if live {
             self.redraw_in(Duration::from_secs(1), cx);
         }
@@ -117,16 +127,16 @@ impl TaskView {
             .hover(move |this| this.bg(hover))
             .child(div().flex_none().w(px(14.)).flex().justify_center().child(chevron(open, t)))
             .children(role.map(|role| role_icon(role, 13., t)))
-            .when(live, |this| this.child(crate::kit::spinner(13., t.blue)))
+            .when(live && !waiting, |this| this.child(crate::kit::spinner(13., t.blue)))
             .child(div().flex_none().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(SharedString::from(model.title.clone())))
             .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(SharedString::from(model.rest.clone())))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_log(key, live, cx)));
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_log(key, live || stopped || waiting, cx)));
         let mut log = v_flex().w_full().child(head);
         if !open {
             if !model.chips.is_empty() {
                 log = log.gap(px(4.)).child(self.render_chips(key, model.chips, t, cx));
             }
-            return log.into_any_element();
+            return log.children(stop_card.map(|card| div().w_full().pt(px(8.)).child(card))).into_any_element();
         }
         let chevrons = model.groups.is_some() || model.steps.iter().any(|step| step.opens && self.open_steps.contains(&(from, step.item)));
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -158,6 +168,9 @@ impl TaskView {
         if !rows.is_empty() {
             log = log.child(div().w_full().pl(px(7.)).child(v_flex().w_full().border_l_1().border_color(t.veil(0x14)).pt(px(1.)).pb(px(1.)).pl(px(11.)).children(rows)));
         }
+        if live {
+            log = log.children(self.after_log(from, range.clone(), t, cx));
+        }
         if model.steps.len() >= LONG {
             let label = if all { "Show by kind".to_string() } else { format!("Show all {} steps", model.steps.len()) };
             log = log.child(
@@ -174,7 +187,7 @@ impl TaskView {
                 ),
             );
         }
-        log.into_any_element()
+        log.children(stop_card.map(|card| div().w_full().pt(px(8.)).child(card))).into_any_element()
     }
 
     /// One step: its line and, opened (or always, for some), its body.
@@ -182,7 +195,8 @@ impl TaskView {
         let at = At { from, item: step.item };
         let open = step.opens && self.open_steps.contains(&(from, step.item));
         let chevron = (chevrons && step.opens).then(|| chevron(open, t).text_color(t.text_faint));
-        let line = step_line(step, chevrons, chevron, t);
+        let object = if open { step.opened.as_ref().unwrap_or(&step.object) } else { &step.object };
+        let line = step_line(step, object, chevrons, chevron, t);
         let line = if step.opens {
             let hover = t.veil(0x0d);
             let item = step.item;
@@ -223,11 +237,13 @@ impl TaskView {
             end: line.end.clone(),
             opens: true,
             shows_body: false,
+            opened: None,
+            time: None,
         };
         let hover = t.veil(0x0d);
         let id = SharedString::from(format!("chat-group-{}-{}-{group}", super::from_id(key.0), key.1));
         let toggled = (key.0, key.1, group);
-        let row = step_line(&step, true, Some(chevron(open, t).text_color(t.text_faint)), t)
+        let row = step_line(&step, &step.object, true, Some(chevron(open, t).text_color(t.text_faint)), t)
             .id(id)
             .control(accesskit::Role::Button, step_label(&step), t)
             .aria_expanded(open)
@@ -362,7 +378,7 @@ fn step_label(step: &Step) -> String {
     let object = match &step.object {
         Object::Nothing => String::new(),
         Object::Files(paths) => paths.iter().map(|path| super::file_name(path)).collect::<Vec<_>>().join(", "),
-        Object::Code(text) | Object::Note(text) => text.to_string(),
+        Object::Code(text) | Object::Note(text) | Object::Struck(text) | Object::Name(text) | Object::Place(text) | Object::Agent { name: text, .. } => text.to_string(),
     };
     [step.verb.to_string(), object].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ")
 }
@@ -374,16 +390,19 @@ fn chevron(open: bool, t: &Tokens) -> Icon {
 }
 
 /// A step's line: its chevron (a box for one when the log shows them), icon,
-/// verb, object, detail and counts, its badge and its end.
-fn step_line(step: &Step, chevrons: bool, chevron: Option<Icon>, t: &Tokens) -> Div {
+/// verb, `object`, detail and counts, its badge and its end.
+fn step_line(step: &Step, object: &Object, chevrons: bool, chevron: Option<Icon>, t: &Tokens) -> Div {
     let running = step.end == End::Running;
-    let object = object_view(&step.object, t);
+    let object = object_view(object, t);
     h_flex()
         .w_full()
         .min_h(px(16.))
         .gap(px(7.))
         .when(chevrons, |this| this.child(div().flex_none().w(px(14.)).flex().justify_center().children(chevron)))
-        .child(Icon::new(step.icon).size(px(icon_size(step.icon))).text_color(t.text_muted))
+        // A guard's shield is yellow while its pause waits for you.
+        .child(Icon::new(step.icon).size(px(icon_size(step.icon))).text_color(
+            if step.kind == guard::ID && step.badge.as_ref().is_some_and(|badge| badge.tone == Tone::Needs) { t.yellow } else { t.text_muted },
+        ))
         .child(
             div()
                 .min_w_0()
@@ -404,7 +423,16 @@ fn step_line(step: &Step, chevrons: bool, chevron: Option<Icon>, t: &Tokens) -> 
                 .children(step.counts.map(|counts| counts_view(counts, t)).into_iter().flatten()),
         )
         .children(step.badge.as_ref().map(|badge| badge_view(badge, t)))
+        // A running step's time before its spinner, a failed one's after
+        // what failed.
+        .children(step.time.filter(|_| running).map(|time| time_view(super::clock(time), t)))
         .children(end_view(&step.end, t))
+        .children(step.time.filter(|_| !running).map(|time| time_view(took_label(time), t)))
+}
+
+/// "12s" beside a step's end.
+fn time_view(label: String, t: &Tokens) -> Div {
+    div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(SharedString::from(label))
 }
 
 /// What a step touched: file chips, a query or command in mono, a note.
@@ -420,6 +448,26 @@ fn object_view(object: &Object, t: &Tokens) -> Option<AnyElement> {
             div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.text_secondary).child(text.clone()).into_any_element()
         }
         Object::Note(text) => div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text_muted).child(text.clone()).into_any_element(),
+        Object::Name(text) => div().min_w_0().truncate().text_size(px(11.5)).text_color(t.text).child(text.clone()).into_any_element(),
+        Object::Place(text) => div().min_w_0().truncate().font_family(t.mono_font.clone()).text_size(px(11.5)).text_color(t.blue).child(text.clone()).into_any_element(),
+        Object::Agent { name, role } => h_flex()
+            .min_w_0()
+            .gap(px(5.))
+            .child(match role {
+                Some(role) => role_icon(*role, if *role == crate::kit::Role::Worker { 13. } else { 15. }, t),
+                None => Icon::new(IconName::Laptop).size(px(15.)).text_color(t.blue),
+            })
+            .child(div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(t.text).child(name.clone()))
+            .into_any_element(),
+        Object::Struck(text) => div()
+            .min_w_0()
+            .truncate()
+            .font_family(t.mono_font.clone())
+            .text_size(px(11.5))
+            .text_color(t.text_muted)
+            .line_through()
+            .child(text.clone())
+            .into_any_element(),
     })
 }
 
@@ -462,7 +510,8 @@ fn badge_view(badge: &Badge, t: &Tokens) -> AnyElement {
     pill(badge.label.clone(), badge.tone, t)
 }
 
-fn pill(label: SharedString, tone: Tone, t: &Tokens) -> AnyElement {
+/// A rounded pill in `tone`'s colour ("passed", "1 error").
+pub(super) fn pill(label: SharedString, tone: Tone, t: &Tokens) -> AnyElement {
     let color = match tone {
         Tone::Good => t.green,
         Tone::Bad => t.red,

@@ -242,7 +242,8 @@ struct SignIn {
 
 impl Global for SignIn {}
 
-fn sign_in(server: String, window: &mut Window, cx: &mut App) {
+/// Sign in to `server`: its steps show on Settings › MCP.
+pub(crate) fn sign_in(server: String, window: &mut Window, cx: &mut App) {
     let Some(cwd) = cwd(cx) else { return };
     let name = server.clone();
     let Ok((bridge, rx)) = login::spawn("mcp-login", move |ui| native::mcp_login(&cwd, &name, ui)) else { return };

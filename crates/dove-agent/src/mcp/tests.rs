@@ -249,10 +249,10 @@ fn sleeper_child() {
     }
 }
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(tag: &str) -> Self {
+    pub(crate) fn new(tag: &str) -> Self {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "dove-mcp-{tag}-{}-{}",
@@ -268,7 +268,7 @@ impl Scratch {
         std::fs::read_to_string(self.0.join("log.txt")).unwrap_or_default()
     }
 
-    fn spawns(&self) -> u32 {
+    pub(crate) fn spawns(&self) -> u32 {
         std::fs::read_to_string(self.0.join("spawns.txt")).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
     }
 }
@@ -279,7 +279,7 @@ impl Drop for Scratch {
     }
 }
 
-fn stdio(name: &str, scratch: &Scratch, mode: &str) -> McpServerConfig {
+pub(crate) fn stdio(name: &str, scratch: &Scratch, mode: &str) -> McpServerConfig {
     McpServerConfig {
         name: name.into(),
         transport: McpTransport::Stdio {

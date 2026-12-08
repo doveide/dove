@@ -80,6 +80,16 @@ pub fn tool_title(name: &str, args: &Value, intent: Option<&str>) -> String {
             None => format!("{name} {op}"),
         };
     }
+    // `debug break src/a.rs:47`, `lsp references debounce`: the op, then
+    // what it is about, so the chat can word each step.
+    if matches!(name, "debug" | "lsp")
+        && let Some(op) = str_arg(args, "op")
+    {
+        return match op_subject(name, op, args) {
+            Some(subject) => format!("{name} {op} {subject}"),
+            None => format!("{name} {op}"),
+        };
+    }
     if name == "computer"
         && let Some(op) = str_arg(args, "op")
     {
@@ -93,6 +103,33 @@ pub fn tool_title(name: &str, args: &Value, intent: Option<&str>) -> String {
             [] => format!("computer: {op}"),
             parts => format!("computer: {op} {}", parts.join(" in ")),
         };
+    }
+    // `browser: open localhost:3000`, `browser: click “Save”`, `browser:
+    // steps 4`: the op, so the chat can word it before its result says.
+    if name == "browser"
+        && let Some(title) = browser_title(args)
+    {
+        return title;
+    }
+    // `ask_agent: Reviewer: Is 0 ms allowed?`, `handoff: Tester`: whom an
+    // agent turns to (and what it asks), so the chat can name them.
+    if name == "ask_agent"
+        && let Some(to) = str_arg(args, "to")
+    {
+        return match str_arg(args, "question").map(first_line).filter(|question| !question.is_empty()) {
+            Some(question) => format!("ask_agent: {}: {question}", first_line(to)),
+            None => format!("ask_agent: {}", first_line(to)),
+        };
+    }
+    if name == "handoff"
+        && let Some(to) = str_arg(args, "to")
+    {
+        return format!("handoff: {}", first_line(to));
+    }
+    if name == "wait_agents"
+        && let Some(names) = list(args, "names")
+    {
+        return format!("wait_agents: {names}");
     }
     if let Some(intent) = intent.map(str::trim).filter(|intent| !intent.is_empty()) {
         return intent.to_owned();
@@ -129,6 +166,62 @@ pub fn tool_title(name: &str, args: &Value, intent: Option<&str>) -> String {
         Some(subject) => format!("{name}: {}", first_line(subject)),
         None => name.to_owned(),
     }
+}
+
+/// What a `debug` or `lsp` op is about: a breakpoint's place, what is
+/// debugged, an evaluated expression; the symbol (a rename's new name
+/// after it), the query, else the file.
+fn op_subject(name: &str, op: &str, args: &Value) -> Option<String> {
+    let line = args.get("line").and_then(Value::as_u64);
+    let subject = match (name, op) {
+        ("debug", "break" | "clear") => {
+            let file = first_line(str_arg(args, "file")?);
+            match line {
+                Some(line) => format!("{file}:{line}"),
+                None => file.to_owned(),
+            }
+        }
+        ("debug", "start") => match args.get("pid").and_then(Value::as_u64) {
+            Some(pid) => format!("pid {pid}"),
+            None => first_line(str_arg(args, "config").or_else(|| str_arg(args, "program"))?).to_owned(),
+        },
+        ("debug", "eval") => first_line(str_arg(args, "expr")?).to_owned(),
+        ("debug", _) => return None,
+        (_, "rename") => {
+            let symbol = first_line(str_arg(args, "symbol")?);
+            match str_arg(args, "new_name") {
+                Some(to) => format!("{symbol} → {}", first_line(to)),
+                None => symbol.to_owned(),
+            }
+        }
+        _ => first_line(["symbol", "query", "path"].iter().find_map(|key| str_arg(args, key))?).to_owned(),
+    };
+    (!subject.is_empty()).then_some(subject)
+}
+
+/// A `browser` call's title: `browser: {op}` and what it acts on (its
+/// url, an element's “name”, ref or selector, the keys it presses);
+/// `browser: steps N` for several ops in one call. `None` without an op.
+fn browser_title(args: &Value) -> Option<String> {
+    let steps = args.get("steps").and_then(Value::as_array).map_or(0, Vec::len);
+    let op = str_arg(args, "op").map(str::trim).filter(|op| !op.is_empty());
+    let total = steps + usize::from(op.is_some());
+    if total > 1 {
+        return Some(format!("browser: steps {total}"));
+    }
+    let op = op.or_else(|| args["steps"][0]["op"].as_str())?;
+    let args = if steps == 1 { &args["steps"][0] } else { args };
+    let text = |key: &str| str_arg(args, key).map(|value| first_line(value).trim()).filter(|value| !value.is_empty());
+    let subject = text("url")
+        .map(str::to_owned)
+        .or_else(|| text("name").map(|name| format!("“{name}”")))
+        .or_else(|| text("ref").map(|r| r.trim_matches(['[', ']']).trim_start_matches("ref=").to_owned()))
+        .or_else(|| text("selector").map(str::to_owned))
+        .or_else(|| text("key").map(str::to_owned));
+    Some(match subject {
+        Some(subject) => format!("browser: {op} {subject}"),
+        None => format!("browser: {op}"),
+    })
 }
 
 /// The file an edit call names: `path`, the first of `files` with how many
@@ -250,9 +343,32 @@ mod tests {
             tool_title("computer", &json!({ "op": "click", "element": "e4", "window": 6612 }), None),
             "computer: click e4 in 6612"
         );
+        assert_eq!(tool_title("browser", &json!({ "op": "open", "url": "http://localhost:4321/settings" }), None), "browser: open http://localhost:4321/settings");
+        assert_eq!(tool_title("browser", &json!({ "op": "click", "role": "button", "name": "Save changes" }), None), "browser: click “Save changes”");
+        assert_eq!(tool_title("browser", &json!({ "op": "press", "key": "Enter" }), None), "browser: press Enter");
+        assert_eq!(tool_title("browser", &json!({ "op": "console" }), None), "browser: console");
+        assert_eq!(tool_title("browser", &json!({ "op": "open", "url": "x", "steps": [{ "op": "click" }, { "op": "text" }] }), None), "browser: steps 3");
+        // Without an op, as any call: its url.
+        assert_eq!(tool_title("browser", &json!({ "url": "https://docs.rs/notify" }), None), "https://docs.rs/notify");
         assert_eq!(tool_kind("lsp", &json!({ "op": "rename", "new_name": "b" })), ToolKind::Edit);
         assert_eq!(tool_kind("lsp", &json!({ "op": "code_actions", "apply": "2" })), ToolKind::Edit);
         assert_eq!(tool_kind("lsp", &json!({ "op": "references" })), ToolKind::Search);
+        assert_eq!(tool_title("debug", &json!({ "op": "break", "file": "src/gutter.rs", "line": 47 }), Some("Stop in spawn")), "debug break src/gutter.rs:47");
+        assert_eq!(tool_title("debug", &json!({ "op": "start", "program": "target/debug/dove", "args": ["x"] }), None), "debug start target/debug/dove");
+        assert_eq!(tool_title("debug", &json!({ "op": "start", "pid": 412 }), None), "debug start pid 412");
+        assert_eq!(tool_title("debug", &json!({ "op": "eval", "expr": "gutter.debounce_ms" }), None), "debug eval gutter.debounce_ms");
+        assert_eq!(tool_title("debug", &json!({ "op": "step_over", "timeout": 5 }), None), "debug step_over");
+        assert_eq!(tool_title("debug", &json!({ "op": "break" }), None), "debug break", "no file yet: the op alone");
+        assert_eq!(tool_title("lsp", &json!({ "op": "references", "path": "src/a.rs", "line": 4, "symbol": "debounce" }), None), "lsp references debounce");
+        assert_eq!(tool_title("lsp", &json!({ "op": "rename", "symbol": "debounce", "new_name": "debounce_ms" }), None), "lsp rename debounce → debounce_ms");
+        assert_eq!(tool_title("lsp", &json!({ "op": "diagnostics", "path": "src/gutter.rs" }), None), "lsp diagnostics src/gutter.rs");
+        assert_eq!(tool_title("lsp", &json!({ "op": "diagnostics" }), None), "lsp diagnostics");
+        let asked = json!({ "to": "Reviewer", "question": "Is 0 ms allowed?\nmore", "timeout_seconds": 30 });
+        assert_eq!(tool_title("ask_agent", &asked, Some("Ask the reviewer")), "ask_agent: Reviewer: Is 0 ms allowed?", "whom and what, over its intent");
+        assert_eq!(tool_title("ask_agent", &json!({ "to": "@alice" }), None), "ask_agent: @alice", "the question still streaming");
+        assert_eq!(tool_title("handoff", &json!({ "to": "Tester", "summary": "…" }), None), "handoff: Tester");
+        assert_eq!(tool_title("wait_agents", &json!({ "names": ["Worker", "Tester"] }), None), "wait_agents: Worker, Tester");
+        assert_eq!(tool_title("wait_agents", &json!({}), None), "wait_agents");
         assert!(!is_internal_url("C:/a"));
     }
 

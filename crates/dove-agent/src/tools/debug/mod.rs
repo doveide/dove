@@ -149,6 +149,9 @@ impl HostTool for DebugTool {
 
     fn run(&self, args: Json, cx: &ToolCx) -> ToolOutput {
         let op = util::str_arg(&args, "op").unwrap_or("");
+        if let Err(text) = self.backend.drive(op, cx.item_id, cx.agent) {
+            return util::err(text);
+        }
         // The ops that move the session draw its card.
         let carded = matches!(op, "start" | "continue" | "pause" | "step_over" | "step_in" | "step_out" | "wait" | "stop");
         self.tracker().last = None;
