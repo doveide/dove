@@ -55,7 +55,7 @@ fn main() {
                 println!("\r\x1b[2KFinal: {text}");
                 return;
             },
-            VoiceEvent::Error(message) => {
+            VoiceEvent::Error(message) | VoiceEvent::MicrophoneDenied(message) => {
                 eprintln!("\r\x1b[2K{message}");
                 std::process::exit(1);
             },

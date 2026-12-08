@@ -58,6 +58,18 @@ impl Permission {
         }
     }
 
+    /// Its name in `settings.json`'s `permissions_granted`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Permission::Notifications => "notifications",
+            Permission::Microphone => "microphone",
+            Permission::FullDiskAccess => "full_disk_access",
+            Permission::DeveloperTools => "developer_tools",
+            Permission::Accessibility => "accessibility",
+            Permission::ScreenRecording => "screen_recording",
+        }
+    }
+
     /// Whether macOS shows its own prompt for it. The others are switched
     /// on by hand in System Settings.
     pub fn promptable(self) -> bool {
@@ -215,9 +227,92 @@ pub fn answered(statuses: &[(Permission, Status)], acted: &HashSet<Permission>) 
             || statuses.iter().all(|(permission, status)| granted(*status) || acted.contains(permission)))
 }
 
+/// A check's statuses against `stored`, the permissions last seen on (by
+/// [`Permission::key`]): the list to store now, and those that were on and
+/// now are off or never asked, with their status (macOS forgets an app's
+/// permissions when it is updated or reinstalled). An unknown status
+/// neither adds nor removes, and keys this dove doesn't list are kept.
+pub fn compare_granted(stored: &[String], statuses: &[(Permission, Status)]) -> (Vec<String>, Vec<(Permission, Status)>) {
+    let mut granted = stored.to_vec();
+    let mut lost = Vec::new();
+    for &(permission, status) in statuses {
+        let key = permission.key();
+        let was_on = stored.iter().any(|stored| stored == key);
+        match status {
+            Status::Granted if !was_on => granted.push(key.to_string()),
+            Status::NotAsked | Status::Denied if was_on => {
+                granted.retain(|stored| stored != key);
+                lost.push((permission, status));
+            }
+            _ => {}
+        }
+    }
+    (granted, lost)
+}
+
+/// The title and the message of the notice that macOS turned off `lost`.
+pub fn lost_notice(lost: &[Permission]) -> (String, &'static str) {
+    let titles: Vec<&str> = lost.iter().map(|permission| permission.title()).collect();
+    let named = match titles.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    };
+    let message = if lost.len() > 1 {
+        "This happens when dove is updated or reinstalled. Turn them on again."
+    } else {
+        "This happens when dove is updated or reinstalled. Turn it on again."
+    };
+    (format!("macOS turned off dove's permission for {named}"), message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_permission_seen_on_and_now_off_is_lost_once() {
+        let stored: Vec<String> = ["notifications", "microphone", "from_a_later_dove"].map(String::from).to_vec();
+        let statuses = [
+            (Permission::Notifications, Status::Granted),
+            (Permission::Microphone, Status::NotAsked),
+            (Permission::FullDiskAccess, Status::Granted),
+            (Permission::DeveloperTools, Status::Unknown),
+        ];
+        let (granted, lost) = compare_granted(&stored, &statuses);
+        assert_eq!(lost, [(Permission::Microphone, Status::NotAsked)]);
+        assert_eq!(granted, ["notifications", "from_a_later_dove", "full_disk_access"]);
+        // Once stored, the next check has nothing to say.
+        assert_eq!(compare_granted(&granted, &statuses), (granted.clone(), Vec::new()));
+        // Switched off by the user counts too.
+        let denied = [(Permission::Notifications, Status::Denied)];
+        assert_eq!(compare_granted(&stored, &denied).1, [(Permission::Notifications, Status::Denied)]);
+        // Unknown neither adds nor removes.
+        let unknown = [(Permission::Notifications, Status::Unknown), (Permission::FullDiskAccess, Status::Unknown)];
+        assert_eq!(compare_granted(&stored, &unknown), (stored.clone(), Vec::new()));
+        // Never seen on: nothing lost.
+        assert_eq!(compare_granted(&[], &statuses).1, []);
+    }
+
+    #[test]
+    fn the_lost_notice_names_what_macos_turned_off() {
+        assert_eq!(
+            lost_notice(&[Permission::Microphone]),
+            (
+                "macOS turned off dove's permission for Microphone".to_string(),
+                "This happens when dove is updated or reinstalled. Turn it on again."
+            )
+        );
+        let (title, message) = lost_notice(&[Permission::Notifications, Permission::Microphone, Permission::FullDiskAccess]);
+        assert_eq!(title, "macOS turned off dove's permission for Notifications, Microphone and Full Disk Access");
+        assert!(message.ends_with("Turn them on again."));
+    }
+
+    #[test]
+    fn every_permission_has_its_own_key() {
+        let keys: HashSet<&str> = Permission::ALL.iter().map(|permission| permission.key()).collect();
+        assert_eq!(keys.len(), Permission::ALL.len());
+    }
 
     #[test]
     fn the_first_run_step_is_answered_once_each_row_is_on_or_clicked() {

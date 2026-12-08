@@ -102,8 +102,9 @@ fn optional_tag(t: &Tokens) -> Div {
 }
 
 /// Allow (filled: macOS's prompt) or Open Settings (bordered, with the
-/// external-link icon: it leaves dove).
-fn button(permission: Permission, action: Action, t: &Tokens) -> AnyElement {
+/// external-link icon: it leaves dove). A click does what `permission`'s
+/// row offers ([`Permissions::act`]).
+pub fn button(permission: Permission, action: Action, t: &Tokens) -> AnyElement {
     let button = h_flex()
         .id(("permission-action", permission as usize))
         .flex_none()

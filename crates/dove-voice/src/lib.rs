@@ -60,9 +60,12 @@ pub enum VoiceEvent {
     Final(String),
     /// The speech model is downloading (first use only), in bytes.
     Downloading { done: u64, total: u64 },
-    /// Voice input failed (no microphone, access denied, the download
-    /// failed…), as a sentence for the user. The stream ends after it.
+    /// Voice input failed (no microphone, the download failed…), as a
+    /// sentence for the user. The stream ends after it.
     Error(String),
+    /// dove isn't allowed to use the microphone, as a sentence for the user
+    /// that says where to allow it. The stream ends after it.
+    MicrophoneDenied(String),
 }
 
 /// Voice input. Clones share the loaded model, so keep one around.
@@ -104,8 +107,9 @@ impl Voice {
     }
 
     /// Start recording from the default microphone. Failures from then on
-    /// (no microphone, access denied, the download) arrive as
-    /// [`VoiceEvent::Error`]; this only fails if the voice thread can't start.
+    /// (no microphone, the download) arrive as [`VoiceEvent::Error`], access
+    /// denied as [`VoiceEvent::MicrophoneDenied`]; this only fails if the
+    /// voice thread can't start.
     pub fn start(&self) -> anyhow::Result<VoiceStream> {
         let (events_tx, events) = smol::channel::unbounded();
         let control = Arc::new(Control::default());
@@ -309,8 +313,9 @@ const ENDED: u8 = 2;
 #[derive(Default)]
 pub(crate) struct Control {
     state: AtomicU8,
-    /// Why the capture failed, for the session thread to report.
-    failure: Mutex<Option<String>>,
+    /// Why the capture failed ([`VoiceEvent::Error`] or
+    /// [`VoiceEvent::MicrophoneDenied`]), for the session thread to report.
+    failure: Mutex<Option<VoiceEvent>>,
     wake: Condvar,
 }
 
@@ -326,17 +331,18 @@ impl Control {
         self.wake.notify_all();
     }
 
-    /// End the session with an error.
-    pub(crate) fn fail(&self, message: String) {
+    /// End the session with `error` ([`VoiceEvent::Error`] or
+    /// [`VoiceEvent::MicrophoneDenied`]).
+    pub(crate) fn fail(&self, error: VoiceEvent) {
         let mut failure = self.failure.lock().unwrap_or_else(|e| e.into_inner());
         if self.state() != ENDED {
-            failure.get_or_insert(message);
+            failure.get_or_insert(error);
         }
         self.state.store(ENDED, Ordering::SeqCst);
         self.wake.notify_all();
     }
 
-    fn take_failure(&self) -> Option<String> {
+    fn take_failure(&self) -> Option<VoiceEvent> {
         self.failure.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -355,8 +361,8 @@ fn run(voice: Voice, control: Arc<Control>, events: Sender<VoiceEvent>) {
     let audio = Arc::new(Mutex::new(Vec::new()));
     let capture = match capture::start(audio.clone(), events.clone(), control.clone()) {
         Ok(capture) => capture,
-        Err(message) => {
-            let _ = events.try_send(VoiceEvent::Error(message));
+        Err(error) => {
+            let _ = events.try_send(error);
             return;
         },
     };
@@ -566,8 +572,8 @@ impl<'v> Chunks<'v> {
 /// The session ended early: report a capture failure if that was the cause
 /// (a cancel reports nothing).
 fn end_failed(control: &Control, events: &Sender<VoiceEvent>) {
-    if let Some(message) = control.take_failure() {
-        let _ = events.try_send(VoiceEvent::Error(message));
+    if let Some(error) = control.take_failure() {
+        let _ = events.try_send(error);
     }
 }
 
@@ -624,7 +630,7 @@ mod tests {
             let control = control.clone();
             thread::spawn(move || control.wait_until(Instant::now() + Duration::from_secs(30)))
         };
-        control.fail("The microphone isn't available.".into());
+        control.fail(VoiceEvent::Error("The microphone isn't available.".into()));
         waiter.join().unwrap();
         let (tx, rx) = smol::channel::unbounded();
         end_failed(&control, &tx);
@@ -635,7 +641,7 @@ mod tests {
         // A cancel then a failure: nothing to report.
         let cancelled = Control::default();
         cancelled.request(ENDED);
-        cancelled.fail("unplugged".into());
+        cancelled.fail(VoiceEvent::Error("unplugged".into()));
         assert_eq!(cancelled.take_failure(), None);
     }
 

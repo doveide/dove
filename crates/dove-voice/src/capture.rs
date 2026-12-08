@@ -16,14 +16,15 @@ pub(crate) struct Capture {
 }
 
 /// Open the default input device and start recording into `audio`.
-/// Fatal stream errors later on end the session through `control`.
+/// Fatal stream errors later on end the session through `control`. The
+/// error is the event that ends the stream ([`describe`]).
 pub(crate) fn start(
     audio: Arc<Mutex<Vec<f32>>>,
     events: Sender<VoiceEvent>,
     control: Arc<Control>,
-) -> Result<Capture, String> {
+) -> Result<Capture, VoiceEvent> {
     let host = cpal::default_host();
-    let device = host.default_input_device().ok_or_else(|| NO_MICROPHONE.to_string())?;
+    let device = host.default_input_device().ok_or_else(|| VoiceEvent::Error(NO_MICROPHONE.into()))?;
     let supported = device.default_input_config().map_err(|e| describe(&e))?;
     let config = supported.config();
     log::info!(
@@ -54,7 +55,9 @@ pub(crate) fn start(
         SampleFormat::I8 => build::<i8>(&device, &config, sink, on_error),
         SampleFormat::U8 => build::<u8>(&device, &config, sink, on_error),
         SampleFormat::F64 => build::<f64>(&device, &config, sink, on_error),
-        other => return Err(format!("The microphone delivers audio as {other}, which dove can't record.")),
+        other => {
+            return Err(VoiceEvent::Error(format!("The microphone delivers audio as {other}, which dove can't record.")));
+        },
     }
     .map_err(|e| describe(&e))?;
     stream.play().map_err(|e| describe(&e))?;
@@ -117,8 +120,9 @@ const PERMISSION_DENIED: &str =
 const PERMISSION_DENIED: &str =
     "Dove isn't allowed to use the microphone. Check that your user may access audio devices.";
 
-/// A cpal error as a sentence for the composer.
-fn describe(error: &cpal::Error) -> String {
+/// A cpal error as the event that ends the stream: a sentence for the
+/// composer, as [`VoiceEvent::MicrophoneDenied`] when access was refused.
+fn describe(error: &cpal::Error) -> VoiceEvent {
     let text = error.to_string();
     let lower = text.to_lowercase();
     // WASAPI reports a privacy-blocked microphone as a generic backend error
@@ -128,13 +132,25 @@ fn describe(error: &cpal::Error) -> String {
         || lower.contains("0x80070005")
         || lower.contains("os error 5)")
     {
-        return PERMISSION_DENIED.into();
+        return VoiceEvent::MicrophoneDenied(PERMISSION_DENIED.into());
     }
-    match error.kind() {
+    VoiceEvent::Error(match error.kind() {
         ErrorKind::DeviceNotAvailable => "The microphone isn't available. It may have been unplugged.".into(),
         ErrorKind::DeviceBusy => "The microphone is busy in another app. Close it and try again.".into(),
         ErrorKind::HostUnavailable => "No audio system is available to record from.".into(),
         ErrorKind::StreamInvalidated => "The microphone's settings changed while recording. Try again.".into(),
         _ => format!("The microphone couldn't be used: {text}"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_microphone_is_an_event_of_its_own() {
+        let denied = describe(&cpal::Error::new(ErrorKind::PermissionDenied));
+        assert_eq!(denied, VoiceEvent::MicrophoneDenied(PERMISSION_DENIED.into()));
+        assert!(matches!(describe(&cpal::Error::new(ErrorKind::DeviceBusy)), VoiceEvent::Error(_)));
     }
 }

@@ -6,7 +6,8 @@
 //! Agents (which agents get an avatar). Every change is saved to
 //! `settings.json` and applied to the dock at once. Where there is no dock
 //! (macOS, Linux) the page is only `Notify me when`, for the system
-//! notifications ([`super::notices`]).
+//! notifications ([`super::notices`]), with a line and Open Settings when
+//! macOS was told not to show dove's.
 
 use std::{rc::Rc, time::Duration};
 
@@ -22,6 +23,7 @@ use super::{
 };
 use crate::{
     motion,
+    permissions::{self, Action, Permission, Permissions, Status},
     theme::{Tokens, tokens},
 };
 
@@ -134,13 +136,17 @@ pub struct DesktopDockPage {
     spans: Vec<Option<Rc<[(Pixels, Pixels)]>>>,
     /// Bumped each time the page is shown, to replay the rows' entrance.
     generation: u64,
+    /// Redraws when the Notifications permission changes.
+    _permissions: Option<Subscription>,
 }
 
 impl DesktopDockPage {
-    pub fn new(_: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let _permissions = Permissions::global(cx).map(|permissions| cx.observe(&permissions, |_, _, cx| cx.notify()));
         Self {
             spans: vec![None; Choice::ALL.len()],
             generation: 0,
+            _permissions,
         }
     }
 
@@ -529,6 +535,26 @@ fn row(title: &'static str, description: Option<&'static str>, control: AnyEleme
         .child(div().flex_none().child(control))
 }
 
+/// "Notifications are off for dove" under `Notify me when`, with Open
+/// Settings: macOS was told no, so none would show.
+fn notifications_off(t: &Tokens) -> Div {
+    h_flex()
+        .w_full()
+        .gap(px(20.))
+        .py(px(10.))
+        .px(px(16.))
+        .items_center()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(Icon::new(IconName::CircleAlert).size(px(14.)).text_color(t.warning))
+                .child(div().text_size(t.row_size).text_color(t.text).child("Notifications are off for dove")),
+        )
+        .child(permissions::button(Permission::Notifications, Action::OpenSettings, t))
+}
+
 fn card(t: &Tokens) -> Div {
     v_flex()
         .w_full()
@@ -547,13 +573,17 @@ impl Render for DesktopDockPage {
         let cards = if platform::supported() {
             self.dock_cards(&settings, chips, window, &t, cx)
         } else {
-            vec![card(&t).child(row(
-                "Notify me when",
-                Some("Sends a system notification while Dove is in the background. Click it to open the agent."),
-                chips,
-                true,
-                &t,
-            ))]
+            let off = Permissions::global(cx)
+                .is_some_and(|permissions| permissions.read(cx).status(Permission::Notifications) == Status::Denied);
+            vec![card(&t)
+                .child(row(
+                    "Notify me when",
+                    Some("Sends a system notification while Dove is in the background. Click it to open the agent."),
+                    chips,
+                    !off,
+                    &t,
+                ))
+                .when(off, |card| card.child(notifications_off(&t)))]
         };
         let generation = self.generation;
         v_flex()

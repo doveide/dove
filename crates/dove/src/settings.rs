@@ -262,6 +262,11 @@ pub struct Settings {
     /// Live Share's name and network.
     #[serde(deserialize_with = "lenient")]
     pub live_share: LiveShareSettings,
+    /// The macOS permissions dove last saw on (`permissions::Permission::key`),
+    /// to tell the user when macOS turns one off, as it does when dove is
+    /// updated or reinstalled.
+    #[serde(deserialize_with = "lenient")]
+    pub permissions_granted: Vec<String>,
 }
 
 impl Default for Settings {
@@ -296,6 +301,7 @@ impl Default for Settings {
             browser_view: None,
             language_servers: BTreeMap::new(),
             live_share: LiveShareSettings::default(),
+            permissions_granted: Vec::new(),
         }
     }
 }

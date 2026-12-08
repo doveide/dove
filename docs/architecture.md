@@ -50,8 +50,8 @@ crates/
     settings_sheet.rs  the settings sheet (Appearance, Navigation, Desktop dock, Permissions,
                    Toolchains, Providers, Models & roles, Live Share, MCP)
     permissions/   macOS permissions: which dove lists and what each row shows (model.rs), the
-                   checks and prompts (macos.rs), the shared row (view.rs) and
-                   Settings → Permissions (page.rs)
+                   checks and prompts (macos.rs), the shared row (view.rs),
+                   Settings → Permissions (page.rs) and the toasts that point at one (notice.rs)
     first_run/     the first run: Flock's card and sign-in, MCP sharing, languages, theme,
                    pace, keymap presets, VS Code import, cloning; its step state machine
     desktop_dock/  the desktop dock: its window and drag (view.rs), snap geometry (snap.rs),

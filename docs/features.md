@@ -1261,7 +1261,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   "macOS doesn't say" for Developer Tools, which macOS never reports); its button brings up
   macOS's own prompt (Allow) or opens the right pane of System Settings (Open Settings). The
   rows are checked at launch and again each time dove's window comes back, so a row turns
-  green when you return from System Settings.
+  green when you return from System Settings. dove remembers which were on: when macOS
+  turns one off (it does when dove is updated or reinstalled), a notice at launch says so
+  with the button to turn it on again. Push-to-talk refused the microphone, and Settings →
+  Desktop dock with Notifications switched off, each offer Open Settings too.
 - **Debugger** (`crates/dove-dap`, `panes/debug`) — any language through the Debug Adapter
   Protocol: lldb-dap or CodeLLDB (C, C++, Rust, Zig, Swift), Delve (Go), debugpy (Python),
   vscode-js-debug (JavaScript, TypeScript, with its child sessions) and netcoredbg (.NET),

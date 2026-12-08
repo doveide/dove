@@ -1226,6 +1226,17 @@ impl Composer {
                 self.focus(window, cx);
                 cx.notify();
             }
+            // On macOS the toast opens the Microphone pane of System Settings.
+            VoiceEvent::MicrophoneDenied(message) => {
+                self.dictation = None;
+                if cfg!(target_os = "macos") {
+                    crate::permissions::microphone_denied(message.into(), window, cx);
+                } else {
+                    notify(window, cx, NoticeLevel::Error, message);
+                }
+                self.focus(window, cx);
+                cx.notify();
+            }
         }
     }
 
