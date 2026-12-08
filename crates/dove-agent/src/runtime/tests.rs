@@ -3686,6 +3686,62 @@ fn an_agent_started_for_a_stopped_response_leaves_no_trace() {
     assert_eq!(script.state().asked, ["alpha"]);
 }
 
+/// Agent `name` is listed as done.
+fn listed_done(event: &Event, name: &str) -> bool {
+    matches!(event, Event::Subagents(list) if list.iter().any(|s| s.name == name && s.status == Status::Done))
+}
+
+#[test]
+fn an_agent_that_finished_for_a_stopped_response_leaves_no_trace() {
+    let script = Arc::new(Script::default());
+    script.finish();
+    let call = parts(&[r#"{"context":"c","tasks":[{"task":"alpha"},"#, r#"{"task":"beta"}]}"#]);
+    let mut h = Harness::start(streaming_lead(&script, vec![call]));
+    h.until_status(Status::Idle);
+    h.send(prompt("0"));
+    script.until_held(1);
+    // Done before the response is: time enough to report, had it reported.
+    h.until("Worker1 done", |e| listed_done(e, "Worker1"));
+    std::thread::sleep(Duration::from_millis(300));
+    h.send(Command::Cancel);
+    h.until_status(Status::Idle);
+    assert_left_no_trace(&mut h, &script, "Worker1");
+    assert_eq!(script.state().asked, ["alpha"]);
+}
+
+#[test]
+fn an_agent_that_finishes_while_its_task_call_streams_reports_once_the_call_runs() {
+    let script = Arc::new(Script::default());
+    script.finish();
+    let call = parts(&[r#"{"context":"c","tasks":[{"task":"alpha"},"#, r#"{"task":"beta"}]}"#]);
+    let mut h = Harness::start(streaming_lead(&script, vec![call]));
+    h.until_status(Status::Idle);
+    h.send(prompt("0"));
+    script.until_held(1);
+    // Its call may still be stopped: nothing of it reaches the lead yet.
+    h.until("Worker1 done", |e| listed_done(e, "Worker1"));
+    std::thread::sleep(Duration::from_millis(300));
+    h.drain();
+    assert!(!h.seen.iter().any(|e| matches!(e, Event::AgentMessage { .. })), "{:#?}", h.seen);
+    // The call runs: its result goes to the lead first, then its sibling's,
+    // and the lead's wait ends with both.
+    script.release();
+    h.until_status(Status::Done);
+    let reports: Vec<(&str, &str)> = h
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::AgentMessage { from, body, kind: dove_agent_model::MessageKind::Result, .. } => Some((&**from, body.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(reports[..], [("Worker1", alpha), ("Worker2", beta)] if alpha.contains("alpha done") && beta.contains("beta done")),
+        "{reports:#?}"
+    );
+    assert_eq!(script.state().asked, ["alpha", "beta"]);
+}
+
 #[test]
 fn an_agent_started_by_a_first_look_that_is_dropped_leaves_no_trace() {
     let script = Arc::new(Script::default());

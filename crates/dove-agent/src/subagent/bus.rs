@@ -252,6 +252,19 @@ pub(crate) enum End {
     Stopped,
 }
 
+/// Whether a worker's end waits for its `task` call ([`Member::hold`]).
+#[derive(Default)]
+enum Held {
+    /// It doesn't: its result goes out as it finishes.
+    #[default]
+    No,
+    /// Started before its call ran, still at work.
+    Working,
+    /// Started before its call ran, and finished: its result, whether it
+    /// was `quiet`, and how it ended.
+    Finished { envelope: String, quiet: bool, end: End },
+}
+
 /// `task_claim`'s outcome.
 enum Claim {
     Claimed,
@@ -1080,7 +1093,7 @@ impl Hub {
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), told, prompt: OnceLock::new() })
+        Arc::new(Member { hub: self.clone(), key, name, left: AtomicBool::new(false), told, prompt: OnceLock::new(), held: Mutex::default() })
     }
 
     fn join_child(self: &Arc<Self>, parent: u64, name: &str, role: &str, model: &str, node: Option<NodePath>) -> Arc<Member> {
@@ -1104,7 +1117,7 @@ impl Hub {
         st.roster += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new() })
+        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new(), held: Mutex::default() })
     }
 
     fn leave(&self, key: u64, end: End) {
@@ -1276,7 +1289,7 @@ impl Hub {
         st.version += 1;
         drop(st);
         self.changed.notify_all();
-        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new() })
+        Arc::new(Member { hub: self.clone(), key, name: unique, left: AtomicBool::new(false), told, prompt: OnceLock::new(), held: Mutex::default() })
     }
 
     /// A line for every local lead's next briefing. It wakes nobody: an idle
@@ -1784,6 +1797,8 @@ pub(crate) struct Member {
     /// Its system-prompt block, built once: the system prompt stays
     /// byte-identical for the whole session (prompt caching).
     prompt: OnceLock<String>,
+    /// Whether its end waits for its `task` call ([`Member::hold`]).
+    held: Mutex<Held>,
 }
 
 impl Drop for Member {
@@ -1830,8 +1845,38 @@ impl Member {
 
     /// A worker is done: its result `envelope` goes to its parent (`quiet`
     /// when the parent gets it from a blocking `task` already), then it
-    /// leaves.
+    /// leaves. A held one ([`Self::hold`]) does so once its call adopts it.
     pub fn finish(&self, envelope: &str, quiet: bool, end: End) {
+        let mut held = self.held();
+        if matches!(*held, Held::No) {
+            drop(held);
+            self.finish_now(envelope, quiet, end);
+        } else {
+            *held = Held::Finished { envelope: envelope.to_owned(), quiet, end };
+        }
+    }
+
+    /// A worker started before its `task` call ran: however it ends, it
+    /// tells nobody until the call adopts it ([`Self::adopt`]); a call that
+    /// never runs discards it ([`Self::discard`]) and its result with it.
+    pub fn hold(&self) {
+        *self.held() = Held::Working;
+    }
+
+    /// Its `task` call ran: a result it finished with meanwhile goes out
+    /// now, and from now on it finishes as any worker does.
+    pub fn adopt(&self) {
+        let held = std::mem::take(&mut *self.held());
+        if let Held::Finished { envelope, quiet, end } = held {
+            self.finish_now(&envelope, quiet, end);
+        }
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn finish_now(&self, envelope: &str, quiet: bool, end: End) {
         if !self.left.load(Ordering::SeqCst) {
             let mut st = self.hub.lock();
             let parent = st.seat(self.key).and_then(|seat| seat.parent).filter(|parent| st.live(*parent));
