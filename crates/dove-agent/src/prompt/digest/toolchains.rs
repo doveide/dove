@@ -80,25 +80,36 @@ pub(super) fn installed(wait: Duration) -> Option<String> {
     guard.clone()
 }
 
+/// What one probe found: its `label version`, or its label when missing.
+type Found = Result<String, &'static str>;
+
+/// One lookup to run beside the others; `None` leaves no mark in the line.
+type Job<'a> = Box<dyn FnOnce() -> Option<Found> + Send + 'a>;
+
 /// Every probe at once, plus Python (and its pytest) and Visual Studio's
 /// C++ tools on Windows, which cmake finds off `PATH`: what each found.
-fn probe_all() -> Vec<Result<String, &'static str>> {
+fn probe_all() -> Vec<Found> {
     let started = Instant::now();
-    let found = thread::scope(|scope| {
-        let mut running: Vec<_> = PROBES
-            .iter()
-            .map(|probe| scope.spawn(move || probe.programs.iter().find_map(|name| run(name, probe.args)).and_then(|out| (probe.parse)(&out)).ok_or(probe.label)))
-            .collect();
-        running.insert(1, scope.spawn(python));
-        let studio = cfg!(windows).then(|| scope.spawn(visual_studio));
-        let mut found: Vec<Result<String, &'static str>> = running.into_iter().map(|handle| handle.join().unwrap_or(Err("?"))).collect();
-        if let Some(Ok(Some(studio))) = studio.map(|handle| handle.join()) {
-            found.push(Ok(studio));
-        }
-        found
-    });
+    let mut jobs: Vec<Job> = PROBES
+        .iter()
+        .map(|probe| -> Job { Box::new(move || Some(probe.programs.iter().find_map(|name| run(name, probe.args)).and_then(|out| (probe.parse)(&out)).ok_or(probe.label))) })
+        .collect();
+    jobs.insert(1, Box::new(|| Some(python())));
+    if cfg!(windows) {
+        jobs.push(Box::new(|| visual_studio().map(Ok)));
+    }
+    let found = side_by_side(jobs).into_iter().flatten().collect();
     log::debug!("toolchains looked up in {} ms", started.elapsed().as_millis());
     found
+}
+
+/// Runs every job on a thread of its own and returns what each gave, in
+/// order; one that panicked counts as `?` not found.
+fn side_by_side(jobs: Vec<Job>) -> Vec<Option<Found>> {
+    thread::scope(|scope| {
+        let running: Vec<_> = jobs.into_iter().map(|job| scope.spawn(job)).collect();
+        running.into_iter().map(|handle| handle.join().unwrap_or(Some(Err("?")))).collect()
+    })
 }
 
 /// `Toolchains on PATH: cargo 1.89.0, python 3.12.1 (pytest 8.3.4), …; not
@@ -244,6 +255,27 @@ mod tests {
         let line = line(&probe_all());
         eprintln!("{line} ({} ms)", started.elapsed().as_millis());
         assert!(line.starts_with("Toolchains on PATH: ") && line.contains("cargo "), "{line}");
-        assert!(started.elapsed() < PROBE_TIMEOUT * 3, "probes run side by side");
+    }
+
+    /// No job finishes until all have started, so run one after another
+    /// the first would wait out its whole minute and report it.
+    #[test]
+    fn probes_run_side_by_side() {
+        const JOBS: usize = 4;
+        let started = (Mutex::new(0_usize), Condvar::new());
+        let jobs: Vec<Job> = (0..JOBS)
+            .map(|index| -> Job {
+                let (count, all_started) = &started;
+                Box::new(move || {
+                    let mut count = count.lock().unwrap();
+                    *count += 1;
+                    all_started.notify_all();
+                    let (count, _) = all_started.wait_timeout_while(count, Duration::from_secs(60), |count| *count < JOBS).unwrap();
+                    Some(if *count == JOBS { Ok(format!("job {index}")) } else { Err("a job that ran alone") })
+                })
+            })
+            .collect();
+        let expected: Vec<_> = (0..JOBS).map(|index| Some(Ok(format!("job {index}")))).collect();
+        assert_eq!(side_by_side(jobs), expected);
     }
 }
