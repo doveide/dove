@@ -95,6 +95,15 @@ pub const API_KEYS: &[&str] = &[
     "HF_TOKEN",
 ];
 
+/// What the tool descriptions say about [`API_KEYS`], so the model can
+/// explain a command failing for a missing key.
+pub fn keys_removed() -> String {
+    format!(
+        "The model providers' API keys are removed from the environment of every command: {}. A command that needs one fails as if it were not set; tell the user they can add it in Settings › Terminal › Extra environment.",
+        API_KEYS.iter().map(|key| format!("`{key}`")).collect::<Vec<_>>().join(", ")
+    )
+}
+
 /// A command that runs `line` in `shell` with the non-interactive
 /// environment, and with the session's scratch folder (made here) as its
 /// temp folder: `TMPDIR`, `TMP`, `TEMP`, and `/tmp` in Git Bash. The caller

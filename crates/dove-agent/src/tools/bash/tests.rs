@@ -1413,3 +1413,14 @@ fn a_command_stopped_for_the_terminal_is_ended_with_its_question() {
     );
     assert!(!text.contains("never"), "{text}");
 }
+
+#[test]
+fn the_descriptions_name_the_keys_commands_dont_get() {
+    use crate::tools::service::{ServiceTool, Services};
+    let session = SessionBash::new(Services::new(None)).spec().description;
+    let service = ServiceTool::new(Services::new(None)).spec().description;
+    for described in [BashTool.spec().description, session, service] {
+        assert!(described.contains("`OPENAI_API_KEY`") && described.contains("`HF_TOKEN`"), "{described}");
+        assert!(described.contains("Settings › Terminal › Extra environment"), "{described}");
+    }
+}
