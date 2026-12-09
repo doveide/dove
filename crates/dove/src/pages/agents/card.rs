@@ -206,7 +206,10 @@ impl AgentsPage {
             Phase::Alone if working && flow_line.is_none() => {
                 let line = match &card.stall {
                     Some((stall, _)) => format!("Paused · {}", stall.reason()),
-                    None => crate::tasks::alone_line(session.read(cx).items()).to_string(),
+                    None => {
+                        let s = session.read(cx);
+                        crate::tasks::alone_line(s.items(), |id| s.running_for(id))
+                    }
                 };
                 body = body.child(div().text_size(px(12.)).text_color(t.text_muted).child(line));
             }
