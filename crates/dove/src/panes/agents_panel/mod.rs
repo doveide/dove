@@ -135,6 +135,12 @@ pub fn show_request(session: Entity<AgentSession>, approval: Arc<str>, window: &
     });
 }
 
+/// The session of the task the panel shows, if one is open.
+pub fn shown_session(cx: &App) -> Option<Entity<AgentSession>> {
+    let view = current(cx)?.read(cx).task.clone()?;
+    Some(view.read(cx).session().clone())
+}
+
 /// The task the panel shows, if one is open.
 pub fn shown_task(cx: &App) -> Option<TaskSummary> {
     let panel = current(cx)?;

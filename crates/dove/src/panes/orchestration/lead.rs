@@ -565,12 +565,13 @@ impl Panel for LeadPanel {
     /// The lead's logo and name, then "orchestrator · lead role".
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let session = self.session(cx).map(|session| session.read(cx));
-        // The project the run is of: the window may show another.
-        let role = session.map(|session| match project_name(session.cwd()) {
-            Some(project) => format!("orchestrator · {project}"),
-            None => "orchestrator · lead role".into(),
+        // The project the run is of (its root, not a task's worktree) and
+        // its task: the window may show another.
+        let role = self.session(cx).map(|session| {
+            let project = project_name(self.deps.project.read(cx).root()).unwrap_or_else(|| "this project".into());
+            format!("{project} · {}", crate::tasks::title_of(session, cx))
         });
+        let session = self.session(cx).map(|session| session.read(cx));
         h_flex()
             .gap(px(8.))
             .min_w_0()

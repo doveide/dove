@@ -558,24 +558,28 @@ pub(crate) fn files_label(count: usize) -> String {
 }
 
 /// The session the "Orchestration view" command opens in the project at
-/// `root`: its latest active run with workers, else its latest session.
-/// Another project's runs are never picked.
+/// `root`: the task the agents panel shows, else the project's task
+/// that was active last (one with no workers too). Another project's runs
+/// are never picked.
 pub fn run_session(root: &Path, cx: &App) -> Option<Entity<AgentSession>> {
     let in_project = crate::tasks::in_project(root);
-    pick_run(
-        AgentStore::read_global(cx).sessions(),
-        |session| in_project(session.read(cx).cwd()),
-        |session| !session.read(cx).subagents().is_empty(),
-    )
-    .cloned()
+    let in_project = |session: &Entity<AgentSession>| in_project(session.read(cx).cwd());
+    let shown = crate::panes::agents_panel::shown_session(cx);
+    pick_run(AgentStore::read_global(cx).sessions(), shown.as_ref(), in_project, |session| session.read(cx).last_activity())
+        .cloned()
 }
 
-/// [`run_session`]'s choice among `sessions` (latest first): the first of
-/// the project with workers, else the first of the project.
-fn pick_run<S>(sessions: &[S], in_project: impl Fn(&S) -> bool, has_workers: impl Fn(&S) -> bool) -> Option<&S> {
-    let mut ours = sessions.iter().filter(|session| in_project(session));
-    let latest = ours.clone().next();
-    ours.find(|session| has_workers(session)).or(latest)
+/// [`run_session`]'s choice among `sessions`: `shown` when it is the
+/// project's, else the project's with the latest `active`.
+fn pick_run<'a, S, T: Ord>(
+    sessions: &'a [S],
+    shown: Option<&'a S>,
+    in_project: impl Fn(&S) -> bool,
+    active: impl Fn(&S) -> T,
+) -> Option<&'a S> {
+    shown
+        .filter(|shown| in_project(shown))
+        .or_else(|| sessions.iter().filter(|session| in_project(session)).max_by_key(|session| active(session)))
 }
 
 /// Register the blocks' builders: sessions don't outlive dove, so a block
@@ -727,15 +731,19 @@ mod tests {
     }
 
     #[test]
-    fn the_run_is_the_current_projects_never_anothers() {
-        // (project, has workers), latest first: other projects' runs first.
-        let sessions = [("gfx-lib", true), ("static-site", true), ("minecraft", false), ("minecraft", true), ("minecraft", true)];
-        let pick = |project: &str| pick_run(&sessions, |s| s.0 == project, |s| s.1).map(std::ptr::from_ref);
-        assert_eq!(pick("minecraft"), Some(std::ptr::from_ref(&sessions[3])));
-        assert_eq!(pick("gfx-lib"), Some(std::ptr::from_ref(&sessions[0])));
-        assert_eq!(pick("lean-copycat"), None);
-        // No run with workers: the project's latest session.
-        let lone = [("gfx-lib", true), ("lean", false)];
-        assert!(std::ptr::eq(pick_run(&lone, |s| s.0 == "lean", |s| s.1).unwrap(), &lone[1]));
+    fn the_run_is_the_shown_task_else_the_projects_last_active_never_anothers() {
+        // (project, last active): other projects' runs are more recent.
+        let sessions = [("gfx-lib", 9), ("static-site", 8), ("shell", 3), ("shell", 5), ("minecraft", 1)];
+        let pick = |project: &str, shown: Option<usize>| {
+            pick_run(&sessions, shown.map(|ix| &sessions[ix]), |s| s.0 == project, |s| s.1).map(std::ptr::from_ref)
+        };
+        // The latest active of the project, not its first listed.
+        assert_eq!(pick("shell", None), Some(std::ptr::from_ref(&sessions[3])));
+        // The task the agents panel shows wins, older or not.
+        assert_eq!(pick("shell", Some(2)), Some(std::ptr::from_ref(&sessions[2])));
+        // A shown task of another project is not this project's run.
+        assert_eq!(pick("shell", Some(0)), Some(std::ptr::from_ref(&sessions[3])));
+        assert_eq!(pick("minecraft", None), Some(std::ptr::from_ref(&sessions[4])));
+        assert_eq!(pick("lean-copycat", Some(0)), None);
     }
 }
