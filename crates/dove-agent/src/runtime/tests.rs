@@ -623,6 +623,13 @@ fn resume_replays_how_the_last_run_ended() {
         h.send(Command::Prompt { text: "hi".into(), attachments: Vec::new() });
         h.until_status(Status::Done);
         h.until_title();
+        // The run saves its end as its last node ends: Report to you, on a
+        // thread of its own, can end after the turn's Done. The Stop below
+        // is written after that.
+        let ended = |event: &Event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. }));
+        if !h.seen.iter().any(ended) {
+            h.until("the run's end", ended);
+        }
         dir = h.dir.clone();
         h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
     }
