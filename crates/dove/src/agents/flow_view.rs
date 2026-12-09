@@ -105,6 +105,9 @@ pub struct Finished {
     pub outcome: RunOutcome,
     pub cost_usd: f64,
     pub duration: Duration,
+    /// What the run changed in the project, across resumes (the built-in
+    /// flow's, measured from where it began).
+    pub files: Option<usize>,
 }
 
 impl FlowView {
@@ -243,10 +246,10 @@ impl FlowView {
             FlowEvent::Reported { destination, ok, preview, detail, .. } => {
                 current.reports.push(Reported { destination, ok, preview, detail });
             }
-            FlowEvent::RunFinished { outcome, cost_usd, duration_ms, .. } => {
+            FlowEvent::RunFinished { outcome, cost_usd, duration_ms, files, .. } => {
                 current.spent_usd = cost_usd;
                 current.finished =
-                    Some(Finished { outcome, cost_usd, duration: Duration::from_millis(duration_ms) });
+                    Some(Finished { outcome, cost_usd, duration: Duration::from_millis(duration_ms), files });
                 // Nothing animates once it is over.
                 current.pulses.clear();
             }
@@ -389,7 +392,7 @@ mod tests {
 
         // Another run's event is ignored; the finish stops everything.
         assert!(!FlowView::apply(&mut view, FlowEvent::Node { run: run("old"), node: "n1".into(), state: NodeState::Failed("x".into()), detail: None }, now));
-        let finished = FlowEvent::RunFinished { run: r, outcome: RunOutcome::Success, cost_usd: 10.4, duration_ms: 72_000 };
+        let finished = FlowEvent::RunFinished { run: r, outcome: RunOutcome::Success, cost_usd: 10.4, duration_ms: 72_000, files: None };
         FlowView::apply(&mut view, finished, now);
         let flow = view.as_ref().unwrap();
         let current = flow.run.as_ref().unwrap();
@@ -452,18 +455,19 @@ mod tests {
         FlowView::apply(&mut view, loaded(3), now);
         let replay = FlowEvent::Node { run: run("last"), node: "lead".into(), state: NodeState::Failed("Aborted.".into()), detail: None };
         FlowView::apply(&mut view, replay, now);
-        let ended = FlowEvent::RunFinished { run: run("last"), outcome: RunOutcome::Stopped, cost_usd: 0.04, duration_ms: 30_000 };
+        // What the run changed comes back with how it ended.
+        let ended = FlowEvent::RunFinished { run: run("last"), outcome: RunOutcome::Stopped, cost_usd: 0.04, duration_ms: 30_000, files: Some(10) };
         assert!(FlowView::apply(&mut view, ended, now));
         let flow = view.as_ref().unwrap();
         let last = flow.run.as_ref().unwrap();
         assert!(last.replayed && !flow.running());
-        assert_eq!(last.finished.as_ref().map(|finished| &finished.outcome), Some(&RunOutcome::Stopped));
+        assert_eq!(last.finished.as_ref().map(|finished| (&finished.outcome, finished.files)), Some((&RunOutcome::Stopped, Some(10))));
         assert_eq!(last.nodes.len(), 1, "the same run, not another");
 
         // A run saved with no node states still says how it ended.
         let mut bare = None;
         FlowView::apply(&mut bare, loaded(3), now);
-        FlowView::apply(&mut bare, FlowEvent::RunFinished { run: run("bare"), outcome: RunOutcome::Stopped, cost_usd: 0., duration_ms: 0 }, now);
+        FlowView::apply(&mut bare, FlowEvent::RunFinished { run: run("bare"), outcome: RunOutcome::Stopped, cost_usd: 0., duration_ms: 0, files: None }, now);
         let last = bare.as_ref().unwrap().run.as_ref().unwrap();
         assert!(last.replayed);
         assert_eq!(last.finished.as_ref().map(|finished| &finished.outcome), Some(&RunOutcome::Stopped));
