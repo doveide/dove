@@ -3,8 +3,9 @@
 //! API key"): the connected providers, each with how it is connected, its
 //! models and this month's spend, Manage (its models) and ⋯ (choose which
 //! models show, refresh the model list, change the API key, a budget of its
-//! own, open its site, disconnect); keys found in the environment with
-//! Connect; and Add a provider ([`super::dialog`]).
+//! own, open its site, hide it from pickers, sign out or remove its key);
+//! keys found in the environment with Connect; and Add a provider
+//! ([`super::dialog`]).
 //!
 //! What every provider can be connected by (the catalog's sign-in roster),
 //! which credential it has and where its keys come from is read off the UI
@@ -225,7 +226,8 @@ pub fn connect(provider: &str, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Hide `provider`'s models everywhere; its key stays stored.
+/// Hide `provider`'s models from the pickers; its key stays stored, and a
+/// role set to one of them still runs on it ([`sign_out`] stops that).
 pub fn disconnect(provider: &str, cx: &mut App) {
     let mut disconnected = list_of(ids::DISCONNECTED);
     if !disconnected.iter().any(|id| id == provider) {
@@ -236,6 +238,43 @@ pub fn disconnect(provider: &str, cx: &mut App) {
     connected.retain(|id| id != provider);
     set_list(ids::ENV_CONNECTED, connected, cx);
     cx.refresh_windows();
+}
+
+/// Keep showing the providers of `in_use` (their key only in the
+/// environment, a role or a recent pick on them): they ran before pickers
+/// asked to Connect such a provider. One hidden from pickers stays hidden.
+pub fn keep_env_in_use(in_use: &[Arc<str>], cx: &mut App) {
+    if let Some(connected) = env_connected_with(list_of(ids::ENV_CONNECTED), &list_of(ids::DISCONNECTED), in_use) {
+        set_list(ids::ENV_CONNECTED, connected, cx);
+    }
+}
+
+/// `connected` with the providers of `in_use` not `hidden` added; `None`
+/// when that adds none.
+fn env_connected_with(mut connected: Vec<String>, hidden: &[String], in_use: &[Arc<str>]) -> Option<Vec<String>> {
+    let before = connected.len();
+    for provider in in_use {
+        if !hidden.iter().any(|id| **id == **provider) && !connected.iter().any(|id| **id == **provider) {
+            connected.push(provider.to_string());
+        }
+    }
+    (connected.len() != before).then_some(connected)
+}
+
+/// Sign out of a provider, or remove its key: every credential stored for
+/// `credential` goes, so no agent can use it any more (a key in the
+/// environment still can).
+pub fn sign_out(credential: Arc<str>, cx: &mut App) {
+    let Some(auth) = cx.try_global::<Providers>().and_then(|providers| providers.auth.clone()) else { return };
+    run(
+        move || auth.logout(&credential),
+        |result, _| {
+            if let Err(error) = result {
+                log::warn!("signing out: {error}");
+            }
+        },
+        cx,
+    );
 }
 
 /// A provider's own monthly budget, if it has one.
@@ -544,6 +583,18 @@ fn menu_item(id: &'static str, icon: IconName, icon_size: f32, label: String, af
         .children(after.map(|after| div().text_size(px(11.5)).line_height(px(14.)).text_color(t.text_muted).child(after)))
 }
 
+/// The ⋯ menu's entry that takes away what a role on a provider would
+/// still use: "Sign out" of a login, "Remove key" (its hint beside it) for
+/// a stored key; none on this computer or with nothing stored.
+fn forget_item(login: bool, key_hint: Option<&str>, local: bool) -> Option<(&'static str, Option<String>)> {
+    match (local, login, key_hint) {
+        (true, ..) => None,
+        (false, true, _) => Some(("Sign out", None)),
+        (false, false, Some(hint)) => Some(("Remove key", Some(hint.to_owned()))),
+        (false, false, None) => None,
+    }
+}
+
 /// The ⋯ menu of a provider row.
 fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown: usize, t: &Tokens) -> AnyElement {
     let name = provider.as_ref().map_or_else(|| id.to_string(), |provider| provider.entry.name.clone());
@@ -621,13 +672,26 @@ fn provider_menu(provider: Option<Provider>, id: &Arc<str>, count: usize, shown:
     items.push(div().w_full().py(px(4.)).px(px(6.)).child(div().w_full().h(px(1.)).bg(t.veil(0x14))).into_any_element());
     let gone = id.clone();
     items.push(
-        menu_item("menu-disconnect", IconName::X, 16., "Disconnect".into(), Some(if local { "stays installed".into() } else { "keeps the key".into() }), true, t)
+        menu_item("menu-disconnect", IconName::EyeOff, 15., "Hide from pickers".into(), Some(if local { "stays installed".into() } else { "keeps the key".into() }), false, t)
             .on_click(move |_, _, cx| {
                 close_menu(cx);
                 disconnect(&gone, cx);
             })
             .into_any_element(),
     );
+    if let Some(provider) = provider
+        && let Some((label, after)) = forget_item(provider.login, provider.key_hint.as_deref(), local)
+    {
+        let credential = provider.credential();
+        items.push(
+            menu_item("menu-sign-out", IconName::LogOut, 15., label.into(), after, true, t)
+                .on_click(move |_, _, cx| {
+                    close_menu(cx);
+                    sign_out(credential.clone(), cx);
+                })
+                .into_any_element(),
+        );
+    }
     crate::pages::settings::kit::drop_down(
         div()
             .id("provider-menu")
@@ -912,5 +976,23 @@ mod tests {
         assert_eq!(host_of("https://openrouter.ai/keys"), "openrouter.ai");
         assert_eq!(host_of("https://console.groq.com/keys"), "groq.com");
         assert_eq!(host_of("http://localhost:11434/v1"), "localhost");
+    }
+
+    /// Settings can sign out of a provider or remove its key again.
+    #[test]
+    fn a_stored_login_or_key_can_be_taken_away() {
+        assert_eq!(forget_item(true, None, false), Some(("Sign out", None)));
+        assert_eq!(forget_item(false, Some("sk-••••9c1d"), false), Some(("Remove key", Some("sk-••••9c1d".into()))));
+        assert_eq!(forget_item(false, None, false), None, "nothing stored (a key in the environment)");
+        assert_eq!(forget_item(false, Some("x"), true), None, "on this computer");
+    }
+
+    /// A provider whose key is only in the environment that a role runs on
+    /// stays in the pickers after upgrading; one hidden stays hidden.
+    #[test]
+    fn an_environment_key_in_use_stays_connected() {
+        let in_use: Vec<Arc<str>> = vec!["openai".into(), "groq".into()];
+        assert_eq!(env_connected_with(Vec::new(), &["groq".to_string()], &in_use), Some(vec!["openai".to_string()]));
+        assert_eq!(env_connected_with(vec!["openai".to_string()], &["groq".to_string()], &in_use), None, "nothing new");
     }
 }

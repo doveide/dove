@@ -284,6 +284,24 @@ impl AuthStore {
         Ok(())
     }
 
+    /// Remove `provider`'s API key saved through a login form (what
+    /// [`Self::set_api_key`] stores); its sign-ins and keys stored some
+    /// other way stay.
+    pub fn remove_api_key(&self, provider: &str) -> anyhow::Result<()> {
+        let provider = credential_provider(provider);
+        let saved: Vec<i64> = self
+            .rows(provider, Some(CredentialType::ApiKey), false)?
+            .into_iter()
+            .filter(|row| row.data.get("source").and_then(Json::as_str) == Some("login"))
+            .map(|row| row.id)
+            .collect();
+        let db = self.lock_db();
+        for id in saved {
+            db.execute("DELETE FROM auth_credentials WHERE id = ?1", [id])?;
+        }
+        Ok(())
+    }
+
     /// Check `key` with `provider`'s probe (see [`super::check_key`]), then
     /// save it. `Ok(Some(n))`: the key listed `n` models.
     pub fn save_api_key_checked(&self, provider: &str, key: &str) -> anyhow::Result<Option<usize>> {
@@ -1905,5 +1923,18 @@ mod tests {
             let auth = store.resolve("deepseek").unwrap().unwrap();
             assert_eq!((auth.kind, auth.token.as_str(), auth.credential_id), (AuthKind::ApiKey, "ds-env", None));
         }
+    }
+
+    /// Removing a key saved by hand leaves the provider's sign-in.
+    #[test]
+    fn removing_a_saved_key_keeps_the_sign_in() {
+        let dir = TempDir::new("remove-key");
+        let store = AuthStore::open_isolated(&dir.0).unwrap();
+        store.set_api_key("dove-test-provider", "sk-remove-me").unwrap();
+        claude_login(&store, "access-1");
+        store.remove_api_key("dove-test-provider").unwrap();
+        store.remove_api_key(anthropic::PROVIDER).unwrap();
+        assert_eq!(store.api_key("dove-test-provider").unwrap(), None);
+        assert!(store.stored().unwrap().iter().any(|(_, kind)| *kind == CredentialType::OAuth), "the sign-in stays");
     }
 }

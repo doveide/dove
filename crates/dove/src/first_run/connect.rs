@@ -314,15 +314,27 @@ impl FirstRun {
     }
 
     /// A key saved offline, checked now that the internet is back: kept when
-    /// it works, else taken out with the provider's answer shown.
+    /// it works, taken out with the provider's answer shown when the
+    /// provider refused it (401, 403), else (still offline, busy, down)
+    /// kept and checked again in a minute.
     fn check_saved(&mut self, id: Arc<str>, key: String, cx: &mut Context<Self>) {
         let base_url = providers::provider(&id, cx).map(|info| info.base_url).unwrap_or_default();
         cx.spawn(async move |this, cx| {
             let (check_id, check_key) = (id.clone(), key.clone());
-            let result = cx.background_executor().spawn(async move { crate::ai::sheet::providers::flows::check(&check_id, &base_url, &check_key).map_err(|error| format!("{error:#}")) }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::ai::sheet::providers::flows::check(&check_id, &base_url, &check_key)
+                        .map_err(|error| (format!("{error:#}"), dove_llm::auth::key_refused(&error)))
+                })
+                .await;
+            let again = matches!(result, Err((_, false)));
             let _ = this.update(cx, |this, cx| {
+                if again {
+                    return;
+                }
                 this.connect.unchecked.retain(|(known, _)| *known != id);
-                if let Err(error) = result {
+                if let Err((error, _)) = result {
                     this.connect.selected = Some(id.clone());
                     this.connect.error = Some(format!("The key saved while offline didn't work: {error}").into());
                     this.remove_key(id.clone(), cx);
@@ -330,17 +342,26 @@ impl FirstRun {
                 providers::changed(cx);
                 cx.notify();
             });
+            if again {
+                cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.connect.unchecked.iter().any(|(known, saved)| *known == id && *saved == key) {
+                        this.check_saved(id, key, cx);
+                    }
+                });
+            }
         })
         .detach();
     }
 
-    /// Remove: the key goes from the keychain, the provider from the pickers.
+    /// Remove: the key goes from the keychain (the provider's other
+    /// credentials stay), the provider from the pickers.
     fn remove_key(&mut self, id: Arc<str>, cx: &mut Context<Self>) {
         let Some(info) = providers::provider(&id, cx) else { return };
         providers::disconnect(&id, cx);
         if let Some(auth) = cx.try_global::<Providers>().and_then(|providers| providers.auth.clone()) {
             let credential = info.credential();
-            providers::run(move || auth.logout(&credential), |_, _| {}, cx);
+            providers::run(move || auth.remove_api_key(&credential), |_, _| {}, cx);
         }
         self.connect.key_for = None;
         self.connect.saved_key = None;
