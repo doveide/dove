@@ -1418,7 +1418,9 @@ impl Render for AgentsPage {
                     this.child(self.render_columns(&cards, &columns, &past_shown, earlier, window, cx))
                 }
             })
-            .when(self.open.is_none() && (self.composing || self.carry.is_some() || empty || !crate::narrow::Fit::of(window).board_tabs), |this| {
+            // "New task" shows the composer even beside an open task: in a
+            // narrow window the side chat's box only queues into that task.
+            .when(self.composing || (self.open.is_none() && (self.carry.is_some() || empty || !crate::narrow::Fit::of(window).board_tabs)), |this| {
                 this.child(self.render_dock(cx))
             })
             .when(no_match, |this| {

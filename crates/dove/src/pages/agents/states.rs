@@ -163,6 +163,7 @@ pub fn no_match(
         .right_0()
         .flex()
         .justify_center()
+        .px(px(16.))
         .child(
             div()
                 .flex()
@@ -170,13 +171,14 @@ pub fn no_match(
                 .items_center()
                 .gap(px(10.))
                 .w(px(420.))
+                .max_w_full()
                 .py(px(16.))
                 .px(px(18.))
                 .rounded(px(12.))
                 .bg(t.raised_bg)
                 .border_1()
                 .border_color(t.veil(0x1a))
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("No tasks match “{query}”")))
+                .child(div().max_w_full().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(format!("No tasks match “{query}”")))
                 .child(div().text_size(px(12.5)).text_color(t.text_muted).child(format!(
                     "Searched titles, chats, and file names in all {total} {}.",
                     if total == 1 { "task" } else { "tasks" }
@@ -184,6 +186,7 @@ pub fn no_match(
                 .child(
                     div()
                         .flex()
+                        .max_w_full()
                         .items_center()
                         .gap(px(8.))
                         .child(Btn::new("clear-search-empty", "Clear search").on_click(on_clear))
@@ -191,6 +194,8 @@ pub fn no_match(
                             div()
                                 .id("start-from-search")
                                 .flex()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .items_center()
                                 .gap(px(5.))
                                 .py(px(3.))
@@ -203,7 +208,7 @@ pub fn no_match(
                                 .cursor_pointer()
                                 .hover(|this| this.bg(with_alpha(t.purple, 0x33)))
                                 .child(Icon::new(IconName::Plus).size(px(15.)).text_color(t.purple))
-                                .child(div().text_size(px(12.)).text_color(t.purple).child(format!("Start a task about {}", about(query))))
+                                .child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.purple).child(format!("Start a task about {}", about(query))))
                                 .on_click(on_start),
                         ),
                 ),
@@ -211,10 +216,15 @@ pub fn no_match(
         .into_any_element()
 }
 
-/// "the minimap" for one word, else the words in quotes.
+/// "the minimap" for one word, else the words in quotes, a long search
+/// cut to its first [`ABOUT_CHARS`] characters.
 fn about(query: &str) -> String {
+    let query = super::board::summary(query, ABOUT_CHARS);
     if query.split_whitespace().count() == 1 { format!("the {query}") } else { format!("“{query}”") }
 }
+
+/// How much of the search "Start a task about …" names.
+const ABOUT_CHARS: usize = 40;
 
 /// The keyboard hints, shown the first time an arrow key moves.
 pub fn key_hints(t: &Tokens) -> AnyElement {
@@ -278,5 +288,11 @@ mod tests {
     fn a_one_word_search_starts_a_task_about_the_thing() {
         assert_eq!(about("minimap"), "the minimap");
         assert_eq!(about("tab drag"), "“tab drag”");
+    }
+
+    #[test]
+    fn a_long_search_starts_a_task_about_its_first_words() {
+        let query = "test_grid.py.Add a --density option to the life CLI that seeds a random soup";
+        assert_eq!(about(query), "“test_grid.py.Add a --density option to…”");
     }
 }
