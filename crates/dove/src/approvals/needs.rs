@@ -79,6 +79,11 @@ pub fn render_needs(cx: &App) -> AnyElement {
         let since = super::waited_so_far(&session, &approval, cx).map_or_else(|| "just now".to_owned(), ago);
         let task = crate::tasks::title(session.read(cx));
         let (verb, what) = short(&request);
+        // A command shows whole, its words wrapping; one of more lines than
+        // the row shows is answered in its task.
+        let command = crate::tasks::request_parts(&approval.title, approval.detail.as_deref()).command;
+        let whole = command.as_ref().is_none_or(|command| !command.contains('\n'));
+        let what = command.as_deref().map(crate::tasks::command_shown).or(what);
         let go = match request.kind {
             RequestKind::Delete => "Delete",
             RequestKind::Install => "Install",
@@ -132,7 +137,6 @@ pub fn render_needs(cx: &App) -> AnyElement {
                         .children(what.map(|what| {
                             div()
                                 .min_w_0()
-                                .truncate()
                                 .py(px(1.))
                                 .px(px(5.))
                                 .rounded(px(4.))
@@ -151,22 +155,24 @@ pub fn render_needs(cx: &App) -> AnyElement {
                         .child(div().flex_1())
                         .child(button(format!("needs-open-{key}"), "Open").on_click(move |_, window, cx| crate::panes::agents_panel::open_task(show.clone(), window, cx)))
                         .child(button(format!("needs-deny-{key}"), "Deny").on_click(move |_, _, cx| super::deny(&deny.0, &deny.1, None, cx)))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("needs-allow-{key}")))
-                                .py(px(3.))
-                                .px(px(9.))
-                                .rounded(px(6.))
-                                .bg(t.primary)
-                                .text_size(px(12.))
-                                .line_height(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.on_primary)
-                                .cursor_pointer()
-                                .hover(|this| this.opacity(0.88))
-                                .child(go)
-                                .on_click(move |_, _, cx| super::allow(&allow.0, &allow.1, cx)),
-                        ),
+                        .when(whole, |this| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("needs-allow-{key}")))
+                                    .py(px(3.))
+                                    .px(px(9.))
+                                    .rounded(px(6.))
+                                    .bg(t.primary)
+                                    .text_size(px(12.))
+                                    .line_height(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.on_primary)
+                                    .cursor_pointer()
+                                    .hover(|this| this.opacity(0.88))
+                                    .child(go)
+                                    .on_click(move |_, _, cx| super::allow(&allow.0, &allow.1, cx)),
+                            )
+                        }),
                 ),
         );
     }
@@ -179,11 +185,19 @@ pub fn render_needs(cx: &App) -> AnyElement {
             None => "Waiting for your answer".to_owned(),
         };
         // A pause's own answers (Stop · Change approach · Continue), as
-        // every place offers them; anything else is answered in the task.
+        // every place offers them, and Allow when the row names the whole
+        // command; anything else is answered in the task.
         let answers: Vec<(Arc<str>, Offer)> = task
             .request
             .iter()
-            .flat_map(|request| request.offers.iter().filter(|offer| offer.does != Does::Open && offer.answer != Some(Answer::AlwaysAllow)).map(|offer| (request.id.clone(), offer.clone())))
+            .flat_map(|request| {
+                let fits = crate::tasks::fits_a_line(request);
+                request
+                    .offers
+                    .iter()
+                    .filter(move |offer| offer.does != Does::Open && offer.answer != Some(Answer::AlwaysAllow) && (fits || offer.answer != Some(Answer::Allow)))
+                    .map(move |offer| (request.id.clone(), offer.clone()))
+            })
             .collect();
         let since = ago(task.last_activity.elapsed());
         let last = first_other + ix + 1 == count;
@@ -223,7 +237,7 @@ pub fn render_needs(cx: &App) -> AnyElement {
                             .child(div().flex_1())
                             .child(div().flex_none().text_size(px(11.)).text_color(t.text_faint).child(since)),
                     )
-                    .child(div().min_w_0().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
+                    .child(div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(t.text_secondary).child(what)),
             );
         let row = div().flex().flex_col().gap(px(6.)).py(px(9.)).px(px(10.)).when(!last, |this| this.border_b_1().border_color(t.veil(0x0f)));
         card = card.child(if answers.is_empty() {

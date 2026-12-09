@@ -499,6 +499,8 @@ impl TaskView {
         });
         let answers: AnyElement = if simple {
             let always = tasks::option_for(approval, Answer::AlwaysAllow).filter(|option| Some(option) != tasks::option_for(approval, Answer::Allow).as_ref());
+            // The runtime's own words for its grant: what it allows.
+            let always_label = approval.options.iter().find(|option| Some(&option.id) == always.as_ref()).map_or_else(|| "Always allow".to_owned(), |option| option.label.clone());
             let hover = t.text;
             h_flex()
                 .w_full()
@@ -509,12 +511,12 @@ impl TaskView {
                     this.child(
                         div()
                             .id(SharedString::from(format!("always-{}", approval.id)))
-                            .control(accesskit::Role::Button, "Always allow", t)
+                            .control(accesskit::Role::Button, always_label.clone(), t)
                             .text_size(px(12.))
                             .text_color(t.text_secondary)
                             .cursor_pointer()
                             .hover(move |this| this.text_color(hover))
-                            .child("Always allow")
+                            .child(always_label)
                             .on_click(respond(Answer::AlwaysAllow)),
                     )
                 })
@@ -557,8 +559,6 @@ impl TaskView {
                     .text_size(px(11.5))
                     .line_height(px(15.))
                     .text_color(t.text)
-                    .overflow_hidden()
-                    .whitespace_nowrap()
                     .child(SharedString::from(command))
             }))
             .when(!simple && approval.detail.is_some() && standalone, |this| {

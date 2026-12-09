@@ -383,7 +383,8 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             let line: AnyElement = if needs_sign_in {
                 div().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(if server.signed_in { "Needs you to sign in again" } else { "Needs you to sign in" }).into_any_element()
             } else if let Some(command) = &server.needs_approval {
-                div().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(format!("Wants to run {command}")).into_any_element()
+                // The whole line, wrapped: Allow trusts exactly it.
+                div().min_w_0().text_size(px(12.)).line_height(px(15.)).text_color(t.yellow).child(format!("Wants to run {command}")).into_any_element()
             } else if let Some(why) = &failed {
                 div().truncate().text_size(px(12.)).line_height(px(15.)).text_color(t.red).child(format!("Not connected: {why}")).into_any_element()
             } else {
@@ -392,11 +393,11 @@ pub fn rows(_: &RowCx, window: &mut Window, cx: &mut App) -> AnyElement {
             let action: AnyElement = if offers_sign_in {
                 let who = name.clone();
                 kit::primary_button(SharedString::from(format!("sign-in-{name}")), "Sign in", &t, move |window, cx| sign_in(who.clone(), window, cx)).into_any_element()
-            } else if server.needs_approval.is_some() {
+            } else if let Some(command) = server.needs_approval.clone() {
                 let who = name.clone();
                 kit::primary_button(SharedString::from(format!("allow-{name}")), "Allow", &t, move |_, cx| {
-                    let (Some(cwd), who) = (cwd(cx), who.clone()) else { return };
-                    change(move |_| native::mcp_allow(&cwd, &who), cx);
+                    let (Some(cwd), who, command) = (cwd(cx), who.clone(), command.clone()) else { return };
+                    change(move |_| native::mcp_allow(&cwd, &who, &command), cx);
                 })
                 .into_any_element()
             } else if failed.is_some() {

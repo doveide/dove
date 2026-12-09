@@ -6,7 +6,7 @@
 //! project's server waiting for your OK to run its command (Allow it, Open
 //! Settings › MCP).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use dove_agent::McpStatus;
@@ -67,6 +67,12 @@ struct Answered {
     set_aside: HashSet<(EntityId, usize)>,
     retried: HashSet<(EntityId, usize)>,
     allowed: HashSet<(EntityId, usize)>,
+    /// The command line a project's server waits to run, as last read
+    /// (`None`: it waits for nothing now), and the notices reading it.
+    lines: HashMap<(EntityId, usize), Option<String>>,
+    looking: HashSet<(EntityId, usize)>,
+    /// Notices whose server's command changed before you allowed it.
+    changed: HashSet<(EntityId, usize)>,
 }
 
 impl Global for Answered {}
@@ -153,25 +159,93 @@ pub(in crate::panes::agents_panel) fn notice(view: &TaskView, row: usize, item: 
             Some(card(t.red, IconName::Unplug, format!("{title} isn't answering"), sentence(error), actions, t))
         }
         Trouble::Approve(server) => {
-            let title = server_title(server);
             let cwd = session.read(cx).cwd().to_path_buf();
+            let line = waiting_line(key, row, &cwd, server, cx);
             let allowed = answered(cx, key, |answered| &answered.allowed);
+            let changed = answered(cx, key, |answered| &answered.changed);
+            let text = match (&line, changed) {
+                (Some(None), _) => "This project's server runs a command on your machine. Settings › MCP shows it.",
+                (_, true) => "Its command changed since this card showed it. Allow it to run this one instead:",
+                _ => "This project's server runs this command on your machine. Allow it to use its tools:",
+            };
+            let shown = line.clone().flatten();
+            let title = format!("This project's server {server} waits for your OK");
             let server = server.to_string();
-            let allow = Btn::new(id("allow"), if allowed { "Allowed" } else { "Allow it" }).disabled(allowed).on_click(move |_, _, cx| {
-                cx.default_global::<Answered>().allowed.insert(key);
-                let (cwd, server) = (cwd.clone(), server.clone());
-                cx.background_executor().spawn(async move {
-                    if let Err(error) = dove_agents::native::mcp_allow(&cwd, &server) {
+            let allow = shown.clone().map(|line| {
+                Btn::new(id("allow"), if allowed { "Allowed" } else { "Allow it" }).disabled(allowed).on_click(cx.listener(move |_, _, _, cx| {
+                    cx.default_global::<Answered>().allowed.insert(key);
+                    let (cwd, server, line) = (cwd.clone(), server.clone(), line.clone());
+                    cx.spawn(async move |this, cx| {
+                        let allowing = server.clone();
+                        let done = cx.background_executor().spawn(async move { dove_agents::native::mcp_allow(&cwd, &allowing, &line) }).await;
+                        let Err(error) = done else { return };
                         log::warn!("allowing the MCP server {server}: {error:#}");
-                    }
-                })
-                .detach();
-                cx.refresh_windows();
+                        // Its command is no longer the one shown: read it
+                        // again, and allow nothing until you look.
+                        let _ = this.update(cx, |this, cx| {
+                            let answered = cx.default_global::<Answered>();
+                            answered.allowed.remove(&key);
+                            answered.lines.remove(&key);
+                            answered.changed.insert(key);
+                            if row < this.rows.len() {
+                                this.list.remeasure_items(row..row + 1);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    cx.notify();
+                }))
             });
-            let actions = h_flex().w_full().gap(px(6.)).child(allow).child(div().flex_1()).child(settings_link(id("settings"), t));
-            Some(card(t.yellow, IconName::Plug, format!("{title} waits for your OK"), "This project's server runs a command on your machine. Allow it to use its tools.".into(), actions, t))
+            let command = shown.map(|line| {
+                div()
+                    .w_full()
+                    .py(px(5.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .bg(t.shade(0x4d))
+                    .font_family(t.mono_font.clone())
+                    .text_size(px(11.))
+                    .line_height(px(15.))
+                    .text_color(t.text)
+                    .child(SharedString::from(line))
+            });
+            let buttons = h_flex().w_full().gap(px(6.)).children(allow).child(div().flex_1()).child(settings_link(id("settings"), t));
+            let actions = v_flex().w_full().gap(px(8.)).children(command).child(buttons);
+            Some(card(t.yellow, IconName::Plug, title, text.into(), actions, t))
         }
     }
+}
+
+/// The command line `server` (configured for `cwd`) waits to run, for
+/// notice `key` (row `row`): `None` while it is being read.
+fn waiting_line(key: (EntityId, usize), row: usize, cwd: &std::path::Path, server: &str, cx: &mut Context<TaskView>) -> Option<Option<String>> {
+    if let Some(line) = cx.try_global::<Answered>().and_then(|answered| answered.lines.get(&key)) {
+        return Some(line.clone());
+    }
+    if !cx.default_global::<Answered>().looking.insert(key) {
+        return None;
+    }
+    let (cwd, server) = (cwd.to_path_buf(), server.to_string());
+    cx.spawn(async move |this, cx| {
+        let read = server.clone();
+        let line = cx.background_executor().spawn(async move { dove_agents::native::mcp_waiting(&cwd, &read) }).await;
+        let line = line.unwrap_or_else(|error| {
+            log::warn!("reading the MCP server {server}: {error:#}");
+            None
+        });
+        let _ = this.update(cx, |this, cx| {
+            let answered = cx.default_global::<Answered>();
+            answered.looking.remove(&key);
+            answered.lines.insert(key, line);
+            if row < this.rows.len() {
+                this.list.remeasure_items(row..row + 1);
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+    None
 }
 
 /// A notice's card in `tone`: its icon and title, what happened, what to do.

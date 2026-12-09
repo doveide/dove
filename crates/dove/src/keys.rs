@@ -123,7 +123,7 @@ fn groups(place: Place) -> [Vec<GroupSpec>; 2] {
         rows: vec![
             ("Allow once", || Box::new(actions::AllowRequest)),
             ("Deny", || Box::new(actions::DenyRequest)),
-            ("Allow for this task", || Box::new(actions::AlwaysAllowRequest)),
+            ("Always allow…", || Box::new(actions::AlwaysAllowRequest)),
             ("Open what needs you", || Box::new(actions::JumpToNeedsYou)),
         ],
     };
