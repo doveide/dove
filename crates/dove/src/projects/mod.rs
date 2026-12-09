@@ -736,6 +736,9 @@ impl ProjectShell {
         // The very first launch opens on the welcome.
         if first_window && !Settings::load().first_run_done {
             this.show_first_run(window, cx);
+            if let Some(root) = this.set.active_root().map(Path::to_path_buf) {
+                this.open(root, window, cx);
+            }
         }
         this.save(cx);
         // The window's ×, Alt+F4, the taskbar: agents at work ask first.
