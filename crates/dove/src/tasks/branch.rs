@@ -175,9 +175,9 @@ pub fn merge(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) 
 /// done, "Undone".
 pub fn discard(session: &Entity<AgentSession>, window: &mut Window, cx: &mut App) {
     let Some(branch) = unmerged(session, cx) else { return };
-    let commits = if branch.commits == 1 { "Its commit".to_owned() } else { format!("Its {} commits", branch.commits) };
+    let files = if branch.files == 1 { "1 file".to_owned() } else { format!("{} files", branch.files) };
     let answer = crate::chrome::confirm::Confirm::new(format!("Discard {}?", branch.branch))
-        .detail(format!("{commits} and the folder it worked in are deleted. {} stays as it is.", branch.base))
+        .detail(format!("Its work ({files}) and the folder it worked in are deleted. {} stays as it is.", branch.base))
         .danger("Discard")
         .cancel("Cancel")
         .ask(window, cx);

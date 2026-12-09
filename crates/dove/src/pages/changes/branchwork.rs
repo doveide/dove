@@ -99,6 +99,9 @@ pub struct OpenPr {
 pub struct Compare {
     pub base: String,
     pub head: String,
+    /// A task's worktree with `head` checked out: its files as they are,
+    /// committed or not, are compared ([`crate::shell::branches::task_changes`]).
+    pub tree: Option<std::path::PathBuf>,
     pub read: Option<Result<Arc<Comparison>, SharedString>>,
     reading: Option<Task<()>>,
 }
@@ -532,17 +535,17 @@ impl ChangesPage {
     /// Compare the checked-out branch with `other`.
     pub(super) fn compare_with(&mut self, other: String, cx: &mut Context<Self>) {
         let Some(head) = self.current_branch_name(cx) else { return };
-        self.side.work.compare = Some(Compare { base: other, head, read: None, reading: None });
+        self.side.work.compare = Some(Compare { base: other, head, tree: None, read: None, reading: None });
         self.read_compare(cx);
     }
 
     /// Show Branches comparing `head` with `base`: a task's branch with the
-    /// one it started from.
-    pub(super) fn compare_branches(&mut self, base: String, head: String, cx: &mut Context<Self>) {
+    /// one it started from, and what its worktree `tree` holds uncommitted.
+    pub(super) fn compare_branches(&mut self, base: String, head: String, tree: Option<std::path::PathBuf>, cx: &mut Context<Self>) {
         self.mode = super::Mode::Changes;
         self.side.tab = super::side::Tab::Branches;
         self.side.branches = None;
-        self.side.work.compare = Some(Compare { base, head, read: None, reading: None });
+        self.side.work.compare = Some(Compare { base, head, tree, read: None, reading: None });
         self.read_compare(cx);
     }
 
@@ -550,8 +553,13 @@ impl ChangesPage {
         let Some(root) = self.root.clone() else { return };
         let Some(compare) = &mut self.side.work.compare else { return };
         compare.read = None;
-        let (base, head) = (compare.base.clone(), compare.head.clone());
-        let job = cx.background_executor().spawn(async move { branchwork::compare(&root, &base, &head) });
+        let (base, head, tree) = (compare.base.clone(), compare.head.clone(), compare.tree.clone());
+        let job = cx.background_executor().spawn(async move {
+            match tree {
+                Some(tree) => crate::shell::branches::task_changes(&tree),
+                None => branchwork::compare(&root, &base, &head),
+            }
+        });
         compare.reading = Some(cx.spawn(async move |this, cx| {
             let read = job.await;
             let _ = this.update(cx, |this, cx| {
@@ -646,6 +654,8 @@ impl ChangesPage {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(compare) = &mut this.side.work.compare {
                             std::mem::swap(&mut compare.base, &mut compare.head);
+                            // Swapped, it compares the two branches only.
+                            compare.tree = None;
                         }
                         this.read_compare(cx);
                     }))
