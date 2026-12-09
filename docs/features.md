@@ -815,9 +815,10 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   - **General:** when Dove opens (reopen every project, the last one, or none), language
     (English), check for updates (only checks; About and the gear say when a new version is
     out), run Dove as administrator (Windows, off by default: the profiler then records without
-    asking each time, but Windows blocks dragging files in from File Explorer; applies the next
-    time Dove starts), save automatically after a pause (never while the file changed on disk
-    waits for a choice), remove trailing spaces and end files with a new line when saving (both
+    asking each time, but Windows blocks dragging files in from File Explorer and terminals end
+    when Dove closes; applies the next time Dove starts), save automatically after a pause
+    (never while the file changed on disk waits for a choice), remove trailing spaces and end
+    files with a new line when saving (both
     off by default; a project's `.editorconfig` `trim_trailing_whitespace` and
     `insert_final_newline` win; saving automatically leaves the caret's line), files to hide
     from Files and search (Include ignored files still
@@ -1376,8 +1377,12 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   with scrollback · offline 2.1 s"). Each build has its own daemon (the handshake checks the
   build): a new build starts its own for new blocks and reattaches older blocks through
   their daemon, which exits once idle. A block whose daemon is gone comes back as a fresh
-  shell in the same folder; without any daemon a terminal runs a PTY of its own. On Windows a
-  program run in a terminal that can't start (a missing DLL) gets Windows' own "System Error"
+  shell in the same folder; without any daemon a terminal runs a PTY of its own. The daemon
+  always runs with your own rights: on Windows a dove running as administrator keeps its
+  terminals itself, so they end when it closes, and a daemon that runs with other rights than
+  dove (one an earlier version started as administrator) is left alone, its blocks coming back
+  as fresh shells. On Windows a program run in a terminal that can't start (a missing DLL)
+  gets Windows' own "System Error"
   box, as in any terminal; everything dove starts by itself (toolchain detection, language
   servers, builds, an agent's commands) exits quietly instead and is reported where it ran: a
   build's log says `could not start …: a DLL it needs was not found`. A terminal running

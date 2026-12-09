@@ -10,9 +10,14 @@
 //! exits once it has been idle (no sessions, no connections).
 //!
 //! The daemon listens on 127.0.0.1 and advertises itself through a state file
-//! (`daemon-v<protocol>.json`: port, auth token, pid, protocol version) in its
-//! dir; only the user can read it, so only the user can connect. dove holds
-//! one control [`Client`] connection and one connection per [`Attachment`].
+//! (`daemon-v<protocol>.json`: port, auth token, pid, protocol version,
+//! whether it runs as administrator) in its dir; only the user can read it,
+//! so only the user can connect. dove holds one control [`Client`]
+//! connection and one connection per [`Attachment`].
+//!
+//! The daemon only ever runs with the user's own rights: on Windows a dove
+//! that runs as administrator keeps its terminals itself (see [`usable`]),
+//! and a dove only uses a daemon that runs with the same rights as it does.
 
 mod client;
 mod protocol;
@@ -48,12 +53,40 @@ pub fn default_state_dir() -> PathBuf {
 /// it has been idle (no sessions, no connections) for 10 minutes. Returns at
 /// once if that daemon already answers.
 pub fn run(state_dir: &Path) -> io::Result<()> {
+    usable()?;
     if Client::connect(state_dir).is_ok() {
         log::info!("daemon: one is already running in {}", state_dir.display());
         return Ok(());
     }
     ServerHandle::start_with(state_dir, IDLE_TIMEOUT)?.finish();
     Ok(())
+}
+
+/// Whether this dove may start or use a daemon: not on Windows while it runs
+/// as administrator. Its terminals are then its own, and end when it closes.
+pub fn usable() -> io::Result<()> {
+    usable_with(cfg!(windows), dove_os::process::is_elevated)
+}
+
+/// [`usable`] for a dove on Windows (`windows`) with these rights; they are
+/// only looked up on Windows.
+fn usable_with(windows: bool, elevated: impl FnOnce() -> bool) -> io::Result<()> {
+    if windows && elevated() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Dove runs as administrator"));
+    }
+    Ok(())
+}
+
+/// Whether a dove whose rights are `ours` (administrator or not) may use a
+/// daemon whose state file records `recorded`: only one with the same rights.
+/// A state file from before daemons recorded it says nothing: on Windows that
+/// daemon may run as administrator (dove used to start it so) and isn't
+/// used; elsewhere it is, as before.
+fn same_rights(recorded: Option<bool>, ours: bool, windows: bool) -> bool {
+    match recorded {
+        Some(elevated) => elevated == ours,
+        None => !windows,
+    }
 }
 
 /// The build a daemon dir is for: its name.
@@ -150,6 +183,10 @@ struct StateFile {
     pid: u32,
     version: u32,
     started_ms: u64,
+    /// Whether the daemon runs as administrator; `None` in a file written
+    /// before daemons recorded it (see [`same_rights`]).
+    #[serde(default)]
+    elevated: Option<bool>,
 }
 
 fn state_path(state_dir: &Path) -> PathBuf {

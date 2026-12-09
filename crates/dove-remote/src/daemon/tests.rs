@@ -408,7 +408,14 @@ fn stale_state_file_does_not_block_spawning() {
     let port = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
     write_state(
         &dir.0,
-        &StateFile { port, token: "0".repeat(64), pid: exited.id(), version: PROTOCOL_VERSION, started_ms: 0 },
+        &StateFile {
+            port,
+            token: "0".repeat(64),
+            pid: exited.id(),
+            version: PROTOCOL_VERSION,
+            started_ms: 0,
+            elevated: Some(dove_os::process::is_elevated()),
+        },
     )
     .unwrap();
     let started = Instant::now();
@@ -424,4 +431,52 @@ fn stale_state_file_does_not_block_spawning() {
 fn connect_without_daemon_fails() {
     let dir = TempDir::new();
     assert_eq!(Client::connect(&dir.0).err().unwrap().kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn only_a_dove_with_the_users_rights_uses_a_daemon() {
+    // On Windows a dove running as administrator keeps its terminals itself.
+    assert_eq!(usable_with(true, || true).err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    assert!(usable_with(true, || false).is_ok());
+    // Elsewhere the rights aren't even looked up.
+    assert!(usable_with(false, || panic!("looked up the rights off Windows")).is_ok());
+
+    // A daemon is used only with the rights it records matching the dove's.
+    for windows in [true, false] {
+        assert!(same_rights(Some(false), false, windows));
+        assert!(same_rights(Some(true), true, windows));
+        assert!(!same_rights(Some(true), false, windows));
+        assert!(!same_rights(Some(false), true, windows));
+    }
+    // One from before daemons recorded it: not on Windows, as before elsewhere.
+    assert!(!same_rights(None, false, true));
+    assert!(same_rights(None, false, false));
+}
+
+#[test]
+fn a_daemon_with_other_rights_is_not_used() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start(&dir.0).unwrap();
+    let state = read_state(&dir.0).unwrap();
+    let ours = dove_os::process::is_elevated();
+    assert_eq!(state.elevated, Some(ours));
+    Client::connect(&dir.0).unwrap();
+
+    write_state(&dir.0, &StateFile { elevated: Some(!ours), ..state }).unwrap();
+    let err = Client::connect(&dir.0).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+    assert!(err.to_string().contains("rights"), "{err}");
+
+    // A state file written before daemons recorded their rights.
+    let mut json: serde_json::Value = serde_json::to_value(read_state(&dir.0).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("elevated");
+    std::fs::write(state_path(&dir.0), serde_json::to_vec(&json).unwrap()).unwrap();
+    assert_eq!(read_state(&dir.0).unwrap().elevated, None);
+    let legacy = Client::connect(&dir.0);
+    if cfg!(windows) {
+        assert_eq!(legacy.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    } else {
+        legacy.unwrap();
+    }
+    server.shutdown();
 }

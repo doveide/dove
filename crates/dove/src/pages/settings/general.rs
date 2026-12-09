@@ -75,9 +75,9 @@ pub const SETTINGS: &[Setting] = &[
     Setting::new(RUN_AS_ADMIN, Page::General, "Starting up", "Run Dove as administrator", Def::Bool(false), Control::Toggle)
         .desc(
             "The profiler records without asking Windows each time. Windows then blocks dragging files and folders \
-             in from File Explorer. Applies the next time Dove starts.",
+             in from File Explorer, and terminals end when Dove closes. Applies the next time Dove starts.",
         )
-        .words("admin administrator elevated elevation uac profiler profiling record drag drop explorer")
+        .words("admin administrator elevated elevation uac profiler profiling record drag drop explorer terminal daemon")
         .when(on_windows),
     Setting::new(AUTO_SAVE, Page::General, "Files", "Save automatically", Def::Int(0), Control::Select(AUTO_SAVE_CHOICES))
         .desc("Saved files are what agents and the terminal see.")
