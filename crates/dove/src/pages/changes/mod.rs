@@ -155,6 +155,9 @@ pub struct ChangesPage {
     /// The last push was turned away: the remote has commits this branch
     /// does not. The left column says so and offers Pull, then push.
     push_rejected: bool,
+    /// What the remote has that the rejected push lacks is only commits
+    /// replaced here (amended, undone): the remote's tip, to push over.
+    push_replaces: Option<String>,
     /// The commits Push sent last, to light the button after a commit.
     pushed_hint: bool,
     /// Kept files, tinted in Your changes until then.
@@ -230,6 +233,7 @@ impl ChangesPage {
             banner: None,
             busy: None,
             push_rejected: false,
+            push_replaces: None,
             pushed_hint: false,
             arrived: HashMap::new(),
             kept_order: HashMap::new(),

@@ -262,7 +262,8 @@ impl ChangesPage {
     }
 
     /// Pull; when both sides moved and Settings › Git says to ask, ask how.
-    pub(super) fn ask_pull(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// The status bar's branch popup pulls through here too.
+    pub(crate) fn ask_pull(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(root) = self.root.clone() else { return };
         if !crate::pages::settings::git::pull_asks(&root) {
             return self.pull(push, window, cx);
