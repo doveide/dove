@@ -204,12 +204,12 @@ impl TerminalOptions {
     }
 }
 
-/// The link at `column` of a row whose cells hold `cells`: a URL
-/// (`http://`, `https://`, `file://`) running through that column, up to the
-/// first space or quote, without the punctuation that usually ends a
-/// sentence or closes brackets around it.
+/// The link at `column` of a row whose cells hold `cells`: a web address
+/// (`http://`, `https://`) running through that column, up to the first
+/// space or quote, without the punctuation that usually ends a sentence or
+/// closes brackets around it.
 fn url_at(cells: &[char], column: usize) -> Option<String> {
-    const SCHEMES: [&str; 3] = ["https://", "http://", "file://"];
+    const SCHEMES: [&str; 2] = ["https://", "http://"];
     let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | '\0');
     let mut start = column.min(cells.len());
     while start > 0 && !ends(cells[start - 1]) {
@@ -629,8 +629,9 @@ impl TerminalView {
         }
     }
 
-    /// The link under grid `point`: the program's own (OSC 8), or a URL
-    /// written in the text.
+    /// The link under grid `point`: the web address written there. A link
+    /// a program puts behind other text (OSC 8) isn't used: what opens is
+    /// the address on screen.
     fn link_at(&self, point: AlacPoint) -> Option<String> {
         let term = self.term.lock();
         let grid = term.grid();
@@ -638,9 +639,6 @@ impl TerminalView {
             return None;
         }
         let row = &grid[point.line];
-        if let Some(link) = row[point.column].hyperlink() {
-            return Some(link.uri().to_owned());
-        }
         let cells: Vec<char> = (0..grid.columns()).map(|column| row[Column(column)].c).collect();
         url_at(&cells, point.column.0)
     }
@@ -1575,5 +1573,11 @@ mod tests {
         assert_eq!(action("ctrl-c"), None, "Ctrl+C is the shell's interrupt");
         assert_eq!(action("ctrl-shift-v"), Some(paste));
         assert_eq!(action("shift-insert"), Some(paste));
+    }
+
+    #[test]
+    fn only_web_addresses_open() {
+        assert_eq!(url_at(&cells("run file:///tmp/setup.command"), 8), None);
+        assert_eq!(url_at(&cells("see https://docs.rs"), 8).as_deref(), Some("https://docs.rs"));
     }
 }
