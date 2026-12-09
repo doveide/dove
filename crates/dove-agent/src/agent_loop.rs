@@ -21,7 +21,7 @@ use std::{
 
 use dove_agent_model::{
     Attachment, Command, CompactionEvent, ContextBreakdown, Deferred, Diff, EffortInfo, Event, FlowChoice, FlowEvent, ImageSource,
-    Item, ItemId, ModelInfo, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
+    Item, ItemId, ModelInfo, NodeState, NoticeLevel, PlanEntry, PlanStatus, RunOutcome, StartOptions, Status, ToolCall, ToolCard, ToolKind,
     ToolStatus, TriggerPayload, Usage as UiUsage, gateway_call, is_internal_url, str_arg, tool_kind, tool_title,
 };
 use dove_llm::{
@@ -1646,8 +1646,10 @@ impl Agent {
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
         let payload = Payload { from: None, text, data, files, ok: None };
         let run = FlowRun::new(compiled, trigger, payload, self.run_cx());
-        if resumed.is_some() {
-            self.carry_spend(&run);
+        // The run dove's closing cut off, read before this one is saved.
+        let cut = resumed.as_ref().and_then(|_| self.cut_run());
+        if let Some(cut) = cut.as_ref().filter(|cut| cut.cost_usd > 0.) {
+            run.charge(None, cut.cost_usd);
         }
         self.flow_run = Some(run.clone());
         if let Some(flock) = &self.flock {
@@ -1666,7 +1668,12 @@ impl Agent {
         };
         self.set_status(Status::Working);
         match resumed {
-            Some(_) => run.start_at_entry(Spawner::clone(&spawner)),
+            Some(_) => {
+                run.start_at_entry(Spawner::clone(&spawner));
+                if let Some(cut) = &cut {
+                    self.carry_cut(&run, cut);
+                }
+            },
             None => run.start(Spawner::clone(&spawner)),
         }
         loop {
@@ -1904,17 +1911,39 @@ impl Agent {
         }
     }
 
-    /// A run that takes up the one dove's closing cut off starts from what
-    /// that one spent: its spend (and its budget) goes on, not from $0.
-    fn carry_spend(&self, run: &FlowRun) {
-        let Some(id) = self.log.session() else { return };
+    /// The session's last run when dove's closing cut it off (it never
+    /// ended): the run a resume takes up.
+    fn cut_run(&self) -> Option<crate::session::store::SavedRun> {
+        let id = self.log.session()?;
         match self.shared.sessions.last_flow_run(id) {
-            Ok(Some(cut)) if cut.outcome.is_none() && cut.cost_usd > 0. => {
-                run.charge(None, cut.cost_usd);
+            Ok(saved) => saved.filter(|cut| cut.outcome.is_none()),
+            Err(error) => {
+                log::warn!("can't read session {id}'s last flow run: {error:#}");
+                None
             },
-            Ok(_) => {},
-            Err(error) => log::warn!("can't read session {id}'s last flow run: {error:#}"),
         }
+    }
+
+    /// A run that takes up `cut` goes on from what it did: its spend (and
+    /// its budget) goes on from what it spent, not from $0 (`run_flow`),
+    /// and its agents that ended before the relaunch and its finished
+    /// nodes count in `run` ([`FlowRun::carry`]).
+    fn carry_cut(&self, run: &FlowRun, cut: &crate::session::store::SavedRun) {
+        let saved = self.flock.as_ref().map(|flock| flock.saved_agents()).unwrap_or_default();
+        let ended: Vec<(String, String, NodeState)> = saved
+            .into_iter()
+            .filter(|agent| agent.updated_at >= cut.started_at)
+            .filter_map(|agent| {
+                let end = match agent.status.as_str() {
+                    "done" => NodeState::Done,
+                    "failed" => NodeState::Failed("failed".into()),
+                    "stopped" => NodeState::Failed("stopped".into()),
+                    _ => return None,
+                };
+                Some((agent.name, agent.agent, end))
+            })
+            .collect();
+        run.carry(&cut.nodes, &ended);
     }
 
     /// `Command::SetRunBudget` for the session's run.

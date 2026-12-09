@@ -254,6 +254,9 @@ pub(crate) struct SavedAgent {
     /// merge mode, as JSON), which a revival starts it with again; `None`
     /// in a row saved before that was kept.
     pub spec: Option<String>,
+    /// When its row last changed (ms since the epoch): its start, its last
+    /// activity or its end.
+    pub updated_at: i64,
 }
 
 /// How an agent left the run.
@@ -635,7 +638,7 @@ impl Store {
     fn saved_agents(&self, session: &str) -> anyhow::Result<Vec<SavedAgent>> {
         let db = self.db();
         let mut statement = db.prepare_cached(
-            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent, spec FROM flock_agents \
+            "SELECT name, agent, role, task, status, activity, files, preamble, peers, parent, spec, updated_at FROM flock_agents \
              WHERE session_id = ?1 ORDER BY updated_at",
         )?;
         let rows = statement.query_map([session], |row| {
@@ -651,6 +654,7 @@ impl Store {
                 peers: row.get(8)?,
                 parent: row.get(9)?,
                 spec: row.get(10)?,
+                updated_at: row.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)

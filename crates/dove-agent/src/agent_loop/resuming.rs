@@ -217,6 +217,7 @@ mod tests {
             peers: None,
             parent: parent.map(str::to_owned),
             spec: None,
+            updated_at: 0,
         }
     }
 
