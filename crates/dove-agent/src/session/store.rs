@@ -180,6 +180,8 @@ pub struct UsageRecord {
     pub cache_write: u64,
     /// In USD, as the provider's price list priced it when it was sent.
     pub cost: f64,
+    /// The task's first prompt's text, for a task with no title.
+    pub first_prompt: Option<String>,
 }
 
 /// A session's saved run ([`SessionStore::last_flow_run`]).
@@ -473,26 +475,7 @@ impl SessionStore {
                 models.insert(session, model);
             }
         }
-        // The first message's first text that is the user's: the project
-        // digest opening it isn't.
-        let mut prompts: HashMap<String, String> = HashMap::new();
-        let mut statement = db.prepare(
-            "SELECT opening.session_id,
-                    (SELECT json_extract(part.value, '$.text') FROM json_each(opening.body, '$.message.content') part
-                     WHERE json_extract(part.value, '$.type') = 'text'
-                       AND substr(json_extract(part.value, '$.text'), 1, length(?1)) <> ?1
-                     ORDER BY part.key LIMIT 1)
-             FROM (SELECT session_id, body, MIN(seq) FROM entries
-                   WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'user'
-                   GROUP BY session_id) opening",
-        )?;
-        let rows =
-            statement.query_map([crate::prompt::digest::OPEN], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
-        for row in rows {
-            if let (session, Some(text)) = row? {
-                prompts.insert(session, text);
-            }
-        }
+        let mut prompts = first_prompts(&db)?;
         Ok(sessions
             .into_iter()
             .map(|session| ChatSummary {
@@ -602,9 +585,18 @@ impl SessionStore {
                 cache_read: row.get::<_, i64>(10)?.max(0) as u64,
                 cache_write: row.get::<_, i64>(11)?.max(0) as u64,
                 cost: row.get(12)?,
+                first_prompt: None,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let mut records = rows.collect::<rusqlite::Result<Vec<UsageRecord>>>()?;
+        let untitled = |record: &UsageRecord| record.title.as_deref().is_none_or(|title| title.trim().is_empty());
+        if records.iter().any(untitled) {
+            let prompts = first_prompts(&db)?;
+            for record in records.iter_mut().filter(|record| untitled(record)) {
+                record.first_prompt = prompts.get(&record.task).cloned();
+            }
+        }
+        Ok(records)
     }
 
     /// Keep what a paid reply that is no message of the conversation cost
@@ -925,6 +917,30 @@ fn answers(db: &Connection) -> rusqlite::Result<String> {
     ))
 }
 
+/// Each session's first prompt: the first message's first text that is the
+/// user's (the project digest opening it isn't).
+fn first_prompts(db: &Connection) -> rusqlite::Result<HashMap<String, String>> {
+    let mut statement = db.prepare(
+        "SELECT opening.session_id,
+                (SELECT json_extract(part.value, '$.text') FROM json_each(opening.body, '$.message.content') part
+                 WHERE json_extract(part.value, '$.type') = 'text'
+                   AND substr(json_extract(part.value, '$.text'), 1, length(?1)) <> ?1
+                 ORDER BY part.key LIMIT 1)
+         FROM (SELECT session_id, body, MIN(seq) FROM entries
+               WHERE kind = 'message' AND json_extract(body, '$.message.role') = 'user'
+               GROUP BY session_id) opening",
+    )?;
+    let rows =
+        statement.query_map([crate::prompt::digest::OPEN], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?;
+    let mut prompts = HashMap::new();
+    for row in rows {
+        if let (session, Some(text)) = row? {
+            prompts.insert(session, text);
+        }
+    }
+    Ok(prompts)
+}
+
 /// Insert one entry row and, for user and assistant text, its full-text row.
 fn insert_entry(
     db: &Connection,
@@ -1168,6 +1184,7 @@ mod tests {
         let answer = &usage[0];
         assert_eq!((answer.task.as_str(), answer.cwd.as_str(), answer.provider.as_str()), (&*s, "/work/dove", "anthropic"));
         assert_eq!((answer.input, answer.output, answer.cost), (1000, 200, 0.5));
+        assert_eq!(answer.first_prompt.as_deref(), Some("q"), "a task with no title has its first prompt to be named by");
         assert!(store.usage_since(i64::MAX).unwrap().is_empty());
     }
 
@@ -1210,6 +1227,7 @@ mod tests {
         let costs: Vec<f64> = usage.iter().map(|answer| answer.cost).collect();
         assert_eq!(costs, [0.01, 0.03, 0.02], "the agents' answers, each once, oldest first; then the lead's");
         assert!(usage.iter().all(|answer| answer.task.as_str() == &*lead && answer.cwd == "/work/todo"));
+        assert!(usage.iter().all(|answer| answer.first_prompt.as_deref() == Some("TEAM")), "its agents' answers too: the lead's prompt");
         assert_eq!((usage[0].input, usage[0].output, usage[0].model.as_str()), (3000, 300, "claude-test"));
         assert_eq!(store.usage_since(25).unwrap().len(), 2, "since counts the agents' own times");
         let spent: f64 = store.spend_since(0).unwrap().iter().map(|(_, usd)| usd).sum();

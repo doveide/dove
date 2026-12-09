@@ -149,6 +149,14 @@ pub fn uses(cx: &App) -> &[Use] {
     cx.try_global::<Spend>().map_or(&[], |spend| spend.uses.as_slice())
 }
 
+/// What a task is called: its title, else the first line of its first
+/// prompt, as the board names it.
+fn task_name(record: &dove_agent::session::store::UsageRecord) -> String {
+    let title = record.title.as_deref().map(str::trim).filter(|title| !title.is_empty());
+    let prompt = || record.first_prompt.as_deref()?.lines().map(str::trim).find(|line| !line.is_empty());
+    title.or_else(prompt).unwrap_or("Untitled task").to_string()
+}
+
 /// Midnight starting `day`, local time.
 pub fn day_start(day: NaiveDate) -> DateTime<Local> {
     match Local.from_local_datetime(&day.and_hms_opt(0, 0, 0).unwrap_or_default()) {
@@ -192,7 +200,7 @@ pub fn refresh(cx: &mut App) {
                     let (cost, free, unknown) = price(&record, &prices, mine_first, local);
                     Some(Use {
                         at,
-                        title: record.title.clone().filter(|title| !title.trim().is_empty()).unwrap_or_else(|| "Untitled task".into()),
+                        title: task_name(&record),
                         task: record.task,
                         cwd: record.cwd,
                         flow: record.flow.map(|(id, name)| if name.is_empty() { id } else { name }),
@@ -694,7 +702,23 @@ mod tests {
             cache_read: 0,
             cache_write: 0,
             cost,
+            first_prompt: None,
         }
+    }
+
+    /// A task the model gave no title (or whose title request failed) is
+    /// named by its first prompt, as the board names it.
+    #[test]
+    fn a_task_without_a_title_is_named_by_its_first_prompt() {
+        let mut untitled = record("anthropic", "opus", 0.);
+        untitled.title = Some("  ".into());
+        untitled.first_prompt = Some("\n  NOTITLE hi there, check the readme\nand the docs".into());
+        assert_eq!(task_name(&untitled), "NOTITLE hi there, check the readme");
+        untitled.title = Some("Check the README".into());
+        assert_eq!(task_name(&untitled), "Check the README", "a title comes first");
+        untitled.title = None;
+        untitled.first_prompt = None;
+        assert_eq!(task_name(&untitled), "Untitled task", "nothing to name it by");
     }
 
     #[test]
