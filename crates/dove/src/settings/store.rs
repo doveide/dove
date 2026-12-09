@@ -87,6 +87,13 @@ pub fn project_file(root: &Path) -> PathBuf {
     root.join(".dove").join("settings.json")
 }
 
+/// Whether dove reads and writes the own settings of the project at
+/// `root`: not for a project on an SSH host, whose file is on the host
+/// (`dove-ssh:<alias>/…` resolves nowhere here) and can't be kept there yet.
+pub fn has_project_settings(root: &Path) -> bool {
+    !crate::remote::fs::is_ssh_path(root)
+}
+
 /// The user's settings file.
 pub fn user_file() -> PathBuf {
     super::settings_path()
@@ -110,7 +117,8 @@ fn with_project<R>(root: &Path, f: impl FnOnce(&Values, &Values) -> R) -> R {
     let cache = &mut *cache;
     let errors = &mut cache.project_errors;
     let values = cache.projects.entry(root.to_path_buf()).or_insert_with(|| {
-        read_object(&project_file(root)).unwrap_or_else(|why| {
+        let read = if has_project_settings(root) { read_object(&project_file(root)) } else { Ok(Values::new()) };
+        read.unwrap_or_else(|why| {
             errors.insert(root.to_path_buf(), why);
             Values::new()
         })
@@ -288,6 +296,9 @@ fn with_user_values(mut settings: Settings, user: Values) -> Settings {
 /// Write `setting` in the project at `root`'s file. A file that can't be
 /// read (a typo, a comment) is left as it is: writing would drop the rest.
 fn write_project(setting: &Setting, root: &Path, value: Option<Value>) -> Result<()> {
+    if !has_project_settings(root) {
+        anyhow::bail!("{} is on an SSH host: dove can't keep its own settings there yet", root.display());
+    }
     let path = project_file(root);
     let mut values = read_object(&path)
         .map_err(|why| anyhow::anyhow!("{} can't be read ({why}): fix it, then dove changes it again", path.display()))?;
@@ -561,5 +572,16 @@ mod tests {
         let written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(written, json!({"editor.tab_size": 8, "files.hide": ["dist"]}));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_project_on_an_ssh_host_has_no_settings_file_here() {
+        let root = Path::new("dove-ssh:box/home/me/proj");
+        assert!(!has_project_settings(root));
+        assert!(has_project_settings(&std::env::temp_dir()));
+        assert!(write_project(&TAB, root, Some(json!(2))).is_err());
+        assert!(!Path::new("dove-ssh:box").exists(), "no folder made where dove runs");
+        assert_eq!(with_project(root, |values, _| values.clone()), Values::new());
+        assert_eq!(project_error(root), None);
     }
 }

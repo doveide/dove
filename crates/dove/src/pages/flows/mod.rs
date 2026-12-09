@@ -431,10 +431,12 @@ impl FlowsPage {
                     .detail(if self.root(cx).is_some() { "in this project" } else { "" })
                     .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, false, window, cx))),
             );
-            items.push(
-                MenuItem::new("Use in every project")
-                    .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, true, window, cx))),
-            );
+            if entry.at.for_every_project() {
+                items.push(
+                    MenuItem::new("Use in every project")
+                        .on_select(call(&page, &entry, |page, entry, window, cx| page.use_for_new_tasks(&entry.at, true, window, cx))),
+                );
+            }
             items.push(MenuItem::separator());
             items.push(MenuItem::new("Duplicate").icon(IconName::Copy).on_select(call(&page, &entry, Self::duplicate)));
         }

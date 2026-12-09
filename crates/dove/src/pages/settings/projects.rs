@@ -199,6 +199,9 @@ fn changes_header(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         return header_row("No project is open", div().into_any_element(), &t);
     };
     let name = kit::project_name(&root);
+    if !store::has_project_settings(&root) {
+        return header_row(format!("{name} is on an SSH host"), div().into_any_element(), &t);
+    }
     let file = store::project_file(&root);
     let open = kit::link("open-project-settings", "Open .dove/settings.json", 12., &t, move |window, cx| {
         let file = file.clone();
@@ -245,6 +248,10 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
         return kit::plain_row("Open a project to see the settings it changes.", None, None, &t).into_any_element();
     };
     let name = kit::project_name(&root);
+    if !store::has_project_settings(&root) {
+        return kit::plain_row("dove can't keep this project's own settings on the host yet: every setting applies to it as to all projects.", None, None, &t)
+            .into_any_element();
+    }
     let values = store::project_values(&root);
     if values.is_empty() {
         return kit::plain_row(
@@ -290,7 +297,7 @@ fn project_changes(_: &RowCx, _: &mut Window, cx: &mut App) -> AnyElement {
 
 /// The note under the project's settings.
 pub fn saved_note(cx: &App) -> Option<String> {
-    let root = shown_root(cx)?;
+    let root = shown_root(cx).filter(|root| store::has_project_settings(root))?;
     let name = kit::project_name(&root);
     Some(format!("Saved in .dove/settings.json inside the project, so everyone working on {name} gets them."))
 }
