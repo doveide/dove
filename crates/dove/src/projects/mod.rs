@@ -544,10 +544,13 @@ impl ProjectShell {
             cx.subscribe(&store, |this, _, _: &AgentStoreEvent, cx| this.schedule_refresh(cx)),
             cx.observe(&builds, |this, _, cx| this.schedule_refresh(cx)),
             cx.observe(&tests, |this, _, cx| this.schedule_refresh(cx)),
-            // `PaneDeps` names the shown project of the window in front.
+            // `PaneDeps` names the shown project of the window in front, and
+            // its Settings › Layout is the one another window may have
+            // changed meanwhile.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.install_deps(cx);
+                    this.shown_workspace().clone().update(cx, |workspace, cx| workspace.follow_settings(cx));
                 }
             }),
             cx.on_app_quit(|this, cx| {

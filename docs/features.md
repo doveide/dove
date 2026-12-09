@@ -38,7 +38,8 @@ A reference of what dove does, block by block. The [README](../README.md) has th
   empty layout is restored empty. A block opened or a tab dropped there takes the centre.
   The docks follow the window: in a window smaller than the design's 1440 × 900 the sidebar,
   the agents panel and the bottom panel take their share of it (down to 200, 280 and 160 px)
-  instead of their design sizes; a dock you drag keeps its share of the window as it resizes.
+  instead of their design sizes; a dock you drag keeps its share of the window as it resizes
+  and after a restart.
   Narrower still, the sidebar and the agents panel become rails (see Narrow windows).
 - **Views** — each project has a code view (the layout above, saved per folder) and
   full-window views for the big tools: **Changes** (one page, below), **Flow** (the
