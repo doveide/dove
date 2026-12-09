@@ -42,12 +42,30 @@ pub struct LineVersion {
     pub added: Vec<String>,
 }
 
-/// The versions of line `line` (1-based) of `path`, newest first, at most
-/// `limit`.
+/// The versions of line `line` (1-based) of `path` as it is on disk,
+/// newest first, at most `limit`; none while the line is not committed.
 pub fn line_versions(root: &Path, path: &str, line: u32, limit: usize) -> Result<Vec<LineVersion>> {
+    let Some((id, line, path)) = committed_line(root, path, line)? else { return Ok(Vec::new()) };
     let (limit, range) = (format!("-{limit}"), format!("-L{line},{line}:{path}"));
     let format = sync::LOG_FORMAT.replace("--format=", "--format=%x01");
-    Ok(parse_line_log(&cli::git(root, &["log", &format, &limit, "--no-color", &range])?))
+    Ok(parse_line_log(&cli::git(root, &["log", &format, &limit, "--no-color", &range, &id])?))
+}
+
+/// Where line `line` (1-based) of `path` as it is on disk was last changed:
+/// that commit, the line's number there and the file's name then. Lines
+/// added or removed above it since move it from its place in the commit.
+/// `None` while the line itself is not committed.
+pub(crate) fn committed_line(root: &Path, path: &str, line: u32) -> Result<Option<(String, u32, String)>> {
+    let blame = cli::git(root, &["blame", "--porcelain", &format!("-L{line},{line}"), "--", path])?;
+    let mut header = blame.lines().next().unwrap_or_default().split_whitespace();
+    let (Some(id), Some(line)) = (header.next(), header.next().and_then(|line| line.parse().ok())) else {
+        anyhow::bail!("git blame said nothing of line {line} of {path}");
+    };
+    if id.bytes().all(|byte| byte == b'0') {
+        return Ok(None);
+    }
+    let file = blame.lines().find_map(|line| line.strip_prefix("filename ")).unwrap_or(path);
+    Ok(Some((id.to_owned(), line, file.to_owned())))
 }
 
 /// Read `git log -L` with each commit's header after a `\x01`.
@@ -139,6 +157,12 @@ mod tests {
         assert_eq!(versions[0].added, ["    let d = 150;"]);
         let head = git(&["rev-parse", "HEAD"]);
         assert_eq!(commit_stat(&root, head.trim()).unwrap(), Stat { files: 1, added: 1, removed: 1 });
+
+        // Lines not committed above it: the line is read where it is now.
+        std::fs::write(root.join("a.rs"), "// new\n// new\nfn a() {\n    let d = 150;\n}\n").unwrap();
+        let versions = line_versions(&root, "a.rs", 4, 10).unwrap();
+        assert_eq!(versions.iter().map(|v| v.commit.summary.as_str()).collect::<Vec<_>>(), ["Second", "First"]);
+        assert!(line_versions(&root, "a.rs", 1, 10).unwrap().is_empty(), "a line not committed has no history");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

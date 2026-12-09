@@ -541,10 +541,12 @@ pub fn file_log(root: &Path, path: &str, limit: usize) -> Result<Vec<CommitInfo>
     log_lines(&cli::git(root, &["log", LOG_FORMAT, &limit, "--follow", "--", path])?)
 }
 
-/// The commits that changed line `line` (1-based) of `path`, newest first.
+/// The commits that changed line `line` (1-based) of `path` as it is on
+/// disk, newest first; none while the line is not committed.
 pub fn line_log(root: &Path, path: &str, line: u32, limit: usize) -> Result<Vec<CommitInfo>> {
+    let Some((id, line, path)) = crate::history::committed_line(root, path, line)? else { return Ok(Vec::new()) };
     let (limit, range) = (format!("-{limit}"), format!("-L{line},{line}:{path}"));
-    log_lines(&cli::git(root, &["log", LOG_FORMAT, &limit, "-s", &range])?)
+    log_lines(&cli::git(root, &["log", LOG_FORMAT, &limit, "-s", &range, &id])?)
 }
 
 /// Commit `id`'s patch, as `git show` prints it.
