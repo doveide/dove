@@ -751,6 +751,78 @@ fn a_resumed_agent_brings_back_the_agent_it_had_started() {
     assert!(!lead.iter().any(|ctx| read(ctx, "from=\"Sub\"")), "Sub's result is none of the lead's");
 }
 
+/// Default team's lead had two workers and its reviewer hand in, then
+/// started a runner that waits; dove went away. Back on Resume, the run
+/// counts the agents that ended before: its worker node reads Done with both
+/// copies (not "Skipped: the lead did the work itself"), and the review
+/// that already ran isn't started again for the large change.
+#[test]
+fn a_resumed_run_counts_the_agents_that_ended_before_the_relaunch() {
+    let dir = scratch();
+    let project = dir.join("project");
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).current_dir(&project).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    // A change large enough for Default team to review by itself.
+    for n in 0..9 {
+        std::fs::write(project.join(format!("part{n}.c")), "x = 1;\n".repeat(61)).unwrap();
+    }
+    let script = |ctx: &Context| -> (Vec<Content>, StopReason) {
+        let back = user_texts(ctx).iter().any(|user| user.starts_with("dove closed while you were working"));
+        let done = results(ctx);
+        let read = |words: &str| user_texts(ctx).iter().any(|user| user.contains(words)) || done.iter().any(|(_, text, _)| text.contains(words));
+        let tasks = done.iter().filter(|(tool, _, _)| tool == "task").count();
+        match me(ctx).as_str() {
+            "W1" | "W2" => tool("yield", json!({ "result": "built my part" })),
+            "Rev" => tool("yield", json!({ "result": { "verdict": "approve", "summary": "fine", "issues": [] } })),
+            "Hang" if back => tool("yield", json!({ "result": "Hang went on" })),
+            "Hang" => tool("inbox", json!({ "wait_seconds": 60 })),
+            "Flock" if tasks == 0 => tool("task", json!({ "context": "", "tasks": [
+                { "agent": "worker", "task": "a", "name": "W1", "blocking": true },
+                { "agent": "worker", "task": "b", "name": "W2", "blocking": true },
+                { "agent": "reviewer", "task": "review it", "name": "Rev", "blocking": true },
+            ] })),
+            "Flock" if tasks == 1 => tool("task", json!({ "context": "", "tasks": [{ "agent": "runner", "task": "look", "name": "Hang" }] })),
+            "Flock" if read("Hang went on") => say("all done"),
+            _ => say("waiting"),
+        }
+    };
+    let mut first = Harness::start(dir.clone(), None, None, script);
+    first.until_idle();
+    first.prompt("go");
+    first.until("Hang waits", |event| {
+        matches!(event, Event::Subagents(list) if list.iter().any(|agent| &*agent.id == "Hang" && agent.activity.as_deref().is_some_and(|activity| activity.starts_with("inbox"))))
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let session = session_of(&first);
+    first.dir = std::env::temp_dir().join("dove-flow-nonexistent");
+    drop(first);
+
+    let mut second = Harness::start(dir, None, Some(session), script);
+    second.until("the reopened session", |event| matches!(event, Event::Status(status) if *status != Status::Starting));
+    second.send(Command::Resume);
+    second.until("the run's end", |event| matches!(event, Event::Flow(FlowEvent::RunFinished { .. })));
+    let flow: Vec<FlowEvent> = second.seen.iter().filter_map(|event| match event {
+        Event::Flow(event) => Some(event.clone()),
+        _ => None,
+    }).collect();
+    let worker: Vec<(dove_agent_model::NodeState, Option<String>)> = flow.iter().filter_map(|event| match event {
+        FlowEvent::Node { node, state, detail, .. } if &**node == "worker" => Some((state.clone(), detail.clone())),
+        _ => None,
+    }).collect();
+    assert_eq!(worker.last().map(|(state, _)| state), Some(&dove_agent_model::NodeState::Done), "{worker:?}");
+    let mut copies: Vec<&str> = flow.iter().filter_map(|event| match event {
+        FlowEvent::Copy { node, agent, state: dove_agent_model::NodeState::Done, .. } if &**node == "worker" => Some(&**agent),
+        _ => None,
+    }).collect();
+    // They handed in at once: in either order.
+    copies.sort_unstable();
+    assert_eq!(copies, ["W1", "W2"], "both workers of the run count");
+    let reviewer_skipped = flow.iter().any(|event| matches!(event, FlowEvent::Node { node, state: dove_agent_model::NodeState::Skipped, .. } if &**node == "reviewer"));
+    assert!(!reviewer_skipped, "the reviewer ran before the relaunch");
+    let reviews: Vec<String> = second.provider.requests.lock().unwrap().iter().map(me).filter(|name| !["Flock", "Hang", ""].contains(&name.as_str())).collect();
+    assert!(reviews.is_empty(), "nothing else started after the relaunch, no second review: {reviews:?}");
+}
+
 // ===== what dove's closing cut off, in a user's flow =====
 
 /// A flow file with exactly `nodes` and `wires`, valid as dove-flow judges
