@@ -50,7 +50,6 @@ use crate::{
     capture::CaptureTarget,
     desktop_dock::DesktopDock,
     driving::{DrivingIndicator, DrivingWindow},
-    workspace::Workspace,
 };
 
 /// The variable that turns the server on (`DOVE_AUTOMATION=1`).
@@ -148,7 +147,10 @@ pub fn start(window: &Window, cx: &mut App) {
         let endpoint = endpoint(std::process::id());
         eprintln!("dove: automation pipe {}", endpoint.path().display());
         let (jobs, queue) = smol::channel::unbounded::<Job>();
-        let capture = AgentStore::read_global(cx).capture_target().clone();
+        // The project windows' capture, pointed at the one a request drives
+        // before each `screenshot` (the agents' own capture follows the
+        // window that drew last).
+        let capture = CaptureTarget::new();
         let dock_capture = CaptureTarget::new();
         let driving_capture = CaptureTarget::new();
         let captures =
@@ -172,9 +174,7 @@ pub fn start(window: &Window, cx: &mut App) {
                     Work::Settle(target) => match target_window(target, main, cx) {
                         Ok(handle) => {
                             match target {
-                                // The workspace also points it at the window
-                                // as it draws.
-                                Target::Main => {
+                                Target::Main | Target::Project(_) => {
                                     let _ = with_window(handle, cx, |window, _| capture.set_window(window));
                                 },
                                 Target::Dock => {
@@ -205,8 +205,9 @@ pub fn start(window: &Window, cx: &mut App) {
     }
 }
 
-/// What `screenshot` reads: the main window, the dock's once a request for
-/// it pointed it there, and likewise the driving window last asked for.
+/// What `screenshot` reads: the project window last asked for, the dock's
+/// once a request for it pointed it there, and likewise the driving window
+/// last asked for.
 #[cfg(automation)]
 #[derive(Clone)]
 struct Captures {
@@ -215,15 +216,18 @@ struct Captures {
     driving: CaptureTarget,
 }
 
-/// The window `target` names: the main one, or the dock's or a driving
-/// window while open.
+/// The window `target` names: a project window (the one in front, else
+/// the one automation started with), or the dock's or a driving window
+/// while open.
 #[cfg(automation)]
 fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<AnyWindowHandle, String> {
     let driving = |which: DrivingWindow, cx: &mut AsyncApp, what: &str| {
         cx.update(|cx| DrivingIndicator::window(which, cx)).ok_or_else(|| format!("the {what} isn't showing"))
     };
     match target {
-        Target::Main => Ok(main),
+        Target::Main | Target::Project(_) => cx.update(|cx| {
+            project_window(target, crate::projects::front_window(cx), main, &crate::projects::project_windows(cx))
+        }),
         Target::Dock => cx
             .update(|cx| DesktopDock::window(cx))
             .ok_or_else(|| "the desktop dock isn't open (its Show setting is Off, or nothing made it show)".to_owned()),
@@ -232,6 +236,23 @@ fn target_window(target: Target, main: AnyWindowHandle, cx: &mut AsyncApp) -> Re
         Target::DriveOutline => driving(DrivingWindow::Outline, cx, "driven window's outline"),
         Target::DriveSteps => driving(DrivingWindow::Steps, cx, "driving step list"),
     }
+}
+
+/// The project window a request for `target` drives among `windows` (in
+/// the order they opened): for [`Target::Project`] the one at its place;
+/// otherwise the one in front (`front`), else `main` (the window automation
+/// started with) while open, else the first one.
+#[cfg(automation)]
+fn project_window<W: Copy + PartialEq>(target: Target, front: Option<W>, main: W, windows: &[W]) -> Result<W, String> {
+    if let Target::Project(n) = target {
+        return windows.get(n).copied().ok_or_else(|| match windows.len() {
+            0 => "no project window is open".to_owned(),
+            1 => format!("there is no project window {n}: one is open (0)"),
+            open => format!("there is no project window {n}: {open} are open (0 to {})", open - 1),
+        });
+    }
+    let open = |window: &W| windows.contains(window);
+    Ok(front.filter(open).or_else(|| open(&main).then_some(main)).or_else(|| windows.first().copied()).unwrap_or(main))
 }
 
 /// Where dove `pid` listens.
@@ -299,7 +320,7 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
             // `PrintWindow` waits for the UI thread to paint: capture here.
             Command::Screenshot { path } => {
                 let capture = match window {
-                    Target::Main => &captures.main,
+                    Target::Main | Target::Project(_) => &captures.main,
                     Target::Dock => &captures.dock,
                     _ => &captures.driving,
                 };
@@ -309,7 +330,9 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
             // this connection waits; others go on driving the window.
             #[cfg(frame_tap)]
             Command::Record { dir, fps, seconds, others } => match window {
-                Target::Main => {
+                target @ (Target::Main | Target::Project(_)) => {
+                    // The capture points at the window recorded.
+                    let _ = on_ui(jobs, Work::Settle(target));
                     let jobs = jobs.clone();
                     let refresh = others.then(|| {
                         let jobs = jobs.clone();
@@ -329,13 +352,13 @@ fn serve(file: &Stream, jobs: &smol::channel::Sender<Job>, captures: &Captures) 
                                 fps,
                                 seconds,
                                 move || {
-                                    let _ = on_ui(&jobs, Work::Settle(Target::Main));
+                                    let _ = on_ui(&jobs, Work::Settle(target));
                                 },
                                 refresh,
                             )
                         })
                 },
-                _ => Err("`record` records the main window (and with `others` the rest)".into()),
+                _ => Err("`record` records a project window (and with `others` the rest)".into()),
             },
             #[cfg(frame_tap)]
             Command::RecordStop => Ok(record::stop()),
@@ -694,6 +717,15 @@ fn percentiles(mut times: Vec<u32>) -> Value {
 /// The window, focus, panes, overlays and recent log, for `state`.
 #[cfg(automation)]
 fn state(window: &Window, cx: &App) -> Value {
+    let shown_workspace = crate::projects::window_workspace(window, cx)
+        .or_else(|| cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade()));
+    let (this, front) = (window.window_handle(), crate::projects::front_window(cx));
+    // The project windows, by the number a request's `window` names them.
+    let windows: Vec<Value> = crate::projects::shown_roots(cx)
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (handle, root))| json!({ "window": ix, "project": root, "front": Some(handle) == front, "this": handle == this }))
+        .collect();
     let viewport = window.viewport_size();
     let mouse = window.mouse_position();
     let panes: Vec<Value> = AgentStore::read_global(cx)
@@ -720,10 +752,11 @@ fn state(window: &Window, cx: &App) -> Value {
             // Outermost first: the focused element's key contexts.
             "contexts": window.context_stack().iter().map(|context| format!("{context:?}")).collect::<Vec<_>>(),
         },
-        // The shown view of the shown project: "code", "git", "flow",
-        // "profiler" or "orchestration" (crate::views).
-        "view": shown_workspace(cx).map(|workspace| workspace.read(cx).view().name()),
-        "workspace": shown_workspace(cx).map(|workspace| workspace.read(cx).automation_state(cx)),
+        // The shown view of the window's shown project: "code", "git",
+        // "flow", "profiler" or "orchestration" (crate::views).
+        "view": shown_workspace.as_ref().map(|workspace| workspace.read(cx).view().name()),
+        "workspace": shown_workspace.as_ref().map(|workspace| workspace.read(cx).automation_state(cx)),
+        "windows": windows,
         "panes": panes,
         // The confirmation card open over the window, if any (title,
         // detail, buttons with their bounds): answer it with `click` or `key`.
@@ -737,13 +770,6 @@ fn state(window: &Window, cx: &App) -> Value {
         "language_servers": crate::lsp::automation_state(cx),
         "log": log_lines(),
     })
-}
-
-/// The workspace the window shows (the panes' current one; it changes with
-/// the shown project), once there is one.
-#[cfg(automation)]
-fn shown_workspace(cx: &App) -> Option<Entity<Workspace>> {
-    cx.try_global::<crate::panes::PaneDeps>().and_then(|deps| deps.workspace.upgrade())
 }
 
 #[cfg(test)]
@@ -765,5 +791,20 @@ mod tests {
     #[test]
     fn a_black_capture_names_this_system() {
         assert_eq!(super::black_capture().contains("Windows"), cfg!(windows));
+    }
+
+    /// #299: every request goes to the same project window, the one in
+    /// front unless one is named by its number.
+    #[cfg(automation)]
+    #[test]
+    fn requests_go_to_the_project_window_in_front_or_the_one_named() {
+        // Windows 10 (automation started with it) and 20, 20 in front.
+        let windows = [10, 20];
+        assert_eq!(project_window(Target::Main, Some(20), 10, &windows), Ok(20), "the one in front, not the first");
+        assert_eq!(project_window(Target::Main, None, 10, &windows), Ok(10), "none in front: the first one");
+        assert_eq!(project_window(Target::Main, Some(30), 10, &[20]), Ok(20), "closed ones are skipped");
+        assert_eq!(project_window(Target::Project(0), Some(20), 10, &windows), Ok(10));
+        assert_eq!(project_window(Target::Project(1), None, 10, &windows), Ok(20));
+        assert_eq!(project_window(Target::Project(2), None, 10, &windows), Err("there is no project window 2: 2 are open (0 to 1)".to_owned()));
     }
 }

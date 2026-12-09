@@ -221,6 +221,33 @@ pub fn window_root(window: &Window, cx: &App) -> Option<PathBuf> {
     Some(shell.read(cx).current().project.read(cx).root().to_path_buf())
 }
 
+/// The workspace `window` shows (the empty window's with no project
+/// open); `None` for a window that is no project window.
+pub fn window_workspace(window: &Window, cx: &App) -> Option<Entity<Workspace>> {
+    Some(shell_of(window, cx)?.read(cx).shown_workspace().clone())
+}
+
+/// The project window in front: the one whose shown project `PaneDeps`
+/// names (the window last worked in, while dove is behind another app
+/// too).
+pub fn front_window(cx: &App) -> Option<AnyWindowHandle> {
+    let workspace = cx.try_global::<PaneDeps>()?.workspace.entity_id();
+    window_of(workspace, cx)
+}
+
+/// [`project_windows`], each with the folder of the project it shows
+/// (`None`: the empty window).
+pub fn shown_roots(cx: &App) -> Vec<(AnyWindowHandle, Option<PathBuf>)> {
+    let Some(shells) = cx.try_global::<Shells>() else {
+        return Vec::new();
+    };
+    shells
+        .0
+        .iter()
+        .filter_map(|(window, shell)| Some((*window, shell.upgrade()?.read(cx).set.active_root().map(Path::to_path_buf))))
+        .collect()
+}
+
 /// The folders of every window's open projects (Flock flow triggers run for
 /// these only).
 pub fn open_roots(cx: &App) -> Vec<PathBuf> {

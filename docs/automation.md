@@ -54,7 +54,10 @@ once, with `frames.json` saying when each sample was taken; it blocks its connec
 website's clips), `panic` (a panic in a UI task, as a bug
 would: dove writes its crash log and closes) and
 `quit`. Positions are logical pixels from the window's top left. Answers are
-`{"ok":true,…}` or `{"ok":false,"error":…}`, echoing a request's `id`. A request with
+`{"ok":true,…}` or `{"ok":false,"error":…}`, echoing a request's `id`. With several project
+windows open, every request (input, `state`, `screenshot`) goes to the one in front, the one
+last worked in; `"window":1` sends it to another project window by its number in `state`'s
+`windows` (in the order they opened, from 0, each with the project it shows). A request with
 `"window":"dock"` goes to the desktop dock's window instead (input, `screenshot`), while
 the dock is open.
 
