@@ -933,6 +933,7 @@ mod tests {
             parent: None,
             agent: Some(kind.into()),
             node: None,
+            isolated: false,
         }
     }
 

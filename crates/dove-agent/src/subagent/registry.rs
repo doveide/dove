@@ -233,6 +233,7 @@ impl Registry {
             parent: parent.cloned(),
             agent: Some(agent.into()),
             node: node.cloned(),
+            isolated: false,
         });
         (self.emit)(Event::Subagents(list.clone()));
         id
@@ -251,6 +252,7 @@ impl Registry {
         known.role = role.map(Into::into);
         known.model = model.map(model_id);
         known.activity = None;
+        known.isolated = false;
         known.parent = parent.cloned();
         known.agent = Some(agent.into());
         known.node = node.cloned();
@@ -321,6 +323,7 @@ fn restored(agent: SavedAgent) -> Subagent {
         parent: agent.parent.map(Into::into),
         agent: Some(agent.agent.into()),
         node: None,
+        isolated: agent.spec.as_deref().and_then(|spec| serde_json::from_str::<StartedAs>(spec).ok()).is_some_and(|how| how.isolated),
     }
 }
 
@@ -376,20 +379,20 @@ struct StartedAs {
     model: Option<String>,
     effort: Option<Effort>,
     output_schema: Option<Json>,
-    /// The item asked for a copy of the project of its own (a flow node
-    /// that gives its agents one does again by itself).
+    /// It got a copy of the project of its own: its item asked for one, or
+    /// its definition gives its agents one.
     isolated: bool,
     /// How its change goes back, as fixed when it started ([`MergeMode::name`]).
     merge: Option<String>,
 }
 
 impl StartedAs {
-    fn of(spec: &TaskSpec, merge: MergeMode) -> Self {
+    fn of(spec: &TaskSpec, def_isolated: bool, merge: MergeMode) -> Self {
         Self {
             model: spec.model.clone(),
             effort: spec.effort,
             output_schema: spec.output_schema.clone(),
-            isolated: spec.isolated,
+            isolated: spec.isolated || def_isolated,
             merge: Some(merge.name().to_owned()),
         }
     }
@@ -780,7 +783,7 @@ impl Spawner {
                             seat.revive_prompt_block(peers);
                         }
                         seat.record_start(&plan.def.name, plan.role.as_deref(), &spec.task);
-                        match serde_json::to_string(&StartedAs::of(&spec, self.merge_mode(&spec, plan))) {
+                        match serde_json::to_string(&StartedAs::of(&spec, plan.def.isolated, self.merge_mode(&spec, plan))) {
                             Ok(how) => seat.record_spec(&how),
                             Err(error) => log::warn!("flock: can't save how @{id} was started: {error}"),
                         }
@@ -1148,6 +1151,9 @@ impl Spawner {
         } else {
             None
         };
+        if isolation.is_some() {
+            self.registry.update(id, |subagent| subagent.isolated = true);
+        }
         let paths = isolation.as_ref().map(Isolation::map);
         // How its change goes back, fixed when it starts: with `review` its
         // edits wait in its copy for the user and are none of the lead's
@@ -1630,6 +1636,41 @@ mod tests {
     use core::prelude::v1::test;
 
     use super::*;
+
+    #[test]
+    fn a_restored_agent_remembers_its_own_copy() {
+        let saved = |spec: Option<String>| SavedAgent {
+            name: "Search".into(),
+            agent: "worker".into(),
+            role: None,
+            task: "t".into(),
+            status: "stopped".into(),
+            activity: None,
+            files: Vec::new(),
+            preamble: None,
+            peers: None,
+            parent: None,
+            spec,
+        };
+        let spec = TaskSpec {
+            name: None,
+            agent: None,
+            task: "t".into(),
+            role: None,
+            model: None,
+            effort: None,
+            output_schema: None,
+            resume: None,
+            isolated: false,
+            merge: None,
+        };
+        // A definition that gives its agents a copy counts, not only the item.
+        let how = serde_json::to_string(&StartedAs::of(&spec, true, MergeMode::Patch)).unwrap();
+        assert!(restored(saved(Some(how))).isolated);
+        let how = serde_json::to_string(&StartedAs::of(&spec, false, MergeMode::Patch)).unwrap();
+        assert!(!restored(saved(Some(how))).isolated);
+        assert!(!restored(saved(None)).isolated);
+    }
 
     #[test]
     fn names_and_prompts() {

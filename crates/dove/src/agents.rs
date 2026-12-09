@@ -3130,6 +3130,7 @@ pub(crate) mod tests {
             parent: None,
             agent: None,
             node: None,
+            isolated: false,
         }
     }
 
@@ -3891,6 +3892,7 @@ pub(crate) mod tests {
             parent: None,
             agent: None,
             node: None,
+            isolated: false,
         };
         apply(&mut lead, vec![Event::Subagents(vec![agent(Status::Working)])]);
         let (start, end) = lead.subagent_span("Csv").expect("known");

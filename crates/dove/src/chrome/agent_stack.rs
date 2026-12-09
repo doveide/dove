@@ -971,6 +971,7 @@ mod tests {
             parent: None,
             agent: agent.map(Into::into),
             node: None,
+            isolated: false,
         }
     }
 

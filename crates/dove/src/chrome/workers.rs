@@ -299,6 +299,7 @@ mod tests {
             activity: activity.map(str::to_owned),
             parent: parent.map(Arc::from),
             node: None,
+            isolated: false,
         }
     }
 
