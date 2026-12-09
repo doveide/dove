@@ -268,15 +268,13 @@ struct Saved {
     chats: std::collections::HashMap<String, SavedChat>,
 }
 
-/// A task's chat as the layout keeps it: where it ran and its permission.
+/// A task's chat as the layout keeps it: where it ran. (Its permission is
+/// the chat's own: reopened, it goes on with the one it ran on.)
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct SavedChat {
     /// The folder it ran in: the project's, or its own task worktree's.
     #[serde(default)]
     folder: Option<PathBuf>,
-    /// It ran on Always allow; it comes back on Ask otherwise.
-    #[serde(default)]
-    always_allow: bool,
 }
 
 /// Where to reopen a saved task: the folder it ran in, while that folder
@@ -290,12 +288,6 @@ fn restore_folder(folder: Option<&std::path::Path>, root: &std::path::Path, tree
         None => Some(root.to_path_buf()),
         Some(folder) => (tasks::belongs(Some(root), Some(trees), folder) && folder.is_dir()).then(|| folder.to_path_buf()),
     }
-}
-
-/// The permission a reopened task goes on with: the one saved for it, else
-/// Ask.
-fn restored_permission(chat: Option<&SavedChat>) -> tasks::Permission {
-    if chat.is_some_and(|chat| chat.always_allow) { tasks::Permission::AlwaysAllow } else { tasks::Permission::Ask }
 }
 
 pub struct AgentsPanel {
@@ -391,9 +383,7 @@ impl AgentsPanel {
                 Some(open) => open,
                 None => {
                     let Some(folder) = restore_folder(chat.and_then(|chat| chat.folder.as_deref()), &root, &trees) else { continue };
-                    let session = store.update(cx, |store, cx| store.start_restored(&info, folder, Some(id.clone()), cx));
-                    tasks::set_permission(&session, restored_permission(chat), cx);
-                    session
+                    store.update(cx, |store, cx| store.start_restored(&info, folder, Some(id.clone()), cx))
                 }
             };
             if saved.shown.as_deref() == Some(&*id) {
@@ -503,9 +493,8 @@ impl AgentsPanel {
             if !tasks::belongs(Some(&root), Some(&trees), s.cwd()) {
                 continue;
             }
-            let always_allow = tasks::permission(session, cx) == tasks::Permission::AlwaysAllow;
             saved.tasks.push(id.to_string());
-            saved.chats.insert(id.to_string(), SavedChat { folder: Some(s.cwd().to_path_buf()), always_allow });
+            saved.chats.insert(id.to_string(), SavedChat { folder: Some(s.cwd().to_path_buf()) });
         }
         saved.shown = self
             .task
@@ -878,8 +867,7 @@ pub(crate) fn register(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Saved, SavedChat, restore_folder, restored_permission};
-    use crate::tasks::Permission;
+    use super::{Saved, SavedChat, restore_folder};
 
     #[test]
     fn a_restored_task_goes_on_in_the_folder_it_ran_in() {
@@ -899,19 +887,12 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_task_keeps_its_permission_and_else_asks() {
-        let always = SavedChat { folder: None, always_allow: true };
-        assert_eq!(restored_permission(Some(&always)), Permission::AlwaysAllow);
-        assert_eq!(restored_permission(Some(&SavedChat::default())), Permission::Ask);
-        assert_eq!(restored_permission(None), Permission::Ask, "nothing saved: Ask, not the default");
-    }
-
-    #[test]
     fn a_layout_saved_before_folders_were_kept_still_reads() {
         let saved: Saved = serde_json::from_str(r#"{"tasks":["a","b"],"shown":"b"}"#).unwrap();
         assert_eq!(saved.tasks, ["a", "b"]);
         assert!(saved.chats.is_empty());
+        // A layout from when it kept the permission too: the chat keeps it now.
         let saved: Saved = serde_json::from_str(r#"{"tasks":["a"],"chats":{"a":{"folder":"/w/task-x","always_allow":true}}}"#).unwrap();
-        assert_eq!(saved.chats["a"], SavedChat { folder: Some("/w/task-x".into()), always_allow: true });
+        assert_eq!(saved.chats["a"], SavedChat { folder: Some("/w/task-x".into()) });
     }
 }

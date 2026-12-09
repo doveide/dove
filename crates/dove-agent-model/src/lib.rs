@@ -562,7 +562,8 @@ pub enum Command {
     /// How the session's agents ask before acting, for this session only
     /// (`approvals.mode`'s names: `ask`, `write`, `yolo`); `None` follows
     /// the config again. Every agent of the session decides by it from its
-    /// next call.
+    /// next call, and the session keeps it: resumed, it runs on it again
+    /// ([`Event::ApprovalMode`]).
     SetApprovalMode { mode: Option<Arc<str>> },
     /// The user answers a Flock agent's question to the lead (an
     /// `ask_agent`, `question` being its `AgentMessage` id), as the lead;
@@ -681,6 +682,10 @@ pub enum Event {
     /// exists: at start for a resumed session, else when the first message
     /// is saved. What `StartOptions::resume` and `worker_transcript` take.
     SessionId(Arc<str>),
+    /// A resumed session's own approval mode (`yolo`, `write`, `ask`), as
+    /// it was kept with it, sent at start: the session already runs on it.
+    /// `None`: it kept none and follows the config.
+    ApprovalMode(Option<Arc<str>>),
     /// When items of a resumed session's replayed transcript happened
     /// (their ids, Unix ms), sent after them: their ages
     /// read from then, not from the replay.
