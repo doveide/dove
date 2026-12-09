@@ -92,6 +92,13 @@ CREATE TABLE IF NOT EXISTS flow_runs (
 );
 CREATE INDEX IF NOT EXISTS flow_runs_session ON flow_runs(session_id, started_at);
 
+-- The project's tree (a git tree id) a built-in run's change is measured
+-- from; a resume takes it up.
+CREATE TABLE IF NOT EXISTS flow_run_bases (
+    run_id TEXT PRIMARY KEY REFERENCES flow_runs(run_id) ON DELETE CASCADE,
+    tree   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS usage_asides (
     session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
     label      TEXT NOT NULL,
@@ -175,6 +182,8 @@ pub struct SavedRun {
     pub cost_usd: f64,
     /// When it began (ms since the epoch).
     pub started_at: i64,
+    /// The project's tree its change is measured from (the built-in flow's).
+    pub base: Option<String>,
 }
 
 /// The session database. `Send + Sync`: one store is shared by the UI,
@@ -664,6 +673,12 @@ impl SessionStore {
         Ok(())
     }
 
+    /// The project's tree (a git tree id) `run`'s change is measured from.
+    pub fn flow_run_base(&self, run: &str, tree: &str) -> anyhow::Result<()> {
+        self.db().execute("INSERT OR REPLACE INTO flow_run_bases (run_id, tree) VALUES (?1, ?2)", params![run, tree])?;
+        Ok(())
+    }
+
     /// What `run` has cost so far, while it runs: kept as it is spent, so a
     /// run dove's closing cuts off still counts what it spent. A finished
     /// run's cost (its end's) stays.
@@ -690,8 +705,9 @@ impl SessionStore {
         Ok(self
             .db()
             .query_row(
-                "SELECT run_id, nodes, outcome, COALESCE(finished_at - started_at, 0), cost_usd, started_at FROM flow_runs
-                 WHERE session_id = ?1 ORDER BY started_at DESC, run_id DESC LIMIT 1",
+                "SELECT r.run_id, r.nodes, r.outcome, COALESCE(r.finished_at - r.started_at, 0), r.cost_usd, r.started_at, b.tree
+                 FROM flow_runs r LEFT JOIN flow_run_bases b ON b.run_id = r.run_id
+                 WHERE r.session_id = ?1 ORDER BY r.started_at DESC, r.run_id DESC LIMIT 1",
                 [session],
                 |row| {
                     Ok(SavedRun {
@@ -701,6 +717,7 @@ impl SessionStore {
                         duration_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
                         cost_usd: row.get(4)?,
                         started_at: row.get(5)?,
+                        base: row.get(6)?,
                     })
                 },
             )
@@ -1476,8 +1493,14 @@ mod tests {
             duration_ms,
             cost_usd,
             started_at: 30,
+            base: None,
         };
         assert_eq!(store.last_flow_run(&s).unwrap(), Some(saved("run-2", "{}", None, 0, 0.)));
+        // The tree its change is measured from comes back with it.
+        store.flow_run_base("run-2", "4b825dc642cb6eb9a060e54bf8d69288fbee4904").unwrap();
+        let base = store.last_flow_run(&s).unwrap().and_then(|run| run.base);
+        assert_eq!(base.as_deref(), Some("4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
+        let saved = |run: &str, nodes: &str, outcome: Option<&str>, duration_ms: u64, cost_usd: f64| SavedRun { base: base.clone(), ..saved(run, nodes, outcome, duration_ms, cost_usd) };
         assert_eq!(store.last_flow_run(&fork).unwrap(), None);
         // A stopped run reads back stopped, with how long it ran.
         store.flow_run_nodes("run-2", r#"{"lead":{"Failed":"Aborted."}}"#).unwrap();

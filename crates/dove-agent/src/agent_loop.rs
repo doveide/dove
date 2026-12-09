@@ -1379,11 +1379,16 @@ impl Agent {
         }
         let Some(run) = self.flow_run.clone() else { return };
         let Some(agent) = run.unused_reviewer() else { return };
-        let change = policy::Change::of_tree(&self.cwd);
+        let change = run.change();
         let spawner = self.spawner();
         let (Some(change), Some(spawner)) = (change.as_ref().filter(|change| policy::reviews_on_its_own(change, self.review_asked)), spawner)
         else {
-            run.note_unreviewed(policy::not_reviewed(&agent, change.as_ref()));
+            // Said once a run in the chat, quietly; the node keeps why.
+            if run.note_unreviewed(policy::not_reviewed(&agent, change.as_ref()))
+                && let Some(note) = policy::unreviewed_notice(change.as_ref())
+            {
+                self.notice(NoticeLevel::Info, note);
+            }
             return;
         };
         let spec = TaskSpec {
@@ -1402,7 +1407,7 @@ impl Agent {
         let started = spawner.spawn_batch("dove-review", "", vec![spec]);
         if let Some(error) = started.into_iter().find_map(|started| started.error) {
             self.notice(NoticeLevel::Warning, format!("Default team's reviewer could not start: {error}"));
-            run.note_unreviewed(format!("Nothing reviewed the lead's work: the {agent} could not start: {error}"));
+            let _ = run.note_unreviewed(format!("Nothing reviewed the lead's work: the {agent} could not start: {error}"));
         }
     }
 
@@ -1651,6 +1656,9 @@ impl Agent {
         if let Some(cut) = cut.as_ref().filter(|cut| cut.cost_usd > 0.) {
             run.charge(None, cut.cost_usd);
         }
+        // What the run changes is measured from the tree it (or the run it
+        // takes up) began with.
+        run.measure_from(cut.as_ref().and_then(|cut| cut.base.clone()));
         self.flow_run = Some(run.clone());
         if let Some(flock) = &self.flock {
             flock.set_flow_run(Some(run.id.clone()));
