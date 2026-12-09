@@ -136,10 +136,10 @@ pub fn render_today(popups: WeakEntity<ShellPopups>, cx: &mut App) -> AnyElement
         .into_any_element()
 }
 
-/// What a task's agents cost: (role, name, model, cost). The lead's own
-/// share is what the task cost less what its agents did.
+/// What a task's agents cost: (role, name, model, cost). The lead's line
+/// is its own spend; each agent reports its own.
 pub fn by_agent(session: &AgentSession, cx: &App) -> Vec<(Option<Role>, String, String, f64)> {
-    let total = session.usage().cost_usd.unwrap_or(0.);
+    let lead = session.usage().cost_usd.unwrap_or(0.);
     let agents = session.subagents();
     let model_name = |id: Option<&str>| -> String {
         let Some(id) = id else { return String::new() };
@@ -154,8 +154,7 @@ pub fn by_agent(session: &AgentSession, cx: &App) -> Vec<(Option<Role>, String, 
             (Some(crate::tasks::agent_role(agent)), agent.name.clone(), model_name(agent.model.as_deref()), agent.usage.cost_usd.unwrap_or(0.))
         })
         .collect();
-    let theirs: f64 = lines.iter().map(|(.., cost)| cost).sum();
-    lines.insert(0, (None, "Lead".into(), model_name(session.models().0.as_deref()), (total - theirs).max(0.)));
+    lines.insert(0, (None, "Lead".into(), model_name(session.models().0.as_deref()), lead));
     lines
 }
 
@@ -195,7 +194,7 @@ pub fn task_cost_chip(session: &Entity<AgentSession>, text: String, t: &Tokens, 
     if !shown {
         return (chip, None);
     }
-    let card = task_cost_card(session.read(cx), super::limit_of(session.entity_id(), cx), t, cx);
+    let card = task_cost_card(session.read(cx), super::limit_of(session, cx), t, cx);
     let close = open.clone();
     // Over the plan's 1 px border on either side, so its edges are the
     // plan's; painted over what follows.
@@ -226,7 +225,7 @@ pub fn task_cost_chip(session: &Entity<AgentSession>, text: String, t: &Tokens, 
 
 fn task_cost_card(session: &AgentSession, limit: Option<f64>, t: &Tokens, cx: &App) -> AnyElement {
     let title = crate::tasks::title(session);
-    let total = session.usage().cost_usd.unwrap_or(0.);
+    let total = super::live_cost(session);
     let rows = by_agent(session, cx).into_iter().enumerate().map(|(ix, (role, name, model, cost))| {
         let icon = match role {
             Some(role) => role_icon(role, 15., t).into_any_element(),

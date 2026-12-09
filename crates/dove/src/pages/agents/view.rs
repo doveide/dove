@@ -132,14 +132,18 @@ impl AgentsPage {
                 models.iter().find(|info| info.provider.as_deref().is_some_and(crate::ai::is_local_provider)).map(|info| info.id.clone())
             })
             .or_else(|| tasks::model_choices(cx).into_iter().find(|choice| crate::ai::is_local_provider(&choice.provider)).map(|choice| choice.id));
-        let over_task = held.iter().find_map(|session| {
-            let id = session.entity_id();
-            crate::spending::limit_of(id, cx).filter(|_| crate::spending::task_over(id, session.read(cx).usage().cost_usd, cx))
-        });
-        let (title, ends) = match (crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)), over_task) {
-            (Some(limit), _) => (format!("You've reached today's {} limit", board::dollars(limit)), "the day ends"),
-            (None, Some(limit)) => (format!("A task reached its {} limit", board::dollars(limit)), "you let it go on"),
-            (None, None) => ("You've reached a provider's budget for this month".to_string(), "the month ends"),
+        let over_task = held.iter().find_map(|session| crate::spending::limit_of(session, cx).filter(|_| crate::spending::task_over(session, cx)));
+        // A provider's own budget: named, and "Raise the budget" opens it.
+        let provider: Option<std::sync::Arc<str>> =
+            over_task.is_none().then(|| crate::ai::budget::providers_over(cx).into_iter().next()).flatten().map(Into::into);
+        let (title, ends, set_in) = match (crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)), over_task, &provider) {
+            (Some(limit), ..) => (format!("You've reached today's {} limit", board::dollars(limit)), "the day ends", "Settings › Spending".to_string()),
+            (None, Some(limit), _) => (format!("A task reached its {} limit", board::dollars(limit)), "you let it go on", "Settings › Spending".to_string()),
+            (None, None, Some(provider)) => {
+                let name = crate::ai::ui::name_of(&crate::ai::ui::provider_names(), provider);
+                (format!("You've reached {name}'s budget for this month"), "the month ends", format!("Settings › AI and models, in {name}'s ⋯ menu"))
+            }
+            (None, None, None) => ("You've reached a provider's budget for this month".to_string(), "the month ends", "Settings › AI and models".to_string()),
         };
         // Today's limit: sheet 151912's banner, with the tasks it paused.
         if let Some(limit) = crate::spending::daily_limit(cx).filter(|_| crate::spending::daily_reached(cx)) {
@@ -171,13 +175,15 @@ impl AgentsPage {
                             div()
                                 .text_size(px(12.))
                                 .text_color(t.text_secondary)
-                                .child(format!("You set it in Settings › Spending. Agents are paused until you raise it, switch to a local model, or {ends}.")),
+                                .child(format!("You set it in {set_in}. Agents are paused until you raise it, switch to a local model, or {ends}.")),
                         ),
                 )
                 .child(div().flex_1())
-                .child(Btn::new("raise-budget", if crate::spending::daily_reached(cx) { "Raise for today" } else { "Raise the budget" }).primary().on_click(|_, window, cx| {
+                .child(Btn::new("raise-budget", if crate::spending::daily_reached(cx) { "Raise for today" } else { "Raise the budget" }).primary().on_click(move |_, window, cx| {
                     if crate::spending::daily_reached(cx) {
                         crate::spending::raise_for_today(cx);
+                    } else if let Some(provider) = provider.clone() {
+                        crate::ai::dialog::open(crate::ai::dialog::Dialog::budget(provider), window, cx);
                     } else {
                         crate::spending::page::open(window, cx);
                     }

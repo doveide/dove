@@ -2240,6 +2240,19 @@ impl Member {
         }
     }
 
+    /// What one of its replies that is no entry of its transcript cost (a
+    /// retried attempt, a reply a guard dropped), kept for its lead's task
+    /// where Settings › Spending reads it.
+    pub fn record_aside(&self, message: &dove_llm::AssistantMessage) {
+        let kept = self.with_run(|run| match &*run.store {
+            Store::Sessions(sessions) => sessions.record_aside(Some(&run.session), "aside", message),
+            Store::Memory(_) => Ok(()),
+        });
+        if let Err(error) = kept {
+            log::warn!("flock: can't keep what @{}'s reply cost: {error}", self.name);
+        }
+    }
+
     /// The names this run's agents have used (live or not).
     pub fn saved_names(&self) -> Vec<String> {
         self.with_run(|run| run.store.saved_agents(&run.session)).unwrap_or_default().into_iter().map(|agent| agent.name).collect()

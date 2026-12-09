@@ -42,11 +42,23 @@ pub fn provider_spend(provider: &str, cx: &App) -> f64 {
 /// Whether today's spend reached the daily limit, or a provider's spend
 /// this month its own budget.
 pub fn budget_reached(cx: &App) -> bool {
-    if crate::spending::daily_reached(cx) {
-        return true;
-    }
+    crate::spending::daily_reached(cx) || !providers_over(cx).is_empty()
+}
+
+/// The providers whose spend this month reached their own budget.
+pub fn providers_over(cx: &App) -> Vec<String> {
     let own: serde_json::Map<String, serde_json::Value> = store::get(ids::PROVIDER_BUDGETS, None);
-    own.iter().any(|(provider, budget)| budget.as_f64().is_some_and(|budget| budget > 0. && provider_spend(provider, cx) >= budget))
+    over_budget(&own, |provider| provider_spend(provider, cx))
+}
+
+/// The providers of `budgets` (id → dollars; 0: none) that `spent` (by
+/// provider) reached.
+fn over_budget(budgets: &serde_json::Map<String, serde_json::Value>, spent: impl Fn(&str) -> f64) -> Vec<String> {
+    budgets
+        .iter()
+        .filter(|(provider, budget)| budget.as_f64().is_some_and(|budget| budget > 0. && spent(provider) >= budget))
+        .map(|(provider, _)| provider.clone())
+        .collect()
 }
 
 /// Read what was spent again, off the UI thread.
@@ -88,5 +100,18 @@ mod tests {
         assert_eq!(money(nothing), "0");
         assert_eq!(money(12.4), "12.40");
         assert_eq!(money(50.), "50");
+    }
+
+    /// One provider's budget reached holds only that provider.
+    #[test]
+    fn a_provider_budget_is_its_own() {
+        let budgets = serde_json::json!({"openrouter": 5.0, "anthropic": 50.0, "openai": 0.0});
+        let budgets = budgets.as_object().unwrap();
+        let spent = |provider: &str| match provider {
+            "openrouter" => 5.,
+            "anthropic" => 12.,
+            _ => 99.,
+        };
+        assert_eq!(over_budget(budgets, spent), ["openrouter"], "OpenAI has no budget (0)");
     }
 }
