@@ -852,6 +852,21 @@ impl RunPage {
             )
             .child(
                 div()
+                    .id("output-copy")
+                    .control(accesskit::Role::Button, "Copy the output", t)
+                    .text_size(px(12.))
+                    .text_color(t.text_secondary)
+                    .cursor_pointer()
+                    .child("Copy")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        // The lines shown, whole: a row cuts a long one at the pane's width.
+                        let lines = this.shown_log(cx);
+                        let text = copy_text(this.visible_lines(lines, cx).into_iter().map(|ix| &lines[ix]));
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    })),
+            )
+            .child(
+                div()
                     .id("output-clear")
                     .control(accesskit::Role::Button, "Clear", t)
                     .text_size(px(12.))
@@ -923,10 +938,24 @@ impl RunPage {
     }
 
     /// Open a file a line or a list names: in the page's editor while
-    /// debugging, else in the code view.
+    /// debugging, else in the code view. One not where the path says is
+    /// looked for in the project on the background executor.
     pub(crate) fn open_place(&mut self, path: PathBuf, line: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let path = if path.is_relative() { self.root(cx).join(path) } else { path };
-        let path = if path.exists() { path } else { find_by_name(&self.root(cx), &path).unwrap_or(path) };
+        let root = self.root(cx);
+        let path = if path.is_relative() { root.join(path) } else { path };
+        if path.exists() {
+            self.open_found(path, line, window, cx);
+            return;
+        }
+        let found = cx.background_executor().spawn(async move { find_by_name(&root, &path).unwrap_or(path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let path = found.await;
+            let _ = this.update_in(cx, |this, window, cx| this.open_found(path, line, window, cx));
+        })
+        .detach();
+    }
+
+    fn open_found(&mut self, path: PathBuf, line: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.show_editor(cx) {
             self.open_file(path, line, 1, window, cx);
         } else {
@@ -1598,6 +1627,29 @@ fn find_by_name(root: &std::path::Path, path: &std::path::Path) -> Option<PathBu
         })
 }
 
+/// Output lines as text to copy: a record with its time, level and target
+/// before its message, plain output as it came; each line whole.
+fn copy_text<'a>(lines: impl Iterator<Item = &'a LogLine>) -> String {
+    let mut text = String::new();
+    for line in lines {
+        if line.level.is_some() || line.target.is_some() {
+            text.push_str(&line.time);
+            text.push(' ');
+            if let Some(level) = line.level {
+                text.push_str(level.label());
+                text.push(' ');
+            }
+            if let Some(target) = &line.target {
+                text.push_str(target);
+                text.push(' ');
+            }
+        }
+        text.push_str(&line.message);
+        text.push('\n');
+    }
+    text
+}
+
 /// The file a split puts beside the one in front (`active` of `count`):
 /// the one opened before it, or after it when it is the first; `None`
 /// with fewer than two.
@@ -1646,5 +1698,13 @@ mod tests {
         assert_eq!(split_partner(3, 2), Some(1));
         assert_eq!(split_partner(3, 0), Some(1));
         assert_eq!(split_partner(2, 5), None);
+    }
+
+    #[test]
+    fn copied_output_keeps_each_line_whole() {
+        let long = format!("{{\"data\": \"{}\"}}", "x".repeat(5000));
+        let lines = [super::super::log::parse(&long, "12:00:00.000", false), super::super::log::parse("done", "12:00:01.000", false)];
+        let text = copy_text(lines.iter());
+        assert_eq!(text, format!("{long}\ndone\n"));
     }
 }
