@@ -255,7 +255,9 @@ impl TabGroupRenderer for DoveTabs {
                     .unwrap_or_else(|| SharedString::new_static(panel.panel_name(cx)));
                 frame.child(
                     canvas(
-                        move |bounds, _, cx| crate::agents::AgentStore::read_global(cx).record_pane(node, &title, bounds),
+                        move |bounds, window, cx| {
+                            crate::agents::AgentStore::read_global(cx).record_pane(window.window_handle().window_id(), node, &title, bounds)
+                        },
                         |_, _, _, _| {},
                     )
                     .absolute()

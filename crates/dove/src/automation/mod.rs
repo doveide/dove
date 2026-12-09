@@ -175,13 +175,13 @@ pub fn start(window: &Window, cx: &mut App) {
                         Ok(handle) => {
                             match target {
                                 Target::Main | Target::Project(_) => {
-                                    let _ = with_window(handle, cx, |window, _| capture.set_window(window));
+                                    let _ = with_window(handle, cx, |window, _| capture.set_window(window, None, true));
                                 },
                                 Target::Dock => {
-                                    let _ = with_window(handle, cx, |window, _| dock_capture.set_window(window));
+                                    let _ = with_window(handle, cx, |window, _| dock_capture.set_window(window, None, true));
                                 },
                                 _ => {
-                                    let _ = with_window(handle, cx, |window, _| driving_capture.set_window(window));
+                                    let _ = with_window(handle, cx, |window, _| driving_capture.set_window(window, None, true));
                                 },
                             }
                             Ok(json!({ "settled": settle(handle, cx).await }))
@@ -730,7 +730,7 @@ fn state(window: &Window, cx: &App) -> Value {
     let mouse = window.mouse_position();
     let panes: Vec<Value> = AgentStore::read_global(cx)
         .capture_target()
-        .panes()
+        .panes(window.window_handle().window_id())
         .into_iter()
         .map(|(title, bounds)| {
             let mut pane = bounds_json(bounds);
