@@ -29,10 +29,25 @@ pub enum Tool {
 }
 
 /// The Windows SDK 10.0.26100.1 installer of the Windows Performance
-/// Toolkit's command-line tools (xperf, wpr) for x64, and its SHA-256.
-const XPERF_MSI: &str = "https://download.microsoft.com/download/2/6/f/26f7aa55-ef6f-4882-b19b-a1be0e7328fe/\
-    KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/WPTx64%20(OnecoreUAP)-x64_en-us.msi";
-const XPERF_MSI_SHA256: &str = "5846e4745e4c2a229fdc63f6b8828f197f233efcbc9eb04b08972e7250df2690";
+/// Toolkit's command-line tools (xperf, wpr) for this machine's
+/// architecture, x64 or arm64, and its SHA-256.
+const XPERF_MSI: Option<(&str, &str)> = if cfg!(all(windows, target_arch = "x86_64")) {
+    Some((
+        "https://download.microsoft.com/download/2/6/f/26f7aa55-ef6f-4882-b19b-a1be0e7328fe/\
+        KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/WPTx64%20(OnecoreUAP)-x64_en-us.msi",
+        "5846e4745e4c2a229fdc63f6b8828f197f233efcbc9eb04b08972e7250df2690",
+    ))
+} else if cfg!(all(windows, target_arch = "aarch64")) {
+    Some((
+        "https://download.microsoft.com/download/2/6/f/26f7aa55-ef6f-4882-b19b-a1be0e7328fe/\
+        KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/WPTarm64%20(OnecoreUAP)-arm64_en-us.msi",
+        "fa336fed599e10bace178402e5f985c5c668b0d42ca66e3b16f73b147cf2ddd8",
+    ))
+} else {
+    None
+};
+/// Why dove can't install xperf here.
+const XPERF_UNSUPPORTED: &str = "dove installs xperf on x64 and arm64 Windows only";
 
 impl Tool {
     pub fn name(self) -> &'static str {
@@ -104,8 +119,10 @@ impl Tool {
                 .map(|_| "Install dotnet-trace as a .NET tool".into())
                 .ok_or_else(|| "dotnet-trace needs the .NET SDK to install".into()),
             Tool::Go => Err("Install Go from https://go.dev/dl/".into()),
-            Tool::Xperf if cfg!(all(windows, target_arch = "x86_64")) => Ok("Download xperf from Microsoft's Windows SDK".into()),
-            Tool::Xperf => Err("dove installs xperf on x64 Windows only".into()),
+            Tool::Xperf => match XPERF_MSI {
+                Some(_) => Ok("Download xperf from Microsoft's Windows SDK".into()),
+                None => Err(XPERF_UNSUPPORTED.into()),
+            },
         }
     }
 }
@@ -280,15 +297,13 @@ fn download_verified(
 /// [`crate::etw::own_xperf_dir`]: an administrative install of the MSI,
 /// which copies its files without installing anything.
 fn install_xperf(progress: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(), String> {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
-        return Err("dove installs xperf on x64 Windows only".into());
-    }
+    let (url, sha256) = XPERF_MSI.ok_or(XPERF_UNSUPPORTED)?;
     let dir = crate::etw::own_xperf_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|err| format!("Creating {}: {err}", dir.display()))?;
     // Outside `dir`: msiexec copies the package into the folder it unpacks to.
     let msi = tools_dir().join("xperf-download.msi");
-    download_verified(&agent(), XPERF_MSI, XPERF_MSI_SHA256, &msi, "xperf", progress, cancel)?;
+    download_verified(&agent(), url, sha256, &msi, "xperf", progress, cancel)?;
 
     progress(Progress::Line("Unpacking the Windows Performance Toolkit".into()));
     let mut command = Command::new("msiexec");
