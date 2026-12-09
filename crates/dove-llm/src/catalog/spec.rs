@@ -855,6 +855,16 @@ mod tests {
     }
 
     #[test]
+    fn venice_offers_the_priced_opus_4_5_without_the_legacy_alias() {
+        let models = provider("venice").unwrap().chat_models();
+        let mut opus = models.iter().filter(|model| &*model.name == "Claude Opus 4.5");
+        let model = opus.next().expect("Venice offers Claude Opus 4.5");
+        assert_eq!(&*model.id, "claude-opus-4-5");
+        assert!(model.pricing.input > 0. && model.pricing.output > 0.);
+        assert!(opus.next().is_none());
+    }
+
+    #[test]
     fn web_search_keys_are_stored_for_later() {
         for id in ["tavily", "kagi", "exa", "parallel"] {
             let spec = provider(id).unwrap();
