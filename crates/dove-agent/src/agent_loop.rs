@@ -2728,7 +2728,7 @@ impl Agent {
     /// One assistant message: compaction when due, the request, retries,
     /// overflow compaction, credential refresh.
     fn step(&mut self) -> Step {
-        let (mut attempt, mut overflowed, mut reauthed, mut loops) = (0, false, false, 0);
+        let (mut attempt, mut overflowed, mut reauthed, mut loops, mut resumed) = (0, false, false, 0, 0);
         loop {
             if self.abort.is_aborted() {
                 return Step::Aborted;
@@ -2758,7 +2758,7 @@ impl Agent {
             let mark = Instant::now();
             let auth = match self.auth(&model) {
                 Ok(auth) => auth,
-                Err(error) => match self.pause(&model, ErrorClass::Auth, &error, None) {
+                Err(error) => match self.pause(&model, ErrorClass::Auth, &error, None, true) {
                     Some(pausing::Paused::Again) => continue,
                     _ => return self.fail(error),
                 },
@@ -2939,12 +2939,25 @@ impl Agent {
                 _ => {},
             }
             // A trouble that can be waited out (a key, an outage) pauses the
-            // agent with its work kept and asks how to go on.
-            let paused = self.pause(&model, classify_error(None, &error), &error, auth.credential_id);
-            if let Some(pausing::Paused::Again) = paused {
+            // agent with its work kept and asks how to go on. A model that
+            // keeps looping is not one: its turn ends.
+            let paused = if looped {
+                None
+            } else {
+                self.pause(&model, classify_error(None, &error), &error, auth.credential_id, resumed < pausing::MAX_AUTO_RESUMES)
+            };
+            if let Some(pausing::Paused::Again | pausing::Paused::Back) = paused {
                 self.account_aside(&model, &mut message);
                 self.fail_streamed_tools(&error);
-                attempt = 0;
+                // Sent again by itself, the request goes once (a failure
+                // pauses again), and only so often; sent by you, it is
+                // retried as a new one.
+                if let Some(pausing::Paused::Back) = paused {
+                    resumed += 1;
+                } else {
+                    resumed = 0;
+                    attempt = 0;
+                }
                 continue;
             }
             let sent_back = match paused {
