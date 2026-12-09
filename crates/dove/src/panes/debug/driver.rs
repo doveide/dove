@@ -122,9 +122,41 @@ pub fn strip(id: &'static str, t: &Tokens, cx: &App) -> Option<AnyElement> {
     )
 }
 
+/// What an agent's `start` gets while you debug: it would end your session.
+pub const YOURS: &str = "The user is debugging in dove: `start` would end their session. Ask them to stop it, or work with \
+the session that runs";
+
+/// The agent's `debug` operations that only read the session.
+const READ_OPS: &[&str] = &["breakpoints", "wait", "threads", "stack", "vars", "output"];
+
+/// What an agent's call does to the session.
+#[derive(Debug, PartialEq, Eq)]
+enum Claim {
+    /// It starts one, and drives it once it is under way.
+    Start,
+    /// It moves the one that runs, and drives it from then on.
+    Drive,
+    /// It only reads it: whoever drives it still does.
+    Read,
+}
+
+/// What `op` does, with a session `active` or not, driven by an agent or
+/// (`driven` false) by you: a `start` would end a session of yours, so it
+/// is refused.
+fn claim(op: &str, active: bool, driven: bool) -> Result<Claim, &'static str> {
+    if READ_OPS.contains(&op) {
+        return Ok(Claim::Read);
+    }
+    if op == "start" {
+        return if active && !driven { Err(YOURS) } else { Ok(Claim::Start) };
+    }
+    Ok(Claim::Drive)
+}
+
 /// Whether the agent's `op` may run on the store's session: no once you
-/// took it over (while it runs). Else the call becomes its driver; a
-/// `start`'s takes over once the new session is under way (`None`).
+/// took it over (while it runs), nor a `start` while you debug. A call
+/// that moves the session becomes its driver; a `start`'s takes over once
+/// the new session is under way (`None`); one that only reads leaves it be.
 pub fn drive(store: &mut DebugStore, op: &str, driver: Driver, cx: &mut Context<DebugStore>) -> Result<Option<Driver>, String> {
     if store.driver().is_some_and(|driver| driver.taken) {
         if store.is_active() {
@@ -132,11 +164,32 @@ pub fn drive(store: &mut DebugStore, op: &str, driver: Driver, cx: &mut Context<
         }
         store.set_driver(None, cx);
     }
-    if op == "start" {
-        return Ok(Some(driver));
-    }
-    if store.is_active() {
-        store.set_driver(Some(driver), cx);
+    match claim(op, store.is_active(), store.driver().is_some())? {
+        Claim::Start => return Ok(Some(driver)),
+        Claim::Drive if store.is_active() => store.set_driver(Some(driver), cx),
+        Claim::Drive | Claim::Read => {}
     }
     Ok(None)
+}
+
+/// Whether an agent drives the session that runs (and you didn't take it
+/// over): the keys, the toolbar and the console leave it to the agent.
+pub fn agent_drives(cx: &App) -> bool {
+    store::read(cx).is_some_and(|store| store.is_active() && store.driver().is_some_and(|driver| !driver.taken))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn an_agent_reads_without_taking_the_session_and_never_ends_yours() {
+        assert_eq!(claim("output", true, false), Ok(Claim::Read), "reading your paused session");
+        assert_eq!(claim("stack", true, true), Ok(Claim::Read));
+        assert_eq!(claim("start", true, false), Err(YOURS), "a session you started");
+        assert_eq!(claim("start", true, true), Ok(Claim::Start), "its own, started again");
+        assert_eq!(claim("start", false, false), Ok(Claim::Start));
+        assert_eq!(claim("step_over", true, false), Ok(Claim::Drive));
+    }
 }

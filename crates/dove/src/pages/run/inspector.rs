@@ -1157,7 +1157,12 @@ impl RunPage {
         window.dispatch_action(Box::new(crate::actions::ShowProfiler), cx);
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(Duration::from_secs(10)).await;
-            profiler.update(cx, |profiler, cx| profiler.stop(cx));
+            // Only this recording: another may have started in those 10 s.
+            profiler.update(cx, |profiler, cx| {
+                if profiler.records_pid(pid) {
+                    profiler.stop(cx);
+                }
+            });
         })
         .detach();
     }

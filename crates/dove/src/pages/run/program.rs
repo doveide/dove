@@ -348,14 +348,11 @@ impl Program {
     fn launch_next(&mut self, cx: &mut Context<Self>) {
         let command = match &self.config {
             Some(config) => match &config.program {
-                Some(program) => Ok((
-                    RunCommand {
-                        program: program.clone(),
-                        args: config.args.clone(),
-                        cwd: config.cwd.clone().or_else(|| self.root.clone()).unwrap_or_default(),
-                    },
-                    config.env.clone(),
-                )),
+                Some(program) => {
+                    let (program, args) = without_debugger(config.adapter, program, &config.args);
+                    let cwd = config.cwd.clone().or_else(|| self.root.clone()).unwrap_or_default();
+                    Ok((RunCommand { program, args, cwd }, config.env.clone()))
+                }
                 None => Err(format!("{} names no program to run", config.name)),
             },
             None => self.command.clone().ok_or_else(|| "Nothing was read to run".to_owned()).map(|command| (command, BTreeMap::new())),
@@ -548,6 +545,25 @@ impl Program {
             _ => path.to_path_buf(),
         })
     }
+}
+
+/// How a launch.json `program` runs without its debugger: what lldb runs,
+/// a .NET program with an apphost and a built Go binary as they are; a
+/// Python script with Python, a JavaScript file with Node, a .NET assembly
+/// with `dotnet`, a Go package with `go run`.
+fn without_debugger(adapter: dove_dap::AdapterId, program: &Path, args: &[String]) -> (PathBuf, Vec<String>) {
+    use dove_dap::AdapterId;
+    let (runner, before): (&str, &[&str]) = match adapter {
+        AdapterId::Debugpy => (if cfg!(windows) { "python" } else { "python3" }, &[]),
+        AdapterId::JsDebug => ("node", &[]),
+        AdapterId::Netcoredbg if program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) => ("dotnet", &[]),
+        AdapterId::Delve if program.is_dir() => ("go", &["run"]),
+        AdapterId::LldbDap | AdapterId::CodeLldb | AdapterId::Netcoredbg | AdapterId::Delve => return (program.to_path_buf(), args.to_vec()),
+    };
+    let mut all: Vec<String> = before.iter().map(|word| (*word).to_owned()).collect();
+    all.push(program.to_string_lossy().into_owned());
+    all.extend(args.iter().cloned());
+    (PathBuf::from(runner), all)
 }
 
 /// The Rust sources of the toolchain `root` builds with
@@ -765,5 +781,17 @@ mod tests {
         writing.join().unwrap();
         thread.join().unwrap();
         assert_eq!(total, 16 * CHUNK);
+    }
+
+    #[test]
+    fn a_launch_program_runs_with_its_interpreter() {
+        use dove_dap::AdapterId;
+        let args = ["--port".to_owned(), "8000".to_owned()];
+        let (program, all) = without_debugger(AdapterId::Debugpy, Path::new("/p/app.py"), &args);
+        assert_eq!(program, PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+        assert_eq!(all, ["/p/app.py", "--port", "8000"]);
+        assert_eq!(without_debugger(AdapterId::JsDebug, Path::new("/p/server.js"), &[]).0, PathBuf::from("node"));
+        assert_eq!(without_debugger(AdapterId::Netcoredbg, Path::new("/p/bin/App.dll"), &[]).0, PathBuf::from("dotnet"));
+        assert_eq!(without_debugger(AdapterId::LldbDap, Path::new("/p/target/debug/app"), &args), (PathBuf::from("/p/target/debug/app"), args.to_vec()));
     }
 }
