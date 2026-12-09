@@ -480,3 +480,53 @@ fn a_daemon_with_other_rights_is_not_used() {
     }
     server.shutdown();
 }
+
+#[test]
+fn a_daemon_whose_shells_all_exited_stops_once_idle() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start_with(&dir.0, Duration::from_millis(200)).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    client.create(&exit3_spec()).unwrap();
+    wait_for("the shell's exit", || client.list().unwrap()[0].exit_code == Some(3));
+    drop(client);
+    let stopping = thread::spawn(move || server.finish());
+    wait_for("the daemon to stop", || stopping.is_finished());
+    assert!(!state_path(&dir.0).exists());
+}
+
+#[test]
+fn a_running_shell_keeps_the_daemon() {
+    let dir = TempDir::new();
+    let server = ServerHandle::start_with(&dir.0, Duration::from_millis(200)).unwrap();
+    let mut client = Client::connect(&dir.0).unwrap();
+    let id = client.create(&shell_spec()).unwrap();
+    drop(client);
+    // Several idle checks, each well past the timeout.
+    thread::sleep(Duration::from_millis(2500));
+    let mut client = Client::connect(&dir.0).unwrap();
+    assert_eq!(client.list().unwrap()[0].id, id);
+    server.shutdown();
+}
+
+#[test]
+fn a_running_daemon_of_another_protocol_keeps_its_dir() {
+    let root = TempDir::new();
+    let source = TempDir::new();
+    let exe = source.0.join("dove-test.exe");
+    std::fs::create_dir_all(&source.0).unwrap();
+    std::fs::write(&exe, b"pretend exe").unwrap();
+    // Its state file is named after its own protocol version; the pid is
+    // this test's, which runs.
+    let older = root.0.join("00000000000000aa");
+    std::fs::create_dir_all(&older).unwrap();
+    let state = format!(r#"{{"port":1,"token":"t","pid":{},"version":0}}"#, std::process::id());
+    std::fs::write(older.join(format!("daemon-v{}.json", PROTOCOL_VERSION + 1)), state).unwrap();
+    assert!(daemon_alive(&older));
+    super::install(&root.0, &exe).unwrap();
+    assert!(older.exists());
+    // Other files there aren't state files.
+    let gone = root.0.join("00000000000000bb");
+    std::fs::create_dir_all(&gone).unwrap();
+    std::fs::write(gone.join("daemon-v.json.1.tmp"), format!(r#"{{"pid":{}}}"#, std::process::id())).unwrap();
+    assert!(!daemon_alive(&gone));
+}
