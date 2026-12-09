@@ -1927,6 +1927,15 @@ fn outcome_name(outcome: &RunOutcome) -> String {
     }
 }
 
+/// [`outcome_name`] read back (a resumed chat's last run).
+pub(crate) fn saved_outcome(name: &str) -> Option<RunOutcome> {
+    match name {
+        "success" => Some(RunOutcome::Success),
+        "stopped" => Some(RunOutcome::Stopped),
+        _ => name.strip_prefix("failure: ").map(|reason| RunOutcome::Failure(reason.into())),
+    }
+}
+
 /// What a revived copy is told after a check said no.
 fn retry_instruction(check: &str, payload: &Payload) -> String {
     let output = tail(payload.text.trim(), 6000);

@@ -45,3 +45,11 @@ fn retry_instruction_carries_the_failure() {
     assert!(text.starts_with("‘Tests pass?’ said no after your change:"), "{text}");
     assert!(text.contains("parse_header: expected 4, got 3") && text.ends_with("Fix it, then yield your result again."));
 }
+
+#[test]
+fn a_saved_outcome_reads_back_as_it_ended() {
+    for outcome in [RunOutcome::Success, RunOutcome::Stopped, RunOutcome::Failure("2 failing".into())] {
+        assert_eq!(saved_outcome(&outcome_name(&outcome)), Some(outcome));
+    }
+    assert_eq!(saved_outcome("running"), None);
+}

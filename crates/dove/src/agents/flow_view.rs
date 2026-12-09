@@ -193,9 +193,9 @@ impl FlowView {
             });
             return true;
         }
-        // A resumed chat replays its last run's node states without a
-        // `RunStarted`: they draw what ran.
-        if let FlowEvent::Node { run, .. } = &event
+        // A resumed chat replays its last run's node states, then how it
+        // ended, without a `RunStarted`: they draw what ran.
+        if let FlowEvent::Node { run, .. } | FlowEvent::RunFinished { run, .. } = &event
             && self.run.as_ref().is_none_or(|current| current.id != *run && (current.finished.is_some() || current.replayed))
         {
             self.run = Some(fresh(run.clone(), None, true));
@@ -442,6 +442,31 @@ mod tests {
         // A new run replaces it.
         FlowView::apply(&mut view, FlowEvent::RunStarted { run: run("next"), trigger: "n1".into(), at: 0, budget_usd: None }, now);
         assert!(view.as_ref().unwrap().running());
+    }
+
+    /// A run that was stopped reads stopped after dove opens the chat again.
+    #[test]
+    fn a_resumed_chat_keeps_how_its_last_run_ended() {
+        let now = Instant::now();
+        let mut view = None;
+        FlowView::apply(&mut view, loaded(3), now);
+        let replay = FlowEvent::Node { run: run("last"), node: "lead".into(), state: NodeState::Failed("Aborted.".into()), detail: None };
+        FlowView::apply(&mut view, replay, now);
+        let ended = FlowEvent::RunFinished { run: run("last"), outcome: RunOutcome::Stopped, cost_usd: 0.04, duration_ms: 30_000 };
+        assert!(FlowView::apply(&mut view, ended, now));
+        let flow = view.as_ref().unwrap();
+        let last = flow.run.as_ref().unwrap();
+        assert!(last.replayed && !flow.running());
+        assert_eq!(last.finished.as_ref().map(|finished| &finished.outcome), Some(&RunOutcome::Stopped));
+        assert_eq!(last.nodes.len(), 1, "the same run, not another");
+
+        // A run saved with no node states still says how it ended.
+        let mut bare = None;
+        FlowView::apply(&mut bare, loaded(3), now);
+        FlowView::apply(&mut bare, FlowEvent::RunFinished { run: run("bare"), outcome: RunOutcome::Stopped, cost_usd: 0., duration_ms: 0 }, now);
+        let last = bare.as_ref().unwrap().run.as_ref().unwrap();
+        assert!(last.replayed);
+        assert_eq!(last.finished.as_ref().map(|finished| &finished.outcome), Some(&RunOutcome::Stopped));
     }
 
     #[test]
