@@ -41,6 +41,22 @@ pub struct Past {
     pub report: Option<String>,
 }
 
+impl Past {
+    /// Whether every word of `query` is in its title, its chat (its first
+    /// prompt, latest notes and last answer) or the files it changed, as
+    /// the board's search says it looks.
+    pub fn matches(&self, query: &str) -> bool {
+        let haystack = [Some(self.title.as_ref()), self.brief.as_deref(), self.notes.as_deref(), self.report.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(self.files.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        query.split_whitespace().all(|word| haystack.contains(&word.to_lowercase()))
+    }
+}
+
 /// The project's chats as read: the ones to show as past tasks (newest
 /// first) and every chat's last change, by id.
 #[derive(Default)]
@@ -171,5 +187,33 @@ fn past(chat: Chat, came: CameTo, (brief, notes, report): (Option<String>, Optio
         files: came.files.into_iter().collect(),
         notes,
         report,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Past;
+    use crate::tasks::Outcome;
+
+    #[test]
+    fn a_past_task_is_found_by_its_chat_and_files_not_only_its_title() {
+        let past = Past {
+            id: "c1".into(),
+            title: "gutter debounce".into(),
+            cwd: "/code/dove".into(),
+            updated_at: 0,
+            outcome: Outcome::of(false, 1, false, false),
+            roles: Vec::new(),
+            brief: Some("The gutter flickers while typing".into()),
+            plan: Vec::new(),
+            files: vec!["crates/dove-git/src/gutter.rs".into()],
+            notes: None,
+            report: Some("Debounced the diff by 150 ms".into()),
+        };
+        assert!(past.matches("gutter"));
+        assert!(past.matches("flickers typing"), "its first prompt");
+        assert!(past.matches("150 ms"), "its last answer");
+        assert!(past.matches("gutter.rs"), "a file it changed");
+        assert!(!past.matches("minimap"));
     }
 }

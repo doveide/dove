@@ -522,12 +522,15 @@ pub struct NeedsJump {
     open: bool,
     focus: FocusHandle,
     selected: usize,
+    /// The requests as last drawn, each by its task and id: the selection
+    /// answers the one it highlights, whatever came or went since.
+    drawn: Vec<(EntityId, Arc<str>)>,
     restore_focus: Option<FocusHandle>,
 }
 
 impl NeedsJump {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { open: false, focus: cx.focus_handle(), selected: 0, restore_focus: None }
+        Self { open: false, focus: cx.focus_handle(), selected: 0, drawn: Vec::new(), restore_focus: None }
     }
 
     pub fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -552,14 +555,14 @@ impl NeedsJump {
         cx.notify();
     }
 
-    fn go(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = waiting(cx).into_iter().nth(ix) else { return };
+    fn go(&mut self, request: Option<(EntityId, Arc<str>)>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = request.and_then(|request| find(request, cx)) else { return };
         self.close(window, cx);
         agents_panel::show_request(row.session, row.request, window, cx);
     }
 
     fn allow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = waiting(cx).into_iter().nth(self.selected) else { return };
+        let Some(row) = self.drawn.get(self.selected).cloned().and_then(|request| find(request, cx)) else { return };
         tasks::answer(&row.session, &row.request, tasks::Answer::Allow, cx);
         if waiting(cx).len() <= 1 {
             self.close(window, cx);
@@ -574,12 +577,17 @@ impl NeedsJump {
             "escape" => self.close(window, cx),
             "up" if count > 0 => self.selected = (self.selected + count - 1) % count,
             "down" if count > 0 => self.selected = (self.selected + 1) % count,
-            "enter" => self.go(self.selected, window, cx),
+            "enter" => self.go(self.drawn.get(self.selected).cloned(), window, cx),
             _ => return,
         }
         cx.stop_propagation();
         cx.notify();
     }
+}
+
+/// The waiting request `request` (its task and id), while it waits.
+fn find((session, request): (EntityId, Arc<str>), cx: &App) -> Option<Waiting> {
+    waiting(cx).into_iter().find(|row| row.session.entity_id() == session && row.request == request)
 }
 
 impl Render for NeedsJump {
@@ -589,6 +597,7 @@ impl Render for NeedsJump {
         }
         let t = tokens(cx);
         let rows = waiting(cx);
+        self.drawn = rows.iter().map(|row| (row.session.entity_id(), row.request.clone())).collect();
         let keys = crate::palette::keys_for(&actions::JumpToNeedsYou, cx);
         let allow_keys = crate::palette::keys_for(&actions::AllowRequest, cx).unwrap_or_else(|| "Alt A".into());
         let hint = |keys: SharedString, label: &'static str| {
@@ -651,7 +660,10 @@ impl Render for NeedsJump {
                             cx.notify();
                         }
                     }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.go(ix, window, cx)))
+                    .on_click(cx.listener({
+                        let request = (row.session.entity_id(), row.request.clone());
+                        move |this, _, window, cx| this.go(Some(request.clone()), window, cx)
+                    }))
                     .child(kit::role_icon(row.role, 14., &t))
                     .child(div().flex_none().text_size(px(12.5)).text_color(t.text).child(row.label))
                     .child(div().flex_1())

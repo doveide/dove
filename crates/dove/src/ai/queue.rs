@@ -99,6 +99,17 @@ pub fn waiting_prompt(session: &Entity<AgentSession>, cx: &App) -> Option<String
     cx.try_global::<Waiting>()?.list.iter().find(|queued| queued.session.entity_id() == id).map(|queued| queued.prompt.clone())
 }
 
+/// Take task `session` out of the wait (it was stopped or undone): its
+/// prompt is never sent.
+pub fn forget(session: EntityId, cx: &mut App) {
+    let Some(waiting) = cx.try_global::<Waiting>() else { return };
+    if !waiting.list.iter().any(|queued| queued.session.entity_id() == session) {
+        return;
+    }
+    cx.default_global::<Waiting>().list.retain(|queued| queued.session.entity_id() != session);
+    cx.refresh_windows();
+}
+
 /// What a held task's card and row say: "Waiting for a free slot · 1 task
 /// at once".
 pub fn waiting_label() -> String {
@@ -119,5 +130,18 @@ mod tests {
         assert!(may_start(4, 5, 0));
         assert!(!may_start(5, 5, 0), "five work: the sixth waits");
         assert!(!may_start(2, 5, 1), "one waits already: it goes first");
+    }
+
+    #[test]
+    fn a_task_stopped_while_it_waits_leaves_the_wait() {
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            let session = cx.new(|_| crate::agents::tests::session());
+            let queued = Queued { session: session.downgrade(), prompt: "fix the gutter".into(), attachments: Vec::new() };
+            cx.default_global::<Waiting>().list.push(queued);
+            assert_eq!(waiting_prompt(&session, cx).as_deref(), Some("fix the gutter"));
+            session.update(cx, |session, cx| session.cancel(cx));
+            assert_eq!(waiting_prompt(&session, cx), None, "Stop takes it out of the wait: its prompt is never sent");
+        });
     }
 }

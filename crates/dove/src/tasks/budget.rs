@@ -1,10 +1,11 @@
 //! The monthly budget (Settings › AI and models › Spending) as the agents
 //! keep it. Once this month's spend reaches it and "When the budget is
 //! reached" says Pause and ask me, every task running on a paid model is
-//! held (`Command::Hold`, as Pause all does: each agent stops before its
-//! next step) until the budget is raised or the month ends, its model is
-//! switched to one on this machine, or the user picks a model to go on
-//! with ("Pick a cheaper model" on the Agents tab's banner).
+//! held (`Command::HoldForBudget`: each agent stops before its next step,
+//! as with Pause all, which is kept apart from it) until the budget is
+//! raised or the month ends, its model is switched to one on this
+//! machine, or the user picks a model to go on with ("Pick a cheaper
+//! model" on the Agents tab's banner).
 
 use std::collections::{HashMap, HashSet};
 
@@ -94,7 +95,7 @@ pub fn hold_new(session: &Entity<AgentSession>, cx: &mut App) {
     if !pausing(cx) || !paid(session.read(cx)) {
         return;
     }
-    session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: None, held: true }, cx));
+    session.update(cx, |session, cx| session.command(dove_agents::Command::HoldForBudget { held: true }, cx));
     cx.default_global::<Budget>().held.insert(session.entity_id());
 }
 
@@ -181,16 +182,14 @@ fn enforce(cx: &mut App) {
         let over = !past_limit && crate::spending::pauses(cx) && crate::spending::task_over(id, session.read(cx).usage().cost_usd, cx);
         match act(pausing || over, paid(session.read(cx)), let_go && !over, held) {
             Act::Hold => {
-                session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: None, held: true }, cx));
+                session.update(cx, |session, cx| session.command(dove_agents::Command::HoldForBudget { held: true }, cx));
                 cx.default_global::<Budget>().held.insert(id);
                 changed = true;
             }
             Act::Release => {
                 cx.default_global::<Budget>().held.remove(&id);
-                // The user's own Pause all stays.
-                if !super::paused(&session, cx).all {
-                    session.update(cx, |session, cx| session.command(dove_agents::Command::Hold { agent: None, held: false }, cx));
-                }
+                // What the user paused (all, or agents by name) stays.
+                session.update(cx, |session, cx| session.command(dove_agents::Command::HoldForBudget { held: false }, cx));
                 changed = true;
             }
             Act::Keep => {}

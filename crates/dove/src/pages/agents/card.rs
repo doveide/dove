@@ -98,6 +98,8 @@ impl AgentsPage {
         let working = task.column == Column::Working;
         let banner = match (mark, card.phase) {
             (Mark::Allowed, _) => Some((IconName::Check, t.green, "Allowed · moved from Needs you")),
+            // "Pause all agents" (or one paused by name) from its ⋯ menu.
+            _ if !crate::tasks::paused(&session, cx).is_empty() => Some((IconName::Pause, t.text_muted, "Paused by you · Resume agents in ⋯")),
             // Held before it began (the budget), it isn't planning yet.
             (_, Phase::Planning) if working && card.stall.is_none() => Some((IconName::Sparkles, t.purple, "Planning · splitting it into steps")),
             _ => None,
