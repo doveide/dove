@@ -35,7 +35,8 @@ pub fn in_window() -> bool {
 /// Handle the app-wide actions and install the menus. After the keymap: the
 /// items show their actions' shortcuts.
 pub fn install(cx: &mut App) {
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    // Every window asks first about its unsaved files and agents at work.
+    cx.on_action(|_: &Quit, cx| crate::projects::quit_then(|cx| cx.quit(), cx));
     cx.on_action(|_: &About, cx| {
         with_active_window(cx, |window, cx| {
             let detail = format!("Version {}", crate::crash::VERSION);

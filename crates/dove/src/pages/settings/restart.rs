@@ -13,8 +13,13 @@ const WAIT_FOR: &str = "DOVE_RESTART_AFTER";
 /// How long a restarted dove waits for the old one at most.
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// Start dove again with this launch's arguments, then quit.
+/// Start dove again with this launch's arguments, then quit; unsaved files
+/// and agents at work ask first, as Quit does.
 pub fn restart(cx: &mut App) {
+    crate::projects::quit_then(restart_now, cx);
+}
+
+fn restart_now(cx: &mut App) {
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(err) => {

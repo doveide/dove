@@ -245,7 +245,8 @@ impl Caption {
                     match self {
                         Caption::Minimize => window.minimize_window(),
                         Caption::Maximize | Caption::Restore => window.zoom_window(),
-                        Caption::Close => window.remove_window(),
+                        // As on Windows: unsaved files and agents at work ask first.
+                        Caption::Close => window.dispatch_action(Box::new(CloseWindow), cx),
                     }
                 })
             })

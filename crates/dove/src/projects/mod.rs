@@ -63,8 +63,9 @@ pub(crate) use status::git_dir;
 use crate::{
     actions::{CloseWindow, CommandList, CommandPalette, FileFinder, OpenSettings, secondary},
     agents::{AgentSession, AgentStore, AgentStoreEvent},
+    chrome::confirm::Confirm,
     tasks,
-    panes::{PaneDeps, build, tests as test_panes},
+    panes::{PaneDeps, build, file::FilePanel, tests as test_panes},
     project::{NoticeLevel, Project, ProjectEvent},
     settings::Settings,
     theme::{self, ThemeId},
@@ -956,45 +957,152 @@ impl ProjectShell {
     }
 
     /// Close open project `ix`: its blocks go (its layout is saved); its
-    /// agents keep running. Closing the last one leaves the window with no
+    /// agents keep running. Files with unsaved changes in it ask first
+    /// whether to save them. Closing the last one leaves the window with no
     /// project; while agents work in it, it asks first what they do.
     pub fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_checked(ix, false, window, cx);
+    }
+
+    /// [`Self::close`]; `unsaved_asked`: its unsaved files were answered for.
+    fn close_checked(&mut self, ix: usize, unsaved_asked: bool, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.projects.len() {
             return;
         }
-        if self.projects.len() == 1 {
-            let root = self.set.roots()[ix].clone();
-            let running = running_agents(&root, cx);
-            if !running.is_empty() && !self.ask_close(Some(root), running, window, cx) {
-                return;
-            }
+        let root = self.set.roots()[ix].clone();
+        let unsaved = if unsaved_asked { Vec::new() } else { self.projects[ix].workspace.read(cx).unsaved_files(cx) };
+        let running = if self.projects.len() == 1 { running_agents(&root, cx) } else { Vec::new() };
+        match close_ask(unsaved.len(), running.len()) {
+            CloseAsk::Unsaved => self.ask_unsaved(unsaved, Then::Project(root), window, cx),
+            CloseAsk::Agents if !self.ask_close(Some(root), running, false, window, cx) => {}
+            CloseAsk::Agents | CloseAsk::Nothing => self.close_now(ix, window, cx),
         }
-        self.close_now(ix, window, cx);
     }
 
-    /// Whether the window may close now. The last window closing while
-    /// agents work in its projects asks what they do (unless an answer was
-    /// kept), and closes itself once answered.
+    /// Whether the window may close now. Files with unsaved changes ask
+    /// first whether to save them; the last window closing while agents
+    /// work in its projects asks what they do (unless an answer was kept).
+    /// Either closes the window once answered.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.close_answered {
+        self.may_close_with(false, false, window, cx)
+    }
+
+    /// [`Self::may_close`]; `unsaved_asked`: its unsaved files were answered
+    /// for; `quitting`: Dove quits, so the window's agents ask even while
+    /// another window is open, and the answers go on with the quit.
+    fn may_close_with(&mut self, unsaved_asked: bool, quitting: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let id = cx.entity_id();
+        if quitting && cx.try_global::<Quitting>().is_some_and(|quit| quit.answered.contains(&id)) {
             return true;
         }
+        if !quitting && self.close_answered {
+            return true;
+        }
+        let unsaved = if unsaved_asked { Vec::new() } else { self.unsaved_files(cx) };
         // Another window keeps Dove, and so the agents, running.
         let here = window.window_handle();
-        if cx.try_global::<Shells>().is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some())) {
-            return true;
+        let kept = !quitting && cx.try_global::<Shells>().is_some_and(|shells| shells.0.iter().any(|(handle, shell)| *handle != here && shell.upgrade().is_some()));
+        let running: Vec<Entity<AgentSession>> = if kept { Vec::new() } else { self.set.roots().iter().flat_map(|root| running_agents(root, cx)).collect() };
+        match close_ask(unsaved.len(), running.len()) {
+            CloseAsk::Unsaved => {
+                self.ask_unsaved(unsaved, if quitting { Then::Quit } else { Then::Window }, window, cx);
+                false
+            }
+            CloseAsk::Agents => self.ask_close(None, running, quitting, window, cx),
+            CloseAsk::Nothing => true,
         }
-        let running: Vec<Entity<AgentSession>> = self.set.roots().iter().flat_map(|root| running_agents(root, cx)).collect();
-        running.is_empty() || self.ask_close(None, running, window, cx)
     }
 
-    /// Agents work in what is closing (the project `root`, or the window):
-    /// the kept answer applies at once (`true`: close now), or the dialog
-    /// asks (`false`), closing once answered.
-    fn ask_close(&mut self, root: Option<PathBuf>, running: Vec<Entity<AgentSession>>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// The window's file panes with unsaved changes, in every open project.
+    fn unsaved_files(&self, cx: &App) -> Vec<Entity<FilePanel>> {
+        self.projects
+            .iter()
+            .chain(&self.blank)
+            .flat_map(|open| open.workspace.read(cx).unsaved_files(cx))
+            .collect()
+    }
+
+    /// Ask once whether to save `files` (Save / Don't Save / Cancel), then
+    /// go on with the close `then` once they are saved or discarded.
+    fn ask_unsaved(&mut self, files: Vec<Entity<FilePanel>>, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+        let names: Vec<String> = files
+            .iter()
+            .map(|file| file.read(cx).path().file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()))
+            .collect();
+        let answer = Confirm::new(unsaved_title(&names))
+            .detail("Your changes will be lost if you don't save them.")
+            .choice(if names.len() == 1 { "Save" } else { "Save All" })
+            .danger("Don't Save")
+            .cancel("Cancel")
+            // Saving loses nothing: Enter saves.
+            .default_choice(0)
+            .ask(window, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let go_on = match answer.await {
+                Some(0) => {
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        for file in &files {
+                            file.update(cx, |file, cx| file.save(window, cx));
+                        }
+                    });
+                    // A save formatted first finishes later; one that failed
+                    // leaves the file unsaved and the close stops.
+                    let started = Instant::now();
+                    loop {
+                        let left = this.update(cx, |_, cx| files.iter().any(|file| file.read(cx).is_dirty())).unwrap_or(true);
+                        if !left || started.elapsed() > UNSAVED_SAVE_WAIT {
+                            break !left;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(50)).await;
+                    }
+                }
+                Some(1) => true,
+                _ => false,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !go_on {
+                    if matches!(then, Then::Quit) {
+                        quit_cancelled(cx);
+                    }
+                    return;
+                }
+                match then {
+                    Then::Project(root) => {
+                        if let Some(ix) = this.set.position(&root) {
+                            this.close_checked(ix, true, window, cx);
+                        }
+                    }
+                    Then::NewWindow(root) => {
+                        if let Some(ix) = this.set.position(&root) {
+                            this.close_now(ix, window, cx);
+                        }
+                        this.open_in_new_window(root, window, cx);
+                    }
+                    Then::Window => {
+                        if this.may_close_with(true, false, window, cx) {
+                            this.close_answered = true;
+                            window.remove_window();
+                        }
+                    }
+                    Then::Quit => {
+                        if this.may_close_with(true, true, window, cx) {
+                            quit_answered(cx.entity_id(), cx);
+                        }
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Agents work in what is closing (the project `root`, or the window, or
+    /// Dove while `quitting`): the kept answer applies at once (`true`:
+    /// close now), or the dialog asks (`false`), closing once answered.
+    fn ask_close(&mut self, root: Option<PathBuf>, running: Vec<Entity<AgentSession>>, quitting: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let closing = if root.is_some() { Closing::Project } else { Closing::Window };
         // Closing a project leaves the window: agents may always go on.
-        let keep_possible = closing == Closing::Project || (dove_os::tray::lives_in_dock() && self.persist) || crate::notify::tray::possible(self.persist);
+        // Quitting leaves nothing for them to go on in.
+        let keep_possible = !quitting && (closing == Closing::Project || (dove_os::tray::lives_in_dock() && self.persist) || crate::notify::tray::possible(self.persist));
         if let Some(answer) = OnClose::remembered().filter(|answer| *answer != OnClose::Keep || keep_possible) {
             self.agents_on_close(answer, closing, &running, cx);
             return true;
@@ -1015,7 +1123,12 @@ impl ProjectShell {
         };
         let dialog = cx.new(|_| CloseAgentsDialog::new(name.into(), running.len(), closing, keep_possible));
         let events = cx.subscribe_in(&dialog, window, move |this, _, event: &CloseAgentsEvent, window, cx| match event {
-            CloseAgentsEvent::Cancel => this.close_modal(window, cx),
+            CloseAgentsEvent::Cancel => {
+                this.close_modal(window, cx);
+                if quitting {
+                    quit_cancelled(cx);
+                }
+            }
             CloseAgentsEvent::Close(answer) => {
                 this.close_modal(window, cx);
                 this.agents_on_close(*answer, closing, &running, cx);
@@ -1025,6 +1138,7 @@ impl ProjectShell {
                             this.close_now(ix, window, cx);
                         }
                     }
+                    None if quitting => quit_answered(cx.entity_id(), cx),
                     None => {
                         this.close_answered = true;
                         window.remove_window();
@@ -1107,7 +1221,12 @@ impl ProjectShell {
                 notify(window, cx, NoticeLevel::Info, "This is the window's only project");
                 return;
             }
-            self.close(ix, window, cx);
+            let unsaved = self.projects[ix].workspace.read(cx).unsaved_files(cx);
+            if !unsaved.is_empty() {
+                self.ask_unsaved(unsaved, Then::NewWindow(root), window, cx);
+                return;
+            }
+            self.close_now(ix, window, cx);
         }
         let size = window.bounds().size;
         cx.defer(move |cx| {
@@ -1661,6 +1780,117 @@ fn running_agents(root: &Path, cx: &App) -> Vec<Entity<AgentSession>> {
         .collect()
 }
 
+/// What a close asks before anything goes: files with unsaved changes
+/// first, then agents still at work.
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAsk {
+    Unsaved,
+    Agents,
+    Nothing,
+}
+
+/// What a close with `unsaved` changed files and `running` agents asks
+/// first.
+fn close_ask(unsaved: usize, running: usize) -> CloseAsk {
+    if unsaved > 0 {
+        CloseAsk::Unsaved
+    } else if running > 0 {
+        CloseAsk::Agents
+    } else {
+        CloseAsk::Nothing
+    }
+}
+
+/// The close the unsaved files' question holds up.
+enum Then {
+    Project(PathBuf),
+    /// The project moves to a window of its own.
+    NewWindow(PathBuf),
+    Window,
+    Quit,
+}
+
+/// The unsaved files' question, for the files `names`.
+fn unsaved_title(names: &[String]) -> String {
+    match names {
+        [one] => format!("Save changes to {one}?"),
+        _ => format!("Save changes to {} files?", names.len()),
+    }
+}
+
+/// How long Save All waits for the files to be written (a save formats
+/// first for up to 3 s) before the close stops.
+const UNSAVED_SAVE_WAIT: Duration = Duration::from_secs(5);
+
+/// A quit (or restart) under way: what it does once every window has
+/// answered, and the shells that have.
+struct Quitting {
+    then: Option<Box<dyn FnOnce(&mut App)>>,
+    answered: Vec<EntityId>,
+}
+
+impl Global for Quitting {}
+
+/// Quit Dove, or do `then` in its place (a restart): every window asks
+/// first about its unsaved files and its agents at work, and Cancel in any
+/// stops it.
+pub fn quit_then(then: impl FnOnce(&mut App) + 'static, cx: &mut App) {
+    // A question of this quit is already open.
+    if cx.has_global::<Quitting>() {
+        return;
+    }
+    cx.set_global(Quitting {
+        then: Some(Box::new(then)),
+        answered: Vec::new(),
+    });
+    continue_quit(cx);
+}
+
+/// Ask the next window that has something to ask; once none has, quit.
+fn continue_quit(cx: &mut App) {
+    if !cx.has_global::<Quitting>() {
+        return;
+    }
+    let shells: Vec<(AnyWindowHandle, Entity<ProjectShell>)> = cx
+        .try_global::<Shells>()
+        .map(|shells| shells.0.iter().filter_map(|(handle, shell)| Some((*handle, shell.upgrade()?))).collect())
+        .unwrap_or_default();
+    for (handle, shell) in shells {
+        let asked = handle
+            .update(cx, |_, window, cx| {
+                let ready = shell.update(cx, |this, cx| this.may_close_with(false, true, window, cx));
+                if !ready {
+                    window.activate_window();
+                }
+                !ready
+            })
+            .unwrap_or(false);
+        if asked {
+            return;
+        }
+    }
+    let then = cx.remove_global::<Quitting>().then;
+    if let Some(then) = then {
+        then(cx);
+    }
+}
+
+/// The shell `id` answered for the quit: go on with it.
+fn quit_answered(id: EntityId, cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        cx.global_mut::<Quitting>().answered.push(id);
+    }
+    // Out of the shell's update, which asking the next window needs.
+    cx.defer(continue_quit);
+}
+
+/// Cancel answered a question of the quit: Dove stays.
+fn quit_cancelled(cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        cx.remove_global::<Quitting>();
+    }
+}
+
 /// How settings key a project.
 fn key(root: &Path) -> String {
     crate::settings::project_key(root)
@@ -1730,7 +1960,13 @@ impl Render for ProjectShell {
             .on_action(cx.listener(|this, _: &ProjectSwitcher, window, cx| this.toggle_picker(window, cx)))
             .on_action(cx.listener(|this, _: &AllProjects, window, cx| this.toggle_dashboard(window, cx)))
             .on_action(cx.listener(|this, _: &NewWindow, window, cx| this.new_window(window, cx)))
-            .on_action(cx.listener(|this, _: &CloseDialog, window, cx| this.close_modal(window, cx)))
+            .on_action(cx.listener(|this, _: &CloseDialog, window, cx| {
+                // The agents' question put away answers a quit with Cancel.
+                if matches!(this.modal, Some((Modal::CloseAgents(_), _))) {
+                    quit_cancelled(cx);
+                }
+                this.close_modal(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &NewProject, window, cx| this.show_new_project(window, cx)))
             .on_action(cx.listener(|this, _: &CloneFromGitHub, window, cx| this.show_clone(None, window, cx)))
             .on_action(cx.listener(|this, _: &ShowFirstRun, window, cx| this.show_first_run(window, cx)))
@@ -1751,7 +1987,7 @@ impl Render for ProjectShell {
             // pane has focus. With no pane left, Cmd+W closes the window on
             // macOS, as in other Mac apps.
             .on_action(cx.listener(|this, _: &ClosePanel, window, cx| {
-                if cfg!(target_os = "macos") && !this.shown_workspace().read(cx).has_panes(cx) {
+                if cfg!(target_os = "macos") && !this.shown_workspace().read(cx).has_panes(cx) && this.may_close(window, cx) {
                     window.remove_window();
                 }
             }))
@@ -1788,5 +2024,24 @@ impl Render for ProjectShell {
             .children(drop)
             .children(modal)
             .children(self.render_notice(cx))
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::{CloseAsk, close_ask, unsaved_title};
+
+    #[test]
+    fn unsaved_files_ask_before_agents() {
+        assert_eq!(close_ask(2, 3), CloseAsk::Unsaved, "unsaved files ask first, agents after");
+        assert_eq!(close_ask(1, 0), CloseAsk::Unsaved);
+        assert_eq!(close_ask(0, 1), CloseAsk::Agents);
+        assert_eq!(close_ask(0, 0), CloseAsk::Nothing, "nothing to lose: it closes at once");
+    }
+
+    #[test]
+    fn the_unsaved_question_names_one_file_or_counts_them() {
+        assert_eq!(unsaved_title(&["main.rs".into()]), "Save changes to main.rs?");
+        assert_eq!(unsaved_title(&["a.rs".into(), "b.rs".into()]), "Save changes to 2 files?");
     }
 }
