@@ -199,6 +199,22 @@ pub fn listening_pid(port: u16) -> Option<u32> {
     imp::listening_pid(port)
 }
 
+/// What tells a process from a later one that reuses its pid: when it
+/// started, and its command line (on Windows its program's path). Two
+/// reads of one process give the same identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// When it started, as the system says it (opaque: compared only).
+    pub started: String,
+    pub command: String,
+}
+
+/// Process `pid`'s [`Identity`]; `None` when it is gone or can't be
+/// asked. Blocking (on Unix it asks `ps`).
+pub fn identity(pid: u32) -> Option<Identity> {
+    imp::identity(pid)
+}
+
 /// Who holds the terminal a shell runs in ([`foreground`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Foreground {
@@ -500,6 +516,23 @@ fn parse_ps(text: &str) -> Vec<Process> {
         .collect()
 }
 
+/// `ps -o lstart= -o command=` (`LC_ALL=C`): `Wed Dec  9 06:36:14 2026
+/// python3 -m http.server 8765`; the start is its first five words.
+#[cfg(any(unix, test))]
+fn parse_identity(text: &str) -> Option<Identity> {
+    let line = text.lines().find(|line| !line.trim().is_empty())?.trim();
+    let mut rest = line;
+    let mut started = Vec::with_capacity(5);
+    for _ in 0..5 {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        started.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    let command = rest.trim();
+    (!command.is_empty() && started.iter().all(|word| !word.is_empty())).then(|| Identity { started: started.join(" "), command: command.to_owned() })
+}
+
 /// The process listening on `port` in `netstat -ano` output, IPv4 or IPv6.
 /// A listener is told by its foreign address (`0.0.0.0:0`, `[::]:0`), not
 /// by the state's word, which Windows translates (German says `ABHÖREN`).
@@ -536,6 +569,32 @@ fn proc_net_listeners(text: &str, port: u16) -> Vec<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ps_start_and_command_read_as_an_identity() {
+        let identity = parse_identity("Wed Dec  9 06:36:14 2026 python3 -m http.server 8765 --bind 127.0.0.1\n").unwrap();
+        assert_eq!(identity.started, "Wed Dec 9 06:36:14 2026");
+        assert_eq!(identity.command, "python3 -m http.server 8765 --bind 127.0.0.1");
+        assert_eq!(parse_identity(""), None, "gone");
+        assert_eq!(parse_identity("Wed Dec  9 06:36:14 2026\n"), None, "no command");
+    }
+
+    /// A process reads as itself twice, and as something else once a
+    /// later one could have its pid.
+    #[test]
+    fn a_running_process_has_a_stable_identity_until_it_ends() {
+        let mut child = std::process::Command::new(if cfg!(windows) { "ping" } else { "sleep" })
+            .args(if cfg!(windows) { &["-n", "30", "127.0.0.1"][..] } else { &["30"][..] })
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let first = identity(child.id()).expect("a running child has an identity");
+        assert_eq!(identity(child.id()), Some(first.clone()));
+        assert!(first.command.to_lowercase().contains(if cfg!(windows) { "ping" } else { "sleep 30" }), "{first:?}");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_ne!(identity(child.id()), Some(first));
+    }
 
     #[test]
     fn a_tree_worked_when_its_processes_changed_or_it_used_real_cpu_time() {
