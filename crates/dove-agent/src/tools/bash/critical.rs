@@ -23,8 +23,10 @@ const MAX_DEPTH: usize = 4;
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"];
 const EVALUATORS: &[&str] = &["iex", "invoke-expression"];
 const DOWNLOADERS: &[&str] = &["curl", "wget", "fetch", "iwr", "irm", "invoke-webrequest", "invoke-restmethod"];
-/// Prefixes that run the command after them.
-const WRAPPERS: &[&str] = &["sudo", "doas", "env", "nohup", "time", "nice", "ionice", "exec", "command", "builtin", "stdbuf", "timeout"];
+/// Prefixes that run the command after them; agents' permission rules
+/// ([`crate::permissions`]) look past the same ones.
+const WRAPPERS: &[&str] =
+    &["sudo", "doas", "env", "nohup", "time", "nice", "ionice", "exec", "command", "builtin", "stdbuf", "timeout", "xargs"];
 /// Commands that write every file argument (`tee`, PowerShell's content
 /// cmdlets).
 const FILE_WRITERS: &[&str] = &["tee", "set-content", "add-content", "out-file"];
@@ -169,17 +171,12 @@ impl<'t> Cmd<'t> {
         let mut words = vec![(value(name, source), name)];
         let mut cursor = node.walk();
         words.extend(node.children_by_field_name("argument", &mut cursor).map(|arg| (value(arg, source), arg)));
-        let mut sudo = false;
-        loop {
-            let name = program(&words.first()?.0);
-            if !WRAPPERS.contains(&name.as_str()) {
-                break;
-            }
-            sudo |= name == "sudo" || name == "doas";
-            words.remove(0);
-            while words.first().is_some_and(|(word, _)| is_wrapper_option(word)) {
-                words.remove(0);
-            }
+        let values: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+        let start = command_start(&values);
+        let sudo = values[..start].iter().any(|word| matches!(program(word).as_str(), "sudo" | "doas"));
+        let mut words = words.split_off(start);
+        if words.is_empty() {
+            return None;
         }
         let name = program(&words.remove(0).0);
         Some(Cmd { name, args: words, sudo })
@@ -278,16 +275,9 @@ impl<'t> Cmd<'t> {
                 {
                     return Some(downloaded_code(&from));
                 }
-                script_after(&args, |arg| arg == "-c" || is_short_cluster(arg) && arg.ends_with('c'))
-                    .and_then(|script| scan(&script, depth + 1, dirs))
+                shell_script(name, &args).and_then(|script| scan(&script, depth + 1, dirs))
             }
-            "cmd" => script_after(&args, |arg| matches!(arg.to_ascii_lowercase().as_str(), "/c" | "/k" | "/r"))
-                .and_then(|script| scan(&script, depth + 1, dirs)),
-            "powershell" | "pwsh" => script_after(&args, |arg| {
-                let arg = arg.to_ascii_lowercase();
-                arg == "-c" || arg.len() >= 4 && "-command".starts_with(&arg)
-            })
-            .and_then(|script| scan(&script, depth + 1, dirs)),
+            "cmd" | "powershell" | "pwsh" => shell_script(name, &args).and_then(|script| scan(&script, depth + 1, dirs)),
             _ => None,
         }
     }
@@ -363,6 +353,59 @@ fn is_wrapper_option(word: &str) -> bool {
     word.starts_with('-')
         || word.contains('=')
         || word.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok()
+}
+
+/// Where the command of `words` starts: past leading assignments (`X=1`)
+/// and wrappers with their options and values (`sudo -u bob`, `env X=1`,
+/// `timeout 5s`, `nice -n 10`).
+pub(crate) fn command_start(words: &[&str]) -> usize {
+    let mut at = 0;
+    let mut wrapper: Option<String> = None;
+    while let Some(word) = words.get(at) {
+        let name = program(word);
+        if WRAPPERS.contains(&name.as_str()) {
+            wrapper = Some(name);
+        } else if let Some(wrapper) = &wrapper
+            && is_wrapper_option(word)
+        {
+            if wrapper_value_options(wrapper).contains(word) {
+                at += 1;
+            }
+        } else if !(word.contains('=') && !word.starts_with(['-', '='])) {
+            break;
+        }
+        at += 1;
+    }
+    at
+}
+
+/// A wrapper's options that take the next word as their value.
+fn wrapper_value_options(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "sudo" => &["-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-T", "--user", "--group", "--host", "--prompt", "--chdir", "--role", "--type", "--other-user"],
+        "doas" => &["-u", "-C"],
+        "env" => &["-u", "-C", "--unset", "--chdir"],
+        "nice" => &["-n", "--adjustment"],
+        "ionice" => &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"],
+        "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
+        "xargs" => &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--max-lines", "--max-chars", "--delimiter", "--eof", "--arg-file"],
+        _ => &[],
+    }
+}
+
+/// The script a shell runs from its arguments: `bash -c '…'`, `cmd /c …`,
+/// `powershell -Command …`. `name` as [`program`] spells it.
+pub(crate) fn shell_script(name: &str, args: &[&str]) -> Option<String> {
+    match name {
+        name if SHELLS.contains(&name) => script_after(args, |arg| arg == "-c" || is_short_cluster(arg) && arg.ends_with('c')),
+        "cmd" => script_after(args, |arg| matches!(arg.to_ascii_lowercase().as_str(), "/c" | "/k" | "/r")),
+        "powershell" | "pwsh" => script_after(args, |arg| {
+            let arg = arg.to_ascii_lowercase();
+            arg == "-c" || arg.len() >= 4 && "-command".starts_with(&arg)
+        }),
+        _ => None,
+    }
 }
 
 /// `-abc`: single-letter flags run together.

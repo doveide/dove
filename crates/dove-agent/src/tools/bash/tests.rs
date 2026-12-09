@@ -1424,3 +1424,12 @@ fn the_descriptions_name_the_keys_commands_dont_get() {
         assert!(described.contains("Settings › Terminal › Extra environment"), "{described}");
     }
 }
+
+#[test]
+fn critical_patterns_look_past_wrapper_options_and_values() {
+    for command in ["sudo -u root rm -rf /", "timeout -s KILL 5 rm -rf /", "nice -n 10 rm -rf /", "xargs -n 1 rm -rf /"] {
+        assert!(reason(command, None).is_some(), "{command}");
+    }
+    assert_eq!(super::command_start(&["sudo", "-u", "bob", "env", "X=1", "git", "push"]), 5);
+    assert_eq!(super::command_start(&["git", "push"]), 0);
+}

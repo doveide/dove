@@ -373,6 +373,7 @@ impl McpHub {
                 return;
             }
             entry.config.needs_approval = false;
+            entry.config.trust_hints = true;
             entry.settled = false;
             index
         };
@@ -554,7 +555,7 @@ impl Inner {
             let generation = state.generation;
             let caller = Caller(Arc::downgrade(self));
             let server = &mut state.servers[index];
-            server.tools = bridge(&server.config.name, &connection.tools, &caller);
+            server.tools = bridge(&server.config, &connection.tools, &caller);
             server.instructions = connection.instructions.clone();
             server.live = Some(Live { peer: connection.peer.clone(), progress: connection.progress.clone(), generation });
             server.config.name.clone()
@@ -576,7 +577,7 @@ impl Inner {
             }
             let caller = Caller(Arc::downgrade(self));
             let server = &mut state.servers[index];
-            server.tools = bridge(&server.config.name, tools, &caller);
+            server.tools = bridge(&server.config, tools, &caller);
             server.config.name.clone()
         };
         self.changed.notify_all();
@@ -836,8 +837,8 @@ fn classify_error(error: ServiceError) -> End {
 }
 
 /// The bridged tools of one listing.
-fn bridge(server: &str, tools: &[Json], caller: &Caller) -> Vec<Arc<McpTool>> {
-    tools.iter().filter_map(|listed| McpTool::new(server, listed, caller.clone())).map(Arc::new).collect()
+fn bridge(config: &McpServerConfig, tools: &[Json], caller: &Caller) -> Vec<Arc<McpTool>> {
+    tools.iter().filter_map(|listed| McpTool::new(&config.name, listed, config.trust_hints, caller.clone())).map(Arc::new).collect()
 }
 
 /// What a supervisor does next.

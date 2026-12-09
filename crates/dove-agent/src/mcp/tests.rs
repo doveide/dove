@@ -296,6 +296,7 @@ pub(crate) fn stdio(name: &str, scratch: &Scratch, mode: &str) -> McpServerConfi
         enabled: true,
         instructions: true,
         needs_approval: false,
+        trust_hints: true,
     }
 }
 
@@ -313,6 +314,7 @@ pub(crate) fn named_remote(name: &str, url: &str) -> McpServerConfig {
         enabled: true,
         instructions: true,
         needs_approval: false,
+        trust_hints: true,
     }
 }
 
