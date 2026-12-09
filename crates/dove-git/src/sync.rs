@@ -794,13 +794,45 @@ pub fn init(root: &Path) -> Result<()> {
 /// its own, unless a line already says exactly that.
 pub fn ignore(root: &Path, path: &str) -> Result<()> {
     let file = root.join(".gitignore");
-    let text = fs::read_to_string(&file).unwrap_or_default();
-    let entry = format!("/{}", path.trim_start_matches('/'));
-    fs::write(&file, ignored(&text, &entry)).with_context(|| format!("writing {}", file.display()))
+    // Only a missing file is an empty one: rewriting one that can't be read
+    // (UTF-16, Latin-1, locked) would lose every rule in it.
+    let text = match fs::read(&file) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| anyhow!("{} isn't UTF-8 text, so dove left it as it is", file.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", file.display())),
+    };
+    let out = ignored(&text, &format!("/{}", ignore_pattern(path.trim_start_matches('/'))));
+    if out == text {
+        return Ok(());
+    }
+    // Through a file beside it, renamed into place: a failed write leaves
+    // the old one whole.
+    let temp = root.join(format!(".gitignore.{}.tmp", std::process::id()));
+    fs::write(&temp, out)
+        .and_then(|()| fs::rename(&temp, &file))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&temp);
+        })
+        .with_context(|| format!("writing {}", file.display()))
+}
+
+/// `path` as a `.gitignore` pattern that matches only it: git's wildcards,
+/// `\` and trailing spaces escaped with `\`.
+fn ignore_pattern(path: &str) -> String {
+    let kept = path.trim_end_matches(' ');
+    let mut out = String::with_capacity(path.len() + 4);
+    for ch in kept.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push_str(&"\\ ".repeat(path.len() - kept.len()));
+    out
 }
 
 fn ignored(text: &str, entry: &str) -> String {
-    if text.lines().any(|line| line.trim() == entry) {
+    if text.lines().any(|line| line.trim() == entry.trim()) {
         return text.to_owned();
     }
     let mut out = text.to_owned();
@@ -1420,6 +1452,42 @@ mod tests {
         assert_eq!(merge_state(&root).unwrap(), None);
         assert_eq!(fs::read_to_string(root.join("g.rs")).unwrap(), "a\nmine\ntheirs\nz\n");
         assert_eq!(cli::git(&root, &["rev-list", "--count", "HEAD"]).unwrap().trim(), "3", "the patch is a commit on main");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignoring_keeps_the_rules_and_matches_only_the_file() {
+        let root = scratch("ignore");
+        let gitignore = root.join(".gitignore");
+        ignore(&root, "a.txt").unwrap();
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), "/a.txt\n", "a missing file starts empty");
+
+        // A UTF-16 file can't be read as text: it stays as it is.
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain("target/\r\n*.tmp\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        fs::write(&gitignore, &utf16).unwrap();
+        let error = ignore(&root, "b.txt").unwrap_err().to_string();
+        assert!(error.contains("isn't UTF-8"), "{error}");
+        assert_eq!(fs::read(&gitignore).unwrap(), utf16);
+        // Nor is one that fails to read for another reason replaced.
+        fs::remove_file(&gitignore).unwrap();
+        fs::create_dir(&gitignore).unwrap();
+        assert!(ignore(&root, "b.txt").is_err());
+        assert!(gitignore.is_dir());
+        fs::remove_dir(&gitignore).unwrap();
+
+        // Wildcards in the name are matched as they are (git judges the
+        // names without the files, which Windows wouldn't allow).
+        fs::write(&gitignore, "/target\n").unwrap();
+        ignore(&root, "notes[1].txt").unwrap();
+        ignore(&root, "a*b").unwrap();
+        ignore(&root, "trail ").unwrap();
+        ignore(&root, "trail ").unwrap();
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), "/target\n/notes\\[1].txt\n/a\\*b\n/trail\\ \n");
+        let matched = |name: &str| cli::git(&root, &["check-ignore", "-q", "--", name]).is_ok();
+        assert!(matched("notes[1].txt") && matched("a*b") && matched("trail "));
+        assert!(!matched("notes1.txt") && !matched("ab") && !matched("trail"));
+        let left: Vec<_> = fs::read_dir(&root).unwrap().filter_map(|entry| entry.ok()?.file_name().into_string().ok()).filter(|name| name.ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "no temporary file is left: {left:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }
