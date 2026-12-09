@@ -124,7 +124,19 @@ pub(crate) fn toggle_comments(lines: &[&str], prefix: &str) -> Vec<String> {
             })
             .collect();
     }
-    let indent = filled.iter().map(|line| line.len() - line.trim_start().len()).min().unwrap_or(0);
+    // The leading whitespace every line shares, so lines indented with
+    // different characters (a tab, a no-break space) are cut where they agree.
+    let indent = filled.iter().fold(None::<&str>, |common, line| {
+        let lead = &line[..line.len() - line.trim_start().len()];
+        Some(match common {
+            None => lead,
+            Some(common) => {
+                let shared = common.char_indices().zip(lead.chars()).find(|((_, a), b)| a != b).map_or(common.len().min(lead.len()), |((at, _), _)| at);
+                &common[..shared]
+            }
+        })
+    });
+    let indent = indent.map_or(0, str::len);
     lines
         .iter()
         .map(|line| if line.trim().is_empty() { line.to_string() } else { format!("{}{prefix} {}", &line[..indent], &line[indent..]) })
@@ -970,6 +982,15 @@ mod tests {
         let lines = ["    loop {", "", "        edits.settled().await;", "    }"];
         let on = toggle_comments(&lines, "//");
         assert_eq!(on, ["    // loop {", "", "    //     edits.settled().await;", "    // }"]);
+        let refs: Vec<&str> = on.iter().map(String::as_str).collect();
+        assert_eq!(toggle_comments(&refs, "//"), lines);
+    }
+
+    #[test]
+    fn comments_on_lines_indented_with_a_tab_and_a_no_break_space() {
+        let lines = ["\tlet a = 1;", "\u{a0}let b = 2;"];
+        let on = toggle_comments(&lines, "//");
+        assert_eq!(on, ["// \tlet a = 1;", "// \u{a0}let b = 2;"]);
         let refs: Vec<&str> = on.iter().map(String::as_str).collect();
         assert_eq!(toggle_comments(&refs, "//"), lines);
     }
