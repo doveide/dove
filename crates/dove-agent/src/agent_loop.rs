@@ -1086,10 +1086,10 @@ impl Agent {
                     // (Elsewhere: that turn may be running in the other dove.)
                     if interrupted_turn(&branch) && !self.elsewhere {
                         let unfinished = unfinished_calls(&branch);
-                        cut_turn = Some(unfinished.iter().map(|(_, name)| name.clone()).collect::<Vec<String>>());
+                        cut_turn = Some(unfinished.iter().map(|call| call.shown.clone()).collect::<Vec<String>>());
                         // Each call gets its result, so the next request is
                         // whole without dropping the calls.
-                        for (id, name) in unfinished {
+                        for UnfinishedCall { id, name, .. } in unfinished {
                             let text = unran_text(Unran::Closed);
                             self.persist(EntryBody::Message {
                                 message: Message::ToolResult(ToolResultMessage {
@@ -5520,10 +5520,19 @@ fn tool_calls(message: &AssistantMessage) -> Vec<(String, String, Json)> {
         .collect()
 }
 
-/// The calls (id, tool name) of the branch's last assistant message that
-/// have no result on the branch: what a turn cut off left running. None
-/// when a prompt came after it, or when the turn failed.
-fn unfinished_calls(branch: &[Entry]) -> Vec<(String, String)> {
+/// A call a turn cut off left running: its id, its tool's name as called,
+/// and the tool it ran (a `tool` call's, the one it named) for the notice.
+#[derive(Debug, PartialEq)]
+struct UnfinishedCall {
+    id: String,
+    name: String,
+    shown: String,
+}
+
+/// The calls of the branch's last assistant message that have no result
+/// on the branch: what a turn cut off left running. None when a prompt
+/// came after it, or when the turn failed.
+fn unfinished_calls(branch: &[Entry]) -> Vec<UnfinishedCall> {
     let Some(at) = branch
         .iter()
         .rposition(|entry| matches!(entry.body, EntryBody::Message { message: Message::Assistant(_) }))
@@ -5545,7 +5554,10 @@ fn unfinished_calls(branch: &[Entry]) -> Vec<(String, String)> {
     tool_calls(reply)
         .into_iter()
         .filter(|(id, ..)| !answered.contains(id.as_str()))
-        .map(|(id, name, _)| (id, name))
+        .map(|(id, name, arguments)| {
+            let shown = gateway_call(&name, &arguments).map_or_else(|| name.clone(), |(target, _)| target.to_owned());
+            UnfinishedCall { id, name, shown }
+        })
         .collect()
 }
 

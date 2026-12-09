@@ -851,24 +851,17 @@ impl AgentsPage {
                             .items_center()
                             .gap(px(5.))
                             .children(past.roles.iter().map(|role| role_icon(*role, if matches!(role, Role::Worker | Role::Ai) { 13. } else { 15. }, &t)))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(past.label()))
-                            .when_some(resume, |this, resume| {
-                                this.child(
-                                    div()
-                                        .id(SharedString::from(format!("past-resume-{id}")))
-                                        .control(gpui_kit::accesskit::Role::Button, "Resume", &t)
-                                        .text_size(px(11.5))
-                                        .text_color(t.blue)
-                                        .cursor_pointer()
-                                        .hover(|this| this.underline())
-                                        .child("Resume")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.resume_past(&resume, window, cx);
-                                        })),
-                                )
-                            }),
-                    ),
+                            // The whole line, wrapped: what was cut off.
+                            .child(div().flex_1().min_w_0().text_size(px(11.5)).line_height(px(15.)).text_color(t.text_muted).child(past.label())),
+                    )
+                    .when_some(resume, |this, resume| {
+                        this.child(div().flex().pt(px(3.)).child(div().flex_1()).child(
+                            Btn::new("past-resume", "Resume").primary().on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.resume_past(&resume, window, cx);
+                            })),
+                        ))
+                    }),
             )
             .child(if hovered {
                 div()
