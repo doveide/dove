@@ -310,3 +310,14 @@ fn runs_starting_at_once_get_different_numbers() {
     assert_eq!(sorted, (1..=16).collect::<Vec<u32>>(), "{numbers:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn today_starts_at_midnight_not_a_day_ago() {
+    let midnight = 100 * DAY_MS;
+    let now = midnight + 9 * 3_600_000;
+    let last_night = RunRecord { head: head("late", midnight - 3_600_000), events: Vec::new() };
+    let this_morning = RunRecord { head: head("early", midnight + 3_600_000), events: Vec::new() };
+    assert!(!Range::Today.contains(&last_night, now, midnight));
+    assert!(Range::Today.contains(&this_morning, now, midnight));
+    assert!(Range::Week.contains(&last_night, now, midnight));
+}

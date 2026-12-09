@@ -223,7 +223,7 @@ impl RunsView {
         let query = self.search.read(cx).value().to_string();
         self.runs
             .iter()
-            .filter(|run| self.range.contains(run, now))
+            .filter(|run| self.range.contains(run, now, day_start_ms()))
             .filter(|run| self.filter.matches(run, live.contains_key(&run.head.id)))
             .filter(|run| runs::search_matches(run, &query))
             .cloned()
@@ -408,7 +408,7 @@ impl RunsView {
 
     fn render_filters(&self, runs: &[Arc<RunRecord>], live: &HashMap<String, Entity<crate::agents::AgentSession>>, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let now = chrono::Utc::now().timestamp_millis();
-        let in_range: Vec<&Arc<RunRecord>> = runs.iter().filter(|run| self.range.contains(run, now)).collect();
+        let in_range: Vec<&Arc<RunRecord>> = runs.iter().filter(|run| self.range.contains(run, now, day_start_ms())).collect();
         let selected = Filter::ALL.iter().position(|filter| *filter == self.filter);
         let mut seg = Segmented::new("runs-filter").selected(selected);
         for filter in Filter::ALL {
@@ -993,7 +993,7 @@ impl Render for RunsView {
         let rows = self.visible(&live, cx);
         let in_range: Vec<Arc<RunRecord>> = {
             let now = chrono::Utc::now().timestamp_millis();
-            self.runs.iter().filter(|run| self.range.contains(run, now)).cloned().collect()
+            self.runs.iter().filter(|run| self.range.contains(run, now, day_start_ms())).cloned().collect()
         };
         let selected = self.selected.as_ref().and_then(|id| self.runs.iter().find(|run| run.head.id == *id)).cloned();
         let more = rows.len().saturating_sub(self.shown);
@@ -1250,6 +1250,12 @@ fn run_again(run: &Arc<RunRecord>, node: &str, model: Option<Arc<str>>, save: bo
             });
         })
         .detach();
+}
+
+/// Local midnight that began today, in Unix milliseconds.
+fn day_start_ms() -> i64 {
+    let today = chrono::Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap_or_default();
+    today.and_local_timezone(chrono::Local).earliest().map_or(0, |at| at.timestamp_millis())
 }
 
 #[cfg(test)]

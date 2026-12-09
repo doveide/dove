@@ -75,7 +75,7 @@ impl ChangesPage {
         let (title, short, meta_who, when) = match &opened.what {
             What::Commit { id, summary, author, email, time } => {
                 let you = self.snapshot.as_ref().and_then(|snapshot| snapshot.me.as_deref()).is_some_and(|me| me.eq_ignore_ascii_case(email));
-                let when = model::ago(Self::now_unix() - time).replace("h ago", " hours ago");
+                let when = super::gitkit::long_ago(Self::now_unix() - time);
                 (summary.clone(), id[..id.len().min(7)].to_string(), if you { "you".to_string() } else { author.clone() }, Some(when))
             }
             What::PullRequest { number, title } => (title.clone(), format!("#{number}"), String::new(), None),

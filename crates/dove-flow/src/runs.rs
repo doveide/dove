@@ -1448,8 +1448,13 @@ impl Range {
         }
     }
 
-    pub fn contains(self, run: &RunRecord, now_ms: i64) -> bool {
-        now_ms - run.head.started_at < self.days() * DAY_MS
+    /// Whether `run` started in this range; Today is since `day_start_ms`,
+    /// the local midnight that began today.
+    pub fn contains(self, run: &RunRecord, now_ms: i64, day_start_ms: i64) -> bool {
+        match self {
+            Range::Today => run.head.started_at >= day_start_ms,
+            _ => now_ms - run.head.started_at < self.days() * DAY_MS,
+        }
     }
 }
 
