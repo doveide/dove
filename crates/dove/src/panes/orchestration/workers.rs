@@ -51,7 +51,8 @@ struct Card {
     task: SharedString,
     /// The pill: the phase, what it waits on, or its held change.
     pill: (SharedString, Hsla),
-    isolated: bool,
+    /// Where it works: its copy's branch, a copy that is gone, or the tree.
+    place: (IconName, SharedString),
     progress: Progress,
     footer: SharedString,
     /// When it started and, once finished, ended.
@@ -145,7 +146,7 @@ impl WorkersPanel {
                     phase,
                     task: SharedString::from(model::first_line(&agent.task).to_string()),
                     pill,
-                    isolated: orchestration.is_isolated(&agent.name),
+                    place: place(&agent.name, orchestration.is_isolated(&agent.name), agent.isolated),
                     progress: model::progress(agent, session.board()),
                     footer: footer.into(),
                     span: session.subagent_span(&agent.id),
@@ -171,11 +172,7 @@ impl WorkersPanel {
         let name = card.name.clone();
         let (pill_label, pill_color) = card.pill.clone();
         let accent_border = t.accent_border;
-        let branch = if card.isolated {
-            (IconName::GitBranch, SharedString::from(format!("w/{}", card.name)))
-        } else {
-            (IconName::Folder, SharedString::new_static("in your tree"))
-        };
+        let branch = card.place.clone();
         v_flex()
             .id(("orchestration-card", key))
             .flex_none()
@@ -537,6 +534,19 @@ fn edited_files(session: &AgentSession, name: &str) -> usize {
     paths.len()
 }
 
+/// Where worker `name` works, for its card: the branch of its copy while
+/// the copy is there, "in its own copy" once a copy it had is gone (merged,
+/// discarded or stopped), else the lead's tree.
+fn place(name: &str, has_copy: bool, isolated: bool) -> (IconName, SharedString) {
+    if has_copy {
+        (IconName::GitBranch, format!("w/{name}").into())
+    } else if isolated {
+        (IconName::GitBranch, SharedString::new_static("in its own copy"))
+    } else {
+        (IconName::Folder, SharedString::new_static("in your tree"))
+    }
+}
+
 /// The pill word of a working agent, from its latest tool call.
 fn activity_word(agent: &Subagent) -> &'static str {
     let activity = agent.activity.as_deref().map(model::first_line).unwrap_or_default();
@@ -805,3 +815,18 @@ impl Render for WorkersPanel {
 
 /// The graph's width at least, so a narrow block scrolls sideways.
 const CARDS_MIN_W: f32 = 880.;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // `super::*` brings in `gpui::test`; this is a plain test.
+    use std::prelude::rust_2024::test;
+
+    #[test]
+    fn an_isolated_worker_is_never_in_your_tree() {
+        assert_eq!(place("Scout", true, true).1.as_ref(), "w/Scout");
+        // Its copy is gone once it stopped or merged: still not the tree.
+        assert_eq!(place("Scout", false, true).1.as_ref(), "in its own copy");
+        assert_eq!(place("Scout", false, false).1.as_ref(), "in your tree");
+    }
+}

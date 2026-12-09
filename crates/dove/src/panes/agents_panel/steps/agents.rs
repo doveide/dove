@@ -327,6 +327,7 @@ mod tests {
             parent: None,
             agent: Some("runner".into()),
             node: None,
+            isolated: false,
         };
         let mut steps = vec![
             Step { object: who("Parser", Some(Role::Worker)), ..step(End::Took(None)) },

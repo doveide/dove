@@ -489,6 +489,9 @@ pub struct Subagent {
     /// The flow node it is a copy of (`worker`, `n5`, `swarm/inner`), once
     /// the runtime runs flows.
     pub node: Option<NodePath>,
+    /// It works in a copy of the project of its own (isolation), not in
+    /// the lead's tree.
+    pub isolated: bool,
 }
 
 /// What a Flock agent-to-agent message is.
