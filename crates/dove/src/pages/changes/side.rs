@@ -908,7 +908,7 @@ impl ChangesPage {
                 .flex_col()
                 .flex_1()
                 .child(
-                    empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "Sign in to see pull requests", "Dove asks GitHub for read and comment access to this repository only.", 250., t)
+                    empty_note(IconName::GitPullRequest, t.veil(0x0f), t.text_secondary, "Sign in to see pull requests", "Dove signs in through GitHub CLI (gh), which asks GitHub for access to all your repositories.", 250., t)
                         .pt(px(40.))
                         .child(div().flex().pt(px(4.)).child(Btn::new("changes-gh-sign-in", "Sign in with GitHub").primary().on_click(cx.listener(|this, _, window, cx| this.sign_in(window, cx)))))
                         .child(div().text_size(px(11.5)).text_color(t.text_faint).child("You can still commit and push without it.")),
