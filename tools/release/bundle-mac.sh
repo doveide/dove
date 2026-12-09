@@ -49,6 +49,9 @@ if [[ -z "$binary" ]]; then
     echo "Building dove $version"
     # whisper.cpp (CMake) and the Rust code target the same macOS as LSMinimumSystemVersion.
     export MACOSX_DEPLOYMENT_TARGET=11.0
+    # Every package, dev-dependencies too: build.rs lists them for Settings > About
+    # Dove > Licenses with cargo metadata --offline, and a release build fails without.
+    cargo fetch --locked
     # Packed: rustc runs dsymutil before stripping, leaving target/release/dove.dSYM.
     CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed cargo build --release --locked -p dove
     binary="$PWD/target/release/dove"

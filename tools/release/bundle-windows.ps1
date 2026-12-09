@@ -72,6 +72,9 @@ if (-not $Binary) {
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
     # whisper.cpp for any x64 CPU rather than this machine's (#59).
     $env:GGML_NATIVE = 'OFF'
+    # Every package, dev-dependencies too: build.rs lists them for Settings > About
+    # Dove > Licenses with cargo metadata --offline, and a release build fails without.
+    Invoke-Tool cargo @('fetch', '--locked')
     Invoke-Tool cargo @('build', '--release', '--locked', '-p', 'dove', '--target-dir', $target)
     $Binary = (Resolve-Path (Join-Path $target 'release\dove.exe')).Path
 }
