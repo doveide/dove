@@ -119,6 +119,34 @@ pub fn waiting_label() -> String {
     }
 }
 
+/// A task held by Tasks at once, as its chat shows it until it starts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    /// The prompt it starts with.
+    pub prompt: String,
+    /// Why it waits: "5 tasks at once; 5 are working".
+    pub reason: String,
+}
+
+/// `session`'s wait, while it waits for a free slot.
+pub fn held(session: &Entity<AgentSession>, cx: &App) -> Option<Held> {
+    let prompt = waiting_prompt(session, cx)?;
+    Some(Held { prompt, reason: reason(limit(), working(cx)) })
+}
+
+/// "5 tasks at once; 5 are working", "1 task at once; 1 is working".
+fn reason(limit: usize, working: usize) -> String {
+    let at_once = if limit == 1 { "1 task at once".to_string() } else { format!("{limit} tasks at once") };
+    let are = if working == 1 { "is" } else { "are" };
+    format!("{at_once}; {working} {are} working")
+}
+
+/// How many of the tasks `keep` picks wait for a free slot.
+pub fn waiting_count(cx: &App, keep: impl Fn(&AgentSession) -> bool) -> usize {
+    let Some(waiting) = cx.try_global::<Waiting>() else { return 0 };
+    waiting.list.iter().filter_map(|queued| queued.session.upgrade()).filter(|session| keep(session.read(cx))).count()
+}
+
 #[cfg(test)]
 mod tests {
     use std::prelude::rust_2024::test;
@@ -142,6 +170,27 @@ mod tests {
             assert_eq!(waiting_prompt(&session, cx).as_deref(), Some("fix the gutter"));
             session.update(cx, |session, cx| session.cancel(cx));
             assert_eq!(waiting_prompt(&session, cx), None, "Stop takes it out of the wait: its prompt is never sent");
+        });
+    }
+
+    #[test]
+    fn a_held_task_shows_its_prompt_and_why_it_waits() {
+        assert_eq!(reason(5, 5), "5 tasks at once; 5 are working");
+        assert_eq!(reason(1, 1), "1 task at once; 1 is working");
+        let cx = gpui_test::TestAppContext::single();
+        cx.update(|cx| {
+            crate::agents::tests::install_store(cx);
+            let (held_one, other) = (cx.new(|_| crate::agents::tests::session()), cx.new(|_| crate::agents::tests::session()));
+            assert_eq!(held(&held_one, cx), None, "a task that started waits for nothing");
+            let queued = Queued { session: held_one.downgrade(), prompt: "fix the gutter\nin the diff".into(), attachments: Vec::new() };
+            cx.default_global::<Waiting>().list.push(queued);
+            let shown = held(&held_one, cx).expect("it waits");
+            assert_eq!(shown.prompt, "fix the gutter\nin the diff");
+            assert_eq!(shown.reason, reason(limit(), 0));
+            assert_eq!(crate::tasks::title_of(&held_one, cx).as_ref(), "fix the gutter", "titled from its prompt, not the agent's name");
+            assert_eq!(held(&other, cx), None);
+            assert_eq!(waiting_count(cx, |_| true), 1);
+            assert_eq!(waiting_count(cx, |_| false), 0);
         });
     }
 }

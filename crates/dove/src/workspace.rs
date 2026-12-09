@@ -3340,6 +3340,7 @@ impl Workspace {
             branch,
             problems: Some(problems::counts(cx)),
             working,
+            waiting: tasks::waiting_of(Some(project.root()), cx),
             needs_you,
             cursor,
             indent,

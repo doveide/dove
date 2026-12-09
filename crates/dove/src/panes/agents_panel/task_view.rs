@@ -1760,6 +1760,9 @@ impl Render for TaskView {
             .size_full()
         };
         let ready = self.render_ready(&t, cx);
+        // Held by Settings › Agents › Tasks at once: nothing has read its
+        // prompt yet, so the chat shows it and why it waits.
+        let held = if self.agent.is_none() { crate::ai::queue::held(&self.session, cx).map(|held| held_card(held, &t)) } else { None };
         let keyboard = window.last_input_was_keyboard();
         let loose = match self.agent.clone() {
             None => self.render_loose_requests(keyboard, &t, cx),
@@ -1829,6 +1832,7 @@ impl Render for TaskView {
             .children(paused)
             .children(pinned)
             .children(ready)
+            .children(held)
             .child(div().relative().flex_1().min_h_0().w_full().child(chat).child(watch).child(chat_scrollbar(&self.list, &t)).children(latest))
             .children(loose)
             .children(if self.agent.is_none() { super::queued::queued_rows(&self.session, &self.composer, &t, cx) } else { None })
@@ -1839,6 +1843,26 @@ impl Render for TaskView {
             .children(card)
             .child(drop_target(&t))
     }
+}
+
+/// A task Tasks at once holds: the prompt it starts with, as your bubble,
+/// and why it waits ("5 tasks at once; 5 are working").
+fn held_card(held: crate::ai::queue::Held, t: &Tokens) -> AnyElement {
+    let note = v_flex()
+        .min_w_0()
+        .gap(px(2.))
+        .child(div().text_size(px(12.5)).text_color(t.text).child("Waiting for a free slot"))
+        .child(div().text_size(px(12.)).text_color(t.text_muted).child(format!("{}. It starts when one of them finishes.", held.reason)));
+    v_flex()
+        .id("held-task")
+        .flex_none()
+        .w_full()
+        .px(px(14.))
+        .pt(px(12.))
+        .gap(px(10.))
+        .child(super::chat::said_bubble(held.prompt.into(), t))
+        .child(h_flex().w_full().items_start().gap(px(7.)).child(Icon::new(IconName::Clock).flex_none().mt(px(2.)).size(px(13.)).text_color(t.text_muted)).child(note))
+        .into_any_element()
 }
 
 /// The group the chat's drop highlight follows.

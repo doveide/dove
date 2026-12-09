@@ -1569,6 +1569,9 @@ impl Agent {
             self.kept_warm = None;
             self.open_turn();
             self.add_user_input(input.clone());
+            // A run takes long: its chat is titled from the prompt now,
+            // not once the run is over.
+            self.request_title();
         }
         files.extend(input.attachments.iter().map(|attachment| attachment.path.to_string_lossy().replace('\\', "/")));
         let payload = Payload { from: None, text, data, files, ok: None };
@@ -2292,7 +2295,8 @@ impl Agent {
         }
     }
 
-    /// Title the session after its first turn (the `@titles` role's model,
+    /// Title the session after its first turn, or as the first run it
+    /// conducts starts (the `@titles` role's model,
     /// else `@runner`'s, else the current one), on a thread of its own. The input is the
     /// first prompt with text, without its attachment markers.
     fn request_title(&mut self) {

@@ -139,7 +139,7 @@ impl BasePanel for TaskPanel {
 
 impl Panel for TaskPanel {
     fn tab_name(&self, cx: &App) -> Option<SharedString> {
-        Some(self.view.as_ref().map_or_else(|| "Task".into(), |view| view.read(cx).session().read(cx).title()))
+        Some(self.view.as_ref().map_or_else(|| "Task".into(), |view| crate::tasks::title_of(view.read(cx).session(), cx)))
     }
 
     fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

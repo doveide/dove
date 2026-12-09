@@ -26,8 +26,10 @@ pub struct StatusInfo {
     pub branch: Option<(SharedString, usize, usize)>,
     /// Errors and warnings; `None` with no project open (no item at all).
     pub problems: Option<(usize, usize)>,
-    /// Agents working, and tasks waiting on you.
+    /// Agents working, tasks waiting for a free slot (Settings › Agents ›
+    /// Tasks at once), and tasks waiting on you.
     pub working: usize,
+    pub waiting: usize,
     pub needs_you: usize,
     /// The active file's caret ("Ln 44, Col 17"), indentation ("Spaces: 4"),
     /// encoding and language.
@@ -54,6 +56,7 @@ impl StatusInfo {
             branch: None,
             problems: None,
             working: 0,
+            waiting: 0,
             needs_you: 0,
             cursor: None,
             indent: None,
@@ -148,6 +151,7 @@ impl RenderOnce for StatusBar {
             branch,
             problems,
             working,
+            waiting,
             needs_you,
             cursor,
             indent,
@@ -170,7 +174,7 @@ impl RenderOnce for StatusBar {
             cursor
         };
         let language = language.filter(|_| !fit.icon_tabs);
-        let working = if fit.icon_tabs { 0 } else { working };
+        let (working, waiting) = if fit.icon_tabs { (0, 0) } else { (working, waiting) };
         let info = (&popups, open);
         let problems = problems.map(|(errors, warnings)| {
             let name = match (errors, warnings) {
@@ -198,12 +202,13 @@ impl RenderOnce for StatusBar {
                     }
                 })
         });
-        let agents = (working > 0 || needs_you > 0).then(|| {
-            let label = match (working, needs_you) {
-                (0, needs) => format!("{needs} need you"),
-                (working, 0) => format!("{working} working"),
-                (working, needs) => format!("{working} working, {needs} need you"),
-            };
+        let agents = (working > 0 || waiting > 0 || needs_you > 0).then(|| {
+            let label = [(working, "working"), (waiting, "waiting"), (needs_you, "need you")]
+                .iter()
+                .filter(|(count, _)| *count > 0)
+                .map(|(count, what)| format!("{count} {what}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let hover = t.veil(0x14);
             item("status-agents", Popup::Agents, info, &anchors.agents, &t)
                 .aria_label(label)
@@ -226,6 +231,9 @@ impl RenderOnce for StatusBar {
                             } else {
                                 format!("{working} agents working")
                             }))
+                        })
+                        .when(waiting > 0, |this| {
+                            this.child(kit::dot(t.text_muted)).child(div().text_color(t.text_secondary).child(format!("{waiting} waiting")))
                         })
                         .when(needs_you > 0, |this| {
                             this.child(kit::dot(t.yellow)).child(div().text_color(t.yellow).child(if needs_you == 1 {

@@ -24,14 +24,20 @@ impl AgentsPage {
         let narrow = crate::narrow::Fit::of(window).board_tabs;
         let project = self.deps.project.read(cx).name();
         let (working, needs) = tasks::counts(cx);
+        // Tasks held by Tasks at once sit in Working but nothing works on them.
+        let waiting = tasks::waiting(cx);
         let state = if loading {
             "loading tasks".to_string()
         } else if total == 0 {
             "no tasks yet".to_string()
+        } else if working > 0 && waiting > 0 {
+            format!("{working} {} working · {waiting} waiting", if working == 1 { "agent" } else { "agents" })
         } else if working > 0 {
             format!("{working} {} working", if working == 1 { "agent" } else { "agents" })
         } else if needs > 0 {
             format!("{needs} {} you", if needs == 1 { "needs" } else { "need" })
+        } else if waiting > 0 {
+            format!("{waiting} waiting for a free slot")
         } else {
             "no agents working".to_string()
         };
