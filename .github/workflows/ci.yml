@@ -1,7 +1,7 @@
-# Every pull request and every push to main: clippy (warnings are errors) and
-# the tests, on the six targets dove supports. Code behind cfg(windows) or
-# cfg(target_os = …) only compiles where it runs, so each one is checked on
-# its own runner.
+# Every pull request and every push to main: formatting on Linux x64, and clippy
+# (warnings are errors) and tests on the six targets dove supports. Code behind
+# cfg(windows) or cfg(target_os = …) only compiles where it runs, so each target
+# is checked on its own runner.
 name: CI
 
 on:
@@ -47,7 +47,11 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
+
+      - name: Formatting
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo fmt --all --check
 
       # ggml (whisper.cpp, for voice) refuses MSVC on ARM: build it with clang-cl through Ninja. clang-cl
       # finds Visual Studio and the SDK itself; -EHsc because it doesn't get MSVC's default exception flag.
