@@ -56,7 +56,7 @@ pub use self::{
     task_panel::task_panel,
     task_view::{Host, TaskView, TaskViewEvent},
 };
-pub(crate) use self::task_view::pretty_model;
+pub(crate) use self::task_view::{held_card, pretty_model};
 use crate::{
     agents::{AgentSession, AgentStore, AgentStoreEvent},
     kit::{Btn, Control as _, role_icon},
