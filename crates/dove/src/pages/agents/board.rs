@@ -76,6 +76,11 @@ pub fn request_files(detail: Option<&str>) -> Vec<String> {
 /// passed and failed, summed over its `test result:` lines.
 pub fn tests_result<'a>(outputs: impl DoubleEndedIterator<Item = &'a str>) -> Option<(usize, usize)> {
     outputs.rev().find_map(|output| {
+        // Every card asks on each draw: an output without a run is passed
+        // over without splitting it into lines.
+        if !output.contains("test result: ") {
+            return None;
+        }
         let mut found = None;
         for line in output.lines() {
             let Some(rest) = line.trim().strip_prefix("test result: ") else { continue };

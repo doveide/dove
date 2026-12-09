@@ -647,9 +647,23 @@ impl ChangesPage {
     }
 }
 
-/// How many conflicts `path` still has.
+/// How many conflicts `path` still has. The list asks on every redraw of
+/// the page (a hover, a key): a file is read again only when its size or
+/// modified time moved.
 fn conflicts_in(root: &Path, path: &str) -> usize {
-    std::fs::read_to_string(root.join(path)).map_or(0, |text| conflict_regions(&text).iter().filter(|region| matches!(region, Region::Conflict { .. })).count())
+    type Counted = std::collections::HashMap<std::path::PathBuf, (Option<std::time::SystemTime>, u64, usize)>;
+    std::thread_local! {
+        static COUNTED: std::cell::RefCell<Counted> = Default::default();
+    }
+    let file = root.join(path);
+    let Ok(meta) = std::fs::metadata(&file) else { return 0 };
+    let stamp = (meta.modified().ok(), meta.len());
+    if let Some(count) = COUNTED.with(|counted| counted.borrow().get(&file).filter(|(modified, len, _)| (*modified, *len) == stamp).map(|(_, _, count)| *count)) {
+        return count;
+    }
+    let count = std::fs::read_to_string(&file).map_or(0, |text| conflict_regions(&text).iter().filter(|region| matches!(region, Region::Conflict { .. })).count());
+    COUNTED.with(|counted| counted.borrow_mut().insert(file, (stamp.0, stamp.1, count)));
+    count
 }
 
 /// A conflicted file without git's markers (and the base lines diff3 adds):
@@ -768,5 +782,25 @@ mod tests {
         assert_eq!(check_text(Some(false), None, false, 1), "It doesn't build: 1 error. See Problems.");
         assert_eq!(check_text(Some(false), None, false, 4), "It doesn't build: 4 errors. See Problems.");
         assert_eq!(check_text(Some(false), None, false, 0), "It doesn't build. See Problems.");
+    }
+
+    #[test]
+    fn a_conflicted_file_is_read_again_only_once_it_changed() {
+        let root = std::env::temp_dir().join(format!("dove-conflicts-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let one = "<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n";
+        std::fs::write(root.join("a.txt"), one.repeat(2)).unwrap();
+        assert_eq!(conflicts_in(&root, "a.txt"), 2);
+        // Unchanged on disk: the count kept, the file not read (a read of
+        // this one would find none).
+        let modified = std::fs::metadata(root.join("a.txt")).unwrap().modified().unwrap();
+        std::fs::write(root.join("a.txt"), "x".repeat(one.len() * 2)).unwrap();
+        std::fs::File::options().write(true).open(root.join("a.txt")).unwrap().set_modified(modified).unwrap();
+        assert_eq!(conflicts_in(&root, "a.txt"), 2);
+        std::fs::write(root.join("a.txt"), one).unwrap();
+        assert_eq!(conflicts_in(&root, "a.txt"), 1);
+        assert_eq!(conflicts_in(&root, "gone.txt"), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
