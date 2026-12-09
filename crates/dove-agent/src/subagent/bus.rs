@@ -2264,6 +2264,13 @@ impl Member {
         self.with_run(|run| run.store.saved_agents(&run.session)).unwrap_or_default()
     }
 
+    /// What agent `name` of this run spent and how long it ran, from its
+    /// saved transcript ([`spent_of`]).
+    pub(crate) fn spent(&self, name: &str) -> (dove_agent_model::Usage, Option<u64>) {
+        let rows = self.with_run(|run| run.store.entries(&run.session, name)).unwrap_or_default();
+        spent_of(&parse_entries(&rows))
+    }
+
     /// An agent of this run that isn't running (it finished or was stopped)
     /// and its transcript, to revive it.
     pub fn saved(&self, name: &str) -> Result<(SavedAgent, Vec<Entry>), String> {
@@ -3152,6 +3159,25 @@ pub(crate) fn saved_transcript(sessions: Arc<SessionStore>, session: &str, agent
 }
 
 /// Saved transcript rows as entries; unreadable ones are skipped.
+/// A saved transcript's usage, summed over its replies, and the time from
+/// its first entry to its last (`None` with fewer than two).
+fn spent_of(entries: &[Entry]) -> (dove_agent_model::Usage, Option<u64>) {
+    let mut usage = dove_agent_model::Usage::default();
+    for entry in entries {
+        if let EntryBody::Message { message: Message::Assistant(reply) } = &entry.body {
+            usage.input_tokens += reply.usage.input + reply.usage.cache_write;
+            usage.output_tokens += reply.usage.output;
+            usage.cache_read_tokens += reply.usage.cache_read;
+            *usage.cost_usd.get_or_insert(0.) += reply.usage.cost.total;
+        }
+    }
+    let ran = match (entries.iter().map(|entry| entry.created_at).min(), entries.iter().map(|entry| entry.created_at).max()) {
+        (Some(first), Some(last)) if entries.len() > 1 => u64::try_from(last - first).ok(),
+        _ => None,
+    };
+    (usage, ran)
+}
+
 fn parse_entries(rows: &[String]) -> Vec<Entry> {
     rows.iter().filter_map(|row| crate::session::store::worker_entry(row)).collect()
 }

@@ -2129,6 +2129,7 @@ mod tests {
             agent: Some(kind.into()),
             node: None,
             isolated: false,
+            ran_ms: None,
         }
     }
 

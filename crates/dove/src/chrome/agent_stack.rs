@@ -972,6 +972,7 @@ mod tests {
             agent: agent.map(Into::into),
             node: None,
             isolated: false,
+            ran_ms: None,
         }
     }
 

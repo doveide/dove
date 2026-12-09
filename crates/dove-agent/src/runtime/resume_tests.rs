@@ -66,14 +66,23 @@ fn worker_requests(h: &Harness) -> Vec<(Context, String)> {
         .collect()
 }
 
+/// Worker1's usage and earlier run time as the latest list has them.
+fn worker_usage(seen: &[Event]) -> Option<(dove_agent_model::Usage, Option<u64>)> {
+    seen.iter().rev().find_map(|e| match e {
+        Event::Subagents(list) => list.iter().find(|s| s.name == "Worker1").map(|s| (s.usage.clone(), s.ran_ms)),
+        _ => None,
+    })
+}
+
 /// dove closes on a worker that has edits in its own copy of the project.
 /// One Resume brings it back in that copy, on the model and with the output
 /// schema its lead gave it, and its change still waits for the user's
-/// review: nothing of it reaches the lead's tree on the way.
+/// review: nothing of it reaches the lead's tree on the way. What it and
+/// the run had spent, and how long it had run, are kept.
 #[test]
 fn a_resumed_worker_goes_on_in_its_own_copy_as_it_was_started() {
     let project: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-    let (dir, cwd, session);
+    let (dir, cwd, session, worker_cost, run_cost);
     {
         let mut h = Harness::start(isolated_setup(&project));
         *project.lock().unwrap() = Some(h.cwd.clone());
@@ -88,6 +97,8 @@ fn a_resumed_worker_goes_on_in_its_own_copy_as_it_was_started() {
         assert!(worker_requests(&h).iter().all(|(_, model)| model == "m2"), "on the model its lead picked");
         session = h.store.list_recent(&h.cwd, 1).unwrap()[0].id.clone();
         (dir, cwd) = (h.dir.clone(), h.cwd.clone());
+        worker_cost = worker_usage(&h.seen).and_then(|(usage, _)| usage.cost_usd).filter(|cost| *cost > 0.).expect("the worker spent");
+        run_cost = h.store.last_flow_run(&session).unwrap().expect("the run is saved").cost_usd;
         // dove goes away mid-run; its profile stays.
         h.dir = std::env::temp_dir().join("dove-agent-loop-nonexistent");
     }
@@ -101,8 +112,20 @@ fn a_resumed_worker_goes_on_in_its_own_copy_as_it_was_started() {
     setup.resume = true;
     let mut h = Harness::start(setup);
     h.until_status(Status::Interrupted);
+    // Listed again with what it spent and how long it ran before.
+    let (usage, ran_ms) = worker_usage(&h.seen).expect("the worker is listed again");
+    // (At least what was seen of it before: its last reply's usage may land
+    // after the wait showed.)
+    assert!(usage.cost_usd.is_some_and(|cost| cost >= worker_cost - 1e-9), "{usage:?}, spent {worker_cost} before");
+    assert!(ran_ms.is_some(), "how long it ran");
     h.send(Command::Resume);
     h.until_status(Status::Done);
+    // The run goes on from what it had spent, not from $0.
+    let spent = h.seen.iter().filter_map(|e| match e {
+        Event::Flow(FlowEvent::Spend { total_usd, .. }) => Some(*total_usd),
+        _ => None,
+    });
+    assert!(run_cost > 0. && spent.clone().next().is_some_and(|first| first >= run_cost - 1e-9), "{run_cost} before: {:?}", spent.collect::<Vec<_>>());
 
     let worker = worker_requests(&h);
     assert_eq!(worker.len(), 2, "its second write, then its result: {:#?}", h.notices(NoticeLevel::Warning));
