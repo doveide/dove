@@ -57,6 +57,9 @@ pub struct RuntimeDeps {
 pub struct Overrides {
     /// `approvals.mode`.
     pub approval: Option<ApprovalMode>,
+    /// Pushes and publishing go by the mode instead of always asking
+    /// (`flock --allow-push`).
+    pub allow_publish: bool,
     /// `roles` entries, `(role, selector)`, replacing configured ones.
     pub roles: Vec<(String, String)>,
     /// `routing`.
@@ -772,6 +775,7 @@ impl Settings {
         if let Some(mode) = overrides.approval {
             self.approval.mode = mode;
         }
+        self.approval.allow_publish |= overrides.allow_publish;
         for (role, selector) in &overrides.roles {
             self.roles.insert(role.clone(), selector.clone());
         }
