@@ -1150,15 +1150,19 @@ fn start_with(
     }
     if let Some((asked, at)) = first_run {
         let (waiting, closing) = (session.clone(), session.clone());
+        // Deferred: "Run it" is clicked inside the window's update, and the
+        // spending question needs that window.
         let run = Box::new(move |cx: &mut App| {
-            let folder = waiting.read(cx).cwd().to_path_buf();
-            let spend_asks = cx
-                .active_window()
-                .and_then(|handle| handle.update(cx, |_, window, cx| crate::spending::estimate::ask_first(&waiting, &prompt, &attachments, &folder, window, cx)).ok())
-                .unwrap_or(false);
-            if !spend_asks {
-                crate::ai::queue::prompt_or_wait(&waiting, prompt, attachments, cx);
-            }
+            cx.defer(move |cx| {
+                let folder = waiting.read(cx).cwd().to_path_buf();
+                let spend_asks = cx
+                    .active_window()
+                    .and_then(|handle| handle.update(cx, |_, window, cx| crate::spending::estimate::ask_first(&waiting, &prompt, &attachments, &folder, window, cx)).ok())
+                    .unwrap_or(false);
+                if !spend_asks {
+                    crate::ai::queue::prompt_or_wait(&waiting, prompt, attachments, cx);
+                }
+            })
         });
         let cancel: Box<dyn FnOnce(&mut App)> = Box::new(move |cx: &mut App| AgentStore::global(cx).update(cx, |store, cx| store.close(&closing, cx)));
         crate::pages::flows::first_run::ask(asked, at, run, Some(cancel), cx);

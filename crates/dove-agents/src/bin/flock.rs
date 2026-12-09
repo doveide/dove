@@ -816,6 +816,13 @@ impl<R: BufRead> Answers<R> {
         };
         loop {
             if self.closed {
+                // "Looks stuck" offers a hint, more tries or stop: with
+                // nobody to answer, the run goes on trying as it would
+                // without the card.
+                if let Some(more) = approval.options.iter().find(|option| &*option.id == "more") {
+                    let _ = writeln!(err, "(no answer: {})", more.label);
+                    return more.id.clone();
+                }
                 let _ = writeln!(err, "(no answer: refused)");
                 return refuse;
             }
@@ -1748,5 +1755,12 @@ mod tests {
         assert!(session_args(&cli).unwrap().1.allow_publish);
         let Parsed::Run(cli) = args(&["open a PR"]).unwrap() else { panic!("not a run") };
         assert!(!session_args(&cli).unwrap().1.allow_publish, "off unless asked for");
+    }
+
+    #[test]
+    fn looks_stuck_with_nobody_to_answer_goes_on_with_more_tries() {
+        let stuck = dialog(&[("hint", ApprovalKind::Typed), ("more", ApprovalKind::Choice), ("stop", ApprovalKind::RejectOnce)]);
+        let mut answers = Answers::new(std::io::Cursor::new(""));
+        assert_eq!(&*answers.answer(&stuck), "more");
     }
 }
