@@ -1,16 +1,20 @@
 //! A compilation database for a C/C++ project that has none, so that
 //! clangd's background index reads the whole project: without one it knows
 //! only the open files, and References on a method declared in a header
-//! finds the declaration alone.
+//! finds the declaration alone. A project clangd finds a setup for by
+//! itself (a `compile_commands.json` or `compile_flags.txt` above a source,
+//! a `.clangd` naming a `CompilationDatabase`) gets none: dove's would
+//! replace it.
 //!
-//! A Visual Studio project (`.vcxproj`, hand-made or written by CMake's
-//! Visual Studio generator, which makes no `compile_commands.json`) gives
-//! its files and their include folders, defines and language standard, as
-//! `clang-cl` flags for MSVC's target, with the newest MSVC toolset
-//! installed. The project's other sources get the flags of the Visual
-//! Studio project that compiles the most files, else `clang` / `clang++`
-//! with the usual include folders (the project's own, `include`, `src`) and
-//! the standard its `CMakeLists.txt` asks for.
+//! On Windows a Visual Studio project (`.vcxproj`, hand-made or written by
+//! CMake's Visual Studio generator, which makes no `compile_commands.json`)
+//! gives its files and their include folders, defines and language
+//! standard, as `clang-cl` flags for MSVC's target, with the newest MSVC
+//! toolset installed. The project's other sources get the flags of the
+//! Visual Studio project that compiles the most files, else `clang` /
+//! `clang++` with the usual include folders (the project's own, `include`,
+//! `src`) and the standard its `CMakeLists.txt` asks for. Elsewhere a
+//! Visual Studio project describes a build for another OS and is left out.
 //!
 //! The database goes under dove's own folder ([`dir_for`]), never into the
 //! project; clangd keeps its index next to it.
@@ -51,14 +55,22 @@ pub struct Command {
 
 /// The folder holding the database dove made for the project at `root`
 /// (made or brought up to date now), or `None` when the project has no
-/// C/C++ sources or it couldn't be written. A drive or the home folder (a
-/// file opened outside any project) is no project: nothing is made.
+/// C/C++ sources, clangd finds the project's own setup by itself, or it
+/// couldn't be written. A drive or the home folder (a file opened outside
+/// any project) is no project: nothing is made.
 pub fn synthesize(root: &Path) -> Option<PathBuf> {
     let home = dove_home::home_dir();
     if root.parent().is_none() || home.is_some_and(|home| dove_os::paths::same_path(&home, root)) {
         return None;
     }
-    let commands = commands(root, msvc_tools().as_deref());
+    let mut walk = Walk::default();
+    walk.visit(root, true);
+    if clangd_finds_setup(&walk.sources) {
+        return None;
+    }
+    let visual_studio = cfg!(windows);
+    let msvc = if visual_studio { msvc_tools() } else { None };
+    let commands = commands_of(walk, root, visual_studio, msvc.as_deref());
     if commands.is_empty() {
         return None;
     }
@@ -106,24 +118,58 @@ pub fn write(dir: &Path, root: &Path, commands: &[Command]) -> io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// A command for every C/C++ source of the project at `root`, `msvc` being
-/// the MSVC toolset its Visual Studio projects compile with.
-pub fn commands(root: &Path, msvc: Option<&Path>) -> Vec<Command> {
+/// Whether clangd finds a setup for one of `sources` by itself, as it
+/// looks in each folder above a file: `compile_commands.json` there or in
+/// its `build` folder, `compile_flags.txt`, or a `.clangd` naming a
+/// `CompilationDatabase`. A database dove passes would override those.
+fn clangd_finds_setup(sources: &[PathBuf]) -> bool {
+    let mut seen = HashSet::new();
+    sources.iter().any(|source| {
+        source.ancestors().skip(1).take_while(|dir| seen.insert(dir.to_path_buf())).any(|dir| {
+            dir.join("compile_commands.json").is_file()
+                || dir.join("build").join("compile_commands.json").is_file()
+                || dir.join("compile_flags.txt").is_file()
+                || std::fs::read_to_string(dir.join(".clangd")).is_ok_and(|text| text.contains("CompilationDatabase"))
+        })
+    })
+}
+
+/// A command for every C/C++ source of the project at `root`; with
+/// `visual_studio` the flags its Visual Studio projects give, `msvc` being
+/// the MSVC toolset they compile with.
+pub fn commands(root: &Path, visual_studio: bool, msvc: Option<&Path>) -> Vec<Command> {
     let mut walk = Walk::default();
     walk.visit(root, true);
-    let mut projects: Vec<Project> = walk.projects.iter().filter_map(|path| Project::read(path, root, msvc)).collect();
+    commands_of(walk, root, visual_studio, msvc)
+}
+
+/// [`commands`] for the sources and projects `walk` found.
+fn commands_of(walk: Walk, root: &Path, visual_studio: bool, msvc: Option<&Path>) -> Vec<Command> {
+    let mut projects: Vec<Project> = if visual_studio {
+        walk.projects.iter().filter_map(|path| Project::read(path, root, msvc)).collect()
+    } else {
+        Vec::new()
+    };
     // The project compiling the most files gives the flags of the rest.
     projects.sort_by_key(|project| std::cmp::Reverse(project.files.len()));
     let mut listed = HashSet::new();
     let mut commands = Vec::new();
+    let mut fallback = None;
     for project in &projects {
+        let mut resolved = false;
         for file in &project.files {
-            if listed.insert(dove_os::paths::path_key(file)) && file.is_file() {
-                commands.push(command(&project.flags, file));
+            if file.is_file() {
+                resolved = true;
+                if listed.insert(dove_os::paths::path_key(file)) {
+                    commands.push(command(&project.flags, file));
+                }
             }
         }
+        // A project none of whose files is there describes another build.
+        if resolved && fallback.is_none() {
+            fallback = Some(project.flags.clone());
+        }
     }
-    let fallback = projects.first().map(|project| project.flags.clone());
     let (c, cpp) = match fallback {
         Some(flags) => (flags.clone(), flags),
         None => fallback_flags(root),
@@ -465,7 +511,7 @@ mod tests {
         );
         write_file(&root.join("build/Game.vcxproj"), &format!("\u{feff}{project}"));
         let msvc = Path::new("C:/VS/VC/Tools/MSVC/14.51");
-        let commands = commands(root, Some(msvc));
+        let commands = commands(root, true, Some(msvc));
         assert_eq!(commands.len(), 3, "{commands:?}");
         let flags = [
             "clang-cl".to_owned(),
@@ -507,7 +553,7 @@ mod tests {
   <ItemGroup><ClCompile Include="Engine.cpp" /><ClCompile Include="gone.cpp" /></ItemGroup>
 </Project>"#,
         );
-        let commands = commands(root, None);
+        let commands = commands(root, true, None);
         assert_eq!(commands.len(), 1, "{commands:?}");
         let arguments = &find(&commands, "Engine.cpp").arguments;
         let third_party = root.join("third_party");
@@ -536,7 +582,7 @@ mod tests {
         write_file(&root.join("build/gen.cpp"), "");
         write_file(&root.join(".git/x.cpp"), "");
         write_file(&root.join("node_modules/y/z.cc"), "");
-        let commands = commands(root, None);
+        let commands = commands(root, true, None);
         assert_eq!(commands.len(), 2, "{commands:?}");
         let (top, src) = (format!("-I{}", root.display()), format!("-I{}", root.join("src").display()));
         let b = find(&commands, "b.cpp");
@@ -549,7 +595,7 @@ mod tests {
     fn nothing_to_compile_makes_no_database() {
         let dir = tempfile::tempdir().unwrap();
         write_file(&dir.path().join("main.rs"), "");
-        assert!(commands(dir.path(), None).is_empty());
+        assert!(commands(dir.path(), true, None).is_empty());
     }
 
     #[test]
@@ -575,5 +621,67 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.file_name().unwrap().to_string_lossy().starts_with("My_Game-"));
         assert!(a.ends_with(Path::new("clangd").join(a.file_name().unwrap())));
+    }
+
+    /// A cross-platform project shipping a Visual Studio build (zlib's
+    /// `contrib/vstudio`): off Windows its MSVC flags describe no compile.
+    #[test]
+    fn without_visual_studio_its_projects_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("src/x.cpp"), "");
+        write_file(
+            &root.join("vstudio/x.vcxproj"),
+            r#"<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <ClCompile><PreprocessorDefinitions>WIN32</PreprocessorDefinitions></ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup><ClCompile Include="..\src\x.cpp" /></ItemGroup>
+</Project>"#,
+        );
+        let commands = commands(root, false, None);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        let arguments = &find(&commands, "x.cpp").arguments;
+        assert_eq!(arguments[0], "clang++");
+        assert!(!arguments.iter().any(|flag| flag.contains("msvc") || flag == "/DWIN32"), "{arguments:?}");
+    }
+
+    /// A Visual Studio project none of whose files is there gives the
+    /// other sources nothing.
+    #[test]
+    fn a_project_whose_files_are_missing_gives_no_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(&root.join("src/x.cpp"), "");
+        write_file(
+            &root.join("x.vcxproj"),
+            r#"<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup><ClCompile Include="gone\nowhere.cpp" /></ItemGroup>
+</Project>"#,
+        );
+        let commands = commands(root, true, None);
+        assert_eq!(commands.len(), 1, "{commands:?}");
+        assert_eq!(find(&commands, "x.cpp").arguments[0], "clang++");
+    }
+
+    #[test]
+    fn clangd_finds_a_setup_above_a_source_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("lib/src/a.c");
+        write_file(&source, "");
+        let sources = [source];
+        assert!(!clangd_finds_setup(&sources), "nothing yet");
+        // A database beside the sources, not above them, is not clangd's.
+        write_file(&root.join("other/compile_commands.json"), "[]");
+        assert!(!clangd_finds_setup(&sources));
+        write_file(&root.join("lib/compile_flags.txt"), "-DX\n");
+        assert!(clangd_finds_setup(&sources), "compile_flags.txt");
+        std::fs::remove_file(root.join("lib/compile_flags.txt")).unwrap();
+        write_file(&root.join(".clangd"), "CompileFlags:\n  CompilationDatabase: builddir\n");
+        assert!(clangd_finds_setup(&sources), "Meson's .clangd");
+        std::fs::remove_file(root.join(".clangd")).unwrap();
+        write_file(&root.join("lib/build/compile_commands.json"), "[]");
+        assert!(clangd_finds_setup(&sources), "a build folder above it");
     }
 }
