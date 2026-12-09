@@ -148,12 +148,14 @@ fn line_runs(chars: impl IntoIterator<Item = char>, start: usize, styles: &[(Ran
 }
 
 /// The editor's lines, the first one it shows (in part), how many it has
-/// room for, and its line height.
-fn view(state: &EditorState, line_height: Pixels) -> (usize, f32, f32, f32) {
-    let line_height = f32::from(state.line_height().unwrap_or(line_height)).max(1.);
+/// room for, and its line height. Lines are the buffer's, as the overview
+/// draws them: wrapped rows, folds and change cards are counted out.
+fn view(state: &EditorState, line_height: Pixels) -> (usize, f32, f32, Pixels) {
+    let line_height = state.line_height().unwrap_or(line_height).max(px(1.));
     let (_, viewport) = state.scroll_geometry();
-    let first = (-f32::from(state.scroll_offset().y) / line_height).max(0.);
-    let visible = f32::from(viewport.size.height) / line_height;
+    let y = (-state.scroll_offset().y).max(px(0.));
+    let first = state.buffer_line_at_y(y, line_height);
+    let visible = state.buffer_line_at_y(y + viewport.size.height, line_height) - first;
     (state.text().lines_len().max(1), first, visible, line_height)
 }
 
@@ -232,7 +234,8 @@ impl Minimap {
                 let target = scroll_to(total, fit, visible, f32::from(position.y - area.origin.y) / PITCH);
                 editor.update(cx, |editor, cx| {
                     let x = editor.scroll_offset().x;
-                    editor.set_scroll_offset(point(x, px(-target * line_height)), cx);
+                    let y = editor.y_of_buffer_line(target, line_height);
+                    editor.set_scroll_offset(point(x, -y), cx);
                 });
             }
         };
