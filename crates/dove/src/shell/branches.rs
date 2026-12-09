@@ -67,10 +67,12 @@ pub fn load(root: &Path) -> Result<Branches> {
         .map(|out| out.lines().map(|line| line.trim().to_string()).collect())
         .unwrap_or_default();
     let here = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let uncommitted = dove_git::worktree::uncommitted_by_branch(root);
     for (branch, tip) in &mut rows {
         branch.merged = branch.name != default
             && merged.contains(&branch.name)
-            && default_tip.as_ref() != Some(tip);
+            && default_tip.as_ref() != Some(tip)
+            && !uncommitted.contains_key(&branch.name);
         branch.worktree = worktrees
             .iter()
             .find(|(path, name)| name.as_deref() == Some(branch.name.as_str()) && !same_dir(path, &here))

@@ -3,6 +3,7 @@
 //! repository, while git commands of agents and of the user run in it.
 
 use std::{
+    collections::HashMap,
     fs,
     path::Path,
     sync::{Mutex, MutexGuard, PoisonError},
@@ -112,6 +113,34 @@ pub fn remove(root: &Path, copy: &Path) {
     }
 }
 
+/// How many files are changed and not committed in the checkout at `dir`,
+/// untracked ones too (git's porcelain status lines).
+pub fn uncommitted(dir: &Path) -> usize {
+    git(dir, &["status", "--porcelain"]).map_or(0, |out| out.lines().filter(|line| !line.is_empty()).count())
+}
+
+/// [`uncommitted`] of each branch checked out in a worktree of the
+/// repository at `root` that holds any: that work is merged nowhere, even
+/// when the branch's commits are.
+pub fn uncommitted_by_branch(root: &Path) -> HashMap<String, usize> {
+    let Ok(listed) = git(root, &["worktree", "list", "--porcelain"]) else { return HashMap::new() };
+    let mut folder: Option<&Path> = None;
+    let mut out = HashMap::new();
+    for line in listed.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            folder = Some(Path::new(path));
+        } else if let Some(branch) = line.strip_prefix("branch refs/heads/")
+            && let Some(folder) = folder
+        {
+            let files = uncommitted(folder);
+            if files > 0 {
+                out.insert(branch.to_owned(), files);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use core::prelude::v1::test;
@@ -217,6 +246,30 @@ mod tests {
         assert_eq!(git(&tree, &["symbolic-ref", "--short", "HEAD"]).unwrap().trim(), "task/x");
         assert!(!tree.join("hook-ran").exists(), "the post-checkout hook ran");
         assert!(add_branch(&root, &dir.join("again"), "task/x", "HEAD").is_err(), "a branch can't be started twice");
+        remove(&root, &tree);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A task branch whose work is uncommitted in its worktree (no commit
+    /// of its own, so git counts it merged into main) is not merged: the
+    /// branch list reads it so, and nothing deletes it as merged.
+    #[test]
+    fn a_branch_with_work_left_in_its_worktree_is_not_merged() {
+        let dir = std::env::temp_dir().join(format!("dove-git-worktree-uncommitted-{}", std::process::id()));
+        let root = repo(&dir);
+        git(&root, &["branch", "-m", "main"]).unwrap();
+        let tree = dir.join("task-shell");
+        add_branch(&root, &tree, "task/shell", "HEAD").unwrap();
+        let task = |root: &Path| crate::sync::branches(root).unwrap().local.into_iter().find(|branch| branch.name == "task/shell").unwrap();
+        assert!(task(&root).merged, "nothing done yet: git's merged");
+        assert!(uncommitted_by_branch(&root).is_empty());
+
+        fs::write(tree.join("a.txt"), "changed\n").unwrap();
+        fs::write(tree.join("shell.c"), "int main(void) { return 0; }\n").unwrap();
+        assert_eq!(uncommitted(&tree), 2);
+        assert_eq!(uncommitted_by_branch(&root), HashMap::from([("task/shell".to_owned(), 2)]));
+        let branch = task(&root);
+        assert_eq!((branch.merged, branch.uncommitted, branch.ahead), (false, 2, 0));
         remove(&root, &tree);
         let _ = fs::remove_dir_all(&dir);
     }

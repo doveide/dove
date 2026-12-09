@@ -782,7 +782,11 @@ impl ChangesPage {
         if !local.is_empty() {
             list = list.child(sub("Local"));
             for (ix, branch) in local.into_iter().enumerate() {
-                let note = if branch.merged {
+                // Work left uncommitted in its worktree (a task's) is merged
+                // nowhere, whatever its commits say.
+                let note = if branch.uncommitted > 0 {
+                    format!("not merged · {}", model::files(branch.uncommitted))
+                } else if branch.merged {
                     "merged · can delete".to_string()
                 } else if branch.behind > 0 {
                     format!("\u{2193}{} behind {}", branch.behind, branch.upstream.as_deref().and_then(|up| up.split('/').next()).unwrap_or("origin"))
