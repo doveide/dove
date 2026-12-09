@@ -173,6 +173,8 @@ pub struct SavedRun {
     pub outcome: Option<String>,
     pub duration_ms: u64,
     pub cost_usd: f64,
+    /// When it began (ms since the epoch).
+    pub started_at: i64,
 }
 
 /// The session database. `Send + Sync`: one store is shared by the UI,
@@ -688,7 +690,7 @@ impl SessionStore {
         Ok(self
             .db()
             .query_row(
-                "SELECT run_id, nodes, outcome, COALESCE(finished_at - started_at, 0), cost_usd FROM flow_runs
+                "SELECT run_id, nodes, outcome, COALESCE(finished_at - started_at, 0), cost_usd, started_at FROM flow_runs
                  WHERE session_id = ?1 ORDER BY started_at DESC, run_id DESC LIMIT 1",
                 [session],
                 |row| {
@@ -698,6 +700,7 @@ impl SessionStore {
                         outcome: row.get(2)?,
                         duration_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
                         cost_usd: row.get(4)?,
+                        started_at: row.get(5)?,
                     })
                 },
             )
@@ -1472,6 +1475,7 @@ mod tests {
             outcome: outcome.map(str::to_owned),
             duration_ms,
             cost_usd,
+            started_at: 30,
         };
         assert_eq!(store.last_flow_run(&s).unwrap(), Some(saved("run-2", "{}", None, 0, 0.)));
         assert_eq!(store.last_flow_run(&fork).unwrap(), None);

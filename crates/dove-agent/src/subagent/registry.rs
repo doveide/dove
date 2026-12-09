@@ -1655,6 +1655,7 @@ mod tests {
             peers: None,
             parent: None,
             spec,
+            updated_at: 0,
         };
         let spec = TaskSpec {
             name: None,

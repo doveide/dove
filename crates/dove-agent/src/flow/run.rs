@@ -1282,6 +1282,33 @@ impl FlowRun {
         (!ran).then(|| agent.definition.clone().unwrap_or_else(|| agent.role.clone()))
     }
 
+    /// A resumed run takes up what the run dove's closing cut off had done:
+    /// `agents` of that run that ended before it (name, definition, how
+    /// each ended) count as copies of their nodes, and the other nodes it
+    /// had finished (`nodes`, its saved states, as `flow_runs` keeps them)
+    /// read as they ended. So a node isn't skipped, nor its review run
+    /// twice, for work done before the relaunch.
+    pub(crate) fn carry(&self, nodes: &str, agents: &[(String, String, NodeState)]) {
+        for (name, definition, end) in agents {
+            let Some(node) = self.compiled.flow.graph.nodes.iter().find_map(|node| match &node.kind {
+                NodeKind::Agent(agent) if agent.definition.as_deref() == Some(definition.as_str()) || agent.role == *definition => {
+                    Some(NodePath::from(node.id.as_str()))
+                },
+                _ => None,
+            }) else {
+                continue;
+            };
+            self.copy_state(&node, name, NodeState::Running);
+            self.copy_state(&node, name, end.clone());
+        }
+        for (path, state) in saved_nodes(nodes) {
+            let ended = matches!(state, NodeState::Done | NodeState::Failed(_));
+            if ended && !self.lock().nodes.contains_key(&path) {
+                self.set_node(&path, state, None);
+            }
+        }
+    }
+
     /// The run is saved with session `id` from now on (`flow_runs`: its
     /// row, its nodes' last states, its end), so a resumed chat draws it.
     pub fn bind_session(&self, id: &str) {
