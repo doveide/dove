@@ -964,7 +964,7 @@ impl Palette {
         self.symbols.clear();
         self.declared = declared;
         self.symbols_query = query;
-        self.rebuild(cx);
+        self.rebuild_keeping(cx);
         cx.notify();
     }
 
@@ -977,7 +977,7 @@ impl Palette {
         self.symbols = symbols.unwrap_or_default();
         self.declared.clear();
         self.symbols_query = query;
-        self.rebuild(cx);
+        self.rebuild_keeping(cx);
         cx.notify();
     }
 
@@ -998,7 +998,7 @@ impl Palette {
             let _ = this.update(cx, |this, cx| {
                 if this.contents_query == query {
                     this.contents = found;
-                    this.rebuild(cx);
+                    this.rebuild_keeping(cx);
                     cx.notify();
                 }
             });
@@ -1034,7 +1034,7 @@ impl Palette {
             let _ = this.update(cx, |this, cx| {
                 if found.is_some() {
                     this.package = found;
-                    this.rebuild(cx);
+                    this.rebuild_keeping(cx);
                     cx.notify();
                 }
             });
@@ -1042,6 +1042,22 @@ impl Palette {
     }
 
     // The lists.
+
+    /// [`Self::rebuild`] for results that came in on their own (symbols,
+    /// text matches): the row chosen stays chosen where it is still listed.
+    fn rebuild_keeping(&mut self, cx: &App) {
+        let key = |palette: &Self, ix: usize| match palette.entries.get(ix) {
+            Some(Entry::Row(row)) => Some((row.label.clone(), row.detail.clone())),
+            _ => None,
+        };
+        let chosen = self.selectable.get(self.selected).and_then(|ix| key(self, *ix));
+        self.rebuild(cx);
+        let keys: Vec<_> = self.selectable.iter().map(|ix| key(self, *ix)).collect();
+        if let Some(at) = kept_at(&keys, chosen.as_ref()) {
+            self.selected = at;
+            self.scroll.scroll_to_item(self.selectable[at]);
+        }
+    }
 
     fn rebuild(&mut self, cx: &App) {
         let query = self.query(cx);
@@ -2417,6 +2433,12 @@ fn ranked_often(commands: &[CommandSpec], counts: &HashMap<String, u32>) -> Vec<
     picked
 }
 
+/// Where the row keyed `chosen` sits now among `keys`.
+fn kept_at<K: PartialEq>(keys: &[Option<K>], chosen: Option<&K>) -> Option<usize> {
+    let chosen = chosen?;
+    keys.iter().position(|key| key.as_ref() == Some(chosen))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2678,5 +2700,13 @@ mod tests {
         // The smallest window: 480 less the top bar (40), the footer and
         // padding (48) and the edge (8).
         assert_eq!(list_max_in(px(480.)), px(384.));
+    }
+
+    #[test]
+    fn the_chosen_row_is_found_again_after_results_come_in() {
+        let keys = [Some("Run tests"), None, Some("main.rs"), Some("lib.rs")];
+        assert_eq!(kept_at(&keys, Some(&"lib.rs")), Some(3));
+        assert_eq!(kept_at(&keys, Some(&"gone.rs")), None);
+        assert_eq!(kept_at::<&str>(&keys, None), None);
     }
 }

@@ -146,6 +146,9 @@ struct Pending {
     expand: bool,
     skip: HashSet<u32>,
     picks: Option<HashMap<u32, String>>,
+    /// The text, when Replace all was pressed, of the lines `skip` and
+    /// `picks` name: if the agent moves them the replace is not made.
+    anchors: Vec<(u32, String)>,
 }
 
 pub struct SearchView {
@@ -882,15 +885,10 @@ impl SearchView {
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
             if let Some(role) = self.working.get(&path).copied() {
                 waiting.push((name, edits.len(), role));
-                self.pending.push(Pending {
-                    path: path.clone(),
-                    role,
-                    matcher: matcher.clone(),
-                    with: with.clone(),
-                    expand: self.options.regex,
-                    skip: self.skip_lines.iter().filter(|(skipped, _)| *skipped == path).map(|(_, line)| *line).collect(),
-                    picks: self.picks.as_ref().map(|picks| picks.get(&path).cloned().unwrap_or_default()),
-                });
+                let skip: HashSet<u32> = self.skip_lines.iter().filter(|(skipped, _)| *skipped == path).map(|(_, line)| *line).collect();
+                let picks = self.picks.as_ref().map(|picks| picks.get(&path).cloned().unwrap_or_default());
+                let anchors = replace::line_texts(&text, skip.iter().chain(picks.iter().flat_map(|picks| picks.keys())).copied());
+                self.pending.push(Pending { path: path.clone(), role, matcher: matcher.clone(), with: with.clone(), expand: self.options.regex, skip, picks, anchors });
                 continue;
             }
             let after = replace::apply(&text, &edits);
@@ -961,13 +959,18 @@ impl SearchView {
             let Some(text) = self.text_of(&pending.path, cx) else {
                 continue;
             };
+            let name = pending.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            if !replace::lines_in_place(&text, &pending.anchors) {
+                let title = format!("Didn't replace in {name}: {} moved the lines you picked", pending.role.label());
+                self.show_after(title, Some("Search again to replace there.".into()), window, cx);
+                continue;
+            }
             let edits = replace::edits(&text, &pending.matcher, &pending.with, pending.expand, &pending.skip, pending.picks.as_ref());
             if edits.is_empty() {
                 continue;
             }
             let after = replace::apply(&text, &edits);
             if self.write(&pending.path, &text, &after, window, cx) {
-                let name = pending.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
                 let waits = self.pending.first().map(|next| format!("{} more wait for {}.", self.pending.len(), next.role.label()));
                 self.show_after(format!("Replaced {} in {name}, now that {} is done", edits.len(), pending.role.label()), waits, window, cx);
                 self.undo.push((pending.path, text, after));
