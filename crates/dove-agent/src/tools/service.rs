@@ -37,7 +37,7 @@ use serde_json::json;
 
 use super::{
     Scratch, Tier, Tool, ToolCx, ToolOutput, ToolTier,
-    bash::{session_command, shell},
+    bash::{keys_removed, session_command, shell},
     util,
     waiting::{FirstPage, Limits, Lookout, Reach, WaitReason, first_page},
 };
@@ -1170,7 +1170,7 @@ impl Tool for ServiceTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "service".into(),
-            description: DESCRIPTION.into(),
+            description: format!("{DESCRIPTION}\n{}", keys_removed()),
             parameters: json!({
                 "type": "object",
                 "properties": {
