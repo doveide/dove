@@ -583,7 +583,7 @@ impl SubagentSpawner for Spawner {
             return None;
         }
         // The run's own change: what was uncommitted before it isn't its.
-        policy::review_declined(tasks, self.review_asked, || self.run.as_ref().and_then(|run| run.change()))
+        policy::review_declined(tasks, self.review_asked, || self.run.as_ref().and_then(|run| run.measure().into_change()))
     }
 }
 

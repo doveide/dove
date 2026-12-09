@@ -7,11 +7,15 @@
 //! to, so this is the built-in flow's rule only.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::LazyLock,
+    time::UNIX_EPOCH,
 };
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as Json, json};
 
 use super::{
     TaskSpec,
@@ -25,6 +29,13 @@ pub(crate) const REVIEW_MIN_LINES: u64 = 400;
 /// Folders of caches and installed packages, never the work even where no
 /// `.gitignore` says so.
 const CACHES: [&str; 7] = ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", "target", ".venv"];
+/// An untracked file larger than this is data, not code: it isn't staged
+/// into the object store, but compared by size and time, and counts as a
+/// file without lines.
+const BIG_FILE_BYTES: u64 = 1 << 20;
+/// Untracked files from which a project isn't measured at all: staging
+/// them all would hold up every run's start.
+pub(crate) const UNTRACKED_MAX: usize = 5_000;
 /// The changed paths a reviewer's brief names at most.
 const BRIEF_PATHS: usize = 40;
 
@@ -54,7 +65,7 @@ fn is_review(spec: &TaskSpec) -> bool {
         || [&spec.name, &spec.resume].into_iter().flatten().any(|name| REVIEWS.is_match(name))
 }
 
-/// What changed in the project between two [`snapshot`]s: the run's own
+/// What changed in the project between two [`Snapshot`]s: the run's own
 /// work, not what was already uncommitted when it began.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Change {
@@ -69,12 +80,20 @@ pub(crate) struct Change {
 }
 
 impl Change {
-    /// What changed in `cwd` since `base`, a [`snapshot`] taken when the
-    /// run began; `None` when the tree can't be read.
-    pub(crate) fn since(cwd: &Path, base: &str) -> Option<Self> {
-        let now = snapshot(cwd)?;
-        let numstat = git(cwd, &["diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff", base, &now]).ok()?;
-        Some(Self::parse(&numstat))
+    /// What changed in `cwd` from `before` to `now`.
+    fn between(cwd: &Path, before: &Snapshot, now: &Snapshot) -> Option<Self> {
+        let args = ["diff", "--numstat", "--no-renames", "--no-textconv", "--no-ext-diff", &before.tree, &now.tree];
+        let mut change = Self::parse(&git(cwd, &args).ok()?);
+        // Big untracked files, by size and time.
+        let big: BTreeSet<&String> = before.big.keys().chain(now.big.keys()).collect();
+        for path in big {
+            if before.big.get(path) != now.big.get(path) && !change.paths.contains(path) {
+                change.files += 1;
+                change.sensitive |= SENSITIVE.is_match(path);
+                change.paths.push(path.clone());
+            }
+        }
+        Some(change)
     }
 
     /// From `git diff --numstat` (`added<TAB>removed<TAB>path`, `-` for a
@@ -107,24 +126,121 @@ fn count(n: u64, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
 
-/// The project's tree in `cwd` as it is now, as a git tree id: tracked
-/// files as they are and untracked ones too, ignored files and caches
-/// ([`CACHES`]) left out. Staged in a scratch copy of the index, so the
-/// user's own index is never touched. `None` outside a repository.
-pub(crate) fn snapshot(cwd: &Path) -> Option<String> {
-    let index = git(cwd, &["rev-parse", "--git-path", "index"]).ok()?;
-    let index = cwd.join(index.trim());
-    let scratch: PathBuf = std::env::temp_dir().join(format!("dove-review-{}.index", uuid::Uuid::now_v7()));
-    if index.exists() {
-        std::fs::copy(&index, &scratch).ok()?;
+/// The project's tree at one moment: tracked files as they are and
+/// untracked ones too, ignored files and caches ([`CACHES`]) left out.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    /// The git tree id of all but the big untracked files.
+    pub tree: String,
+    /// Untracked files over [`BIG_FILE_BYTES`], by path from the
+    /// repository's root: their size and modification time (ns).
+    #[serde(default)]
+    pub big: BTreeMap<String, (u64, u64)>,
+}
+
+/// The project as a run began, what it measures its change from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Base {
+    Tree(Snapshot),
+    /// Too many untracked files to stage: the change isn't measured.
+    TooManyUntracked(usize),
+}
+
+impl Base {
+    /// The project in `cwd` as it is now; `None` outside a repository.
+    /// Staged in a scratch copy of the index, so the user's own index is
+    /// never touched.
+    pub(crate) fn take(cwd: &Path) -> Option<Self> {
+        let top = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"]).ok()?.trim());
+        let caches: Vec<String> = CACHES.iter().map(|dir| format!(":(top,exclude,glob)**/{dir}/**")).collect();
+        let mut list = vec!["ls-files", "-z", "--others", "--exclude-standard", "--", ":/"];
+        list.extend(caches.iter().map(String::as_str));
+        let untracked = git(&top, &list).ok()?;
+        let untracked: Vec<&str> = untracked.split('\0').filter(|path| !path.is_empty()).collect();
+        if untracked.len() > UNTRACKED_MAX {
+            return Some(Self::TooManyUntracked(untracked.len()));
+        }
+        let big: BTreeMap<String, (u64, u64)> = untracked
+            .iter()
+            .filter_map(|path| {
+                let meta = std::fs::metadata(top.join(path)).ok().filter(|meta| meta.len() > BIG_FILE_BYTES)?;
+                let at = meta.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).map_or(0, |at| at.as_nanos() as u64);
+                Some(((*path).to_owned(), (meta.len(), at)))
+            })
+            .collect();
+        let index = top.join(git(&top, &["rev-parse", "--git-path", "index"]).ok()?.trim());
+        let scratch = std::env::temp_dir().join(format!("dove-review-{}.index", uuid::Uuid::now_v7()));
+        if index.exists() {
+            std::fs::copy(&index, &scratch).ok()?;
+        }
+        let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
+        let bigs: Vec<String> = big.keys().map(|path| format!(":(top,exclude,literal){path}")).collect();
+        let mut add = vec!["add", "-A", "--", ":/"];
+        add.extend(caches.iter().chain(&bigs).map(String::as_str));
+        let tree = git_env(&top, &env, &add).and_then(|_| git_env(&top, &env, &["write-tree"]));
+        let _ = std::fs::remove_file(&scratch);
+        Some(Self::Tree(Snapshot { tree: String::from_utf8_lossy(&tree.ok()?).trim().to_owned(), big }))
     }
-    let env = [("GIT_INDEX_FILE", scratch.as_os_str())];
-    let excludes: Vec<String> = CACHES.iter().map(|dir| format!(":(top,exclude,glob)**/{dir}/**")).collect();
-    let mut add = vec!["add", "-A", "--", ":/"];
-    add.extend(excludes.iter().map(String::as_str));
-    let tree = git_env(cwd, &env, &add).and_then(|_| git_env(cwd, &env, &["write-tree"]));
-    let _ = std::fs::remove_file(&scratch);
-    Some(String::from_utf8_lossy(&tree.ok()?).trim().to_owned())
+
+    /// As `flow_run_bases` keeps it.
+    pub(crate) fn to_text(&self) -> String {
+        match self {
+            Self::Tree(snapshot) => serde_json::to_string(snapshot).unwrap_or_default(),
+            Self::TooManyUntracked(untracked) => json!({ "untracked": untracked }).to_string(),
+        }
+    }
+
+    /// [`Self::to_text`] read back; a bare tree id (kept before big files
+    /// were) is a snapshot without them.
+    pub(crate) fn from_text(text: &str) -> Option<Self> {
+        match serde_json::from_str::<Json>(text) {
+            Ok(Json::Object(base)) if base.contains_key("untracked") => {
+                base["untracked"].as_u64().map(|untracked| Self::TooManyUntracked(untracked as usize))
+            },
+            Ok(snapshot @ Json::Object(_)) => serde_json::from_value(snapshot).ok().map(Self::Tree),
+            _ => Some(text.trim()).filter(|tree| !tree.is_empty()).map(|tree| Self::Tree(Snapshot { tree: tree.to_owned(), big: BTreeMap::new() })),
+        }
+    }
+}
+
+/// What a run's change measured to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Measure {
+    Change(Change),
+    /// Outside a repository, or the tree couldn't be read.
+    Unmeasured,
+    /// That many untracked files: too many to stage.
+    TooManyUntracked(usize),
+}
+
+impl Measure {
+    /// What changed in `cwd` since `base`, the project as the run began.
+    pub(crate) fn since(cwd: &Path, base: Option<&Base>) -> Self {
+        let before = match base {
+            None => return Self::Unmeasured,
+            Some(Base::TooManyUntracked(untracked)) => return Self::TooManyUntracked(*untracked),
+            Some(Base::Tree(before)) => before,
+        };
+        match Base::take(cwd) {
+            Some(Base::Tree(now)) => Change::between(cwd, before, &now).map_or(Self::Unmeasured, Self::Change),
+            Some(Base::TooManyUntracked(untracked)) => Self::TooManyUntracked(untracked),
+            None => Self::Unmeasured,
+        }
+    }
+
+    pub(crate) fn change(&self) -> Option<&Change> {
+        match self {
+            Self::Change(change) => Some(change),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn into_change(self) -> Option<Change> {
+        match self {
+            Self::Change(change) => Some(change),
+            _ => None,
+        }
+    }
 }
 
 /// The note `task` returns instead of starting `tasks` when one of them is
@@ -194,8 +310,8 @@ pub(crate) fn review_notice(change: &Change) -> String {
 
 /// What the chat says, quietly, of a change the lead made below the review
 /// bar; `None` when there is nothing to say (no change, or none measured).
-pub(crate) fn unreviewed_notice(change: Option<&Change>) -> Option<String> {
-    let change = change.filter(|change| change.files > 0 && !change.calls_for_review())?;
+pub(crate) fn unreviewed_notice(measured: &Measure) -> Option<String> {
+    let change = measured.change().filter(|change| change.files > 0 && !change.calls_for_review())?;
     Some(format!("Not reviewed: {} is below the team's review bar.", change.size()))
 }
 
@@ -214,16 +330,20 @@ pub(crate) fn not_handed_work(role: &str) -> String {
     }
 }
 
-/// Why the reviewer `role` didn't start on the run's `change` (`None`:
-/// outside a repository, where it can't be measured).
-pub(crate) fn not_reviewed(role: &str, change: Option<&Change>) -> String {
-    match change {
-        None => "Nothing reviewed the lead's work: outside a git repository dove can't measure a change, so Default \
-                 team reviews only when the lead asks for it."
+/// Why the reviewer `role` didn't start on the run's change, as `measured`.
+pub(crate) fn not_reviewed(role: &str, measured: &Measure) -> String {
+    match measured {
+        Measure::Unmeasured => "Nothing reviewed the lead's work: outside a git repository dove can't measure a \
+                                change, so Default team reviews only when the lead asks for it."
             .to_owned(),
-        Some(change) if change.files == 0 => "Nothing to review: the lead changed no files.".to_owned(),
-        Some(change) if change.calls_for_review() => format!("Nothing reviewed the lead's work: the {role} could not start."),
-        Some(change) => format!(
+        Measure::TooManyUntracked(untracked) => format!(
+            "Nothing reviewed the lead's work: the project has {untracked} untracked files (over {UNTRACKED_MAX}), too \
+             many to measure the run's change, so Default team reviews only when the lead asks for it. Adding what \
+             doesn't belong in the project to .gitignore brings the review back."
+        ),
+        Measure::Change(change) if change.files == 0 => "Nothing to review: the lead changed no files.".to_owned(),
+        Measure::Change(change) if change.calls_for_review() => format!("Nothing reviewed the lead's work: the {role} could not start."),
+        Measure::Change(change) => format!(
             "Nothing reviewed the lead's work: its change ({}) is below Default team's review bar. Unless you ask for \
              a review, it reviews a change of {REVIEW_MIN_FILES} or more files changed or added, {REVIEW_MIN_LINES} or \
              more changed lines, or security-sensitive code.",
@@ -304,7 +424,7 @@ mod tests {
         assert!(Change::parse("1\t1\tsrc/auth/token.rs\n").sensitive);
         assert_eq!(Change { files: 1, lines: 2, ..Change::default() }.size(), "1 file, 2 lines");
         assert_eq!(Change { files: 2, lines: 1, ..Change::default() }.size(), "2 files, 1 line");
-        assert_eq!(snapshot(&std::env::temp_dir().join("dove-no-such-repo")), None);
+        assert_eq!(Base::take(&std::env::temp_dir().join("dove-no-such-repo")), None);
     }
 
     /// A scratch repository in a folder of its own.
@@ -315,22 +435,27 @@ mod tests {
         dir
     }
 
+    /// What changed in `dir` since `base`.
+    fn changed(dir: &Path, base: &Base) -> Change {
+        Measure::since(dir, Some(base)).into_change().expect("measured")
+    }
+
     /// A project built from scratch, all new files and never committed,
     /// is as large as the same change to tracked files: its review starts.
     #[test]
     fn a_project_built_from_scratch_calls_for_review() {
         let dir = repo("scratch");
-        let base = snapshot(&dir).expect("a repository");
+        let base = Base::take(&dir).expect("a repository");
         let file = "int line;\n".repeat(75);
         for n in 0..12 {
             std::fs::write(dir.join("src").join(format!("part{n}.c")), &file).unwrap();
         }
         git(&dir, &["add", "src/part0.c"]).unwrap();
-        let change = Change::since(&dir, &base).expect("a repository");
+        let change = changed(&dir, &base);
         assert_eq!((change.files, change.lines), (12, 900), "{change:?}");
         assert!(reviews_on_its_own(&change, false), "Default team's reviewer starts on it by itself");
         let reviewer = [spec("Reviewer", Some("reviewer"))];
-        assert_eq!(review_declined(&reviewer, false, || Change::since(&dir, &base)), None, "a lead asking for a reviewer gets it");
+        assert_eq!(review_declined(&reviewer, false, || Some(changed(&dir, &base))), None, "a lead asking for a reviewer gets it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -347,19 +472,75 @@ mod tests {
         for n in 0..9 {
             std::fs::write(dir.join("src").join(format!("part{n}.cpp")), "int x;\n".repeat(90)).unwrap();
         }
-        let base = snapshot(&dir).expect("a repository");
+        let base = Base::take(&dir.join("src")).expect("a repository, from a folder in it too");
         // The run: two lines in README.md, and caches a build and tests left.
         std::fs::write(dir.join("README.md"), "# Raytracer\nWrites out.ppm.\n\nBuild with make.\nSee src/.\n").unwrap();
         for cache in ["__pycache__", ".pytest_cache", "node_modules/left-pad", "target/debug"] {
             std::fs::create_dir_all(dir.join(cache)).unwrap();
             std::fs::write(dir.join(cache).join("blob.txt"), "cached\n".repeat(500)).unwrap();
         }
-        let change = Change::since(&dir, &base).expect("a repository");
+        let measured = Measure::since(&dir, Some(&base));
+        let change = measured.change().expect("measured");
         assert_eq!((change.size(), change.paths.clone()), ("1 file, 2 lines".to_owned(), vec!["README.md".to_owned()]), "{change:?}");
-        assert_eq!(unreviewed_notice(Some(&change)).as_deref(), Some("Not reviewed: 1 file, 2 lines is below the team's review bar."));
-        assert!(not_reviewed("reviewer", Some(&change)).contains("its change (1 file, 2 lines) is below Default team's review bar"));
+        assert_eq!(unreviewed_notice(&measured).as_deref(), Some("Not reviewed: 1 file, 2 lines is below the team's review bar."));
+        assert!(not_reviewed("reviewer", &measured).contains("its change (1 file, 2 lines) is below Default team's review bar"));
         assert_eq!(git(&dir, &["diff", "--cached", "--name-only"]).unwrap(), "", "the user's index is untouched");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An untracked file over 1 MiB is never put in the object store: it is
+    /// compared by size and time, and counts as a file without lines.
+    #[test]
+    fn big_untracked_files_are_compared_by_size_and_time_not_stored() {
+        let dir = repo("big");
+        let big = vec![b'x'; (BIG_FILE_BYTES + 1) as usize];
+        std::fs::write(dir.join("data.bin"), &big).unwrap();
+        let stored = |path: &str| {
+            let id = git(&dir, &["hash-object", path]).unwrap();
+            git(&dir, &["cat-file", "-e", id.trim()]).is_ok()
+        };
+        let base = Base::take(&dir).expect("a repository");
+        assert!(matches!(&base, Base::Tree(snapshot) if snapshot.big.contains_key("data.bin")), "{base:?}");
+        assert_eq!(changed(&dir, &base), Change::default(), "untouched, it isn't the run's");
+        // The run grows it and writes another.
+        std::fs::write(dir.join("data.bin"), [big.as_slice(), b"more"].concat()).unwrap();
+        std::fs::write(dir.join("model.onnx"), &big).unwrap();
+        let change = changed(&dir, &base);
+        assert_eq!((change.files, change.lines, change.paths.clone()), (2, 0, vec!["data.bin".to_owned(), "model.onnx".to_owned()]));
+        assert!(!stored("data.bin") && !stored("model.onnx"), "neither went into the object store");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A project with more untracked files than dove stages isn't measured,
+    /// and the reviewer's node says so; a lead's reviewer isn't refused.
+    #[test]
+    fn a_project_with_too_many_untracked_files_is_not_measured_and_says_so() {
+        let dir = repo("many");
+        for n in 0..=UNTRACKED_MAX {
+            std::fs::write(dir.join("src").join(format!("{n}.txt")), "x\n").unwrap();
+        }
+        let base = Base::take(&dir).expect("a repository");
+        assert_eq!(base, Base::TooManyUntracked(UNTRACKED_MAX + 1));
+        let measured = Measure::since(&dir, Some(&base));
+        assert_eq!(measured, Measure::TooManyUntracked(UNTRACKED_MAX + 1));
+        let why = not_reviewed("reviewer", &measured);
+        assert!(why.contains("the project has 5001 untracked files (over 5000), too many to measure"), "{why}");
+        assert_eq!(unreviewed_notice(&measured), None);
+        let reviewer = [spec("Reviewer", Some("reviewer"))];
+        assert_eq!(review_declined(&reviewer, false, || measured.clone().into_change()), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What `flow_run_bases` keeps reads back; a bare tree id (kept before
+    /// big files were) is a snapshot without them.
+    #[test]
+    fn a_base_is_kept_as_text_and_read_back() {
+        let snapshot = Snapshot { tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(), big: BTreeMap::from([("data.bin".into(), (2_000_000, 7))]) };
+        for base in [Base::Tree(snapshot), Base::TooManyUntracked(6000)] {
+            assert_eq!(Base::from_text(&base.to_text()), Some(base));
+        }
+        let bare = Base::from_text("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+        assert_eq!(bare, Some(Base::Tree(Snapshot { tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".into(), big: BTreeMap::new() })));
     }
 
     /// The reviewer starts by itself on a large or risky change, or on any
@@ -372,17 +553,17 @@ mod tests {
         assert!(!reviews_on_its_own(&small, false) && reviews_on_its_own(&small, true));
         assert!(!reviews_on_its_own(&Change::default(), true), "nothing changed: nothing to review");
         assert!(reviews_on_its_own(&large, false));
-        let below = not_reviewed("reviewer", Some(&small));
+        let below = not_reviewed("reviewer", &Measure::Change(small.clone()));
         assert!(below.contains("(2 files, 40 lines) is below Default team's review bar"), "{below}");
-        assert_eq!(not_reviewed("reviewer", Some(&Change::default())), "Nothing to review: the lead changed no files.");
-        assert!(not_reviewed("reviewer", Some(&large)).contains("the reviewer could not start"));
-        assert!(not_reviewed("reviewer", None).contains("outside a git repository"));
+        assert_eq!(not_reviewed("reviewer", &Measure::Change(Change::default())), "Nothing to review: the lead changed no files.");
+        assert!(not_reviewed("reviewer", &Measure::Change(large.clone())).contains("the reviewer could not start"));
+        assert!(not_reviewed("reviewer", &Measure::Unmeasured).contains("outside a git repository"));
         assert!(not_handed_work("reviewer").contains("the run ended before the lead finished"));
         assert!(not_handed_work("worker").starts_with("The lead did the work itself"));
         // The chat says it only of a change the lead made below the bar.
-        assert_eq!(unreviewed_notice(Some(&small)).as_deref(), Some("Not reviewed: 2 files, 40 lines is below the team's review bar."));
-        assert_eq!(unreviewed_notice(Some(&Change::default())), None);
-        assert_eq!(unreviewed_notice(None), None);
+        assert_eq!(unreviewed_notice(&Measure::Change(small)).as_deref(), Some("Not reviewed: 2 files, 40 lines is below the team's review bar."));
+        assert_eq!(unreviewed_notice(&Measure::Change(Change::default())), None);
+        assert_eq!(unreviewed_notice(&Measure::Unmeasured), None);
         assert_eq!(review_notice(&large), "The lead changed 9 files, 551 lines without a review: Default team's reviewer checks it, and the lead gets its findings.");
     }
 }
