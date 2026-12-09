@@ -1216,7 +1216,8 @@ impl FlowRun {
                 .collect()
         };
         for path in unreached {
-            self.set_node(&path, NodeState::Skipped, None);
+            let why = self.not_handed_work(&path);
+            self.set_node(&path, NodeState::Skipped, why);
         }
         self.flush_spend(true);
         let cost = self.budget.spent();
@@ -1239,6 +1240,20 @@ impl FlowRun {
         });
         self.changed.notify_all();
         (self.cx.wake)();
+    }
+
+    /// Why the built-in flow's agent node at `path` never ran: its lead
+    /// works alone by default and hands work out, a review included, only
+    /// when it pays (`subagent::policy`). `None` for any other node.
+    fn not_handed_work(&self, path: &NodePath) -> Option<String> {
+        if !self.compiled.is_builtin() {
+            return None;
+        }
+        let node = self.compiled.flow.graph.nodes.iter().find(|node| node.id.as_str() == &**path)?;
+        match &node.kind {
+            NodeKind::Agent(agent) => Some(crate::subagent::policy::not_handed_work(&agent.role)),
+            _ => None,
+        }
     }
 
     /// The run is saved with session `id` from now on (`flow_runs`: its

@@ -1148,6 +1148,31 @@ fn the_builtin_flow_runs_each_prompt() {
     assert!(notices.is_empty(), "the built-in flow's answer is its report: {notices:?}");
 }
 
+/// A built-in run whose lead does the work itself: its worker and reviewer
+/// read Skipped with why, the reviewer's saying nothing reviewed the work.
+#[test]
+fn a_lead_working_alone_says_why_nothing_reviewed_it() {
+    let script = |ctx: &Context| match results(ctx).iter().any(|(called, _)| called == "bash") {
+        false if has_tool(ctx, "bash") => tool("bash", json!({ "command": "make" })),
+        _ => answer("Built it."),
+    };
+    let mut setup = Setup::new(FlowChoice::Builtin, script);
+    setup.mcp = false;
+    let mut h = Harness::start(setup);
+    h.prompt("Write an HTTP server with a Makefile.");
+    assert_eq!(h.until_finished(1), RunOutcome::Success);
+    let skipped = |id: &str| {
+        h.flow().into_iter().find_map(|event| match event {
+            FlowEvent::Node { node, state: NodeState::Skipped, detail, .. } if &*node == id => Some(detail.unwrap_or_default()),
+            _ => None,
+        })
+    };
+    let reviewer = skipped("reviewer").expect("the reviewer is skipped");
+    assert!(reviewer.starts_with("Nothing reviewed the lead's work") && reviewer.contains("Unless you ask for a review"), "{reviewer}");
+    let worker = skipped("worker").expect("the worker is skipped");
+    assert!(worker.starts_with("The lead did the work itself"), "{worker}");
+}
+
 /// A team asked at most twice a run: the Lead's third member doesn't start,
 /// and its result says why.
 #[test]
