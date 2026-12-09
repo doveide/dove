@@ -43,7 +43,8 @@ use super::{
 };
 use crate::{
     agents::{AgentSession, AgentSessionEvent},
-    changes::edits::{FileChanges, apply_undo, turn_changes, undo_plan},
+    changes::edits::{FileChanges, UndoPlan, apply_undo, turn_changes, undo_plan},
+    chrome::confirm::Confirm,
     kit::{Btn, Control as _, Menu, MenuEvent, MenuItem, menu_overlay, ring},
     panes::{
         PaneDeps,
@@ -911,9 +912,22 @@ impl TaskView {
     /// Rewind as asked: the files back (unless kept), the message back in
     /// the box, the rest hidden until the next send makes it final.
     fn do_rewind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.rewind.as_ref() else { return };
+        if !draft.undo_files {
+            let files_undone = draft.files.is_empty();
+            self.rewound(Vec::new(), files_undone, window, cx);
+            return;
+        }
+        let view = cx.entity().downgrade();
+        undo_files(&draft.files, window, cx, move |restored, files_undone, window, cx| {
+            let _ = view.update(cx, |this, cx| this.rewound(restored, files_undone, window, cx));
+        });
+    }
+
+    /// [`Self::do_rewind`] once the files are as asked.
+    fn rewound(&mut self, restored: Vec<(PathBuf, Option<String>)>, files_undone: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(draft) = self.rewind.take() else { return };
         self.cancel_if_working(cx);
-        let (restored, files_undone) = if draft.undo_files { undo_files(&draft.files, window, cx) } else { (Vec::new(), draft.files.is_empty()) };
         let text = self.session.read(cx).items().get(draft.item).and_then(chat::item_text).map(|text| chat::split_quote(text).1.to_string()).unwrap_or_default();
         self.pending_rewind = Some(PendingRewind { item: draft.item, user: draft.user, restored, files_undone });
         self.composer.update(cx, |composer, cx| composer.set_text(text, window, cx));
@@ -995,14 +1009,18 @@ impl TaskView {
         });
         let Some((at, user)) = before else { return };
         let Some(text) = self.session.read(cx).items().get(at).and_then(chat::item_text).map(str::to_string) else { return };
-        self.cancel_if_working(cx);
         let files = {
             let session = self.session.read(cx);
             turn_changes(session.items(), at..session.items().len(), session.worker_edits(), session.cwd())
         };
-        let (_, files_undone) = undo_files(&files, window, cx);
-        self.queued = Some((text, Vec::new()));
-        self.session.update(cx, |session, cx| session.rewind(user, files_undone, cx));
+        let view = cx.entity().downgrade();
+        undo_files(&files, window, cx, move |_, files_undone, _, cx| {
+            let _ = view.update(cx, |this, cx| {
+                this.cancel_if_working(cx);
+                this.queued = Some((text, Vec::new()));
+                this.session.update(cx, |session, cx| session.rewind(user, files_undone, cx));
+            });
+        });
     }
 
     /// The reply's ⋯: Copy as Markdown, Quote in reply, Branch into a new
@@ -1341,17 +1359,51 @@ fn plan_scrolled_away(painted: Option<Bounds<Pixels>>, viewport: Bounds<Pixels>)
 }
 
 /// Put `files` back as they were before the agents changed them, and close
-/// the tabs of the ones that go (a file they made). Returns what each file
-/// held before (for Undo), and whether every one is back.
-pub(super) fn undo_files(files: &[FileChanges], window: &mut Window, cx: &mut App) -> (Vec<(PathBuf, Option<String>)>, bool) {
+/// the tabs of the ones that go (a file they made), asking first when one
+/// changed since (your own edits would go too). Then `then` gets what each
+/// file held before (for Undo), and whether every one is back; Cancel on
+/// the question leaves everything as it is, `then` too.
+pub(super) fn undo_files(
+    files: &[FileChanges],
+    window: &mut Window,
+    cx: &mut App,
+    then: impl FnOnce(Vec<(PathBuf, Option<String>)>, bool, &mut Window, &mut App) + 'static,
+) {
     let plan = undo_plan(files, |path| std::fs::read_to_string(path).ok());
-    let restored = plan.steps.iter().map(|(path, _)| (path.clone(), std::fs::read_to_string(path).ok())).collect();
-    let errors = apply_undo(&plan);
-    if !errors.is_empty() {
-        notify(window, cx, Level::Error, format!("Couldn't restore {}", errors.join("; ")));
+    let warning = edited_since(&plan);
+    let finish = move |window: &mut Window, cx: &mut App| {
+        let restored = plan.steps.iter().map(|(path, _)| (path.clone(), std::fs::read_to_string(path).ok())).collect();
+        let errors = apply_undo(&plan);
+        if !errors.is_empty() {
+            notify(window, cx, Level::Error, format!("Couldn't restore {}", errors.join("; ")));
+        }
+        crate::workspace::close_removed(plan.removed(), window, cx);
+        then(restored, errors.is_empty() && plan.unrestorable.is_empty(), window, cx);
+    };
+    let Some(warning) = warning else { return finish(window, cx) };
+    let answer = Confirm::new("Put back the files the agent changed?").detail(warning).danger("Put back").cancel("Cancel").ask(window, cx);
+    window
+        .spawn(cx, async move |cx| {
+            if let Some(0) = answer.await {
+                let _ = cx.update(finish);
+            }
+        })
+        .detach();
+}
+
+/// What putting the files back would drop: the files changed since the
+/// agents' edits, by name.
+fn edited_since(plan: &UndoPlan) -> Option<String> {
+    if plan.edited_since.is_empty() {
+        return None;
     }
-    crate::workspace::close_removed(plan.removed(), window, cx);
-    (restored, errors.is_empty() && plan.unrestorable.is_empty())
+    let names: Vec<String> = plan
+        .edited_since
+        .iter()
+        .map(|path| path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned()))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    Some(format!("{} changed since; putting the files back drops those changes too.", join_and(&names)))
 }
 
 /// The "Rewind" button: yellow, dark text, named for screen readers.
@@ -1757,7 +1809,7 @@ fn chat_scrollbar(list: &ListState, t: &Tokens) -> impl IntoElement {
 mod tests {
     use dove_agents::Item;
 
-    use super::{context_after, join_and, pretty_model};
+    use super::{context_after, edited_since, join_and, pretty_model};
 
     #[test]
     fn models_read_by_their_names() {
@@ -1777,5 +1829,13 @@ mod tests {
         let items = [text(25), text(75)];
         assert!((context_after(&items, 1, 0.4) - 0.1).abs() < 1e-6);
         assert_eq!(context_after(&[], 0, 0.3), 0.3);
+    }
+
+    #[test]
+    fn putting_files_back_asks_when_one_changed_since() {
+        let mut plan = crate::changes::edits::UndoPlan::default();
+        assert_eq!(edited_since(&plan), None, "nothing of yours would go");
+        plan.edited_since = vec!["/repo/src/foo.rs".into(), "/repo/bar.rs".into()];
+        assert_eq!(edited_since(&plan).as_deref(), Some("foo.rs and bar.rs changed since; putting the files back drops those changes too."));
     }
 }

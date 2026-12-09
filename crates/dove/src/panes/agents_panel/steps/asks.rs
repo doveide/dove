@@ -178,11 +178,13 @@ impl TaskView {
         let mut buttons = Vec::new();
         if !undone && !files.is_empty() {
             buttons.push(Btn::new(SharedString::from(format!("chat-stopped-undo-{}", range.start)), "Undo them").on_click(cx.listener(move |_, _, window, cx| {
-                let (_, all) = undo_files(&files, window, cx);
-                if all {
-                    cx.default_global::<Undone>().0.insert(key);
-                }
-                cx.notify();
+                let view = cx.entity().downgrade();
+                undo_files(&files, window, cx, move |_, all, _, cx| {
+                    if all {
+                        cx.default_global::<Undone>().0.insert(key);
+                    }
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                });
             })));
         }
         let session = shown.clone();
