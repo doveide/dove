@@ -1,9 +1,11 @@
-//! The shells on this machine: which there are, the default, a login environment (macOS apps started by launchd), and WSL distros.
+//! The shells on this machine: which there are, the default, a login environment (apps the desktop started: launchd on macOS, a desktop entry on Linux), and WSL distros.
 
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod linux;
+#[cfg(unix)]
+mod login;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
@@ -86,14 +88,25 @@ fn unix_powershell_history(home: &Path) -> PathBuf {
 /// and gets launchd's environment: `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin`,
 /// so cargo, language servers, node and everything Homebrew or a version
 /// manager installs would be missing from dove, its terminals and its
-/// agents. Such a launch takes the environment the user's login shell sets
-/// up instead (launchd's stays when the shell fails). Windows and Linux
-/// desktops hand an app the session's environment: nothing changes there.
+/// agents. On Linux a dove started from the desktop gets the session's
+/// environment, without what the shell's rc files add (nvm, pyenv, asdf,
+/// mise). Such a launch takes the environment the user's login shell sets
+/// up instead (the one it started with stays when the shell fails). A dove
+/// started from a terminal keeps the terminal's; Windows desktops hand an
+/// app the user's environment: nothing changes there.
 ///
 /// Call it first thing in `main`, before any thread starts: it changes the
 /// process environment.
 pub fn adopt_login_env() {
     imp::adopt_login_env();
+}
+
+/// Whether a Linux dove was started from the desktop rather than from a
+/// terminal: no terminal on its standard input, and no `TERM` (every
+/// terminal sets it, and `dove .` hands it on).
+#[cfg(any(all(unix, not(target_os = "macos")), all(unix, test)))]
+fn desktop_launch(stdin_is_terminal: bool, term: Option<&std::ffi::OsStr>) -> bool {
+    !stdin_is_terminal && term.is_none_or(|term| term.is_empty())
 }
 
 /// A WSL distro's state column.
@@ -322,5 +335,17 @@ mod tests {
             assert!(!distro.name.is_empty());
             assert!(distro.version == 1 || distro.version == 2);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_dove_the_desktop_started_takes_the_login_shells_environment() {
+        use std::ffi::OsStr;
+        assert!(desktop_launch(false, None));
+        assert!(desktop_launch(false, Some(OsStr::new(""))));
+        // `dove .` from a terminal: started apart, without a terminal on its
+        // input, but with the terminal's TERM.
+        assert!(!desktop_launch(false, Some(OsStr::new("xterm-256color"))));
+        assert!(!desktop_launch(true, None));
     }
 }

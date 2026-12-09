@@ -11,9 +11,11 @@
 //!   changed meanwhile.
 //! - Linux: dove writes a hidden desktop entry for the scheme
 //!   (`~/.local/share/applications/dove-url-<scheme>.desktop`) and makes it
-//!   the scheme's handler with `xdg-mime` when no other app is; an installed
-//!   `dove.desktop` also advertises `zcode://`. The launched copy forwards the
-//!   URL over a socket in `XDG_RUNTIME_DIR` that the waiting login owns.
+//!   the scheme's handler with `xdg-mime` when no other app is; dropping the
+//!   receiver deletes the entry and takes dove's default out of
+//!   `mimeapps.list`. An installed `dove.desktop` also advertises `zcode://`.
+//!   The launched copy forwards the URL over a socket in `XDG_RUNTIME_DIR`
+//!   that the waiting login owns.
 //! - macOS: the app bundle's `Info.plist` declares the scheme
 //!   (`CFBundleURLTypes`), so the system hands the URL to the running dove
 //!   as an open-URL event; dove passes those to [`deliver`]. Outside a bundle
@@ -129,6 +131,33 @@ fn scheme_of(url: &str) -> Option<&str> {
     url.split_once("://").map(|(scheme, _)| scheme).filter(|scheme| valid_scheme(scheme))
 }
 
+/// A `mimeapps.list` (`text`) without desktop entry `id` among `mime`'s
+/// handlers, in every section; a line left with none goes. `None` when no
+/// line names it.
+#[cfg(any(target_os = "linux", test))]
+fn without_handler(text: &str, mime: &str, id: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let content = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[content.len()..];
+        if let Some((key, value)) = content.split_once('=')
+            && key.trim() == mime
+            && value.split(';').any(|entry| entry.trim() == id)
+        {
+            changed = true;
+            let kept: Vec<&str> = value.split(';').map(str::trim).filter(|entry| !entry.is_empty() && *entry != id).collect();
+            if !kept.is_empty() {
+                let close = if value.trim_end().ends_with(';') { ";" } else { "" };
+                out.push_str(&format!("{key}={}{close}{ending}", kept.join(";")));
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    changed.then_some(out)
+}
+
 /// The URLs the system handed to this app (macOS open-URL events): those
 /// of a waiting [`Receiver`]'s scheme go to it. `false` when none waits for
 /// `url`. Elsewhere URLs arrive through [`relay_if_asked`] instead.
@@ -225,5 +254,20 @@ mod tests {
         assert_eq!(take_published(&file).as_deref(), Some(current));
         assert_eq!(take_published(&file), None);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ending_a_login_gives_the_scheme_back() {
+        let mime = "x-scheme-handler/zcode";
+        let id = "dove-url-zcode.desktop";
+        let list = "[Default Applications]\nx-scheme-handler/zcode=dove-url-zcode.desktop\ntext/plain=gedit.desktop\n\n\
+            [Added Associations]\r\nx-scheme-handler/zcode=zcode.desktop;dove-url-zcode.desktop;\r\n";
+        assert_eq!(
+            without_handler(list, mime, id).as_deref(),
+            Some("[Default Applications]\ntext/plain=gedit.desktop\n\n[Added Associations]\r\nx-scheme-handler/zcode=zcode.desktop;\r\n")
+        );
+        // Another app's choice, and dove's entry for another scheme, stay.
+        assert_eq!(without_handler("[Default Applications]\nx-scheme-handler/zcode=zcode.desktop\n", mime, id), None);
+        assert_eq!(without_handler("[Default Applications]\nx-scheme-handler/other=dove-url-zcode.desktop\n", mime, id), None);
     }
 }

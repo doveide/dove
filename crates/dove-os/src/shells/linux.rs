@@ -23,8 +23,15 @@ pub(super) fn powershell_history(home: &Path) -> Option<PathBuf> {
     Some(super::unix_powershell_history(home))
 }
 
-/// A desktop session starts apps with the user's environment already.
-pub(super) fn adopt_login_env() {}
+/// Started from the desktop (a menu entry, a launcher): the session's
+/// environment lacks what `~/.bashrc` or `~/.zshrc` add (nvm, pyenv, asdf,
+/// mise). From a terminal, its environment stays as it is.
+pub(super) fn adopt_login_env() {
+    use std::io::IsTerminal as _;
+    if super::desktop_launch(std::io::stdin().is_terminal(), std::env::var_os("TERM").as_deref()) {
+        super::login::adopt();
+    }
+}
 
 /// WSL exists only on Windows.
 pub(super) fn wsl_distros() -> Vec<WslDistro> {
