@@ -174,13 +174,16 @@ pub(crate) struct ModelRow {
     pub status: Status,
 }
 
+/// Every node of `flow`: its own graph's and each team's.
+fn nodes(flow: &Flow) -> impl Iterator<Item = &dove_flow::model::Node> {
+    std::iter::once(&flow.graph).chain(flow.swarms.values().map(|swarm| &swarm.graph)).flat_map(|graph| &graph.nodes)
+}
+
 /// Each agent's model matched to the user's: the same model, or the same
 /// model through another connected provider (OpenRouter), else the
 /// connected model closest by name.
 pub(crate) fn match_models(flow: &Flow, models: &Models) -> Vec<ModelRow> {
-    flow.graph
-        .nodes
-        .iter()
+    nodes(flow)
         .filter_map(|node| Some((node, node.kind.agent()?)))
         .map(|(node, agent)| {
             let selector = agent.model.split(':').next().unwrap_or_default().trim().to_owned();
@@ -221,7 +224,7 @@ fn closest(id: &str, models: &Models) -> Option<Arc<str>> {
 /// The tool servers the flow's nodes use, with the nodes that use each.
 pub(crate) fn servers(flow: &Flow) -> BTreeMap<String, Vec<NodeId>> {
     let mut out: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
-    for node in &flow.graph.nodes {
+    for node in nodes(flow) {
         let used: Vec<String> = match &node.kind {
             NodeKind::Agent(agent) | NodeKind::TeamLead(agent) => match &agent.tools.mcp {
                 McpGrants::Some(map) => map.keys().cloned().collect(),
@@ -240,7 +243,7 @@ pub(crate) fn servers(flow: &Flow) -> BTreeMap<String, Vec<NodeId>> {
 /// The programs its command nodes run: "ghidra-headless", "cargo fuzz".
 pub(crate) fn commands(flow: &Flow) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for node in &flow.graph.nodes {
+    for node in nodes(flow) {
         let NodeKind::RunCommand { command, .. } = &node.kind else { continue };
         let mut words = command.split_whitespace();
         let Some(program) = words.next() else { continue };
@@ -262,7 +265,7 @@ pub(crate) fn commands(flow: &Flow) -> Vec<String> {
 pub(crate) fn prepared(flow: &Flow, models: &BTreeMap<NodeId, Arc<str>>, missing: &BTreeSet<String>, origin: &str) -> Flow {
     let mut flow = flow.clone();
     let off: BTreeSet<NodeId> = servers(&flow).into_iter().filter(|(server, _)| missing.contains(server)).flat_map(|(_, nodes)| nodes).collect();
-    for node in &mut flow.graph.nodes {
+    for node in std::iter::once(&mut flow.graph).chain(flow.swarms.values_mut().map(|swarm| &mut swarm.graph)).flat_map(|graph| &mut graph.nodes) {
         if let (Some(model), NodeKind::Agent(agent) | NodeKind::TeamLead(agent)) = (models.get(&node.id), &mut node.kind) {
             agent.model = model.to_string();
         }
@@ -1048,5 +1051,26 @@ mod tests {
         assert_eq!(node("reverser").kind.agent().unwrap().model, "anthropic/claude-haiku-5");
         assert_eq!(added.origin.as_deref(), Some("https://github.com/sam-re/x"));
         assert_eq!(recognised(&flow), "A Dove flow: Reverse a function, 7 nodes, 3 models.");
+    }
+
+    /// What sits inside a team is listed and prepared like the rest.
+    #[test]
+    fn a_teams_agents_servers_and_commands_are_listed() {
+        let mut flow = flow();
+        let moved = |node: &dove_flow::model::Node| ["analyst", "ghidra"].contains(&node.id.as_str());
+        let inside: Vec<dove_flow::model::Node> = flow.graph.nodes.iter().filter(|node| moved(node)).cloned().collect();
+        flow.graph.nodes.retain(|node| !moved(node));
+        assert_eq!(inside.len(), 2);
+        let team = dove_flow::model::Swarm { name: "Team".into(), graph: dove_flow::model::Graph { nodes: inside, ..Default::default() }, ..Default::default() };
+        flow.swarms.insert(dove_flow::model::SwarmId::new("team"), team);
+        assert_eq!(commands(&flow), ["cargo fuzz", "ghidra-headless"]);
+        assert_eq!(servers(&flow).keys().collect::<Vec<_>>(), ["ida"]);
+        let roles: Vec<String> = match_models(&flow, &Models::default()).into_iter().map(|row| row.role).collect();
+        assert!(roles.contains(&"Analyst".to_owned()), "{roles:?}");
+        let picks = BTreeMap::from([(NodeId::new("analyst"), Arc::<str>::from("anthropic/claude-haiku-5"))]);
+        let added = prepared(&flow, &picks, &BTreeSet::from(["ida".to_owned()]), "pasted");
+        let analyst = added.swarms.values().find_map(|swarm| swarm.graph.node(&NodeId::new("analyst"))).unwrap();
+        assert!(analyst.off, "its server isn't installed");
+        assert_eq!(analyst.kind.agent().unwrap().model, "anthropic/claude-haiku-5");
     }
 }
